@@ -574,6 +574,7 @@ fn is_pure_descriptor_class(program: &Program, name: &str) -> bool {
     candidates.len() == 1
 }
 
+#[allow(clippy::too_many_arguments)]
 fn scan_expression<'a>(
     expression: &Expr,
     file: zirk_diagnostics::FileId,

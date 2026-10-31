@@ -9035,13 +9035,13 @@ impl<'a> FunctionLowering<'a> {
                     let index_slot =
                         self.spill(index_operand, IrType::Int(IntWidth::I64), stmt.span);
                     let element_ty = self.array_list_element_type(receiver_ty);
+                    let value = self.lower_expr_as(&stmt.value, element_ty);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, stmt.span);
                     let index = self.emit(
                         InstKind::Load(index_slot),
                         IrType::Int(IntWidth::I64),
                         stmt.span,
                     );
-                    let value = self.lower_expr_as(&stmt.value, element_ty);
                     self.emit_effect(
                         InstKind::ArrayListStore {
                             receiver,
@@ -28188,7 +28188,9 @@ impl<'a> FunctionLowering<'a> {
         if family == "PriorityQueue" {
             return match (operation, call.args.len()) {
                 ("priority_enqueue", 1) => {
+                    let receiver_slot = self.spill(receiver, receiver_ty, span);
                     let value = self.lower_expr_as(&call.args[0].value, element_ty);
+                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     let status = self.emit(
                         InstKind::PriorityQueueEnqueue { receiver, value },
                         IrType::Int(IntWidth::I32),
@@ -28239,7 +28241,13 @@ impl<'a> FunctionLowering<'a> {
         }
         match (operation, call.args.len()) {
             ("push_front", 1) | ("push_back", 1) => {
+                // The value can introduce control-flow blocks (for example,
+                // constructor exception checks). Reload the receiver in the
+                // resulting block so the push does not reuse a value defined
+                // before that branch.
+                let receiver_slot = self.spill(receiver, receiver_ty, span);
                 let value = self.lower_expr_as(&call.args[0].value, element_ty);
+                let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                 let status = if operation == "push_front" {
                     self.emit(
                         InstKind::DequePushFront { receiver, value },
@@ -32493,6 +32501,10 @@ impl<'a> FunctionLowering<'a> {
             .and_then(|c| c.constructors.get(index))
             .cloned()
             .expect("the checker resolved the constructor");
+        let constructor_declares_throws = self.checked.classes[id as usize]
+            .constructor_throws
+            .get(index)
+            .is_some_and(|throws| !throws.is_empty());
 
         // Arguments are lowered first, so any branch introduced by them (e.g.
         // integer arithmetic overflow checks) is finished before the object is
@@ -32529,11 +32541,16 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
 
-        // Constructors may declare `throws`, including declarations that
-        // receive generated validation checks from parameter or attribute
-        // decorators. Route their pending exception through the same lexical
-        // catch/cleanup dispatcher used after ordinary calls.
-        self.lower_throws_check(object, IrType::Object(id), span)
+        // Constructors that declare `throws` (including generated decorator
+        // validation effects) route through the lexical catch/cleanup
+        // dispatcher. Non-throwing constructors keep their original straight
+        // line lowering, so their callers' journal and collection scopes are
+        // not split by an unnecessary pending-exception probe.
+        if constructor_declares_throws {
+            self.lower_throws_check(object, IrType::Object(id), span)
+        } else {
+            object
+        }
     }
 
     /// Lowers an open object literal, preserving source order and applying

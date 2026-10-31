@@ -848,6 +848,7 @@ fn checked_ir_with_entry(source_text: &str, synthesize_entry: bool) -> zirk_ir::
             shared: false,
             is_unsafe: false,
             is_const: false,
+            decorators: Vec::new(),
             span,
         });
     }
