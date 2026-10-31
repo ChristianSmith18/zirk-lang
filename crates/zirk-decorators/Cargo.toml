@@ -8,7 +8,7 @@ license.workspace = true
 [dependencies]
 zirk-ast.workspace = true
 zirk-diagnostics.workspace = true
-zirk-sema.workspace = true
+zirk-sema = { path = "../zirk-sema", default-features = false }
 zirk-ir = { path = "../zirk-ir", default-features = false }
 zirk-interpreter = { path = "../zirk-interpreter", default-features = false }
 serde.workspace = true
