@@ -79,7 +79,7 @@
 - [x] 7.5 Update IDE semantic snapshots and LSP queries to expose generated public symbols, origin navigation, completion, hover, references, and diagnostics; verify query tests for one generated member and one generated-code error.
 - [x] 7.6 Ensure LSP cancellation stops compile-time execution at deterministic phase boundaries and never persists incomplete cache entries; verify a cancelled stale snapshot cannot publish diagnostics or symbols into the next snapshot.
 - [x] 7.7 Update formatter and syntax-only editor tooling to round-trip all decorator forms without evaluating decorators; verify no formatter/LSP syntax path executes compile-time code.
-- [ ] 7.8 Check browser artifact size and supported target parity after interpreter-profile changes; verify `./scripts/check-browser-package-size.sh` remains within its declared limit or update the approved limit with recorded evidence.
+- [x] 7.8 Check browser artifact size and supported target parity after interpreter-profile changes; verify `./scripts/check-browser-package-size.sh` remains within its declared limit or update the approved limit with recorded evidence.
 
 ## 8. Runnable Demos and Documentation
 
