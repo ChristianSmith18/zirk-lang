@@ -149,6 +149,17 @@ pub struct Diagnostic {
     pub file: Option<String>,
     pub start: Option<u32>,
     pub end: Option<u32>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub related: Vec<RelatedDiagnostic>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RelatedDiagnostic {
+    pub message: String,
+    pub file: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

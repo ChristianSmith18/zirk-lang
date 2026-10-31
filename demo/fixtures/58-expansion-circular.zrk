@@ -1,0 +1,15 @@
+fn dec Recursive() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.apply_to_target("Recursive");
+            }
+            _ => {}
+        }
+    }
+}
+
+@Recursive
+class Widget {}
+
+fn main(): Void {}

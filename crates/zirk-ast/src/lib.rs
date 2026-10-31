@@ -94,6 +94,12 @@ pub struct Program {
     pub classes: Vec<ClassDecl>,
     pub contracts: Vec<ContractDecl>,
     pub functions: Vec<FnDecl>,
+    /// Compile-time decorator declarations; they are removed before runtime IR.
+    pub decorator_declarations: Vec<DecoratorDecl>,
+    /// Source spans of every decorator declaration and application parsed in
+    /// this file tree. This index lets frontends fail closed before expansion,
+    /// including applications on nested lambda parameters.
+    pub decorator_syntax_spans: Vec<Span>,
     pub type_aliases: Vec<TypeAliasDecl>,
     /// `extern "C" fn name(...): T;` (roadmap Phase 4e, `ADR-015`).
     pub externs: Vec<ExternFnDecl>,
@@ -248,6 +254,8 @@ pub struct AssociatedField {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ClassDecl {
     pub name: Ident,
+    /// Ordered compile-time decorator applications attached to this class.
+    pub decorators: Vec<DecoratorApplication>,
     pub kind: ClassKind,
     pub type_params: Vec<TypeParam>,
     /// The contracts this class says it satisfies.
@@ -340,6 +348,8 @@ impl ContractKind {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FieldDecl {
     pub name: Ident,
+    /// Ordered compile-time decorator applications attached to this field.
+    pub decorators: Vec<DecoratorApplication>,
     pub ty: TypeRef,
     pub visibility: Visibility,
     pub mutability: Mutability,
@@ -361,6 +371,8 @@ pub struct FieldDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct ConstructDecl {
     pub params: Vec<Param>,
+    /// Declared constructor failure contract, when present.
+    pub throws: Option<TypeRef>,
     pub body: Block,
     pub visibility: Visibility,
     pub span: Span,
@@ -370,6 +382,8 @@ pub struct ConstructDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct MethodDecl {
     pub name: Ident,
+    /// Ordered compile-time decorator applications attached to this method.
+    pub decorators: Vec<DecoratorApplication>,
     pub type_params: Vec<TypeParam>,
     /// Written `#override` on its own marker line above the method, which
     /// replacing an inherited implementation requires
@@ -419,6 +433,8 @@ impl Visibility {
 #[derive(Debug, Clone, PartialEq)]
 pub struct FnDecl {
     pub name: Ident,
+    /// Ordered compile-time decorator applications attached to this function.
+    pub decorators: Vec<DecoratorApplication>,
     pub type_params: Vec<TypeParam>,
     pub params: Vec<Param>,
     /// Return type. Optional: omitting it marks the signature for
@@ -455,6 +471,8 @@ pub struct ExternFnDecl {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Param {
     pub name: Ident,
+    /// Ordered compile-time decorator applications attached to this parameter.
+    pub decorators: Vec<DecoratorApplication>,
     pub ty: TypeRef,
     /// Member modifiers written on a class `construct` parameter.  Their
     /// presence makes this parameter a promoted field declaration.
@@ -473,6 +491,247 @@ pub struct Param {
 pub struct PromotedParam {
     pub visibility: Visibility,
     pub mutability: Mutability,
+}
+
+/// `fn dec Name(parameters) { target-blocks }`.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoratorDecl {
+    pub name: Ident,
+    pub parameters: Vec<Param>,
+    /// Marked `share`, so other files may import this compile-time declaration.
+    pub shared: bool,
+    pub repeatable: bool,
+    pub dependencies: Vec<DecoratorDependency>,
+    pub targets: Vec<DecoratorTargetBlock>,
+    pub span: Span,
+}
+
+/// A `requires`/`before`/`after decorators [...]` declaration constraint.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoratorDependency {
+    pub kind: DecoratorDependencyKind,
+    pub names: Vec<Ident>,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoratorDependencyKind {
+    Requires,
+    Before,
+    After,
+}
+
+/// One target-specific executable block inside a decorator declaration.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoratorTargetBlock {
+    pub kind: DecoratorTargetKind,
+    pub binding: Ident,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DecoratorTargetKind {
+    Class,
+    Attribute,
+    Function,
+    Method,
+    Parameter,
+}
+
+/// `@Name` or `@Name(arguments)`, preserved in source order.
+#[derive(Debug, Clone, PartialEq)]
+pub struct DecoratorApplication {
+    pub name: Ident,
+    pub arguments: Vec<Arg>,
+    pub span: Span,
+}
+
+#[cfg(test)]
+mod decorator_ast_tests {
+    use super::*;
+
+    fn ident(name: &str, start: u32) -> Ident {
+        Ident::new(name, Span::new(start, start + name.len() as u32))
+    }
+
+    fn application(name: &str, start: u32) -> DecoratorApplication {
+        DecoratorApplication {
+            name: ident(name, start),
+            arguments: Vec::new(),
+            span: Span::new(start - 1, start + name.len() as u32 + 1),
+        }
+    }
+
+    #[test]
+    fn decorator_declaration_and_all_target_nodes_round_trip_with_ordered_spans() {
+        let first = application("First", 2);
+        let second = application("Second", 12);
+        let apps = vec![first.clone(), second.clone()];
+        let dependency = DecoratorDependency {
+            kind: DecoratorDependencyKind::Before,
+            names: vec![ident("Audit", 30), ident("Cache", 40)],
+            span: Span::new(29, 46),
+        };
+        let targets = [
+            DecoratorTargetKind::Class,
+            DecoratorTargetKind::Attribute,
+            DecoratorTargetKind::Function,
+            DecoratorTargetKind::Method,
+            DecoratorTargetKind::Parameter,
+        ]
+        .into_iter()
+        .enumerate()
+        .map(|(index, kind)| {
+            let start = 50 + index as u32 * 10;
+            DecoratorTargetBlock {
+                kind,
+                binding: ident("target", start),
+                body: Block {
+                    statements: Vec::new(),
+                    span: Span::new(start + 1, start + 8),
+                },
+                span: Span::new(start, start + 9),
+            }
+        })
+        .collect::<Vec<_>>();
+        let declaration = DecoratorDecl {
+            name: ident("Trace", 100),
+            parameters: vec![Param {
+                name: ident("label", 110),
+                decorators: Vec::new(),
+                ty: TypeRef::new("String", Span::new(117, 123)),
+                promoted: None,
+                optional: false,
+                default: None,
+                variadic: false,
+                span: Span::new(110, 123),
+            }],
+            shared: true,
+            repeatable: true,
+            dependencies: vec![dependency],
+            targets,
+            span: Span::new(98, 130),
+        };
+        let declaration_copy = declaration.clone();
+        assert_eq!(declaration_copy, declaration);
+        assert_eq!(declaration_copy.span, Span::new(98, 130));
+        assert_eq!(declaration_copy.dependencies[0].span, Span::new(29, 46));
+        assert_eq!(declaration_copy.targets.len(), 5);
+        for (index, target) in declaration_copy.targets.iter().enumerate() {
+            let start = 50 + index as u32 * 10;
+            assert_eq!(target.span, Span::new(start, start + 9));
+            assert_eq!(target.body.span, Span::new(start + 1, start + 8));
+        }
+
+        let class = ClassDecl {
+            name: ident("Record", 140),
+            decorators: apps.clone(),
+            kind: ClassKind::Class,
+            type_params: Vec::new(),
+            implements: Vec::new(),
+            extends: None,
+            fields: Vec::new(),
+            constructors: Vec::new(),
+            methods: Vec::new(),
+            nested: Vec::new(),
+            is_final: false,
+            is_inner: false,
+            shared: true,
+            span: Span::new(139, 180),
+        };
+        let field = FieldDecl {
+            name: ident("value", 181),
+            decorators: apps.clone(),
+            ty: TypeRef::new("Int32", Span::new(188, 193)),
+            visibility: Visibility::Public,
+            mutability: Mutability::Immutable,
+            explicit_modifiers: true,
+            default: None,
+            is_static: false,
+            span: Span::new(181, 194),
+        };
+        let method = MethodDecl {
+            name: ident("get", 195),
+            decorators: apps.clone(),
+            type_params: Vec::new(),
+            is_override: false,
+            is_final: false,
+            is_static: false,
+            params: Vec::new(),
+            return_type: Some(TypeRef::new("Int32", Span::new(202, 207))),
+            throws: None,
+            body: Some(Block {
+                statements: Vec::new(),
+                span: Span::new(208, 210),
+            }),
+            visibility: Visibility::Public,
+            is_abstract: false,
+            span: Span::new(195, 211),
+        };
+        let parameter = Param {
+            name: ident("initial", 212),
+            decorators: apps.clone(),
+            ty: TypeRef::new("Int32", Span::new(221, 226)),
+            promoted: Some(PromotedParam {
+                visibility: Visibility::Private,
+                mutability: Mutability::Mutable,
+            }),
+            optional: false,
+            default: None,
+            variadic: false,
+            span: Span::new(212, 226),
+        };
+        let function = FnDecl {
+            name: ident("make", 227),
+            decorators: apps.clone(),
+            type_params: Vec::new(),
+            params: vec![parameter.clone()],
+            return_type: None,
+            throws: None,
+            body: Block {
+                statements: Vec::new(),
+                span: Span::new(232, 234),
+            },
+            shared: false,
+            is_unsafe: false,
+            is_const: false,
+            span: Span::new(227, 234),
+        };
+        let source_span = Span::in_file(zirk_diagnostics::FileId(7), 240, 300);
+        let program = Program {
+            package: None,
+            imports: Vec::new(),
+            modules: Vec::new(),
+            module_reexports: Vec::new(),
+            uses: Vec::new(),
+            enums: Vec::new(),
+            classes: vec![class.clone()],
+            contracts: Vec::new(),
+            functions: vec![function.clone()],
+            decorator_declarations: vec![declaration.clone()],
+            decorator_syntax_spans: vec![first.span, declaration.span],
+            type_aliases: Vec::new(),
+            externs: Vec::new(),
+            body: Vec::new(),
+            span: source_span,
+        };
+
+        assert_eq!(class.clone(), class);
+        assert_eq!(field.clone(), field);
+        assert_eq!(method.clone(), method);
+        assert_eq!(parameter.clone(), parameter);
+        assert_eq!(function.clone(), function);
+        assert_eq!(program.clone(), program);
+        assert_eq!(program.span, source_span);
+        assert_eq!(program.decorator_declarations[0].span, declaration.span);
+        assert_eq!(program.classes[0].decorators, apps);
+        assert_eq!(program.functions[0].decorators, vec![first, second]);
+        assert_eq!(parameter.decorators[0].span, Span::new(1, 8));
+        assert_eq!(parameter.span, Span::new(212, 226));
+        assert_eq!(field.decorators[1].span, Span::new(11, 19));
+        assert_eq!(method.decorators.len(), 2);
+    }
 }
 
 /// An identifier together with its location.

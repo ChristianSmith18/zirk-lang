@@ -4,9 +4,19 @@ Decorators are compile-time transformations over immutable validated syntax.
 They are part of the frontend between initial semantic analysis and portable IR,
 not runtime reflection and not unvalidated textual macros.
 
-> **Implementation status:** decorator semantics and the public target model are
-> specified, but the complete expansion engine is not implemented in the current
-> compiler subset. This chapter describes the required compiler behavior. The
+> **Implementation status:** the compiler resolves applications, executes
+> bounded pure decorators, inspects all five targets, erases compile-time
+> syntax, and currently materializes class fields, compatible class contracts,
+> and named static descriptors. Function/concrete-method `Before`, `After`,
+> `Around`, and typed `Catch` composition for declared `throws` types,
+> including one-shot result replacement, is implemented. Typed static registry
+> aggregation, String attribute validation, Int32 parameter minimums,
+> bounded generated-application rounds, project cache reuse, and CLI/LSP/browser
+> diagnostic origins are implemented. Native/browser output, diagnostics, and
+> generated public-symbol parity is tested for all five targets and supported
+> wrappers. Generic/variadic `Around`, repeatable runtime wrappers, and complete
+> `.zpkg` provenance remain incomplete.
+> This chapter also describes the full required compiler behavior. The
 > language-facing API is owned by the [Metaprogramming](../06-metaprogramming/README.md)
 > unit and [Decorator Semantics](../../DECORATOR_SEMANTICS.md).
 
@@ -86,8 +96,18 @@ The current Syntax API exposes no protected host operations to decorator code.
 future compiler service performs a protected effect, it must define a concrete
 operation boundary and consent behavior before exposing that service.
 
-Observed inputs enter the expansion fingerprint. Generated source returns
-through normal validation.
+Project builds persist validated compile-time events under
+`.zirk/cache/decorators`. Versioned SHA-256 keys include decorator and reachable
+helper source, typed arguments, target metadata, project identity and globals.
+Writes wait until final semantic validation succeeds; cancelled and failed
+expansions do not publish entries. Entries are written to a temporary file and
+renamed into place. Platforms that cannot replace a destination with rename may
+expose a temporary cache miss during replacement, never partial JSON. Corrupt,
+stale, oversized, and wrong-project entries are misses. Cache hits still pass
+through typed builder validation and ordinary semantic checking. Generated
+class fields, contracts, validators, descriptors and static registries return
+through normal semantic validation. Initial cache timings and deterministic
+limits are recorded in the [cache benchmark](../../benchmarks/decorator-cache-2026-10-31.md).
 
 ## Bounded rounds and cycles
 
@@ -98,19 +118,19 @@ a deterministic diagnostic, not an infinite build or stack overflow.
 
 ## Incremental fingerprint
 
-An expansion fingerprint includes the decorator implementation and package
-integrity/version, typed arguments, typed target/public dependencies,
-configuration, effective build grants, observed external inputs, and transitive
-decorator dependencies. Unchanged fingerprints reuse validated output; a changed
-input invalidates the affected expansion and semantic dependents only.
+Each decorator/target/phase slot stores one validated expansion event stream.
+Changing that target, an argument, decorator/helper source, project globals or
+compiler/API version changes its fingerprint. Unrelated slots remain reusable
+when their observable target metadata is unchanged. Decorator execution
+receives no host grants or external observations.
 
 ## Origin mapping and debugging
 
-Each generated span records the source decorator application, generating
-operation, and relevant target. An error primarily points to the user's useful
-source location and adds an expansion trace. Debug information maps wrapped code
-back to source while still allowing an opt-in expansion view for framework
-authors.
+Generated diagnostics keep the location in decorator or generated source and
+attach related locations for the source application and each generated round.
+CLI and LSP preserve the chain; the browser diagnostic contract returns related
+source ranges. Portable IR and native debug locations retain generated source
+spans. Package artifact origin tables remain incomplete.
 
 ## Erasure and runtime descriptors
 

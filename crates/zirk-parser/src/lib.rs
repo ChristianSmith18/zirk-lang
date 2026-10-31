@@ -69,4 +69,8 @@ pub mod codes {
     pub const REMOVED_CONSTRUCT: Code = Code::new("E0318");
     /// A record declaration retained temporarily for migration and fixtures.
     pub const LEGACY_RECORD: Code = Code::new("E0319");
+    /// A decorator is attached to a declaration kind that is not a supported target.
+    pub const INVALID_DECORATOR_TARGET: Code = Code::new("E0320");
+    /// A decorator declaration or application has malformed syntax.
+    pub const MALFORMED_DECORATOR: Code = Code::new("E0321");
 }

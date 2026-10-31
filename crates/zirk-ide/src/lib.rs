@@ -1824,7 +1824,7 @@ mod tests {
         let mut diagnostics = DiagnosticSink::new();
         let tokens = tokenize(source, &mut diagnostics);
         let program = parse(source, &tokens, &mut diagnostics);
-        let checked = check(&sources, &program, &mut diagnostics);
+        let checked = check(&mut sources, &program, &mut diagnostics);
         let query =
             IdeSnapshot::new(1, &sources, &checked.semantic_index).with_checked_program(&checked);
 

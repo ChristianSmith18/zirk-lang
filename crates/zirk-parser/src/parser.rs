@@ -54,6 +54,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     sink: &'a mut DiagnosticSink,
     pos: usize,
+    decorator_syntax_spans: Vec<Span>,
     /// How many expressions and blocks enclose the one being parsed.
     depth: u32,
     /// What is left of a `>>`, `>>=` or `>=` token after [`Self::eat_gt`] has
@@ -75,6 +76,23 @@ struct Parser<'a> {
     range_step_suppressed: u32,
     /// Nonzero while parsing the constraint before a conditional type's `?`.
     conditional_constraint: u32,
+    /// Target bindings are compile-time-only and give phase patterns their
+    /// dedicated syntax only inside decorator target blocks.
+    decorator_scope: Option<DecoratorScope>,
+    decorator_match: Option<DecoratorMatchKind>,
+}
+
+#[derive(Debug, Clone)]
+struct DecoratorScope {
+    binding: String,
+    repeatable: bool,
+    wrapper_allowed: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum DecoratorMatchKind {
+    Transform { repeatable: bool },
+    Wrapper,
 }
 
 impl<'a> Parser<'a> {
@@ -84,11 +102,14 @@ impl<'a> Parser<'a> {
             tokens,
             sink,
             pos: 0,
+            decorator_syntax_spans: Vec::new(),
             depth: 0,
             pending_gt: None,
             block_follows: 0,
             range_step_suppressed: 0,
             conditional_constraint: 0,
+            decorator_scope: None,
+            decorator_match: None,
         }
     }
 
@@ -492,6 +513,7 @@ impl<'a> Parser<'a> {
         let mut classes = Vec::new();
         let mut contracts = Vec::new();
         let mut functions = Vec::new();
+        let mut decorator_declarations = Vec::new();
         let mut type_aliases = Vec::new();
         let mut externs = Vec::new();
         let mut body = Vec::new();
@@ -538,14 +560,64 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            // `share` modifies the declaration that follows it.
+            // Decorator applications form a prefix on the declaration that
+            // follows. Keep the parsed applications until that declaration's
+            // target kind is known.
+            let decorators = if matches!(self.peek(), TokenKind::At) {
+                self.parse_decorator_applications()
+            } else {
+                Vec::new()
+            };
+
+            // `share` follows the same declaration-level visibility rule as
+            // ordinary functions. Its accepted decorator form is
+            // `share [repeatable] fn dec ...`.
             let shared_at = self.check_keyword(Keyword::Share).then(|| {
                 let span = self.peek_span();
                 self.pos += 1;
                 span
             });
 
+            if self.check_keyword(Keyword::Repeatable)
+                && matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Fn))
+                && matches!(self.peek_at(2), TokenKind::Keyword(Keyword::Dec))
+            {
+                if !decorators.is_empty() {
+                    self.invalid_decorator_target(
+                        decorators[0].span,
+                        "decorator declarations cannot themselves be decorated",
+                    );
+                }
+                let start = self.peek_span();
+                self.pos += 1;
+                if let Some(declaration) =
+                    self.parse_decorator_decl(start, true, shared_at.is_some())
+                {
+                    decorator_declarations.push(declaration);
+                }
+                continue;
+            }
+
+            if self.check_keyword(Keyword::Fn)
+                && matches!(self.peek_at(1), TokenKind::Keyword(Keyword::Dec))
+            {
+                if !decorators.is_empty() {
+                    self.invalid_decorator_target(
+                        decorators[0].span,
+                        "decorator declarations cannot themselves be decorated",
+                    );
+                }
+                let start = self.peek_span();
+                if let Some(declaration) =
+                    self.parse_decorator_decl(start, false, shared_at.is_some())
+                {
+                    decorator_declarations.push(declaration);
+                }
+                continue;
+            }
+
             if self.check_keyword(Keyword::Mod) {
+                self.reject_decorators(&decorators, "modules are not decorator targets");
                 if let Some(shared_at) = shared_at
                     && matches!(self.peek_at(2), TokenKind::Keyword(Keyword::From))
                 {
@@ -559,6 +631,10 @@ impl<'a> Parser<'a> {
             }
 
             if self.check_keyword(Keyword::Extern) {
+                self.reject_decorators(
+                    &decorators,
+                    "extern declarations are not decorator targets",
+                );
                 if let Some(e) = self.parse_extern_fn() {
                     externs.push(e);
                 }
@@ -586,6 +662,8 @@ impl<'a> Parser<'a> {
 
             if self.check_keyword(Keyword::Fn) {
                 if let Some(f) = self.parse_fn(shared_at.is_some(), unsafe_at.is_some(), is_const) {
+                    let mut f = f;
+                    f.decorators = decorators;
                     functions.push(f);
                 }
                 continue;
@@ -605,6 +683,7 @@ impl<'a> Parser<'a> {
             }
 
             if self.check_keyword(Keyword::Enum) {
+                self.reject_decorators(&decorators, "enum declarations are not decorator targets");
                 if let Some(e) = self.parse_enum(shared_at.is_some()) {
                     enums.push(e);
                 }
@@ -618,6 +697,7 @@ impl<'a> Parser<'a> {
 
             if self.check_keyword(Keyword::Class) {
                 if let Some(mut c) = self.parse_class(shared_at.is_some(), ClassKind::Class) {
+                    c.decorators = decorators;
                     c.is_final = is_final;
                     classes.push(c);
                 }
@@ -647,7 +727,8 @@ impl<'a> Parser<'a> {
                         Some("keep exactly one of the two modifiers".into()),
                     );
                 }
-                if let Some(c) = self.parse_class(shared_at.is_some(), ClassKind::Abstract) {
+                if let Some(mut c) = self.parse_class(shared_at.is_some(), ClassKind::Abstract) {
+                    c.decorators = decorators;
                     classes.push(c);
                 }
                 continue;
@@ -668,6 +749,10 @@ impl<'a> Parser<'a> {
             }
 
             if self.check_keyword(Keyword::Record) {
+                self.reject_decorators(
+                    &decorators,
+                    "legacy record declarations are not decorator targets",
+                );
                 let start = self.peek_span();
                 self.error(
                     codes::LEGACY_RECORD,
@@ -684,6 +769,7 @@ impl<'a> Parser<'a> {
             }
 
             if self.check_keyword(Keyword::Type) {
+                self.reject_decorators(&decorators, "type aliases are not decorator targets");
                 if let Some(a) = self.parse_type_alias(shared_at.is_some()) {
                     type_aliases.push(a);
                 }
@@ -694,6 +780,10 @@ impl<'a> Parser<'a> {
                 || self.check_keyword(Keyword::Interface)
                 || self.check_keyword(Keyword::Trait)
             {
+                self.reject_decorators(
+                    &decorators,
+                    "contracts and traits are not decorator targets",
+                );
                 if let Some(c) = self.parse_contract(shared_at.is_some()) {
                     contracts.push(c);
                 }
@@ -703,6 +793,11 @@ impl<'a> Parser<'a> {
             if self.report_if_from_another_phase() {
                 continue;
             }
+
+            self.reject_decorators(
+                &decorators,
+                "decorators must precede a supported declaration",
+            );
 
             if let Some(statement) = self.parse_stmt() {
                 if matches!(statement, Stmt::Return(_)) {
@@ -756,10 +851,322 @@ impl<'a> Parser<'a> {
             classes,
             contracts,
             functions,
+            decorator_declarations,
+            decorator_syntax_spans: self.decorator_syntax_spans,
             type_aliases,
             externs,
             body,
             span: start.to(end),
+        }
+    }
+
+    fn reject_decorators(&mut self, decorators: &[DecoratorApplication], reason: &str) {
+        for application in decorators {
+            self.invalid_decorator_target(application.span, reason);
+        }
+    }
+
+    fn invalid_decorator_target(&mut self, span: Span, reason: &str) {
+        self.error(
+            codes::INVALID_DECORATOR_TARGET,
+            span,
+            "decorator application is attached to an unsupported declaration",
+            reason,
+            Some("apply it to a class, class attribute, function, method, or parameter".into()),
+        );
+    }
+
+    /// Parses ordered `@Name` and `@Name(arguments)` prefixes.
+    fn parse_decorator_applications(&mut self) -> Vec<DecoratorApplication> {
+        let mut applications = Vec::new();
+        while matches!(self.peek(), TokenKind::At) {
+            let start = self.peek_span();
+            self.pos += 1;
+            let Some(name) = self.expect_identifier("after `@`") else {
+                self.error(
+                    codes::MALFORMED_DECORATOR,
+                    start,
+                    "expected a decorator name after `@`",
+                    format!("found {}", self.peek().description()),
+                    Some("write `@Name` or `@Name(arguments)`".into()),
+                );
+                continue;
+            };
+            let arguments = if matches!(self.peek(), TokenKind::LParen) {
+                let parsed = self.parse_args();
+                if self.eat(&TokenKind::RParen) {
+                    parsed.unwrap_or_default()
+                } else {
+                    self.error(
+                        codes::MALFORMED_DECORATOR,
+                        start.to(self.peek_span()),
+                        "malformed decorator argument list",
+                        "expected `)` to close the decorator arguments",
+                        Some("close the argument list before the decorated declaration".into()),
+                    );
+                    while !self.at_eof()
+                        && !matches!(
+                            self.peek(),
+                            TokenKind::RParen
+                                | TokenKind::RBrace
+                                | TokenKind::At
+                                | TokenKind::Keyword(
+                                    Keyword::Fn | Keyword::Class | Keyword::Repeatable
+                                )
+                        )
+                    {
+                        self.pos += 1;
+                    }
+                    self.eat(&TokenKind::RParen);
+                    parsed.unwrap_or_default()
+                }
+            } else {
+                Vec::new()
+            };
+            let end = self
+                .tokens
+                .get(self.pos.saturating_sub(1))
+                .map_or(name.span, |token| token.span);
+            applications.push(DecoratorApplication {
+                name,
+                arguments,
+                span: start.to(end),
+            });
+            self.decorator_syntax_spans.push(start.to(end));
+        }
+        applications
+    }
+
+    fn is_contextual_word(&self, word: &str) -> bool {
+        matches!(self.peek(), TokenKind::Identifier(name) if name == word)
+    }
+
+    fn consume_contextual_word(&mut self, word: &str) -> bool {
+        if self.is_contextual_word(word) {
+            self.pos += 1;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn parse_decorator_decl(
+        &mut self,
+        start: Span,
+        repeatable: bool,
+        shared: bool,
+    ) -> Option<DecoratorDecl> {
+        self.eat_keyword(Keyword::Fn);
+        self.eat_keyword(Keyword::Dec);
+        let name = self.expect_identifier("after `fn dec`")?;
+        self.expect(&TokenKind::LParen, "after the decorator name");
+        let parameters = self.parse_params(false, false);
+        self.expect(&TokenKind::RParen, "to close the decorator parameter list");
+
+        let mut dependencies = Vec::new();
+        loop {
+            let (kind, word) = if self.is_contextual_word("requires") {
+                (DecoratorDependencyKind::Requires, "requires")
+            } else if self.is_contextual_word("before") {
+                (DecoratorDependencyKind::Before, "before")
+            } else if self.is_contextual_word("after") {
+                (DecoratorDependencyKind::After, "after")
+            } else {
+                break;
+            };
+            if let Some(dependency) = self.parse_decorator_dependency(kind, word) {
+                dependencies.push(dependency);
+            }
+        }
+
+        self.expect(&TokenKind::LBrace, "before decorator target blocks");
+        let mut targets = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBrace) && !self.at_eof() {
+            let target_start = self.peek_span();
+            let target_name = match self.peek() {
+                TokenKind::Keyword(Keyword::Class) => "class".to_string(),
+                TokenKind::Keyword(Keyword::Construct) => "construct".to_string(),
+                TokenKind::Keyword(Keyword::Enum) => "enum".to_string(),
+                TokenKind::Identifier(name) => name.clone(),
+                _ => {
+                    self.error(
+                        codes::MALFORMED_DECORATOR,
+                        target_start,
+                        "expected a decorator target block",
+                        format!("found {}", self.peek().description()),
+                        Some(
+                            "use `class`, `attribute`, `function`, `method`, or `parameter`".into(),
+                        ),
+                    );
+                    self.synchronize_decorator_target();
+                    continue;
+                }
+            };
+            self.pos += 1;
+            self.expect(&TokenKind::LParen, "after the decorator target kind");
+            let binding = self.expect_identifier("as the decorator target binding");
+            self.expect(&TokenKind::RParen, "to close the decorator target binding");
+            let previous_scope = self.decorator_scope.clone();
+            if let Some(binding) = &binding {
+                self.decorator_scope = Some(DecoratorScope {
+                    binding: binding.name.clone(),
+                    repeatable,
+                    wrapper_allowed: matches!(target_name.as_str(), "function" | "method"),
+                });
+            }
+            let body = self.parse_block();
+            self.decorator_scope = previous_scope;
+            let Some(body) = body else {
+                self.synchronize_decorator_target();
+                continue;
+            };
+            let end = self
+                .tokens
+                .get(self.pos.saturating_sub(1))
+                .map_or(body.span, |token| token.span);
+            let kind = match target_name.as_str() {
+                "class" => Some(DecoratorTargetKind::Class),
+                "attribute" => Some(DecoratorTargetKind::Attribute),
+                "function" => Some(DecoratorTargetKind::Function),
+                "method" => Some(DecoratorTargetKind::Method),
+                "parameter" => Some(DecoratorTargetKind::Parameter),
+                _ => None,
+            };
+            if let Some(kind) = kind {
+                if let Some(binding) = binding {
+                    targets.push(DecoratorTargetBlock {
+                        kind,
+                        binding,
+                        body,
+                        span: target_start.to(end),
+                    });
+                }
+            } else {
+                self.invalid_decorator_target(
+                    target_start.to(end),
+                    &format!("`{target_name}` is not one of the five supported decorator targets"),
+                );
+            }
+        }
+        let end = self.peek_span();
+        self.expect(&TokenKind::RBrace, "to close the decorator declaration");
+        let full_end = self
+            .tokens
+            .get(self.pos.saturating_sub(1))
+            .map_or(end, |token| token.span);
+        self.decorator_syntax_spans.push(start.to(full_end));
+        Some(DecoratorDecl {
+            name,
+            parameters,
+            shared,
+            repeatable,
+            dependencies,
+            targets,
+            span: start.to(full_end),
+        })
+    }
+
+    fn parse_decorator_dependency(
+        &mut self,
+        kind: DecoratorDependencyKind,
+        keyword: &str,
+    ) -> Option<DecoratorDependency> {
+        let start = self.peek_span();
+        self.consume_contextual_word(keyword);
+        if !self.consume_contextual_word("decorators") {
+            self.error(
+                codes::MALFORMED_DECORATOR,
+                self.peek_span(),
+                "expected `decorators` in a dependency clause",
+                format!("`{keyword}` must be followed by `decorators [Name, ...]`"),
+                None,
+            );
+        }
+        if !self.eat(&TokenKind::LBracket) {
+            self.error(
+                codes::MALFORMED_DECORATOR,
+                self.peek_span(),
+                "expected `[` before decorator dependency names",
+                "dependency names must use the form `decorators [Name, ...]`",
+                None,
+            );
+            while !self.at_eof()
+                && !matches!(
+                    self.peek(),
+                    TokenKind::LBracket | TokenKind::LBrace | TokenKind::RBrace
+                )
+            {
+                self.pos += 1;
+            }
+            if !self.eat(&TokenKind::LBracket) {
+                return None;
+            }
+        }
+        let mut names = Vec::new();
+        while !matches!(self.peek(), TokenKind::RBracket | TokenKind::Eof) {
+            if let Some(name) = self.expect_identifier("as a dependency decorator name") {
+                names.push(name);
+            } else {
+                self.error(
+                    codes::MALFORMED_DECORATOR,
+                    self.peek_span(),
+                    "expected a decorator name in the dependency list",
+                    format!("found {}", self.peek().description()),
+                    None,
+                );
+                while !matches!(
+                    self.peek(),
+                    TokenKind::Comma | TokenKind::RBracket | TokenKind::Eof
+                ) {
+                    self.pos += 1;
+                }
+            }
+            if !self.eat(&TokenKind::Comma) {
+                break;
+            }
+        }
+        let close = self.peek_span();
+        let has_close = self.eat(&TokenKind::RBracket);
+        if !has_close {
+            self.error(
+                codes::MALFORMED_DECORATOR,
+                start.to(close),
+                "unclosed decorator dependency list",
+                "expected `]` before the decorator body",
+                None,
+            );
+        }
+        let end = if has_close {
+            self.tokens
+                .get(self.pos.saturating_sub(1))
+                .map_or(close, |token| token.span)
+        } else {
+            close
+        };
+        if names.is_empty() {
+            self.error(
+                codes::MALFORMED_DECORATOR,
+                start.to(end),
+                "decorator dependency list cannot be empty",
+                "at least one decorator name is required",
+                None,
+            );
+        }
+        Some(DecoratorDependency {
+            kind,
+            names,
+            span: start.to(end),
+        })
+    }
+
+    fn synchronize_decorator_target(&mut self) {
+        while !self.at_eof() && !matches!(self.peek(), TokenKind::RBrace) {
+            if matches!(self.peek_at(1), TokenKind::LParen)
+                && matches!(self.peek(), TokenKind::Identifier(_))
+            {
+                return;
+            }
+            self.pos += 1;
         }
     }
 
@@ -798,6 +1205,8 @@ impl<'a> Parser<'a> {
         let eof_span = Span::empty_in(start.file, end.start);
         body_tokens.push(Token::new(TokenKind::Eof, eof_span));
         let body = Parser::new(self.source, &body_tokens, self.sink).parse_program();
+        self.decorator_syntax_spans
+            .extend(body.decorator_syntax_spans.iter().copied());
         Some(ModuleDecl {
             name,
             shared,
@@ -1044,6 +1453,7 @@ impl<'a> Parser<'a> {
 
         Some(ClassDecl {
             name,
+            decorators: Vec::new(),
             kind,
             type_params,
             implements,
@@ -1101,7 +1511,14 @@ impl<'a> Parser<'a> {
         let mut properties = Vec::new();
         let mut methods = Vec::new();
         while !matches!(self.peek(), TokenKind::RBrace) && !self.at_eof() {
-            let member_start = self.peek_span();
+            let decorators = if matches!(self.peek(), TokenKind::At) {
+                self.parse_decorator_applications()
+            } else {
+                Vec::new()
+            };
+            let member_start = decorators
+                .first()
+                .map_or_else(|| self.peek_span(), |application| application.span);
             let visibility = self.parse_visibility();
             let is_static = self.eat_keyword(Keyword::Static);
 
@@ -1118,6 +1535,10 @@ impl<'a> Parser<'a> {
                     Some(TokenKind::Colon)
                 ));
             if is_property {
+                self.reject_decorators(
+                    &decorators,
+                    "contract properties are signatures, not stored class attributes",
+                );
                 if is_static {
                     let span = self.peek_span();
                     self.error(
@@ -1175,7 +1596,7 @@ impl<'a> Parser<'a> {
                 continue;
             }
 
-            let Some(method) = self.parse_contract_method(
+            let Some(mut method) = self.parse_contract_method(
                 kind,
                 visibility.unwrap_or(Visibility::Public),
                 is_static,
@@ -1184,6 +1605,7 @@ impl<'a> Parser<'a> {
                 self.synchronize_member();
                 continue;
             };
+            method.decorators = decorators;
             methods.push(method);
         }
 
@@ -1275,6 +1697,7 @@ impl<'a> Parser<'a> {
 
         Some(MethodDecl {
             name,
+            decorators: Vec::new(),
             type_params,
             is_override: false,
             is_final: false,
@@ -1299,9 +1722,18 @@ impl<'a> Parser<'a> {
         let allow_abstract = enclosing == ClassKind::Abstract;
         let start = self.peek_span();
 
-        // `#`-markers: `#override` is the only one the language defines.
+        let mut decorators = Vec::new();
         let mut is_override = false;
-        while matches!(self.peek(), TokenKind::Hash) {
+        loop {
+            if matches!(self.peek(), TokenKind::At) {
+                decorators.extend(self.parse_decorator_applications());
+                continue;
+            }
+            // `#` markers and `@` applications occupy separate tokens and
+            // remain separately represented even when both precede a method.
+            if !matches!(self.peek(), TokenKind::Hash) {
+                break;
+            }
             let hash_span = self.peek_span();
             self.pos += 1;
             if self.eat_keyword(Keyword::Override) {
@@ -1394,6 +1826,10 @@ impl<'a> Parser<'a> {
         }
 
         if self.check_keyword(Keyword::Construct) {
+            self.reject_decorators(
+                &decorators,
+                "constructors are not decorator targets; decorate their parameters instead",
+            );
             if is_override {
                 self.error(
                     codes::UNEXPECTED_TOKEN,
@@ -1444,6 +1880,7 @@ impl<'a> Parser<'a> {
                 ClassKind::Class
             };
             return self.parse_class(false, kind).map(|mut c| {
+                c.decorators = decorators;
                 c.is_final = is_final;
                 c.is_inner = is_inner;
                 ClassMember::Class(c)
@@ -1497,7 +1934,10 @@ impl<'a> Parser<'a> {
                     is_static,
                     start,
                 )
-                .map(ClassMember::Method);
+                .map(|mut method| {
+                    method.decorators = decorators;
+                    ClassMember::Method(method)
+                });
         }
 
         if is_override {
@@ -1520,7 +1960,10 @@ impl<'a> Parser<'a> {
         }
 
         self.parse_field(visibility, is_static, start)
-            .map(ClassMember::Field)
+            .map(|mut field| {
+                field.decorators = decorators;
+                ClassMember::Field(field)
+            })
     }
 
     /// `public`, `private` or `protected`, if one is written.
@@ -1589,6 +2032,7 @@ impl<'a> Parser<'a> {
 
         Some(FieldDecl {
             name,
+            decorators: Vec::new(),
             ty,
             visibility: visibility.unwrap_or(Visibility::Public),
             mutability: mutability.unwrap_or(Mutability::Mutable),
@@ -1605,11 +2049,13 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "after `construct`");
         let params = self.parse_params(true, false);
         self.expect(&TokenKind::RParen, "to close the parameter list");
+        let throws = self.parse_throws_clause();
         let body = self.parse_block()?;
         let span = start.to(body.span);
 
         Some(ConstructDecl {
             params,
+            throws,
             body,
             visibility,
             span,
@@ -1662,6 +2108,7 @@ impl<'a> Parser<'a> {
 
         Some(MethodDecl {
             name,
+            decorators: Vec::new(),
             type_params,
             is_override,
             is_final,
@@ -1843,6 +2290,7 @@ impl<'a> Parser<'a> {
 
         Some(FnDecl {
             name,
+            decorators: Vec::new(),
             type_params,
             params,
             return_type,
@@ -1980,7 +2428,14 @@ impl<'a> Parser<'a> {
         let mut variadic_at: Option<Span> = None;
 
         while !matches!(self.peek(), TokenKind::RParen) && !self.at_eof() {
-            let start = self.peek_span();
+            let decorators = if matches!(self.peek(), TokenKind::At) {
+                self.parse_decorator_applications()
+            } else {
+                Vec::new()
+            };
+            let start = decorators
+                .first()
+                .map_or_else(|| self.peek_span(), |application| application.span);
 
             // A variadic that is not last would make the remaining parameters
             // unreachable by position.
@@ -2072,6 +2527,7 @@ impl<'a> Parser<'a> {
 
             params.push(Param {
                 name,
+                decorators,
                 ty,
                 promoted: promoted.then_some(PromotedParam {
                     visibility: visibility.unwrap_or(Visibility::Public),
@@ -4207,6 +4663,38 @@ impl<'a> Parser<'a> {
         self.block_follows -= 1;
         let first_expr = first_expr?;
 
+        let phase_match = self.decorator_scope.clone().and_then(|scope| {
+            let Expr::Field(field) = &first_expr else {
+                return None;
+            };
+            let Expr::Path(receiver) = field.object.as_ref() else {
+                return None;
+            };
+            if receiver.name != scope.binding || field.safe {
+                return None;
+            }
+            match field.name.name.as_str() {
+                "transform" => Some(DecoratorMatchKind::Transform {
+                    repeatable: scope.repeatable,
+                }),
+                "wrap" => {
+                    if !scope.wrapper_allowed {
+                        self.error(
+                            codes::MALFORMED_DECORATOR,
+                            field.span,
+                            "`target.wrap` is available only for function and method targets",
+                            "classes, attributes, and parameters are not executable callables",
+                            None,
+                        );
+                    }
+                    Some(DecoratorMatchKind::Wrapper)
+                }
+                _ => None,
+            }
+        });
+        let previous_decorator_match = self.decorator_match;
+        self.decorator_match = phase_match;
+
         // `match scrutinee with binding { ... }` (roadmap Phase 4c) scopes a
         // `Resource<E>`: `binding` names whichever arm's pattern acquires
         // one, closed automatically on every exit from that arm.
@@ -4242,9 +4730,11 @@ impl<'a> Parser<'a> {
                     "a match with no arms could never produce a result",
                     Some("add an arm, or `_ => { }` to ignore every case".into()),
                 );
+                self.decorator_match = previous_decorator_match;
                 return None;
             }
 
+            self.decorator_match = previous_decorator_match;
             return Some(Expr::Match(MatchExpr {
                 scrutinee: Box::new(first_expr),
                 with_binding: None,
@@ -4292,9 +4782,11 @@ impl<'a> Parser<'a> {
                     "a match with no arms could never produce a result",
                     Some("add an arm, or `_ => { }` to ignore every case".into()),
                 );
+                self.decorator_match = previous_decorator_match;
                 return None;
             }
 
+            self.decorator_match = previous_decorator_match;
             return Some(Expr::Match(MatchExpr {
                 scrutinee: Box::new(first_expr),
                 with_binding: Some(first_binding),
@@ -4306,6 +4798,7 @@ impl<'a> Parser<'a> {
             }));
         }
 
+        self.decorator_match = previous_decorator_match;
         let mut acquisitions = vec![MatchAcquisition {
             expr: Box::new(first_expr),
             binding: first_binding,
@@ -4572,6 +5065,9 @@ impl<'a> Parser<'a> {
                 }))
             }
             TokenKind::Identifier(name) => {
+                if let Some(pattern) = self.parse_decorator_phase_pattern(&name, span) {
+                    return Some(pattern);
+                }
                 if self
                     .tokens
                     .get(self.pos + 1)
@@ -4665,6 +5161,88 @@ impl<'a> Parser<'a> {
                 None
             }
         }
+    }
+
+    /// Parses the compiler-provided phase and wrapper variants. The synthetic
+    /// enum identities are represented with ordinary variant patterns so the
+    /// formatter and downstream AST consumers retain exact payload patterns,
+    /// including `_`, without making these values available in runtime code.
+    fn parse_decorator_phase_pattern(&mut self, name: &str, start: Span) -> Option<Pattern> {
+        let context = self.decorator_match?;
+        let family = match name {
+            "Inspect" | "Augment" | "Wrap" => Some(("DecoratorTransform", true)),
+            "Before" | "After" | "Catch" | "Around" => Some(("DecoratorWrapper", false)),
+            _ => None,
+        }?;
+        if !matches!(self.peek_at(1), TokenKind::LParen) {
+            return None;
+        }
+
+        let valid_family = matches!(
+            (context, family.1),
+            (DecoratorMatchKind::Transform { .. }, true) | (DecoratorMatchKind::Wrapper, false)
+        );
+        if !valid_family {
+            self.error(
+                codes::MALFORMED_DECORATOR,
+                start,
+                format!("`{name}` is not a variant of this decorator phase"),
+                "transform phases use Inspect/Augment/Wrap and wrapper phases use Before/After/Catch/Around",
+                None,
+            );
+        }
+
+        self.pos += 1;
+        self.expect(&TokenKind::LParen, "after the decorator phase variant");
+        let mut bindings = Vec::new();
+        if !matches!(self.peek(), TokenKind::RParen) {
+            loop {
+                let Some(pattern) = self.parse_pattern() else {
+                    break;
+                };
+                bindings.push(pattern);
+                if !self.eat(&TokenKind::Comma) {
+                    break;
+                }
+            }
+        }
+        let end = self.peek_span();
+        self.expect(&TokenKind::RParen, "to close the decorator phase payload");
+        let arity_valid = match (context, name) {
+            (DecoratorMatchKind::Transform { repeatable }, "Inspect" | "Augment" | "Wrap") => {
+                bindings.len() == 1 + usize::from(repeatable)
+            }
+            (DecoratorMatchKind::Wrapper, "Before") => bindings.is_empty(),
+            (DecoratorMatchKind::Wrapper, "After") => bindings.len() <= 2,
+            (DecoratorMatchKind::Wrapper, "Catch" | "Around") => bindings.len() == 1,
+            _ => true,
+        };
+        if !arity_valid {
+            self.error(
+                codes::MALFORMED_DECORATOR,
+                start.to(end),
+                format!("`{name}` has the wrong decorator phase payload arity"),
+                match context {
+                    DecoratorMatchKind::Transform { repeatable: true } => {
+                        "repeatable phase variants bind the phase value and `applications`"
+                    }
+                    DecoratorMatchKind::Transform { repeatable: false } => {
+                        "non-repeatable phase variants bind exactly one phase value"
+                    }
+                    DecoratorMatchKind::Wrapper => {
+                        "Before() has no payload, After accepts zero to two, and Catch/Around accept one"
+                    }
+                },
+                None,
+            );
+        }
+        let enum_name = Ident::new(family.0, start);
+        Some(Pattern::Variant(VariantPattern {
+            enum_name,
+            variant: Ident::new(name, start),
+            bindings,
+            span: start.to(end),
+        }))
     }
 
     /// `cond ? a : b`, which binds looser than everything else here.
@@ -5581,7 +6159,11 @@ impl<'a> Parser<'a> {
                     // `parallel-cpu-regions`), the adapter that runs one
                     // pipeline chain across cores.
                     let name = if let TokenKind::Keyword(
-                        Keyword::From | Keyword::Type | Keyword::Parallel | Keyword::With,
+                        Keyword::From
+                        | Keyword::Implements
+                        | Keyword::Type
+                        | Keyword::Parallel
+                        | Keyword::With,
                     ) = self.peek()
                     {
                         let span = self.peek_span();

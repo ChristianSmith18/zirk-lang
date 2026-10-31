@@ -1,0 +1,24 @@
+[package]
+name = "zirk-decorators"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[dependencies]
+zirk-ast.workspace = true
+zirk-diagnostics.workspace = true
+zirk-sema.workspace = true
+zirk-ir = { path = "../zirk-ir", default-features = false }
+zirk-interpreter = { path = "../zirk-interpreter", default-features = false }
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+
+[dev-dependencies]
+zirk-lexer.workspace = true
+zirk-parser.workspace = true
+
+[[bench]]
+name = "decorator_cache"
+harness = false

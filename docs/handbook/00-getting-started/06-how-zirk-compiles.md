@@ -16,9 +16,18 @@ These stages power `zirk check`, formatting, linting, and language-server featur
 
 ## Validated metaprogramming
 
-Decorators and tools use a public, immutable, versioned Syntax API rather than mutating compiler internals. Generated transformations return to parsing, resolution, typing, and validation. Diagnostics retain a relationship between original and generated source.
+Decorator execution currently receives compiler-owned immutable target metadata
+and runs in a bounded pure interpreter. Its typed builder subset generates
+class fields, contracts, descriptors, static registries, and the documented
+String/Int32 validation rules; generated output returns to ordinary
+resolution, typing, and validation. Project builds reuse validated expansion
+events, and CLI, LSP, and browser errors expose application origins. A general
+public, versioned Syntax API and complete package provenance remain planned.
 
-Compile-time decorator code uses the validated Syntax API and receives no unrestricted filesystem, network, or process access. `.zkinit` has one `requires` list and no separate build-time permission phase. Runtime consent is checked later at each concrete protected operation.
+Compile-time decorators have no host permissions: filesystem, network,
+process, clock, randomness, FFI, unsafe, and concurrency operations fail
+closed. `.zkinit` has one `requires` list and does not grant build-time effects;
+runtime consent is checked later at each concrete protected operation.
 
 ## Portable typed IR
 

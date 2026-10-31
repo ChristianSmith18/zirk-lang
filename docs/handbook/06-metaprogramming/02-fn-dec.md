@@ -3,12 +3,22 @@
 A non-repeatable decorator begins with `fn dec`:
 
 ```zirk
+class RouteDescriptor {
+    construct(public path: String) { }
+}
+
 fn dec Route(path: String) {
     class(target) {
         match target.transform {
-            Inspect(context) => { validate_path(path); }
-            Augment(builder) => { builder.register_route(path); }
-            _ => {}
+            Inspect(context) => {
+                if path == "" {
+                    target.error("route path cannot be empty");
+                }
+            }
+            Augment(builder) => {
+                builder.add_registry_entry("routes", RouteDescriptor(path));
+            }
+            _ => { }
         }
     }
 }
@@ -19,19 +29,30 @@ External parameters type-check each use. Target blocks introduce `target`; compi
 `repeatable fn dec` groups contiguous applications once:
 
 ```zirk
+class MiddlewareDescriptor {
+    construct(public name: String) { }
+}
+
 repeatable fn dec Middleware(name: String) {
-    function(target) {
+    class(target) {
         match target.transform {
-            Inspect(context, applications) => {
+            Augment(builder, applications) => {
                 for application in applications {
-                    validate_name(application.arguments.name);
+                    builder.add_registry_entry(
+                        "middlewares",
+                        MiddlewareDescriptor(application.arguments.name),
+                    );
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
 ```
+
+`MiddlewareDescriptor` is a declared field-only record, just like
+`RouteDescriptor` above; its constructor may initialize fields only by direct
+`this.field = parameter` assignments.
 
 `applications` is explicit, immutable, typed, and source-ordered. The `for` introduces `application`; concrete configuration is read through `application.arguments`. The decorator decides duplicate and cardinality policy. Separated applications are invalid.
 

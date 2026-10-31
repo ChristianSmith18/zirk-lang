@@ -2,6 +2,21 @@
 
 Decorators inspect declarations and generate or wrap validated syntax during compilation. Their public contract publishes configuration parameters, supported targets, ordering dependencies, generated API, inferred effects, diagnostics, and build-permission requirements.
 
+> **Current implementation:** inspection works for class, attribute, function,
+> method, and parameter targets. Class augmentation currently supports public
+> fields, compatible contracts, and named static typed descriptors. Function
+> and concrete-method wrappers support `Before`, `After`, `Around`, and
+> one-shot result replacement. Typed `Catch` handles declared `throws` types
+> and keeps rethrown variants visible. Class decorators can aggregate detached
+> entries into a typed static list. String attributes can require non-empty
+> values; Int32 parameters can require a minimum. Explicit generated
+> applications run in bounded later rounds, and project builds cache validated
+> expansion events. Diagnostics carry origins through CLI, LSP, and browser
+> responses. Native/browser output, diagnostic, and generated public-symbol
+> parity is covered for all five targets and supported wrapper forms. Generic
+> and variadic `Around`, repeatable runtime wrappers, and complete `.zpkg`
+> package provenance remain incomplete.
+
 ```zirk
 @Authorized(Role.Admin)
 @Cached(5.minutes)

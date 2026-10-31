@@ -53,6 +53,8 @@ pub(crate) enum Style {
     Error,
     /// `warning[W0001]` and its message.
     Warning,
+    /// `note[N0001]` and its message.
+    Note,
     /// The `file:line:column` line.
     Location,
     /// The `|` gutter and the line numbers.
@@ -79,6 +81,8 @@ impl Style {
             Style::Error => "\x1b[1;38;5;167m",
             // Warm amber, clearly distinct from the error red.
             Style::Warning => "\x1b[1;38;5;179m",
+            // Cool blue, visually secondary to warnings and errors.
+            Style::Note => "\x1b[38;5;109m",
             // Grey: the location matters, but it is not what is read first.
             Style::Location => "\x1b[38;5;245m",
             Style::Gutter => "\x1b[38;5;245m",
@@ -118,6 +122,7 @@ mod tests {
         for style in [
             Style::Error,
             Style::Warning,
+            Style::Note,
             Style::Location,
             Style::Gutter,
             Style::Marked,
@@ -138,7 +143,13 @@ mod tests {
     fn the_roles_that_must_differ_do_differ() {
         // Cause and help answer different questions, and the error must not be
         // confused with either.
-        let distinct = [Style::Error, Style::Cause, Style::Help, Style::Warning];
+        let distinct = [
+            Style::Error,
+            Style::Cause,
+            Style::Help,
+            Style::Warning,
+            Style::Note,
+        ];
         for (i, a) in distinct.iter().enumerate() {
             for b in &distinct[i + 1..] {
                 assert_ne!(a.prefix(), b.prefix(), "{a:?} and {b:?} share a colour");

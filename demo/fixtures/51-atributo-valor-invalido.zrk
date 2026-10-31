@@ -1,0 +1,29 @@
+import { stdout } from std.io;
+
+fn dec NonEmptyAttribute() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_nonempty(); }
+            _ => {}
+        }
+    }
+}
+
+class Profile {
+    @NonEmptyAttribute
+    name: String;
+
+    construct(name: String) {
+        this.name = name;
+    }
+}
+
+fn main(): Void {
+    try {
+        _ = Profile("");
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

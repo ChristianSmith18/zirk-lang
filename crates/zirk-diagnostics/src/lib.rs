@@ -74,6 +74,7 @@ impl std::fmt::Display for Phase {
 pub enum Severity {
     Error,
     Warning,
+    Note,
 }
 
 impl Severity {
@@ -82,6 +83,7 @@ impl Severity {
         match self {
             Severity::Error => "error",
             Severity::Warning => "warning",
+            Severity::Note => "note",
         }
     }
 }
@@ -144,6 +146,15 @@ pub struct Snippet {
     pub label: Option<String>,
 }
 
+/// A secondary source location that explains how the primary diagnostic was
+/// produced, such as the decorator application responsible for generated code.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RelatedLocation {
+    pub message: String,
+    pub location: Location,
+    pub snippet: Option<Snippet>,
+}
+
 impl Snippet {
     pub fn new(line_text: impl Into<String>, width: u32) -> Self {
         Self {
@@ -173,6 +184,8 @@ pub struct Diagnostic {
     /// Concrete fix. Omitted when there is no clear fix: generic help with no
     /// actionable value is worse than none.
     pub help: Option<String>,
+    /// Additional source locations that provide diagnostic provenance.
+    pub related: Vec<RelatedLocation>,
 }
 
 impl Diagnostic {
@@ -184,6 +197,10 @@ impl Diagnostic {
         Self::new(Severity::Warning, code, message)
     }
 
+    pub fn note(code: Code, message: impl Into<String>) -> Self {
+        Self::new(Severity::Note, code, message)
+    }
+
     pub fn new(severity: Severity, code: Code, message: impl Into<String>) -> Self {
         Self {
             severity,
@@ -193,6 +210,7 @@ impl Diagnostic {
             snippet: None,
             cause: None,
             help: None,
+            related: Vec::new(),
         }
     }
 
@@ -213,6 +231,20 @@ impl Diagnostic {
 
     pub fn with_help(mut self, help: impl Into<String>) -> Self {
         self.help = Some(help.into());
+        self
+    }
+
+    pub fn with_related(
+        mut self,
+        message: impl Into<String>,
+        location: Location,
+        snippet: Option<Snippet>,
+    ) -> Self {
+        self.related.push(RelatedLocation {
+            message: message.into(),
+            location,
+            snippet,
+        });
         self
     }
 
@@ -323,6 +355,14 @@ impl DiagnosticSink {
         &self.diagnostics
     }
 
+    /// Enriches already emitted diagnostics after a later compiler phase has
+    /// resolved their source provenance.
+    pub fn update_diagnostics(&mut self, mut update: impl FnMut(&mut Diagnostic)) {
+        for diagnostic in &mut self.diagnostics {
+            update(diagnostic);
+        }
+    }
+
     /// If there is at least one error, compilation cannot continue.
     pub fn has_errors(&self) -> bool {
         self.diagnostics
@@ -376,6 +416,18 @@ mod tests {
 
         assert_eq!(sink.diagnostics()[0].severity, Severity::Warning);
         assert!(!sink.has_errors());
+    }
+
+    #[test]
+    fn a_note_is_renderable_but_never_stops_compilation() {
+        let mut sink = DiagnosticSink::new();
+        sink.emit(Diagnostic::note(Code::new("N0001"), "context only"));
+        assert!(!sink.has_errors());
+        assert_eq!(sink.diagnostics()[0].severity, Severity::Note);
+        assert_eq!(
+            sink.render(RenderStyle::Human).lines().next(),
+            Some("note[N0001]: context only")
+        );
     }
 
     #[test]

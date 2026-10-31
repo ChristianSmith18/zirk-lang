@@ -1056,6 +1056,13 @@ pub struct CheckedProgram {
     /// are valid only for this checked snapshot.
     pub semantic_index: SemanticIndex,
     pub functions: HashMap<String, Signature>,
+    /// Compile-time declarations resolved independently from runtime functions.
+    pub decorator_declarations: Vec<crate::decorators::CheckedDecoratorDeclaration>,
+    /// Target-bound applications with argument types checked against their
+    /// decorator parameter schemas.
+    pub decorator_applications: Vec<crate::decorators::ResolvedDecoratorApplication>,
+    /// Source-ordered contiguous repeatable applications by decorated target.
+    pub decorator_application_groups: Vec<crate::decorators::DecoratorApplicationGroup>,
     /// Application globals from `.zkinit`, resolved against the complete
     /// project's declarations before any function body is type-checked.
     pub project_globals: HashMap<String, ProjectGlobalInfo>,
@@ -1169,6 +1176,12 @@ pub struct CheckedProgram {
     /// User-class static receivers, including transparent type aliases,
     /// resolved to their concrete class declaration for IR lowering.
     pub static_class_accesses: HashMap<Span, u32>,
+    /// Member reads provisionally accepted only while a decorator expansion
+    /// pass is checking code that will be rechecked after generated members
+    /// are materialized. Lowering uses an open-object lookup for these reads
+    /// so compile-time helper bodies can be lowered without inventing a class
+    /// layout entry that does not exist yet.
+    pub decorator_provisional_member_accesses: std::collections::HashSet<Span>,
     /// Static calls made through a constrained type parameter. Monomorphized
     /// lowering substitutes this parameter with its concrete type before
     /// selecting the class method or scalar parser implementation.
@@ -2075,7 +2088,47 @@ pub fn check(
     program: &Program,
     sink: &mut DiagnosticSink,
 ) -> CheckedProgram {
-    Checker::new(sources, sink).run(program)
+    Checker::new(sources, sink).run(program, false)
+}
+
+/// Checks source while a compile-time decorator coordinator is resolving its
+/// declarations and applications. Runtime frontends must still erase or
+/// expand all syntax before returning a checked runtime program.
+pub fn check_for_decorator_expansion(
+    sources: &mut SourceMap,
+    program: &Program,
+    sink: &mut DiagnosticSink,
+) -> CheckedProgram {
+    Checker::new(sources, sink).run(program, true)
+}
+
+/// Decorator-resolution variant of [`check_with_globals`].
+pub fn check_for_decorator_expansion_with_globals(
+    sources: &mut SourceMap,
+    program: &Program,
+    globals: &[ProjectGlobalSpec],
+    sink: &mut DiagnosticSink,
+) -> CheckedProgram {
+    Checker::with_project_globals(sources, sink, globals).run(program, true)
+}
+
+/// Cancellable project-aware decorator-resolution pass for editor snapshots.
+/// A cancelled pass returns no partial checked program.
+pub fn check_for_decorator_expansion_with_globals_cancellable(
+    sources: &mut SourceMap,
+    program: &Program,
+    globals: &[ProjectGlobalSpec],
+    cancellation: Arc<AtomicBool>,
+    sink: &mut DiagnosticSink,
+) -> Option<CheckedProgram> {
+    let checked = Checker::with_project_globals_and_cancellation(
+        sources,
+        sink,
+        globals,
+        cancellation.clone(),
+    )
+    .run(program, true);
+    (!cancellation.load(AtomicOrdering::Relaxed)).then_some(checked)
 }
 
 /// Checks a project source graph with the application globals declared by its
@@ -2086,7 +2139,7 @@ pub fn check_with_globals(
     globals: &[ProjectGlobalSpec],
     sink: &mut DiagnosticSink,
 ) -> CheckedProgram {
-    Checker::with_project_globals(sources, sink, globals).run(program)
+    Checker::with_project_globals(sources, sink, globals).run(program, false)
 }
 
 /// Checks a project while allowing an editor to stop obsolete type work.
@@ -2106,7 +2159,7 @@ pub fn check_with_globals_cancellable(
         globals,
         cancellation.clone(),
     )
-    .run(program);
+    .run(program, false);
     (!cancellation.load(AtomicOrdering::Relaxed)).then_some(checked)
 }
 
@@ -2420,6 +2473,9 @@ struct Checker<'a> {
     pattern_binding_spans: HashSet<Span>,
     pattern_singletons: HashMap<Span, u32>,
     functions: HashMap<String, Signature>,
+    decorator_declarations: Vec<crate::decorators::CheckedDecoratorDeclaration>,
+    decorator_applications: Vec<crate::decorators::ResolvedDecoratorApplication>,
+    decorator_application_groups: Vec<crate::decorators::DecoratorApplicationGroup>,
     const_functions: HashMap<String, crate::const_eval::ConstFunction>,
     relation_memo: RefCell<HashMap<(Type, Type), bool>>,
     conditional_memo: RefCell<HashMap<(Type, String, bool), Type>>,
@@ -2447,6 +2503,13 @@ struct Checker<'a> {
     thread_run_calls: HashSet<Span>,
     enums: Vec<EnumType>,
     classes: Vec<ClassType>,
+    /// In the decorator-resolution pass, an application on a class may add
+    /// members that are unavailable until its typed builder executes. Reads
+    /// of absent members on these provisional classes use Dynamic only for
+    /// this pass; the coordinator always rechecks the complete program after
+    /// augmentation, where missing or invalid members remain errors.
+    decorator_expansion_mode: bool,
+    decorated_class_ids: HashSet<u32>,
     contracts: Vec<ContractType>,
     invalid_json_codec_implementations: HashSet<Span>,
     generated_source_owners: HashMap<zirk_diagnostics::FileId, zirk_diagnostics::FileId>,
@@ -2471,6 +2534,7 @@ struct Checker<'a> {
     variant_accesses: std::collections::HashSet<Span>,
     scalar_static_accesses: std::collections::HashSet<Span>,
     static_class_accesses: HashMap<Span, u32>,
+    decorator_provisional_member_accesses: std::collections::HashSet<Span>,
     static_type_param_accesses: HashMap<Span, u32>,
     /// See [`CheckedProgram::enum_static_accesses`].
     enum_static_accesses: std::collections::HashSet<Span>,
@@ -2846,6 +2910,445 @@ struct Checker<'a> {
     binding_inferred: bool,
 }
 
+#[derive(Debug, Clone)]
+struct DecoratorTargetOccurrence {
+    kind: DecoratorTargetKind,
+    name: String,
+    span: Span,
+    applications: Vec<DecoratorApplication>,
+}
+
+fn push_decorator_target(
+    targets: &mut Vec<DecoratorTargetOccurrence>,
+    kind: DecoratorTargetKind,
+    name: String,
+    span: Span,
+    applications: &[DecoratorApplication],
+) {
+    if applications.is_empty() {
+        return;
+    }
+    if let Some(existing) = targets
+        .iter_mut()
+        .find(|existing| existing.kind == kind && existing.span == span)
+    {
+        for application in applications {
+            if !existing
+                .applications
+                .iter()
+                .any(|seen| seen.span == application.span)
+            {
+                existing.applications.push(application.clone());
+            }
+        }
+        existing
+            .applications
+            .sort_by_key(|application| application.span.start);
+    } else {
+        targets.push(DecoratorTargetOccurrence {
+            kind,
+            name,
+            span,
+            applications: applications.to_vec(),
+        });
+    }
+}
+
+fn collect_class_decorator_targets(
+    class: &ClassDecl,
+    targets: &mut Vec<DecoratorTargetOccurrence>,
+) {
+    push_decorator_target(
+        targets,
+        DecoratorTargetKind::Class,
+        class.name.name.clone(),
+        class.span,
+        &class.decorators,
+    );
+    for field in &class.fields {
+        push_decorator_target(
+            targets,
+            DecoratorTargetKind::Attribute,
+            field.name.name.clone(),
+            field.span,
+            &field.decorators,
+        );
+    }
+    for constructor in &class.constructors {
+        for parameter in &constructor.params {
+            push_decorator_target(
+                targets,
+                DecoratorTargetKind::Parameter,
+                parameter.name.name.clone(),
+                parameter.span,
+                &parameter.decorators,
+            );
+        }
+    }
+    for method in &class.methods {
+        push_decorator_target(
+            targets,
+            DecoratorTargetKind::Method,
+            method.name.name.clone(),
+            method.span,
+            &method.decorators,
+        );
+        for parameter in &method.params {
+            push_decorator_target(
+                targets,
+                DecoratorTargetKind::Parameter,
+                parameter.name.name.clone(),
+                parameter.span,
+                &parameter.decorators,
+            );
+        }
+    }
+    for nested in &class.nested {
+        collect_class_decorator_targets(nested, targets);
+    }
+}
+
+/// Lambda parameter decorators are targets just like declaration parameters.
+/// They are discovered after the ordinary class/function walk so nested
+/// lambdas retain their lexical/source order and exact parameter spans.
+fn collect_lambda_decorator_targets(
+    program: &Program,
+    targets: &mut Vec<DecoratorTargetOccurrence>,
+) {
+    for class in &program.classes {
+        collect_class_lambdas(class, targets);
+    }
+    for contract in &program.contracts {
+        for property in &contract.properties {
+            if let Some(default) = &property.default {
+                collect_expr_lambdas(default, targets);
+            }
+        }
+        for method in &contract.methods {
+            for parameter in &method.params {
+                if let Some(default) = &parameter.default {
+                    collect_expr_lambdas(default, targets);
+                }
+            }
+            if let Some(body) = &method.body {
+                collect_block_lambdas(body, targets);
+            }
+        }
+    }
+    for function in &program.functions {
+        for parameter in &function.params {
+            if let Some(default) = &parameter.default {
+                collect_expr_lambdas(default, targets);
+            }
+        }
+        collect_block_lambdas(&function.body, targets);
+    }
+    for module in &program.modules {
+        collect_lambda_decorator_targets(&module.body, targets);
+    }
+    for statement in &program.body {
+        collect_statement_lambdas(statement, targets);
+    }
+}
+
+fn collect_class_lambdas(class: &ClassDecl, targets: &mut Vec<DecoratorTargetOccurrence>) {
+    for field in &class.fields {
+        if let Some(default) = &field.default {
+            collect_expr_lambdas(default, targets);
+        }
+    }
+    for constructor in &class.constructors {
+        for parameter in &constructor.params {
+            if let Some(default) = &parameter.default {
+                collect_expr_lambdas(default, targets);
+            }
+        }
+        collect_block_lambdas(&constructor.body, targets);
+    }
+    for method in &class.methods {
+        for parameter in &method.params {
+            if let Some(default) = &parameter.default {
+                collect_expr_lambdas(default, targets);
+            }
+        }
+        if let Some(body) = &method.body {
+            collect_block_lambdas(body, targets);
+        }
+    }
+    for nested in &class.nested {
+        collect_class_lambdas(nested, targets);
+    }
+}
+
+fn collect_block_lambdas(block: &Block, targets: &mut Vec<DecoratorTargetOccurrence>) {
+    for statement in &block.statements {
+        collect_statement_lambdas(statement, targets);
+    }
+}
+
+fn collect_statement_lambdas(statement: &Stmt, targets: &mut Vec<DecoratorTargetOccurrence>) {
+    match statement {
+        Stmt::Let(value) => {
+            if let Some(expr) = &value.init {
+                collect_expr_lambdas(expr, targets);
+            }
+        }
+        Stmt::MultiLet(value) => {
+            for expr in &value.inits {
+                collect_expr_lambdas(expr, targets);
+            }
+        }
+        Stmt::Assign(value) => {
+            collect_assignment_lambdas(&value.target, targets);
+            collect_expr_lambdas(&value.value, targets);
+        }
+        Stmt::MultiAssign(value) => {
+            for target in &value.targets {
+                collect_assignment_lambdas(target, targets);
+            }
+            for expr in &value.values {
+                collect_expr_lambdas(expr, targets);
+            }
+        }
+        Stmt::If(value) => {
+            collect_expr_lambdas(&value.condition, targets);
+            collect_block_lambdas(&value.then_branch, targets);
+            if let Some(branch) = &value.else_branch {
+                match branch {
+                    ElseBranch::Block(block) => collect_block_lambdas(block, targets),
+                    ElseBranch::If(branch) => {
+                        collect_statement_lambdas(&Stmt::If((**branch).clone()), targets)
+                    }
+                }
+            }
+        }
+        Stmt::Loop(value) => {
+            if let Some(init) = &value.init {
+                collect_statement_lambdas(init, targets);
+            }
+            if let Some(condition) = &value.condition {
+                collect_expr_lambdas(condition, targets);
+            }
+            if let Some(step) = &value.step {
+                collect_statement_lambdas(step, targets);
+            }
+            collect_block_lambdas(&value.body, targets);
+        }
+        Stmt::ForIn(value) => {
+            collect_expr_lambdas(&value.iterable, targets);
+            collect_block_lambdas(&value.body, targets);
+        }
+        Stmt::Return(value) => {
+            if let Some(expr) = &value.value {
+                collect_expr_lambdas(expr, targets);
+            }
+        }
+        Stmt::Expr(value) => collect_expr_lambdas(&value.expr, targets),
+        Stmt::Block(value) => collect_block_lambdas(value, targets),
+        Stmt::Concurrent(value) => collect_block_lambdas(&value.body, targets),
+        Stmt::Parallel(value) => {
+            for (_, expr) in &value.options {
+                collect_expr_lambdas(expr, targets);
+            }
+            collect_block_lambdas(&value.body, targets);
+        }
+        Stmt::Throw(value) => {
+            if let Some(expr) = &value.value {
+                collect_expr_lambdas(expr, targets);
+            }
+        }
+        Stmt::Try(value) => {
+            collect_block_lambdas(&value.body, targets);
+            for catch in &value.catches {
+                collect_block_lambdas(&catch.body, targets);
+            }
+            if let Some(finally) = &value.finally {
+                collect_block_lambdas(finally, targets);
+            }
+        }
+        Stmt::Unsafe(value) => collect_block_lambdas(&value.body, targets),
+        Stmt::Commit(value) => collect_block_lambdas(&value.body, targets),
+        Stmt::LocalClass(value) => collect_class_lambdas(value, targets),
+        Stmt::Break(_) | Stmt::Continue(_) => {}
+    }
+}
+
+fn collect_assignment_lambdas(target: &AssignTarget, targets: &mut Vec<DecoratorTargetOccurrence>) {
+    match target {
+        AssignTarget::Name(_) => {}
+        AssignTarget::Field(value) => collect_expr_lambdas(&value.object, targets),
+        AssignTarget::Index(value) => {
+            collect_expr_lambdas(&value.receiver, targets);
+            collect_expr_lambdas(&value.index, targets);
+        }
+    }
+}
+
+fn collect_expr_lambdas(expression: &Expr, targets: &mut Vec<DecoratorTargetOccurrence>) {
+    match expression {
+        Expr::Unary(value) => collect_expr_lambdas(&value.operand, targets),
+        Expr::Binary(value) => {
+            collect_expr_lambdas(&value.left, targets);
+            collect_expr_lambdas(&value.right, targets);
+        }
+        Expr::Call(value) => {
+            collect_expr_lambdas(&value.callee, targets);
+            for argument in &value.args {
+                collect_expr_lambdas(&argument.value, targets);
+            }
+        }
+        Expr::Range(value) => {
+            collect_expr_lambdas(&value.start, targets);
+            collect_expr_lambdas(&value.end, targets);
+            if let Some(step) = &value.step {
+                collect_expr_lambdas(step, targets);
+            }
+        }
+        Expr::Collection(value) => {
+            for item in &value.elements {
+                match item {
+                    CollectionElement::Scalar(expr) => collect_expr_lambdas(expr, targets),
+                    CollectionElement::Spread(spread) => {
+                        collect_expr_lambdas(&spread.expr, targets)
+                    }
+                }
+            }
+        }
+        Expr::Object(value) => {
+            for item in &value.elements {
+                match item {
+                    ObjectLiteralElement::Field(field) => {
+                        if let Some(key) = &field.dynamic_key {
+                            collect_expr_lambdas(key, targets);
+                        }
+                        collect_expr_lambdas(&field.value, targets);
+                    }
+                    ObjectLiteralElement::Spread(spread) => {
+                        collect_expr_lambdas(&spread.expr, targets)
+                    }
+                }
+            }
+        }
+        Expr::If(value) => collect_statement_lambdas(&Stmt::If((**value).clone()), targets),
+        Expr::Ternary(value) => {
+            collect_expr_lambdas(&value.condition, targets);
+            collect_expr_lambdas(&value.when_true, targets);
+            collect_expr_lambdas(&value.when_false, targets);
+        }
+        Expr::Increment(value) => collect_assignment_lambdas(&value.target, targets),
+        Expr::Field(value) => collect_expr_lambdas(&value.object, targets),
+        Expr::Index(value) => {
+            collect_expr_lambdas(&value.receiver, targets);
+            collect_expr_lambdas(&value.index, targets);
+        }
+        Expr::Slice(value) => {
+            collect_expr_lambdas(&value.receiver, targets);
+            for part in [&value.start, &value.end, &value.step]
+                .into_iter()
+                .flatten()
+            {
+                collect_expr_lambdas(part, targets);
+            }
+        }
+        Expr::Match(value) => {
+            collect_expr_lambdas(&value.scrutinee, targets);
+            for acquisition in &value.acquisitions {
+                collect_expr_lambdas(&acquisition.expr, targets);
+            }
+            for arm in &value.arms {
+                match &arm.body {
+                    ArmBody::Expr(expr) => collect_expr_lambdas(expr, targets),
+                    ArmBody::Block(block) => collect_block_lambdas(block, targets),
+                }
+            }
+            if let Some(body) = &value.body {
+                match body.as_ref() {
+                    ArmBody::Expr(expr) => collect_expr_lambdas(expr, targets),
+                    ArmBody::Block(block) => collect_block_lambdas(block, targets),
+                }
+            }
+            if let Some(error) = &value.error {
+                match &error.body {
+                    ArmBody::Expr(expr) => collect_expr_lambdas(expr, targets),
+                    ArmBody::Block(block) => collect_block_lambdas(block, targets),
+                }
+            }
+        }
+        Expr::Lambda(value) => {
+            for parameter in &value.params {
+                push_decorator_target(
+                    targets,
+                    DecoratorTargetKind::Parameter,
+                    parameter.name.name.clone(),
+                    parameter.span,
+                    &parameter.decorators,
+                );
+                if let Some(default) = &parameter.default {
+                    collect_expr_lambdas(default, targets);
+                }
+            }
+            match value.body.as_ref() {
+                LambdaBody::Expr(expr) => collect_expr_lambdas(expr, targets),
+                LambdaBody::Block(block) => collect_block_lambdas(block, targets),
+            }
+        }
+        Expr::Println(value) => {
+            for argument in &value.args {
+                collect_expr_lambdas(argument, targets);
+            }
+        }
+        Expr::Cast(value) => collect_expr_lambdas(&value.expr, targets),
+        Expr::Satisfies(value) => collect_expr_lambdas(&value.expr, targets),
+        Expr::Interpolated(value) => {
+            for part in &value.parts {
+                if let InterpolatedPart::Expr(expr) = part {
+                    collect_expr_lambdas(expr, targets);
+                }
+            }
+        }
+        Expr::Unsafe(value) => collect_block_lambdas(&value.body, targets),
+        Expr::Commit(value) => collect_block_lambdas(&value.body, targets),
+        Expr::Parallel(value) => {
+            for (_, option) in &value.options {
+                collect_expr_lambdas(option, targets);
+            }
+            collect_block_lambdas(&value.body, targets);
+        }
+        Expr::Transfer(value) => collect_expr_lambdas(&value.expr, targets),
+        Expr::Tuple(value) => {
+            for item in &value.elements {
+                collect_expr_lambdas(item, targets);
+            }
+        }
+        Expr::Spawn(value) => match &value.body {
+            SpawnBody::Expr(expr) => collect_expr_lambdas(expr, targets),
+            SpawnBody::Block(block) => collect_block_lambdas(block, targets),
+        },
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Duration(_)
+        | Expr::Regex(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null(_)
+        | Expr::Path(_)
+        | Expr::This(_)
+        | Expr::Super(_)
+        | Expr::Variant(_) => {}
+    }
+}
+
+fn decorator_target_name(kind: DecoratorTargetKind) -> &'static str {
+    match kind {
+        DecoratorTargetKind::Class => "class",
+        DecoratorTargetKind::Attribute => "attribute",
+        DecoratorTargetKind::Function => "function",
+        DecoratorTargetKind::Method => "method",
+        DecoratorTargetKind::Parameter => "parameter",
+    }
+}
+
 /// A conformance check deferred until inference ran: `(class, contract,
 /// method name, use-site span, contract generic args)`. The return type was
 /// `UNKNOWN` when first compared — `verify_pending_signatures` re-checks it.
@@ -3133,6 +3636,9 @@ impl<'a> Checker<'a> {
             pattern_singletons: HashMap::new(),
             type_alias_spans: HashMap::new(),
             functions: HashMap::new(),
+            decorator_declarations: Vec::new(),
+            decorator_applications: Vec::new(),
+            decorator_application_groups: Vec::new(),
             const_functions: HashMap::new(),
             relation_memo: RefCell::new(HashMap::new()),
             conditional_memo: RefCell::new(HashMap::new()),
@@ -3157,6 +3663,8 @@ impl<'a> Checker<'a> {
             thread_run_calls: HashSet::new(),
             enums: Vec::new(),
             classes: Vec::new(),
+            decorator_expansion_mode: false,
+            decorated_class_ids: HashSet::new(),
             contracts: Vec::new(),
             invalid_json_codec_implementations: HashSet::new(),
             generated_source_owners: HashMap::new(),
@@ -3180,6 +3688,7 @@ impl<'a> Checker<'a> {
             variant_accesses: std::collections::HashSet::new(),
             scalar_static_accesses: std::collections::HashSet::new(),
             static_class_accesses: HashMap::new(),
+            decorator_provisional_member_accesses: std::collections::HashSet::new(),
             static_type_param_accesses: HashMap::new(),
             enum_static_accesses: std::collections::HashSet::new(),
             temporal_constructions: std::collections::HashSet::new(),
@@ -3505,6 +4014,7 @@ impl<'a> Checker<'a> {
                 },
             ],
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: Vec::new(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -4013,9 +4523,14 @@ impl<'a> Checker<'a> {
 
     // --- Program ----------------------------------------------------------
 
-    fn run(mut self, program: &Program) -> CheckedProgram {
+    fn run(mut self, program: &Program, decorator_expansion: bool) -> CheckedProgram {
+        self.decorator_expansion_mode = decorator_expansion;
         let mut expanded_program = program.clone();
         let program = &mut expanded_program;
+
+        if !decorator_expansion {
+            self.reject_unexpanded_decorators(program);
+        }
 
         self.register_const_functions(program);
         self.register_native_iteration_contracts();
@@ -4109,6 +4624,8 @@ impl<'a> Checker<'a> {
             self.declare_extern_fn(e);
         }
 
+        self.check_decorator_declarations_and_applications(program);
+
         self.infer_return_types(program);
         self.verify_pending_signatures();
         self.collect_verified_type_predicates(program);
@@ -4184,6 +4701,86 @@ impl<'a> Checker<'a> {
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries);
         self.validate_mutex_callback_effects(&suspend_summaries);
+        let pure_builtin_error_constructors =
+            self.native_exceptions.map_or_else(HashSet::new, |native| {
+                [
+                    native.division_by_zero,
+                    native.invalid_shift,
+                    native.invalid_repeat,
+                    native.float_nan,
+                    native.arithmetic_overflow,
+                    native.invalid_cast,
+                    native.missing_property,
+                    native.contract_violation,
+                    native.json_conversion,
+                    native.json_pointer_syntax,
+                    native.json_pointer_index,
+                    native.json_pointer_not_found,
+                    native.json_pointer_container,
+                    native.json_path_syntax,
+                    native.json_path_function,
+                    native.json_limit,
+                    native.index_out_of_bounds,
+                    native.native_error,
+                    native.invalid_step,
+                    native.invalid_range_direction,
+                    native.parse_error,
+                    native.overflow_error,
+                    native.regex_error,
+                    native.lookup_error,
+                    native.allocation_error,
+                    native.empty_collection_error,
+                    native.iterator_invalidated,
+                    native.invalid_date,
+                    native.invalid_time,
+                    native.locale_error,
+                    native.unknown_time_zone,
+                    native.invalid_time_zone,
+                    native.ambiguous_local_time,
+                    native.nonexistent_local_time,
+                    native.invalid_dst_policy,
+                    native.temporal_range,
+                    native.ambiguous_localized_input,
+                    native.invalid_localized_input,
+                    native.time_shift_error,
+                    native.cancelled_error,
+                    native.timeout_error,
+                    native.task_capacity_error,
+                    native.timer_capacity_error,
+                    native.background_capacity_error,
+                    native.service_capacity_error,
+                    native.service_lifecycle_error,
+                    native.invalid_argument,
+                ]
+                .into_iter()
+                .filter_map(|id| {
+                    self.classes
+                        .get(id as usize)
+                        .map(|class| class.name.clone())
+                })
+                .collect()
+            });
+        for violation in crate::decorator_purity::analyze(
+            program,
+            &self.decorator_applications,
+            &callable_capability_effects,
+            pure_builtin_error_constructors,
+        ) {
+            let call_path = violation.call_path.join(" -> ");
+            self.error(
+                codes::DECORATOR_EFFECT,
+                violation.span,
+                format!(
+                    "decorator `{}` reaches forbidden compile-time operation `{}`",
+                    violation.decorator, violation.operation
+                ),
+                format!("transitive call path: {call_path}"),
+                Some(
+                    "use only statically verified pure helpers and explicit decorator intrinsics"
+                        .into(),
+                ),
+            );
+        }
 
         let type_map = self.build_type_map(program);
         let semantic_index = self.build_semantic_index(program, &type_map);
@@ -4191,6 +4788,9 @@ impl<'a> Checker<'a> {
             expanded_program: Some(program.clone()),
             semantic_index,
             functions: self.functions,
+            decorator_declarations: self.decorator_declarations,
+            decorator_applications: self.decorator_applications,
+            decorator_application_groups: self.decorator_application_groups,
             project_globals: self.project_globals,
             project_global_calls: self.project_global_calls,
             project_global_subscription_calls: self.project_global_subscription_calls,
@@ -4222,6 +4822,7 @@ impl<'a> Checker<'a> {
             variant_accesses: self.variant_accesses,
             scalar_static_accesses: self.scalar_static_accesses,
             static_class_accesses: self.static_class_accesses,
+            decorator_provisional_member_accesses: self.decorator_provisional_member_accesses,
             static_type_param_accesses: self.static_type_param_accesses,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
@@ -4280,6 +4881,663 @@ impl<'a> Checker<'a> {
                 resource: self.native_resource.map(|r| r.resource),
                 transferable_resource: self.native_transferable,
             },
+        }
+    }
+
+    fn check_decorator_declarations_and_applications(&mut self, program: &Program) {
+        let mut declarations_by_name: HashMap<String, Vec<DecoratorDecl>> = HashMap::new();
+        let declarations = program.decorator_declarations.clone();
+        for declaration in &declarations {
+            let parameter_types = declaration
+                .parameters
+                .iter()
+                .map(|parameter| self.resolve_type(&parameter.ty))
+                .collect::<Vec<_>>();
+            let checked = crate::decorators::CheckedDecoratorDeclaration {
+                name: declaration.name.name.clone(),
+                shared: declaration.shared,
+                repeatable: declaration.repeatable,
+                parameters: declaration
+                    .parameters
+                    .iter()
+                    .zip(parameter_types)
+                    .map(
+                        |(parameter, ty)| crate::decorators::CheckedDecoratorParameter {
+                            name: parameter.name.name.clone(),
+                            ty,
+                            optional: parameter.optional,
+                            has_default: parameter.default.is_some(),
+                            variadic: parameter.variadic,
+                            span: parameter.span,
+                        },
+                    )
+                    .collect(),
+                dependencies: declaration
+                    .dependencies
+                    .iter()
+                    .map(|dependency| crate::decorators::CheckedDecoratorDependency {
+                        kind: dependency.kind,
+                        names: dependency
+                            .names
+                            .iter()
+                            .map(|name| name.name.clone())
+                            .collect(),
+                        span: dependency.span,
+                    })
+                    .collect(),
+                targets: declaration
+                    .targets
+                    .iter()
+                    .map(|target| target.kind)
+                    .collect(),
+                span: declaration.span,
+            };
+            self.decorator_declarations.push(checked);
+            declarations_by_name
+                .entry(declaration.name.name.clone())
+                .or_default()
+                .push(declaration.clone());
+            for parameter in &declaration.parameters {
+                if let Some(application) = parameter.decorators.first() {
+                    self.error(
+                        codes::DECORATOR_WRONG_TARGET,
+                        application.span,
+                        "decorator applications are not supported on decorator configuration parameters",
+                        "a decorator declaration parameter defines the argument schema for applications",
+                        None,
+                    );
+                }
+            }
+        }
+
+        for candidates in declarations_by_name.values() {
+            if candidates.len() > 1 {
+                for duplicate in candidates.iter().skip(1) {
+                    self.error(
+                        codes::DUPLICATE_DECLARATION,
+                        duplicate.name.span,
+                        format!("decorator `{}` is already declared", duplicate.name.name),
+                        "decorator names are unique in the checked program",
+                        None,
+                    );
+                }
+            }
+        }
+
+        self.validate_decorator_dependency_graph(&declarations, &declarations_by_name);
+
+        let mut targets = Vec::new();
+        for class in &program.classes {
+            collect_class_decorator_targets(class, &mut targets);
+        }
+        for contract in &program.contracts {
+            for method in &contract.methods {
+                push_decorator_target(
+                    &mut targets,
+                    DecoratorTargetKind::Method,
+                    method.name.name.clone(),
+                    method.span,
+                    &method.decorators,
+                );
+                for parameter in &method.params {
+                    push_decorator_target(
+                        &mut targets,
+                        DecoratorTargetKind::Parameter,
+                        parameter.name.name.clone(),
+                        parameter.span,
+                        &parameter.decorators,
+                    );
+                }
+            }
+        }
+        for function in &program.functions {
+            push_decorator_target(
+                &mut targets,
+                DecoratorTargetKind::Function,
+                function.name.name.clone(),
+                function.span,
+                &function.decorators,
+            );
+            for parameter in &function.params {
+                push_decorator_target(
+                    &mut targets,
+                    DecoratorTargetKind::Parameter,
+                    parameter.name.name.clone(),
+                    parameter.span,
+                    &parameter.decorators,
+                );
+            }
+        }
+        collect_lambda_decorator_targets(program, &mut targets);
+
+        let mut resolved_by_target = Vec::new();
+        for occurrence in targets {
+            let mut resolved_indices = Vec::new();
+            for application in occurrence.applications.iter().cloned() {
+                let resolved_name =
+                    self.resolved_name(&application.name.name, application.name.span);
+                let candidates = declarations_by_name
+                    .get(&resolved_name)
+                    .cloned()
+                    .unwrap_or_default();
+                if candidates.is_empty() {
+                    self.error(
+                        codes::UNKNOWN_DECORATOR,
+                        application.name.span,
+                        format!("decorator `{}` is not declared", application.name.name),
+                        "decorators resolve only to visible `fn dec` declarations",
+                        Some("declare it or import its shared declaration".into()),
+                    );
+                    continue;
+                }
+                let imported = self
+                    .imported
+                    .get(&application.span.file)
+                    .is_some_and(|names| names.contains_key(&application.name.name));
+                let mut accessible = candidates
+                    .into_iter()
+                    .filter(|declaration| {
+                        declaration.span.file == application.span.file
+                            || (declaration.shared && imported)
+                    })
+                    .collect::<Vec<_>>();
+                if accessible.is_empty() {
+                    self.error(
+                        codes::INACCESSIBLE_DECORATOR,
+                        application.name.span,
+                        format!("decorator `{}` is not visible in this file", application.name.name),
+                        "cross-file decorator use requires a shared declaration and an explicit import",
+                        Some(format!("write `share fn dec {resolved_name}(...)` and import it")),
+                    );
+                    continue;
+                }
+                if accessible.len() > 1 {
+                    self.error(
+                        codes::UNKNOWN_DECORATOR,
+                        application.name.span,
+                        format!("decorator `{}` is ambiguous", application.name.name),
+                        "more than one visible declaration has this decorator name",
+                        Some("rename or qualify the conflicting declarations".into()),
+                    );
+                    continue;
+                }
+                let declaration = accessible.pop().expect("one accessible declaration");
+                if !declaration
+                    .targets
+                    .iter()
+                    .any(|target| target.kind == occurrence.kind)
+                {
+                    self.error(
+                        codes::DECORATOR_WRONG_TARGET,
+                        application.span,
+                        format!(
+                            "decorator `{}` does not support the `{}` target",
+                            declaration.name.name,
+                            decorator_target_name(occurrence.kind)
+                        ),
+                        "the declaration lists no target block for this syntax node",
+                        Some("add a matching target block or move the application".into()),
+                    );
+                }
+                let arguments = self.check_decorator_arguments(&declaration, &application);
+                self.decorator_applications
+                    .push(crate::decorators::ResolvedDecoratorApplication {
+                        decorator_name: declaration.name.name.clone(),
+                        decorator_span: declaration.span,
+                        target_kind: occurrence.kind,
+                        target_name: occurrence.name.clone(),
+                        target_span: occurrence.span,
+                        application_span: application.span,
+                        arguments,
+                    });
+                resolved_indices.push(self.decorator_applications.len() - 1);
+            }
+            resolved_by_target.push((occurrence, resolved_indices));
+        }
+        self.validate_decorator_applications_by_target(&declarations, &resolved_by_target);
+    }
+
+    fn validate_decorator_dependency_graph(
+        &mut self,
+        declarations: &[DecoratorDecl],
+        declarations_by_name: &HashMap<String, Vec<DecoratorDecl>>,
+    ) {
+        let mut edges: HashMap<String, Vec<(String, Span)>> = HashMap::new();
+        for declaration in declarations {
+            edges.entry(declaration.name.name.clone()).or_default();
+            for dependency in &declaration.dependencies {
+                for name in &dependency.names {
+                    if name.name == declaration.name.name {
+                        self.error(
+                            codes::DECORATOR_DEPENDENCY,
+                            name.span,
+                            format!("decorator `{}` cannot depend on itself", declaration.name.name),
+                            "self-dependencies do not express target ordering or repeatable policy",
+                            Some("remove the self-reference and use the repeatable `applications` payload for cardinality".into()),
+                        );
+                        continue;
+                    }
+                    let Some(candidates) = declarations_by_name.get(&name.name) else {
+                        self.error(
+                            codes::DECORATOR_DEPENDENCY,
+                            name.span,
+                            format!("decorator dependency `{}` is not declared", name.name),
+                            "dependency clauses refer to decorator declarations",
+                            None,
+                        );
+                        continue;
+                    };
+                    let imported = self
+                        .imported
+                        .get(&declaration.span.file)
+                        .is_some_and(|names| names.contains_key(&name.name));
+                    if !candidates.iter().any(|candidate| {
+                        candidate.span.file == declaration.span.file
+                            || (candidate.shared && imported)
+                    }) {
+                        self.error(
+                            codes::DECORATOR_DEPENDENCY,
+                            name.span,
+                            format!("decorator dependency `{}` is not visible here", name.name),
+                            "cross-file decorator dependencies require a shared declaration and an explicit import",
+                            Some(format!("import `{}` or make the referenced decorator shared", name.name)),
+                        );
+                        continue;
+                    }
+                    let edge = match dependency.kind {
+                        DecoratorDependencyKind::Requires | DecoratorDependencyKind::Before => {
+                            Some((declaration.name.name.clone(), name.name.clone()))
+                        }
+                        DecoratorDependencyKind::After => {
+                            Some((name.name.clone(), declaration.name.name.clone()))
+                        }
+                    };
+                    if let Some((from, to)) = edge {
+                        edges.entry(from).or_default().push((to, name.span));
+                    }
+                }
+            }
+        }
+
+        let mut visited = HashSet::new();
+        let mut stack = Vec::<String>::new();
+        let mut reported = HashSet::<Vec<String>>::new();
+        let fallback_span = declarations
+            .first()
+            .map(|declaration| declaration.span)
+            .unwrap_or_else(|| Span::empty(0));
+        fn visit(
+            node: &str,
+            edges: &HashMap<String, Vec<(String, Span)>>,
+            visited: &mut HashSet<String>,
+            stack: &mut Vec<String>,
+            reported: &mut HashSet<Vec<String>>,
+            cycles: &mut Vec<(Vec<String>, Span)>,
+            fallback_span: Span,
+        ) {
+            if let Some(index) = stack.iter().position(|item| item == node) {
+                let mut cycle = stack[index..].to_vec();
+                cycle.push(node.to_owned());
+                let canonical = {
+                    let open = &cycle[..cycle.len() - 1];
+                    let Some((rotation, _)) = (0..open.len())
+                        .map(|offset| {
+                            let mut rotated = open[offset..].to_vec();
+                            rotated.extend_from_slice(&open[..offset]);
+                            (rotated.clone(), rotated)
+                        })
+                        .min_by(|left, right| left.0.cmp(&right.0))
+                    else {
+                        return;
+                    };
+                    let mut key = rotation;
+                    key.push(key[0].clone());
+                    key
+                };
+                if reported.insert(canonical) {
+                    let span = edges
+                        .get(stack.last().unwrap_or(&node.to_owned()))
+                        .and_then(|outgoing| outgoing.iter().find(|(next, _)| next == node))
+                        .map(|(_, span)| *span)
+                        .unwrap_or(fallback_span);
+                    cycles.push((cycle, span));
+                }
+                return;
+            }
+            if !visited.insert(node.to_owned()) {
+                return;
+            }
+            stack.push(node.to_owned());
+            for (next, _) in edges.get(node).into_iter().flatten() {
+                visit(next, edges, visited, stack, reported, cycles, fallback_span);
+            }
+            stack.pop();
+        }
+        let mut cycles = Vec::new();
+        for node in edges.keys() {
+            visit(
+                node,
+                &edges,
+                &mut visited,
+                &mut stack,
+                &mut reported,
+                &mut cycles,
+                fallback_span,
+            );
+        }
+        for (cycle, span) in cycles {
+            let path = cycle.join(" -> ");
+            self.error(
+                codes::DECORATOR_DEPENDENCY,
+                span,
+                format!("decorator dependency cycle: {path}"),
+                "requires and ordering constraints must form an acyclic graph",
+                Some("remove one dependency edge in the reported cycle".into()),
+            );
+        }
+    }
+
+    fn validate_decorator_applications_by_target(
+        &mut self,
+        declarations: &[DecoratorDecl],
+        resolved_by_target: &[(DecoratorTargetOccurrence, Vec<usize>)],
+    ) {
+        let declaration_by_name = declarations
+            .iter()
+            .map(|declaration| (declaration.name.name.clone(), declaration))
+            .collect::<HashMap<_, _>>();
+        for (occurrence, indices) in resolved_by_target {
+            let mut source_order = indices.clone();
+            source_order
+                .sort_by_key(|index| self.decorator_applications[*index].application_span.start);
+            let names = source_order
+                .iter()
+                .map(|index| self.decorator_applications[*index].decorator_name.clone())
+                .collect::<Vec<_>>();
+            let present = names.iter().cloned().collect::<HashSet<_>>();
+
+            for (position, index) in source_order.iter().copied().enumerate() {
+                let application_name = self.decorator_applications[index].decorator_name.clone();
+                let application_span = self.decorator_applications[index].application_span;
+                let Some(declaration) = declaration_by_name.get(&application_name) else {
+                    continue;
+                };
+                for dependency in &declaration.dependencies {
+                    for required in &dependency.names {
+                        match dependency.kind {
+                            DecoratorDependencyKind::Requires
+                                if !present.contains(&required.name) =>
+                            {
+                                self.error(
+                                    codes::DECORATOR_DEPENDENCY,
+                                    application_span,
+                                    format!(
+                                        "decorator `{}` requires `@{}` on the same target",
+                                        application_name, required.name
+                                    ),
+                                    "required decorators are checked per decorated declaration",
+                                    Some(format!(
+                                        "add `@{}` to `{}`",
+                                        required.name, occurrence.name
+                                    )),
+                                );
+                            }
+                            DecoratorDependencyKind::Before | DecoratorDependencyKind::After => {
+                                let Some(other_position) =
+                                    names.iter().position(|name| name == &required.name)
+                                else {
+                                    continue;
+                                };
+                                let valid = match dependency.kind {
+                                    DecoratorDependencyKind::Before => position < other_position,
+                                    DecoratorDependencyKind::After => position > other_position,
+                                    DecoratorDependencyKind::Requires => true,
+                                };
+                                if !valid {
+                                    let other_span = self.decorator_applications
+                                        [source_order[other_position]]
+                                        .application_span;
+                                    let (expected, suggestion) = match dependency.kind {
+                                        DecoratorDependencyKind::Before => {
+                                            ("above", "move this application above")
+                                        }
+                                        DecoratorDependencyKind::After => {
+                                            ("below", "move this application below")
+                                        }
+                                        DecoratorDependencyKind::Requires => unreachable!(),
+                                    };
+                                    let message = format!(
+                                        "decorator `{}` must appear {expected} `@{}`",
+                                        application_name, required.name
+                                    );
+                                    self.error(
+                                        codes::DECORATOR_DEPENDENCY,
+                                        application_span,
+                                        message.clone(),
+                                        "decorators validate source order and are never silently reordered",
+                                        Some(format!("{suggestion} `@{}`", required.name)),
+                                    );
+                                    self.error(
+                                        codes::DECORATOR_DEPENDENCY,
+                                        other_span,
+                                        message,
+                                        "this is the conflicting application on the same target",
+                                        None,
+                                    );
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+
+            let mut seen = HashSet::new();
+            let mut previous_name: Option<String> = None;
+            let mut groups = Vec::<(String, Vec<usize>)>::new();
+            for index in source_order {
+                let name = self.decorator_applications[index].decorator_name.clone();
+                let repeatable = declaration_by_name
+                    .get(&name)
+                    .is_some_and(|declaration| declaration.repeatable);
+                if previous_name.as_deref() == Some(&name) {
+                    if !repeatable {
+                        self.error(
+                            codes::DECORATOR_REPEATABILITY,
+                            self.decorator_applications[index].application_span,
+                            format!("decorator `@{name}` is not repeatable"),
+                            "ordinary decorators may be applied only once to one target",
+                            Some(
+                                "declare it with `repeatable fn dec` if grouping is intended"
+                                    .into(),
+                            ),
+                        );
+                    }
+                    groups
+                        .last_mut()
+                        .expect("previous group exists")
+                        .1
+                        .push(index);
+                    continue;
+                }
+                if seen.contains(&name) && repeatable {
+                    self.error(
+                        codes::DECORATOR_REPEATABILITY,
+                        self.decorator_applications[index].application_span,
+                        format!("applications of repeatable decorator `@{name}` must be contiguous"),
+                        "a different decorator separates applications of this repeatable declaration",
+                        Some("move the applications together or split the decorator into distinct declarations".into()),
+                    );
+                }
+                if seen.contains(&name) && !repeatable {
+                    self.error(
+                        codes::DECORATOR_REPEATABILITY,
+                        self.decorator_applications[index].application_span,
+                        format!("decorator `@{name}` is not repeatable"),
+                        "ordinary decorators may be applied only once to one target",
+                        Some("declare it with `repeatable fn dec` if grouping is intended".into()),
+                    );
+                }
+                seen.insert(name.clone());
+                groups.push((name.clone(), vec![index]));
+                previous_name = Some(name);
+            }
+            for (name, applications) in groups {
+                self.decorator_application_groups.push(
+                    crate::decorators::DecoratorApplicationGroup {
+                        decorator_name: name,
+                        target_kind: occurrence.kind,
+                        target_name: occurrence.name.clone(),
+                        target_span: occurrence.span,
+                        applications: applications
+                            .into_iter()
+                            .map(|index| self.decorator_applications[index].clone())
+                            .collect(),
+                    },
+                );
+            }
+        }
+    }
+
+    fn check_decorator_arguments(
+        &mut self,
+        declaration: &DecoratorDecl,
+        application: &DecoratorApplication,
+    ) -> Vec<crate::decorators::TypedDecoratorArgument> {
+        let parameter_types = declaration
+            .parameters
+            .iter()
+            .map(|parameter| self.resolve_type(&parameter.ty))
+            .collect::<Vec<_>>();
+        let parameters = &declaration.parameters;
+        let mut assigned = vec![false; parameters.len()];
+        let mut next_positional = 0usize;
+        let mut typed = Vec::with_capacity(application.arguments.len());
+        for argument in &application.arguments {
+            let slot = if let Some(name) = &argument.name {
+                match parameters
+                    .iter()
+                    .position(|parameter| parameter.name.name == name.name)
+                {
+                    Some(index) => Some(index),
+                    None => {
+                        self.error(
+                            codes::DECORATOR_ARGUMENT_NAME,
+                            name.span,
+                            format!(
+                                "decorator `{}` has no parameter named `{}`",
+                                declaration.name.name, name.name
+                            ),
+                            "named arguments must match a declared decorator parameter",
+                            None,
+                        );
+                        None
+                    }
+                }
+            } else {
+                while next_positional < parameters.len() && assigned[next_positional] {
+                    next_positional += 1;
+                }
+                if next_positional < parameters.len() {
+                    let index = next_positional;
+                    if !parameters[index].variadic {
+                        next_positional += 1;
+                    }
+                    Some(index)
+                } else {
+                    None
+                }
+            };
+            let expected = slot.map(|index| parameter_types[index]);
+            self.expected_type = expected;
+            let actual = self.check_expr(&argument.value);
+            if let (Some(index), Some(expected)) = (slot, expected) {
+                if assigned[index] && !parameters[index].variadic {
+                    self.error(
+                        codes::DUPLICATE_DECORATOR_ARGUMENT,
+                        argument.span,
+                        format!("decorator parameter `{}` receives more than one argument", parameters[index].name.name),
+                        "the parameter was already supplied by an earlier positional or named argument",
+                        None,
+                    );
+                }
+                assigned[index] = true;
+                if !self.assignable_relation(expected, actual).unwrap_or(false) {
+                    let expected_name = self.name(expected);
+                    let actual_name = self.name(actual);
+                    self.error(
+                        codes::DECORATOR_ARGUMENT_TYPE,
+                        argument.span,
+                        format!("decorator argument has type `{actual_name}`, expected `{expected_name}`"),
+                        format!("parameter `{}` declares `{expected_name}`", parameters[index].name.name),
+                        None,
+                    );
+                }
+            } else {
+                self.error(
+                    codes::DECORATOR_ARGUMENT_COUNT,
+                    argument.span,
+                    format!(
+                        "too many arguments for decorator `{}`",
+                        declaration.name.name
+                    ),
+                    format!("the declaration accepts {} parameter(s)", parameters.len()),
+                    None,
+                );
+            }
+            typed.push(crate::decorators::TypedDecoratorArgument {
+                name: argument.name.as_ref().map(|name| name.name.clone()),
+                is_spread: argument.is_spread,
+                ty: actual,
+                expression: argument.value.clone(),
+                span: argument.span,
+            });
+        }
+        for (index, parameter) in parameters.iter().enumerate() {
+            if !assigned[index]
+                && !parameter.optional
+                && parameter.default.is_none()
+                && !parameter.variadic
+            {
+                self.error(
+                    codes::DECORATOR_ARGUMENT_COUNT,
+                    application.span,
+                    format!(
+                        "missing argument `{}` for decorator `{}`",
+                        parameter.name.name, declaration.name.name
+                    ),
+                    "every required decorator parameter must receive one argument",
+                    None,
+                );
+            }
+        }
+        typed
+    }
+
+    /// Raw decorator syntax is never accepted as ordinary checked runtime
+    /// input. A frontend must run the shared compile-time expansion pipeline,
+    /// which removes declarations/applications and clears this source index
+    /// before invoking the normal checker.
+    fn reject_unexpanded_decorators(&mut self, program: &Program) {
+        let mut spans = program
+            .decorator_syntax_spans
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>();
+        spans.extend(
+            program
+                .decorator_declarations
+                .iter()
+                .map(|declaration| declaration.span),
+        );
+        for span in spans {
+            self.error(
+                codes::DECORATOR_NOT_EXPANDED,
+                span,
+                "decorator syntax must be expanded before semantic checking",
+                "compile-time-only declarations and applications cannot enter runtime checking",
+                Some("compile through the decorator expansion coordinator".into()),
+            );
         }
     }
 
@@ -6584,6 +7842,7 @@ impl<'a> Checker<'a> {
             // stub every `stack_trace()` override in this pass returns —
             // there are no frames to capture yet.
             constructors: vec![Vec::new()],
+            constructor_throws: vec![Vec::new()],
             methods: Vec::new(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -6653,6 +7912,7 @@ impl<'a> Checker<'a> {
             base: None,
             fields: Vec::new(),
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: error_methods.clone(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -6689,6 +7949,7 @@ impl<'a> Checker<'a> {
             base: None,
             fields: Vec::new(),
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: throwable_methods.clone(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -6708,6 +7969,7 @@ impl<'a> Checker<'a> {
             base: None,
             fields: Vec::new(),
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: throwable_methods,
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -6834,6 +8096,7 @@ impl<'a> Checker<'a> {
                     default: None,
                     variadic: false,
                 }]],
+                constructor_throws: vec![Vec::new()],
                 methods: native_methods(id),
                 contracts: Vec::new(),
                 contract_instances: Vec::new(),
@@ -8602,6 +9865,7 @@ impl<'a> Checker<'a> {
             base: None,
             fields: Vec::new(),
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: Vec::new(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -8615,6 +9879,14 @@ impl<'a> Checker<'a> {
         });
         self.class_decl_ids
             .insert(decl as *const ClassDecl as usize, id);
+        // This mode is used only by the expansion coordinator's provisional
+        // pass. Generated members are not in the class layout yet (and the
+        // isolated compile-time program has had decorator syntax erased), so
+        // every class may have an unresolved member until the mandatory
+        // ordinary semantic recheck runs on the committed expansion.
+        if self.decorator_expansion_mode {
+            self.decorated_class_ids.insert(id);
+        }
         self.register_nested_classes(decl, id);
     }
 
@@ -8645,6 +9917,7 @@ impl<'a> Checker<'a> {
                 base: None,
                 fields: Vec::new(),
                 constructors: Vec::new(),
+                constructor_throws: Vec::new(),
                 methods: Vec::new(),
                 contracts: Vec::new(),
                 contract_instances: Vec::new(),
@@ -8661,6 +9934,9 @@ impl<'a> Checker<'a> {
             self.classes[parent_id as usize].nested.push(id);
             self.class_decl_ids
                 .insert(decl as *const ClassDecl as usize, id);
+            if self.decorator_expansion_mode {
+                self.decorated_class_ids.insert(id);
+            }
             self.register_nested_classes(decl, id);
         }
     }
@@ -9888,6 +11164,11 @@ impl<'a> Checker<'a> {
             .iter()
             .map(|c| c.params.iter().map(|p| self.resolve_param(p)).collect())
             .collect();
+        let constructor_throws: Vec<Vec<Type>> = decl
+            .constructors
+            .iter()
+            .map(|constructor| self.resolve_throws_clause(&constructor.throws))
+            .collect();
 
         // A positional call has no labels with which to distinguish
         // constructors. Reject an overlap here rather than leaving a class
@@ -10161,6 +11442,7 @@ impl<'a> Checker<'a> {
 
         self.classes[id as usize].fields = fields;
         self.classes[id as usize].constructors = constructors;
+        self.classes[id as usize].constructor_throws = constructor_throws;
         self.classes[id as usize].methods = methods;
 
         let (inputs, outputs, mutables) = {
@@ -11324,10 +12606,14 @@ impl<'a> Checker<'a> {
         }
         self.this_type = previous_this;
 
-        for constructor in &decl.constructors {
+        for (constructor_index, constructor) in decl.constructors.iter().enumerate() {
             self.in_constructor = true;
             let outer_pending = std::mem::take(&mut self.pending_throws);
-            self.current_throws = Vec::new();
+            self.current_throws = self.classes[id]
+                .constructor_throws
+                .get(constructor_index)
+                .cloned()
+                .unwrap_or_default();
             let ctor_span = constructor.body.span;
             self.check_member_body(
                 class_type,
@@ -17180,6 +18466,7 @@ impl<'a> Checker<'a> {
             base: None,
             fields: Vec::new(),
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: Vec::new(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -26096,6 +27383,10 @@ impl<'a> Checker<'a> {
                     self.static_class_accesses.insert(expr.span, class_id);
                     return field.ty;
                 }
+                if self.decorator_expansion_mode && self.decorated_class_ids.contains(&class_id) {
+                    self.decorator_provisional_member_accesses.insert(expr.span);
+                    return expected.unwrap_or(Type::DYNAMIC);
+                }
             }
 
             if let Some(enum_id) = self.enums.iter().position(|e| e.name == resolved) {
@@ -26161,13 +27452,33 @@ impl<'a> Checker<'a> {
         }
 
         let result = self.member_type(object, &expr.name, expr.object.span(), expr.safe);
+        if result == Type::DYNAMIC && self.decorator_expansion_mode {
+            let provisional_access = match object.base {
+                Base::Class(class_id) => {
+                    self.decorated_class_ids.contains(&class_id)
+                        && self.classes[class_id as usize]
+                            .field(&expr.name.name)
+                            .is_none()
+                }
+                Base::Dynamic => true,
+                _ => false,
+            };
+            if provisional_access {
+                self.decorator_provisional_member_accesses.insert(expr.span);
+            }
+        }
         let result = if let Some(path) = flow_path {
             self.flow_state.declare_if_absent(path.clone(), result);
             self.flow_state.read(&path, result)
         } else {
             result
         };
-        self.borrowed_projection(object, result)
+        let result = self.borrowed_projection(object, result);
+        if result == Type::DYNAMIC && self.decorator_expansion_mode && expected.is_some() {
+            expected.unwrap_or(result)
+        } else {
+            result
+        }
     }
 
     fn flow_path_for_expr(&self, expression: &Expr) -> Option<FlowPath> {
@@ -26329,6 +27640,9 @@ impl<'a> Checker<'a> {
         // is therefore a tagged Dynamic value and must be narrowed before a
         // concrete operation can use it.
         if object.base == Base::Object {
+            return Type::DYNAMIC;
+        }
+        if object.base == Base::Dynamic && self.decorator_expansion_mode {
             return Type::DYNAMIC;
         }
 
@@ -26725,6 +28039,9 @@ impl<'a> Checker<'a> {
         let class = &self.classes[id as usize];
         let class_name = class.name.clone();
         let Some(field) = class.field(&member.name).cloned() else {
+            if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
+                return Type::DYNAMIC;
+            }
             let class_name = class.name.clone();
             let known: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
             let help = if known.is_empty() {
@@ -29321,6 +30638,7 @@ impl<'a> Checker<'a> {
         let span = class.span;
         let kind = class.kind;
         let constructors = class.constructors.clone();
+        let constructor_throws = class.constructor_throws.clone();
         let type_params = class.type_params.clone();
         let base = class.base;
 
@@ -29513,9 +30831,7 @@ impl<'a> Checker<'a> {
             shared,
             span,
             type_params: type_params.clone(),
-            // A constructor cannot declare `throws` in this pass (roadmap
-            // Phase 4b's own scope).
-            throws: Vec::new(),
+            throws: constructor_throws.get(index).cloned().unwrap_or_default(),
         };
         let (_, substitution) = self.check_direct_call_with_subst(expr, &signature);
 
@@ -31276,6 +32592,31 @@ impl<'a> Checker<'a> {
             _ => return None,
         }
         .unwrap_or(Type::UNKNOWN);
+
+        if matches!(object.base, Base::List(_))
+            && matches!(
+                field.name.name.as_str(),
+                "add" | "insert" | "remove" | "pop"
+            )
+            && let Some((root_name, Mutability::Strict)) =
+                self.root_binding_mutability(&field.object)
+        {
+            self.error(
+                codes::MUTATING_METHOD_ON_STRICT,
+                field.name.span,
+                format!(
+                    "cannot call mutating collection method `{}` on an `inmut::strict` reference",
+                    field.name.name
+                ),
+                format!(
+                    "`{root_name}` is `inmut::strict`, and `{}` mutates the list",
+                    field.name.name
+                ),
+                Some(format!(
+                    "declare `{root_name}` with `mut` if the list must be changed"
+                )),
+            );
+        }
 
         match field.name.name.as_str() {
             "get" => {
@@ -38473,7 +39814,7 @@ mod borrowed_view_checker_tests {
         let mut sources = SourceMap::new();
         sources.add(SourceFile::new("type-relations.zrk", "fn main(): Void { }"));
         let mut sink = DiagnosticSink::new();
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
 
         checker
             .unions
@@ -38610,7 +39951,7 @@ mod borrowed_view_checker_tests {
             "fn main(): Void { }",
         ));
         let mut sink = DiagnosticSink::new();
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
 
         let mut expected = Type::INT32;
         let mut actual = Type::STRING;
@@ -38662,7 +40003,7 @@ mod borrowed_view_checker_tests {
             "fn main(): Void { }",
         ));
         let mut sink = DiagnosticSink::new();
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         checker
             .singleton_values
             .extend([long_string.clone(), aggregate.clone()]);
@@ -38727,7 +40068,7 @@ mod borrowed_view_checker_tests {
             "fn main(): Void { }",
         ));
         let mut sink = DiagnosticSink::new();
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         let property = |name: &str, ty: Type, optional: bool, readonly: bool| StructuralProperty {
             name: name.into(),
             ty,
@@ -38903,7 +40244,7 @@ mod borrowed_view_checker_tests {
             "fn main(): Void { }",
         ));
         let mut sink = DiagnosticSink::new();
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
 
         for source_width in widths {
             let (minimum, maximum) = source_width.literal_range();
@@ -38963,7 +40304,7 @@ mod borrowed_view_checker_tests {
             "fn main(): Void { }",
         ));
         let mut sink = DiagnosticSink::new();
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         let cases = [
             (
                 "Duration",
@@ -39029,7 +40370,7 @@ mod borrowed_view_checker_tests {
         };
         let expression = stmt.expr.clone();
 
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         checker.scopes.push();
         let scope = checker.scopes.current_scope_id().unwrap();
         let base = base(&mut checker);
@@ -39064,7 +40405,7 @@ mod borrowed_view_checker_tests {
             panic!("test declaration should parse as a let statement")
         };
 
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         checker.scopes.push();
         let scope = checker.scopes.current_scope_id().unwrap();
         let base = base(&mut checker);
@@ -39090,6 +40431,7 @@ mod borrowed_view_checker_tests {
             base: None,
             fields,
             constructors: Vec::new(),
+            constructor_throws: Vec::new(),
             methods: Vec::new(),
             contracts: Vec::new(),
             contract_instances: Vec::new(),
@@ -39232,7 +40574,7 @@ mod borrowed_view_checker_tests {
             panic!("test statement should parse as an assignment")
         };
 
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         checker.scopes.push();
         checker.scopes.declare(Binding {
             name: "outer".into(),
@@ -39275,7 +40617,7 @@ mod borrowed_view_checker_tests {
         let Stmt::Return(stmt) = &program.functions[0].body.statements[0] else {
             panic!("test statement should parse as a return")
         };
-        let mut checker = Checker::new(&sources, &mut sink);
+        let mut checker = Checker::new(&mut sources, &mut sink);
         checker.scopes.push();
         let scope = checker.scopes.current_scope_id().unwrap();
         checker.scopes.declare(Binding {

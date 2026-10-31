@@ -42,6 +42,234 @@ fn host_target() -> &'static str {
     }
 }
 
+#[test]
+fn native_check_and_run_use_the_shared_decorator_expansion_path() {
+    let dir = workspace("native-decorator-expansion");
+    let source = dir.join("decorated.zrk");
+    std::fs::write(
+        &source,
+        "fn dec Noop() { function(target) {} }\n\
+         @Noop fn main(): Void {}\n\
+         main();\n",
+    )
+    .expect("write decorator fixture");
+
+    for command in ["check", "build", "run"] {
+        let output = Command::new(compiler())
+            .arg(command)
+            .arg(&source)
+            .current_dir(&dir)
+            .output()
+            .expect("execute CLI decorator frontend");
+        assert!(
+            output.status.success(),
+            "`zirk {command}` rejected a no-op decorator:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        assert!(output.stderr.is_empty());
+    }
+
+    let app = dir.join("application");
+    std::fs::create_dir_all(app.join("src")).expect("create application project");
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"decorator.app\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }",
+    )
+    .expect("write application manifest");
+    std::fs::write(
+        app.join("src/main.zrk"),
+        "fn dec Noop() { function(target) {} }\n\
+         @Noop fn main(): Void {}\n\
+         main();\n",
+    )
+    .expect("write decorated application");
+    for command in ["check", "build", "run"] {
+        let output = Command::new(compiler())
+            .args([command, "."])
+            .current_dir(&app)
+            .output()
+            .expect("execute decorated application project");
+        assert!(
+            output.status.success(),
+            "`zirk {command}` rejected an application project decorator:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    let package = dir.join("package");
+    std::fs::create_dir_all(package.join("src")).expect("create package project");
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"decorator.package\"; version: \"0.1.0\"; type: package; root: \"src/package.zrk\"; }\nsource \"src\";",
+    )
+    .expect("write package manifest");
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package decorator.package;\n\
+         fn dec Noop() { function(target) {} }\n\
+         @Noop share fn hello(): Void {}",
+    )
+    .expect("write decorated package");
+    for command in ["check", "build"] {
+        let output = Command::new(compiler())
+            .args([command, "."])
+            .current_dir(&package)
+            .output()
+            .expect("execute decorated package build");
+        assert!(
+            output.status.success(),
+            "`zirk {command}` rejected a package decorator:\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let _ = std::fs::remove_dir_all(dir);
+}
+
+#[test]
+fn native_frontend_expands_and_erases_all_five_decorator_targets() {
+    let dir = workspace("native-all-decorator-targets");
+    let source = dir.join("all-targets.zrk");
+    std::fs::write(
+        &source,
+        "fn dec Verify() {\n\
+             class(target) {}\n\
+             attribute(target) {}\n\
+             function(target) {}\n\
+             method(target) {}\n\
+             parameter(target) {}\n\
+         }\n\
+         @Verify class Account {\n\
+             @Verify mut id: Int32;\n\
+             construct(@Verify id: Int32) { this.id = id; }\n\
+             @Verify read(@Verify index: Int32): Int32 { return index; }\n\
+         }\n\
+         @Verify fn calculate(@Verify value: Int32): Int32 { return value; }\n\
+         fn main(): Void { inmut account = Account(1); calculate(account.read(0)); }\n\
+         main();\n",
+    )
+    .expect("write five-target decorator fixture");
+
+    let output = Command::new(compiler())
+        .arg("run")
+        .arg(&source)
+        .current_dir(&dir)
+        .output()
+        .expect("execute native five-target decorator fixture");
+    assert!(
+        output.status.success(),
+        "all five target kinds must pass expansion, erasure and native execution:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(output.stdout.is_empty());
+    assert!(output.stderr.is_empty());
+}
+
+#[test]
+fn source_package_clients_import_generated_public_members_and_reject_stale_lock_integrity() {
+    let dir = workspace("decorator-public-package-api");
+    let app = dir.join("application");
+    let package = dir.join("package");
+    std::fs::create_dir_all(app.join("src")).expect("create application source root");
+    std::fs::create_dir_all(package.join("src")).expect("create package source root");
+
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"decorator.client\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n\
+         dependencies { acme.models: { from: \"path:../package\"; version: \"^1.0\"; } }\n",
+    )
+    .expect("write client manifest");
+    std::fs::write(
+        app.join("src/main.zrk"),
+        "import { stdout } from std.io;\n\
+         import { User } from acme.models::api;\n\
+         fn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; stdout.println(id.to_string()); }\n\
+         main();",
+    )
+    .expect("write client importing generated field");
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"acme.models\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n\
+         source \"src\";\n",
+    )
+    .expect("write package manifest");
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package acme.models;\nshare mod api from \"./api\";",
+    )
+    .expect("write package root module");
+    let api_source = "share class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+        fn dec WithId() { class(target) { match target.transform { Augment(builder) => { builder.add_member(MemberDescriptor(\"id\", \"Int32\", \"public\", \"immutable\", false)); } _ => {} } } }\n\
+        /// Public user model.\n\
+        @WithId share class User {}";
+    let api_path = package.join("src/api.zrk");
+    std::fs::write(&api_path, api_source).expect("write decorated public package API");
+
+    let mut package_sink = zirk_diagnostics::DiagnosticSink::new();
+    let package_frontend = zirk_cli::frontend::run_frontend(&package, &mut package_sink)
+        .expect("build the expanded package API");
+    let package_api = zirk_cli::project::package_api_with_metadata(
+        "acme.models",
+        &package_frontend.program,
+        &package_frontend.sources,
+        &package_frontend.decorator_origins,
+    );
+    assert!(
+        package_api
+            .declarations
+            .iter()
+            .any(|declaration| declaration.starts_with("field User.id: Int32"))
+    );
+    assert!(
+        package_api
+            .documentation
+            .iter()
+            .any(|item| { item.declaration == "class User" && item.text == "Public user model." })
+    );
+    assert!(package_api.origins.iter().any(|origin| {
+        origin.declaration.starts_with("field User.id: Int32")
+            && origin.message.contains("@WithId")
+            && origin.application_file.ends_with("api.zrk")
+    }));
+    let original_api_fingerprint = package_api.fingerprint;
+
+    lock_local_dependency(&app, "acme.models", "../package");
+    let output = Command::new(compiler())
+        .args(["run", "."])
+        .current_dir(&app)
+        .output()
+        .expect("run client of decorated source package");
+    assert!(
+        output.status.success(),
+        "client must import the generated public member:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+
+    std::fs::write(&api_path, api_source.replace("\"Int32\"", "\"String\""))
+        .expect("change package output without refreshing the lock");
+    let mut changed_package_sink = zirk_diagnostics::DiagnosticSink::new();
+    let changed_package = zirk_cli::frontend::run_frontend(&package, &mut changed_package_sink)
+        .expect("rebuild the changed package API");
+    assert_ne!(
+        original_api_fingerprint,
+        zirk_cli::project::package_api("acme.models", &changed_package.program).fingerprint,
+        "a generated public type change updates the API fingerprint"
+    );
+    let stale = Command::new(compiler())
+        .args(["check", "."])
+        .current_dir(&app)
+        .output()
+        .expect("check stale decorated package lock");
+    assert!(!stale.status.success());
+    assert!(
+        String::from_utf8_lossy(&stale.stderr)
+            .contains("does not match the integrity hash in `zirk.lock`"),
+        "stale package output must fail integrity validation:\n{}",
+        String::from_utf8_lossy(&stale.stderr)
+    );
+    let _ = std::fs::remove_dir_all(dir);
+}
+
 /// A private working directory per test.
 fn workspace(name: &str) -> PathBuf {
     // Keep temporary projects outside the repository tree. A root `.zkinit`

@@ -1,16 +1,24 @@
 # Security and capability requirements
 
-Decorator expansion is a build-time supply-chain boundary. The current public
-Syntax API does not expose filesystem, environment, network, or process effects
-to decorator code. `.zkinit` has one finite `requires` list and no
-`during: build` or `compile_permissions` grant. A capability declaration is not
-consent to perform a host operation.
+Decorator expansion is a build-time supply-chain boundary. The current bounded
+executor has no filesystem, environment, network, process, clock, randomness,
+FFI, unsafe, or concurrency operations. `.zkinit` has one finite `requires`
+list and no `during: build` or `compile_permissions` grant. A capability
+declaration is not consent to perform a host operation.
 
-Every observed input becomes part of the expansion fingerprint. Changed
-requester versions, dependency paths, or observations invalidate affected
-cache nodes. Generated source returns through normal validation. Secrets must
-not enter public generated structure, source, IR, diagnostics, logs, cache
-keys, manifests, or lockfiles.
+Generated output returns through normal semantic validation. Project builds
+store validated compile-time events in `.zirk/cache/decorators` under
+versioned fingerprints. Writes are delayed until final semantic validation;
+failures and cancelled editor snapshots never publish entries. Corrupt,
+oversized, stale-schema, and wrong-project entries trigger recomputation.
+Entries are written to temporary files and renamed into place; platforms that
+cannot replace an existing file with rename may briefly expose a cache miss,
+never partial JSON. Ordinary semantic validation runs after each cache hit.
+
+Decorator code cannot read environment values, secret stores, files, or other
+host state. The cache key contains only fingerprints of observed compiler
+inputs; project authors must not supply secret material as source-authored
+decorator arguments or generated values.
 
 If a future compiler service adds a protected build-time effect, its operation
 boundary and consent contract must be specified before exposing it.

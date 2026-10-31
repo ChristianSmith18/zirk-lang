@@ -4,7 +4,13 @@ Decorators inspect typed declarations through the target-specific Syntax API; th
 
 A generic decorator expands once against its declaration and constraints, then specializes normally. Explicitly generated decorator applications enter a bounded later round; generated declarations are not decorated implicitly. Structural cycle detection and resource limits stop recursive expansion.
 
-Expansion is incrementally cached by decorator implementation/version, arguments, typed target, configuration, observed inputs, and transitive dependencies. Unchanged fingerprints reuse validated output. The current Syntax API exposes no protected host effects to decorators; `.zkinit` has no separate build permission phase.
+Project builds incrementally cache detached compile-time events by compiler/API
+version, decorator and helper source, typed arguments and target metadata,
+project identity, and project-global configuration. Only entries from a fully
+validated expansion are reused. Corrupt or mismatched entries cause
+recomputation, and ordinary semantic checking still runs after a hit. The
+current Syntax API exposes no protected host effects to decorators; `.zkinit`
+has no separate build permission phase.
 
 ---
 

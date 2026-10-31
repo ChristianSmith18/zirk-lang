@@ -19,6 +19,13 @@ use zirk_ir::{
 };
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 
+mod compile_time;
+pub use compile_time::{
+    CompileTimeBudget, CompileTimeExecution, CompileTimeExecutor, CompileTimeInput,
+    CompileTimeIntrinsicEvent, CompileTimeLimits, CompileTimeRecordIdentity,
+    preflight_compile_time,
+};
+
 /// Browser compatibility classification used by preflight and maintained as
 /// exhaustive matches so new IR variants cannot silently acquire support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +119,34 @@ pub enum Value {
     Nullable(Option<Box<Value>>),
     Heap(HeapId),
     Undefined,
+}
+
+impl Value {
+    /// Constructs a checked integer value for hosts that provide typed
+    /// compile-time arguments to the interpreter.
+    pub fn integer(value: i128, width: IntWidth) -> Result<Self, String> {
+        IntegerValue::from_literal(value, width).map(Self::Int)
+    }
+
+    pub const fn boolean(value: bool) -> Self {
+        Self::Boolean(value)
+    }
+
+    /// Returns a signed integer value when this is an integer of signed width.
+    pub fn as_signed_integer(&self) -> Option<(IntWidth, i128)> {
+        match self {
+            Self::Int(value) if value.width.signed() => Some((value.width, value.signed())),
+            _ => None,
+        }
+    }
+
+    /// Returns an unsigned integer value together with its declared width.
+    pub fn as_unsigned_integer(&self) -> Option<(IntWidth, u128)> {
+        match self {
+            Self::Int(value) if !value.width.signed() => Some((value.width, value.unsigned())),
+            _ => None,
+        }
+    }
 }
 
 /// Integer bits together with their declared Zirk width. Keeping the width
@@ -656,6 +691,7 @@ pub enum LimitFailure {
     CallDepth,
     Heap,
     Output,
+    BuilderOperations,
     Cancelled,
 }
 
@@ -1235,6 +1271,10 @@ pub struct Interpreter<'module> {
     module: Cow<'module, Module>,
     limits: InterpreterLimits,
     heap: Heap,
+    compile_time_profile: bool,
+    compile_time_builder_operation_limit: usize,
+    compile_time_builder_operations: usize,
+    compile_time_intrinsics: Vec<CompileTimeIntrinsicEvent>,
     deque_versions: HashMap<HeapId, u64>,
     priority_queue_orders: HashMap<HeapId, i32>,
     frames: Vec<Frame>,
@@ -1292,6 +1332,10 @@ impl<'module> Interpreter<'module> {
             module,
             limits,
             heap: Heap::default(),
+            compile_time_profile: false,
+            compile_time_builder_operation_limit: 0,
+            compile_time_builder_operations: 0,
+            compile_time_intrinsics: Vec::new(),
             deque_versions: HashMap::new(),
             priority_queue_orders: HashMap::new(),
             frames: Vec::new(),
@@ -1845,6 +1889,50 @@ impl<'module> Interpreter<'module> {
                 result => return result,
             }
         }
+    }
+
+    /// Executes one named IR function in this interpreter instance. The
+    /// embedding profile must preflight the selected entrypoint and its
+    /// reachable calls before using this lower-level entry path.
+    pub fn run_function_with_host(
+        &mut self,
+        name: &str,
+        arguments: Vec<Value>,
+        host: &mut dyn InterpreterHost,
+    ) -> ExecutionResult {
+        if self.main_started || !self.frames.is_empty() {
+            return self.internal(
+                "named function execution requires a fresh interpreter",
+                None,
+            );
+        }
+        if host.is_cancelled() {
+            return ExecutionResult::LimitFailure(LimitFailure::Cancelled);
+        }
+        let Some(function) = self
+            .module
+            .functions
+            .iter()
+            .position(|function| function.name == name)
+        else {
+            return self.internal(format!("verified module has no function `{name}`"), None);
+        };
+        if self.module.functions[function].params.len() != arguments.len() {
+            return self.internal(
+                format!(
+                    "function `{name}` expects {} argument(s), received {}",
+                    self.module.functions[function].params.len(),
+                    arguments.len()
+                ),
+                Some(self.module.functions[function].span),
+            );
+        }
+        if let Err(failure) = self.push_frame(function, arguments, None) {
+            return ExecutionResult::LimitFailure(failure);
+        }
+        self.main_started = true;
+        self.main_paused = true;
+        self.run_main_with_host(host)
     }
 
     /// Runs at most `max_steps` instruction or terminator steps before
@@ -2691,6 +2779,99 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn snapshot_compile_time_value(
+        &self,
+        value: &Value,
+        active: &mut HashSet<HeapId>,
+    ) -> Option<CompileTimeInput> {
+        match value {
+            Value::Heap(id) => {
+                if !active.insert(*id) {
+                    return None;
+                }
+                let result = match self.heap.get(*id)? {
+                    HeapEntry::String(value) | HeapEntry::Char(value) => {
+                        Some(CompileTimeInput::String(value.clone()))
+                    }
+                    HeapEntry::Array(values) | HeapEntry::List(values) => values
+                        .iter()
+                        .map(|value| self.snapshot_compile_time_value(value, active))
+                        .collect::<Option<Vec<_>>>()
+                        .map(CompileTimeInput::Sequence),
+                    HeapEntry::Tuple { layout, fields } => {
+                        let layout_id = *layout;
+                        let layout = self.module.values.get(layout_id as usize)?;
+                        if layout.fields.len() != fields.len() {
+                            None
+                        } else {
+                            layout
+                                .fields
+                                .iter()
+                                .zip(fields)
+                                .map(|(field, value)| {
+                                    self.snapshot_compile_time_value(value, active)
+                                        .map(|value| (field.name.clone(), value))
+                                })
+                                .collect::<Option<Vec<_>>>()
+                                .map(|fields| CompileTimeInput::TypedRecord {
+                                    identity: CompileTimeRecordIdentity::Value(layout_id),
+                                    type_name: layout.name.clone(),
+                                    fields,
+                                })
+                        }
+                    }
+                    HeapEntry::Enum { fields, .. } => fields
+                        .iter()
+                        .map(|value| self.snapshot_compile_time_value(value, active))
+                        .collect::<Option<Vec<_>>>()
+                        .map(CompileTimeInput::Record),
+                    HeapEntry::Object { layout, fields, .. } => {
+                        let layout_id = *layout;
+                        let layout = self.module.objects.get(layout_id as usize)?;
+                        if layout.fields.len() != fields.len() {
+                            None
+                        } else {
+                            layout
+                                .fields
+                                .iter()
+                                .zip(fields)
+                                .map(|(field, value)| {
+                                    self.snapshot_compile_time_value(value, active)
+                                        .map(|value| (field.name.clone(), value))
+                                })
+                                .collect::<Option<Vec<_>>>()
+                                .map(|fields| CompileTimeInput::TypedRecord {
+                                    identity: CompileTimeRecordIdentity::Object(layout_id),
+                                    type_name: layout.name.clone(),
+                                    fields,
+                                })
+                        }
+                    }
+                    HeapEntry::DynamicObject { properties, .. } => properties
+                        .iter()
+                        .map(|(_, value)| self.snapshot_compile_time_value(value, active))
+                        .collect::<Option<Vec<_>>>()
+                        .map(CompileTimeInput::Record),
+                    HeapEntry::DynamicValue { value, .. } => {
+                        self.snapshot_compile_time_value(value, active)
+                    }
+                    _ => None,
+                };
+                active.remove(id);
+                result
+            }
+            Value::Nullable(Some(value)) => self.snapshot_compile_time_value(value, active),
+            Value::Int(_)
+            | Value::Float { .. }
+            | Value::Decimal(_)
+            | Value::Boolean(_)
+            | Value::Void
+            | Value::Never
+            | Value::Nullable(None)
+            | Value::Undefined => Some(CompileTimeInput::Value(value.clone())),
+        }
+    }
+
     fn execute_instruction(
         &mut self,
         frame_index: usize,
@@ -3363,6 +3544,38 @@ impl<'module> Interpreter<'module> {
                     .map(|operand| self.value(frame_index, *operand))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(ExecutionFault::Internal)?;
+                if self.compile_time_profile
+                    && compile_time::compile_time_intrinsic_operation(callee).is_some()
+                {
+                    let operation = compile_time::compile_time_intrinsic_operation(callee)
+                        .expect("the operation was validated above");
+                    if operation.starts_with("builder.") || operation.starts_with("wrapper.") {
+                        if self.compile_time_builder_operations
+                            >= self.compile_time_builder_operation_limit
+                        {
+                            return Err(ExecutionFault::Limit(LimitFailure::BuilderOperations));
+                        }
+                        self.compile_time_builder_operations += 1;
+                    }
+                    let mut snapshots = Vec::with_capacity(arguments.len());
+                    for argument in &arguments {
+                        let mut active = HashSet::new();
+                        let snapshot = self
+                            .snapshot_compile_time_value(argument, &mut active)
+                            .ok_or_else(|| {
+                                ExecutionFault::Internal(format!(
+                                    "compile-time intrinsic `{callee}` received a value that cannot be detached from the invocation arena"
+                                ))
+                            })?;
+                        snapshots.push(snapshot);
+                    }
+                    self.compile_time_intrinsics.push(CompileTimeIntrinsicEvent {
+                        operation: operation.to_owned(),
+                        arguments: snapshots,
+                        span: instruction.span,
+                    });
+                    return Ok(instruction.result.map(|_| Value::Void));
+                }
                 if is_browser_intrinsic(callee) {
                     return self
                         .execute_browser_intrinsic(callee, &arguments, instruction.ty)

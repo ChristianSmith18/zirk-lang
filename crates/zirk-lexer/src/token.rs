@@ -97,6 +97,7 @@ pub enum Keyword {
     Thread,
     Sync,
     Dec,
+    Repeatable,
     Gen,
     Default,
     /// `static` members on classes: fields and methods accessed as
@@ -188,6 +189,7 @@ impl Keyword {
             "thread" => Thread,
             "sync" => Sync,
             "dec" => Dec,
+            "repeatable" => Repeatable,
             "gen" => Gen,
             "null" => Null,
             "default" => Default,
@@ -262,6 +264,7 @@ impl Keyword {
             Thread => "thread",
             Sync => "sync",
             Dec => "dec",
+            Repeatable => "repeatable",
             Gen => "gen",
             Null => "null",
             Default => "default",
@@ -309,7 +312,6 @@ impl Keyword {
             // Generators are the functional style of `LANGUAGE_SPEC` section 8,
             // which the roadmap places after the collections they iterate.
             Gen | Yield => Phase::SEVEN_B,
-            Dec => Phase::TEN,
             _ => return None,
         })
     }
@@ -526,6 +528,8 @@ pub enum TokenKind {
     FatArrow,
     /// `#`, introducing a member marker such as `#override`.
     Hash,
+    /// `@`, introducing a decorator application.
+    At,
 
     /// End of file. Always the last token.
     Eof,
@@ -628,6 +632,7 @@ impl TokenKind {
             Arrow => "->",
             FatArrow => "=>",
             Hash => "#",
+            At => "@",
             _ => "",
         }
     }

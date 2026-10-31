@@ -4,7 +4,7 @@
 //! rule. Tests are grouped by rule so that correspondence stays verifiable.
 
 use zirk_ast::*;
-use zirk_diagnostics::{DiagnosticSink, RenderStyle, SourceFile};
+use zirk_diagnostics::{DiagnosticSink, RenderStyle, SourceFile, SourceMap};
 use zirk_lexer::tokenize;
 use zirk_parser::{codes, parse};
 
@@ -3171,6 +3171,387 @@ fn invalid_member_modifier_on_a_function_parameter_is_targeted() {
 fn valid_unmodified_constructor_parameter_is_not_promoted() {
     let p = program("class User { construct(name: String) { } } fn main(): Void { }");
     assert!(p.classes[0].constructors[0].params[0].promoted.is_none());
+}
+
+#[test]
+fn decorator_declarations_parse_repeatability_targets_and_order_constraints() {
+    let source_text = "fn dec Pipeline(label: String)\n\
+        requires decorators [Route]\n\
+        before decorators [Audit]\n\
+        after decorators [Cache, Retry] {\n\
+            class(target) {}\n\
+            attribute(target) {}\n\
+            function(target) {}\n\
+            method(target) {}\n\
+            parameter(target) {}\n\
+        }\n\
+        repeatable fn dec Middleware(name: String) { function(target) {} }";
+    let parsed = program(source_text);
+
+    let declaration = &parsed.decorator_declarations[0];
+    assert!(!declaration.repeatable);
+    assert_eq!(declaration.name.name, "Pipeline");
+    assert_eq!(declaration.parameters[0].name.name, "label");
+    assert_eq!(
+        declaration
+            .dependencies
+            .iter()
+            .map(|dependency| dependency.kind)
+            .collect::<Vec<_>>(),
+        [
+            DecoratorDependencyKind::Requires,
+            DecoratorDependencyKind::Before,
+            DecoratorDependencyKind::After,
+        ]
+    );
+    assert_eq!(declaration.dependencies[2].names[0].name, "Cache");
+    assert_eq!(declaration.dependencies[2].names[1].name, "Retry");
+    assert_eq!(
+        declaration
+            .targets
+            .iter()
+            .map(|target| target.kind)
+            .collect::<Vec<_>>(),
+        [
+            DecoratorTargetKind::Class,
+            DecoratorTargetKind::Attribute,
+            DecoratorTargetKind::Function,
+            DecoratorTargetKind::Method,
+            DecoratorTargetKind::Parameter,
+        ]
+    );
+    assert_eq!(declaration.targets[0].binding.name, "target");
+    assert!(declaration.span.start < declaration.targets[0].span.start);
+    assert!(declaration.span.end > declaration.targets[4].span.end);
+    assert!(parsed.decorator_declarations[1].repeatable);
+    assert_eq!(parsed.decorator_declarations[1].name.name, "Middleware");
+}
+
+#[test]
+fn decorator_phase_and_wrapper_patterns_have_typed_variant_shapes_and_exact_payloads() {
+    let parsed = program(
+        "fn dec Trace() { function(item) {\n\
+             match item.transform {\n\
+                 Inspect(context) => {},\n\
+                 Augment(builder) => {},\n\
+                 Wrap(wrapper) => {\n\
+                     match item.wrap {\n\
+                         Before() => {},\n\
+                         After() => {},\n\
+                         After(result, _) => {},\n\
+                         Catch(error) => {},\n\
+                         Around(next) => {}\n\
+                     }\n\
+                 }\n\
+             }\n\
+         } }",
+    );
+    let body = &parsed.decorator_declarations[0].targets[0].body;
+    let Stmt::Expr(statement) = &body.statements[0] else {
+        panic!("transform match is an expression statement");
+    };
+    let Expr::Match(transform) = &statement.expr else {
+        panic!("target.transform is matched");
+    };
+    assert_eq!(transform.arms.len(), 3);
+    for (arm, variant) in transform.arms.iter().zip(["Inspect", "Augment", "Wrap"]) {
+        let Pattern::Variant(pattern) = &arm.pattern else {
+            panic!("phase patterns use the synthetic typed variant node");
+        };
+        assert_eq!(pattern.enum_name.name, "DecoratorTransform");
+        assert_eq!(pattern.variant.name, variant);
+        assert_eq!(pattern.bindings.len(), 1);
+    }
+
+    let ArmBody::Block(wrap_body) = &transform.arms[2].body else {
+        panic!("Wrap payload introduces a nested wrapper match");
+    };
+    let Stmt::Expr(statement) = &wrap_body.statements[0] else {
+        panic!("target.wrap is an expression statement");
+    };
+    let Expr::Match(wrappers) = &statement.expr else {
+        panic!("target.wrap is matched");
+    };
+    assert_eq!(
+        wrappers
+            .arms
+            .iter()
+            .map(|arm| match &arm.pattern {
+                Pattern::Variant(pattern) => {
+                    assert_eq!(pattern.enum_name.name, "DecoratorWrapper");
+                    (pattern.variant.name.as_str(), pattern.bindings.len())
+                }
+                _ => panic!("wrapper cases use the synthetic typed variant node"),
+            })
+            .collect::<Vec<_>>(),
+        [
+            ("Before", 0),
+            ("After", 0),
+            ("After", 2),
+            ("Catch", 1),
+            ("Around", 1)
+        ]
+    );
+    assert!(matches!(
+        &wrappers.arms[2].pattern,
+        Pattern::Variant(pattern) if matches!(pattern.bindings[1], Pattern::Wildcard(_))
+    ));
+}
+
+#[test]
+fn decorator_target_type_implements_accessor_parses_as_a_member_call() {
+    let source = "fn dec Check() { class(target) {\n\
+        if target.type.implements(Length) { target.warning(\"checked\"); }\n\
+    } }";
+    let mut sources = SourceMap::new();
+    let file = sources.add(SourceFile::new("decorator-type-accessor.zrk", source));
+    let mut sink = DiagnosticSink::new();
+    let tokens = tokenize(sources.file(file), &mut sink);
+    let program = parse(sources.file(file), &tokens, &mut sink);
+    assert!(
+        !sink.has_errors(),
+        "{}",
+        sink.render(zirk_diagnostics::RenderStyle::Human)
+    );
+    assert_eq!(program.decorator_declarations.len(), 1);
+    assert_eq!(program.decorator_declarations[0].targets.len(), 1);
+}
+
+#[test]
+fn decorator_phase_patterns_reject_wrong_group_and_wrapper_arities() {
+    let source = "fn dec Single() { function(item) { match item.transform { Inspect(context, applications) => {} } } }\n\
+                  repeatable fn dec Group() { function(item) { match item.transform { Inspect(context) => {} } } }\n\
+                  fn dec BadWrap() { function(item) { match item.wrap { Before(context) => {}, After(a, b, c) => {}, Catch() => {} } } }\n\
+                  fn dec AttributeWrap() { attribute(item) { match item.wrap { Before() => {} } } }\n\
+                  fn dec WrongTransform() { function(item) { match item.transform { Before() => {} } } }\n\
+                  fn dec WrongWrapper() { function(item) { match item.wrap { Inspect(context) => {} } } }";
+    let source = SourceFile::new("decorator-phases.zrk", source);
+    let mut sink = DiagnosticSink::new();
+    let tokens = tokenize(&source, &mut sink);
+    let _ = parse(&source, &tokens, &mut sink);
+    let phase_errors = sink
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == codes::MALFORMED_DECORATOR)
+        .count();
+    assert!(
+        phase_errors >= 8,
+        "{phase_errors} targeted phase errors expected"
+    );
+}
+
+#[test]
+fn decorator_applications_attach_in_order_to_every_supported_target_and_keep_hash_marker() {
+    let source_text = "@ClassTag\n\
+        class User {\n\
+            @FieldRule\n\
+            private inmut title: String;\n\
+            #override @Audit() save(@Validated id: Int32): Void {}\n\
+            construct(@Injected public initial: Int32, @Required label: String) {}\n\
+        }\n\
+        abstract class Base { @Signature abstract read(): String; }\n\
+        contract Reader { @ContractSignature read(): String; }\n\
+        @TopTag(2) @Second\n\
+        fn process(@Input value: String): Void {}\n\
+        fn main(): Void { mut f = (@LambdaParam x: Int32): Int32 => x; }";
+    let parsed = program(source_text);
+    let class = &parsed.classes[0];
+    assert_eq!(class.decorators.len(), 1);
+    assert_eq!(class.decorators[0].name.name, "ClassTag");
+    assert_eq!(
+        source_text
+            .get(class.decorators[0].span.start as usize..class.decorators[0].span.end as usize),
+        Some("@ClassTag")
+    );
+    assert_eq!(class.fields[0].decorators[0].name.name, "FieldRule");
+    assert_eq!(
+        source_text.get(
+            class.fields[0].decorators[0].span.start as usize
+                ..class.fields[0].decorators[0].span.end as usize
+        ),
+        Some("@FieldRule")
+    );
+
+    let method = &class.methods[0];
+    assert!(method.is_override, "#override remains a separate marker");
+    assert_eq!(method.decorators[0].name.name, "Audit");
+    assert_eq!(
+        source_text
+            .get(method.decorators[0].span.start as usize..method.decorators[0].span.end as usize),
+        Some("@Audit()")
+    );
+    assert_eq!(method.params[0].decorators[0].name.name, "Validated");
+    assert_eq!(
+        source_text.get(
+            method.params[0].decorators[0].span.start as usize
+                ..method.params[0].decorators[0].span.end as usize
+        ),
+        Some("@Validated")
+    );
+
+    let constructor_params = &class.constructors[0].params;
+    assert_eq!(constructor_params[0].decorators[0].name.name, "Injected");
+    assert_eq!(
+        source_text.get(
+            constructor_params[0].decorators[0].span.start as usize
+                ..constructor_params[0].decorators[0].span.end as usize
+        ),
+        Some("@Injected")
+    );
+    assert!(constructor_params[0].promoted.is_some());
+    assert_eq!(constructor_params[1].decorators[0].name.name, "Required");
+    assert_eq!(
+        source_text.get(
+            constructor_params[1].decorators[0].span.start as usize
+                ..constructor_params[1].decorators[0].span.end as usize
+        ),
+        Some("@Required")
+    );
+    assert!(constructor_params[1].promoted.is_none());
+
+    let function = &parsed.functions[0];
+    assert_eq!(
+        function
+            .decorators
+            .iter()
+            .map(|item| item.name.name.as_str())
+            .collect::<Vec<_>>(),
+        ["TopTag", "Second"]
+    );
+    assert_eq!(
+        source_text.get(
+            function.decorators[0].span.start as usize..function.decorators[0].span.end as usize
+        ),
+        Some("@TopTag(2)")
+    );
+    assert_eq!(function.params[0].decorators[0].name.name, "Input");
+    assert_eq!(
+        source_text.get(
+            function.params[0].decorators[0].span.start as usize
+                ..function.params[0].decorators[0].span.end as usize
+        ),
+        Some("@Input")
+    );
+    assert_eq!(parsed.classes[1].kind, ClassKind::Abstract);
+    assert_eq!(
+        parsed.classes[1].methods[0].decorators[0].name.name,
+        "Signature"
+    );
+    assert_eq!(
+        parsed.contracts[0].methods[0].decorators[0].name.name,
+        "ContractSignature"
+    );
+    let Stmt::Let(local) = &parsed.functions[1].body.statements[0] else {
+        panic!("expected a local lambda");
+    };
+    let Expr::Lambda(lambda) = local.init.as_ref().expect("lambda initializer") else {
+        panic!("expected lambda expression");
+    };
+    assert_eq!(lambda.params[0].decorators[0].name.name, "LambdaParam");
+    assert_eq!(
+        source_text.get(
+            lambda.params[0].decorators[0].span.start as usize
+                ..lambda.params[0].decorators[0].span.end as usize
+        ),
+        Some("@LambdaParam")
+    );
+}
+
+#[test]
+fn unsupported_decorator_targets_and_malformed_clauses_report_targeted_errors_and_recover() {
+    let source_text = "fn dec Bad() requires decorators [] { construct(target) {} }\n\
+        @Wrong enum Status { Ready }\n\
+        fn survivor(): Void {}";
+    let source = SourceFile::new("decorators.zrk", source_text);
+    let mut sink = DiagnosticSink::new();
+    let tokens = tokenize(&source, &mut sink);
+    let parsed = parse(&source, &tokens, &mut sink);
+    let rendered = sink.render(RenderStyle::Human);
+    assert!(
+        rendered.contains(codes::MALFORMED_DECORATOR.as_str()),
+        "{rendered}"
+    );
+    assert!(
+        rendered.contains(codes::INVALID_DECORATOR_TARGET.as_str()),
+        "{rendered}"
+    );
+    assert!(parsed.decorator_declarations.len() == 1);
+    assert!(parsed.enums.iter().any(|item| item.name.name == "Status"));
+    assert!(
+        parsed
+            .functions
+            .iter()
+            .any(|item| item.name.name == "survivor")
+    );
+}
+
+#[test]
+fn every_other_declaration_family_rejects_decorators_with_targeted_diagnostics() {
+    let source_text = "@Ignored mod hidden { fn nested(): Void {} }\n\
+        @Ignored extern \"C\" fn foreign(): Void;\n\
+        @Ignored enum Status { Ready }\n\
+        @Ignored type Alias = Int32;\n\
+        @Ignored contract Named {}\n\
+        @Ignored trait Printable {}\n\
+        class User { @Ignored construct() {} }\n\
+        fn survivor(): Void {}";
+    let source = SourceFile::new("unsupported-decorators.zrk", source_text);
+    let mut sink = DiagnosticSink::new();
+    let tokens = tokenize(&source, &mut sink);
+    let parsed = parse(&source, &tokens, &mut sink);
+    let invalid_targets = sink
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.code == codes::INVALID_DECORATOR_TARGET)
+        .count();
+    assert!(invalid_targets >= 7, "{}", sink.render(RenderStyle::Human));
+    assert!(parsed.enums.iter().any(|item| item.name.name == "Status"));
+    assert!(
+        parsed
+            .contracts
+            .iter()
+            .any(|item| item.name.name == "Named")
+    );
+    assert!(
+        parsed
+            .contracts
+            .iter()
+            .any(|item| item.name.name == "Printable")
+    );
+    assert!(parsed.classes.iter().any(|item| item.name.name == "User"));
+    assert!(
+        parsed
+            .functions
+            .iter()
+            .any(|item| item.name.name == "survivor")
+    );
+}
+
+#[test]
+fn malformed_application_recovers_at_next_declaration_without_absorbing_member_markers() {
+    let source = SourceFile::new(
+        "decorators.zrk",
+        "@Broken(]\nfn survivor(): Void {}\nclass Child { #override @Audit update(): Void {} }",
+    );
+    let mut sink = DiagnosticSink::new();
+    let tokens = tokenize(&source, &mut sink);
+    let parsed = parse(&source, &tokens, &mut sink);
+    let rendered = sink.render(RenderStyle::Human);
+    assert!(
+        rendered.contains(codes::MALFORMED_DECORATOR.as_str()),
+        "{rendered}"
+    );
+    assert!(
+        parsed
+            .functions
+            .iter()
+            .any(|item| item.name.name == "survivor")
+    );
+    assert!(parsed.classes[0].methods[0].is_override);
+    assert_eq!(
+        parsed.classes[0].methods[0].decorators[0].name.name,
+        "Audit"
+    );
 }
 
 #[test]

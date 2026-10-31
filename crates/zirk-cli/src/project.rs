@@ -193,6 +193,215 @@ pub struct Lockfile {
 pub struct PackageApi {
     pub package: String,
     pub declarations: Vec<String>,
+    /// Deterministic hash of this summary. Generated public class members
+    /// participate; this is not the future `.zpkg` compatibility analysis.
+    pub fingerprint: String,
+    pub documentation: Vec<PackageApiDocumentation>,
+    pub origins: Vec<PackageApiOrigin>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageApiDocumentation {
+    pub declaration: String,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PackageApiOrigin {
+    pub declaration: String,
+    pub generated_file: String,
+    pub generated_start: u32,
+    pub generated_end: u32,
+    pub application_file: String,
+    pub application_start: u32,
+    pub application_end: u32,
+    pub message: String,
+}
+
+/// Extends the deterministic declaration summary with source documentation
+/// and decorator-origin chains for current source-package inspection.
+pub fn package_api_with_metadata(
+    package: impl Into<String>,
+    program: &Program,
+    sources: &zirk_diagnostics::SourceMap,
+    decorator_origins: &[zirk_decorators::ExpansionOrigin],
+) -> PackageApi {
+    let mut api = package_api(package, program);
+    for function in program.functions.iter().filter(|function| function.shared) {
+        add_package_documentation(
+            &mut api.documentation,
+            &format!("fn {}", function.name.name),
+            function.span,
+            sources,
+        );
+    }
+    for class in program.classes.iter().filter(|class| class.shared) {
+        add_package_documentation(
+            &mut api.documentation,
+            &format!("class {}", class.name.name),
+            class.span,
+            sources,
+        );
+        for field in class
+            .fields
+            .iter()
+            .filter(|field| field.visibility == zirk_ast::Visibility::Public)
+        {
+            let declaration = format!(
+                "field {}.{}: {} [{} {}{}]",
+                class.name.name,
+                field.name.name,
+                package_type_name(&field.ty),
+                field.visibility.as_str(),
+                match field.mutability {
+                    zirk_ast::Mutability::Mutable => "mut",
+                    zirk_ast::Mutability::Immutable => "inmut",
+                    zirk_ast::Mutability::Strict => "inmut::strict",
+                },
+                if field.is_static { " static" } else { "" },
+            );
+            add_package_documentation(&mut api.documentation, &declaration, field.span, sources);
+            append_package_origins(
+                &mut api.origins,
+                &declaration,
+                field.span,
+                sources,
+                decorator_origins,
+            );
+        }
+        for method in class
+            .methods
+            .iter()
+            .filter(|method| method.visibility == zirk_ast::Visibility::Public)
+        {
+            let declaration = format!(
+                "method {}.{}({}) -> {}{}{}",
+                class.name.name,
+                method.name.name,
+                package_parameters(&method.params),
+                method
+                    .return_type
+                    .as_ref()
+                    .map(package_type_name)
+                    .unwrap_or_else(|| "<inferred>".into()),
+                if method.is_static { " static" } else { "" },
+                method
+                    .throws
+                    .as_ref()
+                    .map(|throws| format!(" throws {}", package_type_name(throws)))
+                    .unwrap_or_default(),
+            );
+            add_package_documentation(&mut api.documentation, &declaration, method.span, sources);
+            append_package_origins(
+                &mut api.origins,
+                &declaration,
+                method.span,
+                sources,
+                decorator_origins,
+            );
+        }
+    }
+    api.documentation
+        .sort_by(|left, right| left.declaration.cmp(&right.declaration));
+    api.origins.sort_by(|left, right| {
+        (
+            &left.declaration,
+            &left.generated_file,
+            left.generated_start,
+        )
+            .cmp(&(
+                &right.declaration,
+                &right.generated_file,
+                right.generated_start,
+            ))
+    });
+    api
+}
+
+fn add_package_documentation(
+    documentation: &mut Vec<PackageApiDocumentation>,
+    declaration: &str,
+    span: zirk_diagnostics::Span,
+    sources: &zirk_diagnostics::SourceMap,
+) {
+    let source = sources.file(span.file);
+    let prefix = &source.text()[..(span.start as usize).min(source.text().len())];
+    let mut lines = Vec::new();
+    let mut saw_doc_line = false;
+    for line in prefix.lines().rev() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("///") {
+            saw_doc_line = true;
+            lines.push(trimmed.trim_start_matches("///").trim().to_owned());
+        } else if trimmed.starts_with('@')
+            || trimmed.starts_with('#')
+            || (trimmed.is_empty() && !saw_doc_line)
+        {
+            continue;
+        } else {
+            break;
+        }
+    }
+    if lines.is_empty() {
+        return;
+    }
+    lines.reverse();
+    documentation.push(PackageApiDocumentation {
+        declaration: declaration.to_owned(),
+        text: lines.join("\n"),
+    });
+}
+
+fn append_package_origins(
+    output: &mut Vec<PackageApiOrigin>,
+    declaration: &str,
+    generated_span: zirk_diagnostics::Span,
+    sources: &zirk_diagnostics::SourceMap,
+    origins: &[zirk_decorators::ExpansionOrigin],
+) {
+    let mut pending = origins
+        .iter()
+        .filter(|origin| {
+            origin.generated_file == sources.file(generated_span.file).name()
+                && origin.generated_start <= generated_span.start
+                && generated_span.start <= origin.generated_end
+        })
+        .collect::<Vec<_>>();
+    pending.sort_by_key(|origin| origin.generated_end.saturating_sub(origin.generated_start));
+    let mut visited = std::collections::BTreeSet::new();
+    for origin in pending {
+        let mut current = Some(origin);
+        while let Some(origin) = current {
+            let application = origin.application_span;
+            let application_file = sources.file(application.file).name();
+            let key = (
+                origin.generated_file.clone(),
+                origin.generated_start,
+                origin.generated_end,
+                application_file.to_owned(),
+                application.start,
+                application.end,
+            );
+            if !visited.insert(key) {
+                break;
+            }
+            output.push(PackageApiOrigin {
+                declaration: declaration.to_owned(),
+                generated_file: origin.generated_file.clone(),
+                generated_start: origin.generated_start,
+                generated_end: origin.generated_end,
+                application_file: application_file.to_owned(),
+                application_start: application.start,
+                application_end: application.end,
+                message: origin.message.clone(),
+            });
+            current = origins.iter().find(|parent| {
+                parent.generated_file == application_file
+                    && parent.generated_start <= application.start
+                    && application.start <= parent.generated_end
+            });
+        }
+    }
 }
 
 pub fn package_api(package: impl Into<String>, program: &Program) -> PackageApi {
@@ -204,13 +413,62 @@ pub fn package_api(package: impl Into<String>, program: &Program) -> PackageApi 
             .filter(|decl| decl.shared)
             .map(|decl| format!("fn {}", decl.name.name)),
     );
-    declarations.extend(
-        program
-            .classes
+    for class in program.classes.iter().filter(|decl| decl.shared) {
+        declarations.push(format!("class {}", class.name.name));
+        for field in class
+            .fields
             .iter()
-            .filter(|decl| decl.shared)
-            .map(|decl| format!("class {}", decl.name.name)),
-    );
+            .filter(|field| field.visibility == zirk_ast::Visibility::Public)
+        {
+            declarations.push(format!(
+                "field {}.{}: {} [{} {}{}]",
+                class.name.name,
+                field.name.name,
+                package_type_name(&field.ty),
+                field.visibility.as_str(),
+                match field.mutability {
+                    zirk_ast::Mutability::Mutable => "mut",
+                    zirk_ast::Mutability::Immutable => "inmut",
+                    zirk_ast::Mutability::Strict => "inmut::strict",
+                },
+                if field.is_static { " static" } else { "" },
+            ));
+        }
+        for method in class
+            .methods
+            .iter()
+            .filter(|method| method.visibility == zirk_ast::Visibility::Public)
+        {
+            declarations.push(format!(
+                "method {}.{}({}) -> {}{}{}",
+                class.name.name,
+                method.name.name,
+                package_parameters(&method.params),
+                method
+                    .return_type
+                    .as_ref()
+                    .map(package_type_name)
+                    .unwrap_or_else(|| "<inferred>".into()),
+                if method.is_static { " static" } else { "" },
+                method
+                    .throws
+                    .as_ref()
+                    .map(|throws| format!(" throws {}", package_type_name(throws)))
+                    .unwrap_or_default(),
+            ));
+        }
+        for constructor in class
+            .constructors
+            .iter()
+            .filter(|constructor| constructor.visibility == zirk_ast::Visibility::Public)
+        {
+            declarations.push(format!(
+                "construct {}({})",
+                class.name.name,
+                package_parameters(&constructor.params),
+            ));
+        }
+    }
     declarations.extend(
         program
             .enums
@@ -239,10 +497,80 @@ pub fn package_api(package: impl Into<String>, program: &Program) -> PackageApi 
             .map(|module| format!("mod {}", module.name.name)),
     );
     declarations.sort();
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(b"zirk-package-api-v1\0");
+    for declaration in &declarations {
+        fingerprint.update((declaration.len() as u64).to_le_bytes());
+        fingerprint.update(declaration.as_bytes());
+    }
+    let fingerprint = format!("sha256:{:x}", fingerprint.finalize());
     PackageApi {
         package: package.into(),
         declarations,
+        fingerprint,
+        documentation: Vec::new(),
+        origins: Vec::new(),
     }
+}
+
+fn package_parameters(parameters: &[zirk_ast::Param]) -> String {
+    parameters
+        .iter()
+        .map(|parameter| {
+            format!(
+                "{}{}: {}{}{}",
+                if parameter.variadic { "..." } else { "" },
+                parameter.name.name,
+                package_type_name(&parameter.ty),
+                if parameter.optional { "?" } else { "" },
+                if parameter.default.is_some() {
+                    " = …"
+                } else {
+                    ""
+                },
+            )
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn package_type_name(ty: &zirk_ast::TypeRef) -> String {
+    let mut name = ty.name.clone();
+    if !ty.arguments.is_empty() {
+        name.push('<');
+        name.push_str(
+            &ty.arguments
+                .iter()
+                .map(package_type_name)
+                .collect::<Vec<_>>()
+                .join(", "),
+        );
+        name.push('>');
+    }
+    if ty.nullable {
+        name.push('?');
+    }
+    if !ty.union_with.is_empty() {
+        name.push_str(" | ");
+        name.push_str(
+            &ty.union_with
+                .iter()
+                .map(package_type_name)
+                .collect::<Vec<_>>()
+                .join(" | "),
+        );
+    }
+    if !ty.intersection_with.is_empty() {
+        name.push_str(" & ");
+        name.push_str(
+            &ty.intersection_with
+                .iter()
+                .map(package_type_name)
+                .collect::<Vec<_>>()
+                .join(" & "),
+        );
+    }
+    name
 }
 
 /// Minimal inspectable package envelope. Creation/publishing remains disabled
@@ -2205,6 +2533,27 @@ inspect_interfaces: { enabled: true; during: runtime; }
         let program = zirk_parser::parse(&source, &tokens, &mut sink);
         let api = package_api("acme.api", &program);
         assert_eq!(api.declarations, vec!["fn visible"]);
+        assert!(api.fingerprint.starts_with("sha256:"));
+    }
+
+    #[test]
+    fn public_api_fingerprint_includes_public_class_member_shape() {
+        fn compile_api(source_text: &str) -> PackageApi {
+            let source = zirk_diagnostics::SourceFile::new("api.zrk", source_text);
+            let mut sink = zirk_diagnostics::DiagnosticSink::new();
+            let tokens = zirk_lexer::tokenize(&source, &mut sink);
+            let program = zirk_parser::parse(&source, &tokens, &mut sink);
+            package_api("acme.api", &program)
+        }
+
+        let integer = compile_api("share class User { public inmut id: Int32; }");
+        let text = compile_api("share class User { public inmut id: String; }");
+        assert!(
+            integer
+                .declarations
+                .contains(&"field User.id: Int32 [public inmut]".into())
+        );
+        assert_ne!(integer.fingerprint, text.fingerprint);
     }
 
     #[test]
@@ -2215,6 +2564,9 @@ inspect_interfaces: { enabled: true; during: runtime; }
             PackageApi {
                 package: "acme.api".into(),
                 declarations: vec!["fn visible".into()],
+                fingerprint: "sha256:test".into(),
+                documentation: Vec::new(),
+                origins: Vec::new(),
             },
         );
         assert!(!plan.publishable);

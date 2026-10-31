@@ -1,0 +1,11 @@
+import { JSONCodec } from std.json;
+
+class Person implements JSONCodec<Person> {
+    name: String;
+    nickname: Int128?;
+
+    construct(name: String, nickname: Int128?) {
+        this.name = name;
+        this.nickname = nickname;
+    }
+}

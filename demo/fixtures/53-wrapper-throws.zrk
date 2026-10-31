@@ -1,0 +1,103 @@
+import { stdout } from std.io;
+
+class Problem implements Throwable {
+    inmut reason: String;
+
+    construct(reason: String) {
+        this.reason = reason;
+    }
+
+    #override message(): String {
+        return this.reason;
+    }
+
+    #override code(): String {
+        return "PROBLEM";
+    }
+
+    #override cause(): Error? {
+        return null;
+    }
+
+    #override stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+fn dec TraceFailure() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println("before " + target.name);
+                    }
+                    Catch(error) => {
+                        stdout.println("caught wrapper");
+                        throw error;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec RecoverFailure() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Catch(error) => {
+                        if error.message() == "handled" {
+                            stdout.println("recovered " + error.message());
+                            return 42;
+                        } else {
+                            throw error;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@TraceFailure
+fn fail(): Int32 throws Problem {
+    throw Problem("still visible");
+}
+
+@RecoverFailure
+fn recover(alternate: Boolean): Int32 throws Problem | InvalidArgumentError {
+    if alternate {
+        throw InvalidArgumentError("still visible alternate");
+    }
+    throw Problem("handled");
+}
+
+fn main(): Void {
+    try {
+        _ = fail();
+    } catch Problem(error) {
+        stdout.println(error.message());
+    }
+    try {
+        stdout.println(recover(false));
+    } catch Problem(error) {
+        stdout.println("escaped " + error.message());
+    } catch InvalidArgumentError(error) {
+        stdout.println("escaped " + error.message());
+    }
+    try {
+        _ = recover(true);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    } catch Problem(error) {
+        stdout.println("escaped " + error.message());
+    }
+}
+
+main();

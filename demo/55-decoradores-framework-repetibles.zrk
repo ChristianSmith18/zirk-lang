@@ -1,0 +1,68 @@
+import { stdout } from std.io;
+
+class MiddlewareDescriptor {
+    key: String;
+    stage: String;
+
+    construct(key: String, stage: String) {
+        this.key = key;
+        this.stage = stage;
+    }
+}
+
+fn middleware_key(name: String, stage: String): String {
+    return name + "@" + stage;
+}
+
+fn dec PreparePipeline() {
+    class(target) {
+        match target.transform {
+            Inspect(context) => {
+                target.note("inspecting middleware pipeline " + target.name);
+            }
+            _ => {}
+        }
+    }
+}
+
+repeatable fn dec Middleware(name: String, stage: String)
+    requires decorators [PreparePipeline]
+    before decorators [SealPipeline]
+{
+    class(target) {
+        match target.transform {
+            Augment(builder, applications) => {
+                for application in applications {
+                    builder.add_registry_entry(
+                        "middlewares",
+                        MiddlewareDescriptor(
+                            middleware_key(application.arguments.name, application.arguments.stage),
+                            application.arguments.stage,
+                        ),
+                    );
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec SealPipeline() after decorators [Middleware] {
+    class(target) {}
+}
+
+@PreparePipeline
+@Middleware("Auth", "before")
+@Middleware("Metrics", "after")
+@SealPipeline
+class Server {}
+
+fn main(): Void {
+    inmut middlewares: List<MiddlewareDescriptor> =
+        Server.middlewares as List<MiddlewareDescriptor>;
+    for middleware in middlewares {
+        stdout.println(middleware.key + " " + middleware.stage);
+    }
+}
+
+main();

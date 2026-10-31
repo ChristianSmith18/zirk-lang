@@ -1,0 +1,26 @@
+fn dec GenericAround() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        return next(value);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@GenericAround
+fn identity<T>(value: T): T {
+    return value;
+}
+
+fn main(): Void {
+    _ = identity(7);
+}
+
+main();
