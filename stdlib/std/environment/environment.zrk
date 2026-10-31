@@ -137,9 +137,17 @@ share class Environment {
 
 // Redacted even in ordinary string formatting; no accessor reveals contents.
 share class SecretString {
-    construct(private inmut value: String) { }
+    private inmut value: String;
+
+    construct(value: String) { this.value = value; }
 
     #override to_string(): String { return "<redacted>"; }
+
+    // Add an authorization scheme or other header prefix without exposing
+    // the secret as an ordinary application String.
+    with_prefix(prefix: String): SecretString {
+        return SecretString(prefix + this.value);
+    }
 }
 
 share type Env = Environment;
