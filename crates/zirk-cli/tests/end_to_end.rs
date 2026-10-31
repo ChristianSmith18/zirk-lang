@@ -15,6 +15,10 @@ use std::process::{Command, Stdio};
 
 type TestCommand = Command;
 
+// Native project startup can compile substantial standard-library code before
+// binding the test server. Keep loopback clients alive for up to one minute.
+const LOOPBACK_CONNECT_ATTEMPTS: usize = 1_200;
+
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
     // The test binary lives in `<target>/<profile>/deps/`; the CLI is one level
@@ -3148,13 +3152,13 @@ fn bundled_std_http_websocket_server_dispatches_approved_owner_task_session() {
         tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(async move {
             let endpoint = format!("ws://{address}/socket");
             let mut malformed_stream = None;
-            for _ in 0..200 {
+            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
                 match tokio::net::TcpStream::connect(address).await {
                     Ok(connected) => { malformed_stream = Some(connected); break; }
-                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(25)).await,
+                    Err(_) => tokio::time::sleep(std::time::Duration::from_millis(50)).await,
                 }
             }
-            let mut malformed_stream = malformed_stream.expect("Zirk WebSocket server should start within five seconds");
+            let mut malformed_stream = malformed_stream.expect("Zirk WebSocket server should start within one minute");
             use tokio::io::{AsyncReadExt, AsyncWriteExt};
             malformed_stream.write_all(b"GET /socket HTTP/1.1\r\nHost: localhost\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n\r\n").await.unwrap();
             let mut malformed_response = Vec::new();
@@ -9357,7 +9361,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     let address_for_client = address;
     let client = std::thread::spawn(move || {
         let mut stream = None;
-        for _ in 0..100 {
+        for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
             if let Ok(connected) = std::net::TcpStream::connect(address_for_client) {
                 stream = Some(connected);
                 break;
@@ -9677,7 +9681,7 @@ fn bundled_http_server_invokes_handler_on_accepted_stream() {
     let client_address = address;
     let client = std::thread::spawn(move || {
         let mut stream = None;
-        for _ in 0..100 {
+        for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
             if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                 stream = Some(connected);
                 break;
@@ -10000,7 +10004,7 @@ fn main(): Void {{
     let client = std::thread::spawn(move || {
         use std::io::{Read, Write};
         let mut stream = None;
-        for _ in 0..100 {
+        for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
             if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                 stream = Some(connected);
                 break;

@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+
+class Subject {
+    construct(fail: Boolean) throws InvalidArgumentError {
+        if fail {
+            throw InvalidArgumentError("initialization failed");
+        }
+    }
+}
+
+fn main(): Void {
+    try {
+        mut subject: Subject = Subject(true);
+        stdout.println("not caught");
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();
