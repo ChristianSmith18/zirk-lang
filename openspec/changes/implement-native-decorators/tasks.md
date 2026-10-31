@@ -91,8 +91,8 @@
 - [x] 8.6 Add `demo/55-decoradores-framework-repetibles.zrk` combining repeatable middleware, dependency/order constraints, a generated static registry, and a pure helper; verify `cargo run -p zirk-cli --bin zirk -- run demo/55-decoradores-framework-repetibles.zrk` succeeds without runtime decorator metadata.
 - [x] 8.7 Update `docs/DECORATOR_SEMANTICS.md`, target/authoring tutorials, attribute reference, expansion pipeline, permissions guidance, and compiler/API docs to match implemented pure execution, limits, caching, errors, and erasure; verify all examples compile and internal links resolve.
 - [x] 8.8 Update feature matrix, getting-started status, limitations, and roadmap only after the corresponding implementation evidence exists; verify status wording distinguishes parser, semantic, native, browser, tool, and package coverage.
-- [ ] 8.9 Commit authoritative repository documentation before website synchronization; run `./scripts/sync-website-content.sh`, review all changes in `../zirk-lang-site`, and validate the website against the exact committed Zirk revision.
-- [ ] 8.10 If project-status evidence changed, review the site's status catalog and run the synchronization with an explicit reviewed `--audit-date YYYY-MM-DD`; verify generated checksums and public implementation claims match the reviewed evidence.
+- [x] 8.9 Commit authoritative repository documentation before website synchronization; run `./scripts/sync-website-content.sh`, review all changes in `../zirk-lang-site`, and validate the website against the exact committed Zirk revision.
+- [x] 8.10 If project-status evidence changed, review the site's status catalog and run the synchronization with an explicit reviewed `--audit-date YYYY-MM-DD`; verify generated checksums and public implementation claims match the reviewed evidence.
 
 ## 9. Full Verification and Release Readiness
 
@@ -101,4 +101,4 @@
 - [ ] 9.3 Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `./scripts/check-format.sh`, and `cargo test --workspace -- --test-threads=1`; verify formatting, lint, canonical docs, and workspace tests all pass.
 - [x] 9.4 Run `openspec validate implement-native-decorators --strict` and `openspec validate --specs --strict`; verify deltas match canonical specs and every documented scenario is represented by a test or explicit observable validation.
 - [x] 9.5 Review benchmark results for cold expansion, warm no-change build, one-target invalidation, repeated groups, and large bounded pure computations; record hardware/toolchain and select documented initial fuel, round, and output limits.
-- [ ] 9.6 Review `git diff --check`, source/status claims, cache schema, all five target fixtures, runnable demo outputs, and the companion website diff; verify the feature is marked implemented only where the evidence matrix is complete.
+- [x] 9.6 Review `git diff --check`, source/status claims, cache schema, all five target fixtures, runnable demo outputs, and the companion website diff; verify the feature is marked implemented only where the evidence matrix is complete.
