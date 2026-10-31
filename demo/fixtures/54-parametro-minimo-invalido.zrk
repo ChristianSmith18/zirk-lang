@@ -1,0 +1,28 @@
+import { stdout } from std.io;
+
+fn dec Minimum(minimum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_least(minimum); }
+            _ => {}
+        }
+    }
+}
+
+class Counter {
+    value: Int32;
+
+    construct(@Minimum(3) value: Int32) {
+        this.value = value;
+    }
+}
+
+fn main(): Void {
+    try {
+        _ = Counter(2);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

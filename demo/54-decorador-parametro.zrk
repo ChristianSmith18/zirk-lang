@@ -1,0 +1,37 @@
+import { stdout } from std.io;
+
+fn dec Minimum(minimum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Inspect(context) => {
+                if target.type.name != "Int32" {
+                    target.error("@Minimum requires an Int32 parameter");
+                }
+                target.note("checked parameter " + target.name);
+            }
+            Augment(builder) => {
+                builder.require_at_least(minimum);
+            }
+            _ => {}
+        }
+    }
+}
+
+class Counter {
+    value: Int32;
+
+    construct(@Minimum(3) value: Int32) {
+        this.value = value;
+    }
+}
+
+fn main(): Void {
+    try {
+        inmut counter: Counter = Counter(3);
+        stdout.println(counter.value);
+    } catch InvalidArgumentError(error) {
+        stdout.println("invalid counter: " + error.message());
+    }
+}
+
+main();

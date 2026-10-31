@@ -1,6 +1,27 @@
 # Zirk Decorator Semantics
 
-Status: normative design source for Zirk 1.x. This document defines the language contract that compiler, tooling, framework, and handbook implementations must follow. Decorators are not implemented by the current compiler phase unless the feature-status documentation says otherwise.
+Status: normative design source for Zirk 1.x. This document defines the language contract that compiler, tooling, framework, and handbook implementations must follow. The current compiler implements a subset; the status note below separates executable behavior from the complete language contract.
+
+> **Implementation status (2026-10-31):** parsing, typed metadata inspection
+> for all five targets, bounded pure compile-time execution, diagnostics,
+> erasure, additive public class fields, compatible class contracts, and named
+> static typed descriptors are implemented. `Before`/`After`/`Around`
+> wrappers are implemented for functions and concrete methods, including
+> one-shot result replacement, and typed `Catch` for declared thrown types.
+> Class augmentation also supports source-ordered typed registries, generated
+> `String` non-empty and `Int32` minimum validators, and explicit applications
+> in up to three expansion rounds. Project builds persist validated compile-time
+> events in an atomic, versioned cache; failures and cancelled snapshots are
+> never written. Diagnostics carry decorator application origins through CLI,
+> LSP, and browser responses. Native/browser output, diagnostic, and generated
+> public-symbol parity is covered for all five targets and supported wrapper
+> forms. Source-package clients can import generated public members, and the
+> inspectable package API summary fingerprints generated public class members,
+> extracts adjacent documentation, and retains generated-to-application origin
+> chains. Complete typed `.zpkg` API emission and artifact publication remain
+> unavailable while package publication is gated.
+> Decorator code has no host permissions and fails closed for unsupported
+> builder/wrapper operations.
 
 ## 1. Model
 
@@ -11,7 +32,7 @@ fn dec NonEmpty() {
     attribute(target) {
         match target.transform {
             Inspect(context) => {
-                if !target.type.implements(Length) {
+                if ! target.type.implements (Length) {
                     target.error("@NonEmpty requires a value with length.");
                 }
             }
@@ -23,7 +44,7 @@ fn dec NonEmpty() {
                     return Ok();
                 });
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -77,6 +98,32 @@ The global order is `Inspect -> Augment -> Wrap -> normal compiler validation`. 
 
 No compiler-provided binding is implicit. `context`, `builder`, `wrapper`, and repeatable `applications` exist only where named in a matched payload.
 
+### Implemented augmentation subset
+
+The current builder surface is intentionally smaller than this normative
+contract:
+
+- `builder.add_member(MemberDescriptor(...))` adds one public, non-initialized
+  class field with a simple declared type name.
+- `builder.add_contract(ContractDescriptor(name))` adds a named contract to a
+  class. Ordinary semantic checking verifies conformance before expansion is
+  returned.
+- `builder.add_descriptor(name, value)` adds an immutable public static class
+  field initialized from a detached typed record. The generated value is
+  ordinary runtime data; it does not retain decorator metadata.
+- `builder.add_registry_entry(name, value)` aggregates detached typed records
+  in source order into one immutable public static `List<T>` field. Every
+  entry in a named registry must have the same declared record type; the
+  generated field goes through normal collision and semantic checks.
+
+All additions are staged and checked for public-name collisions before the AST
+is changed. Unsupported descriptor values and other builder operations fail
+closed. The implemented validation builders are `builder.require_nonempty()`
+for `String` attributes and `builder.require_at_least(minimum)` for `Int32`
+parameters. Both generate ordinary checked runtime validation and raise
+`InvalidArgumentError` when a value violates the declared rule. Arbitrary
+validation closures and custom validator types are not supported.
+
 ## 5. Wrapper phases
 
 Within `Wrap`, behavior is selected through the normal match syntax:
@@ -100,6 +147,25 @@ Wrap(wrapper) => {
 
 Variant arity is exact. `_` consumes one payload without binding it, including `After(result, _)` or `After(result, _, error)`.
 
+### Implemented wrapper subset
+
+The coordinator currently materializes `Before()`, `After()`, and `Around()`
+for functions and concrete methods. `After(result, transform)` supports one
+direct `transform(value);` statement, which replaces the pending return value.
+These bodies are copied into typed callable layers, then checked with the
+ordinary frontend; their runtime effects therefore remain subject to normal
+effect and safety rules. Layers compose in source order with the closest
+decorator innermost. Generated `Around` layers fail closed for generic or
+variadic callable signatures because the synthetic callable representation
+cannot yet retain their type parameters and constraints or forward a variadic
+parameter list. `Before` and `After` preserve those declaration signatures.
+`Catch(error)` is materialized for callables with checked `throws` types. Its
+handler is checked against each declared error type; it may recover or rethrow
+that exact caught error, and any rethrown or newly thrown effect remains
+visible after ordinary semantic rechecking. A target without a declared
+`throws` type cannot use `Catch`. Repeatable runtime wrapper arguments are not
+materialized yet.
+
 ### Result transformation
 
 ```zirk
@@ -111,10 +177,10 @@ fn dec NormalizeName() {
                     After(result, transform) => {
                         transform(result.trim());
                     }
-                    _ => {}
+                    _ => { }
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -167,13 +233,13 @@ This composes as `Authorized(Cached(report))`; authorization receives the invoca
 
 ```zirk
 fn dec OpenApi()
-    requires decorators [Route]
+requires decorators [Route]
 {
     function(target) { /* ... */ }
 }
 
 fn dec Authorized(role: Role)
-    before decorators [Cached]
+before decorators [Cached]
 {
     function(target) { /* ... */ }
 }
@@ -208,7 +274,7 @@ repeatable fn dec Middleware(name: String) {
                     wrapper.add(application.arguments.name);
                 }
             }
-            _ => {}
+            _ => { }
         }
     }
 }
@@ -252,32 +318,39 @@ error[E72xx]: generated method `validate` returns the wrong type
 Decorator expansion is checked and validated before generated code can run.
 `.zkinit` has one `requires` list and no `during: build` permission phase.
 Requirements declare possible capability needs; they are not consent to perform
-an external effect. The current public Syntax API does not expose filesystem,
-network, process, or environment operations to decorators. If a future
+an external effect. The current bounded decorator executor has no filesystem,
+network, process, clock, randomness, FFI, unsafe, or concurrency operations. If a future
 compiler-time API performs a protected effect, it must use the same finite
 capability vocabulary and a separately specified explicit operation boundary;
 this specification does not imply ambient build access or a build-time grant.
 
-Every observed value becomes a build input. The fingerprint includes decorator
-implementation/version, arguments, typed target, configuration, observations,
-and transitive dependencies. Matching fingerprints reuse validated expansion;
-changes invalidate affected nodes only. Secrets cannot enter generated public
-structure, source, IR, diagnostics, logs, manifests, lockfiles, or cache keys.
+Each project stores validated compile-time intrinsic events under
+`.zirk/cache/decorators`. A versioned SHA-256 key covers the compiler and
+compile-time API versions, decorator and reachable helper source, typed
+arguments, target metadata, project identity, and project-global configuration.
+Entries are staged until final semantic rechecking succeeds and published from
+a temporary file by rename. On platforms that cannot replace an existing file
+with rename, the old entry is removed first, so a concurrent reader can see a
+cache miss but never partial JSON. Entries are discarded on errors or
+cancellation. Missing, corrupt,
+wrong-project, oversized, and unknown-schema entries are cache misses; normal
+builder validation and semantic checking still run after a hit. A changed
+target invalidates its own entry and semantic dependents. Compile-time code
+cannot read environment secrets or other host state; projects must not pass
+secret material as source-authored decorator arguments or generated values.
+Initial cache-path measurements and deterministic limits are recorded in
+[`docs/benchmarks/decorator-cache-2026-10-31.md`](benchmarks/decorator-cache-2026-10-31.md).
 
 ## 14. Runtime behavior and framework generation
 
-Zirk 1.x has no `runtime fn dec`, automatic decorator retention, or `Reflection.decorators(...)`. Runtime needs are met by explicitly generated ordinary typed descriptors or registries.
+Zirk 1.x has no `runtime fn dec`, automatic decorator retention, or `Reflection.decorators(...)`. Runtime needs are met by explicitly generated ordinary typed descriptors or registries. The builder supports `builder.add_descriptor(name, typed_value)` and source-ordered `builder.add_registry_entry(name, typed_value)` on class targets. A registry becomes one immutable public static `List<T>` field and is checked for element-type consistency and API collisions before normal semantic validation.
 
 ### Routing and injection
 
 ```zirk
 @Controller("/users")
 class UserController {
-    @Get("/{id}")
-    find(
-        @Path("id") id: UserId,
-        @Inject() service: UserService,
-    ): Result<User, HttpError> {
+    @Get("/{id}") find(@Path("id") id: UserId, @Inject() service: UserService): Result<User, HttpError> {
         return service.find(id);
     }
 }
@@ -310,12 +383,9 @@ class UserService {
 
 ```zirk
 class CreateUser {
-    @Length(min: 2, max: 100)
-    mut name: String;
+    @Length(min: 2, max: 100) mut name: String;
 
-    @Email()
-    @SerializedName("email_address")
-    mut email: String;
+    @Email() @SerializedName("email_address") mut email: String;
 }
 ```
 

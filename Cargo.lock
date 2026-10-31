@@ -3052,6 +3052,7 @@ dependencies = [
  "wasm-bindgen-futures",
  "zirk-ast",
  "zirk-cli",
+ "zirk-decorators",
  "zirk-diagnostics",
  "zirk-format",
  "zirk-interpreter",
@@ -3085,6 +3086,7 @@ dependencies = [
  "tokio-tungstenite",
  "zirk-ast",
  "zirk-codegen-llvm",
+ "zirk-decorators",
  "zirk-diagnostics",
  "zirk-format",
  "zirk-ir",
@@ -3119,6 +3121,22 @@ dependencies = [
  "zirk-diagnostics",
  "zirk-interpreter",
  "zirk-ir",
+]
+
+[[package]]
+name = "zirk-decorators"
+version = "0.0.0"
+dependencies = [
+ "serde",
+ "serde_json",
+ "sha2",
+ "zirk-ast",
+ "zirk-diagnostics",
+ "zirk-interpreter",
+ "zirk-ir",
+ "zirk-lexer",
+ "zirk-parser",
+ "zirk-sema",
 ]
 
 [[package]]

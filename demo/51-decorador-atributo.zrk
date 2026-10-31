@@ -1,0 +1,47 @@
+import { stdout } from std.io;
+
+fn dec StringAttribute() {
+    attribute(target) {
+        match target.transform {
+            Inspect(context) => {
+                if target.type.name != "String" {
+                    target.error("@StringAttribute requires a String field");
+                }
+                target.note("checked attribute " + target.name);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec NonEmptyAttribute() {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_nonempty();
+            }
+            _ => {}
+        }
+    }
+}
+
+class Profile {
+    @StringAttribute
+    @NonEmptyAttribute
+    display_name: String;
+
+    construct(display_name: String) {
+        this.display_name = display_name;
+    }
+}
+
+fn main(): Void {
+    try {
+        inmut profile: Profile = Profile("Ada");
+        stdout.println(profile.display_name);
+    } catch InvalidArgumentError(error) {
+        stdout.println("invalid profile: " + error.message());
+    }
+}
+
+main();

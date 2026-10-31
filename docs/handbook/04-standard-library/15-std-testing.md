@@ -168,7 +168,7 @@ All decorator arguments are optional:
     tags: ["user", "unit"],
     timeout: 2s,
 )
-fn creates_user() {}
+fn creates_user() { }
 ```
 
 The function name is the default display name. Tags are normalized, stable
@@ -183,17 +183,13 @@ to the documented cleanup grace policy.
 ```zirk
 @suite(name: "UserService")
 class UserServiceTests {
-    @before_each
-    prepare() {}
+    @before_each prepare() { }
 
-    @test(name: "creates an active user")
-    creates_active_user() {}
+    @test(name: "creates an active user") creates_active_user() { }
 
-    @test(name: "rejects a duplicate email")
-    rejects_duplicate_email() {}
+    @test(name: "rejects a duplicate email") rejects_duplicate_email() { }
 
-    @after_each
-    cleanup() {}
+    @after_each cleanup() { }
 }
 ```
 
@@ -230,16 +226,16 @@ Supported suite hooks are:
 
 ```zirk
 @before_all
-fn start_suite() {}
+fn start_suite() { }
 
 @before_each
-fn prepare() {}
+fn prepare() { }
 
 @after_each
-fn cleanup() {}
+fn cleanup() { }
 
 @after_all
-fn stop_suite() {}
+fn stop_suite() { }
 ```
 
 Setup runs outer-to-inner and cleanup unwinds inner-to-outer. `after_each` runs

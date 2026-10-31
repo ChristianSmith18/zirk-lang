@@ -1,0 +1,75 @@
+import { stdout } from std.io;
+
+fn dec TraceOuter() {
+    function(target) {
+        match target.transform {
+            Inspect(context) => {
+                target.note("checked function " + target.name);
+            }
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println("outer before " + target.name);
+                    }
+                    After(result, transform) => {
+                        transform(result + "!");
+                        stdout.println("outer after " + result);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec TraceInner() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println("inner before " + target.name);
+                    }
+                    After(result) => {
+                        stdout.println("inner after " + result);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec TraceAround() {
+    function(item) {
+        match item.transform {
+            Wrap(wrapper) => {
+                match item.wrap {
+                    Around(next) => {
+                        stdout.println("around before " + item.name);
+                        inmut result: String = next(name);
+                        stdout.println("around after " + item.name);
+                        return result;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@TraceOuter
+@TraceAround
+@TraceInner
+fn greet(name: String): String {
+    return "hello " + name;
+}
+
+fn main(): Void {
+    stdout.println(greet("Ada"));
+}
+
+main();

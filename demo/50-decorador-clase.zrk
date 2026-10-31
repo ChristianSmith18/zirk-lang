@@ -1,0 +1,52 @@
+import { stdout } from std.io;
+
+class MemberDescriptor {
+    construct(
+        public name: String,
+        public type_name: String,
+        public visibility: String,
+        public mutability: String,
+        public is_static: Boolean,
+    ) {}
+}
+
+class RouteDescriptor {
+    method: String;
+    path: String;
+
+    construct(method: String, path: String) {
+        this.method = method;
+        this.path = path;
+    }
+}
+
+@WithId
+class User {}
+
+fn dec WithId() {
+    class(target) {
+        match target.transform {
+            Inspect(context) => {
+                target.note("inspecting " + target.type.name);
+            }
+            Augment(builder) => {
+                builder.add_member(
+                    MemberDescriptor("id", "Int32", "public", "immutable", false),
+                );
+                builder.add_descriptor("route", RouteDescriptor("GET", "/users"));
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main(): Void {
+    inmut user: User = User();
+    inmut generated_id: Int32 = user.id;
+    stdout.println("generated public id: " + generated_id.to_string());
+    inmut route_method: String = User.route.method;
+    inmut route_path: String = User.route.path;
+    stdout.println("generated route: " + route_method + " " + route_path);
+}
+
+main();

@@ -1,0 +1,18 @@
+fn dec WrapMethod() {
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {}
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+abstract class Reader {
+    @WrapMethod
+    abstract read(): String;
+}

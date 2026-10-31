@@ -77,6 +77,7 @@ fn compile_internal(
         sources,
         module_roots,
         project,
+        ..
     }) = crate::frontend::run_frontend(path, &mut sink)
     else {
         return Compilation::failed(sink);

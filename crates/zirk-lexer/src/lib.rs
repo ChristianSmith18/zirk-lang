@@ -1093,6 +1093,7 @@ impl<'a> Lexer<'a> {
             ']' => RBracket,
             ',' => Comma,
             '#' => Hash,
+            '@' => At,
             ';' => Semicolon,
             ':' if self.eat(':') => ColonColon,
             ':' => Colon,

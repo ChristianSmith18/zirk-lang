@@ -4627,6 +4627,7 @@ fn specialize_class(
                     .collect()
             })
             .collect(),
+        constructor_throws: original.constructor_throws.clone(),
         methods: original
             .methods
             .iter()
@@ -7611,47 +7612,67 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Cancel);
         self.current = body_entry;
 
-        // `main` runs in an implicit `concurrent` scope
-        // (`concurrent-blocks-and-timers`, design D5) — opened only when the
-        // body directly starts a branch (`spawn`, `Timer.after` / `every`)
-        // outside any `concurrent { }` block of its own.
-        let root_scope_slot = (function.name.name == ast::GENERATED_ENTRYPOINT
-            && body_opens_root_scope(&function.body))
-        .then(|| {
-            let id = self.emit(
-                InstKind::ScopeEnter,
-                IrType::Int(IntWidth::I64),
-                function.span,
-            );
-            let slot = self.declare_slot("<scope>", IrType::Int(IntWidth::I64), function.span);
-            self.emit_effect(InstKind::Store(slot, id), function.span);
-            slot
-        });
-        if let Some(slot) = root_scope_slot {
-            self.scope_stack.push(slot);
-        }
+        let has_unmaterialized_decorator_member = self
+            .checked
+            .decorator_provisional_member_accesses
+            .iter()
+            .any(|access| {
+                access.file == function.span.file
+                    && access.start >= function.span.start
+                    && access.end <= function.span.end
+            });
 
-        self.lower_block(&function.body);
-
-        if let Some(slot) = root_scope_slot {
-            self.scope_stack.pop();
-            let scope = self.emit(
-                InstKind::Load(slot),
-                IrType::Int(IntWidth::I64),
-                function.span,
-            );
-            self.emit_effect(InstKind::ScopeExit { scope }, function.span);
-            self.lower_throws_check(scope, IrType::Void, function.span);
-        }
-
-        // A `Void` function may end without an explicit return. In a non-`Void`
-        // one the checker already proved every path returns, so an open block
-        // here is one nothing reaches — the block after `loop { return x; }`
-        // being the ordinary case.
-        if self.return_type == IrType::Void {
-            self.terminate(Terminator::Return(None));
-        } else {
+        if has_unmaterialized_decorator_member {
+            // This function is checked provisionally while a decorator's
+            // generated declarations are not present yet. It is not callable
+            // by compile-time helpers; keeping an unreachable body preserves
+            // its declared symbol without pretending the not-yet-generated
+            // layout is executable. The coordinator rechecks and lowers the
+            // committed program with ordinary member loads.
             self.terminate(Terminator::Unreachable);
+        } else {
+            // `main` runs in an implicit `concurrent` scope
+            // (`concurrent-blocks-and-timers`, design D5) — opened only when the
+            // body directly starts a branch (`spawn`, `Timer.after` / `every`)
+            // outside any `concurrent { }` block of its own.
+            let root_scope_slot = (function.name.name == ast::GENERATED_ENTRYPOINT
+                && body_opens_root_scope(&function.body))
+            .then(|| {
+                let id = self.emit(
+                    InstKind::ScopeEnter,
+                    IrType::Int(IntWidth::I64),
+                    function.span,
+                );
+                let slot = self.declare_slot("<scope>", IrType::Int(IntWidth::I64), function.span);
+                self.emit_effect(InstKind::Store(slot, id), function.span);
+                slot
+            });
+            if let Some(slot) = root_scope_slot {
+                self.scope_stack.push(slot);
+            }
+
+            self.lower_block(&function.body);
+
+            if let Some(slot) = root_scope_slot {
+                self.scope_stack.pop();
+                let scope = self.emit(
+                    InstKind::Load(slot),
+                    IrType::Int(IntWidth::I64),
+                    function.span,
+                );
+                self.emit_effect(InstKind::ScopeExit { scope }, function.span);
+                self.lower_throws_check(scope, IrType::Void, function.span);
+            }
+
+            // A `Void` function may end without an explicit return. In a non-`Void`
+            // one the checker already proved every path returns, so an open block
+            // here is one nothing reaches — the block after `loop { return x; }`
+            // being the ordinary case.
+            if self.return_type == IrType::Void {
+                self.terminate(Terminator::Return(None));
+            } else {
+                self.terminate(Terminator::Unreachable);
+            }
         }
 
         self.scopes.pop();
@@ -32508,7 +32529,11 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
 
-        object
+        // Constructors may declare `throws`, including declarations that
+        // receive generated validation checks from parameter or attribute
+        // decorators. Route their pending exception through the same lexical
+        // catch/cleanup dispatcher used after ordinary calls.
+        self.lower_throws_check(object, IrType::Object(id), span)
     }
 
     /// Lowers an open object literal, preserving source order and applying
@@ -33650,6 +33675,24 @@ impl<'a> FunctionLowering<'a> {
                     span,
                 )
             };
+        }
+
+        // During the decorator expansion pass, the checker may provisionally
+        // accept a read of a member that an Augment phase has not materialized
+        // yet. The compile-time executor still lowers whole helper bodies, so
+        // represent that unresolved access as an open-object lookup rather
+        // than asking the not-yet-final class layout for a field offset. The
+        // ordinary runtime checker runs again after expansion and never leaves
+        // this marker on the final program.
+        if self
+            .checked
+            .decorator_provisional_member_accesses
+            .contains(&expr.span)
+        {
+            let object = self.lower_expr(&expr.object);
+            let object = self.emit(InstKind::Retype(object), IrType::ObjectAny, span);
+            let key = self.const_string(&expr.name.name, expr.name.span);
+            return self.lower_dynamic_object_get(object, key, &expr.name.name, span);
         }
 
         if expr.safe {
@@ -39573,6 +39616,17 @@ impl<'a> FunctionLowering<'a> {
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        // Generated decorator validators use a fresh immutable local to
+        // materialize an attribute before reading String metadata. Their AST
+        // nodes retain the decorator application span for source provenance,
+        // which can collide with unrelated expression metadata. The checked
+        // slot type is authoritative for these compiler-owned locals.
+        if let ast::Expr::Path(path) = expr
+            && path.name.starts_with("__zirk_internal_validator_value_")
+            && let Some(slot) = self.try_lookup_slot(&path.name)
+        {
+            return self.slot_type(slot);
+        }
         if let Some(&result_ty) = self.checked.result_projections.get(&expr.span()) {
             return self.ir_type(result_ty);
         }
@@ -39600,6 +39654,17 @@ impl<'a> FunctionLowering<'a> {
             && let Some(ty) = self.checked.expr_types.get(&path.span)
             && !ty.is_unknown()
         {
+            // A closure stored in an inferred local can retain its concrete
+            // callable slot type even when semantic expression metadata has
+            // widened the path to Dynamic. `is_callable_call` dispatches such
+            // a path through the slot, so its result type must use that same
+            // callable layout instead of entering the Dynamic call arm.
+            if self.ir_type(*ty) == IrType::Dynamic
+                && let Some(slot) = self.try_lookup_slot(&path.name)
+                && let callable @ IrType::Callable(_) = self.slot_type(slot)
+            {
+                return callable;
+            }
             return self.ir_type(*ty);
         }
         // The checker records the contextual width for numeric literals and the
@@ -39773,8 +39838,12 @@ impl<'a> FunctionLowering<'a> {
                     .expect("checker recorded Channel.unbounded type")
             }
             ast::Expr::Call(e) if self.is_callable_call(e) => {
-                let IrType::Callable(id) = self.type_of(&e.callee, e.callee.span()) else {
-                    unreachable!("checked by `is_callable_call`")
+                let callee_type = self.type_of(&e.callee, e.callee.span());
+                let IrType::Callable(id) = callee_type else {
+                    unreachable!(
+                        "checked by `is_callable_call`: got {callee_type:?} for {:?}",
+                        e.callee
+                    )
                 };
                 self.module.closures[id as usize].returns
             }

@@ -49,6 +49,15 @@ diagnostic before IR/backend execution.
 
 ## 3. Trees and Syntax API
 
+> **Current implementation boundary:** decorator expansion uses compiler-owned
+> immutable target snapshots, a bounded pure interpreter, typed builders for
+> additive class fields/contracts/descriptors and static registries, two
+> generated validation rules, and explicit later application rounds. Project
+> builds cache validated compile-time events by versioned input fingerprints.
+> The compiler does not yet expose this full general-purpose Syntax API.
+> Function and concrete-method wrappers support the documented subset listed
+> in `DECORATOR_SEMANTICS.md`.
+
 The internal semantic AST is private and may evolve with the compiler. Tools,
 IDEs and decorators use a **public, versioned, immutable and validated Syntax
 API**.
@@ -82,10 +91,12 @@ cycle. Contiguous repeatable applications form one typed group with explicit
 `applications` payloads.
 
 Explicitly generated decorator applications enter bounded later rounds;
-structural cycle detection rejects recursion. Expansion fingerprints cover the
-decorator implementation/version, arguments, typed target, configuration,
-permission grants, observed build inputs and transitive dependencies. Changed
-fingerprints invalidate affected expansions only.
+structural cycle detection rejects recursion. Project cache fingerprints cover
+the compiler and compile-time API versions, decorator and reachable helper
+source, typed arguments and target metadata, project identity, and project
+globals. Cache entries are staged until semantic validation succeeds; errors,
+cancellation, corruption, and schema or project mismatches do not produce a
+reused result. Ordinary semantic checks still run on every build.
 
 Decorator applications are erased. Runtime descriptors and framework
 registries are ordinary generated typed API, participate in `public.api`,

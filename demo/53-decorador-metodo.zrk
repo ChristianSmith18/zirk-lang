@@ -1,0 +1,37 @@
+import { stdout } from std.io;
+
+fn dec InspectMethod() {
+    method(target) {
+        match target.transform {
+            Inspect(context) => {
+                target.note("checked method " + target.name);
+            }
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println("before " + target.name);
+                    }
+                    After(result) => {
+                        stdout.println("after " + result);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+class Greeter {
+    @InspectMethod
+    greet(name: String): String {
+        return "hello " + name;
+    }
+}
+
+fn main(): Void {
+    inmut greeter: Greeter = Greeter();
+    stdout.println(greeter.greet("Ada"));
+}
+
+main();

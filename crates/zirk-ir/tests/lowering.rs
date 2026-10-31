@@ -160,7 +160,7 @@ fn compile_with_options(source_text: &str) -> Module {
         }
         program.modules.extend(standard_modules);
     }
-    let checked = check(&sources, &program, &mut sink);
+    let checked = check(&mut sources, &program, &mut sink);
 
     let unexpected_errors: Vec<_> = sink
         .diagnostics()
@@ -198,7 +198,7 @@ fn compile_protected_cleanup_ir(source_text: &str) -> Module {
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
     let program = parse(source, &tokens, &mut sink);
-    let checked = check(&sources, &program, &mut sink);
+    let checked = check(&mut sources, &program, &mut sink);
 
     assert!(
         !sink.has_errors(),
@@ -242,7 +242,7 @@ fn instructions(function: &Function) -> Vec<InstKind> {
 /// `synthesize_native_failure_bodies` lowers their bodies — every module's
 /// string table starts with these, whether or not the program itself ever
 /// names one of the classes or triggers a native check.
-const NATIVE_FAILURE_CODES: [&str; 37] = [
+const NATIVE_FAILURE_CODES: [&str; 47] = [
     "E_DIVISION_BY_ZERO",
     "E_INVALID_SHIFT",
     "E_INVALID_REPEAT",
@@ -280,6 +280,16 @@ const NATIVE_FAILURE_CODES: [&str; 37] = [
     // throw.
     "E_INVALID_DATE",
     "E_INVALID_TIME",
+    "E_LOCALE",
+    "E_TIME_SHIFT",
+    "E_UNKNOWN_TIME_ZONE",
+    "E_INVALID_TIME_ZONE",
+    "E_AMBIGUOUS_LOCAL_TIME",
+    "E_NONEXISTENT_LOCAL_TIME",
+    "E_INVALID_DST_POLICY",
+    "E_TEMPORAL_RANGE",
+    "E_AMBIGUOUS_LOCALIZED_INPUT",
+    "E_INVALID_LOCALIZED_INPUT",
     "E_CANCELLED",
     "E_TIMEOUT",
     "E_TASK_CAPACITY",
@@ -1326,18 +1336,18 @@ fn a_conversion_requires_allocation() {
 fn every_instruction_keeps_its_source_location() {
     let source_text = "fn main(): Void {\n    mut x: Int32 = 42;\n}";
     let mut sources = SourceMap::new();
-    sources.add(SourceFile::new("test.zrk", source_text));
-    let source = sources.entry();
+    let file = sources.add(SourceFile::new("test.zrk", source_text));
+    let source = sources.file(file);
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(source, &mut sink);
     let program = parse(source, &tokens, &mut sink);
-    let checked = check(&sources, &program, &mut sink);
+    let checked = check(&mut sources, &program, &mut sink);
     let module = lower(&program, &checked);
 
     let main = module.function("main").expect("main exists");
     for block in &main.blocks {
         for inst in &block.instructions {
-            let (line, _) = source.line_column(inst.span.start);
+            let (line, _) = sources.file(file).line_column(inst.span.start);
             assert!(
                 line == 2 || matches!(&inst.kind, InstKind::IsCancelled),
                 "unexpected instruction location on line {line}"
@@ -4427,7 +4437,7 @@ fn temporal_components_and_arithmetic_lower_to_runtime_and_ints() {
     assert!(calls.iter().any(|c| c == "zirk_rt_date_year"), "{calls:?}");
     assert!(calls.iter().any(|c| c == "zirk_rt_time_hour"), "{calls:?}");
     assert!(
-        calls.iter().any(|c| c == "zirk_rt_time_add_nanos"),
+        calls.iter().any(|c| c == "zirk_rt_timeshift_clock"),
         "{calls:?}"
     );
     assert!(

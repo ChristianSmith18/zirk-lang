@@ -13,6 +13,7 @@ use zirk_diagnostics::{Color, DiagnosticSink, RenderStyle, SourceFile, SourceMap
 pub struct FrontendResult {
     pub program: zirk_ast::Program,
     pub checked: zirk_sema::CheckedProgram,
+    pub decorator_origins: Vec<zirk_decorators::ExpansionOrigin>,
     pub sources: SourceMap,
     pub module_roots: crate::modules::ModuleRoots,
     pub project: Option<crate::modules::ProjectContext>,
@@ -33,7 +34,16 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
 
     let program = merge(&mut loaded, sink);
     let globals = project_global_specs(loaded.project.as_ref());
-    let checked = zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink);
+    let Some((program, checked, decorator_origins)) = check_and_expand_decorators(
+        &mut loaded.sources,
+        &program,
+        &globals,
+        loaded.project.as_ref(),
+        None,
+        sink,
+    ) else {
+        return None;
+    };
     if sink.has_errors() {
         return None;
     }
@@ -41,6 +51,7 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
     Some(FrontendResult {
         program: checked.expanded_program.clone().unwrap_or(program),
         checked,
+        decorator_origins,
         sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
@@ -76,10 +87,20 @@ pub fn run_frontend_lenient_with_overlay(
 
     let program = merge(&mut loaded, sink);
     let globals = project_global_specs(loaded.project.as_ref());
-    let checked = zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink);
+    let Some((program, checked, decorator_origins)) = check_and_expand_decorators(
+        &mut loaded.sources,
+        &program,
+        &globals,
+        loaded.project.as_ref(),
+        None,
+        sink,
+    ) else {
+        return None;
+    };
     Some(FrontendResult {
         program: checked.expanded_program.clone().unwrap_or(program),
         checked,
+        decorator_origins,
         sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
@@ -136,15 +157,39 @@ pub fn run_frontend_ide_with_overlay_cancellable(
 
     let program = merge(&mut loaded, sink);
     let globals = project_global_specs(loaded.project.as_ref());
-    let checked = match &cancellation {
-        Some(token) => zirk_sema::check_with_globals_cancellable(
-            &mut loaded.sources,
-            &program,
-            &globals,
-            token.clone(),
-            sink,
-        )?,
-        None => zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink),
+    let (program, checked, decorator_origins) = match &cancellation {
+        _ if !program.decorator_syntax_spans.is_empty()
+            || !program.decorator_declarations.is_empty() =>
+        {
+            let (expanded, checked, origins) = check_and_expand_decorators(
+                &mut loaded.sources,
+                &program,
+                &globals,
+                loaded.project.as_ref(),
+                cancellation.clone(),
+                sink,
+            )?;
+            (expanded, checked, origins)
+        }
+        Some(token) => {
+            let checked = zirk_sema::check_with_globals_cancellable(
+                &mut loaded.sources,
+                &program,
+                &globals,
+                token.clone(),
+                sink,
+            )?;
+            let expanded = checked
+                .expanded_program
+                .clone()
+                .unwrap_or_else(|| program.clone());
+            (expanded, checked, Vec::new())
+        }
+        None => (
+            program.clone(),
+            zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink),
+            Vec::new(),
+        ),
     };
     if cancellation
         .as_ref()
@@ -155,6 +200,7 @@ pub fn run_frontend_ide_with_overlay_cancellable(
     Some(FrontendResult {
         program,
         checked,
+        decorator_origins,
         sources: loaded.sources,
         module_roots: loaded.module_roots,
         project: loaded.project,
@@ -201,6 +247,75 @@ fn project_global_specs(
             span: None,
         })
         .collect()
+}
+
+fn check_and_expand_decorators(
+    sources: &mut zirk_diagnostics::SourceMap,
+    program: &zirk_ast::Program,
+    globals: &[zirk_sema::ProjectGlobalSpec],
+    project: Option<&crate::modules::ProjectContext>,
+    cancellation: Option<Arc<AtomicBool>>,
+    sink: &mut DiagnosticSink,
+) -> Option<(
+    zirk_ast::Program,
+    zirk_sema::CheckedProgram,
+    Vec<zirk_decorators::ExpansionOrigin>,
+)> {
+    if program.decorator_syntax_spans.is_empty() && program.decorator_declarations.is_empty() {
+        let checked = match cancellation {
+            Some(cancellation) => zirk_sema::check_with_globals_cancellable(
+                sources,
+                program,
+                globals,
+                cancellation,
+                sink,
+            )?,
+            None => zirk_sema::check_with_globals(sources, program, globals, sink),
+        };
+        let expanded = checked
+            .expanded_program
+            .clone()
+            .unwrap_or_else(|| program.clone());
+        return Some((expanded, checked, Vec::new()));
+    }
+    let cache_context = project.map(project_decorator_cache_context);
+    let result = match (cancellation, cache_context) {
+        (Some(cancellation), Some((directory, identity))) => {
+            zirk_decorators::expand_with_project_cache_cancellable(
+                sources,
+                program,
+                globals,
+                cancellation,
+                directory,
+                identity,
+                sink,
+            )?
+        }
+        (Some(cancellation), None) => zirk_decorators::expand_with_globals_cancellable(
+            sources,
+            program,
+            globals,
+            cancellation,
+            sink,
+        )?,
+        (None, Some((directory, identity))) => zirk_decorators::expand_with_project_cache(
+            sources, program, globals, directory, identity, sink,
+        )?,
+        (None, None) => zirk_decorators::expand_with_globals(sources, program, globals, sink)?,
+    };
+    Some((result.program, result.checked, result.origins))
+}
+
+fn project_decorator_cache_context(project: &crate::modules::ProjectContext) -> (PathBuf, String) {
+    let canonical_root =
+        std::fs::canonicalize(&project.root).unwrap_or_else(|_| project.root.clone());
+    let identity = format!(
+        "{}@{}:{}",
+        project.manifest.name,
+        project.manifest.version,
+        canonical_root.to_string_lossy()
+    );
+    (project.root.join(".zirk/cache/decorators"), identity)
 }
 
 /// Renders the checker's type map as structured JSON — sibling to the
@@ -263,6 +378,8 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         classes: Vec::new(),
         contracts: Vec::new(),
         functions: Vec::new(),
+        decorator_declarations: Vec::new(),
+        decorator_syntax_spans: Vec::new(),
         type_aliases: Vec::new(),
         externs: Vec::new(),
         body: Vec::new(),
@@ -289,6 +406,12 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
             .functions
             .extend(unit.program.functions.iter().cloned());
         program
+            .decorator_declarations
+            .extend(unit.program.decorator_declarations.iter().cloned());
+        program
+            .decorator_syntax_spans
+            .extend(unit.program.decorator_syntax_spans.iter().copied());
+        program
             .type_aliases
             .extend(unit.program.type_aliases.iter().cloned());
         program.externs.extend(unit.program.externs.iter().cloned());
@@ -301,6 +424,7 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
                 name: zirk_ast::Ident::new(name.clone(), span),
                 type_params: Vec::new(),
                 params: Vec::new(),
+                decorators: Vec::new(),
                 return_type: Some(zirk_ast::TypeRef::new("Void", span)),
                 throws: None,
                 body: zirk_ast::Block {
@@ -329,6 +453,7 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         name: zirk_ast::Ident::new(zirk_ast::GENERATED_ENTRYPOINT, entry_span),
         type_params: Vec::new(),
         params: Vec::new(),
+        decorators: Vec::new(),
         return_type: Some(zirk_ast::TypeRef::new("Void", entry_span)),
         throws: None,
         body: zirk_ast::Block {

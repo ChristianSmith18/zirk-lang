@@ -1,0 +1,16 @@
+fn dec Int32Parameter() {
+    parameter(target) {
+        match target.transform {
+            Inspect(context) => {
+                if target.type.name != "Int32" {
+                    target.error("@Int32Parameter requires an Int32 parameter");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+class Counter {
+    construct(@Int32Parameter value: String) {}
+}

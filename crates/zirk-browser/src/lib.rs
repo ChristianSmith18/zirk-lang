@@ -283,14 +283,13 @@ pub fn check_source(
     if sink.has_errors() {
         return (None, sink);
     }
-    let checked = zirk_sema::check(&mut sources, &program, &mut sink);
-    if sink.has_errors() {
+    let Some(expanded) = zirk_decorators::expand(&mut sources, &program, &mut sink) else {
         return (None, sink);
-    }
+    };
     (
         Some(FrontendResult {
-            program: checked.expanded_program.clone().unwrap_or(program),
-            checked,
+            program: expanded.program,
+            checked: expanded.checked,
             sources,
         }),
         sink,
@@ -541,6 +540,27 @@ pub fn check(request: contract::Request) -> contract::Response {
                         .unwrap_or(0) as u32,
                 )
             }),
+            related: diagnostic
+                .related
+                .iter()
+                .map(|related| {
+                    let start = diagnostic_start(&source, &related.location);
+                    let end = related.snippet.as_ref().map_or(start, |snippet| {
+                        let end_location = zirk_diagnostics::Location {
+                            file: related.location.file.clone(),
+                            line: related.location.line,
+                            column: related.location.column + snippet.width,
+                        };
+                        diagnostic_start(&source, &end_location)
+                    });
+                    crate::contract::RelatedDiagnostic {
+                        message: related.message.clone(),
+                        file: related.location.file.clone(),
+                        start,
+                        end: end.max(start),
+                    }
+                })
+                .collect(),
         })
         .collect();
     response.diagnostics_truncated =
@@ -1432,6 +1452,114 @@ mod tests {
         let (result, diagnostics) = check_source("fn main(): Void {}", "playground.zrk");
         assert!(diagnostics.is_empty());
         assert!(result.is_some());
+    }
+
+    #[test]
+    fn browser_frontend_uses_the_shared_decorator_expansion_coordinator() {
+        let (result, diagnostics) = check_source(
+            "fn dec Mark() { function(target) {} }\n@Mark fn main(): Void {}",
+            "decorator.zrk",
+        );
+        assert!(
+            diagnostics.is_empty(),
+            "{}",
+            diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+        );
+        let result = result.expect("empty decorator should be resolved and erased");
+        assert!(result.program.decorator_declarations.is_empty());
+        assert!(result.program.decorator_syntax_spans.is_empty());
+        assert!(!result.checked.functions.contains_key("Mark"));
+    }
+
+    #[test]
+    fn browser_diagnostics_include_generated_decorator_origins() {
+        let source = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            @Build class Widget {}\n\
+            fn dec Build() { class(target) { match target.transform {\n\
+                Augment(builder) => { builder.add_member(MemberDescriptor(\"broken\", \"MissingType\", \"public\", \"immutable\", true)); }\n\
+                _ => {}\n\
+            } } }";
+        let response = check(crate::contract::Request {
+            api_version: API_VERSION,
+            source: source.into(),
+            virtual_name: "decorator.zrk".into(),
+            limits: None,
+            trace: None,
+        });
+        let related = response.diagnostics[0]
+            .related
+            .first()
+            .expect("generated error has a related application origin");
+        assert!(related.message.contains("@Build"));
+        assert!(related.start < source.len() as u32);
+        assert!(related.end >= related.start);
+    }
+
+    #[test]
+    fn browser_interpreter_executes_after_erasing_all_five_decorator_targets() {
+        let source = "fn dec Verify() {\n\
+             class(target) {}\n\
+             attribute(target) {}\n\
+             function(target) {}\n\
+             method(target) {}\n\
+             parameter(target) {}\n\
+         }\n\
+         @Verify class Account {\n\
+             @Verify mut id: Int32;\n\
+             construct(@Verify id: Int32) { this.id = id; }\n\
+             @Verify read(@Verify index: Int32): Int32 { return index; }\n\
+         }\n\
+         @Verify fn calculate(@Verify value: Int32): Int32 { return value; }\n\
+         fn main(): Void { inmut account = Account(1); calculate(account.read(0)); }\n\
+         main();\n";
+        let response = run(crate::contract::Request {
+            api_version: API_VERSION,
+            trace: None,
+            source: source.into(),
+            virtual_name: "all-decorator-targets.zrk".into(),
+            limits: None,
+        });
+        assert!(
+            response.failure.is_none(),
+            "{}",
+            response
+                .diagnostics
+                .iter()
+                .map(|diagnostic| diagnostic.message.as_str())
+                .collect::<Vec<_>>()
+                .join("\n")
+        );
+        assert_eq!(
+            response.completion,
+            Some(crate::contract::Completion::Completed)
+        );
+        assert!(response.output.is_empty());
+    }
+
+    #[test]
+    fn browser_frontend_reports_the_same_fail_closed_target_backend_diagnostic() {
+        let source = "fn dec Mark() { function(target) { builder.add_member(\"generated\"); } }\n\
+                     @Mark fn main(): Void {}";
+        let path =
+            std::env::temp_dir().join(format!("zirk-decorator-parity-{}.zrk", std::process::id()));
+        std::fs::write(&path, source).expect("write native frontend parity fixture");
+        let virtual_name = path.to_string_lossy().into_owned();
+        let (result, diagnostics) = check_source(source, virtual_name);
+        let mut native_diagnostics = zirk_diagnostics::DiagnosticSink::new();
+        let native_result = zirk_cli::frontend::run_frontend(&path, &mut native_diagnostics);
+        let _ = std::fs::remove_file(&path);
+        assert!(result.is_none());
+        assert!(native_result.is_none());
+        assert!(
+            diagnostics
+                .diagnostics()
+                .iter()
+                .any(|diagnostic| { diagnostic.code == zirk_diagnostics::Code::new("E0497") })
+        );
+        assert_eq!(
+            diagnostics.render(zirk_diagnostics::RenderStyle::Human),
+            native_diagnostics.render(zirk_diagnostics::RenderStyle::Human),
+        );
     }
 
     #[test]

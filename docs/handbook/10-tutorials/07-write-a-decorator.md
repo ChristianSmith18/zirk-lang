@@ -1,119 +1,91 @@
 # Write a Decorator
 
-This tutorial builds validation, wrapping, and a static framework registry. Every compiler value is introduced explicitly.
+Zirk decorators are typed compile-time programs. They inspect an immutable
+target snapshot, report diagnostics, and generate declarations only through
+validated builders. Their applications and compile-time values are erased
+after expansion.
 
-> **Status:** decorators are final Zirk 1.x design but remain Phase 10 compiler
-> work. The examples define the expected expansion contract.
+> **Current implementation:** all five targets can be inspected. The compiler
+> supports additive class fields/contracts/descriptors and registries,
+> `String` non-empty and `Int32` minimum validation, function and concrete
+> method `Before`/`After`/supported `Around`/typed `Catch` wrappers, bounded
+> generated-application rounds, and a project-scoped expansion cache. Generic
+> or variadic `Around`, repeatable runtime wrappers, and complete `.zpkg`
+> provenance are not available. See the [feature status](../../init/ZIRK_FEATURE_STATUS.md)
+> and [normative semantics](../06-metaprogramming/01-decorators.md).
 
 **Prerequisites:** [Decorator Semantics](../06-metaprogramming/01-decorators.md),
-pattern matching, callable types, permissions, and generated diagnostics.
+pattern matching, callable types, and generated diagnostics.
 
-## Validate an attribute
+## Validate fields and parameters
 
-```zirk
-fn dec NonEmpty() {
-    attribute(target) {
-        match target.transform {
-            Inspect(context) => {
-                if !target.type.implements(Length) {
-                    target.error("@NonEmpty requires a value with length.");
-                }
-            }
-            Augment(builder) => {
-                builder.add_validator((value): Result<Void, ValidationError> => {
-                    if value.length == 0 {
-                        return Error(ValidationError("must not be empty"));
-                    }
-                    return Ok();
-                });
-            }
-            _ => {}
-        }
-    }
-}
-```
+Start with the runnable [attribute demo](../../../demo/51-decorador-atributo.zrk).
+Its `StringAttribute` decorator checks the field type, and its
+`NonEmptyAttribute` builder generates a checked non-empty validation. The
+[parameter demo](../../../demo/54-decorador-parametro.zrk) applies a minimum to
+a constructor parameter. Paired fixtures show both invalid values and
+invalid declared types:
 
-`target` comes from `attribute(target)`, `context` from `Inspect`, and `builder` from `Augment`. Inspection commits nothing if it fails. Generated validators re-enter ordinary typing and safety analysis.
+- [`51-atributo-valor-invalido.zrk`](../../../demo/fixtures/51-atributo-valor-invalido.zrk)
+- [`51-atributo-tipo-invalido.zrk`](../../../demo/fixtures/51-atributo-tipo-invalido.zrk)
+- [`54-parametro-minimo-invalido.zrk`](../../../demo/fixtures/54-parametro-minimo-invalido.zrk)
+- [`54-parametro-tipo-invalido.zrk`](../../../demo/fixtures/54-parametro-tipo-invalido.zrk)
 
-## Wrap a callable
+These builders currently expose `require_nonempty()` for `String` fields and
+`require_at_least(minimum)` for `Int32` parameters. The generated code returns
+through ordinary name resolution, type checking, effect inference, and safety
+validation.
 
-```zirk
-fn dec Logged() {
-    function(target) {
-        match target.transform {
-            Wrap(wrapper) => {
-                match target.wrap {
-                    Before() => { logger.info("starting " + target.name); }
-                    After(result) => { logger.info("completed " + target.name); }
-                    Catch(error) => { logger.error(error.to_string()); throw error; }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-}
-```
+## Wrap functions and methods
 
-The wrapper preserves the callable signature and makes any logger permission or failure visible. Use `After(result, transform)` only when replacement is required; its `transform` capability is compatible, non-escaping, and one-shot. Use exclusive `Around(next)` when one decorator must own the complete invocation.
+The [function demo](../../../demo/52-decorador-funcion.zrk) shows nested
+`Before`, `Around`, and `After(result, transform)` behavior. The closest
+decorator runs innermost; the transform can be called at most once. The
+[method demo](../../../demo/53-decorador-metodo.zrk) shows a concrete instance
+method. The [throwing fixture](../../../demo/fixtures/53-wrapper-throws.zrk)
+demonstrates `Catch(error)` recovery while preserving rethrown variants.
+Wrapping a bodyless method is rejected by
+[`53-decorador-metodo-sin-cuerpo.zrk`](../../../demo/fixtures/53-decorador-metodo-sin-cuerpo.zrk).
 
-## Group repeated middleware
+`Around` is currently restricted when a callable contract is generic or
+variadic. Every supported wrapper is checked against the original parameters,
+return type, visibility, receiver, and declared `throws` contract.
 
-```zirk
-repeatable fn dec Middleware(name: String) {
-    function(target) {
-        match target.transform {
-            Inspect(context, applications) => {
-                for application in applications {
-                    validate_name(application.arguments.name);
-                }
-            }
-            Wrap(wrapper, applications) => {
-                for application in applications {
-                    wrapper.add(application.arguments.name);
-                }
-            }
-            _ => {}
-        }
-    }
-}
-```
+## Generate public class data
 
-Contiguous applications arrive once in source order. Duplicate and count policy belongs here, not in a self-referential `requires` clause.
+The [class demo](../../../demo/50-decorador-clase.zrk) inspects a class, adds a
+public field, and emits a typed static descriptor. The
+[repeatable framework demo](../../../demo/55-decoradores-framework-repetibles.zrk)
+groups contiguous middleware applications, checks ordering dependencies,
+uses a pure helper, and emits one typed static registry.
 
-## Generate a framework registry
+Explicit generated applications can run in later bounded rounds. The
+[later-round fixture](../../../demo/fixtures/57-expansion-en-rondas.zrk) shows
+a successful application; the
+[cycle fixture](../../../demo/fixtures/58-expansion-circular.zrk) shows the
+source-linked recursion diagnostic.
 
-```zirk
-fn dec Get(path: String) {
-    method(target) {
-        match target.transform {
-            Inspect(context) => { validate_handler(target); }
-            Augment(builder) => {
-                builder.add_registry_entry(
-                    RouteDescriptor(HttpMethod.Get, path, target.callable),
-                );
-            }
-            _ => {}
-        }
-    }
-}
-```
+## Pure execution and caching
 
-The resulting `RouteDescriptor` is an ordinary typed runtime value. `@Get` itself is erased; no runtime annotation scan occurs. Class decorators can generate module/controller/component registrations, attribute decorators validation/serialization, and parameter decorators path/body/injection binding. This supports NestJS-, Spring-, FastAPI-, and Angular-like frameworks without module or constructor targets.
+Decorator execution has no filesystem, network, process, environment, clock,
+randomness, FFI, unsafe, or concurrency operations. Pure helper calls and
+supported control flow execute under deterministic fuel, allocation, call
+depth, builder-operation, output, and round limits. Failed or cancelled
+expansions do not publish cache entries. Cache hits still pass through builder
+validation and semantic checking.
 
-## Test the contract
+The [cache benchmark record](../../benchmarks/decorator-cache-2026-10-31.md)
+documents cold, warm, target-change, helper-change, and repeatable-group
+measurements with the toolchain and hardware used.
 
-Test a valid expansion, every unsupported target, malformed configuration, source-order dependency, missing requirement, direct and indirect cycle, duplicate policy, generated public conflict, generic declaration, override without reapplication, source-mapped diagnostic, build permission denial, cache invalidation, and absence of retained decorator metadata.
+## Verify the examples
 
-## Completion contract
-
-- **Expected success:** validation and wrappers expand deterministically, and
-  the ordinary typed route registry is available at runtime without retained
-  decorator metadata.
-- **Failure recovery:** invalid target, order, cycle, generated API, or denied
-  build effect stops expansion with original and generated source provenance.
-- **Next:** use the [Reference](../11-reference/README.md) for lookup and the
-  metaprogramming unit for each phase/API contract.
+From the repository root, run the six demos and the wrapper fixture with
+`zirk run`. The compiler's focused tests also cover invalid targets, typed
+arguments, ordering and cycles, generated API collisions, purity, cache
+invalidation, browser/native parity, editor queries, cancellation, and erasure.
+The [decorator semantics](../../DECORATOR_SEMANTICS.md) page records the full
+language contract and the implemented subset.
 
 ---
 

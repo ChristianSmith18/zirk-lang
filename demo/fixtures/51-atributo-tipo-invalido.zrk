@@ -1,0 +1,21 @@
+fn dec StringAttribute() {
+    attribute(target) {
+        match target.transform {
+            Inspect(context) => {
+                if target.type.name != "String" {
+                    target.error("@StringAttribute requires a String field");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+class Profile {
+    @StringAttribute
+    display_name: Int32;
+
+    construct(display_name: Int32) {
+        this.display_name = display_name;
+    }
+}

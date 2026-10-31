@@ -6,7 +6,23 @@ The only target blocks are `class`, `attribute`, `function`, `method`, and `para
 
 Applications evaluate top-to-bottom and compose with the nearest decorator innermost. `requires decorators [...]`, `before decorators [...]`, and `after decorators [...]` validate different-decorator relationships without reordering. Self-references, cycles, unsupported targets, noncontiguous repeatable groups, public conflicts, and implicit compiler variables are errors.
 
-External effects require approved build-phase permissions. Decorators are erased; runtime needs use explicitly generated ordinary descriptors or registries. See [Zirk Decorator Semantics](../../DECORATOR_SEMANTICS.md).
+The current compile-time executor has no host permissions and rejects external
+effects; `.zkinit` requirements do not authorize build-time filesystem,
+network, or process calls. Decorators are erased; runtime needs use explicitly
+generated ordinary descriptors or registries. See [Zirk Decorator
+Semantics](../../DECORATOR_SEMANTICS.md).
+
+The current compiler inspects all five targets, materializes public class
+fields/contracts/descriptors and typed static registries, and wraps functions
+and concrete methods with `Before`, `After`, and supported `Around` layers.
+Attribute decorators can generate non-empty checks for `String` fields;
+parameter decorators can generate minimum checks for `Int32` values. `Catch`
+handles declared `throws` types on functions and concrete methods, with
+recovered and rethrown effects checked again by ordinary semantics. Project
+builds cache validated compile-time events. Native/browser output, diagnostic,
+and generated public-symbol parity is tested for all five targets and supported
+wrappers. Repeated runtime wrappers, generic/variadic `Around`, and complete
+`.zpkg` provenance remain incomplete.
 
 ---
 

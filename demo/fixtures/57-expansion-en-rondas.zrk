@@ -1,0 +1,46 @@
+import { stdout } from std.io;
+
+class MemberDescriptor {
+    construct(
+        public name: String,
+        public type_name: String,
+        public visibility: String,
+        public mutability: String,
+        public is_static: Boolean,
+    ) {}
+}
+
+fn dec AddGeneratedId() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_member(
+                    MemberDescriptor("generatedId", "Int32", "public", "immutable", false),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec ScheduleGeneratedId() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.apply_to_target("AddGeneratedId");
+            }
+            _ => {}
+        }
+    }
+}
+
+@ScheduleGeneratedId
+class User {}
+
+fn main(): Void {
+    inmut user: User = User();
+    inmut generated_id: Int32 = user.generatedId;
+    stdout.println(generated_id);
+}
+
+main();

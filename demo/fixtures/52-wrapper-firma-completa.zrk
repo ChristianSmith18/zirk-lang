@@ -1,0 +1,74 @@
+import { stdout } from std.io;
+
+fn dec GenericBefore() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println("before " + target.name);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec AroundArgs() {
+    function(item) {
+        match item.transform {
+            Wrap(wrapper) => {
+                match item.wrap {
+                    Around(next) => {
+                        return next(name);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec BeforeVariadic() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println("before " + target.name);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@GenericBefore
+fn identity<T>(value: T): T {
+    return value;
+}
+
+@AroundArgs
+fn greet(name: String = "Ada"): String {
+    return "hello " + name;
+}
+
+@BeforeVariadic
+fn first(...items: String): String {
+    return items[0];
+}
+
+fn main(): Void {
+    stdout.println(identity("generic"));
+    stdout.println(identity(7));
+    stdout.println(greet());
+    stdout.println(greet("Lin"));
+    stdout.println(first("A", "B"));
+}
+
+main();

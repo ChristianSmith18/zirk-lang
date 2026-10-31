@@ -1,6 +1,14 @@
-# Syntax API
+# Compiler-Owned Syntax Surface
 
-The public Syntax API is immutable, versioned, and validated. A target block uses `match target.transform` in the fixed order `Inspect -> Augment -> Wrap`.
+> **Implementation status:** the compiler does not yet expose the planned
+> general public Syntax API. Decorators inspect immutable typed target
+> snapshots in a bounded pure executor and use target-specific typed builders.
+> Project builds cache validated expansion events. General generated syntax,
+> repeatable runtime wrappers, generic/variadic `Around`, and full package
+> provenance remain open; see [Decorator Semantics](../../DECORATOR_SEMANTICS.md).
+
+A target block uses `match target.transform` in the fixed order
+`Inspect -> Augment -> Wrap`.
 
 - `Inspect(context)` validates typed structure and emits diagnostics without committing mutations.
 - `Augment(builder)` adds compatible declarations or contracts with target-specific hygienic builders.
@@ -8,7 +16,15 @@ The public Syntax API is immutable, versioned, and validated. A target block use
 
 Within `Wrap`, `match target.wrap` exposes `Before()`, `After(result)`, `After(result, transform)`, `Catch(error)`, or exclusive `Around(next)`. `After(result)` observes; its second form can invoke the non-escaping one-shot `transform` capability. `Void` uses `After()`. `Catch` may recover or rethrow but cannot hide unhandled errors. `_` consumes an explicit payload position and variant arity remains exact.
 
-Wrappers preserve callable identity, signature, generics, receiver mutability, override slot, documentation, and source maps. New error and permission effects remain visible. Builders cannot delete user API, reduce visibility, silently rename declarations, weaken safety, or create public conflicts. Private generated names are hygienic; public collisions are errors.
+The supported wrapper subset keeps the original declaration and its signature
+in place, so `Before`/`After` retain its generic, variadic, visibility, and
+effect contract. `Catch` handles each checked thrown type and rechecks its
+handler so recovery and propagation remain visible; it requires a declared
+`throws` contract. `Around` currently rejects generic and variadic targets,
+and repeatable runtime wrappers fail closed. Builders cannot delete user API or
+create public conflicts; class fields, compatible contracts, typed descriptors,
+typed registries, and the two documented validation rules re-enter ordinary
+semantic checks.
 
 ---
 

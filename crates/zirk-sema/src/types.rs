@@ -1117,6 +1117,8 @@ pub struct ClassType {
     /// One entry per `construct`. More than one is admissible when their
     /// effective signatures differ.
     pub constructors: Vec<Vec<crate::scope::ParamInfo>>,
+    /// Checked error contracts, aligned with `constructors`.
+    pub constructor_throws: Vec<Vec<Type>>,
     /// Every method, inherited ones first, with an override replacing the
     /// entry it overrides so its index does not move.
     pub methods: Vec<MethodInfo>,

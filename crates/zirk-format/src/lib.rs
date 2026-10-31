@@ -360,6 +360,7 @@ fn normalize_token_spacing(source: &str, tokens: &[zirk_lexer::Token]) -> String
                 (_, TokenKind::Question) => "",
                 (TokenKind::Question, TokenKind::Colon) => "",
                 (_, TokenKind::Colon) if pending_ternary => " ",
+                (TokenKind::Identifier(name), TokenKind::LBracket) if name == "decorators" => " ",
                 (
                     TokenKind::Identifier(_) | TokenKind::RParen | TokenKind::RBracket,
                     TokenKind::LBracket,
@@ -410,7 +411,7 @@ fn token_gap(
         Comma | Semicolon | RParen | RBracket | Dot | QuestionDot | ColonColon
     ) || matches!(
         previous,
-        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash
+        LParen | LBracket | Dot | QuestionDot | ColonColon | Hash | At
     ) {
         return "";
     }
@@ -420,7 +421,8 @@ fn token_gap(
                 zirk_lexer::Keyword::This
                 | zirk_lexer::Keyword::Super
                 | zirk_lexer::Keyword::Construct
-                | zirk_lexer::Keyword::Fn,
+                | zirk_lexer::Keyword::Fn
+                | zirk_lexer::Keyword::Class,
             ) => "",
             Keyword(_) => " ",
             _ => "",
@@ -1830,5 +1832,121 @@ mod tests {
         );
         assert!(formatted.contains("        veryLongCollectionValue11,\n    ];"));
         assert_eq!(format("expressions.zrk", &formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn decorator_declarations_and_applications_round_trip_without_reordering() {
+        let source = "fn dec Observe(label: String)\n\
+            requires decorators [Route]\n\
+            before decorators [Cache]\n\
+            after decorators [Audit] {\n\
+                class(target) {}\n\
+                attribute(target) {}\n\
+                function(target) {\n\
+                    match target.transform {\n\
+                        Inspect(context) => {},\n\
+                        Augment(builder) => {},\n\
+                        Wrap(wrapper) => {\n\
+                            match target.wrap {\n\
+                                Before() => {},\n\
+                                After(result, _) => {},\n\
+                                Catch(error) => {},\n\
+                                Around(next) => {}\n\
+                            }\n\
+                        }\n\
+                    }\n\
+                }\n\
+                method(target) {}\n\
+                parameter(target) {}\n\
+            }\n\
+            repeatable fn dec Middleware(name: String) { function(target) {} }\n\
+            @First(1) @Second\n\
+            class User {\n\
+                @Audit mut name: String;\n\
+                @Audit read(@Parameter index: Int32): Void {}\n\
+                construct(@Parameter id: Int32) {}\n\
+            }\n\
+            @First(1) @Second\n\
+            fn run(@Parameter value: Int32): Void {}\n";
+        let formatted = format("decorators.zrk", source).unwrap();
+        assert!(
+            formatted.contains("@First(1) @Second\nfn run(@Parameter value: Int32): Void"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("fn dec Observe(label: String)"),
+            "{formatted}"
+        );
+        assert!(
+            formatted.contains("before decorators [Cache]"),
+            "{formatted}"
+        );
+        assert_eq!(format("decorators.zrk", &formatted).unwrap(), formatted);
+
+        let parsed_source = SourceFile::new("decorators.zrk", formatted.clone());
+        let mut sink = DiagnosticSink::new();
+        let tokens = zirk_lexer::tokenize(&parsed_source, &mut sink);
+        let parsed = zirk_parser::parse(&parsed_source, &tokens, &mut sink);
+        assert!(!sink.has_errors(), "{}", render_diagnostics(&sink));
+        assert_eq!(
+            parsed.decorator_declarations[0]
+                .targets
+                .iter()
+                .map(|target| target.kind)
+                .collect::<Vec<_>>(),
+            [
+                zirk_ast::DecoratorTargetKind::Class,
+                zirk_ast::DecoratorTargetKind::Attribute,
+                zirk_ast::DecoratorTargetKind::Function,
+                zirk_ast::DecoratorTargetKind::Method,
+                zirk_ast::DecoratorTargetKind::Parameter,
+            ]
+        );
+        assert_eq!(parsed.decorator_declarations[0].dependencies.len(), 3);
+        assert!(parsed.decorator_declarations[1].repeatable);
+        let function_target = &parsed.decorator_declarations[0].targets[2];
+        let Stmt::Expr(statement) = &function_target.body.statements[0] else {
+            panic!("phase match is preserved by formatting");
+        };
+        let Expr::Match(transform) = &statement.expr else {
+            panic!("transform phase is preserved by formatting");
+        };
+        assert!(matches!(
+            &transform.arms[0].pattern,
+            zirk_ast::Pattern::Variant(pattern)
+                if pattern.enum_name.name == "DecoratorTransform"
+                    && pattern.variant.name == "Inspect"
+        ));
+        assert_eq!(
+            parsed.functions[0]
+                .decorators
+                .iter()
+                .map(|application| application.name.name.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(
+            parsed.functions[0].params[0].decorators[0].name.name,
+            "Parameter"
+        );
+        let class = &parsed.classes[0];
+        assert_eq!(
+            class
+                .decorators
+                .iter()
+                .map(|application| application.name.name.as_str())
+                .collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert_eq!(class.fields[0].decorators[0].name.name, "Audit");
+        assert_eq!(class.methods[0].decorators[0].name.name, "Audit");
+        assert_eq!(
+            class.methods[0].params[0].decorators[0].name.name,
+            "Parameter"
+        );
+        assert_eq!(
+            class.constructors[0].params[0].decorators[0].name.name,
+            "Parameter"
+        );
     }
 }

@@ -26,6 +26,7 @@ zirk-ir = { path = "../zirk-ir", default-features = false }
 zirk-lexer.workspace = true
 zirk-parser.workspace = true
 zirk-sema = { path = "../zirk-sema", default-features = false }
+zirk-decorators = { path = "../zirk-decorators", default-features = false }
 zirk-format.workspace = true
 zirk-runtime-core = { path = "../zirk-runtime-core", default-features = false }
 

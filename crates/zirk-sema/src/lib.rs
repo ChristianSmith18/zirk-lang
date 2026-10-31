@@ -20,6 +20,8 @@
 mod checker;
 pub mod const_eval;
 pub mod constant_value;
+mod decorator_purity;
+pub mod decorators;
 mod flow;
 mod ide;
 mod scope;
@@ -32,9 +34,22 @@ pub use checker::{
     OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo, ProjectGlobalInfo,
     ProjectGlobalOperation, ProjectGlobalSpec, ProjectGlobalSubscriptionCallInfo,
     ProjectGlobalSubscriptionOperation, ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind,
-    check, check_with_globals, check_with_globals_cancellable, substitute_alias_type_ref,
+    check, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
+    check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
+    check_with_globals_cancellable, substitute_alias_type_ref,
 };
 pub use constant_value::{CanonicalConst, ConstValue};
+pub use decorators::{
+    CheckedDecoratorDeclaration, CheckedDecoratorDependency, CheckedDecoratorParameter,
+    DecoratorApplicationGroup, DecoratorApplicationRecord, DecoratorArgument,
+    DecoratorAugmentationPayload, DecoratorBuildOperation, DecoratorBuilder,
+    DecoratorCallableSignature, DecoratorContext, DecoratorInspectionPayload,
+    DecoratorMemberSnapshot, DecoratorOnlyType, DecoratorOnlyValue, DecoratorParameterSnapshot,
+    DecoratorPhase, DecoratorPhasePayload, DecoratorPhasePayloadError, DecoratorTargetMetadata,
+    DecoratorTargetMetadataError, DecoratorTargetSnapshot, DecoratorTypeParameter,
+    DecoratorWrapper, DecoratorWrappingPayload, ResolvedDecoratorApplication,
+    TypedDecoratorArgument,
+};
 pub use ide::{
     ReferenceRole, SemanticIndex, SemanticReference, SemanticSymbol, SemanticSymbolKind,
     SemanticVisibility, SymbolId,
@@ -307,4 +322,26 @@ pub mod codes {
     pub const THREAD_RUN_UNSUPPORTED_EFFECT: Code = Code::new("E0484");
     /// A match arm is unreachable because an earlier pattern covered its cases.
     pub const UNREACHABLE_PATTERN: Code = Code::new("E0485");
+    /// Decorator syntax reached semantic checking without compile-time expansion.
+    pub const DECORATOR_NOT_EXPANDED: Code = Code::new("E0486");
+    /// A decorator application names no declaration visible in this file.
+    pub const UNKNOWN_DECORATOR: Code = Code::new("E0487");
+    /// A private or unimported decorator is referenced from another file.
+    pub const INACCESSIBLE_DECORATOR: Code = Code::new("E0488");
+    /// A decorator application supplies too few or too many arguments.
+    pub const DECORATOR_ARGUMENT_COUNT: Code = Code::new("E0489");
+    /// A named decorator argument has no matching parameter.
+    pub const DECORATOR_ARGUMENT_NAME: Code = Code::new("E0490");
+    /// A decorator argument does not match its declared parameter type.
+    pub const DECORATOR_ARGUMENT_TYPE: Code = Code::new("E0491");
+    /// A decorator declaration does not support the decorated target kind.
+    pub const DECORATOR_WRONG_TARGET: Code = Code::new("E0492");
+    /// A decorator parameter receives more than one argument.
+    pub const DUPLICATE_DECORATOR_ARGUMENT: Code = Code::new("E0493");
+    /// A decorator dependency is missing, self-referential, cyclic, or ordered incorrectly.
+    pub const DECORATOR_DEPENDENCY: Code = Code::new("E0494");
+    /// A repeatable group is separated or a non-repeatable decorator is duplicated.
+    pub const DECORATOR_REPEATABILITY: Code = Code::new("E0495");
+    /// A decorator body reaches an effectful or unclassified operation.
+    pub const DECORATOR_EFFECT: Code = Code::new("E0496");
 }

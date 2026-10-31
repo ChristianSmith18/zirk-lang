@@ -87,9 +87,9 @@ fn valid_every_sequence_ends_in_eof() {
 
 #[test]
 fn invalid_unrecognized_character() {
-    let output = errors("fn main() @ { }");
+    let output = errors("fn main() § { }");
     assert!(output.contains(codes::UNRECOGNIZED_CHARACTER.as_str()));
-    assert!(output.contains('@'));
+    assert!(output.contains('§'));
     assert!(output.contains("= cause:"));
 }
 
@@ -108,7 +108,7 @@ fn valid_every_token_keeps_its_location() {
 #[test]
 fn valid_the_diagnostic_column_counts_characters() {
     // 'ñ' takes two bytes: if the column counted bytes it would say 8, not 7.
-    let output = errors("mut añs = @;");
+    let output = errors("mut añs = §;");
     assert!(output.contains(":1:11"), "unexpected location:\n{output}");
 }
 
@@ -298,6 +298,46 @@ fn valid_member_surface_keywords_and_marker() {
     );
 }
 
+#[test]
+fn decorator_surface_tokens_are_distinct_and_keep_exact_spans() {
+    assert_eq!(Keyword::Dec.phase(), None);
+    assert_eq!(Keyword::Repeatable.phase(), None);
+    assert_eq!(Keyword::from_text("repeatable"), Some(Keyword::Repeatable));
+
+    let source = SourceFile::new("decorators.zrk", "@Trace(x)@Cache #override");
+    let mut sink = DiagnosticSink::new();
+    let actual = tokenize(&source, &mut sink);
+    assert!(
+        !sink.has_errors(),
+        "{}",
+        sink.render(zirk_diagnostics::RenderStyle::Human)
+    );
+    assert_eq!(
+        actual
+            .iter()
+            .map(|token| token.kind.clone())
+            .collect::<Vec<_>>(),
+        [
+            TokenKind::At,
+            id("Trace"),
+            TokenKind::LParen,
+            id("x"),
+            TokenKind::RParen,
+            TokenKind::At,
+            id("Cache"),
+            TokenKind::Hash,
+            TokenKind::Keyword(Keyword::Override),
+            TokenKind::Eof,
+        ]
+    );
+    assert_eq!(source.slice(actual[0].span), "@");
+    assert_eq!(actual[0].span.start, 0);
+    assert_eq!(actual[0].span.end, 1);
+    assert_eq!(source.slice(actual[1].span), "Trace");
+    assert_eq!(source.slice(actual[5].span), "@");
+    assert_eq!(source.slice(actual[7].span), "#");
+}
+
 // --- Case sensitivity ----------------------------------------------
 
 #[test]
@@ -348,7 +388,7 @@ fn valid_longest_operator_wins() {
 
 #[test]
 fn invalid_every_error_is_reported_at_once() {
-    let source = SourceFile::new("test.zrk", "@ $ `");
+    let source = SourceFile::new("test.zrk", "§ $ `");
     let mut sink = DiagnosticSink::new();
     tokenize(&source, &mut sink);
 
@@ -361,7 +401,7 @@ fn invalid_every_error_is_reported_at_once() {
 
 #[test]
 fn invalid_tokens_keep_being_produced_after_an_error() {
-    let source = SourceFile::new("test.zrk", "@ fn");
+    let source = SourceFile::new("test.zrk", "§ fn");
     let mut sink = DiagnosticSink::new();
     let tokens = tokenize(&source, &mut sink);
 

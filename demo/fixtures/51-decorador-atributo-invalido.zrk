@@ -1,0 +1,17 @@
+fn dec StringAttribute() {
+    attribute(target) {
+        match target.transform {
+            Inspect(_) => {
+                if target.type.name != "String" {
+                    target.error("@StringAttribute requires a String field");
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+class Profile {
+    @StringAttribute
+    age: Int32;
+}
