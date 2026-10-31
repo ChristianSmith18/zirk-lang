@@ -3038,6 +3038,7 @@ dependencies = [
 name = "zirk-ast"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "zirk-diagnostics",
 ]
 
@@ -3142,6 +3143,9 @@ dependencies = [
 [[package]]
 name = "zirk-diagnostics"
 version = "0.0.0"
+dependencies = [
+ "serde",
+]
 
 [[package]]
 name = "zirk-format"
@@ -3178,6 +3182,7 @@ dependencies = [
 name = "zirk-ir"
 version = "0.0.0"
 dependencies = [
+ "serde",
  "sha2",
  "zirk-ast",
  "zirk-diagnostics",

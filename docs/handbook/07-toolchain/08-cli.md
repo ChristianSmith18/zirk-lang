@@ -1,9 +1,27 @@
 # CLI
 
 The implemented CLI includes `init`, `run`, `build`, `check`, `migrate`,
-dependency resolution commands, and `permissions inspect|diff|approve|revoke|history`.
+`package create|verify`, dependency resolution commands, and
+`permissions inspect|diff|approve|revoke|history`.
 Other documented Zirk 1.x commands remain subject to the feature status
 catalog.
+
+## Local package artifacts
+
+```sh
+zirk package create [PROJECT] --output FILE.zpkg
+zirk package verify FILE.zpkg
+```
+
+Version 1 uses a 48-byte `ZPKG` header (little-endian format version and index
+length, zero flags, and a 32-byte SHA-256 integrity root), followed by a
+canonical JSON index and path-sorted uncompressed entries. Verification checks
+the root, per-entry digests, normalized paths, bounded sizes, manifest/API/IR/
+source-map/provenance schemas, and provenance references before exposing a
+package. Limits are 4 MiB for the index, 100,000 entries, 64 MiB per entry,
+512 MiB total content, and 1,024 UTF-8 bytes per path. Local `path:` references
+to `.zpkg` files retain the package's logical identity and lock the verified
+artifact digest. Remote registries, publishing, and signing are not included.
 
 ## Initialize a project
 

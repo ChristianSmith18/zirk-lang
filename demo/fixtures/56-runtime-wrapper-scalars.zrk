@@ -1,0 +1,38 @@
+import { stdout } from std.io;
+
+repeatable fn dec Describe(
+    enabled: Boolean,
+    count: Int32,
+    label: String,
+    initial: Char,
+    delay: Duration,
+    note: String?
+) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println(enabled.to_string());
+                        stdout.println(count.to_string());
+                        stdout.println(label);
+                        stdout.println(initial.to_string());
+                        stdout.println(delay.to_string());
+                        if note == null { stdout.println("null"); }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Describe(true, 4, "ready", 'Q', 2s, null)
+fn target(): Void {}
+
+fn main(): Void {
+    target();
+}
+
+main();

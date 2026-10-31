@@ -823,7 +823,7 @@ fn materialize_input(
             let bytes = value
                 .len()
                 .checked_add(std::mem::size_of::<String>())
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let id = interpreter
                 .heap
@@ -853,7 +853,7 @@ fn materialize_input(
                 .len()
                 .checked_mul(std::mem::size_of::<Value>())
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<Value>>()))
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let mut values = Vec::new();
             values
@@ -916,7 +916,7 @@ fn materialize_input(
                 .len()
                 .checked_mul(std::mem::size_of::<Value>())
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<Value>>()))
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let mut values = Vec::new();
             values
@@ -1051,7 +1051,7 @@ fn materialize_input(
                 .len()
                 .checked_mul(std::mem::size_of::<Value>())
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<Value>>()))
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let entry = if let Some(layout) = object_layout {
                 HeapEntry::Object {
@@ -1137,13 +1137,11 @@ fn failure(code: &str, message: String, span: Option<Span>) -> CapabilityFailure
 }
 
 fn instruction_name(instruction: &InstKind) -> String {
-    format!(
-        "{}",
-        format!("{instruction:?}")
-            .split(['(', ' ', '{'])
-            .next()
-            .unwrap_or("unknown")
-    )
+    format!("{instruction:?}")
+        .split(['(', ' ', '{'])
+        .next()
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1290,10 +1288,7 @@ mod tests {
         let base = ObjectLayout {
             name: "Base".into(),
             fields: Vec::new(),
-            contracts: contract_call
-                .then(|| contract_table())
-                .into_iter()
-                .collect(),
+            contracts: contract_call.then(contract_table).into_iter().collect(),
             methods: vec![target.into()],
             ancestors: vec![0],
         };
@@ -1469,6 +1464,7 @@ mod tests {
                 captures: Vec::new(),
                 params: Vec::new(),
                 returns: int,
+                variadic: None,
             }],
             ..Module::default()
         }

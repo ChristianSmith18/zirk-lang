@@ -1561,13 +1561,16 @@ pub fn resolve_package_roots_with_dev(
 ) -> Result<BTreeMap<String, PathBuf>, ProjectError> {
     fn visit(
         root: &Path,
+        consumer_root: &Path,
         manifest: &ProjectManifest,
         lock: &Lockfile,
         roots: &mut BTreeMap<String, PathBuf>,
         visited: &mut BTreeSet<PathBuf>,
         include_root_dev_dependencies: bool,
     ) -> Result<(), ProjectError> {
-        validate_lockfile_with_dev(root, manifest, Some(lock), include_root_dev_dependencies)?;
+        if root == consumer_root {
+            validate_lockfile_with_dev(root, manifest, Some(lock), include_root_dev_dependencies)?;
+        }
         let mut dependencies: Vec<_> = manifest.dependencies.values().collect();
         if include_root_dev_dependencies {
             dependencies.extend(manifest.dev_dependencies.values());
@@ -1579,14 +1582,36 @@ pub fn resolve_package_roots_with_dev(
                     dependency.name
                 ))
             })?;
-            let package_root =
-                resolved_dependency_root(root, dependency, entry).ok_or_else(|| {
+            let resolution_root = match dependency.source {
+                DependencySource::Local(ref path) | DependencySource::Vendored(ref path)
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "zpkg") =>
+                {
+                    consumer_root
+                }
+                _ => root,
+            };
+            let package_root = resolved_dependency_root(resolution_root, dependency, entry)
+                .ok_or_else(|| {
                     ProjectError(format!(
                         "dependency `{}` has no materialized package identity",
                         dependency.name
                     ))
                 })?;
             let canonical_root = match &dependency.source {
+                DependencySource::Local(path) | DependencySource::Vendored(path)
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "zpkg") =>
+                {
+                    package_root.canonicalize().map_err(|error| {
+                        ProjectError(format!(
+                            "could not resolve materialized artifact dependency `{}`: {error}",
+                            package_root.display()
+                        ))
+                    })?
+                }
                 DependencySource::Local(path) | DependencySource::Vendored(path) => {
                     canonical_child_without_symlinks(
                         root,
@@ -1612,6 +1637,7 @@ pub fn resolve_package_roots_with_dev(
             if visited.insert(canonical_root.clone()) {
                 visit(
                     &canonical_root,
+                    consumer_root,
                     &package_manifest,
                     lock,
                     roots,
@@ -1625,6 +1651,7 @@ pub fn resolve_package_roots_with_dev(
 
     let mut roots = BTreeMap::new();
     visit(
+        root,
         root,
         manifest,
         lock,
@@ -1651,7 +1678,21 @@ pub fn resolved_dependency_root(
 ) -> Option<PathBuf> {
     match dependency.source {
         DependencySource::Local(ref path) | DependencySource::Vendored(ref path) => {
-            Some(root.join(path))
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "zpkg")
+            {
+                let identity = lock.hash.strip_prefix("sha256:")?;
+                Some(
+                    root.join(".zirk")
+                        .join("packages")
+                        .join(&dependency.name)
+                        .join(&lock.version)
+                        .join(identity),
+                )
+            } else {
+                Some(root.join(path))
+            }
         }
         DependencySource::Registry(_) | DependencySource::Git(_) => {
             let identity = lock
@@ -1765,6 +1806,75 @@ pub fn validate_lockfile_with_dev(
         }
 
         if let Some(package_root) = resolved_dependency_root(root, dependency, entry) {
+            if let DependencySource::Local(path) | DependencySource::Vendored(path) =
+                &dependency.source
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "zpkg")
+            {
+                let artifact_path = canonical_child_without_symlinks(
+                    root,
+                    path,
+                    &format!("dependency `{}` artifact", dependency.name),
+                )?;
+                let artifact = crate::zpkg::read(&artifact_path)?;
+                crate::zpkg::verify_payload(&artifact)?;
+                if artifact.index.package != dependency.name {
+                    return Err(ProjectError(format!(
+                        "dependency `{}` resolves to artifact package `{}`",
+                        dependency.name, artifact.index.package
+                    )));
+                }
+                if artifact.index.version != entry.version
+                    || !version_matches(&dependency.constraint, &entry.version)?
+                {
+                    return Err(ProjectError(format!(
+                        "artifact version `{}` for dependency `{}` does not match lock version `{}` or constraint `{}`",
+                        artifact.index.version,
+                        dependency.name,
+                        entry.version,
+                        dependency.constraint
+                    )));
+                }
+                if entry.hash != artifact.integrity {
+                    return Err(ProjectError(format!(
+                        "artifact for dependency `{}` does not match the integrity hash in `zirk.lock`",
+                        dependency.name
+                    )));
+                }
+                let manifest_bytes = artifact
+                    .entries
+                    .get("manifest.zkinit")
+                    .ok_or_else(|| ProjectError("`.zpkg` is missing its manifest".into()))?;
+                let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|error| {
+                    ProjectError(format!("`.zpkg` manifest is not UTF-8: {error}"))
+                })?;
+                let package_manifest = parse_manifest(manifest_text)?;
+                if entry.package_root != package_manifest.entry.to_string_lossy() {
+                    return Err(ProjectError(format!(
+                        "lock entry `{}` points at `{}` but the artifact entry is `{}`",
+                        dependency.name,
+                        entry.package_root,
+                        package_manifest.entry.display()
+                    )));
+                }
+                if let Some(expected_integrity) = &dependency.integrity
+                    && expected_integrity != &artifact.integrity
+                {
+                    return Err(ProjectError(format!(
+                        "artifact for dependency `{}` differs from the manifest integrity value",
+                        dependency.name
+                    )));
+                }
+                let materialized_root = package_root.canonicalize().map_err(|error| {
+                    ProjectError(format!(
+                        "could not resolve materialized artifact `{}`: {error}; run `zirk install`",
+                        package_root.display()
+                    ))
+                })?;
+                crate::zpkg::verify_materialized_api_package(&artifact, &materialized_root)?;
+                continue;
+            }
             let canonical_root = match &dependency.source {
                 DependencySource::Local(path) | DependencySource::Vendored(path) => {
                     canonical_child_without_symlinks(

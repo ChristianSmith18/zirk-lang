@@ -679,6 +679,7 @@ mod tests {
                 captures: vec![IrType::String],
                 params: vec![],
                 returns: IrType::String,
+                variadic: None,
             }],
             objects: vec![ObjectLayout {
                 name: "Throwable".into(),

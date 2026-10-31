@@ -1,0 +1,37 @@
+import { stdout } from std.io;
+
+repeatable fn dec Layer(label: String, enabled: Boolean, minimum: Int32) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Around(next) => {
+                        {
+                            inmut local_label: String = "local";
+                            stdout.println(local_label);
+                        }
+                        if enabled && minimum > 0 {
+                            stdout.println(label);
+                        }
+                        return next();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Layer("outer", true, 1)
+@Layer(label: "inner", enabled: false, minimum: 0)
+fn operation(): String {
+    stdout.println("body");
+    return "done";
+}
+
+fn main(): Void {
+    operation();
+}
+
+main();

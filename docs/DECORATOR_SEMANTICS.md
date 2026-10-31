@@ -8,6 +8,9 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > static typed descriptors are implemented. `Before`/`After`/`Around`
 > wrappers are implemented for functions and concrete methods, including
 > one-shot result replacement, and typed `Catch` for declared thrown types.
+> `Around` preserves generic constraints/defaults and forwards variadic
+> arguments with explicit spread. Repeatable runtime wrappers bind each
+> application's supported typed scalar values into a separate checked layer.
 > Class augmentation also supports source-ordered typed registries, generated
 > `String` non-empty and `Int32` minimum validators, and explicit applications
 > in up to three expansion rounds. Project builds persist validated compile-time
@@ -16,12 +19,26 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > LSP, and browser responses. Native/browser output, diagnostic, and generated
 > public-symbol parity is covered for all five targets and supported wrapper
 > forms. Source-package clients can import generated public members, and the
-> inspectable package API summary fingerprints generated public class members,
-> extracts adjacent documentation, and retains generated-to-application origin
-> chains. Complete typed `.zpkg` API emission and artifact publication remain
-> unavailable while package publication is gated.
+> typed package API captures checked generic contracts, callable effects,
+> generated declarations, documentation, and structured provenance. The
+> deterministic `.zpkg` v1 writer/reader and local `path:` artifact resolution
+> verify package/API/IR/source-map/provenance schemas and content integrity
+> before importing. A conservative `Around` inliner removes captured-callable
+> construction when every layer forwards the full target signature exactly
+> once and returns an expression around that result; dynamic wrapper bodies use
+> the general callable path. Local package-to-package artifact calls record and
+> verify API and ABI identities before object emission. Remote registries,
+> upload, signing, and yanking remain outside this local artifact scope.
 > Decorator code has no host permissions and fails closed for unsupported
 > builder/wrapper operations.
+>
+> The 2026-10-31 release benchmark records wrapper runtime and artifact
+> create/verify/import-link timings in
+> [`docs/benchmarks/decorator-runtime-zpkg-2026-10-31.md`](benchmarks/decorator-runtime-zpkg-2026-10-31.md).
+> It counts static `MakeCallable` sites and sites with captured environments;
+> the inlined function wrappers have none. Runtime allocations were not
+> allocator-instrumented, and high-volume variadic execution remains an open
+> measurement limit.
 
 ## 1. Model
 
@@ -147,7 +164,7 @@ Wrap(wrapper) => {
 
 Variant arity is exact. `_` consumes one payload without binding it, including `After(result, _)` or `After(result, _, error)`.
 
-### Implemented wrapper subset
+### Implemented wrapper behavior
 
 The coordinator currently materializes `Before()`, `After()`, and `Around()`
 for functions and concrete methods. `After(result, transform)` supports one
@@ -155,16 +172,28 @@ direct `transform(value);` statement, which replaces the pending return value.
 These bodies are copied into typed callable layers, then checked with the
 ordinary frontend; their runtime effects therefore remain subject to normal
 effect and safety rules. Layers compose in source order with the closest
-decorator innermost. Generated `Around` layers fail closed for generic or
-variadic callable signatures because the synthetic callable representation
-cannot yet retain their type parameters and constraints or forward a variadic
-parameter list. `Before` and `After` preserve those declaration signatures.
+decorator innermost. Generated `Around` layers stay inside the target's
+generic scope, retain type parameters, constraints, defaults, labels, and
+checked effects, and forward variadic parameters with explicit spread.
+Synthetic wrapper spans and private names are unique per application, so
+native and interpreter lowering see distinct typed layers.
 `Catch(error)` is materialized for callables with checked `throws` types. Its
 handler is checked against each declared error type; it may recover or rethrow
 that exact caught error, and any rethrown or newly thrown effect remains
 visible after ordinary semantic rechecking. A target without a declared
-`throws` type cannot use `Catch`. Repeatable runtime wrapper arguments are not
-materialized yet.
+`throws` type cannot use `Catch`. A repeatable wrapper receives one distinct
+runtime layer per source application. Supported bound values are detached
+String, Boolean, integer, Char, Duration, and null literals, including
+supported literal defaults; aggregate, handle, spread, and dynamic values fail
+at the application before the group commits. No decorator object or metadata
+lookup survives at runtime.
+
+When each `Around` layer calls `next` exactly once with the complete target
+signature and returns a supported expression containing that call, expansion
+inlines the wrapper chain into the target body. This removes per-invocation
+captured-callable construction while retaining ordinary semantic checks. A
+wrapper with conditional, repeated, stored, or differently-argumented `next`
+calls uses the general callable path.
 
 ### Result transformation
 

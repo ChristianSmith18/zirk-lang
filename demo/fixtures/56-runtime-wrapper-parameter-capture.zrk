@@ -1,0 +1,34 @@
+import { stdout } from std.io;
+
+repeatable fn dec Replace(value: Int32 = 7) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Around(next) => {
+                        return next(value);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Replace()
+fn identity(value: Int32): Int32 {
+    return value;
+}
+
+@Replace(value: 9)
+fn named(value: Int32): Int32 {
+    return value;
+}
+
+fn main(): Void {
+    stdout.println(identity(1).to_string());
+    stdout.println(named(2).to_string());
+}
+
+main();

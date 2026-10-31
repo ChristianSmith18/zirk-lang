@@ -28,8 +28,32 @@ the IR crate. A local package build writes its exported union metadata to
 against the imported union layouts before object emission; stale metadata
 requires rebuilding the package. If the sidecar is absent, the source-only
 dependency path validates the layouts from the verified compilation graph.
-This sidecar is an ABI check, not the portable `.zpkg` artifact: a `.zpkg`
-serializer and loader remain future work.
+The local `.zpkg` v1 artifact serializes the verified package IR in a bounded,
+versioned envelope. The envelope records public API symbols, their portable IR
+symbols, and ABI fingerprints; the reader checks each record against the
+verified function before linking. Concrete package implementations are compiled
+from that IR object alongside the client object, after the source checkout has
+been removed.
+
+When a package imports another local `.zpkg`, its IR envelope also records the
+dependency's logical name, exact version, typed API fingerprint, and exported
+ABI records. Package creation rewrites imported calls to the dependency's
+stable package symbols. The consuming application declares the local artifact
+dependencies in its own manifest; compilation checks the recorded API and ABI
+identities before emitting any object, then links each portable package once.
+This supports source-free package-to-package calls without embedding dependency
+source. Remote dependency acquisition and artifact signing are separate package
+lifecycle features.
+
+Generic declarations that have no concrete specialization in the package are
+carried as structured AST templates inside the IR envelope, with spans tied to
+the source-map identities. The artifact contains no original `.zrk` text or
+source files. On import, the compiler validates the template shape, checks the
+declaration in the client's type context, and emits only the requested
+specialization. This keeps unused generic implementations available without
+rerunning package decorators. The AST-backed template representation is a v1
+format detail; it is not a promise that every generic specialization already
+exists as a concrete function in the portable module.
 
 ---
 

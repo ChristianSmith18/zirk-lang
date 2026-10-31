@@ -169,7 +169,7 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
                     };
                     parser.cursor += 1;
                     let span = parser.span(&token);
-                    let capability = Capability::parse(&name).ok_or_else(|| {
+                    let capability = Capability::parse(name).ok_or_else(|| {
                         parser.error_at(span, format!("unknown capability `{name}`"))
                     })?;
                     if !requirements.insert(capability) {
@@ -245,13 +245,13 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
         take_string_array_field(&parser, &mut fields, &field_spans, "authors")?.unwrap_or_default();
     let description = take_string_field(&parser, &mut fields, &field_spans, "description")?;
     let license = take_string_field(&parser, &mut fields, &field_spans, "license")?;
-    if let Some(expression) = &license {
-        if !valid_license_expression(expression) {
-            return Err(parser.error_at(
-                field_spans["project.license"],
-                "`project.license` must be a valid SPDX license expression",
-            ));
-        }
+    if let Some(expression) = &license
+        && !valid_license_expression(expression)
+    {
+        return Err(parser.error_at(
+            field_spans["project.license"],
+            "`project.license` must be a valid SPDX license expression",
+        ));
     }
     let entry_value = take_string_field(&parser, &mut fields, &field_spans, "entry")?;
     let root_value = take_string_field(&parser, &mut fields, &field_spans, "root")?;
@@ -318,17 +318,15 @@ pub fn parse_manifest(source: &str) -> Result<ProjectManifest, ProjectError> {
     if source_roots.is_empty() {
         source_roots.push(PathBuf::from("src"));
     }
-    if kind == ProjectKind::Package && build_targets_section_span.is_some() {
-        return Err(parser.error_at(
-            build_targets_section_span.expect("target list has a section"),
-            "`build_targets` is only valid for applications",
-        ));
+    if kind == ProjectKind::Package
+        && let Some(span) = build_targets_section_span
+    {
+        return Err(parser.error_at(span, "`build_targets` is only valid for applications"));
     }
-    if kind == ProjectKind::Package && globals_section_span.is_some() {
-        return Err(parser.error_at(
-            globals_section_span.expect("globals have a section"),
-            "`globals` is only valid for applications",
-        ));
+    if kind == ProjectKind::Package
+        && let Some(span) = globals_section_span
+    {
+        return Err(parser.error_at(span, "`globals` is only valid for applications"));
     }
 
     let spans = ManifestSpans {
@@ -530,23 +528,23 @@ fn parse_dependency(parser: &Parser<'_>, member: &Member) -> Result<Dependency, 
                 }
             }
             let source = parse_source_locator(parser, &from, from_field.key_span)?;
-            if let Some(version) = &version {
-                if semver::VersionReq::parse(version).is_err() {
-                    let field = values.get("version").expect("version came from field");
-                    return Err(parser.error_at(
-                        field.key_span,
-                        format!("invalid semantic version requirement `{version}`"),
-                    ));
-                }
+            if let Some(version) = &version
+                && semver::VersionReq::parse(version).is_err()
+            {
+                let field = values.get("version").expect("version came from field");
+                return Err(parser.error_at(
+                    field.key_span,
+                    format!("invalid semantic version requirement `{version}`"),
+                ));
             }
-            if let Some(revision) = &revision {
-                if revision.trim().is_empty() || revision.chars().any(char::is_whitespace) {
-                    let field = values.get("rev").expect("revision came from field");
-                    return Err(parser.error_at(
-                        field.key_span,
-                        "`dependency.rev` must be a non-empty revision without whitespace",
-                    ));
-                }
+            if let Some(revision) = &revision
+                && (revision.trim().is_empty() || revision.chars().any(char::is_whitespace))
+            {
+                let field = values.get("rev").expect("revision came from field");
+                return Err(parser.error_at(
+                    field.key_span,
+                    "`dependency.rev` must be a non-empty revision without whitespace",
+                ));
             }
             if let Some(integrity) = &integrity
                 && !valid_sha256_integrity(integrity)
@@ -628,10 +626,10 @@ fn parse_source_locator(
         }
         return Err(parser.error_at(span, "git source must use https://, ssh://, or file://"));
     }
-    if let Some(registry) = locator.strip_prefix("registry:") {
-        if !registry.is_empty() {
-            return Ok(DependencySource::Registry(registry.into()));
-        }
+    if let Some(registry) = locator.strip_prefix("registry:")
+        && !registry.is_empty()
+    {
+        return Ok(DependencySource::Registry(registry.into()));
     }
     if let Some(path) = locator.strip_prefix("vendored:") {
         validate_relative_path(path, "vendored dependency path", span)?;
@@ -1168,13 +1166,13 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ProjectError> {
             });
             continue;
         }
-        while index < bytes.len()
-            && !bytes[index].is_ascii_whitespace()
-            && !matches!(
+        while !(index >= bytes.len()
+            || bytes[index].is_ascii_whitespace()
+            || matches!(
                 bytes[index],
                 b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'"'
             )
-            && !(bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/'))
+            || bytes[index] == b'/' && bytes.get(index + 1) == Some(&b'/'))
         {
             index += 1;
         }
