@@ -1,0 +1,14 @@
+project {
+    name: "jev-zirk-example";
+    version: "0.1.0";
+    type: application;
+    entry: "main.zrk";
+}
+
+source ".";
+
+requires {
+    environment.read;
+    secrets.read;
+    network.connect;
+}
