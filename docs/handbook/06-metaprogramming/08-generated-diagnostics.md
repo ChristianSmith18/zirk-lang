@@ -11,7 +11,9 @@ public conflicts identify both origins.
 
 Stable diagnostics retain severity, code, location, cause, repair guidance,
 and related origins. Generated source spans also remain attached to portable IR
-and native debug locations. Package artifact provenance is still incomplete.
+and native debug locations. Local `.zpkg` v1 artifacts carry the structured
+decorator origin graph and validate all generated-declaration references before
+exposing package metadata.
 
 ---
 

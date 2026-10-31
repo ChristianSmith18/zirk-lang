@@ -21,8 +21,9 @@ and runs in a bounded pure interpreter. Its typed builder subset generates
 class fields, contracts, descriptors, static registries, and the documented
 String/Int32 validation rules; generated output returns to ordinary
 resolution, typing, and validation. Project builds reuse validated expansion
-events, and CLI, LSP, and browser errors expose application origins. A general
-public, versioned Syntax API and complete package provenance remain planned.
+events, and CLI, LSP, and browser errors expose application origins. Local
+`.zpkg` v1 artifacts preserve typed API and complete decorator provenance. A
+general public, versioned Syntax API remains planned.
 
 Compile-time decorators have no host permissions: filesystem, network,
 process, clock, randomness, FFI, unsafe, and concurrency operations fail

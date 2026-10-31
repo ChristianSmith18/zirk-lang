@@ -32,18 +32,31 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
         return None;
     }
 
-    let program = merge(&mut loaded, sink);
+    let mut program = merge(&mut loaded, sink);
+    if let Err(error) = crate::zpkg::load_portable_generic_templates(
+        &mut program,
+        &mut loaded.sources,
+        &loaded.module_roots,
+    ) {
+        sink.emit(
+            zirk_diagnostics::Diagnostic::error(
+                crate::codes::PACKAGE_RESOLUTION,
+                "could not import a verified generic package template",
+            )
+            .with_cause(error.0)
+            .with_help("reinstall the package artifact with `zirk install`"),
+        );
+        return None;
+    }
     let globals = project_global_specs(loaded.project.as_ref());
-    let Some((program, checked, decorator_origins)) = check_and_expand_decorators(
+    let (program, checked, decorator_origins) = check_and_expand_decorators(
         &mut loaded.sources,
         &program,
         &globals,
         loaded.project.as_ref(),
         None,
         sink,
-    ) else {
-        return None;
-    };
+    )?;
     if sink.has_errors() {
         return None;
     }
@@ -87,16 +100,14 @@ pub fn run_frontend_lenient_with_overlay(
 
     let program = merge(&mut loaded, sink);
     let globals = project_global_specs(loaded.project.as_ref());
-    let Some((program, checked, decorator_origins)) = check_and_expand_decorators(
+    let (program, checked, decorator_origins) = check_and_expand_decorators(
         &mut loaded.sources,
         &program,
         &globals,
         loaded.project.as_ref(),
         None,
         sink,
-    ) else {
-        return None;
-    };
+    )?;
     Some(FrontendResult {
         program: checked.expanded_program.clone().unwrap_or(program),
         checked,
@@ -554,10 +565,10 @@ fn append_project_global_defaults(
                 return_type.span.file = *source_file;
             }
         }
-        if let Some(zirk_ast::Stmt::Return(statement)) = function.body.statements.first_mut() {
-            if let Some(value) = &mut statement.value {
-                patch_constructor_source_context(value, &class_sources);
-            }
+        if let Some(zirk_ast::Stmt::Return(statement)) = function.body.statements.first_mut()
+            && let Some(value) = &mut statement.value
+        {
+            patch_constructor_source_context(value, &class_sources);
         }
         program.functions.push(function);
         initializer_calls.push(zirk_ast::Stmt::Expr(zirk_ast::ExprStmt {

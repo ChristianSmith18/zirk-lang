@@ -1,0 +1,32 @@
+import { stdout } from std.io;
+
+repeatable fn dec Layer(label: String = "default") {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Around(next) => {
+                        {
+                            inmut value: Int32 = 99;
+                            stdout.println(label);
+                            return next(value);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Layer()
+fn identity(value: Int32): Int32 {
+    return value;
+}
+
+fn main(): Void {
+    stdout.println(identity(1).to_string());
+}
+
+main();

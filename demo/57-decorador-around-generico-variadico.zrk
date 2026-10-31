@@ -1,0 +1,185 @@
+import { stdout } from std.io;
+
+contract TextValue {
+    text(): String;
+}
+
+class TextBox implements TextValue {
+    value: String;
+    construct(value: String) { this.value = value; }
+    text(): String { return this.value; }
+}
+
+fn dec GenericAround() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(value); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec PairAround() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(left, right); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(left, right); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec DefaultAround() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(value, suffix); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec MethodAround() {
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(value); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec VariadicAround() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(...values); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn dec VariadicMethodAround() {
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(...values); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@GenericAround
+fn identity<T from TextValue>(value: T): T { return value; }
+
+@PairAround
+fn concatenate<L from TextValue, R from TextValue>(left: L, right: R): String {
+    return left.text() + right.text();
+}
+
+@PairAround
+fn describePair<L from TextValue, R from TextValue = TextBox>(
+    left: L,
+    right: R,
+): String throws InvalidArgumentError {
+    return left.text() + right.text();
+}
+
+@DefaultAround
+fn describeSuffix<T from TextValue>(
+    value: T,
+    suffix: String = "!",
+): String throws InvalidArgumentError {
+    return value.text() + suffix;
+}
+
+class Service {
+    @MethodAround
+    echo<T from TextValue>(value: T): T { return value; }
+
+    @PairAround
+    combine<L from TextValue>(
+        left: L,
+        right: TextBox = TextBox("method-default"),
+    ): String throws InvalidArgumentError {
+        return left.text() + right.text();
+    }
+
+    @VariadicMethodAround
+    collect(...values: String): String {
+        if values.length == 0 { return "empty"; }
+        if values.length == 1 { return values[0]; }
+        if values.length == 2 { return values[0] + values[1]; }
+        return values[0] + values[1] + values[2];
+    }
+}
+
+@VariadicAround
+fn first(...values: String): String {
+    if values.length == 0 { return "empty"; }
+    return values[0];
+}
+
+fn main(): Void {
+    inmut service: Service = Service();
+    stdout.println(identity(TextBox("generic")).text());
+    stdout.println(concatenate(TextBox("a"), TextBox("b")));
+    stdout.println(service.echo(TextBox("method")).text());
+    try {
+        stdout.println(service.combine(left: TextBox("method:")));
+        stdout.println(service.combine(right: TextBox("right"), left: TextBox("named:")));
+    } catch InvalidArgumentError(error) {
+        stdout.println("unexpected method error: " + error.message());
+    }
+    try {
+        stdout.println(describePair(left: TextBox("left:"), right: TextBox("default")));
+        stdout.println(describePair(right: TextBox("right"), left: TextBox("named:")));
+        stdout.println(describeSuffix(value: TextBox("suffix")));
+        stdout.println(describeSuffix(value: TextBox("suffix"), suffix: "?"));
+    } catch InvalidArgumentError(error) {
+        stdout.println("unexpected: " + error.message());
+    }
+    stdout.println(first());
+    stdout.println(first("one"));
+    stdout.println(first("one", "two", "three"));
+    stdout.println(service.collect());
+    stdout.println(service.collect("method-one"));
+    stdout.println(service.collect("a", "b", "c"));
+}
+main();

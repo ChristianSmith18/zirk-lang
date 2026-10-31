@@ -129,7 +129,15 @@ impl Resolver {
                 dependency.name, package_manifest.version, dependency.constraint
             )));
         }
-        let integrity = project::package_integrity_hash(&package_root, &package_manifest)?;
+        let integrity = if let Some(path) = local_artifact_path(&dependency.source) {
+            let artifact_path = resolve_local_path(importer_root, path, &dependency.name)?;
+            crate::zpkg::read(&artifact_path)?
+                .integrity
+                .trim_start_matches("sha256:")
+                .to_owned()
+        } else {
+            project::package_integrity_hash(&package_root, &package_manifest)?
+        };
         if let Some(expected) = &dependency.integrity
             && expected != &format!("sha256:{integrity}")
         {
@@ -164,7 +172,62 @@ impl Resolver {
         match &dependency.source {
             DependencySource::Local(path) | DependencySource::Vendored(path) => {
                 let root = resolve_local_path(importer_root, path, &dependency.name)?;
-                Ok((root, None))
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "zpkg")
+                {
+                    let artifact = crate::zpkg::read(&root)?;
+                    crate::zpkg::verify_payload(&artifact)?;
+                    if artifact.index.package != dependency.name {
+                        return Err(ProjectError(format!(
+                            "dependency `{}` resolves to artifact package `{}`",
+                            dependency.name, artifact.index.package
+                        )));
+                    }
+                    let identity = artifact.integrity.strip_prefix("sha256:").ok_or_else(|| {
+                        ProjectError("`.zpkg` integrity value is malformed".into())
+                    })?;
+                    let destination = package_cache_path(
+                        &self.project_root,
+                        &dependency.name,
+                        &artifact.index.version,
+                        identity,
+                    );
+                    if destination.exists() {
+                        crate::zpkg::verify_materialized_api_package(&artifact, &destination)?;
+                    } else {
+                        if let Some(parent) = destination.parent() {
+                            fs::create_dir_all(parent).map_err(|error| {
+                                ProjectError(format!("could not create package cache: {error}"))
+                            })?;
+                        }
+                        let stage = destination.with_file_name(format!(
+                            "stage-{}-{}",
+                            dependency.name,
+                            std::process::id()
+                        ));
+                        if stage.exists() {
+                            return Err(ProjectError(format!(
+                                "staging path `{}` already exists; inspect the incomplete cache before retrying",
+                                stage.display()
+                            )));
+                        }
+                        crate::zpkg::materialize_api_package(&artifact, &stage)?;
+                        crate::zpkg::verify_materialized_api_package(&artifact, &stage)?;
+                        fs::rename(&stage, &destination).map_err(|error| {
+                            let _ = fs::remove_dir_all(&stage);
+                            ProjectError(format!(
+                                "could not commit verified package cache: {error}"
+                            ))
+                        })?;
+                    }
+                    let cached = destination.canonicalize().map_err(|error| {
+                        ProjectError(format!("could not resolve package cache: {error}"))
+                    })?;
+                    Ok((cached, None))
+                } else {
+                    Ok((root, None))
+                }
             }
             DependencySource::Git(repository) => self.materialize_git(dependency, repository),
             DependencySource::Registry(registry) => self.materialize_registry(dependency, registry),
@@ -385,6 +448,19 @@ impl Resolver {
                 cache.display()
             ))
         })
+    }
+}
+
+fn local_artifact_path(source: &DependencySource) -> Option<&Path> {
+    match source {
+        DependencySource::Local(path) | DependencySource::Vendored(path)
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "zpkg") =>
+        {
+            Some(path)
+        }
+        _ => None,
     }
 }
 

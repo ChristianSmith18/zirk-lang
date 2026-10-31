@@ -2896,7 +2896,7 @@ fn verify_instruction(
                 (key, IrType::String, "key"),
                 (value, IrType::Dynamic, "value"),
             ] {
-                if let Some(actual) = type_of(&operand)
+                if let Some(actual) = type_of(operand)
                     && actual != expected
                 {
                     report(format!(
@@ -2920,7 +2920,7 @@ fn verify_instruction(
                 (object, IrType::ObjectAny, "receiver"),
                 (key, IrType::String, "key"),
             ] {
-                if let Some(actual) = type_of(&operand)
+                if let Some(actual) = type_of(operand)
                     && actual != expected
                 {
                     report(format!(
@@ -8073,11 +8073,13 @@ fn verify_instruction(
                     None
                 }
             };
-            if expected_element.is_some() && actual_element != expected_element {
+            if let Some(expected_element) = expected_element
+                && actual_element != Some(expected_element)
+            {
                 report(format!(
                     "{position}: map snapshot element is {}, expected {}",
-                    actual_element.map_or_else(|| "<invalid>".into(), |ty| ty.as_str()),
-                    expected_element.expect("checked above").as_str()
+                    actual_element.map_or_else(|| "<invalid>", |ty| ty.as_str()),
+                    expected_element.as_str()
                 ));
             }
         }
@@ -8221,11 +8223,13 @@ fn verify_instruction(
                     None
                 }
             };
-            if element.is_some() && actual != element {
+            if let Some(element) = element
+                && actual != Some(element)
+            {
                 report(format!(
                     "{position}: SetValues element is {}, expected {}",
-                    actual.map_or_else(|| "<invalid>".into(), |ty| ty.as_str()),
-                    element.expect("checked above").as_str()
+                    actual.map_or_else(|| "<invalid>", |ty| ty.as_str()),
+                    element.as_str()
                 ));
             }
         }

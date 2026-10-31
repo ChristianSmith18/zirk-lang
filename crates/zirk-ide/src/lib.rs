@@ -91,6 +91,7 @@ impl ModuleIndex {
         const MAX_FILES: usize = 8_192;
         const MAX_DEPTH: usize = 32;
 
+        #[allow(clippy::too_many_arguments)] // Recursive index walk carries bounded traversal state explicitly.
         fn walk(
             root: &Path,
             directory: &Path,
@@ -157,8 +158,7 @@ impl ModuleIndex {
                                 .with_extension("")
                                 .display()
                                 .to_string()
-                                .replace('\\', ".")
-                                .replace('/', ".");
+                                .replace(['\\', '/'], ".");
                             modules
                                 .entry(package.to_owned())
                                 .or_default()
@@ -1053,15 +1053,15 @@ impl<'a> IdeSnapshot<'a> {
             }
         } else {
             for package in packages {
-                if let Some(next) = package_path_segment(&package, prefix) {
-                    if !candidates.iter().any(|candidate| candidate.label == next) {
-                        candidates.push(CompletionCandidate {
-                            label: next,
-                            kind: SemanticSymbolKind::Module,
-                            detail: Some(package),
-                            declaration: None,
-                        });
-                    }
+                if let Some(next) = package_path_segment(&package, prefix)
+                    && !candidates.iter().any(|candidate| candidate.label == next)
+                {
+                    candidates.push(CompletionCandidate {
+                        label: next,
+                        kind: SemanticSymbolKind::Module,
+                        detail: Some(package),
+                        declaration: None,
+                    });
                 }
             }
         }
@@ -1459,8 +1459,8 @@ fn find_keyword(text: &str, keyword: &str) -> Option<usize> {
 
 fn import_source_text(text: &str) -> Option<&str> {
     let text = text.trim_start();
-    if text.starts_with('"') {
-        let end = text[1..].find('"')? + 2;
+    if let Some(quoted) = text.strip_prefix('"') {
+        let end = quoted.find('"')? + 2;
         return Some(&text[..end]);
     }
     let end = text
@@ -1605,8 +1605,8 @@ fn top_level_argument_starts(tokens: &[zirk_lexer::Token], open_index: usize) ->
     let mut paren_depth = 0u32;
     let mut bracket_depth = 0u32;
     let mut brace_depth = 0u32;
-    for index in (open_index + 1)..tokens.len() {
-        match tokens[index].kind {
+    for (index, token) in tokens.iter().enumerate().skip(open_index + 1) {
+        match token.kind {
             TokenKind::RParen if paren_depth == 0 && bracket_depth == 0 && brace_depth == 0 => {
                 if let Some(start) = current {
                     starts.push(start);

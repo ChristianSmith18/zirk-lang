@@ -21,8 +21,11 @@ handles declared `throws` types on functions and concrete methods, with
 recovered and rethrown effects checked again by ordinary semantics. Project
 builds cache validated compile-time events. Native/browser output, diagnostic,
 and generated public-symbol parity is tested for all five targets and supported
-wrappers. Repeated runtime wrappers, generic/variadic `Around`, and complete
-`.zpkg` provenance remain incomplete.
+wrappers. Generic and variadic `Around` retains callable signatures and
+forwards spread arguments. Repeatable runtime wrappers bind supported scalar
+literals into distinct typed layers. Local `.zpkg` v1 artifacts carry typed
+API, portable IR, source maps, documentation, and decorator provenance; remote
+registries and signed publication remain unimplemented.
 
 ---
 

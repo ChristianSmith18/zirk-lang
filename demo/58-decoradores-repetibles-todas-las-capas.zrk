@@ -1,0 +1,43 @@
+import { stdout } from std.io;
+
+repeatable fn dec Audit(label: String) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => { stdout.println("before " + label); }
+                    After(result) => { stdout.println("after " + label); }
+                    Catch(error) => {
+                        stdout.println("catch " + label);
+                        throw error;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Audit("outer")
+@Audit(label: "inner")
+fn run(should_fail: Boolean): String throws InvalidArgumentError {
+    stdout.println("body");
+    if should_fail { throw InvalidArgumentError("failure"); }
+    return "ok";
+}
+
+fn main(): Void {
+    try {
+        stdout.println(run(false));
+    } catch InvalidArgumentError(error) {
+        stdout.println("unexpected " + error.message());
+    }
+    try {
+        _ = run(true);
+    } catch InvalidArgumentError(error) {
+        stdout.println("escaped " + error.message());
+    }
+}
+
+main();

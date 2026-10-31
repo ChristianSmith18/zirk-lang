@@ -85,22 +85,30 @@ fn before_and_around_wrappers_preserve_generic_default_and_variadic_parameters()
         ]
     );
 
-    let output = run(&["check", "demo/fixtures/52-around-generico-no-soportado.zrk"]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).expect("CLI diagnostics are UTF-8");
-    assert!(stderr.contains("E0497"), "{stderr}");
-    assert!(stderr.contains("cannot preserve the callable contract of `identity` with `Around`"));
-    assert!(!stderr.contains("E0508"), "{stderr}");
+    let output = run(&["run", "demo/fixtures/52-around-generico.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "7");
 
-    let output = run(&[
-        "check",
-        "demo/fixtures/52-around-variadico-no-soportado.zrk",
-    ]);
-    assert!(!output.status.success());
-    let stderr = String::from_utf8(output.stderr).expect("CLI diagnostics are UTF-8");
-    assert!(stderr.contains("E0497"), "{stderr}");
-    assert!(stderr.contains("cannot preserve the callable contract of `first` with `Around`"));
-    assert!(!stderr.contains("E0508"), "{stderr}");
+    let output = run(&["run", "demo/fixtures/52-around-variadico.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8(output.stdout).unwrap().trim(), "one");
+
+    let malformed = run(&["check", "demo/fixtures/52-around-malformado.zrk"]);
+    assert!(!malformed.status.success());
+    let stderr = String::from_utf8_lossy(&malformed.stderr);
+    assert!(stderr.contains("E0406"), "{stderr}");
+    assert!(
+        !stderr.contains("E0497"),
+        "malformed forwarding must use ordinary callable checking: {stderr}"
+    );
 }
 
 #[test]
@@ -211,5 +219,127 @@ fn generic_targets_expand_once_and_overrides_do_not_inherit_decorators() {
             .lines()
             .collect::<Vec<_>>(),
         ["base wrapper", "base", "child"]
+    );
+}
+
+#[test]
+fn repeatable_runtime_wrappers_bind_each_typed_application_once() {
+    let output = run(&["run", "demo/56-decoradores-repetibles-runtime.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["local", "outer", "local", "body"]
+    );
+}
+
+#[test]
+fn repeatable_wrappers_materialize_each_supported_scalar_literal() {
+    let output = run(&["run", "demo/fixtures/56-runtime-wrapper-scalars.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["true", "4", "ready", "Q", "2s", "null"]
+    );
+}
+
+#[test]
+fn repeatable_before_after_and_catch_layers_keep_each_application_value() {
+    let output = run(&["run", "demo/58-decoradores-repetibles-todas-las-capas.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "before outer",
+            "before inner",
+            "body",
+            "after inner",
+            "after outer",
+            "ok",
+            "before outer",
+            "before inner",
+            "body",
+            "catch inner",
+            "catch outer",
+            "escaped failure",
+        ]
+    );
+}
+
+#[test]
+fn repeatable_wrapper_rejects_dynamic_values_without_running_argument_effects() {
+    let output = run(&[
+        "run",
+        "demo/fixtures/56-runtime-wrapper-dynamic-no-soportado.zrk",
+    ]);
+    assert!(!output.status.success());
+    assert!(
+        output.stdout.is_empty(),
+        "compile-time arguments must not run at runtime"
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("E0496"), "{stderr}");
+    assert!(
+        stderr.contains("forbidden compile-time operation"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn repeatable_wrapper_rejects_aggregate_application_values() {
+    let output = run(&[
+        "check",
+        "demo/fixtures/56-runtime-wrapper-aggregate-no-soportado.zrk",
+    ]);
+    assert!(!output.status.success());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(stderr.contains("E0497"), "{stderr}");
+    assert!(
+        stderr.contains("cannot bind its application values"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("aggregates, handles, and dynamic expressions"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn repeatable_wrapper_captures_are_hygienic_when_names_match_target_parameters() {
+    let output = run(&[
+        "run",
+        "demo/fixtures/56-runtime-wrapper-parameter-capture.zrk",
+    ]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["7", "9"]
     );
 }

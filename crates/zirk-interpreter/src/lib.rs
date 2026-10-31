@@ -1537,6 +1537,7 @@ impl<'module> Interpreter<'module> {
         Some(DebugSnapshot { frames, truncated })
     }
 
+    #[allow(clippy::too_many_arguments)] // Debug output traversal shares bounded depth and cycle state.
     fn debug_variable(
         &self,
         name: String,
@@ -1623,6 +1624,7 @@ impl<'module> Interpreter<'module> {
             })
     }
 
+    #[allow(clippy::too_many_arguments)] // Recursive debug traversal threads shared output and safety limits.
     fn debug_children(
         &self,
         id: HeapId,
@@ -1673,15 +1675,15 @@ impl<'module> Interpreter<'module> {
                 variant,
                 fields,
             } => {
-                if let Some(layout) = self.module.enums.get(*layout as usize) {
-                    if let Some(indices) = layout.variants.get(*variant as usize) {
-                        for (index, field_index) in indices.iter().enumerate() {
-                            let Some(field) = layout.fields.get(*field_index as usize) else {
-                                continue;
-                            };
-                            if let Some(value) = fields.get(*field_index as usize) {
-                                add(format!("{}[{}]", field.name, index), field.ty, value);
-                            }
+                if let Some(layout) = self.module.enums.get(*layout as usize)
+                    && let Some(indices) = layout.variants.get(*variant as usize)
+                {
+                    for (index, field_index) in indices.iter().enumerate() {
+                        let Some(field) = layout.fields.get(*field_index as usize) else {
+                            continue;
+                        };
+                        if let Some(value) = fields.get(*field_index as usize) {
+                            add(format!("{}[{}]", field.name, index), field.ty, value);
                         }
                     }
                 }
@@ -4725,8 +4727,10 @@ impl<'module> Interpreter<'module> {
                 let dynamic = self.value(frame_index, *value)?;
                 let object = match dynamic {
                     Value::Heap(dynamic_id) => match self.heap.get(dynamic_id) {
-                        Some(HeapEntry::DynamicValue { ty, value })
-                            if matches!(ty, IrType::Object(_) | IrType::ObjectAny) =>
+                        Some(HeapEntry::DynamicValue {
+                            ty: IrType::Object(_) | IrType::ObjectAny,
+                            value,
+                        }) =>
                         {
                             match value.as_ref() {
                                 Value::Heap(_) => Some(value.clone()),
@@ -5517,7 +5521,7 @@ impl<'module> Interpreter<'module> {
             }
             InstKind::Json5ParseDynamic {
                 document,
-                list_dynamic_id,
+                list_dynamic_id: _,
             } => {
                 let document = self.string_operand(frame_index, *document)?;
                 let parsed = zirk_runtime_core::json::parse_json5(&document).ok();
@@ -5525,7 +5529,6 @@ impl<'module> Interpreter<'module> {
                     let mut budget = 100_000usize;
                     Some(Box::new(self.json5_dynamic_value(
                         parsed,
-                        *list_dynamic_id,
                         zirk_runtime_core::json::MAX_NESTING_DEPTH,
                         0,
                         &mut budget,
@@ -9612,7 +9615,6 @@ impl<'module> Interpreter<'module> {
     fn json5_dynamic_value(
         &mut self,
         value: zirk_runtime_core::json::Json5Value,
-        list_dynamic_id: u32,
         max_depth: usize,
         depth: usize,
         budget: &mut usize,
@@ -9647,13 +9649,7 @@ impl<'module> Interpreter<'module> {
             zirk_runtime_core::json::Json5Value::Array(values) => {
                 let mut result = Vec::with_capacity(values.len());
                 for value in values {
-                    result.push(self.json5_dynamic_value(
-                        value,
-                        list_dynamic_id,
-                        max_depth,
-                        depth + 1,
-                        budget,
-                    )?);
+                    result.push(self.json5_dynamic_value(value, max_depth, depth + 1, budget)?);
                 }
                 let bytes =
                     std::mem::size_of::<HeapEntry>() + result.len() * std::mem::size_of::<Value>();
@@ -9672,13 +9668,7 @@ impl<'module> Interpreter<'module> {
                         .saturating_add(key.len());
                     result.push((
                         key,
-                        self.json5_dynamic_value(
-                            value,
-                            list_dynamic_id,
-                            max_depth,
-                            depth + 1,
-                            budget,
-                        )?,
+                        self.json5_dynamic_value(value, max_depth, depth + 1, budget)?,
                     ));
                 }
                 let id = self
@@ -11976,6 +11966,7 @@ mod tests {
                 captures: vec![],
                 params: vec![],
                 returns: IrType::Void,
+                variadic: None,
             }],
             objects: vec![zirk_ir::ObjectLayout {
                 name: "Throwable".into(),
@@ -14395,6 +14386,7 @@ mod tests {
                 captures: vec![ty],
                 params: vec![ty],
                 returns: ty,
+                variadic: None,
             }],
             ..Module::default()
         };

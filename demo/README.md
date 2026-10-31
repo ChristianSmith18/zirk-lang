@@ -41,6 +41,9 @@ From the repository root, after building the compiler:
 ./target/debug/zirk run demo/53-decorador-metodo.zrk
 ./target/debug/zirk run demo/54-decorador-parametro.zrk
 ./target/debug/zirk run demo/55-decoradores-framework-repetibles.zrk
+./target/debug/zirk run demo/56-decoradores-repetibles-runtime.zrk
+./target/debug/zirk run demo/57-decorador-around-generico-variadico.zrk
+./target/debug/zirk run demo/58-decoradores-repetibles-todas-las-capas.zrk
 ./target/debug/zirk run demo/fixtures/53-wrapper-throws.zrk
 ```
 
@@ -155,6 +158,9 @@ full admission matrix or per-target evidence in the feature catalog.
 | [`53-decorador-metodo.zrk`](53-decorador-metodo.zrk) | `Before`/`After` wrappers on a concrete instance method. |
 | [`54-decorador-parametro.zrk`](54-decorador-parametro.zrk) | Typed initialization-parameter inspection and validation; the invalid fixture demonstrates the minimum bound. |
 | [`55-decoradores-framework-repetibles.zrk`](55-decoradores-framework-repetibles.zrk) | Repeatable middleware, ordering dependencies, pure helper, and typed static registry aggregation. |
+| [`56-decoradores-repetibles-runtime.zrk`](56-decoradores-repetibles-runtime.zrk) | One typed runtime wrapper layer per repeatable application, with distinct values and observable order. |
+| [`57-decorador-around-generico-variadico.zrk`](57-decorador-around-generico-variadico.zrk) | Generic and variadic `Around` for functions and methods, including constraints, defaults, labels, errors, and explicit spread. |
+| [`58-decoradores-repetibles-todas-las-capas.zrk`](58-decoradores-repetibles-todas-las-capas.zrk) | Repeated `Before`, `After`, and checked `Catch` layers bind distinct application values in source order. |
 | [`fixtures/53-wrapper-throws.zrk`](fixtures/53-wrapper-throws.zrk) | `Catch(error)` recovers a declared error type and preserves a rethrown variant. |
 | [`fixtures/56-generic-and-override-expansion.zrk`](fixtures/56-generic-and-override-expansion.zrk) | One-time generic class expansion and explicit decorator application on an override. |
 | [`fixtures/57-expansion-en-rondas.zrk`](fixtures/57-expansion-en-rondas.zrk) | Explicit generated application processed in a later bounded expansion round. |
@@ -175,13 +181,13 @@ lists backend-specific constraints.
 
 Demos 50–54 inspect all five decorator targets and demonstrate generated
 fields, typed static descriptors, parameter validation, and function/method
-wrapper composition. Demo 55 covers repeatable decorators, ordering, helper
-calls, and typed registry generation. The fixtures cover invalid generated
-types and values, bodyless method wrapping, thrown errors, generic expansion,
-overrides, later rounds, and cycle errors. The compiler also has persistent
-cache and native/browser parity tests. General arbitrary syntax generation,
-generic/variadic `Around`, repeatable runtime wrappers, and complete `.zpkg`
-package provenance remain unavailable; see
+wrapper composition. Demo 55 covers repeatable decorators and typed registry
+generation; demos 56 and 58 cover repeatable runtime layers and demo 57 covers
+generic/variadic `Around`. The fixtures cover invalid generated types and values,
+bodyless method wrapping, thrown errors, generic expansion, overrides, later
+rounds, and cycle errors. The compiler also has persistent cache and
+native/browser parity tests. General arbitrary syntax generation, remote
+registries, and signed publication remain unavailable; see
 [`docs/DECORATOR_SEMANTICS.md`](../docs/DECORATOR_SEMANTICS.md) and the feature
 catalog for the exact implemented subset.
 

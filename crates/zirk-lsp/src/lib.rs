@@ -454,6 +454,7 @@ fn lsp_completion_kind(kind: SemanticSymbolKind) -> CompletionItemKind {
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Completion response includes request, document, and module context.
 fn completion_items(
     semantics: &SemanticIndex,
     checked: &zirk_sema::CheckedProgram,
@@ -5264,7 +5265,7 @@ mod tests {
                     source[reference.span.start as usize..reference.span.end as usize].to_owned()
                 })
                 .collect::<Vec<_>>();
-            assert!(references.len() >= 1, "missing resolved use for {name}");
+            assert!(!references.is_empty(), "missing resolved use for {name}");
             assert!(references.iter().all(|reference| reference == name));
             let use_offset = source.rfind(name).unwrap() as u32;
             assert_eq!(

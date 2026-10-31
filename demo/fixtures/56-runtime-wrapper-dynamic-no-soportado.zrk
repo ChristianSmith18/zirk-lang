@@ -1,0 +1,24 @@
+import { stdout } from std.io;
+
+repeatable fn dec Label(value: String) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => { stdout.println(value); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+fn runtime_label(): String {
+    stdout.println("application argument executed");
+    return "dynamic";
+}
+
+@Label(runtime_label())
+@Label("constant")
+fn target(): Void {}
