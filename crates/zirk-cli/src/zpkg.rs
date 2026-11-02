@@ -30,36 +30,12 @@ const HEADER_BYTES: usize = 4 + 2 + 2 + 8 + 32;
 const ROOT_DOMAIN: &[u8] = b"zirk-zpkg-integrity-v1\0";
 static NEXT_TEMPORARY_FILE: AtomicU64 = AtomicU64::new(0);
 
-pub const MAX_INDEX_BYTES: usize = 4 * 1024 * 1024;
-pub const MAX_ENTRIES: usize = 100_000;
-pub const MAX_ENTRY_BYTES: usize = 64 * 1024 * 1024;
-pub const MAX_TOTAL_BYTES: usize = 512 * 1024 * 1024;
-pub const MAX_PATH_BYTES: usize = 1024;
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactIndex {
-    pub schema_version: u16,
-    pub package: String,
-    pub version: String,
-    pub entries: Vec<ArtifactEntry>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-pub struct ArtifactEntry {
-    pub path: String,
-    pub kind: String,
-    pub length: u64,
-    pub sha256: String,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct VerifiedArtifact {
-    pub index: ArtifactIndex,
-    pub entries: BTreeMap<String, Vec<u8>>,
-    pub integrity: String,
-}
+pub use zirk_package_core::{ArtifactEntry, ArtifactIndex, VerifiedArtifact};
+pub const MAX_INDEX_BYTES: usize = zirk_package_core::MAX_INDEX_BYTES;
+pub const MAX_ENTRIES: usize = zirk_package_core::MAX_ENTRIES;
+pub const MAX_ENTRY_BYTES: usize = zirk_package_core::MAX_ENTRY_BYTES;
+pub const MAX_TOTAL_BYTES: usize = zirk_package_core::MAX_TOTAL_BYTES;
+pub const MAX_PATH_BYTES: usize = zirk_package_core::MAX_PATH_BYTES;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -366,104 +342,7 @@ pub fn encode(
 }
 
 pub fn decode(bytes: &[u8]) -> Result<VerifiedArtifact, ProjectError> {
-    if bytes.len() < HEADER_BYTES {
-        return Err(ProjectError("`.zpkg` header is truncated".into()));
-    }
-    if bytes.len() > MAX_TOTAL_BYTES + MAX_INDEX_BYTES + HEADER_BYTES {
-        return Err(ProjectError("`.zpkg` exceeds the total size limit".into()));
-    }
-    if &bytes[..4] != MAGIC {
-        return Err(ProjectError("invalid `.zpkg` magic".into()));
-    }
-    let version = u16::from_le_bytes([bytes[4], bytes[5]]);
-    if version != FORMAT_VERSION {
-        return Err(ProjectError(format!(
-            "unsupported `.zpkg` format version {version}; this compiler supports {FORMAT_VERSION}"
-        )));
-    }
-    if bytes[6..8] != [0, 0] {
-        return Err(ProjectError("`.zpkg` has unsupported header flags".into()));
-    }
-    let index_length = usize::try_from(u64::from_le_bytes(
-        bytes[8..16]
-            .try_into()
-            .map_err(|_| ProjectError("`.zpkg` header is truncated".into()))?,
-    ))
-    .map_err(|_| ProjectError("`.zpkg` index length is invalid".into()))?;
-    if index_length == 0 || index_length > MAX_INDEX_BYTES {
-        return Err(ProjectError("`.zpkg` index exceeds the size limit".into()));
-    }
-    let index_end = HEADER_BYTES
-        .checked_add(index_length)
-        .filter(|end| *end <= bytes.len())
-        .ok_or_else(|| ProjectError("`.zpkg` index is truncated".into()))?;
-    let expected_root: [u8; 32] = bytes[16..48]
-        .try_into()
-        .map_err(|_| ProjectError("`.zpkg` header is truncated".into()))?;
-    let index_bytes = &bytes[HEADER_BYTES..index_end];
-    let index: ArtifactIndex = serde_json::from_slice(index_bytes)
-        .map_err(|error| ProjectError(format!("invalid `.zpkg` index: {error}")))?;
-    if serde_json::to_vec(&index).ok().as_deref() != Some(index_bytes) {
-        return Err(ProjectError(
-            "`.zpkg` index is not canonically encoded".into(),
-        ));
-    }
-    validate_index(&index)?;
-
-    let mut offset = index_end;
-    let mut total = 0usize;
-    let mut entries = BTreeMap::new();
-    for entry in &index.entries {
-        let length = usize::try_from(entry.length)
-            .map_err(|_| ProjectError("`.zpkg` entry length is invalid".into()))?;
-        if length > MAX_ENTRY_BYTES {
-            return Err(ProjectError(format!(
-                "`.zpkg` entry `{}` exceeds the {}-byte limit",
-                entry.path, MAX_ENTRY_BYTES
-            )));
-        }
-        total = total
-            .checked_add(length)
-            .filter(|total| *total <= MAX_TOTAL_BYTES)
-            .ok_or_else(|| ProjectError("`.zpkg` exceeds the total content limit".into()))?;
-        let end = offset
-            .checked_add(length)
-            .filter(|end| *end <= bytes.len())
-            .ok_or_else(|| ProjectError(format!("`.zpkg` entry `{}` is truncated", entry.path)))?;
-        let content = bytes[offset..end].to_vec();
-        let actual = format!("sha256:{:x}", Sha256::digest(&content));
-        if actual != entry.sha256 {
-            return Err(ProjectError(format!(
-                "`.zpkg` entry `{}` failed its SHA-256 integrity check",
-                entry.path
-            )));
-        }
-        entries.insert(entry.path.clone(), content);
-        offset = end;
-    }
-    if offset != bytes.len() {
-        return Err(ProjectError("`.zpkg` has trailing bytes".into()));
-    }
-    let indexed_entries = index
-        .entries
-        .iter()
-        .map(|entry| {
-            (
-                entry.path.clone(),
-                (entry.kind.clone(), entries[&entry.path].clone()),
-            )
-        })
-        .collect::<BTreeMap<_, _>>();
-    let actual_root = integrity_root(index_bytes, &indexed_entries);
-    if actual_root != expected_root {
-        return Err(ProjectError("`.zpkg` integrity root does not match".into()));
-    }
-    validate_required_entries(&index)?;
-    Ok(VerifiedArtifact {
-        index,
-        entries,
-        integrity: format!("sha256:{}", hex(&actual_root)),
-    })
+    zirk_package_core::decode(bytes).map_err(ProjectError)
 }
 
 pub fn read(path: &Path) -> Result<VerifiedArtifact, ProjectError> {
@@ -3748,7 +3627,18 @@ fn generate_api_shims(
     api: &PortableApi,
     source_map: &PortableSourceMap,
 ) -> Result<BTreeMap<String, String>, ProjectError> {
-    generate_api_shims_with_origins(api, source_map).map(|(modules, _)| modules)
+    let api = serde_json::from_value(
+        serde_json::to_value(api)
+            .map_err(|error| ProjectError(format!("could not encode portable API: {error}")))?,
+    )
+    .map_err(|error| ProjectError(format!("could not decode portable API: {error}")))?;
+    let source_map = serde_json::from_value(
+        serde_json::to_value(source_map)
+            .map_err(|error| ProjectError(format!("could not encode source map: {error}")))?,
+    )
+    .map_err(|error| ProjectError(format!("could not decode source map: {error}")))?;
+    zirk_package_core::api::generate_api_shims(&api, &source_map)
+        .map_err(|error| ProjectError(error.0))
 }
 
 fn generate_api_shims_with_origins(
@@ -4297,28 +4187,6 @@ fn validate_index(index: &ArtifactIndex) -> Result<(), ProjectError> {
     Ok(())
 }
 
-fn validate_required_entries(index: &ArtifactIndex) -> Result<(), ProjectError> {
-    for (path, expected_kind) in [
-        ("manifest.zkinit", "manifest"),
-        ("public.api.json", "public-api"),
-        ("portable.ir.json", "portable-ir"),
-        ("source-map.json", "source-map"),
-        ("provenance.json", "provenance"),
-    ] {
-        let entry = index
-            .entries
-            .iter()
-            .find(|entry| entry.path == path)
-            .ok_or_else(|| ProjectError(format!("`.zpkg` is missing required entry `{path}`")))?;
-        if entry.kind != expected_kind {
-            return Err(ProjectError(format!(
-                "`.zpkg` entry `{path}` must have kind `{expected_kind}`"
-            )));
-        }
-    }
-    Ok(())
-}
-
 fn validate_entry_path(path: &str) -> Result<(), ProjectError> {
     if path.is_empty()
         || path.len() > MAX_PATH_BYTES
@@ -4376,16 +4244,6 @@ fn integrity_root(index_bytes: &[u8], entries: &BTreeMap<String, (String, Vec<u8
         digest.update(content);
     }
     digest.finalize().into()
-}
-
-fn hex(bytes: &[u8]) -> String {
-    const DIGITS: &[u8; 16] = b"0123456789abcdef";
-    let mut value = String::with_capacity(bytes.len() * 2);
-    for byte in bytes {
-        value.push(DIGITS[(byte >> 4) as usize] as char);
-        value.push(DIGITS[(byte & 0x0f) as usize] as char);
-    }
-    value
 }
 
 #[cfg(test)]
@@ -4545,11 +4403,9 @@ mod tests {
         );
 
         let unsupported_schema = replace_index(&valid, |index| index.schema_version = 2);
-        assert!(
-            decode(&unsupported_schema)
-                .unwrap_err()
-                .0
-                .contains("unsupported `.zpkg` index schema")
+        assert_eq!(
+            decode(&unsupported_schema).unwrap_err().0,
+            "unsupported `.zpkg` index schema 2; this compiler supports 1"
         );
     }
 

@@ -1,0 +1,45 @@
+import { stdout } from std.io;
+
+const fn make_values(first: Int32, second: Int32): List<Int32> {
+    return [first, second];
+}
+
+const fn make_single(value: Int32): List<Int32> {
+    return [value];
+}
+
+const fn make_empty(): List<Int32> {
+    return List();
+}
+
+repeatable fn dec Summary(values: List<Int32>, label: String = "fallback") {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println(label);
+                        stdout.println(values.length.to_string());
+                        if values.length > 0 {
+                            stdout.println(values[0].to_string());
+                        } else {
+                            stdout.println("empty");
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Summary(label: "outer", values: make_values(1, 2))
+@Summary(make_single(3))
+@Summary(make_empty())
+fn target(values: Int32): Void {
+    stdout.println(values.to_string());
+}
+
+fn main(): Void { target(5); }
+main();

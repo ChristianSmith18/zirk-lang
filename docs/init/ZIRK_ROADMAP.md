@@ -468,14 +468,14 @@ for target-specific validation and limitations.
 - Delivered slice: `.zkinit` discovery for `application` and `package`,
   logical package identity, quoted local imports, unquoted package imports,
   `share mod` package roots, local/vendored traversal and pre-frontend lock
-  metadata validation. Signed registry acquisition/publication is tested for
-  local-directory and Git transports; hosted HTTPS interoperability and
-  yanking remain package-phase work.
+  metadata validation. Signed registry acquisition/publication supports local-directory, Git, and
+  HTTPS transports; deterministic loopback TLS fixtures cover HTTPS faults and
+  yank/unyank. Independently hosted HTTPS interoperability remains unverified.
 - A typed declarative `.zkinit` with `project`, source roots, targets, normal/dev dependencies, application globals, and one finite `requires` list.
 - Applications select `entry`; packages select importable `root`. The selected file executes top-level statements, so source `fn main` is not required.
 - Exact user consent is stored outside the repository and checked at each protected operation; no permission phase or application `permissions` block exists.
 - CLI includes `zirk init` prompts and `zirk init -y`, project-aware `run`, dependency resolution/migration, and consent inspection/revocation.
-- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is tested for local-directory and Git registries; hosted HTTPS interoperability, yanking, and process permission APIs remain open.
+- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is implemented for local-directory, Git, and HTTPS transports; loopback TLS fixtures cover HTTPS faults and yank/unyank. Independently hosted HTTPS interoperability and process permission APIs remain open.
 
 **Output:** real multi-file projects, with a manifest and cross-compilation.
 
@@ -670,9 +670,7 @@ the real collections.
   provenance, bounded integrity checks, and local artifact dependencies are
   implemented. Signed immutable publication/resolution is tested with local
   directory and Git registries, including lock and cache trust binding.
-- Remaining delivery includes hosted HTTPS registry interoperability,
-  yanking, broader target-specific native package linking, and any registry
-  behavior not covered by the local/Git fixtures.
+- HTTPS client behavior, yank/unyank, and deterministic fault handling are implemented and fixture-tested. Remaining delivery includes interoperability with an independently hosted registry and broader target-specific native package linking.
 - `zirk.lock`, `zirk add/remove/install/update`, `zirk package`, and
   `zirk publish` operations exist; `publish` uses an explicit owner-only key
   file and detached signature.

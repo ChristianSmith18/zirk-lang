@@ -1,0 +1,13 @@
+fn dec StringLength(minimum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_min_length(minimum); }
+            _ => {}
+        }
+    }
+}
+
+class Label {
+    @StringLength(-1)
+    value: String;
+}

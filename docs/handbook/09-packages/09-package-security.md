@@ -10,8 +10,7 @@ Consumers check trusted key scope and lifecycle, signature, lock binding, and
 cache integrity before decoding package API, IR, or decorator provenance.
 Private signing keys are supplied as owner-only PKCS#8 files and are not
 included in arguments, package files, lockfiles, caches, or diagnostics.
-Current registry delivery is tested for local-directory and Git transports;
-hosted HTTPS interoperability and yanking remain unimplemented or unverified.
+Local-directory, Git, and loopback HTTPS protocol behavior are covered by deterministic fixtures, including authenticated yank/unyank and immutable artifact checks. Compatibility with an independently hosted HTTPS registry remains unverified.
 
 Treat a package update as a requester change. The permission fast path is
 invalidated when package version, integrity, transitive path, build code, native

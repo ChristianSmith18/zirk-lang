@@ -6,6 +6,7 @@ fn main() {
         let response = zirk_browser::run(contract::Request {
             api_version: 1,
             trace: None,
+            package_graph: None,
             source,
             virtual_name: path.clone(),
             limits: None,

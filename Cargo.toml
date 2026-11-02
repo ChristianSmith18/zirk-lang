@@ -30,6 +30,7 @@ zirk-ide = { path = "crates/zirk-ide" }
 zirk-ir = { path = "crates/zirk-ir" }
 zirk-lexer = { path = "crates/zirk-lexer" }
 zirk-parser = { path = "crates/zirk-parser" }
+zirk-package-core = { path = "crates/zirk-package-core" }
 zirk-sema = { path = "crates/zirk-sema" }
 zirk-runtime-core = { path = "crates/zirk-runtime-core" }
 zirk-interpreter = { path = "crates/zirk-interpreter" }

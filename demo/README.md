@@ -45,9 +45,14 @@ From the repository root, after building the compiler:
 ./target/debug/zirk run demo/57-decorador-around-generico-variadico.zrk
 ./target/debug/zirk run demo/58-decoradores-repetibles-todas-las-capas.zrk
 ./target/debug/zirk run demo/59-decoradores-generacion-completa.zrk
+./target/debug/zirk run demo/fixtures/54-parametro-numerico-matriz.zrk
 ./target/debug/zirk run demo/fixtures/59-parametro-lambda-validation.zrk
 ./target/debug/zirk check demo/fixtures/59-method-abstract-inspection.zrk
 ./target/debug/zirk run demo/fixtures/53-wrapper-throws.zrk
+./demo/60-signed-decorator-package/run.sh
+cargo test -p zirk-cli --test decorator_catalog
+cargo test -p zirk-cli --lib https_yank_and_unyank_are_authorized_idempotent_and_preserve_signed_artifact
+cargo test -p zirk-browser --test package_import
 ```
 
 `check` validates the frontend. `run` compiles and executes on the current host.
@@ -166,6 +171,8 @@ full admission matrix or per-target evidence in the feature catalog.
 | [`58-decoradores-repetibles-todas-las-capas.zrk`](58-decoradores-repetibles-todas-las-capas.zrk) | Repeated `Before`, `After`, and checked `Catch` layers bind distinct application values in source order. |
 | [`59-decoradores-generacion-completa.zrk`](59-decoradores-generacion-completa.zrk) | One class decorator generates a field, a typed instance method, a contract conformance, and a typed static descriptor. |
 | [`60-signed-decorator-package/README.md`](60-signed-decorator-package/README.md) | Publishes a decorated `.zpkg` to an ephemeral signed local registry and runs a consumer after producer-source removal. |
+| [`61-decorator-delivery/README.md`](61-decorator-delivery/README.md) | End-to-end command set for generated APIs, string/numeric validators, aggregate wrappers, signed HTTPS publication/yanking fixtures, and browser package imports. |
+| [`fixtures/54-parametro-numerico-matriz.zrk`](fixtures/54-parametro-numerico-matriz.zrk) | Numeric bounds across built-in integer, binary-float, and Decimal families and executable parameter targets. |
 | [`fixtures/59-parametro-lambda-validation.zrk`](fixtures/59-parametro-lambda-validation.zrk) | Minimum-bound validation on function, method, lambda, and initialization parameters, including caught failures. |
 | [`fixtures/59-method-abstract-inspection.zrk`](fixtures/59-method-abstract-inspection.zrk) | Inspection-only behavior for an abstract method signature with no body. |
 | [`fixtures/59-unsupported-decorator-target.zrk`](fixtures/59-unsupported-decorator-target.zrk) | Stable diagnostics for an unsupported `construct` target block and an enum application. |

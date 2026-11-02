@@ -31716,8 +31716,36 @@ impl<'a> FunctionLowering<'a> {
                     span,
                 ))
             }
-            ("Map", Base::Map(id)) if call.args.is_empty() => {
-                Some(self.emit(InstKind::MapNew { map_id: id }, IrType::Map(id), span))
+            ("Map", Base::Map(id)) => {
+                let map = self.emit(InstKind::MapNew { map_id: id }, IrType::Map(id), span);
+                let map_slot = self.spill(map, IrType::Map(id), span);
+                let (key_ty, value_ty) = self.module.map_types[id as usize];
+                for argument in &call.args {
+                    let ast::Expr::Tuple(pair) = &argument.value else {
+                        return Some(map);
+                    };
+                    if pair.elements.len() != 2 {
+                        return Some(map);
+                    }
+                    let key = self.lower_expr_as(&pair.elements[0], key_ty);
+                    let key_slot = self.spill(key, key_ty, pair.elements[0].span());
+                    let value = self.lower_expr_as(&pair.elements[1], value_ty);
+                    let value_slot = self.spill(value, value_ty, pair.elements[1].span());
+                    let key = self.emit(InstKind::Load(key_slot), key_ty, pair.span);
+                    let value = self.emit(InstKind::Load(value_slot), value_ty, pair.span);
+                    let receiver = self.emit(InstKind::Load(map_slot), IrType::Map(id), pair.span);
+                    let status = self.emit(
+                        InstKind::MapSet {
+                            receiver,
+                            key,
+                            value,
+                        },
+                        IrType::Int(IntWidth::I32),
+                        pair.span,
+                    );
+                    self.lower_collection_allocation_check(status, pair.span);
+                }
+                Some(self.emit(InstKind::Load(map_slot), IrType::Map(id), span))
             }
             ("Set", Base::Set(id)) if call.args.is_empty() => {
                 Some(self.emit(InstKind::SetNew { set_id: id }, IrType::Set(id), span))

@@ -1,62 +1,62 @@
 # Decorator Release Evidence
 
-Evidence is tied to the `feature/complete-decorator-coverage` worktree and the
-reviewed support boundaries in [`DECORATOR_SUPPORT_MATRIX.md`](DECORATOR_SUPPORT_MATRIX.md).
-This record distinguishes passing local evidence from hosted release coverage.
+Evidence collected in the `proposal/remaining-decorator-capabilities` worktree
+on 2026-11-02. This record distinguishes local test and fixture results from
+independent hosted interoperability. The supported feature boundaries live in
+[`DECORATOR_SUPPORT_MATRIX.md`](DECORATOR_SUPPORT_MATRIX.md).
 
 ## Workspace and focused tests
 
-On 2026-11-02, the final `cargo test --workspace -- --test-threads=1` run
-completed with **3,830 passed, 18 ignored, 0 failed across 94 suites**. It
-includes the full CLI end-to-end suite, object engine parity suite, and runtime
-unit tests. An HTTP/2 runtime fixture was moved onto the native reactor so its
-heavy Huffman decoding does not overflow the small cooperative task stack; the
-isolated case and the complete runtime suite passed afterward. A stale
-`TimeShift.to_string()` expected value was updated to the documented canonical
-tagged representation. The HTTP route end-to-end fixture adapts a throwing
-handler through an explicit `Throwable` catch because the current `Fn` route
-contract does not encode a `throws` set.
-
-Focused decorator evidence recorded in this worktree:
-
 | Command | Result |
 | --- | ---: |
-| `cargo test -p zirk-parser` | 260 passed |
-| `cargo test -p zirk-sema` | 884 passed |
-| `cargo test -p zirk-decorators` | 73 passed |
-| `cargo test -p zirk-cli --test registry_delivery` | 6 passed |
-| `cargo test -p zirk-browser --test decorator_parity` | 4 passed |
-| `cargo test -p zirk-cli --test zpkg_artifacts` | 2 passed |
-| `cargo test -p zirk-cli --test decorator_wrappers` | 20 passed |
-| `cargo test -p zirk-cli --test decorator_wrapper_parity` | 5 passed |
-| `cargo test -p zirk-lsp lsp_diagnostics_expose_decorator_origins_as_related_information` | 1 passed |
-| `cargo test -p zirk-cli packages::tests::registry_ --lib` | 2 passed |
-| `cargo test -p zirk-cli --test numeric_engine_parity numeric_and_temporal_edges_match_native_observations -- --nocapture` | 1 passed |
-| `cargo test -p zirk-cli --test end_to_end bundled_http_server_contains_handler_throwable_and_continues_finite_scope -- --nocapture` | 1 passed |
+| `cargo test --workspace -- --test-threads=1` | 3,886 passed, 18 ignored, 0 failed; 98 suites; 1,242.78 s |
+| `cargo test -p zirk-parser -p zirk-sema -p zirk-decorators -p zirk-package-core -p zirk-browser -- --test-threads=1` | 1,295 passed, 1 ignored; 17 suites; 131.91 s |
+| `cargo test -p zirk-cli --test registry_delivery --test zpkg_artifacts --test decorator_wrappers --test decorator_wrapper_parity --test decorator_catalog -- --test-threads=1` | 47 passed; 5 suites; 91.23 s |
+| `cargo test -p zirk-cli --lib https_` | 11 passed; 104 filtered out |
+| `cargo test -p zirk-browser --test package_import` | 1 passed |
 
-The signed producer/consumer demo `demo/60-signed-decorator-package/run.sh`
-completed successfully again in the final gate: it built and signed a `.zpkg`,
-removed the producer source from the consumer environment, installed the
-locked artifact, and ran the generated API successfully. Final signature and
-corruption coverage rerun: `cargo test -p zirk-cli --test registry_delivery
---test zpkg_artifacts -- --test-threads=1` (**8 passed**).
+The focused CLI set includes native/interpreter wrapper parity, generated API
+catalog checks, signed local/Git delivery, corruption, and reproducible `.zpkg`
+creation. Browser package import tests use signed inputs and trust bindings
+supplied in memory. The full workspace run includes the registry fault suite;
+none of these tests contacts an external registry.
 
-## Support limits retained
+## Demos and browser checks
 
-The implementation status remains `partial`; see the matrix for row-by-row
-evidence. The remaining declared limits include browser package imports,
-hosted HTTPS registry interoperability, package yanking, aggregate/dynamic
-repeatable wrapper argument capture, and general builder/validator forms
-beyond the documented typed subset. Registry authenticity and publication
-evidence covers local-directory and bare-Git transports only. These limits do
-not invalidate the passing local workspace results and must not be described
-as hosted registry or whole-feature completion.
+- Typed generated API: `demo/59-decoradores-generacion-completa.zrk` ran and
+  printed the generated field, method, contract, and descriptor values.
+- String validator: `demo/51-decorador-atributo.zrk` ran successfully.
+- Numeric validators: `demo/fixtures/54-parametro-numerico-matriz.zrk` ran;
+  the out-of-family negative fixture failed with the expected `E0497`.
+- Repeatable wrappers: `demo/58-decoradores-repetibles-todas-las-capas.zrk` and
+  `demo/fixtures/56-runtime-wrapper-nested-aggregate.zrk` ran successfully.
+- Signed producer/consumer: `demo/60-signed-decorator-package/run.sh` created
+  an ephemeral key and local registry, removed producer source, installed the
+  signed artifact, and printed `generated id: 0` and `answer: 42`.
+- HTTPS publish retry and yank/unyank passed against an in-process TLS server
+  using test-owned certificates and fake credentials. Hosted interoperability
+  was not attempted.
+- Browser signed package import passed with generated declarations, supported
+  generic templates, and transitive calls; the browser makes no registry or
+  storage request.
+- `./scripts/audit-browser-dependencies.sh` and
+  `cargo check -p zirk-browser --target wasm32-unknown-unknown` passed.
 
-## Remaining release gates
+## Quality gates
 
-Final local gates passed: `cargo fmt --all --check`,
-`./scripts/check-format.sh` (496 canonical examples, 124 skipped fragments),
-`cargo clippy --workspace --all-targets -- -D warnings`,
-`openspec validate complete-decorator-coverage --strict`, and `git diff --check`.
-Compiler-to-website synchronization and separate commits remain pending until
-the compiler/docs commit is recorded.
+- `cargo fmt --all --check` passed.
+- `./scripts/check-format.sh` passed: 496 canonical examples, 124 skipped
+  fragments.
+- `cargo clippy --workspace --all-targets -- -D warnings` passed after fixing
+  the redundant constant-type condition, package-core item ordering, needless
+  borrows, and documenting the explicit signed-publication parameter boundary. The browser audit also now distinguishes the allowed `zirk-runtime-core` shared crate from the forbidden native `zirk-runtime` crate and excludes test-only host I/O while checking production sources.
+- `python3 scripts/generate-decorator-status.py --check` passed; overall status
+  remains `partial`.
+- `openspec validate complete-remaining-decorator-capabilities --strict` and
+  `git diff --check` passed.
+
+The browser package size/provenance build requires a clean committed compiler
+revision and is recorded after the documentation commit. The public status
+remains partial: browser non-generic IR linking, generic constructors, generic
+contract methods, and independent hosted HTTPS interoperability remain outside
+verified support.

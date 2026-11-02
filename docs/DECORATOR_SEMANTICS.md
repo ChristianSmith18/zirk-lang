@@ -9,11 +9,14 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > wrappers are implemented for functions and concrete methods, including
 > one-shot result replacement, and typed `Catch` for declared thrown types.
 > `Around` preserves generic constraints/defaults and forwards variadic
-> arguments with explicit spread. Repeatable runtime wrappers bind each
-> application's supported typed scalar values into a separate checked layer.
-> Class augmentation also supports source-ordered typed registries, generated
-> `String` non-empty validation, and non-variadic `Int32` minimum/maximum
-> parameter validators, and explicit applications
+> arguments with explicit spread. Repeatable runtime wrappers bind bounded
+> immutable scalar, list, map, and typed-record values into a separate checked
+> layer per application. Class augmentation supports initialized members,
+> checked-helper methods, compatible contracts, immutable descriptors, and
+> source-ordered typed registries. String validators cover non-empty and
+> minimum/maximum length; parameter validators cover built-in integer,
+> binary-float, and Decimal families on executable functions, methods,
+> initializers, and lambdas. Explicit applications
 > in up to three expansion rounds. Project builds persist validated compile-time
 > events in an atomic, versioned cache; failures and cancelled snapshots are
 > never written. Diagnostics carry decorator application origins through CLI,
@@ -33,8 +36,7 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > signatures. Consumers verify registry trust, identity, version, and raw
 > artifact digest before decoding package data; locks and verified caches bind
 > the registry and signing key. Imported generated-API diagnostics retain
-> package provenance. Hosted HTTPS registry interoperability and yanking are
-> not implemented or verified, and browser package imports remain unsupported.
+> package provenance. HTTPS registry publish/install and yank/unyank behavior are covered by deterministic loopback TLS fixtures; interoperability with an independently hosted service remains unverified. Browser package inputs are supported for signed in-memory graphs, generated declarations, generic free functions/methods, and transitive generic calls; non-generic IR linking, generic constructors, and generic contract methods remain excluded.
 > Decorator code has no host permissions and fails closed for unsupported
 > builder/wrapper operations.
 >
@@ -42,9 +44,7 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > create/verify/import-link timings in
 > [`docs/benchmarks/decorator-runtime-zpkg-2026-10-31.md`](benchmarks/decorator-runtime-zpkg-2026-10-31.md).
 > It counts static `MakeCallable` sites and sites with captured environments;
-> the inlined function wrappers have none. Runtime allocations were not
-> allocator-instrumented, and high-volume variadic execution remains an open
-> measurement limit.
+> the inlined function wrappers have none. Runtime managed-object allocations are separately instrumented from timing runs, and a two-million-call native variadic workload passes; the interpreter retains a documented work limit.
 
 ## 1. Model
 
@@ -127,12 +127,22 @@ The current builder surface is intentionally smaller than this normative
 contract:
 
 - `builder.add_member(MemberDescriptor(...))` adds one public, non-initialized
-  class field with a simple declared type name.
+  class field with a simple declared type name. The additive
+  `InitializedMemberDescriptor(name, type_name, visibility, mutability,
+  is_static, initializer)` form accepts a detached scalar, sequence, or typed
+  record initializer; the resulting instance or static field is rechecked with
+  the ordinary declared type and storage rules. The five-field legacy
+  `MemberDescriptor` form remains valid.
 - `builder.add_method(MethodDescriptor(name, function_name))` adds one public
-  instance method by copying the declared generic signature of a top-level helper
-  and its typed body. The descriptor contains exactly two
-  `String` fields; method bodies cannot be supplied as source text or arbitrary
-  syntax trees.
+  instance method by copying the checked callable contract of a top-level
+  helper, including generic constraints, parameter labels, defaults,
+  variadics, return type, declared errors, and typed body. The legacy
+  descriptor contains exactly two `String` fields. The additive
+  `VisibleMethodDescriptor(name, function_name, visibility)` form currently
+  accepts only `public`; private or protected generated identities fail with
+  `E0497`. Method documentation is not represented by the current declaration
+  AST and is not accepted by either closed descriptor. Method bodies cannot be
+  supplied as source text or arbitrary syntax trees.
 - `builder.add_contract(ContractDescriptor(name))` adds a named contract to a
   class. Ordinary semantic checking verifies conformance before expansion is
   returned.
@@ -146,22 +156,38 @@ contract:
 
 All additions are staged and checked for public-name collisions before the AST
 is changed. Unsupported descriptor values and other builder operations fail
-closed. The implemented validation builders are `builder.require_nonempty()`
-for `String` attributes and `builder.require_at_least(minimum)` for `Int32`
-parameters. Both generate ordinary checked runtime validation and raise
-`InvalidArgumentError` when a value violates the declared rule. Arbitrary
-validation closures and custom validator types are not supported.
+closed. The implemented validation builders are `builder.require_nonempty()`,
+`builder.require_min_length(minimum)`, and `builder.require_max_length(maximum)`
+for non-static `String` attributes, plus `builder.require_at_least(minimum)`
+and `builder.require_at_most(maximum)` for integer, binary-float, and Decimal
+parameters. Numeric bounds must be detached finite constants from the matching
+numeric family; binary-float bounds must match the target width, integer bounds
+must fit the target integer range or be exactly representable by the target
+float, and integer bounds are limited to the signed 128-bit literal payload.
+String lengths
+count graphemes. Constructor checks run before normal exit, and simple stored-
+field assignments in executable statement blocks and value-producing
+expressions are checked before the field is written. This includes expression
+branches and match arms nested in initializers, returns, and other expressions.
+Assignment receivers must be `this` or a local name; multi-assignment and
+effectful receiver expressions fail with `E0497` instead of bypassing
+validation.
+Parameter builders generate ordinary checked entry validation. A violation
+raises `InvalidArgumentError`. Arbitrary validation closures and custom
+validator types are not supported.
 
 | Operation | Accepted target | Typed input | Generated form | Current limit and rejection |
 | --- | --- | --- | --- | --- |
 | `builder.add_member` | `class` | `MemberDescriptor(name, type_name, visibility, mutability, is_static)` | One public class field | Simple declared type name; initialized and private generated fields are rejected; non-class use and collisions fail before commit. |
-| `builder.add_method` | `class` | `MethodDescriptor(name, function_name)` naming a top-level typed helper | One public instance method with the helper's generic signature and body | Exactly two `String` fields; helper must exist; duplicate names and collisions fail before commit. The body is copied from a declared helper, not injected as source or arbitrary syntax. |
+| `builder.add_method` | `class` | `MethodDescriptor(name, function_name)` or `VisibleMethodDescriptor(name, function_name, visibility)` naming a top-level typed helper | One public instance method with the helper's full checked callable contract and body | Public visibility only; documentation metadata is unsupported because it is absent from the AST; helper must exist; duplicate names and collisions fail before commit. The body is copied from a declared helper, not injected as source or arbitrary syntax. |
 | `builder.add_contract` | `class` | `ContractDescriptor(name)` | One compatible contract conformance | Named existing contract only; ordinary conformance checking applies; unsupported target or missing/incompatible contract fails. |
 | `builder.add_descriptor` | `class` | Name plus detached typed record | One immutable public static field | Record values only; unsupported value shapes, invalid names, or collisions fail. |
 | `builder.add_registry_entry` | `class` | Registry name plus detached typed record | One immutable public static `List<T>` aggregated in source order | Entries for one registry must have the same record type; unsupported values or collisions fail transactionally. |
-| `builder.require_nonempty` | Non-static `String` attribute | No arguments | Checked constructor/assignment validation | Other types and static fields are rejected; failure raises `InvalidArgumentError`. |
-| `builder.require_at_least` | Non-variadic `Int32` parameter on executable function, method, or initializer | One signed integer bound | Checked entry validation | Other types, variadic parameters, and bodyless signatures are rejected; failure raises `InvalidArgumentError`. |
-| `builder.require_at_most` | Non-variadic `Int32` parameter on executable function, method, or initializer | One signed integer bound | Checked entry validation | Other types, variadic parameters, and bodyless signatures are rejected; failure raises `InvalidArgumentError`. |
+| `builder.require_nonempty` | Non-static `String` attribute | No arguments | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
+| `builder.require_min_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
+| `builder.require_max_length` | Non-static `String` attribute | One non-negative `Int32` grapheme count | Checked constructor and single-assignment validation in statement and expression blocks | Other types and static fields are rejected; multi-assignment and effectful receivers fail with `E0497`. |
+| `builder.require_at_least` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda | One detached finite numeric bound from the same family | Checked entry validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
+| `builder.require_at_most` | Non-variadic integer (`Int8`…`UInt128`), binary-float (`Float16`…`Float128`), or `Decimal` parameter on an executable function, method, initializer, or lambda | One detached finite numeric bound from the same family | Checked entry validation | Variadic, nullable, unsupported, out-of-range, and mismatched bounds fail with `E0497`; failure raises `InvalidArgumentError`. |
 
 This table describes the delivered builder API, not the entire future design
 surface. Operation names, target restrictions, generated forms, and diagnostics

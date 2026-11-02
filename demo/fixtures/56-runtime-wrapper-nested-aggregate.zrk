@@ -1,0 +1,41 @@
+import { stdout } from std.io;
+
+type RetryPolicy = { delays: List<Int32>; labels: Map<String, String> };
+type ClientOptions = { name: String; retry: RetryPolicy };
+
+const fn make_options(name: String, first_delay: Int32, label: String): ClientOptions {
+    return {
+        name: name,
+        retry: {
+            delays: [first_delay, first_delay + 1],
+            labels: Map(("primary", label)),
+        },
+    };
+}
+
+repeatable fn dec Client(options: ClientOptions) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println(options.name);
+                        stdout.println(options.retry.delays[0].to_string());
+                        stdout.println((options.retry.labels.get("primary") ?? "missing"));
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Client(make_options("outer", 10, "edge"))
+@Client(make_options("inner", 1, "core"))
+fn target(): Void {
+    stdout.println("body");
+}
+
+fn main(): Void { target(); }
+main();

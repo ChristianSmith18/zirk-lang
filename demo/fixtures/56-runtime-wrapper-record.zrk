@@ -1,0 +1,31 @@
+import { stdout } from std.io;
+
+type SummaryOptions = { label: String; count: Int32 };
+
+const fn make_summary(label: String, count: Int32): SummaryOptions {
+    return { label: label, count: count };
+}
+
+repeatable fn dec Summary(values: SummaryOptions) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println(values.label);
+                        stdout.println(values.count.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Summary(make_summary("outer", 2))
+@Summary(make_summary("inner", 1))
+fn target(): Void {}
+
+fn main(): Void { target(); }
+main();

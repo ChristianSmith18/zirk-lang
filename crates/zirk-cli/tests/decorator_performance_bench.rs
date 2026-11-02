@@ -3,9 +3,9 @@
 //! Run with:
 //! `cargo test -p zirk-cli --test decorator_performance_bench --release -- --ignored --nocapture`
 //!
-//! The callable count is static `MakeCallable` IR sites, not a runtime
-//! allocation counter. Compilation is outside the measured samples; one
-//! warmup run is reported separately. Timings are observations only.
+//! Static `MakeCallable` sites and opt-in runtime GC-managed allocation counts
+//! are reported separately. Timing samples run with instrumentation disabled;
+//! allocation samples run in a separate process. Timings are observations only.
 
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -251,6 +251,31 @@ fn run(executable: &Path, expected: i64, case_name: &str) -> Duration {
     elapsed
 }
 
+fn run_with_allocation_stats(executable: &Path, expected: i64, case_name: &str) -> u64 {
+    let output = Command::new(executable)
+        .env("ZIRK_ALLOC_STATS", "1")
+        .output()
+        .expect("execute allocation-instrumented benchmark case");
+    assert!(
+        output.status.success(),
+        "allocation benchmark `{case_name}` failed with {}:\n{}",
+        output.status,
+        String::from_utf8_lossy(&output.stderr),
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout).expect("benchmark output is UTF-8"),
+        format!("{expected}\n")
+    );
+    String::from_utf8_lossy(&output.stderr)
+        .lines()
+        .find_map(|line| {
+            line.strip_prefix("ZIRK_RUNTIME_STATS gc_managed_objects_allocated=")?
+                .parse::<u64>()
+                .ok()
+        })
+        .unwrap_or_else(|| panic!("{case_name} emitted no validated GC allocation counter"))
+}
+
 #[test]
 #[ignore = "opt-in release benchmark for wrapper overhead and package artifact timings"]
 fn benchmark_decorator_runtime_and_zpkg_costs() {
@@ -283,6 +308,7 @@ fn benchmark_decorator_runtime_and_zpkg_costs() {
                 (total + 1, capturing + usize::from(has_captures))
             });
         let output_dir = temp.0.join(format!("bin-{}", case.name));
+        let compile_start = Instant::now();
         let compilation = zirk_cli::driver::compile_with_optimization(
             &source_path,
             &output_dir,
@@ -294,6 +320,7 @@ fn benchmark_decorator_runtime_and_zpkg_costs() {
                 case.name, compilation.sink
             )
         });
+        let compile_link = compile_start.elapsed();
         let code_size = fs::metadata(&executable)
             .expect("read executable size")
             .len();
@@ -302,16 +329,32 @@ fn benchmark_decorator_runtime_and_zpkg_costs() {
         for _ in 0..SAMPLES {
             samples.push(run(&executable, case.expected, case.name));
         }
+        let mut allocation_samples = Vec::with_capacity(SAMPLES);
+        for _ in 0..SAMPLES {
+            allocation_samples.push(run_with_allocation_stats(
+                &executable,
+                case.expected,
+                case.name,
+            ));
+        }
         let min = samples.iter().min().copied().expect("timing samples");
         let max = samples.iter().max().copied().expect("timing samples");
         let median_duration = median(samples.clone());
+        allocation_samples.sort_unstable();
+        let allocation_min = allocation_samples[0];
+        let allocation_median = allocation_samples[allocation_samples.len() / 2];
+        let allocation_max = allocation_samples[allocation_samples.len() - 1];
         report.push(format!(
-            "BENCH case={} calls={} make_callable_ir_sites={} capturing_make_callable_ir_sites={} executable_bytes={} samples={} warmup_ns={} min_ns={} median_ns={} max_ns={} median_executable_ns_per_iteration={}",
+            "BENCH case={} calls={} make_callable_ir_sites={} capturing_make_callable_ir_sites={} gc_managed_object_allocations_min={} gc_managed_object_allocations_median={} gc_managed_object_allocations_max={} executable_bytes={} compile_link_ns={} samples={} warmup_ns={} min_ns={} median_ns={} max_ns={} median_executable_ns_per_iteration={}",
             case.name,
             CALLS,
             callable_allocation_sites,
             capturing_callable_sites,
+            allocation_min,
+            allocation_median,
+            allocation_max,
             code_size,
+            compile_link.as_nanos(),
             SAMPLES,
             warmup.as_nanos(),
             min.as_nanos(),

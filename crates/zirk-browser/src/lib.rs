@@ -187,6 +187,7 @@ fn request_failure(code: &str, message: &str) -> contract::Response {
         }),
         formatted_source: None,
         trace: None,
+        package_provenance: Vec::new(),
     }
 }
 
@@ -209,6 +210,14 @@ pub struct FrontendResult {
 pub fn check_source(
     source: impl Into<String>,
     virtual_name: impl Into<String>,
+) -> (Option<FrontendResult>, DiagnosticSink) {
+    check_source_with_packages(source, virtual_name, &[])
+}
+
+fn check_source_with_packages(
+    source: impl Into<String>,
+    virtual_name: impl Into<String>,
+    packages: &[zirk_package_core::VerifiedPackage],
 ) -> (Option<FrontendResult>, DiagnosticSink) {
     let mut sources = SourceMap::new();
     let file = sources.add(SourceFile::new(virtual_name, source));
@@ -248,6 +257,280 @@ pub fn check_source(
             span,
         });
     }
+    let mut package_programs = Vec::new();
+    for package in packages {
+        let api: zirk_package_core::api::PortableApi =
+            match serde_json::from_slice(&package.artifact.entries["public.api.json"]) {
+                Ok(api) => api,
+                Err(_) => {
+                    sink.emit(zirk_diagnostics::Diagnostic::error(
+                        zirk_diagnostics::Code::new("ZB108"),
+                        "verified package API could not be decoded",
+                    ));
+                    return (None, sink);
+                }
+            };
+        let source_map: zirk_package_core::api::PortableSourceMap =
+            match serde_json::from_slice(&package.artifact.entries["source-map.json"]) {
+                Ok(source_map) => source_map,
+                Err(_) => {
+                    sink.emit(zirk_diagnostics::Diagnostic::error(
+                        zirk_diagnostics::Code::new("ZB108"),
+                        "verified package source map could not be decoded",
+                    ));
+                    return (None, sink);
+                }
+            };
+        let modules = match zirk_package_core::api::generate_api_shims(&api, &source_map) {
+            Ok(modules) => modules,
+            Err(_) => {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package API could not be materialized",
+                ));
+                return (None, sink);
+            }
+        };
+        let package_source_root = api
+            .module_reexports
+            .first()
+            .and_then(|reexport| reexport.source_file.rsplit_once('/').map(|pair| pair.0))
+            .unwrap_or("");
+        let mut package_units = std::collections::BTreeMap::new();
+        let mut package_file_ids = std::collections::BTreeMap::new();
+        for (relative, text) in modules {
+            let file_name = format!("/zirk-package/{}/{}/{}", api.package, api.version, relative);
+            let mut file = SourceFile::new(file_name.clone(), text);
+            let module_path = relative
+                .strip_prefix(&format!("{package_source_root}/"))
+                .unwrap_or(&relative)
+                .strip_suffix(".zrk")
+                .unwrap_or(&relative);
+            let module_path = if module_path == "package" {
+                String::new()
+            } else {
+                module_path.to_owned()
+            };
+            file.set_identity(SourceIdentity {
+                package: api.package.clone(),
+                canonical_module_path: module_path,
+                written_path: file_name,
+                package_root: format!("zirk-package://{}/{}", api.package, api.version),
+            });
+            let package_file = sources.add(file);
+            package_file_ids.insert(relative.clone(), package_file.0);
+            let tokens = zirk_lexer::tokenize(sources.file(package_file), &mut sink);
+            let package_program =
+                zirk_parser::parse(sources.file(package_file), &tokens, &mut sink);
+            package_units.insert(relative, package_program);
+        }
+        let Some(generic_sources) = package
+            .portable_ir
+            .get("generic_source_files")
+            .and_then(serde_json::Value::as_array)
+        else {
+            sink.emit(zirk_diagnostics::Diagnostic::error(
+                zirk_diagnostics::Code::new("ZB108"),
+                "verified package generic source table is invalid",
+            ));
+            return (None, sink);
+        };
+        let Some(generic_templates) = package
+            .portable_ir
+            .get("generic_templates")
+            .and_then(serde_json::Value::as_array)
+        else {
+            sink.emit(zirk_diagnostics::Diagnostic::error(
+                zirk_diagnostics::Code::new("ZB108"),
+                "verified package generic template table is invalid",
+            ));
+            return (None, sink);
+        };
+        if generic_sources.len() > 1024 || generic_templates.len() > 16_384 {
+            sink.emit(zirk_diagnostics::Diagnostic::error(
+                zirk_diagnostics::Code::new("ZB108"),
+                "verified package generic metadata exceeds browser limits",
+            ));
+            return (None, sink);
+        }
+        for template in generic_templates {
+            let template_kind = template
+                .get("declaration")
+                .and_then(|declaration| declaration.get("kind"))
+                .and_then(serde_json::Value::as_str);
+            if !matches!(template_kind, Some("function" | "class_method")) {
+                continue;
+            }
+            let Some(source_file) = template
+                .get("source_file")
+                .and_then(serde_json::Value::as_str)
+            else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration has no source identity",
+                ));
+                return (None, sink);
+            };
+            let Some(original_file_id) = template
+                .get("source_file_id")
+                .and_then(serde_json::Value::as_u64)
+                .and_then(|id| u32::try_from(id).ok())
+            else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration has an invalid source identity",
+                ));
+                return (None, sink);
+            };
+            let source_is_bound = generic_sources.iter().any(|source| {
+                source.get("path").and_then(serde_json::Value::as_str) == Some(source_file)
+                    && source.get("file_id").and_then(serde_json::Value::as_u64)
+                        == Some(original_file_id as u64)
+            });
+            let Some(runtime_file_id) = package_file_ids.get(source_file).copied() else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration refers to a missing source module",
+                ));
+                return (None, sink);
+            };
+            if !source_is_bound {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration source binding is invalid",
+                ));
+                return (None, sink);
+            }
+            let Some(name) = template.get("name").and_then(serde_json::Value::as_str) else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration has no name",
+                ));
+                return (None, sink);
+            };
+            let Some(declaration) = template
+                .get("declaration")
+                .and_then(|declaration| declaration.get("declaration"))
+            else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration body is invalid",
+                ));
+                return (None, sink);
+            };
+            let replaced = if template_kind == Some("function") {
+                let mut function: zirk_ast::FnDecl =
+                    match serde_json::from_value(declaration.clone()) {
+                        Ok(function) => function,
+                        Err(_) => {
+                            sink.emit(zirk_diagnostics::Diagnostic::error(
+                                zirk_diagnostics::Code::new("ZB108"),
+                                "verified package generic function body is invalid",
+                            ));
+                            return (None, sink);
+                        }
+                    };
+                if function.name.name != name || function.type_params.is_empty() {
+                    false
+                } else {
+                    remap_browser_declaration_file(&mut function, original_file_id, runtime_file_id)
+                        .is_ok()
+                        && replace_browser_generic_function(
+                            &mut package_units,
+                            runtime_file_id,
+                            name,
+                            &function,
+                        )
+                }
+            } else {
+                let mut method: zirk_ast::MethodDecl =
+                    match serde_json::from_value(declaration.clone()) {
+                        Ok(method) => method,
+                        Err(_) => {
+                            sink.emit(zirk_diagnostics::Diagnostic::error(
+                                zirk_diagnostics::Code::new("ZB108"),
+                                "verified package generic method body is invalid",
+                            ));
+                            return (None, sink);
+                        }
+                    };
+                let Some(owner) = template.get("owner").and_then(serde_json::Value::as_str) else {
+                    sink.emit(zirk_diagnostics::Diagnostic::error(
+                        zirk_diagnostics::Code::new("ZB108"),
+                        "verified package generic method has no owner identity",
+                    ));
+                    return (None, sink);
+                };
+                if method.name.name != name || method.type_params.is_empty() {
+                    false
+                } else {
+                    remap_browser_declaration_file(&mut method, original_file_id, runtime_file_id)
+                        .is_ok()
+                        && replace_browser_generic_method(
+                            &mut package_units,
+                            runtime_file_id,
+                            owner,
+                            name,
+                            &method,
+                        )
+                }
+            };
+            if !replaced {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package generic declaration has no matching typed API declaration",
+                ));
+                return (None, sink);
+            }
+        }
+        for reexport in &api.module_reexports {
+            let Some(target) = portable_module_target(&reexport.source_file, &reexport.source_path)
+            else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package module reexport is invalid",
+                ));
+                return (None, sink);
+            };
+            let Some(target_program) = package_units.get(&target).cloned() else {
+                sink.emit(zirk_diagnostics::Diagnostic::error(
+                    zirk_diagnostics::Code::new("ZB108"),
+                    "verified package module reexport target is missing",
+                ));
+                return (None, sink);
+            };
+            program.modules.push(ModuleDecl {
+                name: Ident::new(&reexport.name, target_program.span),
+                shared: true,
+                span: target_program.span,
+                body: Box::new(target_program),
+            });
+        }
+        package_programs.extend(package_units.into_values());
+    }
+    if sink.has_errors() {
+        return (None, sink);
+    }
+    for package_program in package_programs {
+        program.imports.extend(package_program.imports);
+        program.modules.extend(package_program.modules);
+        program
+            .module_reexports
+            .extend(package_program.module_reexports);
+        program.uses.extend(package_program.uses);
+        program.enums.extend(package_program.enums);
+        program.classes.extend(package_program.classes);
+        program.contracts.extend(package_program.contracts);
+        program.functions.extend(package_program.functions);
+        program
+            .decorator_declarations
+            .extend(package_program.decorator_declarations);
+        program
+            .decorator_syntax_spans
+            .extend(package_program.decorator_syntax_spans);
+        program.type_aliases.extend(package_program.type_aliases);
+        program.externs.extend(package_program.externs);
+    }
     if sink.has_errors() {
         return (None, sink);
     }
@@ -283,7 +566,9 @@ pub fn check_source(
     if sink.has_errors() {
         return (None, sink);
     }
-    let Some(expanded) = zirk_decorators::expand(&mut sources, &program, &mut sink) else {
+    let expanded = zirk_decorators::expand(&mut sources, &program, &mut sink);
+    attach_browser_package_origins(packages, &sources, &mut sink);
+    let Some(expanded) = expanded else {
         return (None, sink);
     };
     (
@@ -294,6 +579,275 @@ pub fn check_source(
         }),
         sink,
     )
+}
+
+fn remap_browser_declaration_file<T>(
+    declaration: &mut T,
+    original_file: u32,
+    runtime_file: u32,
+) -> Result<(), ()>
+where
+    T: serde::Serialize + serde::de::DeserializeOwned,
+{
+    let mut value = serde_json::to_value(&*declaration).map_err(|_| ())?;
+    fn remap(value: &mut serde_json::Value, original: u32, runtime: u32) -> Result<(), ()> {
+        match value {
+            serde_json::Value::Array(values) => {
+                for value in values {
+                    remap(value, original, runtime)?;
+                }
+            }
+            serde_json::Value::Object(fields) => {
+                if let Some(file) = fields.get_mut("file")
+                    && let Some(id) = file.as_u64()
+                {
+                    if id != u64::from(original) {
+                        return Err(());
+                    }
+                    *file = serde_json::Value::from(runtime);
+                }
+                for value in fields.values_mut() {
+                    remap(value, original, runtime)?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    remap(&mut value, original_file, runtime_file)?;
+    *declaration = serde_json::from_value(value).map_err(|_| ())?;
+    Ok(())
+}
+
+fn replace_browser_generic_function(
+    programs: &mut std::collections::BTreeMap<String, zirk_ast::Program>,
+    file: u32,
+    name: &str,
+    declaration: &zirk_ast::FnDecl,
+) -> bool {
+    fn replace(
+        program: &mut zirk_ast::Program,
+        file: u32,
+        name: &str,
+        declaration: &zirk_ast::FnDecl,
+        replaced: &mut bool,
+    ) {
+        for function in &mut program.functions {
+            if function.shared
+                && !function.type_params.is_empty()
+                && function.name.name == name
+                && function.span.file.0 == file
+            {
+                *function = declaration.clone();
+                *replaced = true;
+            }
+        }
+        for module in &mut program.modules {
+            replace(&mut module.body, file, name, declaration, replaced);
+        }
+    }
+    let mut replaced = false;
+    for program in programs.values_mut() {
+        replace(program, file, name, declaration, &mut replaced);
+    }
+    replaced
+}
+
+fn replace_browser_generic_method(
+    programs: &mut std::collections::BTreeMap<String, zirk_ast::Program>,
+    file: u32,
+    owner: &str,
+    name: &str,
+    declaration: &zirk_ast::MethodDecl,
+) -> bool {
+    fn replace_class(
+        class: &mut zirk_ast::ClassDecl,
+        file: u32,
+        owner: &str,
+        name: &str,
+        declaration: &zirk_ast::MethodDecl,
+        replaced: &mut bool,
+    ) {
+        if class.name.name == owner && class.span.file.0 == file {
+            for method in &mut class.methods {
+                if method.name.name == name && !method.type_params.is_empty() {
+                    *method = declaration.clone();
+                    *replaced = true;
+                }
+            }
+        }
+        for nested in &mut class.nested {
+            replace_class(nested, file, owner, name, declaration, replaced);
+        }
+    }
+    fn replace_program(
+        program: &mut zirk_ast::Program,
+        file: u32,
+        owner: &str,
+        name: &str,
+        declaration: &zirk_ast::MethodDecl,
+        replaced: &mut bool,
+    ) {
+        for class in &mut program.classes {
+            replace_class(class, file, owner, name, declaration, replaced);
+        }
+        for module in &mut program.modules {
+            replace_program(&mut module.body, file, owner, name, declaration, replaced);
+        }
+    }
+    let mut replaced = false;
+    for program in programs.values_mut() {
+        replace_program(program, file, owner, name, declaration, &mut replaced);
+    }
+    replaced
+}
+
+fn attach_browser_package_origins(
+    packages: &[zirk_package_core::VerifiedPackage],
+    sources: &SourceMap,
+    sink: &mut DiagnosticSink,
+) {
+    struct Mapping {
+        generated_file: String,
+        start_line: u32,
+        end_line: u32,
+        message: String,
+        location: zirk_diagnostics::Location,
+    }
+    let mut mappings = Vec::new();
+    for package in packages {
+        let Ok(api) = serde_json::from_slice::<zirk_package_core::api::PortableApi>(
+            &package.artifact.entries["public.api.json"],
+        ) else {
+            continue;
+        };
+        let Ok(source_map) = serde_json::from_slice::<zirk_package_core::api::PortableSourceMap>(
+            &package.artifact.entries["source-map.json"],
+        ) else {
+            continue;
+        };
+        let Ok((_, ranges)) =
+            zirk_package_core::api::generate_api_shims_with_origins(&api, &source_map)
+        else {
+            continue;
+        };
+        let Some(origins) = package
+            .provenance
+            .get("origins")
+            .and_then(serde_json::Value::as_array)
+        else {
+            continue;
+        };
+        let origin_by_id = origins
+            .iter()
+            .filter_map(|origin| {
+                origin
+                    .get("id")
+                    .and_then(serde_json::Value::as_str)
+                    .map(|id| (id, origin))
+            })
+            .collect::<std::collections::BTreeMap<_, _>>();
+        for range in ranges {
+            let generated_file = format!(
+                "/zirk-package/{}/{}/{}",
+                api.package, api.version, range.source_file
+            );
+            let Some((_, source)) = sources
+                .files()
+                .find(|(_, source)| source.name() == generated_file)
+            else {
+                continue;
+            };
+            let (start_line, _) = source.line_column(range.start);
+            let (end_line, _) = source.line_column(range.end);
+            let mut pending = range.origin_ids;
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(origin_id) = pending.pop() {
+                if !visited.insert(origin_id.clone()) {
+                    continue;
+                }
+                let Some(origin) = origin_by_id.get(origin_id.as_str()).copied() else {
+                    continue;
+                };
+                if let Some(parent) = origin.get("parent").and_then(serde_json::Value::as_str) {
+                    pending.push(parent.to_owned());
+                }
+                let decorator = origin
+                    .get("decorator_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let target_kind = origin
+                    .get("target_kind")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("declaration");
+                let target_name = origin
+                    .get("target_name")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or("unknown");
+                let application = origin
+                    .get("application")
+                    .unwrap_or(&serde_json::Value::Null);
+                let source_file = application
+                    .get("file")
+                    .and_then(serde_json::Value::as_str)
+                    .unwrap_or(&api.package);
+                let line = application
+                    .get("start_line")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|line| *line > 0)
+                    .unwrap_or(1) as u32;
+                let column = application
+                    .get("start_column")
+                    .and_then(serde_json::Value::as_u64)
+                    .filter(|column| *column > 0)
+                    .unwrap_or_else(|| {
+                        application
+                            .get("start")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0)
+                            .saturating_add(1)
+                    }) as u32;
+                let source_file = source_file
+                    .strip_prefix(&format!("{}/", api.package))
+                    .unwrap_or(source_file)
+                    .trim_start_matches('/');
+                mappings.push(Mapping {
+                    generated_file: generated_file.clone(),
+                    start_line,
+                    end_line: end_line.max(start_line),
+                    message: format!(
+                        "{} is generated by `@{decorator}` on {target_kind} `{target_name}` in package `{}`",
+                        range.declaration, api.package
+                    ),
+                    location: zirk_diagnostics::Location::new(
+                        format!("zirk-package://{}/{}/{}", api.package, api.version, source_file),
+                        line,
+                        column,
+                    ),
+                });
+            }
+        }
+    }
+    sink.update_diagnostics(|diagnostic| {
+        let Some(location) = diagnostic.location.as_ref() else {
+            return;
+        };
+        for mapping in &mappings {
+            if location.file == mapping.generated_file
+                && (mapping.start_line..=mapping.end_line).contains(&location.line)
+                && !diagnostic
+                    .related
+                    .iter()
+                    .any(|related| related.location == mapping.location)
+            {
+                diagnostic.related.push(zirk_diagnostics::RelatedLocation {
+                    message: mapping.message.clone(),
+                    location: mapping.location.clone(),
+                    snippet: None,
+                });
+            }
+        }
+    });
 }
 
 /// Parses compiler-bundled standard packages into the browser's in-memory
@@ -457,6 +1011,274 @@ fn bundled_standard_source_ids(sources: &SourceMap) -> Vec<zirk_diagnostics::Fil
         .collect()
 }
 
+fn portable_module_target(source_file: &str, source_path: &str) -> Option<String> {
+    if source_file.starts_with('/') || source_path.starts_with('/') || source_path.contains('\\') {
+        return None;
+    }
+    let mut parts = source_file
+        .rsplit_once('/')
+        .map_or(Vec::new(), |(parent, _)| {
+            parent.split('/').map(str::to_owned).collect()
+        });
+    for part in source_path.split('/') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                parts.pop()?;
+            }
+            part => parts.push(part.to_owned()),
+        }
+    }
+    let mut target = parts.join("/");
+    if !target.ends_with(".zrk") {
+        target.push_str(".zrk");
+    }
+    Some(target)
+}
+
+/// Validates the complete caller-provided graph before parsing client source.
+/// This path deliberately consumes only request memory and pure package-core
+/// APIs; it never resolves an identity, reads a clock, or touches storage.
+fn verify_browser_package_graph(
+    graph: Option<&contract::PackageGraph>,
+) -> Result<Vec<zirk_package_core::VerifiedPackage>, String> {
+    use base64::Engine as _;
+    let Some(graph) = graph else {
+        return Ok(Vec::new());
+    };
+    if graph.schema_version != 1 {
+        return Err("unsupported browser package graph schema".into());
+    }
+    if graph.packages.len() > contract::MAX_PACKAGE_GRAPH_PACKAGES {
+        return Err("browser package graph exceeds the package count limit".into());
+    }
+    if graph.trust_roots.len() > contract::MAX_PACKAGE_GRAPH_PACKAGES {
+        return Err("browser package graph exceeds the trust-root count limit".into());
+    }
+    // Preflight every encoded length before decoding any artifact. This makes
+    // the aggregate ceiling effective even for hostile large JSON requests.
+    preflight_package_graph_bytes(graph)?;
+    let mut identities = std::collections::BTreeSet::new();
+    for package in &graph.packages {
+        if package.package.is_empty()
+            || package.package.len() > contract::MAX_PACKAGE_IDENTITY_BYTES
+            || package.version.is_empty()
+            || package.version.len() > contract::MAX_PACKAGE_IDENTITY_BYTES
+            || !identities.insert(package.package.as_str())
+        {
+            return Err(
+                "browser package graph has duplicate or incomplete package identities".into(),
+            );
+        }
+    }
+    let mut trust_roots = std::collections::BTreeMap::new();
+    for root in &graph.trust_roots {
+        if root.registry_identity.is_empty()
+            || root.registry_identity.len() > contract::MAX_PACKAGE_IDENTITY_BYTES
+            || root.keys.len() > contract::MAX_PACKAGE_TRUST_KEYS
+            || trust_roots.contains_key(&root.registry_identity)
+        {
+            return Err("browser package graph has duplicate or empty trust identities".into());
+        }
+        let mut keys = Vec::with_capacity(root.keys.len());
+        let mut key_ids = std::collections::BTreeSet::new();
+        for key in &root.keys {
+            if key.key_id.is_empty()
+                || key.key_id.len() > contract::MAX_PACKAGE_IDENTITY_BYTES
+                || key.package_prefixes.len() > contract::MAX_PACKAGE_TRUST_PREFIXES
+                || key.package_prefixes.iter().any(|prefix| {
+                    prefix.is_empty() || prefix.len() > contract::MAX_PACKAGE_IDENTITY_BYTES
+                })
+                || !key_ids.insert(key.key_id.as_str())
+            {
+                return Err("browser package trust root has duplicate key identities".into());
+            }
+            let public_key = base64::engine::general_purpose::STANDARD
+                .decode(&key.public_key_base64)
+                .map_err(|_| "browser package trust key is not valid base64")?;
+            if base64::engine::general_purpose::STANDARD.encode(&public_key)
+                != key.public_key_base64
+            {
+                return Err("browser package trust key is not canonical base64".into());
+            }
+            keys.push(zirk_package_core::TrustedPackageKey {
+                key_id: key.key_id.clone(),
+                public_key,
+                package_prefixes: key.package_prefixes.clone(),
+                valid_from_unix: key.valid_from_unix,
+                expires_at_unix: key.expires_at_unix,
+                revoked_at_unix: key.revoked_at_unix,
+            });
+        }
+        trust_roots.insert(
+            root.registry_identity.clone(),
+            zirk_package_core::PackageTrustRoot {
+                registry_identity: root.registry_identity.clone(),
+                verified_at_unix: root.verified_at_unix,
+                keys,
+            },
+        );
+    }
+    let mut total_bytes = 0usize;
+    let mut verified = Vec::with_capacity(graph.packages.len());
+    for package in &graph.packages {
+        // Base64 expands by 4/3; reject by encoded length before allocating.
+        let bytes = base64::engine::general_purpose::STANDARD
+            .decode(&package.artifact_base64)
+            .map_err(|_| "package artifact is not valid base64")?;
+        if base64::engine::general_purpose::STANDARD.encode(&bytes) != package.artifact_base64 {
+            return Err("package artifact is not canonical base64".into());
+        }
+        if bytes.len() > contract::MAX_PACKAGE_ARTIFACT_BYTES {
+            return Err("package artifact exceeds the browser artifact limit".into());
+        }
+        total_bytes = total_bytes
+            .checked_add(bytes.len())
+            .filter(|total| *total <= contract::MAX_PACKAGE_GRAPH_BYTES)
+            .ok_or("browser package graph exceeds the aggregate byte limit")?;
+        let trust = trust_roots
+            .get(&package.signature.registry_identity)
+            .ok_or("browser package graph has no trust root for a package registry")?;
+        let signature = zirk_package_core::SignatureEnvelope {
+            schema_version: package.signature.schema_version,
+            registry_identity: package.signature.registry_identity.clone(),
+            package: package.signature.package.clone(),
+            version: package.signature.version.clone(),
+            artifact_digest: package.signature.artifact_digest.clone(),
+            signing_key_id: package.signature.signing_key_id.clone(),
+            signature: package.signature.signature.clone(),
+        };
+        let lock = zirk_package_core::PackageLock {
+            registry_identity: package.lock.registry_identity.clone(),
+            version: package.lock.version.clone(),
+            artifact_digest: package.lock.artifact_digest.clone(),
+            signing_key_id: package.lock.signing_key_id.clone(),
+        };
+        verified.push(zirk_package_core::verify_signed_package(
+            zirk_package_core::SignedPackageInput { package: &package.package, version: &package.version,
+                artifact: &bytes, signature: &signature, lock: &lock }, trust,
+        ).map_err(|_| "browser package artifact failed trust, identity, integrity, or schema verification")?);
+    }
+    let by_name = graph
+        .packages
+        .iter()
+        .zip(&verified)
+        .map(|(input, package)| (input.package.as_str(), package))
+        .collect::<std::collections::BTreeMap<_, _>>();
+    let mut edges = std::collections::BTreeMap::<&str, Vec<&str>>::new();
+    for (input, package) in graph.packages.iter().zip(&verified) {
+        let deps = package
+            .portable_ir
+            .get("dependencies")
+            .and_then(serde_json::Value::as_array)
+            .ok_or("browser portable package dependency table is invalid")?;
+        let mut package_edges = Vec::with_capacity(deps.len());
+        for dep in deps {
+            let name = dep
+                .get("package")
+                .and_then(serde_json::Value::as_str)
+                .ok_or("browser portable package dependency identity is invalid")?;
+            let target = by_name
+                .get(name)
+                .ok_or("browser package graph is missing a transitive artifact")?;
+            if dep.get("version").and_then(serde_json::Value::as_str)
+                != Some(target.artifact.index.version.as_str())
+                || dep
+                    .get("api_fingerprint")
+                    .and_then(serde_json::Value::as_str)
+                    != Some(target.api_fingerprint.as_str())
+            {
+                return Err(
+                    "browser package dependency identity or API fingerprint mismatch".into(),
+                );
+            }
+            package_edges.push(name);
+        }
+        edges.insert(input.package.as_str(), package_edges);
+    }
+    fn visit<'a>(
+        name: &'a str,
+        edges: &std::collections::BTreeMap<&'a str, Vec<&'a str>>,
+        visiting: &mut std::collections::BTreeSet<&'a str>,
+        done: &mut std::collections::BTreeSet<&'a str>,
+    ) -> Result<(), String> {
+        if done.contains(name) {
+            return Ok(());
+        }
+        if !visiting.insert(name) {
+            return Err("browser package graph contains a dependency cycle".into());
+        }
+        if let Some(deps) = edges.get(name) {
+            for dep in deps {
+                visit(dep, edges, visiting, done)?;
+            }
+        }
+        visiting.remove(name);
+        done.insert(name);
+        Ok(())
+    }
+    let mut done = std::collections::BTreeSet::new();
+    for name in edges.keys() {
+        visit(
+            name,
+            &edges,
+            &mut std::collections::BTreeSet::new(),
+            &mut done,
+        )?;
+    }
+    Ok(verified)
+}
+
+fn preflight_package_graph_bytes(graph: &contract::PackageGraph) -> Result<(), String> {
+    let encoded_limit = contract::MAX_PACKAGE_ARTIFACT_BYTES.div_ceil(3) * 4;
+    let entries = graph.packages.iter().map(|package| {
+        let padding = package
+            .artifact_base64
+            .as_bytes()
+            .iter()
+            .rev()
+            .take_while(|byte| **byte == b'=')
+            .count();
+        (package.artifact_base64.len(), padding)
+    });
+    preflight_encoded_package_lengths(
+        entries,
+        encoded_limit,
+        contract::MAX_PACKAGE_ARTIFACT_BYTES,
+        contract::MAX_PACKAGE_GRAPH_BYTES,
+    )
+}
+
+fn preflight_encoded_package_lengths(
+    entries: impl IntoIterator<Item = (usize, usize)>,
+    artifact_encoded_limit: usize,
+    artifact_decoded_limit: usize,
+    graph_decoded_limit: usize,
+) -> Result<(), String> {
+    let mut decoded_total = 0usize;
+    for (encoded_len, padding) in entries {
+        if encoded_len > artifact_encoded_limit || encoded_len % 4 != 0 {
+            return Err("package artifact exceeds the browser artifact limit".into());
+        }
+        if padding > 2 {
+            return Err("package artifact is not canonical base64".into());
+        }
+        let decoded_exact = encoded_len
+            .checked_div(4)
+            .and_then(|chunks| chunks.checked_mul(3))
+            .and_then(|bytes| bytes.checked_sub(padding))
+            .ok_or("browser package graph exceeds the aggregate byte limit")?;
+        if decoded_exact > artifact_decoded_limit {
+            return Err("package artifact exceeds the browser artifact limit".into());
+        }
+        decoded_total = decoded_total
+            .checked_add(decoded_exact)
+            .filter(|total| *total <= graph_decoded_limit)
+            .ok_or("browser package graph exceeds the aggregate byte limit")?;
+    }
+    Ok(())
+}
+
 /// Executes the browser `check` operation. It deliberately stops at the
 /// frontend boundary: invalid source cannot reach lowering or interpretation.
 pub fn check(request: contract::Request) -> contract::Response {
@@ -479,6 +1301,7 @@ pub fn check(request: contract::Request) -> contract::Response {
         failure: None,
         formatted_source: None,
         trace: None,
+        package_provenance: Vec::new(),
     };
     if request.api_version != API_VERSION {
         response.failure = Some(Failure {
@@ -507,9 +1330,36 @@ pub fn check(request: contract::Request) -> contract::Response {
         });
         return response;
     }
+    let verified_packages = match verify_browser_package_graph(request.package_graph.as_ref()) {
+        Ok(packages) => packages,
+        Err(message) => {
+            response.failure = Some(Failure {
+                kind: FailureKind::Request,
+                code: "ZB108".into(),
+                message,
+                limit: None,
+            });
+            return response;
+        }
+    };
+    response.package_provenance = verified_packages
+        .iter()
+        .map(|package| crate::contract::PackageProvenance {
+            package: package.artifact.index.package.clone(),
+            version: package.artifact.index.version.clone(),
+            api_fingerprint: package.api_fingerprint.clone(),
+            origins: package
+                .provenance
+                .get("origins")
+                .and_then(serde_json::Value::as_array)
+                .cloned()
+                .unwrap_or_default(),
+        })
+        .collect();
 
     let source = request.source;
-    let (_result, diagnostics) = check_source(source.clone(), request.virtual_name);
+    let (_result, diagnostics) =
+        check_source_with_packages(source.clone(), request.virtual_name, &verified_packages);
     response.diagnostics = diagnostics
         .diagnostics()
         .iter()
@@ -619,6 +1469,7 @@ pub fn run(request: contract::Request) -> contract::Response {
     let source = request.source.clone();
     let virtual_name = request.virtual_name.clone();
     let trace_options = request.trace.clone();
+    let package_graph = request.package_graph.clone();
     if let Some(kinds) = trace_options
         .as_ref()
         .and_then(|options| options.kinds.as_ref())
@@ -636,7 +1487,20 @@ pub fn run(request: contract::Request) -> contract::Response {
         response.completion = None;
         return response;
     }
-    let (frontend, diagnostics) = check_source(source, virtual_name);
+    let package_inputs = match verify_browser_package_graph(package_graph.as_ref()) {
+        Ok(packages) => packages,
+        Err(_) => {
+            response.failure = Some(Failure {
+                kind: FailureKind::Internal,
+                code: "ZB199".into(),
+                message: "verified package graph changed before execution".into(),
+                limit: None,
+            });
+            response.completion = None;
+            return response;
+        }
+    };
+    let (frontend, diagnostics) = check_source_with_packages(source, virtual_name, &package_inputs);
     if diagnostics.has_errors() {
         // This cannot normally differ from `check`; retain a sanitized
         // internal failure rather than attempting to execute an uncertain IR.
@@ -1398,7 +2262,8 @@ fn diagnostic_start(source: &str, location: &zirk_diagnostics::Location) -> u32 
 #[cfg(test)]
 mod tests {
     use super::{
-        API_VERSION, BrowserApi, bundled_standard_source_ids, check, check_source, format, run,
+        API_VERSION, BrowserApi, bundled_standard_source_ids, check, check_source, format,
+        preflight_encoded_package_lengths, run, verify_browser_package_graph,
     };
     use crate::contract::{FailureKind, Limits, Request};
 
@@ -1408,10 +2273,148 @@ mod tests {
     }
 
     #[test]
+    fn package_graph_rejects_unknown_schema_before_frontend_import() {
+        let graph = crate::contract::PackageGraph {
+            schema_version: 2,
+            packages: Vec::new(),
+            trust_roots: Vec::new(),
+        };
+        assert_eq!(
+            verify_browser_package_graph(Some(&graph)).unwrap_err(),
+            "unsupported browser package graph schema"
+        );
+        let response = check(Request {
+            api_version: API_VERSION,
+            source: "fn main(): Void {}".into(),
+            virtual_name: "client.zrk".into(),
+            limits: None,
+            trace: None,
+            package_graph: Some(graph),
+        });
+        assert_eq!(response.failure.unwrap().code, "ZB108");
+        assert!(response.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn package_graph_rejects_count_and_noncanonical_base64_before_frontend() {
+        let package_input = || crate::contract::PackageArtifactInput {
+            package: "acme.example".into(),
+            version: "1.0.0".into(),
+            artifact_base64: String::new(),
+            signature: crate::contract::PackageSignature {
+                schema_version: 1,
+                registry_identity: "https://packages.example.test".into(),
+                package: "acme.example".into(),
+                version: "1.0.0".into(),
+                artifact_digest: String::new(),
+                signing_key_id: "fixture".into(),
+                signature: String::new(),
+            },
+            lock: crate::contract::PackageLockBinding {
+                registry_identity: "https://packages.example.test".into(),
+                version: "1.0.0".into(),
+                artifact_digest: String::new(),
+                signing_key_id: "fixture".into(),
+            },
+        };
+        let graph = crate::contract::PackageGraph {
+            schema_version: 1,
+            packages: vec![package_input(); crate::contract::MAX_PACKAGE_GRAPH_PACKAGES + 1],
+            trust_roots: Vec::new(),
+        };
+        assert_eq!(
+            verify_browser_package_graph(Some(&graph)).unwrap_err(),
+            "browser package graph exceeds the package count limit"
+        );
+
+        let mut graph = crate::contract::PackageGraph {
+            schema_version: 1,
+            packages: vec![package_input()],
+            trust_roots: Vec::new(),
+        };
+        graph.packages[0].artifact_base64 = "abc".into();
+        assert_eq!(
+            verify_browser_package_graph(Some(&graph)).unwrap_err(),
+            "package artifact exceeds the browser artifact limit"
+        );
+
+        graph.packages[0].artifact_base64 = "!!!!".into();
+        assert_eq!(
+            verify_browser_package_graph(Some(&graph)).unwrap_err(),
+            "package artifact is not valid base64"
+        );
+    }
+
+    #[test]
+    fn package_graph_rejects_duplicate_identities_before_decoding_artifacts() {
+        let package = crate::contract::PackageArtifactInput {
+            package: "acme.example".into(),
+            version: "1.0.0".into(),
+            artifact_base64: "".into(),
+            signature: crate::contract::PackageSignature {
+                schema_version: 1,
+                registry_identity: "https://packages.example.test".into(),
+                package: "acme.example".into(),
+                version: "1.0.0".into(),
+                artifact_digest: String::new(),
+                signing_key_id: "fixture".into(),
+                signature: String::new(),
+            },
+            lock: crate::contract::PackageLockBinding {
+                registry_identity: "https://packages.example.test".into(),
+                version: "1.0.0".into(),
+                artifact_digest: String::new(),
+                signing_key_id: "fixture".into(),
+            },
+        };
+        let graph = crate::contract::PackageGraph {
+            schema_version: 1,
+            packages: vec![package.clone(), package],
+            trust_roots: Vec::new(),
+        };
+        assert_eq!(
+            verify_browser_package_graph(Some(&graph)).unwrap_err(),
+            "browser package graph has duplicate or incomplete package identities"
+        );
+    }
+
+    #[test]
+    fn package_graph_preflights_exact_aggregate_decoded_size() {
+        assert!(
+            preflight_encoded_package_lengths(
+                [(29_826_184, 0), (29_826_184, 0), (29_826_184, 0)],
+                44_739_244,
+                crate::contract::MAX_PACKAGE_ARTIFACT_BYTES,
+                crate::contract::MAX_PACKAGE_GRAPH_BYTES,
+            )
+            .is_err()
+        );
+        assert!(
+            preflight_encoded_package_lengths(
+                [(44_739_244, 0)],
+                44_739_244,
+                crate::contract::MAX_PACKAGE_ARTIFACT_BYTES,
+                crate::contract::MAX_PACKAGE_GRAPH_BYTES,
+            )
+            .is_err()
+        );
+        assert!(
+            preflight_encoded_package_lengths(
+                [(4, 3)],
+                44_739_244,
+                crate::contract::MAX_PACKAGE_ARTIFACT_BYTES,
+                crate::contract::MAX_PACKAGE_GRAPH_BYTES,
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
     fn format_is_additive_v1_and_returns_source_or_diagnostics() {
         let valid = format(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "fn main(): Void { }\n".into(),
             virtual_name: "editor.zrk".into(),
             limits: None,
@@ -1426,6 +2429,7 @@ mod tests {
         let invalid = format(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "fn main(: Void {".into(),
             virtual_name: "editor.zrk".into(),
             limits: None,
@@ -1485,6 +2489,7 @@ mod tests {
             virtual_name: "decorator.zrk".into(),
             limits: None,
             trace: None,
+            package_graph: None,
         });
         let related = response.diagnostics[0]
             .related
@@ -1515,6 +2520,7 @@ mod tests {
         let response = run(crate::contract::Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: source.into(),
             virtual_name: "all-decorator-targets.zrk".into(),
             limits: None,
@@ -1594,6 +2600,7 @@ mod tests {
             virtual_name: "singleton-unions.zrk".into(),
             limits: None,
             trace: None,
+            package_graph: None,
         });
         assert!(response.failure.is_none(), "{:?}", response.failure);
         assert!(
@@ -1677,6 +2684,7 @@ mod tests {
         let response = check(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "x".repeat(5),
             virtual_name: "editor.zrk".into(),
             limits: Some(Limits {
@@ -1697,6 +2705,7 @@ mod tests {
         let response = check(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "fn main(): Void { unknown; }".into(),
             virtual_name: "editor.zrk".into(),
             limits: None,
@@ -1730,6 +2739,7 @@ mod tests {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { stdout } from std.io;\nimport { URL } from std.http;\nfn main(): Void { match URL.parse(\"HTTPS://Example.COM:443/a/b\") { Ok(base) => { match URL.resolve(base, \"../c?q=1\") { Ok(url) => stdout.println(url.as_string()); Error(_) => stdout.println(\"resolve-error\"); } } Error(_) => stdout.println(\"parse-error\"); } match URL.parse(\"ftp://example.com/\") { Ok(_) => stdout.println(\"unexpected-ok\"); Error(_) => stdout.println(\"invalid-url\"); } }".into(),
             virtual_name: "browser-http-url.zrk".into(),
             limits: None,
@@ -1759,6 +2769,7 @@ mod tests {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { HTTP, URL } from std.http;\nfn main(): Void { match URL.parse(\"https://example.com/\") { Ok(url) => { _ = HTTP.get(url); } Error(_) => {} } }".into(),
             virtual_name: "browser-http.zrk".into(),
             limits: None,
@@ -1778,6 +2789,7 @@ mod tests {
         let request_response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { HTTP, HTTPHeaders, HTTPMethod, URL } from std.http;\nfn main(): Void { mut body: Array<Byte> = [1 as Byte]; match URL.parse(\"https://example.com/submit\") { Ok(url) => { _ = HTTP.request(HTTPMethod.Post, url, body, HTTPHeaders.create()); } Error(_) => {} } }".into(),
             virtual_name: "browser-http-request.zrk".into(),
             limits: None,
@@ -2077,6 +3089,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source:
                 "import { stdout } from std.io;\nfn main(): Void { stdout.println(\"hello\"); }"
                     .into(),
@@ -2093,6 +3106,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { stdout } from std.io;\nfn main(): Void { println(\"package\"); }"
                 .into(),
             virtual_name: "package-editor.zrk".into(),
@@ -2111,6 +3125,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source:
                 "import { stderr } from std.io;\nfn main(): Void { stderr.println(\"warning\"); }"
                     .into(),
@@ -2127,6 +3142,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { stdin } from std.io;\nfn main(): Void { stdin.read_line(); }".into(),
             virtual_name: "stdin-editor.zrk".into(),
             limits: None,
@@ -2149,6 +3165,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { stdout } from std.io;\nimport { File } from std.fs::fs;\nimport { Path } from std.path::path;\nfn main(): Void { stdout.println(\"before\"); File.read_text(Path.of(\"secret.txt\"), 64); stdout.println(\"after\"); }".into(),
             virtual_name: "filesystem-editor.zrk".into(),
             limits: None,
@@ -2171,6 +3188,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { stdout } from std.io;\nimport { File } from std.fs::fs;\nimport { Path } from std.path::path;\nfn main(): Void { stdout.println(\"before\"); _ = File.read_text_async(Path.of(\"secret.txt\"), 64); stdout.println(\"after\"); }".into(),
             virtual_name: "filesystem-async-editor.zrk".into(),
             limits: None,
@@ -2193,6 +3211,7 @@ fn main(): Void {
         let normal = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "import { stdout } from std.io;\nfn main(): Void { stdout.println(\"done\"); }"
                 .into(),
             virtual_name: "normal.zrk".into(),
@@ -2206,6 +3225,7 @@ fn main(): Void {
         let fatal = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "fn main(): Void { fatalError(\"stop\"); }".into(),
             virtual_name: "fatal.zrk".into(),
             limits: None,
@@ -2220,6 +3240,7 @@ fn main(): Void {
         let capability = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "extern \"C\" fn abs(n: Int32): Int32; fn main(): Void { unsafe { commit { abs(1); } } }".into(),
             virtual_name: "extern.zrk".into(),
             limits: None,
@@ -2234,6 +3255,7 @@ fn main(): Void {
         let limited = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source:
                 "import { stdout } from std.io;\nfn main(): Void { stdout.println(\"limit\"); }"
                     .into(),
@@ -2273,6 +3295,7 @@ fn main(): Void {
         let request = Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: "fn main(): Void { unknown; }".into(),
             virtual_name: "editor.zrk".into(),
             limits: None,
@@ -2349,6 +3372,7 @@ fn main(): Void {
             let response = check(Request {
                 api_version: API_VERSION,
                 trace: None,
+                package_graph: None,
                 source: "fn main(): Void { unknown; }".into(),
                 virtual_name: "editor.zrk".into(),
                 limits: Some(*limits),
@@ -2464,6 +3488,7 @@ fn main(): Void {
             run(Request {
                 api_version: API_VERSION,
                 trace: None,
+                package_graph: None,
                 source,
                 virtual_name: "clone-budget.zrk".into(),
                 limits: Some(crate::contract::Limits {
@@ -2506,6 +3531,7 @@ fn main(): Void {
             source: source.into(),
             virtual_name: "trace.zrk".into(),
             limits: None,
+            package_graph: None,
         })
     }
 
@@ -2641,6 +3667,7 @@ fn main(): Void {
             run(Request {
                 api_version: API_VERSION,
                 trace: None,
+                package_graph: None,
                 source: source.into(),
                 virtual_name: "clone-heap.zrk".into(),
                 limits: Some(crate::contract::Limits {
@@ -2682,6 +3709,7 @@ fn main(): Void {
         let response = run(Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source: source.into(),
             virtual_name: "lines.zrk".into(),
             limits: None,
@@ -2744,6 +3772,7 @@ fn main(): Void {
             let response = run(Request {
                 api_version: API_VERSION,
                 trace: None,
+                package_graph: None,
                 source: fixture.source,
                 virtual_name: fixture.virtual_name,
                 limits: None,
@@ -2799,6 +3828,7 @@ fn main(): Void {
             let browser = run(Request {
                 api_version: API_VERSION,
                 trace: None,
+                package_graph: None,
                 source: fixture.source,
                 virtual_name: fixture.virtual_name,
                 limits: None,
@@ -2833,6 +3863,7 @@ fn main(): Void {
         let request = Request {
             api_version: API_VERSION,
             trace: None,
+            package_graph: None,
             source:
                 "import { stdout } from std.io;\nfn main(): Void { stdout.println(\"fresh\"); }"
                     .into(),

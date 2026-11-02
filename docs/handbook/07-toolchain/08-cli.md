@@ -23,12 +23,12 @@ package. Limits are 4 MiB for the index, 100,000 entries, 64 MiB per entry,
 to `.zpkg` files retain the package's logical identity and lock the verified
 artifact digest. Registry packages use the same import syntax and are verified
 against a detached signature, registry trust policy, identity/version, and raw
-artifact digest before decoding. Local-directory and Git registry transports
-are implemented; hosted HTTPS registry interoperability and package yanking
-are not yet verified.
+artifact digest before decoding. Local-directory, Git, and HTTPS registry transports implement signed publish/install; HTTPS client behavior and yank/unyank are covered by loopback TLS fixtures. Independently hosted HTTPS interoperability remains unverified.
 
 ```sh
 zirk publish [--registry NAME] --key-id ID --signing-key FILE
+zirk yank [--registry NAME] PACKAGE@VERSION
+zirk unyank [--registry NAME] PACKAGE@VERSION
 ```
 
 `publish` validates the package, signs its `.zpkg` bytes with an owner-only

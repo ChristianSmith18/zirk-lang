@@ -1,0 +1,27 @@
+class TextEntry {
+    construct(public value: String) {}
+}
+class NumberEntry {
+    construct(public value: Int32) {}
+}
+
+fn dec AddText() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_registry_entry("entries", TextEntry("text")); }
+            _ => {}
+        }
+    }
+}
+fn dec AddNumber() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_registry_entry("entries", NumberEntry(1)); }
+            _ => {}
+        }
+    }
+}
+
+@AddText @AddNumber class Catalog {}
+fn main(): Void {}
+main();

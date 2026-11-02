@@ -59,7 +59,7 @@ and `-y` defaults. `deliver-std-fs-core` and `complete-std-fs-advanced` add
 file operations, bounded directories and links, temporary resources, locks,
 watchers, and async file/directory APIs. Signed package acquisition and
 publication are tested for local-directory and Git registries. Hosted HTTPS
-registry interoperability, yanking, and process APIs remain incomplete. The [feature status](../11-reference/12-feature-status.md)
+independently hosted registry interoperability and process APIs remain incomplete. The [feature status](../11-reference/12-feature-status.md)
 and [current limitations](07-current-limitations.md) pages define the current
 boundary.
 

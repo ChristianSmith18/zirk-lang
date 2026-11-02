@@ -13,6 +13,8 @@ use zeroize::Zeroize;
 use crate::project::{LockedPackage, ProjectError};
 
 const SIGNING_DOMAIN: &[u8] = b"ZIRK-ZPKG-SIGNATURE\0v1\0";
+pub const MAX_REGISTRY_METADATA_BYTES: usize = 1024 * 1024;
+pub const MAX_REGISTRY_ARTIFACT_BYTES: u64 = 256 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -64,6 +66,206 @@ pub struct SignatureEnvelope {
     pub signing_key_id: String,
     /// Base64-encoded Ed25519 signature over `signature_message()`.
     pub signature: String,
+}
+
+/// Version 1 metadata returned by `GET /v1/packages/{package}/{version}`.
+/// Artifact bytes are fetched from the corresponding fixed package route;
+/// servers cannot direct clients to arbitrary URLs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryReleaseV1 {
+    pub schema_version: u16,
+    pub signature: SignatureEnvelope,
+    pub artifact_size: u64,
+    pub yanked: bool,
+}
+
+/// Version 1 result from `GET /v1/packages/{package}/versions`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryIndexV1 {
+    pub schema_version: u16,
+    pub package: String,
+    pub releases: Vec<RegistryReleaseV1>,
+}
+
+/// Version 1 body for changing a published version's yank state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryYankRequestV1 {
+    pub schema_version: u16,
+    pub yanked: bool,
+}
+
+/// Version 1 body for beginning an immutable package publication.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryPublishRequestV1 {
+    pub schema_version: u16,
+    pub signature: SignatureEnvelope,
+    pub artifact_size: u64,
+    /// A random client-generated idempotency token, never a credential.
+    pub idempotency_key: String,
+}
+
+/// Version 1 response to a publication begin request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryUploadV1 {
+    pub schema_version: u16,
+    /// Opaque identifier used only in fixed same-origin upload routes.
+    pub upload_id: String,
+    pub already_committed: bool,
+}
+
+/// Stable machine-readable registry failure response.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryErrorV1 {
+    pub schema_version: u16,
+    pub error: RegistryErrorBodyV1,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct RegistryErrorBodyV1 {
+    pub code: RegistryErrorCodeV1,
+    pub retryable: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RegistryErrorCodeV1 {
+    NotFound,
+    VersionConflict,
+    Yanked,
+    Unauthorized,
+    Forbidden,
+    InvalidRequest,
+    UnsupportedSchema,
+    TooLarge,
+    RateLimited,
+    TemporarilyUnavailable,
+    UploadExpired,
+}
+
+impl RegistryReleaseV1 {
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.schema_version != 1 {
+            return Err(ProjectError(format!(
+                "unsupported HTTPS registry release schema version {}",
+                self.schema_version
+            )));
+        }
+        self.signature.validate()?;
+        validate_artifact_size(self.artifact_size)
+    }
+}
+
+impl RegistryIndexV1 {
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.schema_version != 1 || self.package.is_empty() {
+            return Err(ProjectError(
+                "invalid or unsupported HTTPS registry index schema".into(),
+            ));
+        }
+        let mut previous: Option<semver::Version> = None;
+        for release in &self.releases {
+            release.validate()?;
+            let version = semver::Version::parse(&release.signature.version).map_err(|_| {
+                ProjectError("HTTPS registry index contains an invalid semantic version".into())
+            })?;
+            if release.signature.package != self.package
+                || previous.as_ref().is_some_and(|prior| prior >= &version)
+            {
+                return Err(ProjectError(
+                    "HTTPS registry index releases must match the package and use unique ascending versions".into(),
+                ));
+            }
+            previous = Some(version);
+        }
+        Ok(())
+    }
+}
+
+impl RegistryYankRequestV1 {
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.schema_version != 1 {
+            return Err(ProjectError(format!(
+                "unsupported HTTPS registry yank schema version {}",
+                self.schema_version
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl RegistryPublishRequestV1 {
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.schema_version != 1 {
+            return Err(ProjectError(format!(
+                "unsupported HTTPS registry publish schema version {}",
+                self.schema_version
+            )));
+        }
+        self.signature.validate()?;
+        validate_artifact_size(self.artifact_size)?;
+        if self.idempotency_key.len() != 64
+            || !self
+                .idempotency_key
+                .bytes()
+                .all(|byte| byte.is_ascii_hexdigit() && !byte.is_ascii_uppercase())
+        {
+            return Err(ProjectError(
+                "HTTPS registry idempotency key must be 32-byte lowercase hexadecimal".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RegistryUploadV1 {
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.schema_version != 1 {
+            return Err(ProjectError(format!(
+                "unsupported HTTPS registry upload schema version {}",
+                self.schema_version
+            )));
+        }
+        if self.upload_id.is_empty()
+            || self.upload_id.len() > 128
+            || !self
+                .upload_id
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+        {
+            return Err(ProjectError(
+                "HTTPS registry upload ID contains unsupported characters".into(),
+            ));
+        }
+        Ok(())
+    }
+}
+
+impl RegistryErrorV1 {
+    pub fn validate(&self) -> Result<(), ProjectError> {
+        if self.schema_version != 1 {
+            return Err(ProjectError(format!(
+                "unsupported HTTPS registry error schema version {}",
+                self.schema_version
+            )));
+        }
+        Ok(())
+    }
+}
+
+fn validate_artifact_size(size: u64) -> Result<(), ProjectError> {
+    if size == 0 || size > MAX_REGISTRY_ARTIFACT_BYTES {
+        return Err(ProjectError(format!(
+            "HTTPS registry artifact size must be between 1 and {MAX_REGISTRY_ARTIFACT_BYTES} bytes"
+        )));
+    }
+    Ok(())
 }
 
 impl RegistryTrustConfig {
@@ -429,6 +631,97 @@ mod tests {
         );
         assert!(normalize_registry_identity("https://user:secret@example.test/").is_err());
         assert!(normalize_registry_identity("https://example.test/?token=secret").is_err());
+    }
+
+    #[test]
+    fn https_registry_v1_release_and_error_golden_responses_are_strict() {
+        let release = r#"{"schema_version":1,"signature":{"schema_version":1,"registry_identity":"https://packages.example.test/zirk","package":"acme.models","version":"1.2.3","artifact_digest":"sha256:0000000000000000000000000000000000000000000000000000000000000000","signing_key_id":"release-2026","signature":"AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=="},"artifact_size":4096,"yanked":false}"#;
+        let parsed: RegistryReleaseV1 = serde_json::from_str(release).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), release);
+
+        let index = RegistryIndexV1 {
+            schema_version: 1,
+            package: "acme.models".into(),
+            releases: vec![RegistryReleaseV1 {
+                schema_version: 1,
+                signature: envelope(),
+                artifact_size: 4096,
+                yanked: false,
+            }],
+        };
+        index.validate().unwrap();
+        assert_eq!(
+            serde_json::to_value(&index).unwrap()["package"],
+            serde_json::json!("acme.models")
+        );
+        let mut unsorted = index.clone();
+        unsorted.releases.push(RegistryReleaseV1 {
+            schema_version: 1,
+            signature: SignatureEnvelope {
+                version: "1.2.2".into(),
+                ..envelope()
+            },
+            artifact_size: 4096,
+            yanked: false,
+        });
+        assert!(unsorted.validate().is_err());
+
+        let error =
+            r#"{"schema_version":1,"error":{"code":"temporarily_unavailable","retryable":true}}"#;
+        let parsed: RegistryErrorV1 = serde_json::from_str(error).unwrap();
+        parsed.validate().unwrap();
+        assert_eq!(serde_json::to_string(&parsed).unwrap(), error);
+
+        assert!(
+            serde_json::from_str::<RegistryErrorV1>(
+                r#"{"schema_version":1,"error":{"code":"unknown","retryable":false}}"#
+            )
+            .is_err()
+        );
+        assert!(serde_json::from_str::<RegistryErrorV1>(
+            r#"{"schema_version":1,"error":{"code":"not_found","retryable":false,"message":"unexpected"}}"#
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn https_registry_publish_and_upload_golden_contracts_validate_limits_and_paths() {
+        let request = RegistryPublishRequestV1 {
+            schema_version: 1,
+            signature: SignatureEnvelope {
+                schema_version: 1,
+                registry_identity: "https://packages.example.test/zirk".into(),
+                package: "acme.models".into(),
+                version: "1.2.3".into(),
+                artifact_digest: format!("sha256:{}", "0".repeat(64)),
+                signing_key_id: "release-2026".into(),
+                signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+            },
+            artifact_size: 4096,
+            idempotency_key: "a".repeat(64),
+        };
+        request.validate().unwrap();
+        let golden = serde_json::json!({
+            "schema_version": 1,
+            "signature": request.signature,
+            "artifact_size": 4096,
+            "idempotency_key": "a".repeat(64)
+        });
+        assert_eq!(serde_json::to_value(&request).unwrap(), golden);
+
+        for invalid in ["", "../other-origin", "contains/slash", &"x".repeat(129)] {
+            let response = RegistryUploadV1 {
+                schema_version: 1,
+                upload_id: invalid.into(),
+                already_committed: false,
+            };
+            assert!(response.validate().is_err(), "upload ID `{invalid}`");
+        }
+        assert!(
+            validate_artifact_size(MAX_REGISTRY_ARTIFACT_BYTES + 1).is_err(),
+            "oversized artifacts fail before transport"
+        );
     }
 
     #[test]

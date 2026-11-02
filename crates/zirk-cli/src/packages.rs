@@ -9,7 +9,9 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
 use base64::Engine as _;
+use ring::rand::SecureRandom as _;
 use sha2::{Digest, Sha256};
+use zeroize::Zeroize;
 
 use crate::project::{
     self, Dependency, DependencySource, LockedPackage, Lockfile, ProjectError, ProjectKind,
@@ -36,6 +38,7 @@ struct Resolver {
     registry_trust: RegistryTrustConfig,
     registry_bindings: BTreeMap<String, (String, String, Option<String>)>,
     update: bool,
+    warnings: Vec<String>,
 }
 
 /// Resolves runtime and root development dependencies, then atomically writes
@@ -75,12 +78,16 @@ pub fn install_project(root: &Path, update: bool) -> Result<Lockfile, ProjectErr
         registry_trust: read_registry_trust()?,
         registry_bindings: BTreeMap::new(),
         update,
+        warnings: Vec::new(),
     };
 
     resolver.resolve_dependencies(&root, &manifest, true)?;
     let lock = Lockfile {
         packages: resolver.new_lock,
     };
+    for warning in resolver.warnings {
+        eprintln!("warning: {warning}");
+    }
     let encoded = project::format_lockfile(&lock);
     if !lock_path.exists() || fs::read_to_string(&lock_path).ok().as_deref() != Some(&encoded) {
         atomic_write(&lock_path, encoded.as_bytes())?;
@@ -173,6 +180,7 @@ pub fn publish_project(
         let relative = registry_package_relative_path(&manifest.name, &manifest.version)?;
         publish_registry_record(
             endpoint,
+            registry_name,
             &registry_identity,
             &trust_config,
             now_unix,
@@ -194,6 +202,207 @@ pub fn publish_project(
     })();
     let _ = fs::remove_dir_all(&temporary);
     result
+}
+
+/// Changes the yank state of an immutable HTTPS registry release. The
+/// registry authenticates the configured credential provider; this client
+/// verifies the current signed release before sending metadata-only mutation
+/// and checks that the response preserves the signed artifact identity.
+pub fn set_registry_yanked(
+    registry_name: &str,
+    package: &str,
+    version: &str,
+    yanked: bool,
+) -> Result<registry::RegistryReleaseV1, ProjectError> {
+    let configured = read_registry_config()?;
+    let endpoint = configured
+        .get(registry_name)
+        .ok_or_else(|| ProjectError(format!("registry `{registry_name}` is not configured")))?;
+    if !crate::registry_http::is_https_endpoint(endpoint) {
+        return Err(ProjectError(
+            "yank and unyank require a configured HTTPS registry".into(),
+        ));
+    }
+    let identity = registry::normalize_registry_identity(endpoint)?;
+    let trust_config = read_registry_trust()?;
+    trust_config.validate()?;
+    let trust = trust_config.registry(registry_name).ok_or_else(|| {
+        ProjectError(format!(
+            "registry `{registry_name}` has no trust policy; configure `registry-trust.json`"
+        ))
+    })?;
+    if trust.identity != identity {
+        return Err(ProjectError(format!(
+            "registry `{registry_name}` endpoint does not match its trusted identity"
+        )));
+    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let client = crate::registry_http::RegistryHttpClient::new(
+        endpoint,
+        registry_name,
+        crate::registry_http::configured_credential_provider(registry_name)?,
+    )?;
+    set_registry_yanked_with_client(
+        &client,
+        &trust_config,
+        &identity,
+        package,
+        version,
+        yanked,
+        now_unix,
+    )
+}
+
+fn set_registry_yanked_with_client(
+    client: &crate::registry_http::RegistryHttpClient,
+    trust_config: &RegistryTrustConfig,
+    identity: &str,
+    package: &str,
+    version: &str,
+    yanked: bool,
+    now_unix: u64,
+) -> Result<registry::RegistryReleaseV1, ProjectError> {
+    registry_package_base_relative_path(package)?;
+    let version = semver::Version::parse(version)
+        .map_err(|_| ProjectError(format!("invalid package version `{version}`")))?
+        .to_string();
+    let package_segment = crate::registry_http::encode_path_segment(package);
+    let version_segment = crate::registry_http::encode_path_segment(&version);
+    let route = format!("v1/packages/{package_segment}/{version_segment}");
+    let current = client.metadata(&route, true)?;
+    if current.status != 200 {
+        return Err(crate::registry_http::protocol_error(
+            current.status,
+            &current.body,
+        ));
+    }
+    let current: registry::RegistryReleaseV1 = serde_json::from_slice(&current.body)
+        .map_err(|_| ProjectError("HTTPS registry release metadata is malformed".into()))?;
+    current.validate()?;
+    verify_yank_release(
+        &current,
+        identity,
+        package,
+        &version,
+        trust_config,
+        now_unix,
+    )?;
+
+    let body = serde_json::to_vec(&registry::RegistryYankRequestV1 {
+        schema_version: 1,
+        yanked,
+    })
+    .map_err(|_| ProjectError("could not encode HTTPS registry yank request".into()))?;
+    let response = client.request(
+        "PUT",
+        &format!("{route}/yank"),
+        Some(&body),
+        registry::MAX_REGISTRY_METADATA_BYTES,
+        true,
+    )?;
+    if response.status != 200 {
+        return Err(crate::registry_http::protocol_error(
+            response.status,
+            &response.body,
+        ));
+    }
+    let updated: registry::RegistryReleaseV1 = serde_json::from_slice(&response.body)
+        .map_err(|_| ProjectError("HTTPS registry yank response is malformed".into()))?;
+    updated.validate()?;
+    verify_yank_release(
+        &updated,
+        identity,
+        package,
+        &version,
+        trust_config,
+        now_unix,
+    )?;
+    if updated.signature != current.signature || updated.artifact_size != current.artifact_size {
+        return Err(ProjectError(
+            "HTTPS registry yank response changed immutable release metadata".into(),
+        ));
+    }
+    if updated.yanked != yanked {
+        return Err(ProjectError(
+            "HTTPS registry yank response does not match the requested state".into(),
+        ));
+    }
+    Ok(updated)
+}
+
+fn verify_yank_release(
+    release: &registry::RegistryReleaseV1,
+    identity: &str,
+    package: &str,
+    version: &str,
+    trust_config: &RegistryTrustConfig,
+    now_unix: u64,
+) -> Result<(), ProjectError> {
+    let signature = &release.signature;
+    if signature.registry_identity != identity
+        || signature.package != package
+        || signature.version != version
+    {
+        return Err(ProjectError(
+            "HTTPS registry release identity does not match the yank request".into(),
+        ));
+    }
+    let key = trust_config.trusted_key(identity, &signature.signing_key_id, package, now_unix)?;
+    let public_key = base64::engine::general_purpose::STANDARD
+        .decode(&key.public_key)
+        .map_err(|_| ProjectError("trusted registry public key is malformed".into()))?;
+    signature.verify_signature(&public_key)
+}
+
+fn https_locked_release_is_yanked(
+    endpoint: &str,
+    registry_name: &str,
+    package: &str,
+    version: &str,
+    identity: &str,
+    trust_config: &RegistryTrustConfig,
+    now_unix: u64,
+) -> Result<bool, ProjectError> {
+    use crate::registry_http::{RegistryHttpClient, configured_credential_provider};
+
+    let client = RegistryHttpClient::new(
+        endpoint,
+        registry_name,
+        configured_credential_provider(registry_name)?,
+    )?;
+    let route = format!(
+        "v1/packages/{}/versions",
+        crate::registry_http::encode_path_segment(package)
+    );
+    let response = client.metadata(&route, true)?;
+    if response.status != 200 {
+        return Err(crate::registry_http::protocol_error(
+            response.status,
+            &response.body,
+        ));
+    }
+    let index: registry::RegistryIndexV1 = serde_json::from_slice(&response.body)
+        .map_err(|_| ProjectError("HTTPS registry package index is malformed".into()))?;
+    index.validate()?;
+    if index.package != package {
+        return Err(ProjectError(
+            "HTTPS registry package index identity does not match the dependency".into(),
+        ));
+    }
+    let release = index
+        .releases
+        .iter()
+        .find(|release| release.signature.version == version)
+        .ok_or_else(|| {
+            ProjectError(format!(
+                "HTTPS registry index no longer lists locked package `{package}@{version}`"
+            ))
+        })?;
+    verify_yank_release(release, identity, package, version, trust_config, now_unix)?;
+    Ok(release.yanked)
 }
 
 fn unique_publish_directory() -> Result<PathBuf, ProjectError> {
@@ -233,11 +442,172 @@ fn registry_package_base_relative_path(package: &str) -> Result<PathBuf, Project
     Ok(relative)
 }
 
+#[allow(clippy::too_many_arguments)] // Keep the signed publication identity inputs explicit at this trust boundary.
+fn publish_https_registry_record(
+    endpoint: &str,
+    registry_name: &str,
+    registry_identity: &str,
+    artifact_bytes: &[u8],
+    envelope_bytes: &[u8],
+    artifact_digest: &str,
+    package: &str,
+    version: &str,
+) -> Result<(), ProjectError> {
+    use crate::registry_http::{RegistryHttpClient, configured_credential_provider};
+
+    let client = RegistryHttpClient::new(
+        endpoint,
+        registry_name,
+        configured_credential_provider(registry_name)?,
+    )?;
+    publish_https_registry_record_with_client(
+        &client,
+        registry_identity,
+        artifact_bytes,
+        envelope_bytes,
+        artifact_digest,
+        package,
+        version,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn publish_https_registry_record_with_client(
+    client: &crate::registry_http::RegistryHttpClient,
+    registry_identity: &str,
+    artifact_bytes: &[u8],
+    envelope_bytes: &[u8],
+    artifact_digest: &str,
+    package: &str,
+    version: &str,
+) -> Result<(), ProjectError> {
+    if artifact_bytes.is_empty()
+        || artifact_bytes.len() as u64 > crate::registry::MAX_REGISTRY_ARTIFACT_BYTES
+    {
+        return Err(ProjectError(
+            "`.zpkg` artifact exceeds the HTTPS registry size limit".into(),
+        ));
+    }
+    let envelope: registry::SignatureEnvelope = serde_json::from_slice(envelope_bytes)
+        .map_err(|_| ProjectError("publication signature envelope is malformed".into()))?;
+    envelope.validate()?;
+    if envelope.registry_identity != registry_identity
+        || envelope.package != package
+        || envelope.version != version
+        || envelope.artifact_digest != artifact_digest
+        || raw_artifact_digest(artifact_bytes) != artifact_digest
+    {
+        return Err(ProjectError(
+            "publication identity or artifact digest does not match its signature".into(),
+        ));
+    }
+
+    let package_segment = crate::registry_http::encode_path_segment(package);
+    let version_segment = crate::registry_http::encode_path_segment(version);
+    let base_route = format!("v1/packages/{package_segment}/{version_segment}");
+    let mut idempotency_bytes = [0_u8; 32];
+    ring::rand::SystemRandom::new()
+        .fill(&mut idempotency_bytes)
+        .map_err(|_| ProjectError("could not create registry idempotency token".into()))?;
+    let idempotency_key = idempotency_bytes
+        .iter()
+        .map(|byte| format!("{byte:02x}"))
+        .collect::<String>();
+    idempotency_bytes.zeroize();
+    let publish_body = serde_json::to_vec(&registry::RegistryPublishRequestV1 {
+        schema_version: 1,
+        signature: envelope.clone(),
+        artifact_size: artifact_bytes.len() as u64,
+        idempotency_key,
+    })
+    .map_err(|_| ProjectError("could not encode HTTPS registry publication request".into()))?;
+    let begin = client.request(
+        "POST",
+        &format!("{base_route}/publication"),
+        Some(&publish_body),
+        crate::registry::MAX_REGISTRY_METADATA_BYTES,
+        true,
+    )?;
+    if !matches!(begin.status, 200 | 201) {
+        return Err(crate::registry_http::protocol_error(
+            begin.status,
+            &begin.body,
+        ));
+    }
+    let upload: registry::RegistryUploadV1 = serde_json::from_slice(&begin.body)
+        .map_err(|_| ProjectError("HTTPS registry upload response is malformed".into()))?;
+    upload.validate()?;
+    if upload.already_committed {
+        let current = client.metadata(&base_route, true)?;
+        if current.status != 200 {
+            return Err(crate::registry_http::protocol_error(
+                current.status,
+                &current.body,
+            ));
+        }
+        let release: registry::RegistryReleaseV1 = serde_json::from_slice(&current.body)
+            .map_err(|_| ProjectError("HTTPS registry release metadata is malformed".into()))?;
+        release.validate()?;
+        return verify_published_release(&release, &envelope, artifact_bytes.len() as u64);
+    }
+
+    let uploaded = client.request(
+        "PUT",
+        &format!(
+            "v1/uploads/{}/artifact",
+            crate::registry_http::encode_path_segment(&upload.upload_id)
+        ),
+        Some(artifact_bytes),
+        crate::registry::MAX_REGISTRY_ARTIFACT_BYTES as usize,
+        true,
+    )?;
+    if uploaded.status != 204 {
+        return Err(crate::registry_http::protocol_error(
+            uploaded.status,
+            &uploaded.body,
+        ));
+    }
+    let committed = client.request(
+        "POST",
+        &format!(
+            "v1/uploads/{}/commit",
+            crate::registry_http::encode_path_segment(&upload.upload_id)
+        ),
+        Some(&[]),
+        crate::registry::MAX_REGISTRY_METADATA_BYTES,
+        true,
+    )?;
+    if committed.status != 200 {
+        return Err(crate::registry_http::protocol_error(
+            committed.status,
+            &committed.body,
+        ));
+    }
+    let release: registry::RegistryReleaseV1 = serde_json::from_slice(&committed.body)
+        .map_err(|_| ProjectError("HTTPS registry commit response is malformed".into()))?;
+    release.validate()?;
+    verify_published_release(&release, &envelope, artifact_bytes.len() as u64)
+}
+
+fn verify_published_release(
+    release: &registry::RegistryReleaseV1,
+    expected: &registry::SignatureEnvelope,
+    expected_size: u64,
+) -> Result<(), ProjectError> {
+    if release.signature != *expected || release.artifact_size != expected_size || release.yanked {
+        return Err(ProjectError(
+            "HTTPS registry committed metadata that differs from the immutable publication".into(),
+        ));
+    }
+    Ok(())
+}
+
 // Keep the trust and immutable-version binding inputs separate and visible at
 // this security boundary rather than hiding them in an opaque context object.
 #[allow(clippy::too_many_arguments)]
 fn publish_registry_record(
     endpoint: &str,
+    registry_name: &str,
     registry_identity: &str,
     trust_config: &RegistryTrustConfig,
     now_unix: u64,
@@ -249,6 +619,18 @@ fn publish_registry_record(
     version: &str,
     temporary: &Path,
 ) -> Result<(), ProjectError> {
+    if crate::registry_http::is_https_endpoint(endpoint) {
+        return publish_https_registry_record(
+            endpoint,
+            registry_name,
+            registry_identity,
+            artifact_bytes,
+            envelope_bytes,
+            artifact_digest,
+            package,
+            version,
+        );
+    }
     if let Some(root) = local_registry_path(endpoint)
         && !is_git_repository(&root)
     {
@@ -989,6 +1371,27 @@ impl Resolver {
             )
             .is_ok()
             {
+                if crate::registry_http::is_https_endpoint(configured_endpoint) {
+                    match https_locked_release_is_yanked(
+                        configured_endpoint,
+                        registry,
+                        &dependency.name,
+                        &old.version,
+                        &trust.identity,
+                        &self.registry_trust,
+                        now_unix,
+                    ) {
+                        Ok(true) => self.warnings.push(format!(
+                            "locked package `{}@{}` is yanked; the verified lock remains reproducible. Run `zirk update` after selecting a non-yanked compatible version, or ask the registry publisher to unyank it",
+                            dependency.name, old.version
+                        )),
+                        Ok(false) => {}
+                        Err(_) => self.warnings.push(format!(
+                            "could not refresh yank status for cached `{}@{}`; using its verified lock entry",
+                            dependency.name, old.version
+                        )),
+                    }
+                }
                 self.registry_bindings.insert(
                     dependency.name.clone(),
                     (
@@ -1001,6 +1404,18 @@ impl Resolver {
                 );
                 return Ok((cached, old.revision.clone()));
             }
+        }
+
+        if crate::registry_http::is_https_endpoint(configured_endpoint) {
+            return self.materialize_https_registry(
+                dependency,
+                registry,
+                trust,
+                now_unix,
+                locked_key.map(str::to_owned),
+                locked_digest.map(str::to_owned),
+                locked_version.map(str::to_owned),
+            );
         }
 
         let registry_root = self.registry_root(registry)?;
@@ -1148,6 +1563,213 @@ impl Resolver {
         Ok((destination, None))
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_https_registry(
+        &mut self,
+        dependency: &Dependency,
+        registry_name: &str,
+        trust: crate::registry::RegistryTrust,
+        now_unix: u64,
+        locked_key: Option<String>,
+        locked_digest: Option<String>,
+        locked_version: Option<String>,
+    ) -> Result<(PathBuf, Option<String>), ProjectError> {
+        use crate::registry_http::{RegistryHttpClient, configured_credential_provider};
+
+        let endpoint = self
+            .registries
+            .get(registry_name)
+            .ok_or_else(|| ProjectError(format!("registry `{registry_name}` is not configured")))?;
+        let credentials = configured_credential_provider(registry_name)?;
+        let client = RegistryHttpClient::new(endpoint, registry_name, credentials)?;
+        self.materialize_https_registry_with_client(
+            dependency,
+            registry_name,
+            trust,
+            now_unix,
+            locked_key,
+            locked_digest,
+            locked_version,
+            &client,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn materialize_https_registry_with_client(
+        &mut self,
+        dependency: &Dependency,
+        registry_name: &str,
+        trust: crate::registry::RegistryTrust,
+        now_unix: u64,
+        locked_key: Option<String>,
+        locked_digest: Option<String>,
+        locked_version: Option<String>,
+        client: &crate::registry_http::RegistryHttpClient,
+    ) -> Result<(PathBuf, Option<String>), ProjectError> {
+        let package_segment = crate::registry_http::encode_path_segment(&dependency.name);
+        let index_route = format!("v1/packages/{package_segment}/versions");
+        let response = client.metadata(&index_route, true)?;
+        if response.status != 200 {
+            return Err(crate::registry_http::protocol_error(
+                response.status,
+                &response.body,
+            ));
+        }
+        let index: crate::registry::RegistryIndexV1 = serde_json::from_slice(&response.body)
+            .map_err(|_| ProjectError("HTTPS registry package index is malformed".into()))?;
+        index.validate()?;
+        if index.package != dependency.name {
+            return Err(ProjectError(
+                "HTTPS registry package index identity does not match the dependency".into(),
+            ));
+        }
+
+        let release = select_https_release(
+            index.releases,
+            dependency,
+            registry_name,
+            locked_version.as_deref(),
+        )?;
+        if release.yanked {
+            self.warnings.push(format!(
+                "locked package `{}@{}` is yanked; the verified lock remains reproducible. Run `zirk update` after selecting a non-yanked compatible version, or ask the registry publisher to unyank it",
+                dependency.name, release.signature.version
+            ));
+        }
+        let version = release.signature.version.clone();
+        if release.signature.registry_identity != trust.identity
+            || release.signature.package != dependency.name
+        {
+            return Err(ProjectError(
+                "HTTPS registry release identity does not match the configured trust policy".into(),
+            ));
+        }
+        let artifact_route = format!(
+            "v1/packages/{package_segment}/{}/artifact",
+            crate::registry_http::encode_path_segment(&version)
+        );
+        let artifact_response = client.request(
+            "GET",
+            &artifact_route,
+            None,
+            crate::registry::MAX_REGISTRY_ARTIFACT_BYTES as usize,
+            true,
+        )?;
+        if artifact_response.status != 200 {
+            return Err(crate::registry_http::protocol_error(
+                artifact_response.status,
+                &artifact_response.body,
+            ));
+        }
+        if artifact_response.body.len() as u64 != release.artifact_size {
+            return Err(ProjectError(
+                "HTTPS registry artifact size does not match its release metadata".into(),
+            ));
+        }
+        let envelope_bytes = serde_json::to_vec(&release.signature)
+            .map_err(|_| ProjectError("could not encode registry release signature".into()))?;
+        let (artifact, artifact_digest, key_id) = verify_signed_registry_artifact(
+            &artifact_response.body,
+            &envelope_bytes,
+            &self.registry_trust,
+            &trust.identity,
+            &dependency.name,
+            &version,
+            locked_key.as_deref(),
+            now_unix,
+        )?;
+        if locked_digest
+            .as_deref()
+            .is_some_and(|expected| expected != artifact_digest)
+        {
+            return Err(ProjectError(format!(
+                "HTTPS registry artifact `{}` does not match its locked digest; run `zirk install --update`",
+                dependency.name
+            )));
+        }
+        self.registry_bindings.insert(
+            dependency.name.clone(),
+            (
+                trust.identity.clone(),
+                key_id.clone(),
+                Some(artifact_digest.clone()),
+            ),
+        );
+        let package_manifest = crate::project::parse_manifest(
+            std::str::from_utf8(&artifact.entries["manifest.zkinit"])
+                .map_err(|_| ProjectError("`.zpkg` manifest is not UTF-8".into()))?,
+        )?;
+        if artifact.index.version != version
+            || package_manifest.version != version
+            || package_manifest.name != dependency.name
+        {
+            return Err(ProjectError(
+                "HTTPS registry package artifact identity/version does not match its signed release".into(),
+            ));
+        }
+        let destination = package_cache_path(
+            &self.project_root,
+            &dependency.name,
+            &version,
+            artifact_digest.trim_start_matches("sha256:"),
+        );
+        if destination.exists()
+            && verify_registry_cache(
+                &destination,
+                &self.registry_trust,
+                &trust.identity,
+                &dependency.name,
+                &version,
+                Some(&key_id),
+                Some(&artifact_digest),
+                now_unix,
+            )
+            .is_ok()
+        {
+            return Ok((destination, None));
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                ProjectError(format!("could not create verified registry cache: {error}"))
+            })?;
+        }
+        let stage = destination.with_file_name(format!(
+            "stage-{}-{}-https",
+            dependency.name,
+            std::process::id()
+        ));
+        if stage.exists() {
+            return Err(ProjectError(
+                "HTTPS registry cache staging path already exists".into(),
+            ));
+        }
+        fs::create_dir_all(&stage)
+            .map_err(|_| ProjectError("could not stage verified HTTPS registry artifact".into()))?;
+        let stage_result = (|| {
+            fs::write(stage.join("artifact.zpkg"), &artifact_response.body)
+                .map_err(|_| ProjectError("could not cache verified `.zpkg` bytes".into()))?;
+            fs::write(stage.join("signature.json"), &envelope_bytes)
+                .map_err(|_| ProjectError("could not cache verified signature envelope".into()))?;
+            crate::zpkg::materialize_api_package(&artifact, &stage)?;
+            crate::zpkg::verify_materialized_api_package(&artifact, &stage)?;
+            Ok(())
+        })();
+        if let Err(error) = stage_result {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(error);
+        }
+        if destination.exists() {
+            fs::remove_dir_all(&destination).map_err(|_| {
+                ProjectError("could not replace corrupt HTTPS registry cache".into())
+            })?;
+        }
+        fs::rename(&stage, &destination).map_err(|_| {
+            let _ = fs::remove_dir_all(&stage);
+            ProjectError("could not commit verified HTTPS registry cache".into())
+        })?;
+        Ok((destination, None))
+    }
+
     fn registry_root(&mut self, registry: &str) -> Result<PathBuf, ProjectError> {
         let configured = self.registries.get(registry).ok_or_else(|| {
             ProjectError(format!(
@@ -1203,6 +1825,62 @@ impl Resolver {
             ))
         })
     }
+}
+
+fn select_https_release(
+    releases: Vec<registry::RegistryReleaseV1>,
+    dependency: &Dependency,
+    registry_name: &str,
+    locked_version: Option<&str>,
+) -> Result<registry::RegistryReleaseV1, ProjectError> {
+    let matching_yanked = releases
+        .iter()
+        .filter(|release| {
+            release.yanked
+                && locked_version.is_none()
+                && project::lock_version_satisfies(
+                    &dependency.constraint,
+                    &release.signature.version,
+                )
+                .unwrap_or(false)
+        })
+        .map(|release| release.signature.version.clone())
+        .collect::<Vec<_>>();
+    let mut candidates = releases
+        .into_iter()
+        .filter_map(|release| {
+            let version = semver::Version::parse(&release.signature.version).ok()?;
+            if locked_version.is_some_and(|locked| locked != release.signature.version)
+                || (release.yanked && locked_version.is_none())
+            {
+                return None;
+            }
+            project::lock_version_satisfies(&dependency.constraint, &release.signature.version)
+                .ok()
+                .filter(|matches| *matches)
+                .map(|_| (version, release))
+        })
+        .collect::<Vec<_>>();
+    candidates.sort_by(|left, right| right.0.cmp(&left.0));
+    candidates
+        .into_iter()
+        .next()
+        .map(|(_, release)| release)
+        .ok_or_else(|| {
+            if matching_yanked.is_empty() {
+                ProjectError(format!(
+                    "HTTPS registry `{registry_name}` has no non-yanked version of `{}` satisfying `{}`; publish or select a compatible non-yanked version",
+                    dependency.name, dependency.constraint
+                ))
+            } else {
+                ProjectError(format!(
+                    "HTTPS registry `{registry_name}` has no non-yanked version of `{}` satisfying `{}`; matching yanked versions: {}. Run `zirk update` after selecting another compatible version, or ask the publisher to unyank one",
+                    dependency.name,
+                    dependency.constraint,
+                    matching_yanked.join(", ")
+                ))
+            }
+        })
 }
 
 // The independent identity, lock-key, and time inputs are deliberately
@@ -1691,6 +2369,426 @@ mod tests {
         (key, public)
     }
 
+    #[test]
+    fn https_yank_and_unyank_are_authorized_idempotent_and_preserve_signed_artifact() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        const TOKEN: &str = "SENTINEL_YANK_TOKEN_91C4";
+        struct Credentials;
+        impl crate::registry_http::CredentialProvider for Credentials {
+            fn bearer_token(
+                &self,
+                _registry_identity: &str,
+            ) -> Result<Option<crate::registry_http::SecretToken>, ProjectError> {
+                crate::registry_http::SecretToken::new(TOKEN.to_owned()).map(Some)
+            }
+        }
+        type TlsStream = tokio_rustls::rustls::StreamOwned<
+            tokio_rustls::rustls::ServerConnection,
+            std::net::TcpStream,
+        >;
+        fn accept_tls(listener: &std::net::TcpListener) -> BufReader<TlsStream> {
+            let (socket, _) = listener.accept().unwrap();
+            let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+            let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+            let config = std::sync::Arc::new(
+                tokio_rustls::rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                            certificate.to_vec(),
+                        )],
+                        tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+                            private_key.to_vec(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            );
+            let stream = tokio_rustls::rustls::StreamOwned::new(
+                tokio_rustls::rustls::ServerConnection::new(config).unwrap(),
+                socket,
+            );
+            BufReader::new(stream)
+        }
+        fn receive(reader: &mut BufReader<TlsStream>) -> (String, Vec<u8>, bool) {
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0;
+            let mut authorized = false;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                if header.to_ascii_lowercase().starts_with("content-length:") {
+                    content_length = header
+                        .split_once(':')
+                        .unwrap()
+                        .1
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                }
+                if header.to_ascii_lowercase().starts_with("authorization:") {
+                    assert!(header.contains(TOKEN));
+                    authorized = true;
+                }
+            }
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            (request_line, body, authorized)
+        }
+        fn respond(stream: &mut TlsStream, status: &str, body: &[u8]) {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "https://127.0.0.1:{}/zirk",
+            listener.local_addr().unwrap().port()
+        );
+        let identity = registry::normalize_registry_identity(&endpoint).unwrap();
+        let (key_pair, public_key) = fixture_key();
+        let mut signature = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: identity.clone(),
+            package: "acme.yank".into(),
+            version: "1.2.3".into(),
+            artifact_digest: format!("sha256:{}", "ab".repeat(32)),
+            signing_key_id: "release".into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        signature.signature = base64::engine::general_purpose::STANDARD.encode(
+            key_pair
+                .sign(&signature.signature_message().unwrap())
+                .as_ref(),
+        );
+        let original = registry::RegistryReleaseV1 {
+            schema_version: 1,
+            signature: signature.clone(),
+            artifact_size: 1234,
+            yanked: false,
+        };
+        let trust_config = RegistryTrustConfig {
+            schema_version: 1,
+            registries: [(
+                "private".into(),
+                registry::RegistryTrust {
+                    identity: identity.clone(),
+                    endpoint: endpoint.clone(),
+                    trusted_keys: vec![registry::TrustedRegistryKey {
+                        key_id: "release".into(),
+                        public_key,
+                        package_prefixes: vec!["acme.".into()],
+                        valid_from_unix: 0,
+                        expires_at_unix: None,
+                        revoked_at_unix: None,
+                    }],
+                },
+            )]
+            .into(),
+        };
+        let cert = ureq::tls::Certificate::from_der(include_bytes!(
+            "../../zirk-runtime/testdata/tls-loopback-root.der"
+        ))
+        .to_owned();
+        let client = crate::registry_http::RegistryHttpClient::with_root_certs(
+            &endpoint,
+            std::sync::Arc::new(Credentials),
+            ureq::tls::RootCerts::new_with_certs(&[cert]),
+        )
+        .unwrap();
+        let server = std::thread::spawn(move || {
+            let mut current = original.clone();
+            for expected_state in [true, true] {
+                let mut reader = accept_tls(&listener);
+                let (line, body, authorized) = receive(&mut reader);
+                assert!(authorized);
+                assert!(line.starts_with("GET /zirk/v1/packages/acme.yank/1.2.3 "));
+                assert!(body.is_empty());
+                respond(
+                    reader.get_mut(),
+                    "200 OK",
+                    &serde_json::to_vec(&current).unwrap(),
+                );
+
+                let mut reader = accept_tls(&listener);
+                let (line, body, authorized) = receive(&mut reader);
+                assert!(authorized);
+                assert!(line.starts_with("PUT /zirk/v1/packages/acme.yank/1.2.3/yank "));
+                let request: registry::RegistryYankRequestV1 =
+                    serde_json::from_slice(&body).unwrap();
+                assert_eq!(request.schema_version, 1);
+                assert_eq!(request.yanked, expected_state);
+                current.yanked = request.yanked;
+                respond(
+                    reader.get_mut(),
+                    "200 OK",
+                    &serde_json::to_vec(&current).unwrap(),
+                );
+            }
+            current
+        });
+
+        let yanked = set_registry_yanked_with_client(
+            &client,
+            &trust_config,
+            &identity,
+            "acme.yank",
+            "1.2.3",
+            true,
+            1,
+        )
+        .unwrap();
+        let repeated = set_registry_yanked_with_client(
+            &client,
+            &trust_config,
+            &identity,
+            "acme.yank",
+            "1.2.3",
+            true,
+            1,
+        )
+        .unwrap();
+        let server_release = server.join().unwrap();
+        for release in [&yanked, &repeated, &server_release] {
+            assert!(release.yanked);
+            assert_eq!(release.signature, signature);
+            assert_eq!(release.artifact_size, 1234);
+        }
+    }
+
+    #[test]
+    fn https_yank_reports_unauthorized_registry_response() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        fn respond(
+            stream: &mut tokio_rustls::rustls::StreamOwned<
+                tokio_rustls::rustls::ServerConnection,
+                std::net::TcpStream,
+            >,
+            status: &str,
+            body: &[u8],
+        ) {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        }
+
+        struct NoCredentials;
+        impl crate::registry_http::CredentialProvider for NoCredentials {
+            fn bearer_token(
+                &self,
+                _registry_identity: &str,
+            ) -> Result<Option<crate::registry_http::SecretToken>, ProjectError> {
+                Ok(None)
+            }
+        }
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let endpoint = format!(
+            "https://127.0.0.1:{}/zirk",
+            listener.local_addr().unwrap().port()
+        );
+        let identity = registry::normalize_registry_identity(&endpoint).unwrap();
+        let (key_pair, public_key) = fixture_key();
+        let mut signature = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: identity.clone(),
+            package: "acme.private".into(),
+            version: "1.0.0".into(),
+            artifact_digest: format!("sha256:{}", "cd".repeat(32)),
+            signing_key_id: "release".into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        signature.signature = base64::engine::general_purpose::STANDARD.encode(
+            key_pair
+                .sign(&signature.signature_message().unwrap())
+                .as_ref(),
+        );
+        let release = registry::RegistryReleaseV1 {
+            schema_version: 1,
+            signature,
+            artifact_size: 77,
+            yanked: false,
+        };
+        let trust_config = RegistryTrustConfig {
+            schema_version: 1,
+            registries: [(
+                "private".into(),
+                registry::RegistryTrust {
+                    identity: identity.clone(),
+                    endpoint: endpoint.clone(),
+                    trusted_keys: vec![registry::TrustedRegistryKey {
+                        key_id: "release".into(),
+                        public_key,
+                        package_prefixes: vec!["acme.".into()],
+                        valid_from_unix: 0,
+                        expires_at_unix: None,
+                        revoked_at_unix: None,
+                    }],
+                },
+            )]
+            .into(),
+        };
+        let cert = ureq::tls::Certificate::from_der(include_bytes!(
+            "../../zirk-runtime/testdata/tls-loopback-root.der"
+        ))
+        .to_owned();
+        let client = crate::registry_http::RegistryHttpClient::with_root_certs(
+            &endpoint,
+            std::sync::Arc::new(NoCredentials),
+            ureq::tls::RootCerts::new_with_certs(&[cert]),
+        )
+        .unwrap();
+        let body = serde_json::to_vec(&release).unwrap();
+        let error_body =
+            br#"{"schema_version":1,"error":{"code":"unauthorized","retryable":false}}"#;
+        let server = std::thread::spawn(move || {
+            fn tls(
+                listener: &std::net::TcpListener,
+            ) -> tokio_rustls::rustls::StreamOwned<
+                tokio_rustls::rustls::ServerConnection,
+                std::net::TcpStream,
+            > {
+                let (socket, _) = listener.accept().unwrap();
+                let certificate =
+                    include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+                let private_key =
+                    include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+                let config = std::sync::Arc::new(
+                    tokio_rustls::rustls::ServerConfig::builder()
+                        .with_no_client_auth()
+                        .with_single_cert(
+                            vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                                certificate.to_vec(),
+                            )],
+                            tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+                                private_key.to_vec(),
+                            )
+                            .unwrap(),
+                        )
+                        .unwrap(),
+                );
+                tokio_rustls::rustls::StreamOwned::new(
+                    tokio_rustls::rustls::ServerConnection::new(config).unwrap(),
+                    socket,
+                )
+            }
+            let mut stream = tls(&listener);
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            while {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                header != "\r\n"
+            } {}
+            drop(reader);
+            respond(&mut stream, "200 OK", &body);
+            let mut stream = tls(&listener);
+            let mut reader = BufReader::new(&mut stream);
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            let mut length = 0;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                if header.to_ascii_lowercase().starts_with("content-length:") {
+                    length = header
+                        .split_once(':')
+                        .unwrap()
+                        .1
+                        .trim()
+                        .parse::<usize>()
+                        .unwrap();
+                }
+            }
+            let mut request_body = vec![0; length];
+            reader.read_exact(&mut request_body).unwrap();
+            drop(reader);
+            let parsed: registry::RegistryYankRequestV1 =
+                serde_json::from_slice(&request_body).unwrap();
+            assert!(parsed.yanked);
+            respond(&mut stream, "403 Forbidden", error_body);
+        });
+        let error = set_registry_yanked_with_client(
+            &client,
+            &trust_config,
+            &identity,
+            "acme.private",
+            "1.0.0",
+            true,
+            1,
+        )
+        .unwrap_err();
+        server.join().unwrap();
+        assert!(error.to_string().to_lowercase().contains("unauthorized"));
+    }
+
+    #[test]
+    fn new_https_resolution_excludes_yanked_releases_and_lists_them_when_no_candidate_exists() {
+        let release = |version: &str, yanked| registry::RegistryReleaseV1 {
+            schema_version: 1,
+            signature: registry::SignatureEnvelope {
+                schema_version: 1,
+                registry_identity: "https://packages.example.test/zirk".into(),
+                package: "acme.yank".into(),
+                version: version.into(),
+                artifact_digest: format!("sha256:{}", "ab".repeat(32)),
+                signing_key_id: "release".into(),
+                signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+            },
+            artifact_size: 1,
+            yanked,
+        };
+        let dependency = Dependency {
+            name: "acme.yank".into(),
+            constraint: "^1.0".into(),
+            source: DependencySource::Registry("private".into()),
+            revision: None,
+            integrity: None,
+        };
+        let selected = select_https_release(
+            vec![release("1.9.0", true), release("1.8.0", false)],
+            &dependency,
+            "private",
+            None,
+        )
+        .unwrap();
+        assert_eq!(selected.signature.version, "1.8.0");
+        assert!(!selected.yanked);
+
+        let error = select_https_release(
+            vec![release("1.9.0", true), release("1.8.0", true)],
+            &dependency,
+            "private",
+            None,
+        )
+        .unwrap_err();
+        let message = error.to_string();
+        assert!(message.contains("1.8.0"));
+        assert!(message.contains("1.9.0"));
+        assert!(message.contains("zirk update"));
+        assert!(message.contains("unyank"));
+    }
+
     fn publish_signed_fixture(
         root: &Path,
         registry_root: &Path,
@@ -1727,6 +2825,483 @@ mod tests {
         )
         .unwrap();
         digest
+    }
+
+    #[test]
+    fn https_publication_retries_the_same_idempotent_request_and_commits_exact_bytes() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        struct TestCredentials;
+        impl crate::registry_http::CredentialProvider for TestCredentials {
+            fn bearer_token(
+                &self,
+                _registry_identity: &str,
+            ) -> Result<Option<crate::registry_http::SecretToken>, ProjectError> {
+                crate::registry_http::SecretToken::new("SENTINEL_PUBLISH_TOKEN_7B31".into())
+                    .map(Some)
+            }
+        }
+
+        fn receive_request(
+            listener: &std::net::TcpListener,
+        ) -> (
+            String,
+            String,
+            Vec<u8>,
+            tokio_rustls::rustls::StreamOwned<
+                tokio_rustls::rustls::ServerConnection,
+                std::net::TcpStream,
+            >,
+        ) {
+            let (socket, _) = listener.accept().unwrap();
+            let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+            let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+            let config = std::sync::Arc::new(
+                tokio_rustls::rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                            certificate.to_vec(),
+                        )],
+                        tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+                            private_key.to_vec(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            );
+            let tls = tokio_rustls::rustls::StreamOwned::new(
+                tokio_rustls::rustls::ServerConnection::new(config).unwrap(),
+                socket,
+            );
+            let mut reader = BufReader::new(tls);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut content_length = 0;
+            let mut saw_token = false;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                let lower = header.to_ascii_lowercase();
+                if let Some(value) = lower.strip_prefix("content-length:") {
+                    content_length = value.trim().parse().unwrap();
+                }
+                if lower.starts_with("authorization:") {
+                    assert!(header.contains("SENTINEL_PUBLISH_TOKEN_7B31"));
+                    saw_token = true;
+                }
+            }
+            assert!(saw_token);
+            let mut body = vec![0; content_length];
+            reader.read_exact(&mut body).unwrap();
+            let stream = reader.into_inner();
+            (request_line, String::new(), body, stream)
+        }
+
+        fn respond(
+            stream: &mut tokio_rustls::rustls::StreamOwned<
+                tokio_rustls::rustls::ServerConnection,
+                std::net::TcpStream,
+            >,
+            status: &str,
+            body: &[u8],
+        ) {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("https://127.0.0.1:{port}/zirk");
+        let artifact = b"immutable signed artifact bytes".to_vec();
+        let digest = raw_artifact_digest(&artifact);
+        let (key, _) = fixture_key();
+        let mut envelope = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: crate::registry::normalize_registry_identity(&endpoint).unwrap(),
+            package: "acme.test".into(),
+            version: "1.2.3".into(),
+            artifact_digest: digest.clone(),
+            signing_key_id: "release".into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        envelope.signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(&envelope.signature_message().unwrap()).as_ref());
+        let envelope_bytes = serde_json::to_vec(&envelope).unwrap();
+        let artifact_for_server = artifact.clone();
+        let server = std::thread::spawn(move || {
+            let (line1, _, begin1, mut stream1) = receive_request(&listener);
+            assert!(line1.starts_with("POST /zirk/v1/packages/acme.test/1.2.3/publication "));
+            respond(
+                &mut stream1,
+                "503 Service Unavailable",
+                br#"{"schema_version":1,"error":{"code":"temporarily_unavailable","retryable":true}}"#,
+            );
+
+            let (line2, _, begin2, mut stream2) = receive_request(&listener);
+            assert!(line2.starts_with("POST /zirk/v1/packages/acme.test/1.2.3/publication "));
+            assert_eq!(
+                begin1, begin2,
+                "the retry must reuse the exact idempotency key and body"
+            );
+            respond(
+                &mut stream2,
+                "201 Created",
+                br#"{"schema_version":1,"upload_id":"upload-1","already_committed":false}"#,
+            );
+
+            let (line3, _, uploaded, mut stream3) = receive_request(&listener);
+            assert!(line3.starts_with("PUT /zirk/v1/uploads/upload-1/artifact "));
+            assert_eq!(uploaded, artifact_for_server);
+            respond(&mut stream3, "204 No Content", b"");
+
+            let (line4, _, _, mut stream4) = receive_request(&listener);
+            assert!(line4.starts_with("POST /zirk/v1/uploads/upload-1/commit "));
+            let release = registry::RegistryReleaseV1 {
+                schema_version: 1,
+                signature: envelope,
+                artifact_size: artifact_for_server.len() as u64,
+                yanked: false,
+            };
+            respond(
+                &mut stream4,
+                "200 OK",
+                &serde_json::to_vec(&release).unwrap(),
+            );
+        });
+        let root = ureq::tls::Certificate::from_der(include_bytes!(
+            "../../zirk-runtime/testdata/tls-loopback-root.der"
+        ))
+        .to_owned();
+        let client = crate::registry_http::RegistryHttpClient::with_root_certs(
+            &endpoint,
+            std::sync::Arc::new(TestCredentials),
+            ureq::tls::RootCerts::new_with_certs(&[root]),
+        )
+        .unwrap();
+        publish_https_registry_record_with_client(
+            &client,
+            &crate::registry::normalize_registry_identity(&endpoint).unwrap(),
+            &artifact,
+            &envelope_bytes,
+            &digest,
+            "acme.test",
+            "1.2.3",
+        )
+        .unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn https_registry_fixture_keeps_staged_versions_hidden_and_immutable() {
+        use std::io::{BufRead, BufReader, Read, Write};
+
+        type TlsStream = tokio_rustls::rustls::StreamOwned<
+            tokio_rustls::rustls::ServerConnection,
+            std::net::TcpStream,
+        >;
+
+        fn receive(listener: &std::net::TcpListener) -> (String, String, Vec<u8>, TlsStream) {
+            let (socket, _) = listener.accept().unwrap();
+            let cert = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+            let key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+            let config = std::sync::Arc::new(
+                tokio_rustls::rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                            cert.to_vec(),
+                        )],
+                        tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(key.to_vec())
+                            .unwrap(),
+                    )
+                    .unwrap(),
+            );
+            let tls = tokio_rustls::rustls::StreamOwned::new(
+                tokio_rustls::rustls::ServerConnection::new(config).unwrap(),
+                socket,
+            );
+            let mut reader = BufReader::new(tls);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            let mut length = 0usize;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                if let Some(value) = header.to_ascii_lowercase().strip_prefix("content-length:") {
+                    length = value.trim().parse().unwrap();
+                }
+            }
+            let mut body = vec![0; length];
+            reader.read_exact(&mut body).unwrap();
+            let stream = reader.into_inner();
+            let (method, path) = request_line
+                .split_whitespace()
+                .take(2)
+                .map(str::to_owned)
+                .collect::<Vec<_>>()
+                .try_into()
+                .map(|parts: [String; 2]| (parts[0].clone(), parts[1].clone()))
+                .unwrap();
+            (method, path, body, stream)
+        }
+
+        fn respond(stream: &mut TlsStream, status: &str, body: &[u8]) {
+            write!(
+                stream,
+                "HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        }
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("https://127.0.0.1:{port}/zirk");
+        let identity = crate::registry::normalize_registry_identity(&endpoint).unwrap();
+        let artifact = b"verified immutable bytes".to_vec();
+        let (key_pair, _) = fixture_key();
+        let mut signature = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: identity,
+            package: "acme.fixture".into(),
+            version: "1.0.0".into(),
+            artifact_digest: raw_artifact_digest(&artifact),
+            signing_key_id: "release".into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        signature.signature = base64::engine::general_purpose::STANDARD.encode(
+            key_pair
+                .sign(&signature.signature_message().unwrap())
+                .as_ref(),
+        );
+        let request_body = registry::RegistryPublishRequestV1 {
+            schema_version: 1,
+            signature: signature.clone(),
+            artifact_size: artifact.len() as u64,
+            idempotency_key: "a".repeat(64),
+        };
+        let publish_body = serde_json::to_vec(&request_body).unwrap();
+        let mut duplicate_request_body = request_body.clone();
+        duplicate_request_body.idempotency_key = "b".repeat(64);
+        let duplicate_publish_body = serde_json::to_vec(&duplicate_request_body).unwrap();
+        let artifact_for_server = artifact.clone();
+        let signature_for_server = signature.clone();
+        let server = std::thread::spawn(move || {
+            let (method, path, body, mut stream) = receive(&listener);
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/zirk/v1/packages/acme.fixture/1.0.0/publication");
+            let first: registry::RegistryPublishRequestV1 = serde_json::from_slice(&body).unwrap();
+            first.validate().unwrap();
+            let upload = registry::RegistryUploadV1 {
+                schema_version: 1,
+                upload_id: "upload-1".into(),
+                already_committed: false,
+            };
+            respond(
+                &mut stream,
+                "201 Created",
+                &serde_json::to_vec(&upload).unwrap(),
+            );
+
+            let (method, path, _, mut stream) = receive(&listener);
+            assert_eq!(
+                (method.as_str(), path.as_str()),
+                ("GET", "/zirk/v1/packages/acme.fixture/versions")
+            );
+            respond(
+                &mut stream,
+                "200 OK",
+                &serde_json::to_vec(&registry::RegistryIndexV1 {
+                    schema_version: 1,
+                    package: "acme.fixture".into(),
+                    releases: Vec::new(),
+                })
+                .unwrap(),
+            );
+
+            let (method, path, retry_body, mut stream) = receive(&listener);
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/zirk/v1/packages/acme.fixture/1.0.0/publication");
+            assert_eq!(
+                retry_body, body,
+                "idempotent begin returns the staged upload"
+            );
+            respond(
+                &mut stream,
+                "201 Created",
+                &serde_json::to_vec(&upload).unwrap(),
+            );
+
+            let (method, path, uploaded, mut stream) = receive(&listener);
+            assert_eq!(method, "PUT");
+            assert_eq!(path, "/zirk/v1/uploads/upload-1/artifact");
+            assert_eq!(uploaded, artifact_for_server);
+            respond(
+                &mut stream,
+                "503 Service Unavailable",
+                br#"{"schema_version":1,"error":{"code":"temporarily_unavailable","retryable":true}}"#,
+            );
+
+            let (method, path, retried_upload, mut stream) = receive(&listener);
+            assert_eq!(method, "PUT");
+            assert_eq!(path, "/zirk/v1/uploads/upload-1/artifact");
+            assert_eq!(
+                retried_upload, uploaded,
+                "upload retry must send the same bytes"
+            );
+            // An uploaded but uncommitted object remains absent from the
+            // resolver index. A server must not expose it before commit.
+            respond(&mut stream, "204 No Content", b"");
+
+            let (method, path, _, mut stream) = receive(&listener);
+            assert_eq!(
+                (method.as_str(), path.as_str()),
+                ("GET", "/zirk/v1/packages/acme.fixture/versions")
+            );
+            respond(
+                &mut stream,
+                "200 OK",
+                &serde_json::to_vec(&registry::RegistryIndexV1 {
+                    schema_version: 1,
+                    package: "acme.fixture".into(),
+                    releases: Vec::new(),
+                })
+                .unwrap(),
+            );
+
+            let (method, path, _, mut stream) = receive(&listener);
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/zirk/v1/uploads/upload-1/commit");
+            respond(
+                &mut stream,
+                "200 OK",
+                &serde_json::to_vec(&registry::RegistryReleaseV1 {
+                    schema_version: 1,
+                    signature: signature_for_server.clone(),
+                    artifact_size: artifact_for_server.len() as u64,
+                    yanked: false,
+                })
+                .unwrap(),
+            );
+
+            let (method, path, duplicate_body, mut stream) = receive(&listener);
+            assert_eq!(method, "POST");
+            assert_eq!(path, "/zirk/v1/packages/acme.fixture/1.0.0/publication");
+            let duplicate: registry::RegistryPublishRequestV1 =
+                serde_json::from_slice(&duplicate_body).unwrap();
+            assert_eq!(duplicate.idempotency_key, "b".repeat(64));
+            respond(
+                &mut stream,
+                "409 Conflict",
+                br#"{"schema_version":1,"error":{"code":"version_conflict","retryable":false}}"#,
+            );
+
+            let (method, path, _, mut stream) = receive(&listener);
+            assert_eq!(
+                (method.as_str(), path.as_str()),
+                ("GET", "/zirk/v1/packages/acme.fixture/1.0.0/artifact")
+            );
+            respond(&mut stream, "200 OK", &artifact_for_server);
+        });
+
+        let root = ureq::tls::Certificate::from_der(include_bytes!(
+            "../../zirk-runtime/testdata/tls-loopback-root.der"
+        ))
+        .to_owned();
+        let client = crate::registry_http::RegistryHttpClient::with_root_certs(
+            &endpoint,
+            std::sync::Arc::new(crate::registry_http::AnonymousCredentialProvider),
+            ureq::tls::RootCerts::new_with_certs(&[root]),
+        )
+        .unwrap();
+        let begin = client
+            .request(
+                "POST",
+                "v1/packages/acme.fixture/1.0.0/publication",
+                Some(&publish_body),
+                crate::registry::MAX_REGISTRY_METADATA_BYTES,
+                false,
+            )
+            .unwrap();
+        assert_eq!(begin.status, 201);
+        let staged_index = client
+            .metadata("v1/packages/acme.fixture/versions", false)
+            .unwrap();
+        let staged_index: registry::RegistryIndexV1 =
+            serde_json::from_slice(&staged_index.body).unwrap();
+        assert!(staged_index.releases.is_empty());
+        let repeated_begin = client
+            .request(
+                "POST",
+                "v1/packages/acme.fixture/1.0.0/publication",
+                Some(&publish_body),
+                crate::registry::MAX_REGISTRY_METADATA_BYTES,
+                false,
+            )
+            .unwrap();
+        assert_eq!(repeated_begin.status, 201);
+        let uploaded = client
+            .request(
+                "PUT",
+                "v1/uploads/upload-1/artifact",
+                Some(&artifact),
+                crate::registry::MAX_REGISTRY_ARTIFACT_BYTES as usize,
+                true,
+            )
+            .unwrap();
+        assert_eq!(uploaded.status, 204);
+        let still_staged = client
+            .metadata("v1/packages/acme.fixture/versions", false)
+            .unwrap();
+        let still_staged: registry::RegistryIndexV1 =
+            serde_json::from_slice(&still_staged.body).unwrap();
+        assert!(still_staged.releases.is_empty());
+        let committed = client
+            .request(
+                "POST",
+                "v1/uploads/upload-1/commit",
+                Some(&[]),
+                crate::registry::MAX_REGISTRY_METADATA_BYTES,
+                false,
+            )
+            .unwrap();
+        assert_eq!(committed.status, 200);
+        let duplicate = client
+            .request(
+                "POST",
+                "v1/packages/acme.fixture/1.0.0/publication",
+                Some(&duplicate_publish_body),
+                crate::registry::MAX_REGISTRY_METADATA_BYTES,
+                false,
+            )
+            .unwrap();
+        assert_eq!(duplicate.status, 409);
+        let downloaded = client
+            .request(
+                "GET",
+                "v1/packages/acme.fixture/1.0.0/artifact",
+                None,
+                crate::registry::MAX_REGISTRY_ARTIFACT_BYTES as usize,
+                false,
+            )
+            .unwrap();
+        assert_eq!(downloaded.body, artifact);
+        server.join().unwrap();
     }
 
     fn scratch(label: &str) -> PathBuf {
@@ -1863,6 +3438,396 @@ mod tests {
         let error = install_project(&root, false).unwrap_err();
         assert!(error.to_string().contains("symbolic link"));
         assert!(!root.join("zirk.lock").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn signed_registry_artifact_is_bound_to_identity_lock_key_digest_and_schema() {
+        let root = scratch("https-signature-binding");
+        let package_root = root.join("producer");
+        package(&package_root, "acme.signed", "1.2.3");
+        let artifact_path = root.join("artifact.zpkg");
+        crate::zpkg::create_from_project(&package_root, &artifact_path).unwrap();
+        let artifact_bytes = fs::read(&artifact_path).unwrap();
+        let identity = "https://packages.example.test/zirk";
+        let digest = raw_artifact_digest(&artifact_bytes);
+        let (key_pair, public_key) = fixture_key();
+        let mut envelope = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: identity.into(),
+            package: "acme.signed".into(),
+            version: "1.2.3".into(),
+            artifact_digest: digest,
+            signing_key_id: "release".into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        envelope.signature = base64::engine::general_purpose::STANDARD.encode(
+            key_pair
+                .sign(&envelope.signature_message().unwrap())
+                .as_ref(),
+        );
+        let envelope_bytes = serde_json::to_vec(&envelope).unwrap();
+        let trust = RegistryTrustConfig {
+            schema_version: 1,
+            registries: [(
+                "private".into(),
+                registry::RegistryTrust {
+                    identity: identity.into(),
+                    endpoint: identity.into(),
+                    trusted_keys: vec![registry::TrustedRegistryKey {
+                        key_id: "release".into(),
+                        public_key,
+                        package_prefixes: vec!["acme.".into()],
+                        valid_from_unix: 0,
+                        expires_at_unix: None,
+                        revoked_at_unix: None,
+                    }],
+                },
+            )]
+            .into(),
+        };
+
+        verify_signed_registry_artifact(
+            &artifact_bytes,
+            &envelope_bytes,
+            &trust,
+            identity,
+            "acme.signed",
+            "1.2.3",
+            Some("release"),
+            1,
+        )
+        .expect("valid signed artifact verifies before decoding");
+        assert!(
+            verify_signed_registry_artifact(
+                b"tampered artifact bytes",
+                &envelope_bytes,
+                &trust,
+                identity,
+                "acme.signed",
+                "1.2.3",
+                Some("release"),
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_signed_registry_artifact(
+                &artifact_bytes,
+                &envelope_bytes,
+                &trust,
+                "https://other.example.test/zirk",
+                "acme.signed",
+                "1.2.3",
+                Some("release"),
+                1,
+            )
+            .is_err()
+        );
+        assert!(
+            verify_signed_registry_artifact(
+                &artifact_bytes,
+                &envelope_bytes,
+                &trust,
+                identity,
+                "acme.signed",
+                "1.2.3",
+                Some("rotated-key"),
+                1,
+            )
+            .is_err()
+        );
+        let mut unknown_schema = serde_json::to_value(&envelope).unwrap();
+        unknown_schema["schema_version"] = serde_json::json!(2);
+        let unknown_schema = serde_json::to_vec(&unknown_schema).unwrap();
+        assert!(
+            verify_signed_registry_artifact(
+                &artifact_bytes,
+                &unknown_schema,
+                &trust,
+                identity,
+                "acme.signed",
+                "1.2.3",
+                Some("release"),
+                1,
+            )
+            .is_err()
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn https_credential_sentinel_is_not_persisted_in_verified_cache_or_artifact() {
+        use std::io::{BufRead, BufReader, Write};
+
+        const SECRET: &str = "SENTINEL_CACHE_TOKEN_0E17";
+        struct TestCredentials;
+        impl crate::registry_http::CredentialProvider for TestCredentials {
+            fn bearer_token(
+                &self,
+                _registry_identity: &str,
+            ) -> Result<Option<crate::registry_http::SecretToken>, ProjectError> {
+                crate::registry_http::SecretToken::new(SECRET.into()).map(Some)
+            }
+        }
+
+        fn receive_request(
+            listener: &std::net::TcpListener,
+            expected_path: &str,
+        ) -> (
+            Vec<u8>,
+            tokio_rustls::rustls::StreamOwned<
+                tokio_rustls::rustls::ServerConnection,
+                std::net::TcpStream,
+            >,
+        ) {
+            let (socket, _) = listener.accept().unwrap();
+            let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+            let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+            let config = std::sync::Arc::new(
+                tokio_rustls::rustls::ServerConfig::builder()
+                    .with_no_client_auth()
+                    .with_single_cert(
+                        vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                            certificate.to_vec(),
+                        )],
+                        tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(
+                            private_key.to_vec(),
+                        )
+                        .unwrap(),
+                    )
+                    .unwrap(),
+            );
+            let tls = tokio_rustls::rustls::StreamOwned::new(
+                tokio_rustls::rustls::ServerConnection::new(config).unwrap(),
+                socket,
+            );
+            let mut reader = BufReader::new(tls);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert!(request_line.starts_with(&format!("GET {expected_path} ")));
+            let mut saw_token = false;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" {
+                    break;
+                }
+                if header.to_ascii_lowercase().starts_with("authorization:") {
+                    assert!(header.contains(SECRET));
+                    saw_token = true;
+                }
+            }
+            assert!(saw_token);
+            (request_line.into_bytes(), reader.into_inner())
+        }
+
+        fn respond(
+            stream: &mut tokio_rustls::rustls::StreamOwned<
+                tokio_rustls::rustls::ServerConnection,
+                std::net::TcpStream,
+            >,
+            body: &[u8],
+        ) {
+            write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                body.len()
+            )
+            .unwrap();
+            stream.write_all(body).unwrap();
+            stream.flush().unwrap();
+        }
+
+        let root = scratch("https-credential-cache-sentinel");
+        let package_root = root.join("producer");
+        package(&package_root, "acme.signed", "1.2.3");
+        let artifact_path = root.join("artifact.zpkg");
+        crate::zpkg::create_from_project(&package_root, &artifact_path).unwrap();
+        let artifact_bytes = fs::read(artifact_path).unwrap();
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let endpoint = format!("https://127.0.0.1:{port}/zirk");
+        let identity = crate::registry::normalize_registry_identity(&endpoint).unwrap();
+        let (key_pair, public_key) = fixture_key();
+        let mut signature = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: identity.clone(),
+            package: "acme.signed".into(),
+            version: "1.2.3".into(),
+            artifact_digest: raw_artifact_digest(&artifact_bytes),
+            signing_key_id: "release".into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        signature.signature = base64::engine::general_purpose::STANDARD.encode(
+            key_pair
+                .sign(&signature.signature_message().unwrap())
+                .as_ref(),
+        );
+        let release = registry::RegistryReleaseV1 {
+            schema_version: 1,
+            signature: signature.clone(),
+            artifact_size: artifact_bytes.len() as u64,
+            yanked: true,
+        };
+        let index = registry::RegistryIndexV1 {
+            schema_version: 1,
+            package: "acme.signed".into(),
+            releases: vec![release],
+        };
+        let index_body = serde_json::to_vec(&index).unwrap();
+        let artifact_for_server = artifact_bytes.clone();
+        let server = std::thread::spawn(move || {
+            let (_, mut stale_index_stream) =
+                receive_request(&listener, "/zirk/v1/packages/acme.signed/versions");
+            respond(&mut stale_index_stream, &index_body);
+            let (_, mut index_stream) =
+                receive_request(&listener, "/zirk/v1/packages/acme.signed/versions");
+            respond(&mut index_stream, &index_body);
+            let (_, mut artifact_stream) =
+                receive_request(&listener, "/zirk/v1/packages/acme.signed/1.2.3/artifact");
+            respond(&mut artifact_stream, &artifact_for_server);
+        });
+
+        let trust = registry::RegistryTrust {
+            identity: identity.clone(),
+            endpoint: endpoint.clone(),
+            trusted_keys: vec![registry::TrustedRegistryKey {
+                key_id: "release".into(),
+                public_key,
+                package_prefixes: vec!["acme.".into()],
+                valid_from_unix: 0,
+                expires_at_unix: None,
+                revoked_at_unix: None,
+            }],
+        };
+        let trust_config = RegistryTrustConfig {
+            schema_version: 1,
+            registries: [("private".into(), trust.clone())].into(),
+        };
+        let root_cert = ureq::tls::Certificate::from_der(include_bytes!(
+            "../../zirk-runtime/testdata/tls-loopback-root.der"
+        ))
+        .to_owned();
+        let client = crate::registry_http::RegistryHttpClient::with_root_certs(
+            &endpoint,
+            std::sync::Arc::new(TestCredentials),
+            ureq::tls::RootCerts::new_with_certs(&[root_cert]),
+        )
+        .unwrap();
+        let project_root = root.join("consumer");
+        fs::create_dir_all(&project_root).unwrap();
+        let mut resolver = Resolver {
+            project_root: project_root.clone(),
+            registry_trust: trust_config.clone(),
+            ..Resolver::default()
+        };
+        let dependency = Dependency {
+            name: "acme.signed".into(),
+            constraint: "^1.0".into(),
+            source: DependencySource::Registry("private".into()),
+            revision: None,
+            integrity: None,
+        };
+        let stale_lock = resolver
+            .materialize_https_registry_with_client(
+                &dependency,
+                "private",
+                trust.clone(),
+                1,
+                Some("release".into()),
+                Some(signature.artifact_digest.clone()),
+                Some("1.2.2".into()),
+                &client,
+            )
+            .unwrap_err();
+        assert!(
+            stale_lock.to_string().contains("has no non-yanked version"),
+            "a release outside the lock must fail before artifact download: {stale_lock}"
+        );
+        assert!(
+            !project_root.join(".zirk/packages/acme.signed").exists(),
+            "a stale locked version must not leave a partial cache entry"
+        );
+        let (cache_path, _) = resolver
+            .materialize_https_registry_with_client(
+                &dependency,
+                "private",
+                trust.clone(),
+                1,
+                Some("release".into()),
+                Some(signature.artifact_digest.clone()),
+                Some("1.2.3".into()),
+                &client,
+            )
+            .unwrap();
+        assert!(resolver.warnings.iter().any(|warning| {
+            warning.contains("acme.signed@1.2.3") && warning.contains("is yanked")
+        }));
+        server.join().unwrap();
+        let mut offline_resolver = Resolver {
+            project_root: project_root.clone(),
+            old_lock: [(
+                "acme.signed".into(),
+                LockedPackage {
+                    name: "acme.signed".into(),
+                    version: "1.2.3".into(),
+                    source: "registry".into(),
+                    locator: project::dependency_locator(&DependencySource::Registry(
+                        "private".into(),
+                    )),
+                    revision: None,
+                    registry_identity: Some(identity.clone()),
+                    signing_key_id: Some("release".into()),
+                    hash: signature.artifact_digest.clone(),
+                    package_root: "src/package.zrk".into(),
+                },
+            )]
+            .into(),
+            registries: [("private".into(), endpoint.clone())].into(),
+            registry_trust: trust_config,
+            ..Resolver::default()
+        };
+        offline_resolver
+            .resolve_one(&project_root, &dependency)
+            .unwrap();
+        assert!(offline_resolver.warnings.iter().any(|warning| {
+            warning.contains("could not refresh yank status")
+                && warning.contains("acme.signed@1.2.3")
+        }));
+        assert!(cache_path.is_dir());
+        assert_eq!(
+            fs::read(cache_path.join("artifact.zpkg")).unwrap(),
+            artifact_bytes
+        );
+        assert!(
+            !artifact_bytes
+                .windows(SECRET.len())
+                .any(|window| window == SECRET.as_bytes())
+        );
+        assert!(
+            !serde_json::to_vec(&signature)
+                .unwrap()
+                .windows(SECRET.len())
+                .any(|window| window == SECRET.as_bytes())
+        );
+        let mut files = vec![cache_path.clone()];
+        while let Some(path) = files.pop() {
+            for entry in fs::read_dir(path).unwrap() {
+                let path = entry.unwrap().path();
+                if path.is_dir() {
+                    files.push(path);
+                } else {
+                    let bytes = fs::read(path).unwrap();
+                    assert!(
+                        !bytes
+                            .windows(SECRET.len())
+                            .any(|window| window == SECRET.as_bytes())
+                    );
+                }
+            }
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

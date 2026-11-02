@@ -1,0 +1,34 @@
+fn dec StringLength(minimum: Int32, maximum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_min_length(minimum);
+                builder.require_max_length(maximum);
+            }
+            _ => {}
+        }
+    }
+}
+
+class Label {
+    @StringLength(2, 4)
+    value: String;
+    other: String;
+
+    construct(value: String) {
+        this.value = value;
+        this.other = "ok";
+    }
+}
+
+fn choose(label: Label): Label {
+    return label;
+}
+
+fn update_both(label: Label): Void {
+    label.value, label.other = "x", "ok";
+}
+
+fn update_through_call(label: Label): Void {
+    choose(label).value = "x";
+}

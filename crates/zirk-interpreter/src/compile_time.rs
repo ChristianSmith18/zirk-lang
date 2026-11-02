@@ -75,6 +75,8 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "builder.add_registry_entry"
             | "builder.apply_to_target"
             | "builder.require_nonempty"
+            | "builder.require_min_length"
+            | "builder.require_max_length"
             | "builder.require_at_least"
             | "builder.require_at_most"
             | "wrapper.add"

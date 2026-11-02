@@ -38,8 +38,9 @@ Configure the registry endpoint and trusted public key as described in
 manifest, `public.api`, portable IR, README, LICENSE, and documentation. It
 must contain no secret, ambient path, undeclared generated file, or target
 object presented as portable implementation. Current tested publication
-transports are local-directory and Git registries; hosted HTTPS interoperability
-and package yanking are not implemented or verified.
+transports include local-directory and Git registries, with HTTPS publication
+and yank/unyank client behavior covered by loopback TLS fixtures. Independently
+hosted HTTPS interoperability remains unverified.
 
 Publish a new immutable semantic version; never replace bytes for an existing
 version. Test source behavior plus a consumer fixture that imports only the

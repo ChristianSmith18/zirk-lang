@@ -4,18 +4,22 @@ Decorators inspect declarations and generate or wrap validated syntax during com
 
 > **Current implementation:** inspection works for class, attribute, function,
 > method, and parameter targets. Class augmentation currently supports public
-> fields, compatible contracts, and named static typed descriptors. Function
+> initialized public members, methods copied from checked helpers, compatible
+> contracts, immutable descriptors, and ordered typed registries. Function
 > and concrete-method wrappers support `Before`, `After`, `Around`, and
 > one-shot result replacement. Typed `Catch` handles declared `throws` types
 > and keeps rethrown variants visible. Class decorators can aggregate detached
-> entries into a typed static list. String attributes can require non-empty
-> values; non-variadic Int32 parameters can require minimum or maximum bounds.
+> entries into a typed static list. String attributes support non-empty and
+> minimum/maximum length checks. Parameter validators cover built-in integer,
+> binary-float, and Decimal families on functions, methods, initializers, and
+> lambdas.
 > Explicit generated
 > applications run in bounded later rounds, and project builds cache validated
 > expansion events. Diagnostics carry origins through CLI, LSP, and browser
 > responses. `Around` retains generic constraints/defaults and forwards
 > variadic arguments with explicit spread. Repeatable wrappers bind supported
-> typed scalar values into one runtime layer per application.
+> bounded immutable scalar, list, map, and typed-record values into one runtime
+> layer per application. Runtime captures, handles, and effects fail closed.
 > forwarding `Around` layers that call `next` once with the complete signature
 > are inlined to direct expression calls, removing callable captures from
 > each invocation; dynamic bodies retain the general callable path. Native/browser
@@ -26,9 +30,7 @@ Decorators inspect declarations and generate or wrap validated syntax during com
 > publication and resolution work with local-directory and Git registries,
 > with trust-bound locks/caches and verification before `.zpkg` decoding.
 > Imported generated-API diagnostics can point back to package decorator
-> origins. Browser package imports, hosted HTTPS registry interoperability,
-> yanking, and builder/validator forms outside the documented subset remain
-> unsupported or unverified.
+> origins. Browser requests accept caller-supplied signed `.zpkg` graphs and support generated members, generic functions/methods, and transitive generic calls. Non-generic IR linking, generic constructors, and generic contract methods remain excluded. Local TLS fixtures cover HTTPS publication and yank/unyank; interoperability with an independently hosted registry remains unverified.
 
 ```zirk
 @Authorized(Role.Admin)

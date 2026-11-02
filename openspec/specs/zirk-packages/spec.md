@@ -147,3 +147,24 @@ contain source modules that are loaded once each according to module rules.
 #### Scenario: Direct package cycle
 - **WHEN** package `a` depends on `b` and package `b` depends on `a`
 - **THEN** resolution rejects the graph and identifies `a -> b -> a`
+
+
+### Requirement: Signed HTTPS registry lifecycle is bounded and immutable
+
+The native package manager SHALL support HTTPS v1 registry resolution, signed immutable publication, and yank/unyank metadata. Registry identity, package, version, artifact digest, and signing-key identity SHALL be verified against configured trust and lock data before `.zpkg` decoding. HTTPS redirects, credentials, body sizes, retries, and deadlines SHALL follow the v1 protocol contract. Staged publication SHALL remain unresolvable until a verified commit; retries SHALL use the same idempotency key and bytes. Yanking SHALL change registry metadata only, exclude a version from new resolution, and preserve an already verified lock with a warning.
+
+#### Scenario: Resolve a signed HTTPS artifact
+- **WHEN** a locked package is downloaded from its configured HTTPS registry
+- **THEN** identity, version, digest, key, signature, and schema are verified before decoding or cache commit
+
+#### Scenario: Publish with interrupted staging
+- **WHEN** an artifact upload fails before commit
+- **THEN** the incomplete version remains unavailable to resolution and the exact idempotent retry may commit the same bytes
+
+#### Scenario: Yank a release
+- **WHEN** an authorized publisher yanks an immutable release
+- **THEN** new resolution excludes it while a matching verified lock remains reproducible with a warning
+
+#### Scenario: State interoperability boundary
+- **WHEN** only the repository's test-owned HTTPS fixture has been exercised
+- **THEN** documentation identifies hosted interoperability as unverified and does not infer it from fixture success

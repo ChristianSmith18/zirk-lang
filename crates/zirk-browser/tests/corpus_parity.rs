@@ -176,6 +176,7 @@ fn native_corpus_runs_in_the_browser_or_is_explicitly_excluded() {
         let response = zirk_browser::run(Request {
             api_version: zirk_browser::API_VERSION,
             trace: None,
+            package_graph: None,
             source,
             virtual_name: format!("corpus/{name}.zrk"),
             limits: None,
@@ -232,6 +233,7 @@ fn structural_open_template_generic_contract_demo_runs_in_browser() {
     let response = zirk_browser::run(Request {
         api_version: zirk_browser::API_VERSION,
         trace: None,
+        package_graph: None,
         source: include_str!("../../../demo/42-uniones-estructurales-y-plantillas-abiertas.zrk")
             .to_owned(),
         virtual_name: "demo/42-uniones-estructurales-y-plantillas-abiertas.zrk".into(),

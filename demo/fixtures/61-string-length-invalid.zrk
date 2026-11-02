@@ -1,0 +1,32 @@
+import { stdout } from std.io;
+
+fn dec StringLength(minimum: Int32, maximum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_min_length(minimum);
+                builder.require_max_length(maximum);
+            }
+            _ => {}
+        }
+    }
+}
+
+class Label {
+    @StringLength(2, 4)
+    value: String;
+
+    construct(value: String) {
+        this.value = value;
+    }
+}
+
+fn main(): Void {
+    try {
+        _ = Label("x");
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

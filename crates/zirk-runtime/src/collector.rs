@@ -57,6 +57,18 @@ use std::sync::{Mutex, OnceLock};
 #[path = "gc_mutex.rs"]
 pub(crate) mod gc_mutex;
 
+/// Total collector-managed objects registered since runtime initialization.
+/// This excludes Rust allocator activity and static IR allocation sites.
+static REGISTERED_OBJECTS: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn reset_registered_object_count() {
+    REGISTERED_OBJECTS.store(0, Ordering::Relaxed);
+}
+
+pub(crate) fn registered_object_count() -> u64 {
+    REGISTERED_OBJECTS.load(Ordering::Relaxed)
+}
+
 /// Allocation membership is indexed only by allocator-issued addresses. A
 /// compact integer mixer avoids paying the default randomized byte hasher on
 /// every collector edge while HashSet still performs exact key equality.
@@ -1311,6 +1323,7 @@ pub(crate) unsafe fn register(object: *mut c_void, size: usize) {
         heap.live_bytes += size;
         heap.allocations.insert(object as usize);
     });
+    REGISTERED_OBJECTS.fetch_add(1, Ordering::Relaxed);
 }
 
 /// The alignment every collector allocation actually uses: always exactly

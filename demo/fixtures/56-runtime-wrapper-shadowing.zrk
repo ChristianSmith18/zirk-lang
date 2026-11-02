@@ -7,9 +7,9 @@ repeatable fn dec Layer(label: String = "default") {
                 match target.wrap {
                     Around(next) => {
                         {
-                            inmut value: Int32 = 99;
+                            inmut inner_value: Int32 = 99;
                             stdout.println(label);
-                            return next(value);
+                            return next(inner_value);
                         }
                     }
                     _ => {}
