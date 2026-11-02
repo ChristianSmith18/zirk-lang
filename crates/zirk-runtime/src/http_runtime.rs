@@ -9006,7 +9006,7 @@ mod tests {
                 let connection =
                     hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
                         .serve_connection(TokioIo::new(stream.into_inner()), service);
-                let _ = block_on_current(connection);
+                let _ = block_on_current(crate::network_future::spawn_on_reactor(connection));
                 1
             });
 

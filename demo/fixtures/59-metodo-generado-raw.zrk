@@ -1,0 +1,13 @@
+fn dec AddIdentityMethod() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_method("identity");
+            }
+            _ => {}
+        }
+    }
+}
+
+@AddIdentityMethod
+class Factory {}

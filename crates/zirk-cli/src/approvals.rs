@@ -1410,6 +1410,8 @@ mod tests {
                 source: "local".into(),
                 locator: locator.into(),
                 revision: None,
+                registry_identity: None,
+                signing_key_id: None,
                 hash: format!("sha256:{hash}"),
                 package_root: "src/package.zrk".into(),
             };

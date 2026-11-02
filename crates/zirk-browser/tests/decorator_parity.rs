@@ -76,6 +76,23 @@ fn browser_output(response: &Response, destination: &str) -> String {
         .collect()
 }
 
+fn source_offset(source: &str, line: u32, column: u32) -> u32 {
+    let line_start = source
+        .split_inclusive('\n')
+        .take(line.saturating_sub(1) as usize)
+        .map(str::len)
+        .sum::<usize>();
+    let line_text = source[line_start..]
+        .split_once('\n')
+        .map_or(&source[line_start..], |(line, _)| line);
+    (line_start
+        + line_text
+            .chars()
+            .take(column.saturating_sub(1) as usize)
+            .map(char::len_utf8)
+            .sum::<usize>()) as u32
+}
+
 #[test]
 fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form() {
     // The first five demos exercise class, attribute, function, method, and
@@ -97,8 +114,32 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
         ),
         ("demo/54-decorador-parametro.zrk", "3\n"),
         (
+            "demo/fixtures/54-parametro-rango.zrk",
+            "3\n@Range requires `value` to be at most 5\n@Range requires `value` to be at least 2\n",
+        ),
+        (
+            "demo/fixtures/59-parametro-lambda-validation.zrk",
+            "function: 3\nfunction: @Minimum requires `value` to be at least 3\ninitializer: 3\ninitializer: @Minimum requires `value` to be at least 3\nmethod: 3\nmethod: @Minimum requires `value` to be at least 3\nlambda: 3\nlambda: @Minimum requires `value` to be at least 3\n",
+        ),
+        (
             "demo/55-decoradores-framework-repetibles.zrk",
             "Auth@before before\nMetrics@after after\n",
+        ),
+        (
+            "demo/56-decoradores-repetibles-runtime.zrk",
+            "local\nouter\nlocal\nbody\n",
+        ),
+        (
+            "demo/57-decorador-around-generico-variadico.zrk",
+            "generic\nab\nmethod\nmethod:method-default\nnamed:right\nleft:default\nnamed:right\nsuffix!\nsuffix?\nempty\none\none\nempty\nmethod-one\nabc\n",
+        ),
+        (
+            "demo/58-decoradores-repetibles-todas-las-capas.zrk",
+            "before outer\nbefore inner\nbody\nafter inner\nafter outer\nok\nbefore outer\nbefore inner\nbody\ncatch inner\ncatch outer\nescaped failure\n",
+        ),
+        (
+            "demo/59-decoradores-generacion-completa.zrk",
+            "generated field: 0\ngenerated method: ready\ngenerated contract: Ada\ngenerated descriptor: GET /users\n",
         ),
         (
             "demo/fixtures/53-wrapper-throws.zrk",
@@ -171,5 +212,106 @@ fn native_and_browser_generated_code_errors_keep_the_same_primary_location_and_o
             .related
             .iter()
             .any(|origin| { origin.message.contains("@StringAttribute") })
+    );
+}
+
+#[test]
+fn browser_preserves_inspection_only_methods_and_rejects_unsupported_targets() {
+    // Abstract signatures are inspectable, but do not become executable
+    // wrappers because they have no body.
+    assert_frontend_parity("demo/fixtures/59-method-abstract-inspection.zrk");
+
+    let relative_path = "demo/fixtures/59-unsupported-decorator-target.zrk";
+    let source = std::fs::read_to_string(root().join(relative_path)).expect("read fixture");
+    let (_browser_frontend, browser_diagnostics) =
+        zirk_browser::check_source(&source, relative_path);
+    let mut native_diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    let native_frontend =
+        zirk_cli::frontend::run_frontend(&root().join(relative_path), &mut native_diagnostics);
+    assert!(native_frontend.is_none());
+
+    let browser_errors = browser_diagnostics
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect::<Vec<_>>();
+    let native_errors = native_diagnostics
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect::<Vec<_>>();
+
+    assert_eq!(browser_errors, native_errors);
+    assert_eq!(
+        browser_errors.len(),
+        2,
+        "both unsupported applications diagnose"
+    );
+    assert!(browser_errors.iter().all(|(code, _)| *code == "E0320"));
+    assert!(browser_errors[0].1.contains("unsupported declaration"));
+    assert!(browser_errors[1].1.contains("unsupported declaration"));
+}
+
+#[test]
+fn browser_generated_member_diagnostic_preserves_origin_span() {
+    let relative_path = "demo/fixtures/59-metodo-generado-colision.zrk";
+    let source = std::fs::read_to_string(root().join(relative_path)).expect("read fixture");
+    let browser = zirk_browser::check(Request {
+        api_version: zirk_browser::API_VERSION,
+        source: source.clone(),
+        virtual_name: relative_path.into(),
+        limits: None,
+        trace: None,
+    });
+    let browser_diagnostic = browser
+        .diagnostics
+        .iter()
+        .find(|diagnostic| diagnostic.code == "E0497")
+        .expect("browser reports the generated collision");
+    assert!(browser_diagnostic.message.contains("method `existing`"));
+    assert!(browser_diagnostic.message.contains("class `Factory`"));
+    let browser_origin = browser_diagnostic
+        .related
+        .iter()
+        .find(|origin| origin.message.contains("@AddIdentityMethod"))
+        .expect("browser includes decorator application provenance");
+
+    let mut native_diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    assert!(
+        zirk_cli::frontend::run_frontend(&root().join(relative_path), &mut native_diagnostics)
+            .is_none()
+    );
+    let native = native_diagnostics
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code == zirk_diagnostics::Code::new("E0497"))
+        .expect("native reports the generated collision");
+    let primary = native.location.as_ref().expect("native primary location");
+    let origin = native
+        .related
+        .iter()
+        .find(|origin| origin.message.contains("@AddIdentityMethod"))
+        .expect("native includes decorator application provenance");
+    assert_eq!(browser_diagnostic.message, native.message);
+    assert_eq!(
+        browser_diagnostic.start,
+        Some(source_offset(&source, primary.line, primary.column))
+    );
+    assert_eq!(
+        browser_origin.start,
+        source_offset(&source, origin.location.line, origin.location.column)
+    );
+    assert!(
+        browser_origin
+            .file
+            .ends_with("59-metodo-generado-colision.zrk")
+    );
+    assert!(
+        origin
+            .location
+            .file
+            .ends_with("59-metodo-generado-colision.zrk")
     );
 }

@@ -16,6 +16,12 @@ pub struct PortableSourceRange {
     pub file: String,
     pub start: u32,
     pub end: u32,
+    /// One-based source coordinates are retained so source-free consumers can
+    /// display an origin without having the package source text.
+    #[serde(default)]
+    pub start_line: u32,
+    #[serde(default)]
+    pub start_column: u32,
 }
 
 const MAGIC: &[u8; 4] = b"ZPKG";
@@ -66,6 +72,24 @@ pub struct PortableApi {
     pub module_imports: Vec<PortableModuleImport>,
     pub module_reexports: Vec<PortableModuleReexport>,
     pub declarations: Vec<TypedApiDeclaration>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ApiShimOriginRange {
+    source_file: String,
+    start: u32,
+    end: u32,
+    declaration: String,
+    origin_ids: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct ImportedDecoratorDiagnosticOrigin {
+    generated_file: String,
+    generated_start_line: u32,
+    generated_end_line: u32,
+    message: String,
+    location: zirk_diagnostics::Location,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -719,6 +743,12 @@ fn typed_api_fingerprint(
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
+#[doc(hidden)]
+pub fn refresh_typed_api_fingerprint(api: &mut PortableApi) -> Result<(), ProjectError> {
+    api.fingerprint = typed_api_fingerprint(&api.module_reexports, &api.declarations)?;
+    Ok(())
+}
+
 #[cfg(feature = "backend")]
 fn portable_function_abi_fingerprint(function: &zirk_ir::Function) -> Result<String, ProjectError> {
     let parameters = function
@@ -1001,16 +1031,29 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
             decorator_name: origin.decorator_name.clone(),
             decorator_declaration: remap_local_range(
                 origin.decorator_declaration.clone(),
+                &frontend.sources,
                 &manifest.name,
             ),
-            application: remap_local_range(origin.application.clone(), &manifest.name),
+            application: remap_local_range(
+                origin.application.clone(),
+                &frontend.sources,
+                &manifest.name,
+            ),
             target_identity: origin.target_identity.clone(),
             target_kind: origin.target_kind.clone(),
             target_name: origin.target_name.clone(),
             phase: origin.phase.clone(),
             operation: origin.operation.clone(),
-            generated_range: remap_local_range(origin.generated_range.clone(), &manifest.name),
-            original_range: remap_local_range(origin.original_range.clone(), &manifest.name),
+            generated_range: remap_local_range(
+                origin.generated_range.clone(),
+                &frontend.sources,
+                &manifest.name,
+            ),
+            original_range: remap_local_range(
+                origin.original_range.clone(),
+                &frontend.sources,
+                &manifest.name,
+            ),
             expansion_round: origin.expansion_round,
             parent: origin.parent.clone(),
         })
@@ -2448,12 +2491,37 @@ fn is_sha256(value: &str) -> bool {
 #[cfg(feature = "backend")]
 fn remap_local_range(
     range: zirk_decorators::PortableSourceRange,
+    sources: &zirk_diagnostics::SourceMap,
     package: &str,
 ) -> PortableSourceRange {
+    let mut start_line = 0;
+    let mut start_column = 0;
+    for (file_id, source) in sources.files() {
+        let Some(identity) = source.identity() else {
+            continue;
+        };
+        if identity.package != package
+            && !(identity.package == "local" && range.file.starts_with("local/"))
+        {
+            continue;
+        }
+        let Ok(relative) = Path::new(source.name()).strip_prefix(&identity.package_root) else {
+            continue;
+        };
+        let relative = relative.to_string_lossy().replace('\\', "/");
+        let expected = format!("{package}/{relative}");
+        let local_relative = range.file.strip_prefix("local/");
+        if range.file == expected || local_relative == Some(relative.as_str()) {
+            (start_line, start_column) = sources.file(file_id).line_column(range.start);
+            break;
+        }
+    }
     let mut range = PortableSourceRange {
         file: range.file,
         start: range.start,
         end: range.end,
+        start_line,
+        start_column,
     };
     if let Some(path) = range.file.strip_prefix("local/") {
         range.file = format!("{package}/{path}");
@@ -3470,6 +3538,8 @@ fn portable_range(
         file,
         start: span.start,
         end: span.end,
+        start_line: source.line_column(span.start).0,
+        start_column: source.line_column(span.start).1,
     }
 }
 
@@ -3524,6 +3594,15 @@ pub fn materialize_api_package(
     let source_map: PortableSourceMap =
         serde_json::from_slice(&artifact.entries["source-map.json"])
             .map_err(|error| ProjectError(format!("invalid `.zpkg` source map: {error}")))?;
+    let provenance = artifact
+        .entries
+        .get("provenance.json")
+        .ok_or_else(|| ProjectError("`.zpkg` is missing decorator provenance".into()))?;
+    let provenance_value: PortableProvenance = serde_json::from_slice(provenance)
+        .map_err(|error| ProjectError(format!("invalid `.zpkg` provenance: {error}")))?;
+    if provenance_value.schema_version != 1 {
+        return Err(ProjectError("unsupported `.zpkg` provenance schema".into()));
+    }
     let shims = generate_api_shims(&api, &source_map)?;
     for (relative, contents) in shims {
         write_cache_file(destination, &relative, contents.as_bytes())?;
@@ -3538,6 +3617,12 @@ pub fn materialize_api_package(
         ".zirk/public.api.json",
         &artifact.entries["public.api.json"],
     )?;
+    write_cache_file(
+        destination,
+        ".zirk/source-map.json",
+        &artifact.entries["source-map.json"],
+    )?;
+    write_cache_file(destination, ".zirk/provenance.json", provenance)?;
     Ok(())
 }
 
@@ -3571,6 +3656,18 @@ pub fn verify_materialized_api_package(
     let source_map: PortableSourceMap =
         serde_json::from_slice(&artifact.entries["source-map.json"])
             .map_err(|error| ProjectError(format!("invalid `.zpkg` source map: {error}")))?;
+    for entry in ["source-map.json", "provenance.json"] {
+        let expected = artifact
+            .entries
+            .get(entry)
+            .ok_or_else(|| ProjectError(format!("`.zpkg` is missing `{entry}`")))?;
+        let relative = format!(".zirk/{entry}");
+        if std::fs::read(destination.join(&relative)).ok().as_deref() != Some(expected.as_slice()) {
+            return Err(ProjectError(format!(
+                "materialized package metadata `{relative}` differs from the verified artifact"
+            )));
+        }
+    }
     let expected_shims = generate_api_shims(&api, &source_map)?;
     let mut actual = std::collections::BTreeSet::new();
     for (relative, contents) in &expected_shims {
@@ -3651,6 +3748,13 @@ fn generate_api_shims(
     api: &PortableApi,
     source_map: &PortableSourceMap,
 ) -> Result<BTreeMap<String, String>, ProjectError> {
+    generate_api_shims_with_origins(api, source_map).map(|(modules, _)| modules)
+}
+
+fn generate_api_shims_with_origins(
+    api: &PortableApi,
+    source_map: &PortableSourceMap,
+) -> Result<(BTreeMap<String, String>, Vec<ApiShimOriginRange>), ProjectError> {
     let mut modules = source_map
         .files
         .iter()
@@ -3698,6 +3802,7 @@ fn generate_api_shims(
         })
         .collect::<Result<BTreeMap<_, _>, ProjectError>>()?;
 
+    let mut origin_ranges = Vec::new();
     for declaration in &api.declarations {
         let relative = package_relative_api_path(&declaration.source.file, &api.package)?;
         let module = modules.get_mut(&relative).ok_or_else(|| {
@@ -3719,9 +3824,179 @@ fn generate_api_shims(
         for name in path.iter().rev() {
             declaration_text = format!("share mod {name} {{\n{declaration_text}}}\n");
         }
+        let start = module.len() as u32;
         module.push_str(&declaration_text);
+        let end = module.len() as u32;
+        let mut origin_ids = declaration.generated_by.clone();
+        origin_ids.extend(
+            declaration
+                .members
+                .iter()
+                .flat_map(|member| member.generated_by.iter().cloned()),
+        );
+        origin_ids.sort();
+        origin_ids.dedup();
+        if !origin_ids.is_empty() {
+            origin_ranges.push(ApiShimOriginRange {
+                source_file: relative,
+                start,
+                end,
+                declaration: format!("{} `{}`", declaration.kind, declaration.name),
+                origin_ids,
+            });
+        }
     }
-    Ok(modules)
+    Ok((modules, origin_ranges))
+}
+
+pub(crate) fn attach_imported_decorator_origins(
+    module_roots: &crate::modules::ModuleRoots,
+    sources: &zirk_diagnostics::SourceMap,
+    sink: &mut zirk_diagnostics::DiagnosticSink,
+) -> Result<(), ProjectError> {
+    let mut mappings = Vec::new();
+    let mut packages = module_roots.packages.iter().collect::<Vec<_>>();
+    packages.sort_by(|left, right| left.0.cmp(right.0));
+    for (package, package_root) in packages {
+        let package_base = package_root.parent().unwrap_or(package_root);
+        let metadata_root = package_base.join(".zirk");
+        let api_path = metadata_root.join("public.api.json");
+        if !api_path.is_file() {
+            continue;
+        }
+        let read_metadata = |name: &str| -> Result<Vec<u8>, ProjectError> {
+            std::fs::read(metadata_root.join(name)).map_err(|error| {
+                ProjectError(format!(
+                    "could not read imported package metadata `{}`: {error}",
+                    metadata_root.join(name).display()
+                ))
+            })
+        };
+        let api: PortableApi = serde_json::from_slice(&read_metadata("public.api.json")?)
+            .map_err(|error| ProjectError(format!("invalid imported package API: {error}")))?;
+        let provenance: PortableProvenance =
+            serde_json::from_slice(&read_metadata("provenance.json")?).map_err(|error| {
+                ProjectError(format!("invalid imported package provenance: {error}"))
+            })?;
+        let source_map: PortableSourceMap =
+            serde_json::from_slice(&read_metadata("source-map.json")?).map_err(|error| {
+                ProjectError(format!("invalid imported package source map: {error}"))
+            })?;
+        if api.package != *package
+            || provenance.schema_version != 1
+            || source_map.schema_version != 1
+        {
+            return Err(ProjectError(format!(
+                "imported package `{package}` metadata identity or schema is invalid"
+            )));
+        }
+        validate_provenance(&provenance.origins)?;
+        let origin_by_id = provenance
+            .origins
+            .iter()
+            .map(|origin| (origin.id.as_str(), origin))
+            .collect::<std::collections::BTreeMap<_, _>>();
+        let manifest = crate::project::read_manifest(&package_base.join(".zkinit"))?;
+        if manifest.name != *package || manifest.version != api.version {
+            return Err(ProjectError(format!(
+                "imported package `{package}` manifest does not match its API metadata"
+            )));
+        }
+        let (_, shim_ranges) = generate_api_shims_with_origins(&api, &source_map)?;
+        for range in shim_ranges {
+            let shim_path = package_base.join(&range.source_file);
+            let shim_path = std::fs::canonicalize(&shim_path).unwrap_or(shim_path);
+            let Some((file_id, source)) = sources.files().find(|(_, source)| {
+                std::fs::canonicalize(source.name())
+                    .map(|path| path == shim_path)
+                    .unwrap_or_else(|_| Path::new(source.name()) == shim_path)
+            }) else {
+                continue;
+            };
+            let (generated_start_line, _) = source.line_column(range.start);
+            let (generated_end_line, _) = source.line_column(range.end);
+            let mut pending = range.origin_ids.clone();
+            let mut visited = std::collections::BTreeSet::new();
+            while let Some(origin_id) = pending.pop() {
+                if !visited.insert(origin_id.clone()) {
+                    continue;
+                }
+                let Some(origin) = origin_by_id.get(origin_id.as_str()).copied() else {
+                    return Err(ProjectError(format!(
+                        "imported package `{package}` API references missing provenance `{origin_id}`"
+                    )));
+                };
+                if let Some(parent) = &origin.parent {
+                    pending.push(parent.clone());
+                }
+                let source_file = origin
+                    .application
+                    .file
+                    .strip_prefix(&format!("{package}/"))
+                    .unwrap_or(&origin.application.file);
+                let logical_uri = format!(
+                    "zirk-package://{}/{}/{}",
+                    package,
+                    manifest.version,
+                    source_file.trim_start_matches('/')
+                );
+                let (line, column) =
+                    if origin.application.start_line > 0 && origin.application.start_column > 0 {
+                        (
+                            origin.application.start_line,
+                            origin.application.start_column,
+                        )
+                    } else {
+                        (1, origin.application.start.saturating_add(1))
+                    };
+                let mut message = format!(
+                    "{} is generated by `@{}` on {} `{}` in package `{}`",
+                    range.declaration,
+                    origin.decorator_name,
+                    origin.target_kind,
+                    origin.target_name,
+                    package
+                );
+                if origin.application.start_line == 0 {
+                    message.push_str(&format!(
+                        " at byte offset {} (line data is unavailable in this artifact)",
+                        origin.application.start
+                    ));
+                }
+                mappings.push(ImportedDecoratorDiagnosticOrigin {
+                    generated_file: source.name().to_owned(),
+                    generated_start_line,
+                    generated_end_line,
+                    message,
+                    location: zirk_diagnostics::Location::new(logical_uri, line, column),
+                });
+            }
+            let _ = file_id;
+        }
+    }
+
+    sink.update_diagnostics(|diagnostic| {
+        let Some(location) = diagnostic.location.as_ref() else {
+            return;
+        };
+        for mapping in &mappings {
+            if location.file == mapping.generated_file
+                && (mapping.generated_start_line..=mapping.generated_end_line)
+                    .contains(&location.line)
+                && !diagnostic
+                    .related
+                    .iter()
+                    .any(|related| related.location == mapping.location)
+            {
+                diagnostic.related.push(zirk_diagnostics::RelatedLocation {
+                    message: mapping.message.clone(),
+                    location: mapping.location.clone(),
+                    snippet: None,
+                });
+            }
+        }
+    });
+    Ok(())
 }
 
 fn reexport_target_file(reexport: &PortableModuleReexport) -> Option<String> {
@@ -4286,6 +4561,8 @@ mod tests {
             file: "acme.demo/src/main.zrk".into(),
             start: 0,
             end: 1,
+            start_line: 1,
+            start_column: 1,
         };
         let origin = |id: String, parent: String| PortableDecoratorOrigin {
             id,

@@ -8,12 +8,23 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
+use base64::Engine as _;
 use sha2::{Digest, Sha256};
 
 use crate::project::{
     self, Dependency, DependencySource, LockedPackage, Lockfile, ProjectError, ProjectKind,
     ProjectManifest,
 };
+use crate::registry::{self, RegistryTrustConfig};
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedPackage {
+    pub package: String,
+    pub version: String,
+    pub artifact_digest: String,
+    pub signing_key_id: String,
+    pub registry_identity: String,
+}
 
 #[derive(Default)]
 struct Resolver {
@@ -22,6 +33,8 @@ struct Resolver {
     new_lock: BTreeMap<String, LockedPackage>,
     visited: BTreeSet<String>,
     registries: BTreeMap<String, String>,
+    registry_trust: RegistryTrustConfig,
+    registry_bindings: BTreeMap<String, (String, String, Option<String>)>,
     update: bool,
 }
 
@@ -59,6 +72,8 @@ pub fn install_project(root: &Path, update: bool) -> Result<Lockfile, ProjectErr
         new_lock: BTreeMap::new(),
         visited: BTreeSet::new(),
         registries: read_registry_config()?,
+        registry_trust: read_registry_trust()?,
+        registry_bindings: BTreeMap::new(),
         update,
     };
 
@@ -71,6 +86,543 @@ pub fn install_project(root: &Path, update: bool) -> Result<Lockfile, ProjectErr
         atomic_write(&lock_path, encoded.as_bytes())?;
     }
     Ok(lock)
+}
+
+#[cfg(feature = "backend")]
+pub fn publish_current_project(
+    registry_name: &str,
+    signing_key_id: &str,
+    credential_path: &Path,
+) -> Result<PublishedPackage, ProjectError> {
+    let manifest_path = project::discover(Path::new("."))
+        .ok_or_else(|| ProjectError("could not find a `.zkinit` package project".into()))?;
+    let root = manifest_path.parent().unwrap_or(Path::new("."));
+    publish_project(root, registry_name, signing_key_id, credential_path)
+}
+
+#[cfg(feature = "backend")]
+pub fn publish_project(
+    root: &Path,
+    registry_name: &str,
+    signing_key_id: &str,
+    credential_path: &Path,
+) -> Result<PublishedPackage, ProjectError> {
+    let root = root.canonicalize().map_err(|error| {
+        ProjectError(format!(
+            "could not resolve package project `{}`: {error}",
+            root.display()
+        ))
+    })?;
+    let manifest = project::read_manifest(&root.join(".zkinit"))?;
+    if manifest.kind != ProjectKind::Package {
+        return Err(ProjectError(
+            "`zirk publish` requires a package project (`type: package`)".into(),
+        ));
+    }
+    let configured = read_registry_config()?;
+    let endpoint = configured
+        .get(registry_name)
+        .ok_or_else(|| ProjectError(format!("registry `{registry_name}` is not configured")))?;
+    let trust_config = read_registry_trust()?;
+    trust_config.validate()?;
+    let trust = trust_config.registry(registry_name).ok_or_else(|| {
+        ProjectError(format!(
+            "registry `{registry_name}` has no trust policy; configure `registry-trust.json`"
+        ))
+    })?;
+    let registry_identity = registry::normalize_registry_identity(endpoint)?;
+    if trust.identity != registry_identity {
+        return Err(ProjectError(format!(
+            "registry `{registry_name}` endpoint does not match its trusted identity"
+        )));
+    }
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    let trusted_key =
+        trust_config.trusted_key(&registry_identity, signing_key_id, &manifest.name, now_unix)?;
+
+    let temporary = unique_publish_directory()?;
+    let result = (|| {
+        let artifact_path = temporary.join("package.zpkg");
+        let artifact = crate::zpkg::create_from_project(&root, &artifact_path)?;
+        if artifact.index.package != manifest.name || artifact.index.version != manifest.version {
+            return Err(ProjectError(
+                "created `.zpkg` identity differs from the package manifest".into(),
+            ));
+        }
+        crate::zpkg::verify_payload(&artifact)?;
+        let artifact_bytes = fs::read(&artifact_path)
+            .map_err(|error| ProjectError(format!("could not read built `.zpkg`: {error}")))?;
+        let artifact_digest = raw_artifact_digest(&artifact_bytes);
+        let envelope = registry::FileSigningCredential::new(credential_path).sign(
+            &registry_identity,
+            &manifest.name,
+            &manifest.version,
+            &artifact_digest,
+            signing_key_id,
+        )?;
+        let public_key = base64::engine::general_purpose::STANDARD
+            .decode(&trusted_key.public_key)
+            .map_err(|_| ProjectError("trusted registry public key is malformed".into()))?;
+        envelope.verify_signature(&public_key)?;
+        let envelope_bytes = serde_json::to_vec(&envelope).map_err(|error| {
+            ProjectError(format!("could not encode signature envelope: {error}"))
+        })?;
+        let relative = registry_package_relative_path(&manifest.name, &manifest.version)?;
+        publish_registry_record(
+            endpoint,
+            &registry_identity,
+            &trust_config,
+            now_unix,
+            &relative,
+            &artifact_bytes,
+            &envelope_bytes,
+            &artifact_digest,
+            &manifest.name,
+            &manifest.version,
+            &temporary,
+        )?;
+        Ok(PublishedPackage {
+            package: manifest.name.clone(),
+            version: manifest.version.clone(),
+            artifact_digest,
+            signing_key_id: signing_key_id.to_owned(),
+            registry_identity: registry_identity.clone(),
+        })
+    })();
+    let _ = fs::remove_dir_all(&temporary);
+    result
+}
+
+fn unique_publish_directory() -> Result<PathBuf, ProjectError> {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let path = std::env::temp_dir().join(format!("zirk-publish-{}-{nonce}", std::process::id()));
+    fs::create_dir(&path).map_err(|error| {
+        ProjectError(format!("could not create publication workspace: {error}"))
+    })?;
+    Ok(path)
+}
+
+fn registry_package_relative_path(package: &str, version: &str) -> Result<PathBuf, ProjectError> {
+    let version = semver::Version::parse(version)
+        .map_err(|error| ProjectError(format!("invalid package version `{version}`: {error}")))?;
+    let mut relative = registry_package_base_relative_path(package)?;
+    relative.push(version.to_string());
+    Ok(relative)
+}
+
+fn registry_package_base_relative_path(package: &str) -> Result<PathBuf, ProjectError> {
+    let mut relative = PathBuf::from("packages");
+    for component in package.split('.') {
+        if component.is_empty()
+            || !component
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+        {
+            return Err(ProjectError(format!(
+                "package name `{package}` is not safe for registry storage"
+            )));
+        }
+        relative.push(component);
+    }
+    Ok(relative)
+}
+
+// Keep the trust and immutable-version binding inputs separate and visible at
+// this security boundary rather than hiding them in an opaque context object.
+#[allow(clippy::too_many_arguments)]
+fn publish_registry_record(
+    endpoint: &str,
+    registry_identity: &str,
+    trust_config: &RegistryTrustConfig,
+    now_unix: u64,
+    relative: &Path,
+    artifact_bytes: &[u8],
+    envelope_bytes: &[u8],
+    artifact_digest: &str,
+    package: &str,
+    version: &str,
+    temporary: &Path,
+) -> Result<(), ProjectError> {
+    if let Some(root) = local_registry_path(endpoint)
+        && !is_git_repository(&root)
+    {
+        return publish_local_record(
+            &root,
+            relative,
+            artifact_bytes,
+            envelope_bytes,
+            artifact_digest,
+            registry_identity,
+            trust_config,
+            now_unix,
+            package,
+            version,
+        );
+    }
+
+    let checkout = temporary.join("registry");
+    clone_registry_for_publication(endpoint, &checkout)?;
+    let final_path = checkout.join(relative);
+    match fs::symlink_metadata(&final_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(ProjectError(
+                "registry version path is not a regular directory".into(),
+            ));
+        }
+        Ok(_) => {
+            return verify_idempotent_publication(
+                &final_path,
+                artifact_digest,
+                registry_identity,
+                trust_config,
+                now_unix,
+                package,
+                version,
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(ProjectError(
+                "could not inspect registry version path".into(),
+            ));
+        }
+    }
+    let stage = checkout.join(".staging").join(format!(
+        "{}-{}-{}",
+        std::process::id(),
+        package.replace('.', "_"),
+        version
+    ));
+    write_registry_stage(&stage, artifact_bytes, envelope_bytes)?;
+    if let Some(parent) = final_path.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            ProjectError(format!("could not create registry namespace: {error}"))
+        })?;
+    }
+    fs::rename(&stage, &final_path).map_err(|_| {
+        ProjectError("registry version already exists or staged finalization failed".into())
+    })?;
+    let relative = relative.to_string_lossy().replace('\\', "/");
+    run_git_publish(&checkout, &relative)?;
+    Ok(())
+}
+
+fn local_registry_path(endpoint: &str) -> Option<PathBuf> {
+    if Path::new(endpoint).is_absolute() {
+        return Some(PathBuf::from(endpoint));
+    }
+    let url = url::Url::parse(endpoint).ok()?;
+    (url.scheme() == "file")
+        .then(|| url.to_file_path().ok())
+        .flatten()
+}
+
+fn is_git_repository(path: &Path) -> bool {
+    Command::new("git")
+        .arg("-C")
+        .arg(path)
+        .args(["rev-parse", "--is-bare-repository"])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .status()
+        .is_ok_and(|status| status.success())
+}
+
+fn ensure_local_registry_root(root: &Path) -> Result<PathBuf, ProjectError> {
+    if let Ok(metadata) = fs::symlink_metadata(root)
+        && metadata.file_type().is_symlink()
+    {
+        return Err(ProjectError(
+            "local registry root must not be a symbolic link".into(),
+        ));
+    }
+    fs::create_dir_all(root)
+        .map_err(|error| ProjectError(format!("could not create local registry: {error}")))?;
+    let canonical = root
+        .canonicalize()
+        .map_err(|error| ProjectError(format!("could not resolve local registry: {error}")))?;
+    if !canonical.is_dir() {
+        return Err(ProjectError(
+            "local registry root is not a directory".into(),
+        ));
+    }
+    Ok(canonical)
+}
+
+fn ensure_registry_directory(root: &Path, relative: &Path) -> Result<PathBuf, ProjectError> {
+    let mut current = root.to_path_buf();
+    for component in relative.components() {
+        let std::path::Component::Normal(name) = component else {
+            return Err(ProjectError(
+                "registry path contains an invalid component".into(),
+            ));
+        };
+        let next = current.join(name);
+        match fs::symlink_metadata(&next) {
+            Ok(metadata) if metadata.file_type().is_symlink() => {
+                return Err(ProjectError(
+                    "registry path contains a symbolic link".into(),
+                ));
+            }
+            Ok(metadata) if metadata.is_dir() => current = next,
+            Ok(_) => {
+                return Err(ProjectError(
+                    "registry path component is not a directory".into(),
+                ));
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+                fs::create_dir(&next).map_err(|error| {
+                    ProjectError(format!("could not create registry namespace: {error}"))
+                })?;
+                current = next;
+            }
+            Err(error) => {
+                return Err(ProjectError(format!(
+                    "could not inspect registry path: {error}"
+                )));
+            }
+        }
+    }
+    Ok(current)
+}
+
+// Each binding is checked or recorded independently during local publication;
+// keep those security-relevant inputs explicit at this boundary.
+#[allow(clippy::too_many_arguments)]
+fn publish_local_record(
+    root: &Path,
+    relative: &Path,
+    artifact_bytes: &[u8],
+    envelope_bytes: &[u8],
+    artifact_digest: &str,
+    registry_identity: &str,
+    trust_config: &RegistryTrustConfig,
+    now_unix: u64,
+    package: &str,
+    version: &str,
+) -> Result<(), ProjectError> {
+    let registry_root = ensure_local_registry_root(root)?;
+    let final_path = registry_root.join(relative);
+    if let Some(parent) = relative.parent() {
+        ensure_registry_directory(&registry_root, parent)?;
+    }
+    match fs::symlink_metadata(&final_path) {
+        Ok(metadata) if metadata.file_type().is_symlink() || !metadata.is_dir() => {
+            return Err(ProjectError(
+                "registry version path is not a regular directory".into(),
+            ));
+        }
+        Ok(_) => {
+            return verify_idempotent_publication(
+                &final_path,
+                artifact_digest,
+                registry_identity,
+                trust_config,
+                now_unix,
+                package,
+                version,
+            );
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(_) => {
+            return Err(ProjectError(
+                "could not inspect registry version path".into(),
+            ));
+        }
+    }
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let stage_root = ensure_registry_directory(&registry_root, Path::new(".staging"))?;
+    let stage = stage_root.join(format!("{}-{nonce}", std::process::id()));
+    write_registry_stage(&stage, artifact_bytes, envelope_bytes)?;
+    if let Ok(metadata) = fs::symlink_metadata(&final_path)
+        && (metadata.file_type().is_symlink() || !metadata.is_dir())
+    {
+        let _ = fs::remove_dir_all(&stage);
+        return Err(ProjectError(
+            "registry version path is not a regular directory".into(),
+        ));
+    }
+    match fs::rename(&stage, &final_path) {
+        Ok(()) => Ok(()),
+        Err(_) if final_path.exists() => {
+            let _ = fs::remove_dir_all(&stage);
+            verify_idempotent_publication(
+                &final_path,
+                artifact_digest,
+                registry_identity,
+                trust_config,
+                now_unix,
+                package,
+                version,
+            )
+        }
+        Err(_) => {
+            let _ = fs::remove_dir_all(&stage);
+            Err(ProjectError(
+                "could not atomically finalize registry publication".into(),
+            ))
+        }
+    }
+}
+
+fn write_registry_stage(
+    stage: &Path,
+    artifact_bytes: &[u8],
+    envelope_bytes: &[u8],
+) -> Result<(), ProjectError> {
+    fs::create_dir_all(stage).map_err(|error| {
+        ProjectError(format!("could not create registry staging area: {error}"))
+    })?;
+    let result = (|| {
+        fs::write(stage.join("artifact.zpkg"), artifact_bytes)
+            .map_err(|_| ProjectError("could not stage package artifact".into()))?;
+        fs::write(stage.join("signature.json"), envelope_bytes)
+            .map_err(|_| ProjectError("could not stage package signature".into()))?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(stage);
+    }
+    result
+}
+
+fn verify_idempotent_publication(
+    existing: &Path,
+    artifact_digest: &str,
+    registry_identity: &str,
+    trust_config: &RegistryTrustConfig,
+    now_unix: u64,
+    package: &str,
+    version: &str,
+) -> Result<(), ProjectError> {
+    let artifact_bytes = fs::read(existing.join("artifact.zpkg"))
+        .map_err(|_| ProjectError("existing registry artifact is missing".into()))?;
+    if raw_artifact_digest(&artifact_bytes) != artifact_digest {
+        return Err(ProjectError(format!(
+            "immutable registry version `{package}@{version}` already exists with different artifact bytes"
+        )));
+    }
+    let envelope: registry::SignatureEnvelope = serde_json::from_slice(
+        &fs::read(existing.join("signature.json"))
+            .map_err(|_| ProjectError("existing registry signature is missing".into()))?,
+    )
+    .map_err(|_| ProjectError("existing registry signature is malformed".into()))?;
+    envelope.validate()?;
+    if envelope.registry_identity != registry_identity
+        || envelope.package != package
+        || envelope.version != version
+        || envelope.artifact_digest != artifact_digest
+    {
+        return Err(ProjectError(format!(
+            "immutable registry version `{package}@{version}` has a mismatched signature envelope"
+        )));
+    }
+    let key = trust_config.trusted_key(
+        registry_identity,
+        &envelope.signing_key_id,
+        package,
+        now_unix,
+    )?;
+    let public_key = base64::engine::general_purpose::STANDARD
+        .decode(&key.public_key)
+        .map_err(|_| ProjectError("trusted registry public key is malformed".into()))?;
+    envelope.verify_signature(&public_key)?;
+    let artifact = crate::zpkg::decode(&artifact_bytes)?;
+    crate::zpkg::verify_payload(&artifact)?;
+    if artifact.index.package == package && artifact.index.version == version {
+        return Ok(());
+    }
+    Err(ProjectError(format!(
+        "immutable registry version `{package}@{version}` already exists with different artifact bytes"
+    )))
+}
+
+fn raw_artifact_digest(bytes: &[u8]) -> String {
+    format!("sha256:{:x}", Sha256::digest(bytes))
+}
+
+fn run_git_publish(checkout: &Path, relative: &str) -> Result<(), ProjectError> {
+    let add = git_publish_command()
+        .arg("-C")
+        .arg(checkout)
+        .args(["add", "--", relative])
+        .output()
+        .map_err(|_| ProjectError("could not start Git for registry publication".into()))?;
+    if !add.status.success() {
+        return Err(ProjectError(
+            "Git could not stage registry publication".into(),
+        ));
+    }
+    let commit = git_publish_command()
+        .arg("-C")
+        .arg(checkout)
+        .args([
+            "-c",
+            "user.name=Zirk Registry Publisher",
+            "-c",
+            "user.email=zirk-publisher@invalid",
+        ])
+        .args([
+            "commit",
+            "--quiet",
+            "-m",
+            "publish immutable package version",
+        ])
+        .output()
+        .map_err(|_| ProjectError("could not start Git for registry publication".into()))?;
+    if !commit.status.success() {
+        return Err(ProjectError(
+            "Git could not commit registry publication".into(),
+        ));
+    }
+    let branch = git_publish_command()
+        .arg("-C")
+        .arg(checkout)
+        .args(["symbolic-ref", "--short", "HEAD"])
+        .output()
+        .map_err(|_| ProjectError("could not identify registry branch".into()))?;
+    if !branch.status.success() {
+        return Err(ProjectError(
+            "registry checkout is not on a publishable branch".into(),
+        ));
+    }
+    let branch = String::from_utf8(branch.stdout)
+        .map_err(|_| ProjectError("registry branch name is invalid".into()))?
+        .trim()
+        .to_owned();
+    let refspec = format!("HEAD:refs/heads/{branch}");
+    let push = git_publish_command()
+        .arg("-C")
+        .arg(checkout)
+        .args(["push", "--atomic", "origin", &refspec])
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| ProjectError("could not start Git for registry publication".into()))?;
+    if !push.status.success() {
+        return Err(ProjectError(
+            "registry rejected atomic publication; verify remote availability and write access"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
+fn git_publish_command() -> Command {
+    let mut command = Command::new("git");
+    command
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_NOSYSTEM", "1");
+    command
 }
 
 impl Resolver {
@@ -129,7 +681,15 @@ impl Resolver {
                 dependency.name, package_manifest.version, dependency.constraint
             )));
         }
-        let integrity = if let Some(path) = local_artifact_path(&dependency.source) {
+        let (registry_identity, signing_key_id, registry_digest) = self
+            .registry_bindings
+            .remove(&dependency.name)
+            .map_or((None, None, None), |(identity, key_id, digest)| {
+                (Some(identity), Some(key_id), digest)
+            });
+        let integrity = if let Some(digest) = registry_digest {
+            digest.trim_start_matches("sha256:").to_owned()
+        } else if let Some(path) = local_artifact_path(&dependency.source) {
             let artifact_path = resolve_local_path(importer_root, path, &dependency.name)?;
             crate::zpkg::read(&artifact_path)?
                 .integrity
@@ -152,6 +712,8 @@ impl Resolver {
             source: source_kind(&dependency.source).into(),
             locator,
             revision,
+            registry_identity,
+            signing_key_id,
             hash: format!("sha256:{integrity}"),
             package_root: package_manifest.entry.to_string_lossy().into_owned(),
         };
@@ -326,27 +888,125 @@ impl Resolver {
         dependency: &Dependency,
         registry: &str,
     ) -> Result<(PathBuf, Option<String>), ProjectError> {
-        if !self.update
-            && let Some(old) = self.old_lock.get(&dependency.name)
-            && old.locator == project::dependency_locator(&dependency.source)
-            && project::lock_version_satisfies(&dependency.constraint, &old.version)?
-        {
-            let identity = old.hash.strip_prefix("sha256:").ok_or_else(|| {
+        let trust = self
+            .registry_trust
+            .registry(registry)
+            .cloned()
+            .ok_or_else(|| {
                 ProjectError(format!(
-                    "registry lock entry `{}` lacks its content identity",
+                    "registry `{registry}` has no trust policy; configure `registry-trust.json`"
+                ))
+            })?;
+        self.registry_trust.validate()?;
+        let configured_endpoint = self
+            .registries
+            .get(registry)
+            .ok_or_else(|| ProjectError(format!("registry `{registry}` is not configured")))?;
+        let configured_identity = registry::normalize_registry_identity(configured_endpoint)?;
+        if trust.identity != configured_identity {
+            return Err(ProjectError(format!(
+                "registry `{registry}` endpoint does not match its trusted identity"
+            )));
+        }
+        let now_unix = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_secs();
+        let old_lock = self.old_lock.get(&dependency.name).cloned();
+        let locked_key = if !self.update {
+            old_lock
+                .as_ref()
+                .and_then(|lock| lock.signing_key_id.as_deref())
+        } else {
+            None
+        };
+        let locked_digest = if !self.update {
+            old_lock.as_ref().map(|lock| lock.hash.as_str())
+        } else {
+            None
+        };
+        let locked_version = if !self.update {
+            old_lock.as_ref().map(|lock| lock.version.as_str())
+        } else {
+            None
+        };
+        if let Some(old) = old_lock.as_ref().filter(|_| !self.update) {
+            if old.locator != project::dependency_locator(&dependency.source) {
+                return Err(ProjectError(format!(
+                    "registry source for `{}` changed; run `zirk install --update`",
+                    dependency.name
+                )));
+            }
+            if old.registry_identity.as_deref() != Some(trust.identity.as_str()) {
+                return Err(ProjectError(format!(
+                    "registry trust for `{}` changed; run `zirk install --update`",
+                    dependency.name
+                )));
+            }
+            let key_id = locked_key.ok_or_else(|| {
+                ProjectError(format!(
+                    "registry lock entry `{}` lacks signature trust metadata; run `zirk install --update`",
+                    dependency.name
+                ))
+            })?;
+            registry::validate_lock_binding(old, &trust.identity, key_id).map_err(|error| {
+                ProjectError(format!(
+                    "registry trust for `{}` changed; run `zirk install --update`: {error}",
+                    dependency.name
+                ))
+            })?;
+            self.registry_trust
+                .trusted_key(&trust.identity, key_id, &dependency.name, now_unix)
+                .map_err(|error| {
+                    ProjectError(format!(
+                        "locked signing key for `{}` is no longer trusted; run `zirk install --update`: {error}",
+                        dependency.name
+                    ))
+                })?;
+            if !project::lock_version_satisfies(&dependency.constraint, &old.version)? {
+                return Err(ProjectError(format!(
+                    "locked version `{}` of `{}` no longer satisfies the manifest; run `zirk install --update`",
+                    old.version, dependency.name
+                )));
+            }
+            let digest = old.hash.strip_prefix("sha256:").ok_or_else(|| {
+                ProjectError(format!(
+                    "registry lock entry `{}` has a malformed digest",
                     dependency.name
                 ))
             })?;
             let cached =
-                package_cache_path(&self.project_root, &dependency.name, &old.version, identity);
-            if verify_cached_package(&cached, dependency, old).is_ok() {
+                package_cache_path(&self.project_root, &dependency.name, &old.version, digest);
+            if verify_registry_cache(
+                &cached,
+                &self.registry_trust,
+                &trust.identity,
+                &dependency.name,
+                &old.version,
+                locked_key,
+                locked_digest,
+                now_unix,
+            )
+            .is_ok()
+            {
+                self.registry_bindings.insert(
+                    dependency.name.clone(),
+                    (
+                        trust.identity.clone(),
+                        locked_key
+                            .expect("validated lock has a signing key")
+                            .to_owned(),
+                        locked_digest.map(str::to_owned),
+                    ),
+                );
                 return Ok((cached, old.revision.clone()));
             }
         }
 
         let registry_root = self.registry_root(registry)?;
-        let package_versions = registry_root.join(&dependency.name);
-        let entries = fs::read_dir(&package_versions).map_err(|error| {
+        let versions_path =
+            registry_root.join(registry_package_base_relative_path(&dependency.name)?);
+        let entries = fs::read_dir(&versions_path).map_err(|error| {
             ProjectError(format!(
                 "registry `{registry}` has no package `{}`: {error}",
                 dependency.name
@@ -362,17 +1022,20 @@ impl Resolver {
             {
                 continue;
             }
-            let version = entry.file_name().to_string_lossy().into_owned();
-            if project::lock_version_satisfies(&dependency.constraint, &version)? {
-                candidates.push((
-                    semver::Version::parse(&version).map_err(|error| {
-                        ProjectError(format!(
-                            "registry has invalid package version `{version}`: {error}"
-                        ))
-                    })?,
-                    entry.path(),
-                ));
+            let version_text = entry.file_name().to_string_lossy().into_owned();
+            let version = match semver::Version::parse(&version_text) {
+                Ok(version) if version.to_string() == version_text => version,
+                _ => continue,
+            };
+            if !project::lock_version_satisfies(&dependency.constraint, &version_text)? {
+                continue;
             }
+            if let Some(locked) = locked_version
+                && locked != version_text
+            {
+                continue;
+            }
+            candidates.push((version, entry.path()));
         }
         candidates.sort_by(|left, right| right.0.cmp(&left.0));
         let (version, source) = candidates.into_iter().next().ok_or_else(|| {
@@ -381,22 +1044,108 @@ impl Resolver {
                 dependency.name, dependency.constraint
             ))
         })?;
-        let package_manifest = project::read_manifest(&source.join(".zkinit"))?;
-        if package_manifest.version != version.to_string() {
+
+        let cached_version = version.to_string();
+
+        let artifact_bytes = fs::read(source.join("artifact.zpkg")).map_err(|_| {
+            ProjectError(format!(
+                "registry artifact for `{}@{cached_version}` is missing",
+                dependency.name
+            ))
+        })?;
+        let envelope_bytes = fs::read(source.join("signature.json")).map_err(|_| {
+            ProjectError(format!(
+                "registry signature for `{}@{cached_version}` is missing",
+                dependency.name
+            ))
+        })?;
+        let (artifact, artifact_digest, key_id) = verify_signed_registry_artifact(
+            &artifact_bytes,
+            &envelope_bytes,
+            &self.registry_trust,
+            &trust.identity,
+            &dependency.name,
+            &cached_version,
+            locked_key,
+            now_unix,
+        )?;
+        if let Some(expected) = locked_digest
+            && expected != artifact_digest
+        {
             return Err(ProjectError(format!(
-                "registry package `{}` directory version `{version}` does not match its manifest `{}`",
-                dependency.name, package_manifest.version
+                "registry artifact `{}` does not match its locked digest; run `zirk install --update`",
+                dependency.name
             )));
         }
-        let identity = project::package_integrity_hash(&source, &package_manifest)?;
+        self.registry_bindings.insert(
+            dependency.name.clone(),
+            (
+                trust.identity.clone(),
+                key_id,
+                Some(artifact_digest.clone()),
+            ),
+        );
+
+        let package_manifest = crate::project::parse_manifest(
+            std::str::from_utf8(&artifact.entries["manifest.zkinit"])
+                .map_err(|_| ProjectError("`.zpkg` manifest is not UTF-8".into()))?,
+        )?;
+        if artifact.index.version != version.to_string()
+            || package_manifest.version != version.to_string()
+            || package_manifest.name != dependency.name
+        {
+            return Err(ProjectError(format!(
+                "registry package `{}` artifact identity/version does not match its registry path",
+                dependency.name
+            )));
+        }
         let destination = package_cache_path(
             &self.project_root,
             &dependency.name,
-            &version.to_string(),
-            &identity,
+            &cached_version,
+            artifact_digest.trim_start_matches("sha256:"),
         );
-        let package_root = install_cached_tree(&source, &destination, &dependency.name)?;
-        Ok((package_root, None))
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| {
+                ProjectError(format!("could not create verified registry cache: {error}"))
+            })?;
+        }
+        let stage =
+            destination.with_file_name(format!("stage-{}-{}", dependency.name, std::process::id()));
+        if stage.exists() {
+            return Err(ProjectError(format!(
+                "registry cache staging path `{}` already exists",
+                stage.display()
+            )));
+        }
+        fs::create_dir_all(&stage).map_err(|error| {
+            ProjectError(format!(
+                "could not stage verified registry artifact: {error}"
+            ))
+        })?;
+        let stage_result = (|| {
+            fs::write(stage.join("artifact.zpkg"), &artifact_bytes)
+                .map_err(|_| ProjectError("could not cache verified `.zpkg` bytes".into()))?;
+            fs::write(stage.join("signature.json"), &envelope_bytes)
+                .map_err(|_| ProjectError("could not cache verified signature envelope".into()))?;
+            crate::zpkg::materialize_api_package(&artifact, &stage)?;
+            crate::zpkg::verify_materialized_api_package(&artifact, &stage)?;
+            Ok(())
+        })();
+        if let Err(error) = stage_result {
+            let _ = fs::remove_dir_all(&stage);
+            return Err(error);
+        }
+        if destination.exists() {
+            fs::remove_dir_all(&destination).map_err(|error| {
+                ProjectError(format!("could not replace corrupt registry cache: {error}"))
+            })?;
+        }
+        fs::rename(&stage, &destination).map_err(|error| {
+            let _ = fs::remove_dir_all(&stage);
+            ProjectError(format!("could not commit verified registry cache: {error}"))
+        })?;
+        Ok((destination, None))
     }
 
     fn registry_root(&mut self, registry: &str) -> Result<PathBuf, ProjectError> {
@@ -405,9 +1154,14 @@ impl Resolver {
                 "registry `{registry}` is not configured; add it to `~/.config/zirk/registries.conf`"
             ))
         })?;
-        let configured_path = configured.strip_prefix("file://").unwrap_or(configured);
-        let local_path = PathBuf::from(configured_path);
-        if local_path.is_dir() {
+        if let Some(local_path) = local_registry_path(configured)
+            && !is_git_repository(&local_path)
+        {
+            if !local_path.is_dir() {
+                return Err(ProjectError(format!(
+                    "local registry `{registry}` is not a directory"
+                )));
+            }
             return local_path.canonicalize().map_err(|error| {
                 ProjectError(format!("could not resolve registry `{registry}`: {error}"))
             });
@@ -449,6 +1203,158 @@ impl Resolver {
             ))
         })
     }
+}
+
+// The independent identity, lock-key, and time inputs are deliberately
+// explicit so reviewers can audit the signature binding before decoding.
+#[allow(clippy::too_many_arguments)]
+fn verify_signed_registry_artifact(
+    artifact_bytes: &[u8],
+    envelope_bytes: &[u8],
+    trust_config: &RegistryTrustConfig,
+    registry_identity: &str,
+    package: &str,
+    version: &str,
+    expected_key_id: Option<&str>,
+    now_unix: u64,
+) -> Result<(crate::zpkg::VerifiedArtifact, String, String), ProjectError> {
+    let envelope: registry::SignatureEnvelope = serde_json::from_slice(envelope_bytes)
+        .map_err(|_| ProjectError("registry signature envelope is malformed".into()))?;
+    envelope.validate()?;
+    let digest = raw_artifact_digest(artifact_bytes);
+    if envelope.registry_identity != registry_identity
+        || envelope.package != package
+        || envelope.version != version
+        || envelope.artifact_digest != digest
+    {
+        return Err(ProjectError(format!(
+            "registry signature for `{package}@{version}` does not match its identity or artifact bytes"
+        )));
+    }
+    if let Some(expected) = expected_key_id
+        && envelope.signing_key_id != expected
+    {
+        return Err(ProjectError(format!(
+            "registry artifact `{package}@{version}` uses signing key `{}` instead of locked key `{expected}`",
+            envelope.signing_key_id
+        )));
+    }
+    let key = trust_config.trusted_key(
+        registry_identity,
+        &envelope.signing_key_id,
+        package,
+        now_unix,
+    )?;
+    let public_key = base64::engine::general_purpose::STANDARD
+        .decode(&key.public_key)
+        .map_err(|_| ProjectError("trusted registry public key is malformed".into()))?;
+    envelope.verify_signature(&public_key)?;
+
+    // Signature and trust are checked before decoding any `.zpkg` structure.
+    let artifact = crate::zpkg::decode(artifact_bytes)?;
+    crate::zpkg::verify_payload(&artifact)?;
+    if artifact.index.package != package || artifact.index.version != version {
+        return Err(ProjectError(format!(
+            "verified `.zpkg` identity does not match registry path `{package}@{version}`"
+        )));
+    }
+    Ok((artifact, digest, envelope.signing_key_id))
+}
+
+// Cache revalidation repeats each registry, package, version, key, digest, and
+// time binding; keep them visible rather than combine them into a loose tuple.
+#[allow(clippy::too_many_arguments)]
+fn verify_registry_cache(
+    cache: &Path,
+    trust_config: &RegistryTrustConfig,
+    registry_identity: &str,
+    package: &str,
+    version: &str,
+    expected_key_id: Option<&str>,
+    expected_digest: Option<&str>,
+    now_unix: u64,
+) -> Result<(), ProjectError> {
+    let artifact_bytes = fs::read(cache.join("artifact.zpkg"))
+        .map_err(|_| ProjectError("cached registry artifact is missing".into()))?;
+    let envelope_bytes = fs::read(cache.join("signature.json"))
+        .map_err(|_| ProjectError("cached registry signature is missing".into()))?;
+    let (artifact, digest, _) = verify_signed_registry_artifact(
+        &artifact_bytes,
+        &envelope_bytes,
+        trust_config,
+        registry_identity,
+        package,
+        version,
+        expected_key_id,
+        now_unix,
+    )?;
+    if expected_digest.is_some_and(|expected| expected != digest) {
+        return Err(ProjectError(
+            "cached registry artifact does not match the lock digest".into(),
+        ));
+    }
+    crate::zpkg::verify_materialized_api_package(&artifact, cache)
+}
+
+pub(crate) fn verify_locked_registry_package(
+    project_root: &Path,
+    dependency: &Dependency,
+    lock: &LockedPackage,
+    package_root: &Path,
+) -> Result<(), ProjectError> {
+    let DependencySource::Registry(registry_name) = &dependency.source else {
+        return Err(ProjectError(
+            "registry lock verification received a non-registry dependency".into(),
+        ));
+    };
+    let registries = read_registry_config()?;
+    let endpoint = registries
+        .get(registry_name)
+        .ok_or_else(|| ProjectError(format!("registry `{registry_name}` is not configured")))?;
+    let identity = registry::normalize_registry_identity(endpoint)?;
+    let trust_config = read_registry_trust()?;
+    let key_id = lock.signing_key_id.as_deref().ok_or_else(|| {
+        ProjectError(format!(
+            "registry lock entry `{}` lacks its signing key ID",
+            dependency.name
+        ))
+    })?;
+    registry::validate_lock_binding(lock, &identity, key_id)?;
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs();
+    trust_config.trusted_key(&identity, key_id, &dependency.name, now_unix)?;
+    let digest = lock.hash.strip_prefix("sha256:").ok_or_else(|| {
+        ProjectError(format!(
+            "registry lock entry `{}` has a malformed artifact digest",
+            dependency.name
+        ))
+    })?;
+    let cache = package_cache_path(project_root, &dependency.name, &lock.version, digest);
+    let canonical_cache = cache.canonicalize().map_err(|error| {
+        ProjectError(format!(
+            "could not resolve verified registry cache: {error}"
+        ))
+    })?;
+    let canonical_package_root = package_root.canonicalize().map_err(|error| {
+        ProjectError(format!("could not resolve registry package root: {error}"))
+    })?;
+    if canonical_cache != canonical_package_root {
+        return Err(ProjectError(
+            "registry package root does not match its locked artifact cache".into(),
+        ));
+    }
+    verify_registry_cache(
+        &cache,
+        &trust_config,
+        &identity,
+        &dependency.name,
+        &lock.version,
+        Some(key_id),
+        Some(&lock.hash),
+        now_unix,
+    )
 }
 
 fn local_artifact_path(source: &DependencySource) -> Option<&Path> {
@@ -637,6 +1543,31 @@ fn read_registry_config() -> Result<BTreeMap<String, String>, ProjectError> {
     Ok(registries)
 }
 
+fn read_registry_trust() -> Result<RegistryTrustConfig, ProjectError> {
+    let Some(config_root) = std::env::var_os("XDG_CONFIG_HOME")
+        .map(PathBuf::from)
+        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".config")))
+    else {
+        return Ok(RegistryTrustConfig::default());
+    };
+    let path = config_root.join("zirk/registry-trust.json");
+    let text = match fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(RegistryTrustConfig::default());
+        }
+        Err(_) => {
+            return Err(ProjectError(
+                "could not read registry trust configuration".into(),
+            ));
+        }
+    };
+    let config: RegistryTrustConfig = serde_json::from_str(&text)
+        .map_err(|_| ProjectError("registry trust configuration is malformed".into()))?;
+    config.validate()?;
+    Ok(config)
+}
+
 fn clone_repository(url: &str, destination: &Path, action: &str) -> Result<(), ProjectError> {
     if let Some(parent) = destination.parent() {
         fs::create_dir_all(parent)
@@ -649,6 +1580,28 @@ fn clone_repository(url: &str, destination: &Path, action: &str) -> Result<(), P
         .output()
         .map_err(|error| ProjectError(format!("could not start Git: {error}")))?;
     git_result(output, action)
+}
+
+fn clone_registry_for_publication(url: &str, destination: &Path) -> Result<(), ProjectError> {
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|error| {
+            ProjectError(format!("could not create publication workspace: {error}"))
+        })?;
+    }
+    let output = git_publish_command()
+        .args(["clone", "--quiet", "--", url])
+        .arg(destination)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .map_err(|_| ProjectError("could not start Git for registry publication".into()))?;
+    if output.status.success() {
+        Ok(())
+    } else {
+        Err(ProjectError(
+            "Git could not access the configured registry for publication".into(),
+        ))
+    }
 }
 
 fn git_command() -> Command {
@@ -711,15 +1664,69 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use ring::signature::KeyPair as _;
 
     fn package(root: &Path, name: &str, version: &str) {
         fs::create_dir_all(root.join("src")).unwrap();
         fs::write(
             root.join(".zkinit"),
-            format!("project {{ name: \"{name}\"; version: \"{version}\"; type: package; }}\n"),
+            format!(
+                "project {{ name: \"{name}\"; version: \"{version}\"; type: package; root: \"src/package.zrk\"; }}\nsource \"src\";\n"
+            ),
         )
         .unwrap();
-        fs::write(root.join("src/package.zrk"), "share class Api { }\n").unwrap();
+        fs::write(
+            root.join("src/package.zrk"),
+            format!("package {name};\nshare class Api {{ }}\n"),
+        )
+        .unwrap();
+    }
+
+    fn fixture_key() -> (ring::signature::Ed25519KeyPair, String) {
+        let pkcs8 =
+            ring::signature::Ed25519KeyPair::generate_pkcs8(&ring::rand::SystemRandom::new())
+                .unwrap();
+        let key = ring::signature::Ed25519KeyPair::from_pkcs8(pkcs8.as_ref()).unwrap();
+        let public = base64::engine::general_purpose::STANDARD.encode(key.public_key().as_ref());
+        (key, public)
+    }
+
+    fn publish_signed_fixture(
+        root: &Path,
+        registry_root: &Path,
+        package_name: &str,
+        version: &str,
+        key_id: &str,
+        registry_identity: &str,
+        key: &ring::signature::Ed25519KeyPair,
+    ) -> String {
+        let package_root = root.join(format!("producer-{package_name}-{version}"));
+        package(&package_root, package_name, version);
+        let artifact_path = root.join(format!("{package_name}-{version}.zpkg"));
+        crate::zpkg::create_from_project(&package_root, &artifact_path).unwrap();
+        let artifact_bytes = fs::read(&artifact_path).unwrap();
+        let digest = raw_artifact_digest(&artifact_bytes);
+        let mut envelope = registry::SignatureEnvelope {
+            schema_version: 1,
+            registry_identity: registry_identity.into(),
+            package: package_name.into(),
+            version: version.into(),
+            artifact_digest: digest.clone(),
+            signing_key_id: key_id.into(),
+            signature: base64::engine::general_purpose::STANDARD.encode([0_u8; 64]),
+        };
+        envelope.signature = base64::engine::general_purpose::STANDARD
+            .encode(key.sign(&envelope.signature_message().unwrap()).as_ref());
+        let destination =
+            registry_root.join(registry_package_relative_path(package_name, version).unwrap());
+        fs::create_dir_all(&destination).unwrap();
+        fs::write(destination.join("artifact.zpkg"), artifact_bytes).unwrap();
+        fs::write(
+            destination.join("signature.json"),
+            serde_json::to_vec(&envelope).unwrap(),
+        )
+        .unwrap();
+        digest
     }
 
     fn scratch(label: &str) -> PathBuf {
@@ -863,12 +1870,47 @@ mod tests {
     fn registry_resolution_selects_highest_matching_package_version() {
         let root = scratch("registry-select");
         let registry = root.join("registry");
-        package(&registry.join("acme.http/1.0.0"), "acme.http", "1.0.0");
-        package(&registry.join("acme.http/1.4.0"), "acme.http", "1.4.0");
-        package(&registry.join("acme.http/2.0.0"), "acme.http", "2.0.0");
+        let (key_pair, public_key) = fixture_key();
+        let identity = registry::normalize_registry_identity(&registry.to_string_lossy()).unwrap();
+        let digests = ["1.0.0", "1.4.0", "2.0.0"]
+            .into_iter()
+            .map(|version| {
+                (
+                    version.to_owned(),
+                    publish_signed_fixture(
+                        &root,
+                        &registry,
+                        "acme.http",
+                        version,
+                        "release",
+                        &identity,
+                        &key_pair,
+                    ),
+                )
+            })
+            .collect::<BTreeMap<_, _>>();
         let mut resolver = Resolver {
             project_root: root.join("app"),
             registries: [("default".into(), registry.to_string_lossy().into_owned())].into(),
+            registry_trust: RegistryTrustConfig {
+                schema_version: 1,
+                registries: [(
+                    "default".into(),
+                    crate::registry::RegistryTrust {
+                        identity: identity.clone(),
+                        endpoint: registry.to_string_lossy().into_owned(),
+                        trusted_keys: vec![crate::registry::TrustedRegistryKey {
+                            key_id: "release".into(),
+                            public_key,
+                            package_prefixes: vec!["acme.".into()],
+                            valid_from_unix: 0,
+                            expires_at_unix: None,
+                            revoked_at_unix: None,
+                        }],
+                    },
+                )]
+                .into(),
+            },
             ..Resolver::default()
         };
         fs::create_dir_all(&resolver.project_root).unwrap();
@@ -883,10 +1925,20 @@ mod tests {
             .resolve_one(&resolver.project_root.clone(), &dependency)
             .unwrap();
         assert_eq!(resolver.new_lock["acme.http"].version, "1.4.0");
-        let identity = resolver.new_lock["acme.http"]
-            .hash
-            .strip_prefix("sha256:")
-            .unwrap();
+        assert_eq!(
+            resolver.new_lock["acme.http"].registry_identity.as_deref(),
+            Some(
+                registry::normalize_registry_identity(&registry.to_string_lossy())
+                    .unwrap()
+                    .as_str()
+            )
+        );
+        assert_eq!(
+            resolver.new_lock["acme.http"].signing_key_id.as_deref(),
+            Some("release")
+        );
+        assert_eq!(resolver.new_lock["acme.http"].hash, digests["1.4.0"]);
+        let identity = digests["1.4.0"].strip_prefix("sha256:").unwrap();
         assert!(
             resolver
                 .project_root
@@ -899,24 +1951,105 @@ mod tests {
     }
 
     #[test]
+    fn registry_trust_change_requires_explicit_lock_refresh() {
+        let root = scratch("registry-trust-lock-change");
+        let registry_root = root.join("registry");
+        package(&registry_root.join("acme.http/1.4.0"), "acme.http", "1.4.0");
+        let identity =
+            registry::normalize_registry_identity(&registry_root.to_string_lossy()).unwrap();
+        let mut resolver = Resolver {
+            project_root: root.join("app"),
+            registries: [(
+                "default".into(),
+                registry_root.to_string_lossy().into_owned(),
+            )]
+            .into(),
+            registry_trust: RegistryTrustConfig {
+                schema_version: 1,
+                registries: [(
+                    "default".into(),
+                    crate::registry::RegistryTrust {
+                        identity,
+                        endpoint: registry_root.to_string_lossy().into_owned(),
+                        trusted_keys: vec![crate::registry::TrustedRegistryKey {
+                            key_id: "release".into(),
+                            public_key: base64::engine::general_purpose::STANDARD
+                                .encode([5_u8; 32]),
+                            package_prefixes: vec!["acme.".into()],
+                            valid_from_unix: 0,
+                            expires_at_unix: None,
+                            revoked_at_unix: None,
+                        }],
+                    },
+                )]
+                .into(),
+            },
+            ..Resolver::default()
+        };
+        fs::create_dir_all(&resolver.project_root).unwrap();
+        resolver.old_lock.insert(
+            "acme.http".into(),
+            LockedPackage {
+                name: "acme.http".into(),
+                version: "1.4.0".into(),
+                source: "registry".into(),
+                locator: "registry:default".into(),
+                revision: None,
+                registry_identity: Some("https://old-registry.example.test".into()),
+                signing_key_id: Some("release".into()),
+                hash: format!("sha256:{}", "a".repeat(64)),
+                package_root: "src/package.zrk".into(),
+            },
+        );
+        let dependency = Dependency {
+            name: "acme.http".into(),
+            constraint: "^1.0".into(),
+            source: DependencySource::Registry("default".into()),
+            revision: None,
+            integrity: None,
+        };
+        let error = resolver
+            .resolve_one(&resolver.project_root.clone(), &dependency)
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("zirk install --update"), "{error}");
+        assert!(error.contains("trust for `acme.http` changed"), "{error}");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn default_and_named_registries_keep_the_declared_logical_package_names() {
         let root = scratch("named-registry");
         let default_registry = root.join("default-registry");
         let company_registry = root.join("company-registry");
-        package(
-            &default_registry.join("acme.public/1.2.0"),
-            "acme.public",
+        let (default_key, default_public_key) = fixture_key();
+        let (company_key, company_public_key) = fixture_key();
+        let default_identity =
+            registry::normalize_registry_identity(&default_registry.to_string_lossy()).unwrap();
+        let company_identity =
+            registry::normalize_registry_identity(&company_registry.to_string_lossy()).unwrap();
+        publish_signed_fixture(
+            &root,
+            &default_registry,
+            "acme.alpha",
             "1.2.0",
+            "default-release",
+            &default_identity,
+            &default_key,
         );
-        package(
-            &company_registry.join("acme.private/1.4.0"),
-            "acme.private",
+        publish_signed_fixture(
+            &root,
+            &company_registry,
+            "acme.beta",
             "1.4.0",
+            "company-release",
+            &company_identity,
+            &company_key,
         );
         let project_root = root.join("app");
         fs::create_dir_all(&project_root).unwrap();
         let manifest = project::parse_manifest(
-            "project { name: \"app\"; version: \"0.1.0\"; type: application; }\ndependencies { acme.public: \"^1.0\"; acme.private: { from: \"registry:company\"; version: \"^1.0\"; } }",
+            "project { name: \"app\"; version: \"0.1.0\"; type: application; }\ndependencies { acme.alpha: \"^1.0\"; acme.beta: { from: \"registry:company\"; version: \"^1.0\"; } }",
         )
         .unwrap();
         let mut resolver = Resolver {
@@ -932,18 +2065,51 @@ mod tests {
                 ),
             ]
             .into(),
+            registry_trust: RegistryTrustConfig {
+                schema_version: 1,
+                registries: [
+                    (
+                        "default".into(),
+                        registry::RegistryTrust {
+                            identity: default_identity,
+                            endpoint: default_registry.to_string_lossy().into_owned(),
+                            trusted_keys: vec![registry::TrustedRegistryKey {
+                                key_id: "default-release".into(),
+                                public_key: default_public_key,
+                                package_prefixes: vec!["acme.".into()],
+                                valid_from_unix: 0,
+                                expires_at_unix: None,
+                                revoked_at_unix: None,
+                            }],
+                        },
+                    ),
+                    (
+                        "company".into(),
+                        registry::RegistryTrust {
+                            identity: company_identity,
+                            endpoint: company_registry.to_string_lossy().into_owned(),
+                            trusted_keys: vec![registry::TrustedRegistryKey {
+                                key_id: "company-release".into(),
+                                public_key: company_public_key,
+                                package_prefixes: vec!["acme.".into()],
+                                valid_from_unix: 0,
+                                expires_at_unix: None,
+                                revoked_at_unix: None,
+                            }],
+                        },
+                    ),
+                ]
+                .into(),
+            },
             ..Resolver::default()
         };
         resolver
             .resolve_dependencies(&project_root, &manifest, true)
             .unwrap();
-        assert_eq!(resolver.new_lock["acme.public"].locator, "registry:default");
-        assert_eq!(
-            resolver.new_lock["acme.private"].locator,
-            "registry:company"
-        );
-        assert_eq!(resolver.new_lock["acme.public"].name, "acme.public");
-        assert_eq!(resolver.new_lock["acme.private"].name, "acme.private");
+        assert_eq!(resolver.new_lock["acme.alpha"].locator, "registry:default");
+        assert_eq!(resolver.new_lock["acme.beta"].locator, "registry:company");
+        assert_eq!(resolver.new_lock["acme.alpha"].name, "acme.alpha");
+        assert_eq!(resolver.new_lock["acme.beta"].name, "acme.beta");
         fs::remove_dir_all(root).unwrap();
     }
 

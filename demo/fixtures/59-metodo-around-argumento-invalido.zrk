@@ -1,0 +1,26 @@
+fn dec BadMethodAround() {
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        _ = next("wrong type");
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+class Counter {
+    @BadMethodAround
+    double(value: Int32): Int32 {
+        return value * 2;
+    }
+}
+
+fn main(): Void {}
+
+main();

@@ -11,9 +11,11 @@ after expansion.
 > method `Before`/`After`/supported `Around`/typed `Catch` wrappers, bounded
 > generated-application rounds, and a project-scoped expansion cache. Generic
 > and variadic `Around` and per-application repeatable runtime wrappers are
-> implemented with native/interpreter parity. The local `.zpkg` v1 flow
-> packages and verifies typed API, portable IR, and provenance before locked
-> imports. Remote registries and signed publication remain unavailable. See
+> implemented with native/interpreter parity. The `.zpkg` v1 flow packages and
+> verifies typed API, portable IR, and provenance before locked imports.
+> Signed immutable publication is tested with local-directory and Git
+> registries; hosted HTTPS interoperability, yanking, and browser package
+> imports remain unavailable or unverified. See
 > the [feature status](../../init/ZIRK_FEATURE_STATUS.md) and [normative
 > semantics](../06-metaprogramming/01-decorators.md).
 

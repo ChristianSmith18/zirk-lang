@@ -41,6 +41,10 @@ pub(crate) fn deque_descriptor() -> *mut c_void {
 }
 
 /// Returns an indexed element pointer for generic ordered traversal.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. A returned
+/// element pointer remains valid only until mutation or collection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_element(deque: *mut c_void, index: usize) -> *mut c_void {
     if deque.is_null() {
@@ -307,6 +311,10 @@ unsafe fn push(deque: *mut c_void, element: *const c_void, front: bool) -> i32 {
 }
 
 /// Pushes an element at the front: 0 succeeds, 2 reports allocation failure.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. When the
+/// element size is nonzero, `element` must point to that many readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_push_front(
     deque: *mut c_void,
@@ -316,6 +324,10 @@ pub unsafe extern "C" fn zirk_rt_deque_push_front(
 }
 
 /// Pushes an element at the back: 0 succeeds, 2 reports allocation failure.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. When the
+/// element size is nonzero, `element` must point to that many readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_push_back(
     deque: *mut c_void,
@@ -356,31 +368,51 @@ unsafe fn read_end(deque: *mut c_void, output: *mut c_void, front: bool, remove:
 }
 
 /// Copies and removes the front element; returns 1 if present, 0 if empty.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. When a value
+/// is present and its size is nonzero, `output` must be writable for that size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_pop_front(deque: *mut c_void, output: *mut c_void) -> i32 {
     unsafe { read_end(deque, output, true, true) }
 }
 
 /// Copies and removes the back element; returns 1 if present, 0 if empty.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. When a value
+/// is present and its size is nonzero, `output` must be writable for that size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_pop_back(deque: *mut c_void, output: *mut c_void) -> i32 {
     unsafe { read_end(deque, output, false, true) }
 }
 
 /// Copies the front element without mutation; returns 1 if present, 0 if empty.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. When a value
+/// is present and its size is nonzero, `output` must be writable for that size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_front(deque: *mut c_void, output: *mut c_void) -> i32 {
     unsafe { read_end(deque, output, true, false) }
 }
 
 /// Copies the back element without mutation; returns 1 if present, 0 if empty.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module. When a value
+/// is present and its size is nonzero, `output` must be writable for that size.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_back(deque: *mut c_void, output: *mut c_void) -> i32 {
     unsafe { read_end(deque, output, false, false) }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_deque_length(deque: *mut c_void) -> u64 {
+/// Returns the deque length, or zero for a null handle.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module.
+pub unsafe extern "C" fn zirk_rt_deque_length(deque: *mut c_void) -> u64 {
     if deque.is_null() {
         return 0;
     }
@@ -388,12 +420,20 @@ pub extern "C" fn zirk_rt_deque_length(deque: *mut c_void) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_deque_is_empty(deque: *mut c_void) -> i32 {
-    (zirk_rt_deque_length(deque) == 0) as i32
+/// Returns 1 when the deque is empty, or for a null handle.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module.
+pub unsafe extern "C" fn zirk_rt_deque_is_empty(deque: *mut c_void) -> i32 {
+    (unsafe { zirk_rt_deque_length(deque) } == 0) as i32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_deque_version(deque: *mut c_void) -> u64 {
+/// Returns the deque structural version, or zero for a null handle.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module.
+pub unsafe extern "C" fn zirk_rt_deque_version(deque: *mut c_void) -> u64 {
     if deque.is_null() {
         return 0;
     }
@@ -401,7 +441,11 @@ pub extern "C" fn zirk_rt_deque_version(deque: *mut c_void) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_deque_clear(deque: *mut c_void) {
+/// Removes all deque elements and increments its structural version if needed.
+///
+/// # Safety
+/// `deque` must be null or a live deque created by this module.
+pub unsafe extern "C" fn zirk_rt_deque_clear(deque: *mut c_void) {
     if deque.is_null() {
         return;
     }

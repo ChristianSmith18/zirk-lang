@@ -1538,7 +1538,7 @@ pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_v
     }
     let descriptor = root.descriptor;
     let alternative_count = unsafe { *descriptor };
-    if alternative_count < 2 || alternative_count > 256 {
+    if !(2..=256).contains(&alternative_count) {
         crate::failure::fatal("internal error: a union GC descriptor has an invalid tag count");
     }
     let tag = unsafe { *(root.base.cast::<u32>()) } as usize;
@@ -2301,7 +2301,7 @@ mod tests {
         );
         test_support::collect_for_tests();
         assert!(!test_support::is_live_for_tests(child));
-        unsafe { zirk_rt_pop_frame() };
+        zirk_rt_pop_frame();
         reset_state_for_tests();
     }
 
@@ -2342,7 +2342,7 @@ mod tests {
         test_support::collect_for_tests();
         assert!(!test_support::is_live_for_tests(child));
 
-        unsafe { zirk_rt_pop_frame() };
+        zirk_rt_pop_frame();
         reset_state_for_tests();
     }
 

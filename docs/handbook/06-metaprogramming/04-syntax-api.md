@@ -6,9 +6,11 @@
 > Project builds cache validated expansion events. `Around` supports generic
 > and variadic targets; repeatable wrappers bind supported typed scalar values
 > into one checked runtime layer per application. The `.zpkg` v1 format stores
-> typed API and validated provenance. General arbitrary syntax generation,
-> remote registries, and signed publication remain outside this implementation;
-> see [Decorator Semantics](../../DECORATOR_SEMANTICS.md).
+> typed API and validated provenance. General arbitrary syntax generation
+> remains outside this implementation. Signed immutable artifacts are
+> supported through local-directory and Git registries; hosted HTTPS
+> interoperability and yanking remain unimplemented or unverified. See
+> [Decorator Semantics](../../DECORATOR_SEMANTICS.md).
 
 A target block uses `match target.transform` in the fixed order
 `Inspect -> Augment -> Wrap`.

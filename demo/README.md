@@ -44,6 +44,9 @@ From the repository root, after building the compiler:
 ./target/debug/zirk run demo/56-decoradores-repetibles-runtime.zrk
 ./target/debug/zirk run demo/57-decorador-around-generico-variadico.zrk
 ./target/debug/zirk run demo/58-decoradores-repetibles-todas-las-capas.zrk
+./target/debug/zirk run demo/59-decoradores-generacion-completa.zrk
+./target/debug/zirk run demo/fixtures/59-parametro-lambda-validation.zrk
+./target/debug/zirk check demo/fixtures/59-method-abstract-inspection.zrk
 ./target/debug/zirk run demo/fixtures/53-wrapper-throws.zrk
 ```
 
@@ -161,6 +164,15 @@ full admission matrix or per-target evidence in the feature catalog.
 | [`56-decoradores-repetibles-runtime.zrk`](56-decoradores-repetibles-runtime.zrk) | One typed runtime wrapper layer per repeatable application, with distinct values and observable order. |
 | [`57-decorador-around-generico-variadico.zrk`](57-decorador-around-generico-variadico.zrk) | Generic and variadic `Around` for functions and methods, including constraints, defaults, labels, errors, and explicit spread. |
 | [`58-decoradores-repetibles-todas-las-capas.zrk`](58-decoradores-repetibles-todas-las-capas.zrk) | Repeated `Before`, `After`, and checked `Catch` layers bind distinct application values in source order. |
+| [`59-decoradores-generacion-completa.zrk`](59-decoradores-generacion-completa.zrk) | One class decorator generates a field, a typed instance method, a contract conformance, and a typed static descriptor. |
+| [`60-signed-decorator-package/README.md`](60-signed-decorator-package/README.md) | Publishes a decorated `.zpkg` to an ephemeral signed local registry and runs a consumer after producer-source removal. |
+| [`fixtures/59-parametro-lambda-validation.zrk`](fixtures/59-parametro-lambda-validation.zrk) | Minimum-bound validation on function, method, lambda, and initialization parameters, including caught failures. |
+| [`fixtures/59-method-abstract-inspection.zrk`](fixtures/59-method-abstract-inspection.zrk) | Inspection-only behavior for an abstract method signature with no body. |
+| [`fixtures/59-unsupported-decorator-target.zrk`](fixtures/59-unsupported-decorator-target.zrk) | Stable diagnostics for an unsupported `construct` target block and an enum application. |
+| [`fixtures/59-parametro-lambda-tipo-invalido.zrk`](fixtures/59-parametro-lambda-tipo-invalido.zrk) | Checker rejection when an Int32 validator is applied to a String lambda parameter. |
+| [`fixtures/59-parametro-metodo-tipo-invalido.zrk`](fixtures/59-parametro-metodo-tipo-invalido.zrk) | Checker rejection when an Int32 validator is applied to a String method parameter. |
+| [`fixtures/59-parametro-funcion-tipo-invalido.zrk`](fixtures/59-parametro-funcion-tipo-invalido.zrk) | Checker rejection when an Int32 validator is applied to a String function parameter. |
+| [`fixtures/59-metodo-around-argumento-invalido.zrk`](fixtures/59-metodo-around-argumento-invalido.zrk) | Checker rejection of an `Around(next)` method wrapper that passes a mismatched argument type. |
 | [`fixtures/53-wrapper-throws.zrk`](fixtures/53-wrapper-throws.zrk) | `Catch(error)` recovers a declared error type and preserves a rethrown variant. |
 | [`fixtures/56-generic-and-override-expansion.zrk`](fixtures/56-generic-and-override-expansion.zrk) | One-time generic class expansion and explicit decorator application on an override. |
 | [`fixtures/57-expansion-en-rondas.zrk`](fixtures/57-expansion-en-rondas.zrk) | Explicit generated application processed in a later bounded expansion round. |
@@ -181,13 +193,20 @@ lists backend-specific constraints.
 
 Demos 50–54 inspect all five decorator targets and demonstrate generated
 fields, typed static descriptors, parameter validation, and function/method
-wrapper composition. Demo 55 covers repeatable decorators and typed registry
+wrapper composition. Demo 59 covers generated fields, methods, contracts, and
+descriptors together, while its parameter-validation fixture exercises all
+documented parameter contexts. Demo 55 covers repeatable decorators and typed registry
 generation; demos 56 and 58 cover repeatable runtime layers and demo 57 covers
 generic/variadic `Around`. The fixtures cover invalid generated types and values,
 bodyless method wrapping, thrown errors, generic expansion, overrides, later
 rounds, and cycle errors. The compiler also has persistent cache and
-native/browser parity tests. General arbitrary syntax generation, remote
-registries, and signed publication remain unavailable; see
+native/browser parity tests. Demo 60 publishes a decorated package with a
+detached signature to a temporary local registry, removes the producer source,
+then installs and runs a source-free consumer; the fixture script creates an
+ephemeral key and trust policy. Local-directory and Git transports are covered
+by tests; hosted HTTPS interoperability, package yanking, and browser package
+imports remain unavailable or unverified. General arbitrary syntax generation
+remains unavailable; see
 [`docs/DECORATOR_SEMANTICS.md`](../docs/DECORATOR_SEMANTICS.md) and the feature
 catalog for the exact implemented subset.
 

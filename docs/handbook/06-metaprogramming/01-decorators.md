@@ -9,7 +9,8 @@ Decorators inspect declarations and generate or wrap validated syntax during com
 > one-shot result replacement. Typed `Catch` handles declared `throws` types
 > and keeps rethrown variants visible. Class decorators can aggregate detached
 > entries into a typed static list. String attributes can require non-empty
-> values; Int32 parameters can require a minimum. Explicit generated
+> values; non-variadic Int32 parameters can require minimum or maximum bounds.
+> Explicit generated
 > applications run in bounded later rounds, and project builds cache validated
 > expansion events. Diagnostics carry origins through CLI, LSP, and browser
 > responses. `Around` retains generic constraints/defaults and forwards
@@ -21,8 +22,13 @@ Decorators inspect declarations and generate or wrap validated syntax during com
 > output, diagnostic, and generated public-symbol parity is covered for all
 > five targets and supported wrapper forms. Local `.zpkg` v1 creation,
 > verification, artifact-backed imports, and package-to-package linking with
-> API/ABI identity checks include typed API and provenance;
-> remote registries and signed publication remain unavailable.
+> API/ABI identity checks include typed API and provenance. Signed immutable
+> publication and resolution work with local-directory and Git registries,
+> with trust-bound locks/caches and verification before `.zpkg` decoding.
+> Imported generated-API diagnostics can point back to package decorator
+> origins. Browser package imports, hosted HTTPS registry interoperability,
+> yanking, and builder/validator forms outside the documented subset remain
+> unsupported or unverified.
 
 ```zirk
 @Authorized(Role.Admin)

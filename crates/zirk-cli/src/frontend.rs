@@ -49,14 +49,27 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
         return None;
     }
     let globals = project_global_specs(loaded.project.as_ref());
-    let (program, checked, decorator_origins) = check_and_expand_decorators(
+    let expansion = check_and_expand_decorators(
         &mut loaded.sources,
         &program,
         &globals,
         loaded.project.as_ref(),
         None,
         sink,
-    )?;
+    );
+    if let Err(error) =
+        crate::zpkg::attach_imported_decorator_origins(&loaded.module_roots, &loaded.sources, sink)
+    {
+        sink.emit(
+            zirk_diagnostics::Diagnostic::error(
+                crate::codes::PACKAGE_RESOLUTION,
+                "could not restore imported decorator provenance",
+            )
+            .with_cause(error.0)
+            .with_help("reinstall the package artifact with `zirk install`"),
+        );
+    }
+    let (program, checked, decorator_origins) = expansion?;
     if sink.has_errors() {
         return None;
     }
@@ -168,19 +181,18 @@ pub fn run_frontend_ide_with_overlay_cancellable(
 
     let program = merge(&mut loaded, sink);
     let globals = project_global_specs(loaded.project.as_ref());
-    let (program, checked, decorator_origins) = match &cancellation {
+    let analysis = match &cancellation {
         _ if !program.decorator_syntax_spans.is_empty()
             || !program.decorator_declarations.is_empty() =>
         {
-            let (expanded, checked, origins) = check_and_expand_decorators(
+            check_and_expand_decorators(
                 &mut loaded.sources,
                 &program,
                 &globals,
                 loaded.project.as_ref(),
                 cancellation.clone(),
                 sink,
-            )?;
-            (expanded, checked, origins)
+            )
         }
         Some(token) => {
             let checked = zirk_sema::check_with_globals_cancellable(
@@ -194,14 +206,27 @@ pub fn run_frontend_ide_with_overlay_cancellable(
                 .expanded_program
                 .clone()
                 .unwrap_or_else(|| program.clone());
-            (expanded, checked, Vec::new())
+            Some((expanded, checked, Vec::new()))
         }
-        None => (
+        None => Some((
             program.clone(),
             zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink),
             Vec::new(),
-        ),
+        )),
     };
+    if let Err(error) =
+        crate::zpkg::attach_imported_decorator_origins(&loaded.module_roots, &loaded.sources, sink)
+    {
+        sink.emit(
+            zirk_diagnostics::Diagnostic::error(
+                crate::codes::PACKAGE_RESOLUTION,
+                "could not restore imported decorator provenance",
+            )
+            .with_cause(error.0)
+            .with_help("reinstall the package artifact with `zirk install`"),
+        );
+    }
+    let (program, checked, decorator_origins) = analysis?;
     if cancellation
         .as_ref()
         .is_some_and(|token| token.load(Ordering::Relaxed))

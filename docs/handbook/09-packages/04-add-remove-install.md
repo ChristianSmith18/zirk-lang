@@ -12,7 +12,9 @@ zirk install
 
 `add` resolves the requested constraint and shows new transitive packages,
 requirements, native code, build permissions, target restrictions, and lock
-changes before writing. `remove` removes dependencies no longer reachable but
+changes before writing. Registry artifacts are checked against configured
+trust, detached signatures, package identity/version, and the locked digest
+before `.zpkg` payloads are decoded. `remove` removes dependencies no longer reachable but
 does not silently change unrelated constraints. `install` follows the existing
 manifest/lock state and verifies content; it does not perform an implicit
 update.

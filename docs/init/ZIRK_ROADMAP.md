@@ -468,13 +468,14 @@ for target-specific validation and limitations.
 - Delivered slice: `.zkinit` discovery for `application` and `package`,
   logical package identity, quoted local imports, unquoted package imports,
   `share mod` package roots, local/vendored traversal and pre-frontend lock
-  metadata validation. Registry/Git acquisition and publication remain work
-  for the package phase.
+  metadata validation. Signed registry acquisition/publication is tested for
+  local-directory and Git transports; hosted HTTPS interoperability and
+  yanking remain package-phase work.
 - A typed declarative `.zkinit` with `project`, source roots, targets, normal/dev dependencies, application globals, and one finite `requires` list.
 - Applications select `entry`; packages select importable `root`. The selected file executes top-level statements, so source `fn main` is not required.
 - Exact user consent is stored outside the repository and checked at each protected operation; no permission phase or application `permissions` block exists.
 - CLI includes `zirk init` prompts and `zirk init -y`, project-aware `run`, dependency resolution/migration, and consent inspection/revocation.
-- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs; registry/Git acquisition, package publication, and process permission APIs remain open.
+- Local/vendored package graphs and the current native network/environment APIs are implemented. `deliver-std-fs-core` and `complete-std-fs-advanced` deliver exact-resource permissions plus bounded core and advanced filesystem APIs. Signed package acquisition/publication is tested for local-directory and Git registries; hosted HTTPS interoperability, yanking, and process permission APIs remain open.
 
 **Output:** real multi-file projects, with a manifest and cross-compilation.
 
@@ -665,12 +666,16 @@ the real collections.
 
 ## Phase 8 — Packaging and distribution
 
-- Deterministic `.zpkg` v1 creation/verification, typed API and provenance,
-  bounded integrity checks, and local artifact dependencies are implemented.
-- Remaining delivery includes registry/Git acquisition, signing, publishing,
-  and broader target-specific native package linking.
-- `zirk.lock`, `zirk add/remove/install/update`, and local `zirk package`
-  operations exist; `zirk publish` remains future work.
+- Deterministic `.zpkg` v1 creation/verification, typed API and decorator
+  provenance, bounded integrity checks, and local artifact dependencies are
+  implemented. Signed immutable publication/resolution is tested with local
+  directory and Git registries, including lock and cache trust binding.
+- Remaining delivery includes hosted HTTPS registry interoperability,
+  yanking, broader target-specific native package linking, and any registry
+  behavior not covered by the local/Git fixtures.
+- `zirk.lock`, `zirk add/remove/install/update`, `zirk package`, and
+  `zirk publish` operations exist; `publish` uses an explicit owner-only key
+  file and detached signature.
 - Reproducible builds (`COMPILER_SPEC.md` section 7).
 
 ---

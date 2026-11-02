@@ -4,6 +4,15 @@ Review source identity, hashes, declared capabilities, native code, transitive d
 
 Reproducible builds, immutable releases, minimal capabilities, audit output, and lock verification reduce—but do not eliminate—supply-chain risk.
 
+Registry artifacts use a detached Ed25519 signature over the raw `.zpkg`
+digest, bound to normalized registry identity, package, version, and key ID.
+Consumers check trusted key scope and lifecycle, signature, lock binding, and
+cache integrity before decoding package API, IR, or decorator provenance.
+Private signing keys are supplied as owner-only PKCS#8 files and are not
+included in arguments, package files, lockfiles, caches, or diagnostics.
+Current registry delivery is tested for local-directory and Git transports;
+hosted HTTPS interoperability and yanking remain unimplemented or unverified.
+
 Treat a package update as a requester change. The permission fast path is
 invalidated when package version, integrity, transitive path, build code, native
 artifact, or required scope changes. The trusted CLI shows the exact delta and

@@ -58,6 +58,126 @@ fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
 
+fn interpreter_payload(output: &Output) -> String {
+    text(&output.stdout)
+        .lines()
+        .skip(1)
+        .filter(|line| !line.starts_with("[completion: ") && !line.starts_with("[diag "))
+        .collect::<Vec<_>>()
+        .join("\n")
+        + "\n"
+}
+
+fn assert_successful_pair(name: &str, source: &str, expected: &str) {
+    let (native, interpreted) = run_pair(name, source);
+    assert!(
+        native.status.success(),
+        "native {name} failed:\n{}\n{}",
+        text(&native.stdout),
+        text(&native.stderr)
+    );
+    assert!(
+        interpreted.status.success(),
+        "interpreter harness {name} failed:\n{}",
+        text(&interpreted.stdout)
+    );
+    assert_eq!(text(&native.stdout), expected, "native output for {name}");
+    assert_eq!(
+        interpreter_payload(&interpreted),
+        expected,
+        "interpreter output for {name}"
+    );
+}
+
+#[test]
+fn all_documented_decorator_targets_and_validation_paths_match_both_engines() {
+    // These cases jointly cover class, attribute, function, method, and
+    // parameter targets; parameter validators on functions, methods, lambdas,
+    // and initializers; generated declarations; repeatable applications; and
+    // handled wrapper/validation failures.
+    let cases = [
+        (
+            "class_target",
+            include_str!("../../../demo/50-decorador-clase.zrk"),
+            "generated public id: 0\ngenerated route: GET /users\n",
+        ),
+        (
+            "attribute_target",
+            include_str!("../../../demo/51-decorador-atributo.zrk"),
+            "Ada\n",
+        ),
+        (
+            "function_target",
+            include_str!("../../../demo/52-decorador-funcion.zrk"),
+            "outer before greet\naround before greet\ninner before greet\ninner after hello Ada\naround after greet\nouter after hello Ada\nhello Ada!\n",
+        ),
+        (
+            "method_target",
+            include_str!("../../../demo/53-decorador-metodo.zrk"),
+            "before greet\nafter hello Ada\nhello Ada\n",
+        ),
+        (
+            "parameter_target",
+            include_str!("../../../demo/54-decorador-parametro.zrk"),
+            "3\n",
+        ),
+        (
+            "parameter_range",
+            include_str!("../../../demo/fixtures/54-parametro-rango.zrk"),
+            "3\n@Range requires `value` to be at most 5\n@Range requires `value` to be at least 2\n",
+        ),
+        (
+            "all_parameter_contexts",
+            include_str!("../../../demo/fixtures/59-parametro-lambda-validation.zrk"),
+            "function: 3\nfunction: @Minimum requires `value` to be at least 3\ninitializer: 3\ninitializer: @Minimum requires `value` to be at least 3\nmethod: 3\nmethod: @Minimum requires `value` to be at least 3\nlambda: 3\nlambda: @Minimum requires `value` to be at least 3\n",
+        ),
+        (
+            "repeatable_framework",
+            include_str!("../../../demo/55-decoradores-framework-repetibles.zrk"),
+            "Auth@before before\nMetrics@after after\n",
+        ),
+        (
+            "repeatable_runtime_arguments",
+            include_str!("../../../demo/56-decoradores-repetibles-runtime.zrk"),
+            "local\nouter\nlocal\nbody\n",
+        ),
+        (
+            "generic_variadic_around",
+            include_str!("../../../demo/57-decorador-around-generico-variadico.zrk"),
+            "generic\nab\nmethod\nmethod:method-default\nnamed:right\nleft:default\nnamed:right\nsuffix!\nsuffix?\nempty\none\none\nempty\nmethod-one\nabc\n",
+        ),
+        (
+            "repeatable_wrapper_forms",
+            include_str!("../../../demo/58-decoradores-repetibles-todas-las-capas.zrk"),
+            "before outer\nbefore inner\nbody\nafter inner\nafter outer\nok\nbefore outer\nbefore inner\nbody\ncatch inner\ncatch outer\nescaped failure\n",
+        ),
+        (
+            "generated_class_surface",
+            include_str!("../../../demo/59-decoradores-generacion-completa.zrk"),
+            "generated field: 0\ngenerated method: ready\ngenerated contract: Ada\ngenerated descriptor: GET /users\n",
+        ),
+        (
+            "wrapper_throws",
+            include_str!("../../../demo/fixtures/53-wrapper-throws.zrk"),
+            "before fail\ncaught wrapper\nstill visible\nrecovered handled\n42\nstill visible alternate\n",
+        ),
+        (
+            "generic_and_override_expansion",
+            include_str!("../../../demo/fixtures/56-generic-and-override-expansion.zrk"),
+            "base wrapper\nbase\nchild\n",
+        ),
+        (
+            "bounded_expansion_rounds",
+            include_str!("../../../demo/fixtures/57-expansion-en-rondas.zrk"),
+            "0\n",
+        ),
+    ];
+
+    for (name, source, expected) in cases {
+        assert_successful_pair(name, source, expected);
+    }
+}
+
 #[test]
 fn generic_constraints_methods_and_variadic_around_match_both_engines() {
     let (native, interpreted) = run_pair(
@@ -78,13 +198,7 @@ fn generic_constraints_methods_and_variadic_around_match_both_engines() {
         text(&interpreted.stderr)
     );
     assert_eq!(text(&native.stdout), expected);
-    let interpreted_payload = text(&interpreted.stdout)
-        .lines()
-        .skip(1)
-        .filter(|line| !line.starts_with("[completion: "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(format!("{interpreted_payload}\n"), expected);
+    assert_eq!(interpreter_payload(&interpreted), expected);
 }
 
 #[test]
@@ -107,13 +221,7 @@ fn repeatable_runtime_wrapper_values_match_both_engines() {
         text(&interpreted.stderr)
     );
     assert_eq!(text(&native.stdout), expected);
-    let interpreted_payload = text(&interpreted.stdout)
-        .lines()
-        .skip(1)
-        .filter(|line| !line.starts_with("[completion: "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(format!("{interpreted_payload}\n"), expected);
+    assert_eq!(interpreter_payload(&interpreted), expected);
 }
 
 #[test]
@@ -136,13 +244,7 @@ fn repeatable_before_after_and_catch_values_match_both_engines() {
         text(&interpreted.stderr)
     );
     assert_eq!(text(&native.stdout), expected);
-    let interpreted_payload = text(&interpreted.stdout)
-        .lines()
-        .skip(1)
-        .filter(|line| !line.starts_with("[completion: "))
-        .collect::<Vec<_>>()
-        .join("\n");
-    assert_eq!(format!("{interpreted_payload}\n"), expected);
+    assert_eq!(interpreter_payload(&interpreted), expected);
 }
 
 #[test]

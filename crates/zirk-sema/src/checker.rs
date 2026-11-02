@@ -11910,6 +11910,9 @@ impl<'a> Checker<'a> {
             || (actual.base == Base::Object
                 && matches!(expected.base, Base::Contract(_) | Base::ContractInstance(_))
                 && (!actual.nullable || expected.nullable))
+            || (self.decorator_expansion_mode
+                && matches!(actual.base, Base::Class(id) if self.decorated_class_ids.contains(&id))
+                && matches!(expected.base, Base::Contract(_) | Base::ContractInstance(_)))
             || self.is_subclass_of(actual, expected)
             || self.bare_enum_matches_instance(actual, expected)
         {
@@ -12176,6 +12179,18 @@ impl<'a> Checker<'a> {
             return Ok(false);
         }
         if expected.variadic != actual.variadic {
+            return Ok(false);
+        }
+        // Errors are part of the callable effect contract. A value that may
+        // throw cannot be stored where the written function type promises no
+        // throws, since that would make a later indirect call evade the
+        // caller's catch/throws analysis.
+        if actual.throws.iter().any(|thrown| {
+            !expected
+                .throws
+                .iter()
+                .any(|allowed| self.is_subclass_of(*thrown, *allowed))
+        }) {
             return Ok(false);
         }
         // Function inputs are contravariant: an implementation must accept
@@ -14904,6 +14919,7 @@ impl<'a> Checker<'a> {
         let id = self.intern_fn_type(FnType {
             params,
             returns,
+            throws: Vec::new(),
             variadic: None,
         });
         let ty = Type::of(Base::Function(id));
@@ -15154,6 +15170,7 @@ impl<'a> Checker<'a> {
             .unwrap_or(FnType {
                 params: Vec::new(),
                 returns: Type::UNKNOWN,
+                throws: Vec::new(),
                 variadic: None,
             });
         if signature.params.len() != 1 {
@@ -17459,6 +17476,21 @@ impl<'a> Checker<'a> {
     /// without every `Clone`-eligible class needing to spell out
     /// `implements Clone` by hand.
     fn satisfies_constraint(&mut self, arg: Type, constraint: Type) -> bool {
+        // The expansion coordinator performs a provisional semantic pass
+        // before typed class builders have committed their additive
+        // conformance records. Permit a decorated class to satisfy a contract
+        // provisionally; the mandatory ordinary semantic recheck validates
+        // the actual generated contract and all required members before any
+        // program can proceed to code generation.
+        if self.decorator_expansion_mode
+            && matches!(arg.base, Base::Class(id) if self.decorated_class_ids.contains(&id))
+            && matches!(
+                constraint.base,
+                Base::Contract(_) | Base::ContractInstance(_)
+            )
+        {
+            return true;
+        }
         // Primitive parsers are compiler intrinsics and cannot declare a
         // source-level implementation of this static parsing protocol.
         if let Base::ContractInstance(instance_id) = constraint.base
@@ -17755,6 +17787,7 @@ impl<'a> Checker<'a> {
                 Base::Function(self.intern_fn_type(FnType {
                     params,
                     returns,
+                    throws: function.throws.clone(),
                     variadic: function.variadic,
                 }))
             }
@@ -18443,6 +18476,7 @@ impl<'a> Checker<'a> {
             self.fn_types.push(FnType {
                 params: Vec::new(),
                 returns: result,
+                throws: Vec::new(),
                 variadic: None,
             });
             let fn_type = (self.fn_types.len() - 1) as u32;
@@ -19566,6 +19600,7 @@ impl<'a> Checker<'a> {
         self.fn_types.push(FnType {
             params: Vec::new(),
             returns: Type::VOID,
+            throws: Vec::new(),
             variadic: None,
         });
         let fn_type = (self.fn_types.len() - 1) as u32;
@@ -22751,6 +22786,7 @@ impl<'a> Checker<'a> {
         self.fn_types.push(FnType {
             params: Vec::new(),
             returns: result,
+            throws: Vec::new(),
             variadic: None,
         });
         let fn_type = (self.fn_types.len() - 1) as u32;
@@ -23428,6 +23464,7 @@ impl<'a> Checker<'a> {
             let id = self.intern_fn_type(FnType {
                 params: signature.param_types(),
                 returns: signature.returns,
+                throws: signature.throws.clone(),
                 variadic: signature
                     .params
                     .iter()
@@ -25384,6 +25421,7 @@ impl<'a> Checker<'a> {
                             self.intern_fn_type(FnType {
                                 params,
                                 returns,
+                                throws: method.throws.clone(),
                                 variadic: method
                                     .params
                                     .iter()
@@ -29334,6 +29372,13 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // A lambda's body is checked when the closure is invoked, not when
+        // the closure value is created. Keep its escaping errors on the
+        // callable type so a later invocation participates in the caller's
+        // try/throws analysis. A surrounding catch does not lexically cover
+        // an invocation that may happen after the catch has ended.
+        let enclosing_pending_throws = std::mem::take(&mut self.pending_throws);
+        let enclosing_catch_type = self.catch_type.take();
         match &*expr.body {
             LambdaBody::Expr(e) => {
                 let saved_expected = self.expected_type;
@@ -29356,6 +29401,9 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let lambda_throws = std::mem::take(&mut self.pending_throws);
+        self.pending_throws = enclosing_pending_throws;
+        self.catch_type = enclosing_catch_type;
         let captures = self.finish_capture_scope(enclosing_depth);
         self.flow_state.restore(outer_flow);
         self.current_return = enclosing_return;
@@ -29364,6 +29412,7 @@ impl<'a> Checker<'a> {
         let shape = FnType {
             params: params.iter().map(|p| p.ty).collect(),
             returns,
+            throws: lambda_throws,
             variadic: params.iter().position(|parameter| parameter.variadic),
         };
 
@@ -30509,6 +30558,12 @@ impl<'a> Checker<'a> {
         let class = &self.classes[id as usize];
         let class_name = class.name.clone();
         let Some(method) = class.method(&field.name.name).cloned() else {
+            if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
+                for arg in &expr.args {
+                    self.check_expr(&arg.value);
+                }
+                return Type::DYNAMIC;
+            }
             // Naming a field where a method is called is its own mistake, and
             // saying "not callable" would send the reader looking for a typo.
             if class.field(&field.name.name).is_some() {
@@ -37216,6 +37271,12 @@ impl<'a> Checker<'a> {
             return result;
         }
         let Base::Function(id) = callee.base else {
+            if self.decorator_expansion_mode && callee.base == Base::Dynamic {
+                for arg in &expr.args {
+                    self.check_expr(&arg.value);
+                }
+                return Type::DYNAMIC;
+            }
             if !callee.is_unknown() {
                 let name = self.name(callee);
                 self.error(
@@ -37338,6 +37399,7 @@ impl<'a> Checker<'a> {
             self.expect_assignable(expected, *actual, arg.span, &name);
         }
 
+        self.pending_throws.extend(fn_type.throws.iter().copied());
         fn_type.returns
     }
 
@@ -37397,6 +37459,11 @@ impl<'a> Checker<'a> {
                 self.error(codes::TYPE_MISMATCH, expr.span, "arguments are not valid for every callable alternative", "a union callable can refer to any member at runtime", Some("narrow the callable before calling it or use arguments accepted by all alternatives".into()));
                 return Some(Type::UNKNOWN);
             }
+            self.pending_throws.extend(
+                signatures
+                    .iter()
+                    .flat_map(|signature| signature.throws.iter().copied()),
+            );
             let returns = signatures
                 .into_iter()
                 .map(|signature| signature.returns)
@@ -38421,6 +38488,7 @@ impl<'a> Checker<'a> {
                 Base::Function(self.intern_fn_type(FnType {
                     params,
                     returns,
+                    throws: function.throws.clone(),
                     variadic: function.variadic,
                 }))
             }
@@ -39034,6 +39102,9 @@ impl<'a> Checker<'a> {
 
     /// Checks that a value may be stored where a type is expected.
     fn expect_assignable(&mut self, expected: Type, actual: Type, span: Span, context: &str) {
+        if self.decorator_expansion_mode && actual.base == Base::Dynamic {
+            return;
+        }
         match self.assignable_relation(expected, actual) {
             Ok(true) => return,
             Ok(false) => {}
@@ -40093,12 +40164,14 @@ mod borrowed_view_checker_tests {
             checker.fn_types.push(FnType {
                 params: vec![expected],
                 returns: Type::VOID,
+                throws: Vec::new(),
                 variadic: None,
             });
             let actual_id = checker.fn_types.len() as u32;
             checker.fn_types.push(FnType {
                 params: vec![actual],
                 returns: Type::VOID,
+                throws: Vec::new(),
                 variadic: None,
             });
             expected = Type::of(Base::Function(expected_id));
