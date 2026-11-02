@@ -983,6 +983,10 @@ pub trait TypeNames {
 pub struct FnType {
     pub params: Vec<Type>,
     pub returns: Type,
+    /// Inferred errors raised when a value of this callable shape is invoked.
+    /// Written `Fn(...) => R` types start with an empty set; lambda literals
+    /// retain their inferred set so checking a later closure call is sound.
+    pub throws: Vec<Type>,
     /// Index of the trailing variadic parameter, if this callable accepts
     /// spread arguments. The parameter type remains the element type; runtime
     /// closure ABIs collect those values into one `List<T>` argument.

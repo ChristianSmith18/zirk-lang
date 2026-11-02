@@ -293,6 +293,8 @@ fn lock_local_dependency(root: &Path, package: &str, dependency_dir: &str) {
         source: "local".into(),
         locator: format!("path:{dependency_dir}"),
         revision: None,
+        registry_identity: None,
+        signing_key_id: None,
         hash: format!("sha256:{hash}"),
         package_root: manifest.entry.to_string_lossy().into_owned(),
     };
@@ -1591,6 +1593,8 @@ fn a_tampered_local_package_is_rejected_before_its_body_is_checked() {
         source: "local".into(),
         locator: "path:dep".into(),
         revision: None,
+        registry_identity: None,
+        signing_key_id: None,
         hash: format!("sha256:{}", "0".repeat(64)),
         package_root: "src/package.zrk".into(),
     };

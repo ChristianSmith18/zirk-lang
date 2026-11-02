@@ -9,7 +9,7 @@
 | `prepare` | Audit permissions, targets, and publication |
 | `add`, `remove`, `install`, `update` | Manage and lock dependencies |
 | `package create`, `package verify` | Build and validate local deterministic `.zpkg` v1 artifacts |
-| `publish`, `doc` | Publish artifacts or generate docs; publication remains unavailable |
+| `publish`, `doc` | `publish [--registry NAME] --key-id ID --signing-key FILE` publishes a signed immutable package; hosted HTTPS registry interoperability and `doc` generation remain unavailable |
 | `permissions show`, `diff`, `approve`, `revoke`, `history` | Inspect and manage signed external consent |
 | `cache show`, `clean` | Inspect or remove reusable artifacts without affecting correctness |
 

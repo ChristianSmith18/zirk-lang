@@ -43,6 +43,8 @@ fn dispatch(args: &[String]) -> i32 {
         Some("update") if args.len() == 1 => install(true),
         #[cfg(feature = "backend")]
         Some("package") => package(&args[1..]),
+        #[cfg(feature = "backend")]
+        Some("publish") => publish(&args[1..]),
         #[cfg(not(target_arch = "wasm32"))]
         Some("permissions") => permissions(&args[1..]),
         Some("uninstall") => uninstall(&args[1..]),
@@ -416,6 +418,73 @@ fn package(args: &[String]) -> i32 {
             "unknown `zirk package` action",
             &format!("unsupported action `{action}`"),
             Some("run `zirk package create` or `zirk package verify`"),
+        ),
+    }
+}
+
+#[cfg(feature = "backend")]
+fn publish(args: &[String]) -> i32 {
+    let mut registry = "default".to_owned();
+    let mut registry_seen = false;
+    let mut key_id = None;
+    let mut signing_key = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--registry" if index + 1 < args.len() && !registry_seen => {
+                registry = args[index + 1].clone();
+                registry_seen = true;
+                index += 2;
+            }
+            "--key-id" if index + 1 < args.len() && key_id.is_none() => {
+                key_id = Some(args[index + 1].clone());
+                index += 2;
+            }
+            "--signing-key" if index + 1 < args.len() && signing_key.is_none() => {
+                signing_key = Some(PathBuf::from(&args[index + 1]));
+                index += 2;
+            }
+            option => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "invalid `zirk publish` arguments",
+                    &format!("unsupported, duplicate, or incomplete option `{option}`"),
+                    Some("run `zirk publish [--registry NAME] --key-id ID --signing-key FILE`"),
+                );
+            }
+        }
+    }
+    let Some(key_id) = key_id else {
+        return fail(
+            codes::INVALID_USAGE,
+            "`zirk publish` requires `--key-id`",
+            "the trusted signing identity must be selected explicitly",
+            Some("run `zirk publish [--registry NAME] --key-id ID --signing-key FILE`"),
+        );
+    };
+    let Some(signing_key) = signing_key else {
+        return fail(
+            codes::INVALID_USAGE,
+            "`zirk publish` requires `--signing-key`",
+            "provide a path to an owner-only Ed25519 PKCS#8 credential file",
+            Some("private key bytes are never accepted as command-line arguments"),
+        );
+    };
+    match zirk_cli::packages::publish_current_project(&registry, &key_id, &signing_key) {
+        Ok(published) => {
+            println!("Published {}@{}", published.package, published.version);
+            println!("digest: {}", published.artifact_digest);
+            println!("registry: {}", published.registry_identity);
+            println!("signing key: {}", published.signing_key_id);
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            "could not publish package",
+            &error.to_string(),
+            Some(
+                "check the package, signing credential, registry endpoint, and trust configuration",
+            ),
         ),
     }
 }
@@ -1000,6 +1069,9 @@ fn help() {
     {
         println!("  package create [project] [--output FILE]  create a portable `.zpkg`");
         println!("  package verify <FILE.zpkg>  verify artifact integrity and schemas");
+        println!(
+            "  publish [--registry NAME] --key-id ID --signing-key FILE  publish a signed package"
+        );
     }
     #[cfg(not(target_arch = "wasm32"))]
     println!(

@@ -27,16 +27,19 @@ grant it.
 zirk format --check
 zirk lint
 zirk test
-zirk prepare
-zirk package
-zirk publish
+zirk package create --output slug.zpkg
+zirk package verify slug.zpkg
+zirk publish --registry default --key-id release-2026 --signing-key /secure/path/release.pk8
 ```
 
-`prepare` checks documentation, license, public API compatibility, target/native
-metadata, permission requirements, lock integrity, and reproducibility. Inspect
-the generated package: manifest, `public.api`, portable IR, README, LICENSE, and
-documentation. It must contain no secret, ambient path, undeclared generated
-file, or target object presented as portable implementation.
+Configure the registry endpoint and trusted public key as described in
+[Publishing](../09-packages/07-publishing.md) before running the last command.
+`zirk prepare` is not an implemented command. Inspect the generated package:
+manifest, `public.api`, portable IR, README, LICENSE, and documentation. It
+must contain no secret, ambient path, undeclared generated file, or target
+object presented as portable implementation. Current tested publication
+transports are local-directory and Git registries; hosted HTTPS interoperability
+and package yanking are not implemented or verified.
 
 Publish a new immutable semantic version; never replace bytes for an existing
 version. Test source behavior plus a consumer fixture that imports only the
@@ -49,8 +52,10 @@ published API. See [Packages](../09-packages/README.md),
 - **Prerequisites:** modules, `share`, library `requires`, testing, and packages.
 - **Expected success:** a verified immutable `.zpkg` with one documented public
   function and reproducible metadata.
-- **Failure recovery:** preparation blocks incompatible API, missing license,
-  secret/path leakage, or undeclared authority before publication.
+- **Failure recovery:** package creation, verification, signing, trust, or
+  registry rejection prevents the version from becoming visible. Conflicting
+  bytes cannot replace an immutable version; interrupted staging is not
+  resolvable.
 - **Next:** wrap a target-specific [C library](06-call-a-c-library.md).
 
 ---

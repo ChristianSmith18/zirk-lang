@@ -336,8 +336,12 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_new(
 
 /// Return the static runtime type tag for a dynamic value, or zero for an
 /// invalid handle.
+///
+/// # Safety
+/// `value` must be null or point to a live dynamic value allocated by this
+/// runtime.
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_dynamic_value_tag(value: *mut c_void) -> u32 {
+pub unsafe extern "C" fn zirk_rt_dynamic_value_tag(value: *mut c_void) -> u32 {
     if value.is_null() {
         return 0;
     }
@@ -685,7 +689,7 @@ unsafe fn json5_value_to_dynamic(
                 let item = unsafe {
                     json5_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
                 }?;
-                if zirk_rt_object_set(object, key, item) != 0 {
+                if unsafe { zirk_rt_object_set(object, key, item) } != 0 {
                     return Err(());
                 }
             }
@@ -1329,7 +1333,7 @@ unsafe fn json_value_to_dynamic(
                 let item = unsafe {
                     json_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
                 }?;
-                if zirk_rt_object_set(object, key, item) != 0 {
+                if unsafe { zirk_rt_object_set(object, key, item) } != 0 {
                     return Err(());
                 }
             }
@@ -1568,8 +1572,12 @@ pub extern "C" fn zirk_rt_object_key_at(object: *mut c_void, index: usize) -> *m
 /// sealing prevents insertion, and -1 for a null/invalid handle. Existing
 /// values can be replaced after sealing; language-level mutability is
 /// enforced by the checker.
+///
+/// # Safety
+/// `object` must be null or a live object handle, and non-null `key` and
+/// `value` must point to live runtime string and dynamic-value handles.
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_object_set(
+pub unsafe extern "C" fn zirk_rt_object_set(
     object: *mut c_void,
     key: *mut c_void,
     value: *mut c_void,
@@ -1781,7 +1789,7 @@ pub unsafe extern "C" fn zirk_rt_object_conform(
                 return 1;
             }
             let actual_tag = dynamic
-                .map(|property| zirk_rt_dynamic_value_tag(property.value as *mut c_void))
+                .map(|property| unsafe { zirk_rt_dynamic_value_tag(property.value as *mut c_void) })
                 .or_else(|| declared.map(|field| field.tag));
             let tag_matches = match (requirement.tag, actual_tag) {
                 (0, _) => true,
@@ -1971,6 +1979,16 @@ pub(crate) unsafe fn drop_dynamic_value_body(value: *mut c_void) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // Test handles come from this module's constructors; localize the FFI
+    // safety contract instead of repeating unchecked calls in each test.
+    fn zirk_rt_object_set(object: *mut c_void, key: *mut c_void, value: *mut c_void) -> i32 {
+        unsafe { super::zirk_rt_object_set(object, key, value) }
+    }
+
+    fn zirk_rt_dynamic_value_tag(value: *mut c_void) -> u32 {
+        unsafe { super::zirk_rt_dynamic_value_tag(value) }
+    }
 
     fn key(text: &str) -> *mut c_void {
         crate::string::alloc_owned(text)

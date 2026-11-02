@@ -1,0 +1,2 @@
+package acme.decorated;
+share mod api from "./api";

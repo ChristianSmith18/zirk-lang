@@ -4144,6 +4144,7 @@ fn materialize_specialized_type(
                     checked.fn_types.push(zirk_sema::FnType {
                         params,
                         returns,
+                        throws: function.throws.clone(),
                         variadic: function.variadic,
                     });
                     checked
@@ -4152,7 +4153,10 @@ fn materialize_specialized_type(
                     function_id
                 };
                 Base::Function(function_id)
-            } else if params == function.params && returns == function.returns {
+            } else if params == function.params
+                && returns == function.returns
+                && function.throws == checked.fn_types[id as usize].throws
+            {
                 Base::Function(id)
             } else {
                 let function_id = checked
@@ -4163,6 +4167,7 @@ fn materialize_specialized_type(
                         !capturing_ids.contains(&(candidate_id as u32))
                             && candidate.params == params
                             && candidate.returns == returns
+                            && candidate.throws == function.throws
                             && candidate.variadic == function.variadic
                     })
                     .unwrap_or_else(|| {
@@ -4170,6 +4175,7 @@ fn materialize_specialized_type(
                         checked.fn_types.push(zirk_sema::FnType {
                             params,
                             returns,
+                            throws: function.throws.clone(),
                             variadic: function.variadic,
                         });
                         function_id as usize
@@ -6371,6 +6377,7 @@ impl<'a> FunctionLowering<'a> {
         let shape = FnType {
             params: signature.param_types(),
             returns: signature.returns,
+            throws: signature.throws.clone(),
             variadic: signature
                 .params
                 .iter()
@@ -6701,6 +6708,7 @@ impl<'a> FunctionLowering<'a> {
                 let shape = FnType {
                     params,
                     returns,
+                    throws: Vec::new(),
                     variadic: None,
                 };
                 let id = self
@@ -11560,14 +11568,15 @@ impl<'a> FunctionLowering<'a> {
                 let returns = layout.returns;
                 let args = self.lower_callable_args(e, &layout);
                 let callee = self.reload(held, e.callee.span());
-                self.emit(
+                let result = self.emit(
                     InstKind::CallCallable {
                         callable: callee,
                         args,
                     },
                     returns,
                     span,
-                )
+                );
+                self.lower_throws_check(result, returns, span)
             }
 
             ast::Expr::Call(e) => {

@@ -560,6 +560,53 @@ main();"#;
         lock.contains("acme.tags"),
         "lockfile contains both artifacts"
     );
+    let verified_models = zirk_cli::zpkg::read(&artifact).expect("read installed model artifact");
+    zirk_cli::zpkg::verify_payload(&verified_models).expect("verify installed model artifact");
+    let model_cache = app
+        .join(".zirk/packages/acme.models/1.2.3")
+        .join(verified_models.integrity.trim_start_matches("sha256:"));
+    for metadata in ["source-map.json", "provenance.json"] {
+        assert_eq!(
+            std::fs::read(model_cache.join(".zirk").join(metadata)).unwrap(),
+            verified_models.entries[metadata],
+            "artifact import retains `{metadata}` for consumer tooling"
+        );
+    }
+    let cached_api: zirk_cli::zpkg::PortableApi =
+        serde_json::from_slice(&std::fs::read(model_cache.join(".zirk/public.api.json")).unwrap())
+            .expect("read materialized typed API");
+    let generated_user = cached_api
+        .declarations
+        .iter()
+        .find(|declaration| declaration.name == "User")
+        .expect("generated API declaration survives artifact import");
+    let generated_id = generated_user
+        .members
+        .iter()
+        .find(|member| member.name == "id")
+        .expect("generated member survives artifact import");
+    assert!(!generated_id.generated_by.is_empty());
+    let cached_origins: zirk_cli::zpkg::PortableProvenance =
+        serde_json::from_slice(&std::fs::read(model_cache.join(".zirk/provenance.json")).unwrap())
+            .expect("read materialized provenance");
+    assert!(generated_id.generated_by.iter().all(|origin_id| {
+        cached_origins
+            .origins
+            .iter()
+            .any(|origin| &origin.id == origin_id)
+    }));
+    let provenance_path = model_cache.join(".zirk/provenance.json");
+    let original_provenance = std::fs::read(&provenance_path).unwrap();
+    std::fs::write(&provenance_path, b"{}").expect("tamper materialized provenance");
+    assert!(
+        zirk_cli::zpkg::verify_materialized_api_package(&verified_models, &model_cache)
+            .unwrap_err()
+            .0
+            .contains("metadata `.zirk/provenance.json`"),
+        "tampered imported provenance must be rejected"
+    );
+    std::fs::write(&provenance_path, original_provenance)
+        .expect("restore verified materialized provenance");
 
     let mut source_diagnostics = zirk_diagnostics::DiagnosticSink::new();
     let source_frontend = zirk_cli::frontend::run_frontend(&source_app, &mut source_diagnostics)
@@ -719,4 +766,122 @@ main();"#;
         String::from_utf8_lossy(&stale.stderr)
     );
     std::fs::remove_dir_all(root).expect("remove artifact test workspace");
+}
+
+#[test]
+fn imported_zpkg_semantic_diagnostic_points_to_decorator_origin_without_source() {
+    let root = workspace().with_file_name(format!("zirk-zpkg-origin-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    let package = root.join("package");
+    let app = root.join("app");
+    std::fs::create_dir_all(package.join("src")).expect("create producer source root");
+    std::fs::create_dir_all(app.join("src")).expect("create consumer source root");
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"acme.origins\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\nsource \"src\";\n",
+    )
+    .expect("write producer manifest");
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package acme.origins; share mod api from \"./api\";",
+    )
+    .expect("write producer root module");
+    std::fs::write(
+        package.join("src/api.zrk"),
+        "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+         fn dec WithGeneratedId() { class(target) { match target.transform { Augment(builder) => { builder.add_member(MemberDescriptor(\"id\", \"Int32\", \"public\", \"immutable\", false)); } _ => {} } } }\n\
+         @WithGeneratedId share class User {}",
+    )
+    .expect("write decorated producer API");
+    let original_artifact = root.join("origins.zpkg");
+    zirk_cli::zpkg::create_from_project(&package, &original_artifact)
+        .expect("create source-free producer artifact");
+
+    let original = zirk_cli::zpkg::read(&original_artifact).expect("read producer artifact");
+    let mut api: zirk_cli::zpkg::PortableApi =
+        serde_json::from_slice(&original.entries["public.api.json"]).unwrap();
+    let user = api
+        .declarations
+        .iter_mut()
+        .find(|declaration| declaration.name == "User")
+        .expect("find decorated declaration");
+    let generated_id = user
+        .members
+        .iter_mut()
+        .find(|member| member.name == "id")
+        .expect("find generated field");
+    assert!(!generated_id.generated_by.is_empty());
+    generated_id.returns = Some("MissingGeneratedType".into());
+    generated_id.signature = generated_id
+        .signature
+        .replace("Int32", "MissingGeneratedType");
+    zirk_cli::zpkg::refresh_typed_api_fingerprint(&mut api).unwrap();
+
+    let mut entries = std::collections::BTreeMap::new();
+    for indexed in &original.index.entries {
+        let bytes = if indexed.path == "public.api.json" {
+            serde_json::to_vec(&api).unwrap()
+        } else {
+            original.entries[&indexed.path].clone()
+        };
+        entries.insert(indexed.path.clone(), (indexed.kind.clone(), bytes));
+    }
+    let invalid_api_artifact = root.join("invalid-generated-api.zpkg");
+    let bytes = zirk_cli::zpkg::encode("acme.origins", "1.0.0", entries).unwrap();
+    zirk_cli::zpkg::write_atomic(&invalid_api_artifact, &bytes).unwrap();
+
+    std::fs::write(
+        app.join(".zkinit"),
+        "project { name: \"acme.origin-consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\n\
+         dependencies { acme.origins: { from: \"path:../invalid-generated-api.zpkg\"; version: \"^1.0\"; }; }\n",
+    )
+    .expect("write consumer manifest");
+    std::fs::write(
+        app.join("src/main.zrk"),
+        "import { User } from acme.origins::api; fn main(): Void { inmut user: User = User(); } main();",
+    )
+    .expect("write source-free consumer");
+    std::fs::remove_dir_all(&package).expect("remove producer source checkout");
+    zirk_cli::packages::install_project(&app, true).expect("install artifact without sources");
+
+    let mut diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    assert!(
+        zirk_cli::frontend::run_frontend(&app, &mut diagnostics).is_none(),
+        "the deliberately invalid generated API must fail semantic analysis"
+    );
+    let diagnostic = diagnostics
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| {
+            diagnostic.related.iter().any(|related| {
+                related.location.file == "zirk-package://acme.origins/1.0.0/src/api.zrk"
+                    && related.message.contains("@WithGeneratedId")
+            })
+        })
+        .unwrap_or_else(|| {
+            panic!(
+                "imported API error must carry the decorator origin:\n{}",
+                diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+            )
+        });
+    let origin = diagnostic
+        .related
+        .iter()
+        .find(|related| related.message.contains("@WithGeneratedId"))
+        .unwrap();
+    assert_eq!(origin.location.line, 3);
+    assert_eq!(origin.location.column, 1);
+    assert!(
+        diagnostic
+            .location
+            .as_ref()
+            .unwrap()
+            .file
+            .contains(".zirk/packages")
+    );
+    assert!(
+        !package.exists(),
+        "the consumer diagnostic must not rely on package source checkout"
+    );
+    let _ = std::fs::remove_dir_all(root);
 }

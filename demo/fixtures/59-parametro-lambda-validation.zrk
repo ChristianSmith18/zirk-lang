@@ -1,0 +1,64 @@
+import { stdout } from std.io;
+
+fn dec Minimum(minimum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_at_least(minimum);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bounded(@Minimum(3) value: Int32): Int32 {
+    return value;
+}
+
+class Counter {
+    value: Int32;
+
+    construct(@Minimum(3) value: Int32) {
+        this.value = value;
+    }
+
+    checked(@Minimum(3) value: Int32): Int32 {
+        return value;
+    }
+}
+
+fn main(): Void {
+    inmut checked = (@Minimum(3) value: Int32): Int32 => value;
+
+    try {
+        stdout.println("function: " + bounded(3).to_string());
+        _ = bounded(2);
+    } catch InvalidArgumentError(error) {
+        stdout.println("function: " + error.message());
+    }
+
+    try {
+        inmut valid_counter: Counter = Counter(3);
+        stdout.println("initializer: " + valid_counter.value.to_string());
+        _ = Counter(2);
+    } catch InvalidArgumentError(error) {
+        stdout.println("initializer: " + error.message());
+    }
+
+    try {
+        inmut method_counter: Counter = Counter(4);
+        stdout.println("method: " + method_counter.checked(3).to_string());
+        _ = method_counter.checked(2);
+    } catch InvalidArgumentError(error) {
+        stdout.println("method: " + error.message());
+    }
+
+    try {
+        stdout.println("lambda: " + checked(3).to_string());
+        _ = checked(2);
+    } catch InvalidArgumentError(error) {
+        stdout.println("lambda: " + error.message());
+    }
+}
+
+main();

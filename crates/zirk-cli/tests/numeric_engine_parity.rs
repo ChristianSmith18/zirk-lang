@@ -395,7 +395,7 @@ fn main(): Void {
     stdout.println((Time(23, 59, 59, 999999999) + 1ns).to_string());
 }
 main();"#,
-        "23:00:00\n01:30:00\n23:59:59.999999999\n00:00:00\n",
+        "TimeShift.clock(time=23:00:00.000000000, day_offset=-1, duration_ns=-7200000000000)\nTimeShift.clock(time=01:30:00.000000000, day_offset=1, duration_ns=7200000000000)\nTimeShift.clock(time=23:59:59.999999999, day_offset=-1, duration_ns=-1)\nTimeShift.clock(time=00:00:00.000000000, day_offset=1, duration_ns=1)\n",
     );
 
     for (name, expression) in [

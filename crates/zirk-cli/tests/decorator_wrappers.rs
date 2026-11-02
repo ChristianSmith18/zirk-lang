@@ -61,6 +61,66 @@ fn concrete_method_wrappers_run_and_bodyless_wrapping_is_rejected() {
 }
 
 #[test]
+fn abstract_method_inspection_succeeds_while_unsupported_targets_fail_explicitly() {
+    let inspection = run(&["check", "demo/fixtures/59-method-abstract-inspection.zrk"]);
+    assert!(
+        inspection.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&inspection.stderr)
+    );
+    let stderr = String::from_utf8(inspection.stderr).expect("diagnostics are UTF-8");
+    assert!(
+        stderr.contains("inspected abstract method read"),
+        "{stderr}"
+    );
+
+    let unsupported = run(&["check", "demo/fixtures/59-unsupported-decorator-target.zrk"]);
+    assert!(!unsupported.status.success());
+    let stderr = String::from_utf8(unsupported.stderr).expect("diagnostics are UTF-8");
+    assert_eq!(stderr.matches("error[E0320]").count(), 2, "{stderr}");
+    assert!(stderr.contains("construct` is not one of the five supported decorator targets"));
+    assert!(stderr.contains("enum declarations are not decorator targets"));
+
+    let invalid_lambda = run(&[
+        "check",
+        "demo/fixtures/59-parametro-lambda-tipo-invalido.zrk",
+    ]);
+    assert!(!invalid_lambda.status.success());
+    let stderr = String::from_utf8(invalid_lambda.stderr).expect("diagnostics are UTF-8");
+    assert!(stderr.contains("E0497"), "{stderr}");
+    assert!(stderr.contains("parameter `value`"), "{stderr}");
+
+    let invalid_method = run(&[
+        "check",
+        "demo/fixtures/59-parametro-metodo-tipo-invalido.zrk",
+    ]);
+    assert!(!invalid_method.status.success());
+    let stderr = String::from_utf8(invalid_method.stderr).expect("diagnostics are UTF-8");
+    assert!(stderr.contains("E0497"), "{stderr}");
+    assert!(stderr.contains("parameter `value`"), "{stderr}");
+
+    for (fixture, diagnostic) in [
+        (
+            "demo/fixtures/59-parametro-funcion-tipo-invalido.zrk",
+            "requires a non-variadic Int32 parameter",
+        ),
+        (
+            "demo/fixtures/59-parametro-metodo-tipo-invalido.zrk",
+            "requires a non-variadic Int32 parameter",
+        ),
+        (
+            "demo/fixtures/59-metodo-around-argumento-invalido.zrk",
+            "there is no implicit conversion from String to Int32",
+        ),
+    ] {
+        let invalid = run(&["check", fixture]);
+        assert!(!invalid.status.success(), "{fixture} unexpectedly passed");
+        let stderr = String::from_utf8(invalid.stderr).expect("diagnostics are UTF-8");
+        assert!(stderr.contains(diagnostic), "{fixture}: {stderr}");
+    }
+}
+
+#[test]
 fn before_and_around_wrappers_preserve_generic_default_and_variadic_parameters() {
     let output = run(&["run", "demo/fixtures/52-wrapper-firma-completa.zrk"]);
     assert!(
@@ -203,6 +263,196 @@ fn attribute_and_initialization_parameter_inspection_validate_declared_types() {
         assert!(stderr.contains(expected_message), "{stderr}");
         assert!(stderr.contains(application), "{stderr}");
     }
+}
+
+#[test]
+fn numeric_parameter_constraints_compose_minimum_and_maximum_in_order() {
+    let output = run(&["run", "demo/fixtures/54-parametro-rango.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "3",
+            "@Range requires `value` to be at most 5",
+            "@Range requires `value` to be at least 2",
+        ]
+    );
+
+    let invalid = run(&[
+        "check",
+        "demo/fixtures/54-parametro-rango-tipo-invalido.zrk",
+    ]);
+    assert!(!invalid.status.success());
+    let stderr = String::from_utf8(invalid.stderr).expect("diagnostics are UTF-8");
+    assert!(stderr.contains("E0497"), "{stderr}");
+    assert!(stderr.contains("require_at_least"), "{stderr}");
+}
+
+#[test]
+fn parameter_validation_runs_for_functions_methods_lambdas_and_initializers() {
+    let output = run(&["run", "demo/fixtures/59-parametro-lambda-validation.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "function: 3",
+            "function: @Minimum requires `value` to be at least 3",
+            "initializer: 3",
+            "initializer: @Minimum requires `value` to be at least 3",
+            "method: 3",
+            "method: @Minimum requires `value` to be at least 3",
+            "lambda: 3",
+            "lambda: @Minimum requires `value` to be at least 3",
+        ]
+    );
+}
+
+#[test]
+fn generated_method_copies_a_typed_generic_helper_and_rejects_collisions() {
+    let output = run(&["run", "demo/fixtures/59-metodo-generado.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["42", "typed"]
+    );
+
+    let collision = run(&["check", "demo/fixtures/59-metodo-generado-colision.zrk"]);
+    assert!(!collision.status.success());
+    let stderr = String::from_utf8(collision.stderr).expect("diagnostics are UTF-8");
+    assert!(stderr.contains("E0497"), "{stderr}");
+    assert!(
+        stderr.contains("generated public method `existing`"),
+        "{stderr}"
+    );
+    assert!(stderr.contains("AddIdentityMethod"), "{stderr}");
+    assert!(
+        stderr.contains("related: generated by `@AddIdentityMethod`"),
+        "{stderr}"
+    );
+
+    for (fixture, reason) in [
+        (
+            "demo/fixtures/59-metodo-generado-raw.zrk",
+            "incompatible types",
+        ),
+        (
+            "demo/fixtures/59-metodo-generado-visibilidad.zrk",
+            "MethodDescriptor",
+        ),
+    ] {
+        let invalid = run(&["check", fixture]);
+        assert!(!invalid.status.success(), "{fixture} unexpectedly passed");
+        let stderr = String::from_utf8(invalid.stderr).expect("diagnostics are UTF-8");
+        assert!(stderr.contains("E0497"), "{fixture}: {stderr}");
+        assert!(stderr.contains(reason), "{fixture}: {stderr}");
+    }
+}
+
+#[test]
+fn generated_method_collision_retains_target_application_and_source_spans() {
+    let path = repository_root().join("demo/fixtures/59-metodo-generado-colision.zrk");
+    let mut diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    assert!(zirk_cli::frontend::run_frontend(&path, &mut diagnostics).is_none());
+    let diagnostic = diagnostics
+        .diagnostics()
+        .iter()
+        .find(|diagnostic| diagnostic.code == zirk_diagnostics::Code::new("E0497"))
+        .expect("generated member collision diagnostic");
+    let primary = diagnostic
+        .location
+        .as_ref()
+        .expect("primary source location");
+    assert!(primary.file.ends_with("59-metodo-generado-colision.zrk"));
+    assert_eq!((primary.line, primary.column), (19, 17));
+    assert!(diagnostic.message.contains("@AddIdentityMethod"));
+    assert!(diagnostic.message.contains("method `existing`"));
+    assert!(diagnostic.message.contains("class `Factory`"));
+    assert!(!diagnostic.related.is_empty(), "origin chain is retained");
+    let application = &diagnostic.related[0];
+    assert!(application.message.contains("@AddIdentityMethod"));
+    assert!(application.message.contains("class `Factory`"));
+    assert!(
+        application
+            .location
+            .file
+            .ends_with("59-metodo-generado-colision.zrk")
+    );
+    assert_eq!(
+        (application.location.line, application.location.column),
+        (26, 1)
+    );
+}
+
+#[test]
+fn generated_methods_preserve_defaults_variadics_and_declared_errors() {
+    let output = run(&["run", "demo/fixtures/59-metodo-generado-firma-completa.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["42", "typed", "hello Ada", "hello Lin", "one", "negative"]
+    );
+}
+
+#[test]
+fn generated_class_demo_covers_field_method_contract_and_descriptor() {
+    let output = run(&["run", "demo/59-decoradores-generacion-completa.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "generated field: 0",
+            "generated method: ready",
+            "generated contract: Ada",
+            "generated descriptor: GET /users",
+        ]
+    );
+}
+
+#[test]
+fn invalid_later_repeatable_validator_application_commits_no_runtime_output() {
+    let output = run(&["run", "demo/fixtures/59-validator-group-transaction.zrk"]);
+    assert!(!output.status.success());
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8(output.stderr).expect("diagnostics are UTF-8");
+    assert_eq!(stderr.matches("error[E0497]").count(), 1, "{stderr}");
+    assert!(stderr.contains("cannot apply `builder.require_nonempty` to parameter `value`"));
+    assert!(stderr.contains("59-validator-group-transaction.zrk:19:5"));
+    assert!(stderr.contains("59-validator-group-transaction.zrk:20:5"));
 }
 
 #[test]

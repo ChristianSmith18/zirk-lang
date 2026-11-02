@@ -1,7 +1,7 @@
 # CLI
 
 The implemented CLI includes `init`, `run`, `build`, `check`, `migrate`,
-`package create|verify`, dependency resolution commands, and
+`package create|verify`, `publish`, dependency resolution commands, and
 `permissions inspect|diff|approve|revoke|history`.
 Other documented Zirk 1.x commands remain subject to the feature status
 catalog.
@@ -21,7 +21,25 @@ source-map/provenance schemas, and provenance references before exposing a
 package. Limits are 4 MiB for the index, 100,000 entries, 64 MiB per entry,
 512 MiB total content, and 1,024 UTF-8 bytes per path. Local `path:` references
 to `.zpkg` files retain the package's logical identity and lock the verified
-artifact digest. Remote registries, publishing, and signing are not included.
+artifact digest. Registry packages use the same import syntax and are verified
+against a detached signature, registry trust policy, identity/version, and raw
+artifact digest before decoding. Local-directory and Git registry transports
+are implemented; hosted HTTPS registry interoperability and package yanking
+are not yet verified.
+
+```sh
+zirk publish [--registry NAME] --key-id ID --signing-key FILE
+```
+
+`publish` validates the package, signs its `.zpkg` bytes with an owner-only
+Ed25519 PKCS#8 key file, and publishes the artifact and detached signature as
+an immutable version. Configure endpoints in
+`~/.config/zirk/registries.conf` and trusted public keys in
+`~/.config/zirk/registry-trust.json`. Locks pin registry identity, artifact
+digest, and key ID; ordinary locked installs do not silently rebind trust.
+Same-digest retries are idempotent, conflicting bytes are rejected, and
+interrupted staging remains invisible. The private signing key is never
+printed by the CLI.
 
 ## Initialize a project
 

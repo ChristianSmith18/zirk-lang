@@ -57,8 +57,9 @@ environment APIs, `.zkinit` editor support, and `zirk init` with interactive
 and `-y` defaults. `deliver-std-fs-core` and `complete-std-fs-advanced` add
 `Path`, bounded reads and writes, managed files, exact path consent, progressive
 file operations, bounded directories and links, temporary resources, locks,
-watchers, and async file/directory APIs. Process APIs, registry/Git
-acquisition, and package publication remain incomplete. The [feature status](../11-reference/12-feature-status.md)
+watchers, and async file/directory APIs. Signed package acquisition and
+publication are tested for local-directory and Git registries. Hosted HTTPS
+registry interoperability, yanking, and process APIs remain incomplete. The [feature status](../11-reference/12-feature-status.md)
 and [current limitations](07-current-limitations.md) pages define the current
 boundary.
 

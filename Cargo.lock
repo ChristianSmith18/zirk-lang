@@ -3068,6 +3068,7 @@ dependencies = [
 name = "zirk-cli"
 version = "0.0.0"
 dependencies = [
+ "base64",
  "bytes",
  "futures-util",
  "hmac",
@@ -3077,6 +3078,7 @@ dependencies = [
  "hyper-util",
  "libc",
  "nix",
+ "ring",
  "semver",
  "serde",
  "serde_json",
@@ -3085,6 +3087,8 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tokio-tungstenite",
+ "url",
+ "zeroize",
  "zirk-ast",
  "zirk-codegen-llvm",
  "zirk-decorators",

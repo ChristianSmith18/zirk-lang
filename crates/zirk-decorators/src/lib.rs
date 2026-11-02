@@ -83,6 +83,17 @@ struct StagedGeneratedMember {
 }
 
 #[derive(Debug, Clone)]
+struct StagedGeneratedMethod {
+    target_span: Span,
+    target_name: String,
+    decorator_name: String,
+    application_span: Span,
+    name: String,
+    helper_name: String,
+    intrinsic_span: Span,
+}
+
+#[derive(Debug, Clone)]
 struct StagedGeneratedContract {
     target_span: Span,
     target_name: String,
@@ -107,6 +118,7 @@ struct StagedRegistryEntry {
 enum GeneratedValidationRule {
     NonEmptyString,
     MinimumInt32(i128),
+    MaximumInt32(i128),
 }
 
 #[derive(Debug, Clone)]
@@ -209,6 +221,7 @@ impl ExpansionBudget {
     fn stage_generated_output(
         &mut self,
         events: &[CompileTimeIntrinsicEvent],
+        program: Option<&Program>,
     ) -> Result<(), ExpansionLimitFailure> {
         let mut expansion_nodes = 0usize;
         let mut expansion_bytes = 0usize;
@@ -219,14 +232,46 @@ impl ExpansionBudget {
             // the typed AST nodes created by supported operations. These are
             // canonical budget units, not `size_of` values, so the same
             // source reaches the same limit on 32-bit and 64-bit hosts.
-            let materialized_nodes: usize = match event.operation.as_str() {
-                "builder.add_member" | "builder.add_registry_entry" => 3,
+            let mut materialized_nodes: usize = match event.operation.as_str() {
+                "builder.add_member" | "builder.add_method" | "builder.add_registry_entry" => 3,
                 "builder.apply_to_target" => 1,
-                "builder.require_nonempty" | "builder.require_at_least" => 12,
+                "builder.require_nonempty"
+                | "builder.require_at_least"
+                | "builder.require_at_most" => 12,
                 _ => 0,
             };
+            let copied_helper_bytes = if event.operation == "builder.add_method" {
+                event
+                    .arguments
+                    .first()
+                    .and_then(|argument| match argument {
+                        CompileTimeInput::TypedRecord { fields, .. } => {
+                            descriptor_string_field(fields, "function_name")
+                        }
+                        _ => None,
+                    })
+                    .and_then(|helper_name| {
+                        program?
+                            .functions
+                            .iter()
+                            .find(|function| function.name.name == helper_name)
+                    })
+                    .and_then(|helper| helper.span.end.checked_sub(helper.span.start))
+                    .map_or(0, |length| length as usize)
+            } else {
+                0
+            };
+            // A generated method copies its helper body and signature. Source
+            // span length is a conservative host-independent upper bound for
+            // cloned syntax nodes and the corresponding source bytes.
+            materialized_nodes = materialized_nodes.checked_add(copied_helper_bytes).ok_or(
+                ExpansionLimitFailure::GeneratedNodes {
+                    limit: self.limits.nodes_per_expansion,
+                },
+            )?;
             let materialized_bytes = materialized_nodes
                 .checked_mul(GENERATED_NODE_OVERHEAD_BYTES)
+                .and_then(|bytes| bytes.checked_add(copied_helper_bytes))
                 .ok_or(ExpansionLimitFailure::GeneratedBytes {
                     limit: self.limits.bytes_per_expansion,
                 })?;
@@ -1910,12 +1955,14 @@ fn rewrite_compile_time_diagnostics(
                                 matches!(
                                     *operation,
                                     "add_member"
+                                        | "add_method"
                                         | "add_contract"
                                         | "add_descriptor"
                                         | "add_registry_entry"
                                         | "apply_to_target"
                                         | "require_nonempty"
                                         | "require_at_least"
+                                        | "require_at_most"
                                         | "add"
                                 )
                             })
@@ -1933,8 +1980,15 @@ fn rewrite_compile_time_diagnostics(
                 if let Some(operation) = operation {
                     let is_diagnostic = operation.starts_with("target.");
                     if (is_diagnostic && call.args.len() != 1)
+                        || (matches!(
+                            operation.as_str(),
+                            "builder.add_method" | "builder.add_contract"
+                        ) && call.args.len() != 1)
                         || (operation == "builder.require_nonempty" && !call.args.is_empty())
-                        || (operation == "builder.require_at_least" && call.args.len() != 1)
+                        || (matches!(
+                            operation.as_str(),
+                            "builder.require_at_least" | "builder.require_at_most"
+                        ) && call.args.len() != 1)
                         || (operation == "builder.apply_to_target" && call.args.len() != 1)
                         || call
                             .args
@@ -1974,11 +2028,17 @@ fn rewrite_compile_time_diagnostics(
                                 if is_diagnostic
                                     || (operation == "builder.add_descriptor" && index == 0)
                                     || (operation == "builder.add_registry_entry" && index == 0)
-                                    || (operation == "builder.require_at_least" && index == 0)
+                                    || (matches!(
+                                        operation.as_str(),
+                                        "builder.require_at_least" | "builder.require_at_most"
+                                    ) && index == 0)
                                     || operation == "builder.apply_to_target"
                                     || operation == "wrapper.add"
                                 {
-                                    if operation == "builder.require_at_least" {
+                                    if matches!(
+                                        operation.as_str(),
+                                        "builder.require_at_least" | "builder.require_at_most"
+                                    ) {
                                         "Int32"
                                     } else {
                                         "String"
@@ -4308,6 +4368,7 @@ fn expand_inner_round(
     }
     let mut staged_reports = Vec::new();
     let mut staged_generated_members = Vec::new();
+    let mut staged_generated_methods = Vec::new();
     let mut staged_generated_contracts = Vec::new();
     let mut staged_registry_entries = Vec::new();
     let mut staged_generated_applications = Vec::new();
@@ -4671,6 +4732,32 @@ fn expand_inner_round(
                     }
                     staged_reports.extend(reports);
                 }
+                Err(restricted_diagnostic_reason)
+                    if restricted_diagnostic_reason.contains(
+                        "target metadata and diagnostic intrinsics must use the declared target binding",
+                    ) || restricted_diagnostic_reason.contains(
+                        "target diagnostic messages may use only strings and immutable target metadata",
+                    ) =>
+                {
+                    let application_span = group
+                        .applications
+                        .first()
+                        .map(|application| application.application_span)
+                        .unwrap_or(group.target_span);
+                    sink.emit(source_error(
+                        sources,
+                        Code::new("E0497"),
+                        format!(
+                            "decorator `@{}` uses unsupported target metadata in its diagnostic",
+                            declaration.name.name
+                        ),
+                        application_span,
+                        restricted_diagnostic_reason,
+                        Some("use only immutable metadata from the declared target binding"),
+                    ));
+                    unsupported = true;
+                    break;
+                }
                 Err(_restricted_diagnostic_reason) => {
                     let token = cancellation
                         .clone()
@@ -4747,7 +4834,7 @@ fn expand_inner_round(
                         let output_limit =
                             if matches!(&execution.result, ExecutionResult::Completed { .. }) {
                                 expansion_budget
-                                    .stage_generated_output(&execution.intrinsics)
+                                    .stage_generated_output(&execution.intrinsics, Some(program))
                                     .err()
                             } else {
                                 None
@@ -4775,6 +4862,7 @@ fn expand_inner_round(
                             execution,
                             &mut staged_reports,
                             &mut staged_generated_members,
+                            &mut staged_generated_methods,
                             &mut staged_generated_contracts,
                             &mut staged_registry_entries,
                             &mut staged_generated_applications,
@@ -4858,7 +4946,10 @@ fn expand_inner_round(
                             let output_limit =
                                 if matches!(&execution.result, ExecutionResult::Completed { .. }) {
                                     expansion_budget
-                                        .stage_generated_output(&execution.intrinsics)
+                                        .stage_generated_output(
+                                            &execution.intrinsics,
+                                            Some(program),
+                                        )
                                         .err()
                                 } else {
                                     None
@@ -4887,6 +4978,7 @@ fn expand_inner_round(
                                 execution,
                                 &mut staged_reports,
                                 &mut staged_generated_members,
+                                &mut staged_generated_methods,
                                 &mut staged_generated_contracts,
                                 &mut staged_registry_entries,
                                 &mut staged_generated_applications,
@@ -4950,6 +5042,7 @@ fn expand_inner_round(
         &mut erased,
         &resolved,
         staged_generated_members,
+        staged_generated_methods,
         staged_generated_contracts,
         sink,
     ) || sink.has_errors()
@@ -5642,6 +5735,88 @@ fn decode_generated_member(
     })
 }
 
+#[allow(clippy::result_large_err)]
+fn decode_generated_method(
+    sources: &SourceMap,
+    decorator_name: &str,
+    target_name: &str,
+    target_kind: DecoratorTargetKind,
+    target_span: Span,
+    application_span: Span,
+    intrinsic: &CompileTimeIntrinsicEvent,
+) -> Result<StagedGeneratedMethod, Diagnostic> {
+    let [
+        CompileTimeInput::TypedRecord {
+            identity: zirk_interpreter::CompileTimeRecordIdentity::Object(_),
+            type_name,
+            fields,
+        },
+    ] = intrinsic.arguments.as_slice()
+    else {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` requires a typed `MethodDescriptor`"),
+            intrinsic.span,
+            "`builder.add_method` accepts one detached typed method descriptor",
+            Some("pass `MethodDescriptor(name, function_name)`"),
+        ));
+    };
+    let fields_are_exact = fields.len() == 2
+        && ["name", "function_name"]
+            .iter()
+            .all(|field| fields.iter().filter(|(name, _)| name == field).count() == 1);
+    let name = descriptor_string_field(fields, "name");
+    let helper_name = descriptor_string_field(fields, "function_name");
+    if type_name != "MethodDescriptor"
+        || !fields_are_exact
+        || name.is_none()
+        || helper_name.is_none()
+    {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` supplied a malformed MethodDescriptor"),
+            intrinsic.span,
+            "`MethodDescriptor` requires exactly String fields `name` and `function_name`",
+            Some("construct the exact typed descriptor using a top-level helper function"),
+        ));
+    }
+    if target_kind != DecoratorTargetKind::Class {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` can add methods only to classes"),
+            intrinsic.span,
+            "`builder.add_method` is a class augmentation operation",
+            Some("use it from a class decorator"),
+        ));
+    }
+    let name = name.unwrap();
+    let helper_name = helper_name.unwrap();
+    if !valid_generated_identifier(name) || !valid_generated_identifier(helper_name) {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` supplied an invalid generated method descriptor"
+            ),
+            intrinsic.span,
+            "generated method and helper names must be simple Zirk identifiers",
+            Some("use declared top-level function names and a public method identifier"),
+        ));
+    }
+    Ok(StagedGeneratedMethod {
+        target_span,
+        target_name: target_name.to_owned(),
+        decorator_name: decorator_name.to_owned(),
+        application_span,
+        name: name.to_owned(),
+        helper_name: helper_name.to_owned(),
+        intrinsic_span: intrinsic.span,
+    })
+}
+
 #[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
 fn decode_generated_contract(
     sources: &SourceMap,
@@ -6195,6 +6370,35 @@ fn decode_generated_validator(
                 ));
             };
             GeneratedValidationRule::MinimumInt32(minimum)
+        }
+        "builder.require_at_most"
+            if target_kind == DecoratorTargetKind::Parameter && phase == "Augment" =>
+        {
+            let [CompileTimeInput::Value(value)] = intrinsic.arguments.as_slice() else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid numeric validation bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_at_most` accepts one signed integer bound",
+                    Some("pass an Int32 upper bound from a parameter decorator"),
+                ));
+            };
+            let Some((_, maximum)) = value.as_signed_integer() else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid numeric validation bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_at_most` accepts one signed integer bound",
+                    Some("pass an Int32 upper bound from a parameter decorator"),
+                ));
+            };
+            GeneratedValidationRule::MaximumInt32(maximum)
         }
         _ => {
             return Err(source_error(
@@ -7416,6 +7620,9 @@ fn apply_staged_generated_validators(
             GeneratedValidationRule::MinimumInt32(_) => {
                 parameter_validation_supported(program, validator.target_span)
             }
+            GeneratedValidationRule::MaximumInt32(_) => {
+                parameter_validation_supported(program, validator.target_span)
+            }
         };
         if !supported {
             let requirement = match validator.rule {
@@ -7424,6 +7631,9 @@ fn apply_staged_generated_validators(
                 }
                 GeneratedValidationRule::MinimumInt32(_) => {
                     "`builder.require_at_least(minimum)` requires a non-variadic Int32 parameter on an executable function, method, or constructor"
+                }
+                GeneratedValidationRule::MaximumInt32(_) => {
+                    "`builder.require_at_most(maximum)` requires a non-variadic Int32 parameter on an executable function, method, or constructor"
                 }
             };
             sink.emit(source_error(
@@ -7513,6 +7723,23 @@ fn apply_staged_generated_validators(
                     return false;
                 }
             }
+            GeneratedValidationRule::MaximumInt32(maximum) => {
+                let statement = maximum_parameter_check(
+                    &validator.target_name,
+                    maximum,
+                    &validator.decorator_name,
+                    validator.application_span,
+                );
+                if !insert_parameter_validation(
+                    program,
+                    validator.target_span,
+                    "InvalidArgumentError",
+                    validator.application_span,
+                    statement,
+                ) {
+                    return false;
+                }
+            }
         }
     }
     true
@@ -7542,7 +7769,358 @@ fn find_class_with_field_mut(classes: &mut [ClassDecl], span: Span) -> Option<&m
     None
 }
 
-fn parameter_validation_supported(program: &Program, span: Span) -> bool {
+fn visit_program_lambdas_mut(
+    program: &mut Program,
+    visitor: &mut impl FnMut(&mut LambdaExpr) -> bool,
+) -> bool {
+    fn block(block: &mut Block, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        block
+            .statements
+            .iter_mut()
+            .any(|statement| stmt(statement, visitor))
+    }
+
+    fn assign_target(
+        target: &mut AssignTarget,
+        visitor: &mut impl FnMut(&mut LambdaExpr) -> bool,
+    ) -> bool {
+        match target {
+            AssignTarget::Name(_) => false,
+            AssignTarget::Field(field) => expression(&mut field.object, visitor),
+            AssignTarget::Index(index) => {
+                expression(&mut index.receiver, visitor) || expression(&mut index.index, visitor)
+            }
+        }
+    }
+
+    fn arm_body(body: &mut ArmBody, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        match body {
+            ArmBody::Expr(value) => expression(value, visitor),
+            ArmBody::Block(value) => block(value, visitor),
+        }
+    }
+
+    fn class(value: &mut ClassDecl, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        for field in &mut value.fields {
+            if field
+                .default
+                .as_mut()
+                .is_some_and(|default| expression(default, visitor))
+            {
+                return true;
+            }
+        }
+        for constructor in &mut value.constructors {
+            if constructor.params.iter_mut().any(|parameter| {
+                parameter
+                    .default
+                    .as_mut()
+                    .is_some_and(|default| expression(default, visitor))
+            }) || block(&mut constructor.body, visitor)
+            {
+                return true;
+            }
+        }
+        for method in &mut value.methods {
+            if method.params.iter_mut().any(|parameter| {
+                parameter
+                    .default
+                    .as_mut()
+                    .is_some_and(|default| expression(default, visitor))
+            }) || method
+                .body
+                .as_mut()
+                .is_some_and(|body| block(body, visitor))
+            {
+                return true;
+            }
+        }
+        value.nested.iter_mut().any(|nested| class(nested, visitor))
+    }
+
+    fn stmt(value: &mut Stmt, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        match value {
+            Stmt::Let(value) => value
+                .init
+                .as_mut()
+                .is_some_and(|init| expression(init, visitor)),
+            Stmt::MultiLet(value) => value.inits.iter_mut().any(|init| expression(init, visitor)),
+            Stmt::Assign(value) => {
+                assign_target(&mut value.target, visitor) || expression(&mut value.value, visitor)
+            }
+            Stmt::MultiAssign(value) => {
+                value
+                    .targets
+                    .iter_mut()
+                    .any(|target| assign_target(target, visitor))
+                    || value
+                        .values
+                        .iter_mut()
+                        .any(|item| expression(item, visitor))
+            }
+            Stmt::If(value) => {
+                expression(&mut value.condition, visitor)
+                    || block(&mut value.then_branch, visitor)
+                    || value
+                        .else_branch
+                        .as_mut()
+                        .is_some_and(|alternative| match alternative {
+                            ElseBranch::Block(block_value) => block(block_value, visitor),
+                            ElseBranch::If(branch) => {
+                                expression(&mut branch.condition, visitor)
+                                    || block(&mut branch.then_branch, visitor)
+                            }
+                        })
+            }
+            Stmt::Loop(value) => {
+                value.init.as_mut().is_some_and(|init| stmt(init, visitor))
+                    || value
+                        .condition
+                        .as_mut()
+                        .is_some_and(|condition| expression(condition, visitor))
+                    || value.step.as_mut().is_some_and(|step| stmt(step, visitor))
+                    || block(&mut value.body, visitor)
+            }
+            Stmt::ForIn(value) => {
+                expression(&mut value.iterable, visitor) || block(&mut value.body, visitor)
+            }
+            Stmt::Return(value) => value
+                .value
+                .as_mut()
+                .is_some_and(|item| expression(item, visitor)),
+            Stmt::Expr(value) => expression(&mut value.expr, visitor),
+            Stmt::Block(value) => block(value, visitor),
+            Stmt::Concurrent(value) => block(&mut value.body, visitor),
+            Stmt::Parallel(value) => {
+                value
+                    .options
+                    .iter_mut()
+                    .any(|(_, option)| expression(option, visitor))
+                    || block(&mut value.body, visitor)
+            }
+            Stmt::Throw(value) => value
+                .value
+                .as_mut()
+                .is_some_and(|item| expression(item, visitor)),
+            Stmt::Try(value) => {
+                block(&mut value.body, visitor)
+                    || value
+                        .catches
+                        .iter_mut()
+                        .any(|clause| block(&mut clause.body, visitor))
+                    || value
+                        .finally
+                        .as_mut()
+                        .is_some_and(|finally| block(finally, visitor))
+            }
+            Stmt::Unsafe(value) => block(&mut value.body, visitor),
+            Stmt::Commit(value) => block(&mut value.body, visitor),
+            Stmt::LocalClass(value) => class(value, visitor),
+            Stmt::Break(_) | Stmt::Continue(_) => false,
+        }
+    }
+
+    fn expression(value: &mut Expr, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        match value {
+            Expr::Unary(value) => expression(&mut value.operand, visitor),
+            Expr::Binary(value) => {
+                expression(&mut value.left, visitor) || expression(&mut value.right, visitor)
+            }
+            Expr::Call(value) => {
+                expression(&mut value.callee, visitor)
+                    || value
+                        .args
+                        .iter_mut()
+                        .any(|argument| expression(&mut argument.value, visitor))
+            }
+            Expr::Range(value) => {
+                expression(&mut value.start, visitor)
+                    || expression(&mut value.end, visitor)
+                    || value
+                        .step
+                        .as_mut()
+                        .is_some_and(|step| expression(step, visitor))
+            }
+            Expr::Collection(value) => value.elements.iter_mut().any(|element| match element {
+                CollectionElement::Scalar(item) => expression(item, visitor),
+                CollectionElement::Spread(item) => expression(&mut item.expr, visitor),
+            }),
+            Expr::Object(value) => value.elements.iter_mut().any(|element| match element {
+                ObjectLiteralElement::Field(field) => {
+                    field
+                        .dynamic_key
+                        .as_mut()
+                        .is_some_and(|key| expression(key, visitor))
+                        || expression(&mut field.value, visitor)
+                }
+                ObjectLiteralElement::Spread(item) => expression(&mut item.expr, visitor),
+            }),
+            Expr::If(value) => {
+                expression(&mut value.condition, visitor)
+                    || block(&mut value.then_branch, visitor)
+                    || value
+                        .else_branch
+                        .as_mut()
+                        .is_some_and(|alternative| match alternative {
+                            ElseBranch::Block(block_value) => block(block_value, visitor),
+                            ElseBranch::If(branch) => {
+                                expression(&mut branch.condition, visitor)
+                                    || block(&mut branch.then_branch, visitor)
+                            }
+                        })
+            }
+            Expr::Ternary(value) => {
+                expression(&mut value.condition, visitor)
+                    || expression(&mut value.when_true, visitor)
+                    || expression(&mut value.when_false, visitor)
+            }
+            Expr::Increment(value) => assign_target(&mut value.target, visitor),
+            Expr::Field(value) => expression(&mut value.object, visitor),
+            Expr::Index(value) => {
+                expression(&mut value.receiver, visitor) || expression(&mut value.index, visitor)
+            }
+            Expr::Slice(value) => {
+                expression(&mut value.receiver, visitor)
+                    || value
+                        .start
+                        .as_mut()
+                        .is_some_and(|part| expression(part, visitor))
+                    || value
+                        .end
+                        .as_mut()
+                        .is_some_and(|part| expression(part, visitor))
+                    || value
+                        .step
+                        .as_mut()
+                        .is_some_and(|part| expression(part, visitor))
+            }
+            Expr::Match(value) => {
+                expression(&mut value.scrutinee, visitor)
+                    || value
+                        .acquisitions
+                        .iter_mut()
+                        .any(|item| expression(&mut item.expr, visitor))
+                    || value.arms.iter_mut().any(|arm| {
+                        let pattern_contains_lambda =
+                            if let Pattern::Constant(item) = &mut arm.pattern {
+                                expression(item, visitor)
+                            } else {
+                                false
+                            };
+                        pattern_contains_lambda || arm_body(&mut arm.body, visitor)
+                    })
+                    || value
+                        .body
+                        .as_mut()
+                        .is_some_and(|body| arm_body(body, visitor))
+                    || value
+                        .error
+                        .as_mut()
+                        .is_some_and(|arm| arm_body(&mut arm.body, visitor))
+            }
+            Expr::Lambda(lambda) => {
+                if visitor(lambda) {
+                    return true;
+                }
+                lambda.params.iter_mut().any(|parameter| {
+                    parameter
+                        .default
+                        .as_mut()
+                        .is_some_and(|default| expression(default, visitor))
+                }) || match lambda.body.as_mut() {
+                    LambdaBody::Expr(body) => expression(body, visitor),
+                    LambdaBody::Block(body) => block(body, visitor),
+                }
+            }
+            Expr::Println(value) => value
+                .args
+                .iter_mut()
+                .any(|argument| expression(argument, visitor)),
+            Expr::Cast(value) => expression(&mut value.expr, visitor),
+            Expr::Satisfies(value) => expression(&mut value.expr, visitor),
+            Expr::Interpolated(value) => value.parts.iter_mut().any(|part| match part {
+                InterpolatedPart::Expr(item) => expression(item, visitor),
+                InterpolatedPart::Literal(_) => false,
+            }),
+            Expr::Unsafe(value) => block(&mut value.body, visitor),
+            Expr::Commit(value) => block(&mut value.body, visitor),
+            Expr::Parallel(value) => {
+                value
+                    .options
+                    .iter_mut()
+                    .any(|(_, option)| expression(option, visitor))
+                    || block(&mut value.body, visitor)
+            }
+            Expr::Transfer(value) => expression(&mut value.expr, visitor),
+            Expr::Tuple(value) => value
+                .elements
+                .iter_mut()
+                .any(|item| expression(item, visitor)),
+            Expr::Spawn(value) => match &mut value.body {
+                SpawnBody::Expr(body) => expression(body, visitor),
+                SpawnBody::Block(body) => block(body, visitor),
+            },
+            Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Duration(_)
+            | Expr::Regex(_)
+            | Expr::Char(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null(_)
+            | Expr::Path(_)
+            | Expr::This(_)
+            | Expr::Super(_)
+            | Expr::Variant(_) => false,
+        }
+    }
+
+    fn module(program: &mut Program, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        for function in &mut program.functions {
+            if function.params.iter_mut().any(|parameter| {
+                parameter
+                    .default
+                    .as_mut()
+                    .is_some_and(|default| expression(default, visitor))
+            }) || block(&mut function.body, visitor)
+            {
+                return true;
+            }
+        }
+        if program
+            .classes
+            .iter_mut()
+            .any(|class_value| class(class_value, visitor))
+            || program.contracts.iter_mut().any(|contract| {
+                contract.methods.iter_mut().any(|method| {
+                    method.params.iter_mut().any(|parameter| {
+                        parameter
+                            .default
+                            .as_mut()
+                            .is_some_and(|default| expression(default, visitor))
+                    }) || method
+                        .body
+                        .as_mut()
+                        .is_some_and(|body| block(body, visitor))
+                })
+            })
+            || program
+                .body
+                .iter_mut()
+                .any(|statement| stmt(statement, visitor))
+        {
+            return true;
+        }
+        program
+            .modules
+            .iter_mut()
+            .any(|child| module(&mut child.body, visitor))
+    }
+
+    module(program, visitor)
+}
+
+fn parameter_validation_supported(program: &mut Program, span: Span) -> bool {
     fn supports(params: &[Param], span: Span, has_body: bool) -> bool {
         params.iter().any(|parameter| {
             parameter.span == span
@@ -7565,11 +8143,13 @@ fn parameter_validation_supported(program: &Program, span: Span) -> bool {
                 || in_classes(&class.nested, span)
         })
     }
-    program
+    let supported = program
         .functions
         .iter()
         .any(|function| supports(&function.params, span, true))
-        || in_classes(&program.classes, span)
+        || in_classes(&program.classes, span);
+    supported
+        || visit_program_lambdas_mut(program, &mut |lambda| supports(&lambda.params, span, true))
 }
 
 fn include_throw_type(throws: &mut Option<TypeRef>, name: &str, span: Span) {
@@ -7640,13 +8220,46 @@ fn insert_parameter_validation(
             return true;
         }
     }
-    in_classes(
+    if in_classes(
         &mut program.classes,
         span,
         throw_type,
         generated_span,
         &statement,
-    )
+    ) {
+        return true;
+    }
+    visit_program_lambdas_mut(program, &mut |lambda| {
+        if !lambda.params.iter().any(|parameter| parameter.span == span) {
+            return false;
+        }
+        match lambda.body.as_mut() {
+            LambdaBody::Block(body) => body.statements.insert(0, statement.clone()),
+            LambdaBody::Expr(_) => {
+                let body = std::mem::replace(
+                    lambda.body.as_mut(),
+                    LambdaBody::Block(Block {
+                        statements: Vec::new(),
+                        span: lambda.span,
+                    }),
+                );
+                let LambdaBody::Expr(expression) = body else {
+                    unreachable!("the lambda body was matched as an expression")
+                };
+                *lambda.body = LambdaBody::Block(Block {
+                    statements: vec![
+                        statement.clone(),
+                        Stmt::Return(ReturnStmt {
+                            value: Some(expression),
+                            span: generated_span,
+                        }),
+                    ],
+                    span: lambda.span,
+                });
+            }
+        }
+        true
+    })
 }
 
 fn nonempty_field_check(field_name: &str, decorator_name: &str, span: Span) -> Stmt {
@@ -7709,6 +8322,28 @@ fn minimum_parameter_check(
             span,
         }),
         format!("@{decorator_name} requires `{parameter_name}` to be at least {minimum}"),
+        span,
+    )
+}
+
+fn maximum_parameter_check(
+    parameter_name: &str,
+    maximum: i128,
+    decorator_name: &str,
+    span: Span,
+) -> Stmt {
+    validation_if(
+        Expr::Binary(BinaryExpr {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Path(Ident::new(parameter_name, span))),
+            right: Box::new(Expr::Int(IntLit {
+                value: maximum,
+                span,
+            })),
+            op_span: span,
+            span,
+        }),
+        format!("@{decorator_name} requires `{parameter_name}` to be at most {maximum}"),
         span,
     )
 }
@@ -8396,6 +9031,7 @@ fn apply_staged_generated_members(
     program: &mut Program,
     resolved: &CheckedProgram,
     staged: Vec<StagedGeneratedMember>,
+    staged_methods: Vec<StagedGeneratedMethod>,
     staged_contracts: Vec<StagedGeneratedContract>,
     sink: &mut DiagnosticSink,
 ) -> bool {
@@ -8486,6 +9122,95 @@ fn apply_staged_generated_members(
             valid = false;
         } else {
             staged_names.insert(key, index);
+        }
+    }
+    for (index, generated) in staged_methods.iter().enumerate() {
+        let Some(class) = find_class_at_span(program, generated.target_span) else {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` lost class target `{}` before generated methods were staged",
+                    generated.decorator_name, generated.target_name
+                ),
+                generated.application_span,
+                "a staged method must still name its original class declaration",
+                Some("refresh the target snapshot and rerun expansion"),
+            ));
+            valid = false;
+            continue;
+        };
+        let name = &generated.name;
+        let exists = class.fields.iter().any(|field| field.name.name == *name)
+            || class.methods.iter().any(|method| method.name.name == *name)
+            || resolved.classes.iter().any(|resolved_class| {
+                resolved_class.span == class.name.span
+                    && (resolved_class
+                        .fields
+                        .iter()
+                        .any(|field| field.name == *name)
+                        || resolved_class
+                            .methods
+                            .iter()
+                            .any(|method| method.name == *name))
+            })
+            || staged.iter().any(|member| {
+                member.target_span == generated.target_span && member.member.name.name == *name
+            });
+        if exists
+            || staged_methods[..index]
+                .iter()
+                .any(|prior| prior.target_span == generated.target_span && prior.name == *name)
+        {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` generated public method `{name}` that conflicts on class `{}`",
+                    generated.decorator_name, generated.target_name
+                ),
+                generated.intrinsic_span,
+                "generated public names cannot replace or duplicate a user or generated declaration",
+                Some("choose a distinct public method name"),
+            ));
+            valid = false;
+        }
+        let helper = program
+            .functions
+            .iter()
+            .find(|function| function.name.name == generated.helper_name);
+        if helper.is_none() {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` cannot generate method `{name}` because helper function `{}` does not exist",
+                    generated.decorator_name, generated.helper_name
+                ),
+                generated.intrinsic_span,
+                "`MethodDescriptor.function_name` must name one declared top-level function",
+                Some("declare the helper function before compiling the decorated class"),
+            ));
+            valid = false;
+        } else if helper.is_some_and(|helper| {
+            !helper.decorators.is_empty()
+                || helper
+                    .params
+                    .iter()
+                    .any(|parameter| !parameter.decorators.is_empty())
+        }) {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` cannot copy decorated helper `{}` into method `{name}`",
+                    generated.decorator_name, generated.helper_name
+                ),
+                generated.intrinsic_span,
+                "copying a helper body must not bypass wrapper or parameter decorator semantics",
+                Some("use an undecorated top-level helper for the generated method body"),
+            ));
+            valid = false;
         }
     }
     let mut staged_contract_names: HashMap<_, usize> = HashMap::new();
@@ -8582,7 +9307,50 @@ fn apply_staged_generated_members(
         };
         class.fields.push(generated.member);
     }
+    let mut methods = Vec::with_capacity(staged_methods.len());
+    for generated in &staged_methods {
+        let Some(helper) = program
+            .functions
+            .iter()
+            .find(|function| function.name.name == generated.helper_name)
+        else {
+            return false;
+        };
+        methods.push(generated_method_from_helper(generated, helper));
+    }
+    for (generated, method) in staged_methods.into_iter().zip(methods) {
+        let Some(class) = find_class_at_span_mut(program, generated.target_span) else {
+            return false;
+        };
+        class.methods.push(method);
+    }
     true
+}
+
+fn generated_method_from_helper(generated: &StagedGeneratedMethod, helper: &FnDecl) -> MethodDecl {
+    MethodDecl {
+        name: Ident::new(&generated.name, generated.intrinsic_span),
+        decorators: Vec::new(),
+        type_params: helper.type_params.clone(),
+        is_override: false,
+        is_final: false,
+        is_static: false,
+        params: helper
+            .params
+            .iter()
+            .cloned()
+            .map(|mut parameter| {
+                parameter.decorators.clear();
+                parameter
+            })
+            .collect(),
+        return_type: helper.return_type.clone(),
+        throws: helper.throws.clone(),
+        body: Some(helper.body.clone()),
+        visibility: Visibility::Public,
+        is_abstract: false,
+        span: generated.intrinsic_span,
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Expansion state is shared across bounded transactional rounds.
@@ -8738,6 +9506,7 @@ fn compile_time_execution_diagnostic(
     execution: CompileTimeExecution,
     reports: &mut Vec<TargetReport>,
     staged_members: &mut Vec<StagedGeneratedMember>,
+    staged_methods: &mut Vec<StagedGeneratedMethod>,
     staged_contracts: &mut Vec<StagedGeneratedContract>,
     staged_registry_entries: &mut Vec<StagedRegistryEntry>,
     staged_applications: &mut Vec<StagedDecoratorApplication>,
@@ -8759,6 +9528,23 @@ fn compile_time_execution_diagnostic(
         if intrinsic.operation.starts_with("builder.")
             || intrinsic.operation.starts_with("wrapper.")
         {
+            if intrinsic.operation == "builder.add_method" {
+                match decode_generated_method(
+                    sources,
+                    decorator_name,
+                    target_name,
+                    target_kind,
+                    target_span,
+                    application_span,
+                    &intrinsic,
+                ) {
+                    Ok(method) => {
+                        staged_methods.push(method);
+                        continue;
+                    }
+                    Err(diagnostic) => return Some(diagnostic),
+                }
+            }
             if intrinsic.operation == "builder.add_member" {
                 match decode_generated_member(
                     sources,
@@ -8847,7 +9633,7 @@ fn compile_time_execution_diagnostic(
             }
             if matches!(
                 intrinsic.operation.as_str(),
-                "builder.require_nonempty" | "builder.require_at_least"
+                "builder.require_nonempty" | "builder.require_at_least" | "builder.require_at_most"
             ) {
                 match decode_generated_validator(
                     sources,
@@ -10827,7 +11613,7 @@ mod tests {
             span: Span::empty(2),
         };
         assert_eq!(
-            budget.stage_generated_output(&[event]),
+            budget.stage_generated_output(&[event], None),
             Err(ExpansionLimitFailure::GeneratedNodes { limit: 1 })
         );
         assert_eq!(budget.generated_nodes, 0);
@@ -10850,7 +11636,7 @@ mod tests {
             span: Span::empty(4),
         };
         assert_eq!(
-            budget.stage_generated_output(&[event]),
+            budget.stage_generated_output(&[event], None),
             Err(ExpansionLimitFailure::GeneratedNodes { limit: 1 })
         );
         assert_eq!(budget.generated_nodes, 0);
@@ -10868,11 +11654,44 @@ mod tests {
             span: Span::empty(4),
         };
         assert_eq!(
-            byte_budget.stage_generated_output(&[event]),
+            byte_budget.stage_generated_output(&[event], None),
             Err(ExpansionLimitFailure::GeneratedBytes { limit: 1 })
         );
         assert_eq!(byte_budget.generated_nodes, 0);
         assert_eq!(byte_budget.generated_bytes, 0);
+    }
+
+    #[test]
+    fn generated_method_budget_includes_the_copied_helper_signature_and_body() {
+        let (_sources, program, _sink) = parsed("fn helper<T>(value: T): T { return value; }");
+        let mut budget = ExpansionBudget::new(ExpansionLimits {
+            rounds: 3,
+            nodes_per_expansion: 16,
+            bytes_per_expansion: 4096,
+            nodes_per_compilation: 64,
+            bytes_per_compilation: 8192,
+        });
+        let event = CompileTimeIntrinsicEvent {
+            operation: "builder.add_method".into(),
+            arguments: vec![CompileTimeInput::TypedRecord {
+                identity: zirk_interpreter::CompileTimeRecordIdentity::Object(1),
+                type_name: "MethodDescriptor".into(),
+                fields: vec![
+                    ("name".into(), CompileTimeInput::String("identity".into())),
+                    (
+                        "function_name".into(),
+                        CompileTimeInput::String("helper".into()),
+                    ),
+                ],
+            }],
+            span: Span::empty(1),
+        };
+        assert_eq!(
+            budget.stage_generated_output(&[event], Some(&program)),
+            Err(ExpansionLimitFailure::GeneratedNodes { limit: 16 })
+        );
+        assert_eq!(budget.generated_nodes, 0);
+        assert_eq!(budget.generated_bytes, 0);
     }
 
     #[test]
@@ -12350,6 +13169,64 @@ mod tests {
     }
 
     #[test]
+    fn repeatable_class_builder_group_commits_all_or_nothing() {
+        let source = r#"
+            class MemberDescriptor {
+                construct(
+                    public name: String,
+                    public type_name: String,
+                    public visibility: String,
+                    public mutability: String,
+                    public is_static: Boolean,
+                ) {}
+            }
+            repeatable fn dec Build(name: String) {
+                class(target) {
+                    match target.transform {
+                        Augment(builder, applications) => {
+                            for application in applications {
+                                builder.add_member(MemberDescriptor(
+                                    application.arguments.name,
+                                    "String",
+                                    "public",
+                                    "immutable",
+                                    false,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            @Build("generated")
+            @Build("generated")
+            class Widget {}
+        "#;
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let conflicts = sink
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code == Code::new("E0497")
+                    && diagnostic
+                        .message
+                        .contains("generated public member `generated`")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "the shared group builder site is rejected once"
+        );
+        assert!(
+            conflicts
+                .iter()
+                .all(|diagnostic| diagnostic.location.is_some())
+        );
+    }
+
+    #[test]
     fn augment_builder_rejects_malformed_private_and_capturing_member_descriptors() {
         let cases = [
             (
@@ -12604,6 +13481,57 @@ fn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; }
     }
 
     #[test]
+    fn later_expansion_round_failure_discards_earlier_generated_members() {
+        let source = r#"
+            class MemberDescriptor {
+                construct(
+                    public name: String,
+                    public type_name: String,
+                    public visibility: String,
+                    public mutability: String,
+                    public is_static: Boolean,
+                ) {}
+            }
+            fn dec First() {
+                class(target) {
+                    match target.transform {
+                        Augment(builder) => {
+                            builder.add_member(MemberDescriptor(
+                                "early", "String", "public", "immutable", false,
+                            ));
+                            builder.apply_to_target("Second");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn dec Second() {
+                class(target) {
+                    match target.transform {
+                        Augment(builder) => {
+                            builder.add_member(MemberDescriptor(
+                                "late", "MissingType", "public", "immutable", false,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            @First
+            class Widget {}
+        "#;
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        assert!(
+            sink.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code == Code::new("E0402") && diagnostic.message.contains("MissingType")
+            }),
+            "{}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
+    }
+
+    #[test]
     fn generated_application_round_limit_points_to_the_pending_target_and_trace() {
         let source = "fn dec First() { class(target) { match target.transform { Augment(builder) => { builder.apply_to_target(\"Second\"); } _ => {} } } }\n\
              fn dec Second() { class(target) { match target.transform { Augment(builder) => { builder.apply_to_target(\"Third\"); } _ => {} } } }\n\
@@ -12837,7 +13765,7 @@ fn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; }
                 .diagnostics()
                 .iter()
                 .find(|diagnostic| diagnostic.code == Code::new("E0497"))
-                .expect("unsupported metadata access fails closed");
+                .unwrap_or_else(|| panic!("unsupported metadata access fails closed: {body}"));
             assert!(diagnostic.location.is_some());
         }
     }

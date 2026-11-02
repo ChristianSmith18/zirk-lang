@@ -190,45 +190,6 @@ fn configure_test_home(command: &mut Command, home: &Path) {
     command.env("LOCALAPPDATA", home.join("AppData/Local"));
 }
 
-/// Restores only operating-system and native-linker variables after a test
-/// deliberately clears the environment. On Windows, `clang` needs these to
-/// locate the MSVC linker/SDK and to start child tools; the test still supplies
-/// its own PATH and controlled application variables.
-fn preserve_native_toolchain_environment(command: &mut Command) {
-    #[cfg(windows)]
-    for name in [
-        "SYSTEMROOT",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "PATHEXT",
-        "COMSPEC",
-        "VSINSTALLDIR",
-        "VCINSTALLDIR",
-        "VCIDEInstallDir",
-        "VCToolsInstallDir",
-        "VCToolsVersion",
-        "WindowsSdkDir",
-        "UniversalCRTSdkDir",
-        "UCRTVersion",
-        "VisualStudioVersion",
-        "VSCMD_VER",
-        "VSCMD_ARG_HOST_ARCH",
-        "VSCMD_ARG_TGT_ARCH",
-        "VSCMD_ARG_app_plat",
-        "DevEnvDir",
-        "INCLUDE",
-        "LIB",
-        "LIBPATH",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = command;
-}
-
 /// Runs the compiler over a source file, from its own working directory.
 fn zirk(subcommand: &str, source: &Path, name: &str, extra: &[&str]) -> Output {
     let file_name = source.file_name().expect("file name").to_string_lossy();
@@ -2200,6 +2161,8 @@ share fn demo(): Int32 {
                     source: "local".into(),
                     locator: "path:dep".into(),
                     revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
                     hash: format!("sha256:{package_hash}"),
                     package_root: "src/package.zrk".into(),
                 },
@@ -3142,7 +3105,6 @@ fn bundled_std_http_get_and_head_return_managed_responses_under_an_exact_grant()
 #[test]
 fn bundled_std_http_websocket_server_dispatches_approved_owner_task_session() {
     use futures_util::{SinkExt, StreamExt};
-    use std::io::Write;
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3261,7 +3223,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_http_tls_websocket_server_dispatches_approved_owner_task_session() {
-    use std::io::Write;
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3421,7 +3382,6 @@ fn main(): Void {{
 #[allow(clippy::result_large_err)]
 fn bundled_std_http_websocket_client_exchanges_typed_messages_with_approved_origin() {
     use futures_util::{SinkExt, StreamExt};
-    use std::io::Write;
     use tokio_tungstenite::tungstenite::Message;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6841,8 +6801,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_net_tls_client_identity_completes_approved_mutual_authentication() {
-    use std::io::Write;
-
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio_rustls::rustls::{RootCertStore, server::WebPkiClientVerifier};
@@ -7511,7 +7469,6 @@ fn main(): Void {{
 #[test]
 fn bundled_http1_server_interoperates_with_independent_hyper_peer() {
     use hyper::client::conn::http1;
-    use std::io::Write;
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
@@ -7657,6 +7614,14 @@ fn fail(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse t
     throw HandlerFailure();
 }}
 
+fn fail_safely(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse {{
+    try {{
+        return fail(request, parameters);
+    }} catch Throwable(_) {{
+        return HTTPResponse.from_text(500, "Internal Server Error");
+    }}
+}}
+
 fn succeed(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
     return HTTPResponse.from_text(200, "still serving");
 }}
@@ -7675,7 +7640,7 @@ fn main(): Void {{
         Error(error) => stdout.println(error.to_string());
         Ok(listener) => {{
             mut router: HTTPRouter = HTTPRouter();
-            _ = router.route(HTTPMethod.Get, "/fail", fail);
+            _ = router.route(HTTPMethod.Get, "/fail", fail_safely);
             _ = router.route_result(HTTPMethod.Get, "/structured", fail_structured);
             _ = router.route(HTTPMethod.Get, "/ok", succeed);
             _ = router.add_middleware_result(middleware_result);
@@ -7930,8 +7895,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http_server_long_lived_loop_serves_until_cancelled_and_releases_listener() {
-    use std::io::Write;
-
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -8132,8 +8095,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http2_tls_peer_disconnect_cancels_the_zirk_handler() {
-    use std::io::Write;
-
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -8334,8 +8295,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_https_server_job_cancellation_releases_pending_listener() {
-    use std::io::Write;
-
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -9302,9 +9261,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         project.join(".zkinit"),
-        format!(
-            "project {{ name: \"std.net.listener.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }}\nrequires {{ network.listen; }}\n"
-        ),
+        "project { name: \"std.net.listener.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { network.listen; }\n",
     )
     .unwrap();
     write_entry(project.join("src/main.zrk"),
@@ -10254,6 +10211,8 @@ fn an_external_package_reexport_compiles_and_runs_through_the_native_backend() {
                     source: "local".into(),
                     locator: "path:dep".into(),
                     revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
                     hash: format!("sha256:{hash}"),
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
@@ -10320,6 +10279,8 @@ fn generic_union_aliases_cross_external_source_package_boundaries() {
                     source: "local".into(),
                     locator: "path:dep".into(),
                     revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
                     hash: format!("sha256:{hash}"),
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
@@ -10416,6 +10377,8 @@ fn compiled_package_union_metadata_is_checked_before_link() {
                         source: "local".into(),
                         locator: "path:dep".into(),
                         revision: None,
+                        registry_identity: None,
+                        signing_key_id: None,
                         hash: format!("sha256:{hash}"),
                         package_root: "src/package.zrk".into(),
                     },
@@ -12893,7 +12856,7 @@ fn main(): Void {{
 
 #[test]
 fn http_stream_producer_errors_are_typed_and_abort_before_connecting() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -13098,7 +13061,7 @@ fn main(): Void {{
 
 #[test]
 fn cancelling_structured_task_aborts_streaming_http_upload() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();

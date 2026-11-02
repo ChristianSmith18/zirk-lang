@@ -2,7 +2,7 @@
 
 Status: normative design source for Zirk 1.x. This document defines the language contract that compiler, tooling, framework, and handbook implementations must follow. The current compiler implements a subset; the status note below separates executable behavior from the complete language contract.
 
-> **Implementation status (2026-10-31):** parsing, typed metadata inspection
+> **Implementation status (2026-11-02):** parsing, typed metadata inspection
 > for all five targets, bounded pure compile-time execution, diagnostics,
 > erasure, additive public class fields, compatible class contracts, and named
 > static typed descriptors are implemented. `Before`/`After`/`Around`
@@ -12,7 +12,8 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > arguments with explicit spread. Repeatable runtime wrappers bind each
 > application's supported typed scalar values into a separate checked layer.
 > Class augmentation also supports source-ordered typed registries, generated
-> `String` non-empty and `Int32` minimum validators, and explicit applications
+> `String` non-empty validation, and non-variadic `Int32` minimum/maximum
+> parameter validators, and explicit applications
 > in up to three expansion rounds. Project builds persist validated compile-time
 > events in an atomic, versioned cache; failures and cancelled snapshots are
 > never written. Diagnostics carry decorator application origins through CLI,
@@ -27,8 +28,13 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > construction when every layer forwards the full target signature exactly
 > once and returns an expression around that result; dynamic wrapper bodies use
 > the general callable path. Local package-to-package artifact calls record and
-> verify API and ABI identities before object emission. Remote registries,
-> upload, signing, and yanking remain outside this local artifact scope.
+> verify API and ABI identities before object emission. Local-directory and Git
+> registries publish immutable `.zpkg` artifacts with detached Ed25519
+> signatures. Consumers verify registry trust, identity, version, and raw
+> artifact digest before decoding package data; locks and verified caches bind
+> the registry and signing key. Imported generated-API diagnostics retain
+> package provenance. Hosted HTTPS registry interoperability and yanking are
+> not implemented or verified, and browser package imports remain unsupported.
 > Decorator code has no host permissions and fails closed for unsupported
 > builder/wrapper operations.
 >
@@ -122,6 +128,11 @@ contract:
 
 - `builder.add_member(MemberDescriptor(...))` adds one public, non-initialized
   class field with a simple declared type name.
+- `builder.add_method(MethodDescriptor(name, function_name))` adds one public
+  instance method by copying the declared generic signature of a top-level helper
+  and its typed body. The descriptor contains exactly two
+  `String` fields; method bodies cannot be supplied as source text or arbitrary
+  syntax trees.
 - `builder.add_contract(ContractDescriptor(name))` adds a named contract to a
   class. Ordinary semantic checking verifies conformance before expansion is
   returned.
@@ -140,6 +151,21 @@ for `String` attributes and `builder.require_at_least(minimum)` for `Int32`
 parameters. Both generate ordinary checked runtime validation and raise
 `InvalidArgumentError` when a value violates the declared rule. Arbitrary
 validation closures and custom validator types are not supported.
+
+| Operation | Accepted target | Typed input | Generated form | Current limit and rejection |
+| --- | --- | --- | --- | --- |
+| `builder.add_member` | `class` | `MemberDescriptor(name, type_name, visibility, mutability, is_static)` | One public class field | Simple declared type name; initialized and private generated fields are rejected; non-class use and collisions fail before commit. |
+| `builder.add_method` | `class` | `MethodDescriptor(name, function_name)` naming a top-level typed helper | One public instance method with the helper's generic signature and body | Exactly two `String` fields; helper must exist; duplicate names and collisions fail before commit. The body is copied from a declared helper, not injected as source or arbitrary syntax. |
+| `builder.add_contract` | `class` | `ContractDescriptor(name)` | One compatible contract conformance | Named existing contract only; ordinary conformance checking applies; unsupported target or missing/incompatible contract fails. |
+| `builder.add_descriptor` | `class` | Name plus detached typed record | One immutable public static field | Record values only; unsupported value shapes, invalid names, or collisions fail. |
+| `builder.add_registry_entry` | `class` | Registry name plus detached typed record | One immutable public static `List<T>` aggregated in source order | Entries for one registry must have the same record type; unsupported values or collisions fail transactionally. |
+| `builder.require_nonempty` | Non-static `String` attribute | No arguments | Checked constructor/assignment validation | Other types and static fields are rejected; failure raises `InvalidArgumentError`. |
+| `builder.require_at_least` | Non-variadic `Int32` parameter on executable function, method, or initializer | One signed integer bound | Checked entry validation | Other types, variadic parameters, and bodyless signatures are rejected; failure raises `InvalidArgumentError`. |
+| `builder.require_at_most` | Non-variadic `Int32` parameter on executable function, method, or initializer | One signed integer bound | Checked entry validation | Other types, variadic parameters, and bodyless signatures are rejected; failure raises `InvalidArgumentError`. |
+
+This table describes the delivered builder API, not the entire future design
+surface. Operation names, target restrictions, generated forms, and diagnostics
+are compiler-enforced; a rejected operation leaves the target unchanged.
 
 ## 5. Wrapper phases
 

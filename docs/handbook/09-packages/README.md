@@ -8,11 +8,13 @@ lockfile and applies to exact resources at runtime.
 
 Local/vendored graph traversal, logical imports, lock metadata validation,
 local `.zpkg` v1 create/verify/import, and package-to-package linking with API
-and ABI identity checks are implemented. Applications declare the local
-artifact dependencies required by their portable packages. Registry/Git
-acquisition, signing, and publication remain partial; check the
-[feature status catalog](../../init/ZIRK_FEATURE_STATUS.md) before relying on
-the broader package lifecycle contract.
+and ABI identity checks are implemented. Signed immutable package publication
+and resolution are tested with local-directory and Git registries, including
+trust-bound locks, pre-decode signature verification, and verified caches.
+Hosted HTTPS registry interoperability, yanking, browser package imports, and
+broader target-specific native package linking remain unverified or
+unsupported; check the [feature status catalog](../../init/ZIRK_FEATURE_STATUS.md)
+before relying on those cases.
 
 ---
 

@@ -1,0 +1,10 @@
+import { stdout } from std.io;
+import { User, answer } from acme.decorated::api;
+
+fn main(): Void {
+    inmut user: User = User();
+    stdout.println("generated id: " + user.id.to_string());
+    stdout.println("answer: " + answer().to_string());
+}
+
+main();

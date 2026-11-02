@@ -59,6 +59,7 @@ sha2 = "0.10"
 base64 = "0.22.1"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 hmac = "0.12"
+ring = "0.17.14"
 getrandom = "0.2.17"
 wasm-bindgen = "0.2.128"
 wasm-bindgen-futures = "0.4.55"

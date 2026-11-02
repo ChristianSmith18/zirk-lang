@@ -18,7 +18,7 @@ use zirk_interpreter::{
 use zirk_ir::{FloatWidth, IntWidth};
 
 const CACHE_SCHEMA_VERSION: u32 = 1;
-const CACHE_API_VERSION: &str = "zirk-decorator-compile-time-api-1";
+const CACHE_API_VERSION: &str = "zirk-decorator-compile-time-api-2";
 const MAX_CACHE_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 

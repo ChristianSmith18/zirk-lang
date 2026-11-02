@@ -239,8 +239,8 @@ pub fn run_owned_job_cancellable<T: Send + 'static>(
     let result = Arc::new(Mutex::new(None::<Result<T, ()>>));
 
     loop {
-        if crate::executor::task_cancel_requested(task) {
-            if state
+        if crate::executor::task_cancel_requested(task)
+            && state
                 .compare_exchange(
                     u32::from(OWNED_JOB_QUEUED),
                     u32::from(OWNED_JOB_CANCELLED),
@@ -248,11 +248,10 @@ pub fn run_owned_job_cancellable<T: Send + 'static>(
                     Ordering::Acquire,
                 )
                 .is_ok()
-            {
-                cancellation.0.store(true, Ordering::Release);
-                job.lock().unwrap_or_else(|error| error.into_inner()).take();
-                return Err(OwnedJobError::Cancelled);
-            }
+        {
+            cancellation.0.store(true, Ordering::Release);
+            job.lock().unwrap_or_else(|error| error.into_inner()).take();
+            return Err(OwnedJobError::Cancelled);
         }
 
         let epoch = crate::executor::pool_event_epoch();

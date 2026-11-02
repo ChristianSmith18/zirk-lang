@@ -10,9 +10,11 @@ provenance remains separate metadata. Erased applications are not runtime API.
 Source packages are loaded and expanded together by the compiler frontend, so
 a client that compiles package source can resolve generated public members.
 Local `.zpkg` creation, integrity verification, and locked artifact imports
-also carry the typed API and decorator-origin graph. Automated API-diff review
-and remote publication remain separate lifecycle work. Source lock integrity
-still rejects a package whose source changes without a lock refresh.
+also carry the typed API and decorator-origin graph. Signed immutable
+publication and artifact imports are tested with local-directory and Git
+registries; hosted HTTPS interoperability and automated API-diff review remain
+separate lifecycle work. Source lock integrity still rejects a package whose
+source changes without a lock refresh.
 
 Permission and error behavior are part of the public promise even when not encoded by one function type.
 
@@ -24,8 +26,7 @@ version even if a native symbol happens to retain the same spelling.
 
 Generated public declarations carry decorator provenance and are compared like
 handwritten API. Private layout, optimizer choices, and mangled symbols are not
-public contracts. `zirk prepare` produces a reviewable API diff before package
-publication.
+public contracts. The `zirk prepare` audit command is not yet implemented.
 
 ---
 

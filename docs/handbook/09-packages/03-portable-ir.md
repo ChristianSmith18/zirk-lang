@@ -42,8 +42,9 @@ stable package symbols. The consuming application declares the local artifact
 dependencies in its own manifest; compilation checks the recorded API and ABI
 identities before emitting any object, then links each portable package once.
 This supports source-free package-to-package calls without embedding dependency
-source. Remote dependency acquisition and artifact signing are separate package
-lifecycle features.
+source. Signed local-directory and Git registry artifacts are verified before
+the `.zpkg` payload is decoded; the detached envelope does not alter v1 payload
+bytes. Hosted HTTPS registry interoperability remains unverified.
 
 Generic declarations that have no concrete specialization in the package are
 carried as structured AST templates inside the IR envelope, with spans tied to

@@ -1,0 +1,33 @@
+import { stdout } from std.io;
+
+fn dec Range(minimum: Int32, maximum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_at_least(minimum);
+                builder.require_at_most(maximum);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn bounded(@Range(2, 5) value: Int32): Int32 {
+    return value;
+}
+
+fn main(): Void {
+    try {
+        stdout.println(bounded(3).to_string());
+        _ = bounded(6);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+    try {
+        _ = bounded(1);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();
