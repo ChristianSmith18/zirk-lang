@@ -41,6 +41,13 @@ none of these tests contacts an external registry.
   storage request.
 - `./scripts/audit-browser-dependencies.sh` and
   `cargo check -p zirk-browser --target wasm32-unknown-unknown` passed.
+- The reproducible browser package built and behavior-matched before/after
+  `wasm-opt -Oz` at compiler revision `9e50c885`. `verify-browser-package.sh`
+  passed provenance and behavior checks. Size: 11,598,305 raw, 3,669,897 gzip,
+  2,544,728 Brotli bytes. All three are below hard errors, with reviewed
+  warning-budget notices. The audit script was corrected to recognize the exact
+  native runtime crate and permit the shared `zirk-runtime-core` crate; test-only
+  native file I/O is excluded from its production-source check.
 
 ## Quality gates
 
@@ -55,8 +62,9 @@ none of these tests contacts an external registry.
 - `openspec validate complete-remaining-decorator-capabilities --strict` and
   `git diff --check` passed.
 
-The browser package size/provenance build requires a clean committed compiler
-revision and is recorded after the documentation commit. The public status
+The browser package was built against the committed compiler implementation
+revision above; the subsequent evidence/checklist commit changes documentation
+only. The public status
 remains partial: browser non-generic IR linking, generic constructors, generic
 contract methods, and independent hosted HTTPS interoperability remain outside
 verified support.
