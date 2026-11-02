@@ -54,6 +54,26 @@ fn run_pair(name: &str, source_text: &str) -> (Output, Output) {
     (native, interpreted)
 }
 
+fn run_native_only(name: &str, source_text: &str) -> Output {
+    let case = NEXT_CASE.fetch_add(1, Ordering::Relaxed);
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!(
+        "decorator_wrapper_native_{}_{}_{}",
+        std::process::id(),
+        case,
+        name
+    ));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).expect("create isolated native execution directory");
+    let source = directory.join(format!("{name}.zrk"));
+    std::fs::write(&source, source_text).expect("write native stress source");
+    Command::new(env!("CARGO_BIN_EXE_zirk"))
+        .arg("run")
+        .arg(&source)
+        .current_dir(&directory)
+        .output()
+        .expect("run native compiler")
+}
+
 fn text(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).replace("\r\n", "\n")
 }
@@ -142,6 +162,41 @@ fn all_documented_decorator_targets_and_validation_paths_match_both_engines() {
             "local\nouter\nlocal\nbody\n",
         ),
         (
+            "repeatable_wrapper_records",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-record.zrk"),
+            "outer\n2\ninner\n1\n",
+        ),
+        (
+            "repeatable_wrapper_numeric_records",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-numeric-record.zrk"),
+            "0.25\n1.25\n0.5\n2.5\n",
+        ),
+        (
+            "repeatable_wrapper_nested_aggregates",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-nested-aggregate.zrk"),
+            "outer\n10\nedge\ninner\n1\ncore\nbody\n",
+        ),
+        (
+            "repeatable_wrapper_lists",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-list.zrk"),
+            "outer\n2\n1\nfallback\n1\n3\nfallback\n0\nempty\n5\n",
+        ),
+        (
+            "repeatable_wrapper_capture_hygiene",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-parameter-capture.zrk"),
+            "7\n9\n",
+        ),
+        (
+            "repeatable_wrapper_nested_scope",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-shadowing.zrk"),
+            "default\n99\n",
+        ),
+        (
+            "repeatable_wrapper_maps",
+            include_str!("../../../demo/fixtures/56-runtime-wrapper-map.zrk"),
+            "2\ntrue\n10\n1\nfalse\n0\n0\nfalse\n0\n1\nfalse\n0\n",
+        ),
+        (
             "generic_variadic_around",
             include_str!("../../../demo/57-decorador-around-generico-variadico.zrk"),
             "generic\nab\nmethod\nmethod:method-default\nnamed:right\nleft:default\nnamed:right\nsuffix!\nsuffix?\nempty\none\none\nempty\nmethod-one\nabc\n",
@@ -222,6 +277,36 @@ fn repeatable_runtime_wrapper_values_match_both_engines() {
     );
     assert_eq!(text(&native.stdout), expected);
     assert_eq!(interpreter_payload(&interpreted), expected);
+}
+
+#[test]
+fn high_volume_variadic_around_stays_within_native_stack_and_matches_interpreter_limit() {
+    let stress_source = include_str!("../../../demo/fixtures/58-variadic-sigbus-repro.zrk");
+    let (native_limited, interpreted_limited) = run_pair(
+        "variadic_around_interpreter_limit",
+        &stress_source.replace("2000000", "1000"),
+    );
+    assert!(
+        native_limited.status.success(),
+        "native limited workload failed:\n{}",
+        text(&native_limited.stderr)
+    );
+    assert!(
+        interpreted_limited.status.success(),
+        "interpreter limited workload failed:\n{}",
+        text(&interpreted_limited.stdout)
+    );
+    assert_eq!(text(&native_limited.stdout), "499500\n");
+    assert_eq!(interpreter_payload(&interpreted_limited), "499500\n");
+
+    let native_stress = run_native_only("variadic_around_two_million", stress_source);
+    assert!(
+        native_stress.status.success(),
+        "two-million-call native workload failed:\n{}\n{}",
+        text(&native_stress.stdout),
+        text(&native_stress.stderr)
+    );
+    assert_eq!(text(&native_stress.stdout), "1999999000000\n");
 }
 
 #[test]

@@ -1,0 +1,29 @@
+import { stdout } from std.io;
+
+fn dec Spread() {
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return next(...values); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+class Service {
+    @Spread first(...values: Int32): Int32 { return values[0]; }
+}
+
+fn main(): Void {
+    inmut service: Service = Service();
+    mut total: Int64 = 0;
+    for index in 0..2000000 {
+        total = total + (service.first(index) as Int64);
+    }
+    stdout.println(total.to_string());
+}
+main();

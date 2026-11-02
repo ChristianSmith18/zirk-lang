@@ -4,12 +4,13 @@
 > general public Syntax API. Decorators inspect immutable typed target
 > snapshots in a bounded pure executor and use target-specific typed builders.
 > Project builds cache validated expansion events. `Around` supports generic
-> and variadic targets; repeatable wrappers bind supported typed scalar values
-> into one checked runtime layer per application. The `.zpkg` v1 format stores
+> and variadic targets; repeatable wrappers bind bounded immutable scalar,
+> list, map, and typed-record values into one checked runtime layer per application. The `.zpkg` v1 format stores
 > typed API and validated provenance. General arbitrary syntax generation
 > remains outside this implementation. Signed immutable artifacts are
-> supported through local-directory and Git registries; hosted HTTPS
-> interoperability and yanking remain unimplemented or unverified. See
+> supported through local-directory and Git registries, with HTTPS and yank/unyank
+> client behavior covered by local TLS fixtures. Independently hosted HTTPS
+> interoperability remains unverified. See
 > [Decorator Semantics](../../DECORATOR_SEMANTICS.md).
 
 A target block uses `match target.transform` in the fixed order

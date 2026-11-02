@@ -102,11 +102,11 @@ fn abstract_method_inspection_succeeds_while_unsupported_targets_fail_explicitly
     for (fixture, diagnostic) in [
         (
             "demo/fixtures/59-parametro-funcion-tipo-invalido.zrk",
-            "requires a non-variadic Int32 parameter",
+            "requires a non-variadic integer, binary-float, or Decimal parameter",
         ),
         (
             "demo/fixtures/59-parametro-metodo-tipo-invalido.zrk",
-            "requires a non-variadic Int32 parameter",
+            "requires a non-variadic integer, binary-float, or Decimal parameter",
         ),
         (
             "demo/fixtures/59-metodo-around-argumento-invalido.zrk",
@@ -507,6 +507,40 @@ fn repeatable_wrappers_materialize_each_supported_scalar_literal() {
 }
 
 #[test]
+fn repeatable_wrappers_materialize_each_typed_record_layer() {
+    let output = run(&["run", "demo/fixtures/56-runtime-wrapper-record.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["outer", "2", "inner", "1"]
+    );
+}
+
+#[test]
+fn repeatable_wrappers_preserve_float_and_decimal_record_fields() {
+    let output = run(&["run", "demo/fixtures/56-runtime-wrapper-numeric-record.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        ["0.25", "1.25", "0.5", "2.5"]
+    );
+}
+
+#[test]
 fn repeatable_before_after_and_catch_layers_keep_each_application_value() {
     let output = run(&["run", "demo/58-decoradores-repetibles-todas-las-capas.zrk"]);
     assert!(
@@ -556,22 +590,81 @@ fn repeatable_wrapper_rejects_dynamic_values_without_running_argument_effects() 
 }
 
 #[test]
-fn repeatable_wrapper_rejects_aggregate_application_values() {
+fn runtime_allocation_instrumentation_reports_gc_managed_objects_separately() {
+    let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+        .args([
+            "run",
+            "demo/fixtures/56-runtime-wrapper-nested-aggregate.zrk",
+        ])
+        .env("ZIRK_ALLOC_STATS", "1")
+        .current_dir(repository_root())
+        .output()
+        .expect("run instrumented decorator fixture");
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    let stats = stderr
+        .lines()
+        .find(|line| line.starts_with("ZIRK_RUNTIME_STATS gc_managed_objects_allocated="))
+        .expect("opt-in runtime instrumentation emits a typed allocation counter");
+    let count = stats
+        .split_once('=')
+        .and_then(|(_, value)| value.parse::<u64>().ok())
+        .expect("counter is an unsigned allocation count");
+    assert!(count > 0, "fixture performs managed runtime allocations");
+}
+
+#[test]
+fn repeatable_wrapper_materializes_each_list_application() {
+    let output = run(&["run", "demo/fixtures/56-runtime-wrapper-list.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "outer", "2", "1", "fallback", "1", "3", "fallback", "0", "empty", "5",
+        ]
+    );
+}
+
+#[test]
+fn repeatable_wrapper_materializes_const_map_helpers_per_application() {
+    let output = run(&["run", "demo/fixtures/56-runtime-wrapper-map.zrk"]);
+    assert!(
+        output.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8(output.stdout)
+            .expect("CLI output is UTF-8")
+            .lines()
+            .collect::<Vec<_>>(),
+        [
+            "2", "true", "10", "1", "false", "0", "0", "false", "0", "1", "false", "0",
+        ]
+    );
+}
+
+#[test]
+fn const_function_record_alias_support_is_limited_to_structural_objects() {
     let output = run(&[
         "check",
-        "demo/fixtures/56-runtime-wrapper-aggregate-no-soportado.zrk",
+        "demo/fixtures/56-runtime-wrapper-union-alias-unsupported.zrk",
     ]);
     assert!(!output.status.success());
     let stderr = String::from_utf8_lossy(&output.stderr);
-    assert!(stderr.contains("E0497"), "{stderr}");
-    assert!(
-        stderr.contains("cannot bind its application values"),
-        "{stderr}"
-    );
-    assert!(
-        stderr.contains("aggregates, handles, and dynamic expressions"),
-        "{stderr}"
-    );
+    assert!(stderr.contains("E0483"), "{stderr}");
+    assert!(stderr.contains("invalid const function `echo`"), "{stderr}");
 }
 
 #[test]

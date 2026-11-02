@@ -1,0 +1,20 @@
+contract HasId {
+    id(): Int32;
+}
+
+class ContractDescriptor {
+    construct(public name: String) {}
+}
+
+fn dec AddContract() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_contract(ContractDescriptor("HasId")); }
+            _ => {}
+        }
+    }
+}
+
+@AddContract class MissingId {}
+fn main(): Void {}
+main();

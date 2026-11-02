@@ -2,9 +2,10 @@
 
 `zirk publish` validates the current package project, creates and verifies its
 `.zpkg` v1 payload, signs the exact artifact bytes, and publishes an immutable
-version to the configured registry. The current tested transports are local
-directory and Git repositories. A hosted HTTPS registry protocol and package
-yanking are not implemented or verified. `zirk prepare` is not currently an
+version to the configured registry. Local-directory and Git transports are
+implemented. HTTPS v1 publish/install and yank/unyank are covered by deterministic
+loopback TLS fixtures; interoperability with an independently hosted registry
+remains unverified. `zirk prepare` is not currently an
 available CLI command.
 
 Configure an endpoint in `~/.config/zirk/registries.conf`:
@@ -43,6 +44,8 @@ with:
 
 ```sh
 zirk publish --registry default --key-id release-2026 --signing-key /secure/path/release.pk8
+zirk yank --registry default acme.widget@1.2.3
+zirk unyank --registry default acme.widget@1.2.3
 ```
 
 The private key path is explicit; private bytes are never accepted as an
@@ -80,3 +83,10 @@ identity, digest, and signing-key ID.
 ---
 
 **Previous:** [← Lockfile Verification](06-lockfile-verification.md) · **Next:** [ Native Dependencies](08-native-dependencies.md)
+
+
+Yank state changes registry metadata and does not alter the signed artifact.
+New resolution excludes a yanked version; an existing verified lock can still
+materialize its exact artifact with a warning. These client semantics are
+covered by the local TLS registry fixture and do not establish hosted-service
+interoperability.

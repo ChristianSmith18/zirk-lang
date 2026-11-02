@@ -45,6 +45,10 @@ fn dispatch(args: &[String]) -> i32 {
         Some("package") => package(&args[1..]),
         #[cfg(feature = "backend")]
         Some("publish") => publish(&args[1..]),
+        #[cfg(feature = "backend")]
+        Some("yank") => set_yank_state(&args[1..], true),
+        #[cfg(feature = "backend")]
+        Some("unyank") => set_yank_state(&args[1..], false),
         #[cfg(not(target_arch = "wasm32"))]
         Some("permissions") => permissions(&args[1..]),
         Some("uninstall") => uninstall(&args[1..]),
@@ -484,6 +488,79 @@ fn publish(args: &[String]) -> i32 {
             &error.to_string(),
             Some(
                 "check the package, signing credential, registry endpoint, and trust configuration",
+            ),
+        ),
+    }
+}
+
+#[cfg(feature = "backend")]
+fn set_yank_state(args: &[String], yanked: bool) -> i32 {
+    let action = if yanked { "yank" } else { "unyank" };
+    let mut registry = "default".to_owned();
+    let mut registry_seen = false;
+    let mut package_version = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--registry" if index + 1 < args.len() && !registry_seen => {
+                registry = args[index + 1].clone();
+                registry_seen = true;
+                index += 2;
+            }
+            value if !value.starts_with('-') && package_version.is_none() => {
+                package_version = Some(value.to_owned());
+                index += 1;
+            }
+            option => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    &format!("invalid `zirk {action}` arguments"),
+                    &format!("unsupported, duplicate, or incomplete option `{option}`"),
+                    Some(&format!(
+                        "run `zirk {action} [--registry NAME] PACKAGE@VERSION`"
+                    )),
+                );
+            }
+        }
+    }
+    let Some(package_version) = package_version else {
+        return fail(
+            codes::INVALID_USAGE,
+            &format!("`zirk {action}` requires PACKAGE@VERSION"),
+            "the immutable package release must be identified explicitly",
+            Some(&format!(
+                "run `zirk {action} [--registry NAME] PACKAGE@VERSION`"
+            )),
+        );
+    };
+    let Some((package, version)) = package_version.rsplit_once('@') else {
+        return fail(
+            codes::INVALID_USAGE,
+            &format!("`zirk {action}` requires PACKAGE@VERSION"),
+            "the release must use the form `package.name@1.2.3`",
+            Some(&format!(
+                "run `zirk {action} [--registry NAME] PACKAGE@VERSION`"
+            )),
+        );
+    };
+    match zirk_cli::packages::set_registry_yanked(&registry, package, version, yanked) {
+        Ok(release) => {
+            println!(
+                "{} {}@{} in registry `{}`",
+                if release.yanked { "Yanked" } else { "Unyanked" },
+                package,
+                version,
+                registry
+            );
+            println!("artifact digest: {}", release.signature.artifact_digest);
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            &format!("could not {action} package release"),
+            &error.to_string(),
+            Some(
+                "check the registry trust policy, publisher credential provider, package, and version",
             ),
         ),
     }
@@ -1072,6 +1149,8 @@ fn help() {
         println!(
             "  publish [--registry NAME] --key-id ID --signing-key FILE  publish a signed package"
         );
+        println!("  yank [--registry NAME] PACKAGE@VERSION  exclude a release from new resolution");
+        println!("  unyank [--registry NAME] PACKAGE@VERSION  restore a release to new resolution");
     }
     #[cfg(not(target_arch = "wasm32"))]
     println!(

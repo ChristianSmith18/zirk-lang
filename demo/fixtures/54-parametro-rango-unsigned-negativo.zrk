@@ -1,0 +1,10 @@
+fn dec Range(minimum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_at_least(minimum); }
+            _ => {}
+        }
+    }
+}
+
+fn invalid(@Range(-1) value: UInt8): UInt8 { return value; }

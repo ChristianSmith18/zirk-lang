@@ -53,7 +53,7 @@ def generate() -> str:
             "",
             "A row status summarizes the documented delivery boundary; it does not replace its phase-level evidence. "
             "Only matrix cells with linked passing fixtures or explicit exclusions may support a claim. "
-            "Registry delivery is limited to the tested local-directory and Git transports; hosted HTTPS interoperability and yanking remain unimplemented or unverified.",
+            "HTTPS and yank/unyank behavior has deterministic loopback fixture coverage; interoperability with an independently hosted registry remains unverified. Browser package import supports the linked generic-template subset; see the matrix for excluded forms.",
             "",
         ]
     )

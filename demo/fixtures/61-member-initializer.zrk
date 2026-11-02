@@ -1,0 +1,38 @@
+import { stdout } from std.io;
+
+class InitializedMemberDescriptor {
+    construct(
+        public name: String,
+        public type_name: String,
+        public visibility: String,
+        public mutability: String,
+        public is_static: Boolean,
+        public initializer: Int32,
+    ) {}
+}
+
+fn dec AddDefaultId() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_member(
+                    InitializedMemberDescriptor("id", "Int32", "public", "immutable", false, 41),
+                );
+                builder.add_member(
+                    InitializedMemberDescriptor("version", "Int32", "public", "immutable", true, 2),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+@AddDefaultId class Widget {}
+
+fn main(): Void {
+    inmut widget: Widget = Widget();
+    stdout.println(widget.id.to_string());
+    stdout.println(Widget.version.to_string());
+}
+
+main();

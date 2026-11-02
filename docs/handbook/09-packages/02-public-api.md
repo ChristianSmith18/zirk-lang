@@ -11,9 +11,9 @@ Source packages are loaded and expanded together by the compiler frontend, so
 a client that compiles package source can resolve generated public members.
 Local `.zpkg` creation, integrity verification, and locked artifact imports
 also carry the typed API and decorator-origin graph. Signed immutable
-publication and artifact imports are tested with local-directory and Git
-registries; hosted HTTPS interoperability and automated API-diff review remain
-separate lifecycle work. Source lock integrity still rejects a package whose
+publication and artifact imports are tested with local-directory, Git, and
+loopback HTTPS fixtures; independently hosted HTTPS interoperability and
+automated API-diff review remain separate lifecycle work. Source lock integrity still rejects a package whose
 source changes without a lock refresh.
 
 Permission and error behavior are part of the public promise even when not encoded by one function type.

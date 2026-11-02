@@ -20,6 +20,18 @@ The package manager SHALL publish and resolve `.zpkg` artifacts through configur
 - **WHEN** the identity, version, digest, signature, key, lock entry, or package schema does not match
 - **THEN** resolution fails before package declarations or executable IR are consumed
 
+#### Scenario: Registry v1 request and response envelopes are bounded and strict
+- **WHEN** the client exchanges package index, release, publication, upload, or yank metadata with a hosted registry
+- **THEN** it uses the fixed `/v1` routes and versioned JSON envelopes, rejects unknown fields or schemas, enforces the 1 MiB metadata and 256 MiB artifact limits, and maps protocol error codes to stable diagnostics
+
+#### Scenario: HTTPS registry authentication and redirect policy
+- **WHEN** a request requires registry credentials or receives a redirect
+- **THEN** credentials come from the configured OS/CI provider, are sent only to the configured HTTPS origin, and are never forwarded across redirects; only same-origin HTTPS GET redirects under the configured base path may be followed
+
+#### Scenario: Existing local and Git registry configuration is used
+- **WHEN** a project uses the existing local-directory or bare-Git registry configuration
+- **THEN** it resolves and publishes with the existing trust schema and lock contract without requiring HTTPS-specific fields
+
 #### Scenario: Credential provider returns a secret
 - **WHEN** registry authentication uses an OS or CI credential provider
 - **THEN** the secret is transmitted only to the configured trusted HTTPS registry and is absent from argv, environment dumps, diagnostics, logs, caches, and artifact bytes

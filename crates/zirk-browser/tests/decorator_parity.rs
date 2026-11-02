@@ -13,6 +13,7 @@ fn browser_run(relative_path: &str) -> Response {
         virtual_name: relative_path.into(),
         limits: None,
         trace: None,
+        package_graph: None,
     })
 }
 
@@ -130,6 +131,26 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
             "local\nouter\nlocal\nbody\n",
         ),
         (
+            "demo/fixtures/56-runtime-wrapper-record.zrk",
+            "outer\n2\ninner\n1\n",
+        ),
+        (
+            "demo/fixtures/56-runtime-wrapper-nested-aggregate.zrk",
+            "outer\n10\nedge\ninner\n1\ncore\nbody\n",
+        ),
+        (
+            "demo/fixtures/56-runtime-wrapper-numeric-record.zrk",
+            "0.25\n1.25\n0.5\n2.5\n",
+        ),
+        (
+            "demo/fixtures/56-runtime-wrapper-list.zrk",
+            "outer\n2\n1\nfallback\n1\n3\nfallback\n0\nempty\n5\n",
+        ),
+        (
+            "demo/fixtures/56-runtime-wrapper-map.zrk",
+            "2\ntrue\n10\n1\nfalse\n0\n0\nfalse\n0\n1\nfalse\n0\n",
+        ),
+        (
             "demo/57-decorador-around-generico-variadico.zrk",
             "generic\nab\nmethod\nmethod:method-default\nnamed:right\nleft:default\nnamed:right\nsuffix!\nsuffix?\nempty\none\none\nempty\nmethod-one\nabc\n",
         ),
@@ -140,6 +161,22 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
         (
             "demo/59-decoradores-generacion-completa.zrk",
             "generated field: 0\ngenerated method: ready\ngenerated contract: Ada\ngenerated descriptor: GET /users\n",
+        ),
+        (
+            "demo/fixtures/59-metodo-generado-firma-completa.zrk",
+            "42\ntyped\nhello Ada\nhello Lin\none\nnegative\n",
+        ),
+        ("demo/fixtures/61-registry-positive.zrk", ""),
+        (
+            "demo/fixtures/54-parametro-numerico-matriz.zrk",
+            "@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at most 200\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at most 3\n@Float32Range requires `value` to be at least 1.5\n@IntRange requires `value` to be at least 1\n@Float128Range requires `value` to be at most 3.5\n@DecimalRange requires `value` to be at most 3.75\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n",
+        ),
+        ("demo/fixtures/61-member-initializer.zrk", "41\n2\n"),
+        ("demo/fixtures/61-visible-method.zrk", "17\n"),
+        ("demo/fixtures/61-string-length-valid.zrk", "ab\nwxyz\né\n"),
+        (
+            "demo/fixtures/61-string-length-assignment.zrk",
+            "@StringLength requires `value` to have at least 2 graphemes\ngood\n@StringLength requires `value` to have at least 2 graphemes\ngood\nupdated\nnew\n@StringLength requires `value` to have at least 2 graphemes\nnew\n@StringLength requires `value` to have at most 4 graphemes\nnew\n",
         ),
         (
             "demo/fixtures/53-wrapper-throws.zrk",
@@ -184,6 +221,7 @@ fn native_and_browser_generated_code_errors_keep_the_same_primary_location_and_o
         virtual_name: relative_path.into(),
         limits: None,
         trace: None,
+        package_graph: None,
     });
     assert!(!browser.diagnostics.is_empty());
     let generated = browser
@@ -213,6 +251,71 @@ fn native_and_browser_generated_code_errors_keep_the_same_primary_location_and_o
             .iter()
             .any(|origin| { origin.message.contains("@StringAttribute") })
     );
+}
+
+#[test]
+fn browser_and_native_catalog_rejections_keep_stable_diagnostics() {
+    let repository_root = root()
+        .canonicalize()
+        .expect("workspace root exists")
+        .to_string_lossy()
+        .into_owned();
+    for relative_path in [
+        "demo/fixtures/61-member-invalid.zrk",
+        "demo/fixtures/59-metodo-generado-colision.zrk",
+        "demo/fixtures/61-contract-missing.zrk",
+        "demo/fixtures/61-descriptor-invalid.zrk",
+        "demo/fixtures/61-registry-mixed-type.zrk",
+        "demo/fixtures/58-expansion-circular.zrk",
+        "demo/fixtures/51-atributo-tipo-invalido.zrk",
+        "demo/fixtures/61-string-length-negative-bound.zrk",
+        "demo/fixtures/61-string-max-negative-bound.zrk",
+        "demo/fixtures/54-parametro-rango-tipo-invalido.zrk",
+    ] {
+        let path = root().join(relative_path);
+        let source = std::fs::read_to_string(&path).expect("read negative catalog fixture");
+        let (browser_program, browser_sink) = zirk_browser::check_source(&source, relative_path);
+        let mut native_sink = zirk_diagnostics::DiagnosticSink::new();
+        let native_program = zirk_cli::frontend::run_frontend(&path, &mut native_sink);
+        assert!(
+            browser_program.is_none(),
+            "browser unexpectedly accepted {relative_path}"
+        );
+        assert!(
+            native_program.is_none(),
+            "native unexpectedly accepted {relative_path}"
+        );
+        let diagnostic_fingerprint = |sink: &zirk_diagnostics::DiagnosticSink| {
+            sink.diagnostics()
+                .iter()
+                .map(|diagnostic| {
+                    (
+                        diagnostic.code.as_str().to_owned(),
+                        diagnostic.message.clone(),
+                        diagnostic
+                            .location
+                            .as_ref()
+                            .map(|location| (location.line, location.column)),
+                        diagnostic.cause.as_ref().map(|cause| {
+                            cause
+                                .replace(&repository_root, "")
+                                .trim_start_matches('/')
+                                .to_owned()
+                        }),
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            diagnostic_fingerprint(&browser_sink),
+            diagnostic_fingerprint(&native_sink),
+            "stable catalog rejection for {relative_path}"
+        );
+        assert!(
+            !browser_sink.diagnostics().is_empty(),
+            "{relative_path} must fail with a stable source diagnostic"
+        );
+    }
 }
 
 #[test]
@@ -255,6 +358,34 @@ fn browser_preserves_inspection_only_methods_and_rejects_unsupported_targets() {
 }
 
 #[test]
+fn browser_rejects_effectful_repeatable_wrapper_arguments_with_native_diagnostic_parity() {
+    let relative_path = "demo/fixtures/56-runtime-wrapper-dynamic-no-soportado.zrk";
+    let path = root().join(relative_path);
+    let source = std::fs::read_to_string(&path).expect("read unsupported aggregate fixture");
+    let (_, browser_diagnostics) = zirk_browser::check_source(&source, relative_path);
+    let mut native_diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    let native = zirk_cli::frontend::run_frontend(&path, &mut native_diagnostics);
+    assert!(native.is_none());
+
+    let browser_errors = browser_diagnostics
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect::<Vec<_>>();
+    let native_errors = native_diagnostics
+        .diagnostics()
+        .iter()
+        .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
+        .map(|diagnostic| (diagnostic.code.as_str(), diagnostic.message.as_str()))
+        .collect::<Vec<_>>();
+    assert_eq!(browser_errors, native_errors);
+    assert!(browser_errors.iter().any(|(code, message)| {
+        *code == "E0496" && message.contains("forbidden compile-time operation")
+    }));
+}
+
+#[test]
 fn browser_generated_member_diagnostic_preserves_origin_span() {
     let relative_path = "demo/fixtures/59-metodo-generado-colision.zrk";
     let source = std::fs::read_to_string(root().join(relative_path)).expect("read fixture");
@@ -264,6 +395,7 @@ fn browser_generated_member_diagnostic_preserves_origin_span() {
         virtual_name: relative_path.into(),
         limits: None,
         trace: None,
+        package_graph: None,
     });
     let browser_diagnostic = browser
         .diagnostics

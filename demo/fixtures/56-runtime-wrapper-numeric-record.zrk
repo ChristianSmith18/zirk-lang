@@ -1,0 +1,31 @@
+import { stdout } from std.io;
+
+type NumericOptions = { ratio: Float32; cost: Decimal };
+
+const fn make_options(ratio: Float32, cost: Decimal): NumericOptions {
+    return { ratio: ratio, cost: cost };
+}
+
+repeatable fn dec Numeric(values: NumericOptions) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println(values.ratio.to_string());
+                        stdout.println(values.cost.to_string());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Numeric(make_options(0.25f32, 1.25))
+@Numeric(make_options(0.5f32, 2.5))
+fn target(): Void {}
+
+fn main(): Void { target(); }
+main();

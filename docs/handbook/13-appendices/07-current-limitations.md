@@ -93,16 +93,17 @@ Current high-impact delivery limits include:
 - Package roots, local/vendored dependency traversal, `share mod`, logical
   package imports, cryptographic `.zpkg` verification, and signed immutable
   publication/resolution through local-directory and Git registries are
-  delivered. Hosted HTTPS registry interoperability, package yanking, browser
-  package imports, and complete collision resolution across opened module
+  delivered. Independently hosted HTTPS registry interoperability, general browser
+  package IR linking, and complete collision resolution across opened module
   members remain unavailable or unverified.
 
 - Decorators remain a partial implementation of the normative contract. The
-  [support matrix](../../DECORATOR_SUPPORT_MATRIX.md) lists each supported
-  builder and validator form and the tested backend cells. General function
-  declaration generation, arbitrary validator closures/constraint types,
-  browser package imports, hosted HTTPS registry interoperability, and package
-  yanking are not delivered; excluded cases must fail with diagnostics.
+  [support matrix](../../DECORATOR_SUPPORT_MATRIX.md) lists the closed typed
+  builder/validator catalog and tested backend cells. Arbitrary source/body
+  generation and runtime reflection remain excluded. Browser non-generic IR
+  linking, generic constructors, generic contract methods, and independently
+  hosted HTTPS registry interoperability remain unsupported or unverified;
+  excluded cases fail with diagnostics.
 
 - `zirk format` is canonical for the delivered source grammar, but it does not
   format `.zkinit` manifests, accept style configuration, or support

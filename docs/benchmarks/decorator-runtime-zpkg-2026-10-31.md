@@ -3,6 +3,7 @@
 Run with:
 
 ```sh
+cargo build -p zirk-runtime --release
 cargo test -p zirk-cli --test decorator_performance_bench --release -- --ignored --nocapture
 ```
 
@@ -15,8 +16,12 @@ linked runtime. Runtime allocations were not instrumented.
 
 The harness counts static `MakeCallable` IR instructions and the subset whose
 closure layouts have captures. In LLVM codegen, a captured `MakeCallable` site
-calls `zirk_rt_alloc_callable`; the counts show potential allocation sites, not
-measured runtime allocation totals. No decorator metadata lookup is emitted.
+calls `zirk_rt_alloc_callable`; these are potential static allocation sites.
+Separate instrumented process runs count registered GC-managed objects using
+`ZIRK_ALLOC_STATS=1`. This counter excludes Rust allocator activity, records
+objects allocated over the whole process (including later-collected objects),
+and is not used in timing samples. It does not represent every allocation by
+the linked runtime or operating system. No decorator metadata lookup is emitted.
 
 ## Host and compiler
 
@@ -27,17 +32,19 @@ measured runtime allocation totals. No decorator metadata lookup is emitted.
 
 ## Runtime samples after direct-call inlining
 
-| Case | Median process time | Approx. ns/iteration | `MakeCallable` sites | Captured sites | Executable bytes |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Plain function | 4.923 ms | 49 | 0 | 0 | 1,225,288 |
-| Transparent `Around` | 4.789 ms | 47 | 0 | 0 | 1,225,296 |
-| Single captured `Around` | 4.915 ms | 49 | 0 | 0 | 1,225,304 |
-| Two repeatable `Around` layers | 6.623 ms | 66 | 0 | 0 | 1,225,312 |
-| Generic `Around` | 4.777 ms | 47 | 0 | 0 | 1,225,360 |
-| Plain variadic method | 19.366 ms | 193 | 0 | 0 | 1,225,320 |
-| Variadic method `Around` | 18.771 ms | 187 | 0 | 0 | 1,225,320 |
+| Case | Median process time | Approx. ns/iteration | GC-managed objects (min/median/max) | Static `MakeCallable` sites | Compile/link | Executable bytes |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Plain function | 6.588 ms | 65 | 5 / 5 / 5 | 0 | 253.481 ms | 1,225,528 |
+| Transparent `Around` | 6.775 ms | 67 | 5 / 5 / 5 | 0 | 126.132 ms | 1,225,536 |
+| Single captured `Around` | 4.660 ms | 46 | 5 / 5 / 5 | 0 | 127.823 ms | 1,225,544 |
+| Two repeatable `Around` layers | 6.684 ms | 66 | 5 / 5 / 5 | 0 | 134.551 ms | 1,225,552 |
+| Generic `Around` | 6.672 ms | 66 | 5 / 5 / 5 | 0 | 134.247 ms | 1,225,600 |
+| Plain variadic method | 18.807 ms | 188 | 200,006 / 200,006 / 200,006 | 0 | 125.687 ms | 1,225,560 |
+| Variadic method `Around` | 19.029 ms | 190 | 200,006 / 200,006 / 200,006 | 0 | 126.657 ms | 1,225,560 |
 
-The single-wrapper and two-layer cases both inline because each layer forwards
+The current run uses 100,000 loop iterations, seven uninstrumented timing
+samples plus a warm-up, and seven separate instrumented allocation runs. The
+single-wrapper and two-layer cases both inline because each layer forwards
 all target arguments exactly once and returns an expression containing that
 call. Their `MakeCallable` sites disappear. The variadic method matches the
 plain method within the process-startup measurement noise. These samples do
@@ -61,16 +68,36 @@ are not represented by this before/after comparison.
 
 | Operation | Median | Samples | Other observation |
 | --- | ---: | ---: | --- |
-| Create `.zpkg` | 17.748 ms | 7 | Artifact size: 172,114 bytes; maximum sample: 1.202 s |
-| Verify `.zpkg` | 7.579 ms | 7 | — |
-| Import and link client | 105.885 ms | 7 | Includes a fresh `zirk build` process |
+| Create `.zpkg` | 20.871 ms | 7 | Artifact size: 172,279 bytes; maximum sample: 1.264 s |
+| Verify `.zpkg` | 10.083 ms | 7 | — |
+| Import and link client | 110.900 ms | 7 | Includes a fresh `zirk build` process |
 
 The import/link case installs a local `.zpkg`, specializes an unused exported
 generic function in the client, and builds the client against the artifact.
 
-## Measurement limit
+## High-volume variadic reproduction and repair
 
-A separate 2,000,000-call run terminated the `around_variadic_method`
-executable with `SIGBUS`. That run is excluded from the table. The cause was
-not isolated; the current benchmark uses the smaller complete workload and
-does not establish sustained high-volume variadic-call behavior.
+A 2,000,000-call run first reproduced `SIGBUS` for `around_variadic_method`.
+The same failure occurred without the decorator, for a variadic method and a
+variadic function; an ordinary non-variadic method completed the same loop.
+Reusing a prebuilt rest list still failed, while passing that list to an
+ordinary `List<Int32>` parameter succeeded. This isolated the failure to the
+variadic-call code path rather than `Around`, list growth, or the loop itself.
+
+The crash report showed the fault during a GC-triggered `Vec` allocation in
+`enqueue_candidate`, but tracing found a stable three-frame/47-slot task root
+set and only four pending roots at each collection. The cause was the LLVM
+backend's element staging `alloca`: it was emitted at the current insertion
+point, inside the loop. Each variadic call therefore consumed another native
+stack slot, and a collection eventually faulted while allocating its mark
+worklist. The backend now allocates one staging slot per static collection or
+channel helper instruction in the function entry block. Managed staging types
+are zeroed and included in the shadow-stack roots.
+
+The fixed decorated 2,000,000-call workload returns `1999999000000` in both
+debug and release native runs. The checked-in parity regression also runs
+1,000 calls through native and interpreter execution and asserts `499500` from
+each. A 100,000-call interpreter run stops at its configured `ZB102`
+instruction limit, so that interpreter cap remains the cross-engine workload
+boundary. The exact native stress case is
+`demo/fixtures/58-variadic-sigbus-repro.zrk`.
