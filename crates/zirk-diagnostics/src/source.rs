@@ -12,7 +12,9 @@ use crate::{Location, Snippet};
 /// Byte offsets are stored rather than line/column because they are cheap to
 /// produce and propagate; the conversion into readable coordinates happens only
 /// when a diagnostic has to be emitted.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct Span {
     /// The file the offsets belong to.
     ///
@@ -25,7 +27,9 @@ pub struct Span {
 }
 
 /// Identifies a file within a [`SourceMap`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, serde::Serialize, serde::Deserialize,
+)]
 pub struct FileId(pub u32);
 
 impl FileId {

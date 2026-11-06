@@ -665,10 +665,12 @@ the real collections.
 
 ## Phase 8 — Packaging and distribution
 
-- Package API inspection scaffolding exists, but `.zpkg` publication remains
-  blocked on reproducible archives and cryptographic integrity verification.
-- `.zpkg`, `zirk.lock`, `zirk add/remove/install/update`, `zirk package`,
-  `zirk publish`.
+- Deterministic `.zpkg` v1 creation/verification, typed API and provenance,
+  bounded integrity checks, and local artifact dependencies are implemented.
+- Remaining delivery includes registry/Git acquisition, signing, publishing,
+  and broader target-specific native package linking.
+- `zirk.lock`, `zirk add/remove/install/update`, and local `zirk package`
+  operations exist; `zirk publish` remains future work.
 - Reproducible builds (`COMPILER_SPEC.md` section 7).
 
 ---

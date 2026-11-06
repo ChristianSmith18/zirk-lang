@@ -983,6 +983,10 @@ pub trait TypeNames {
 pub struct FnType {
     pub params: Vec<Type>,
     pub returns: Type,
+    /// Index of the trailing variadic parameter, if this callable accepts
+    /// spread arguments. The parameter type remains the element type; runtime
+    /// closure ABIs collect those values into one `List<T>` argument.
+    pub variadic: Option<usize>,
 }
 
 /// One checked property in an anonymous structural type.

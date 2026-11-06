@@ -1,0 +1,43 @@
+package demo.components;
+
+class ComponentBinding {
+    construct(public template_name: String, public member: String, public kind: String) {}
+}
+
+class ComponentDescriptor {
+    construct(
+        public component: String,
+        public template_input: String,
+        public bindings: List<ComponentBinding>,
+    ) {}
+}
+
+fn component_bindings(): List<ComponentBinding> {
+    mut bindings: List<ComponentBinding> = List();
+    bindings.add(ComponentBinding("title", "title", "text"));
+    bindings.add(ComponentBinding("click", "save", "event"));
+    return bindings;
+}
+
+fn dec Component() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "component",
+                    ComponentDescriptor(
+                        target.name,
+                        "templates/card.html",
+                        component_bindings(),
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+@Component share class Card {
+    public inmut title: String = "Zirk";
+    save(): Void {}
+}

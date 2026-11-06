@@ -9,7 +9,7 @@
 //! with its expected output; the invalid ones have their diagnostics captured
 //! as snapshots so a change in wording is visible in review.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -7624,6 +7624,681 @@ fn main(): Void {{
 }
 
 #[test]
+fn generated_framework_routes_use_application_and_fresh_request_scopes_over_loopback() {
+    let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = reserved.local_addr().unwrap();
+    drop(reserved);
+    let project = workspace("framework_generated_request_scopes");
+    let home = workspace("framework_generated_request_scopes_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"framework.generated.scopes.fixture\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nlisten: {{ addresses: [\"{}\"]; during: runtime; }}\n}}\n}}\n",
+            address
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/framework.zrk"),
+        r#"share class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
+share class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
+share class RouteErrorDescriptor { construct(public error_type: String, public status: Int32, public public_message: String) {} }
+share class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
+share fn no_strings(): Array<String> { return []; }
+share fn dec Provide(token: String, scope: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, no_strings())); } _ => {} } } }
+share fn dec Route(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("POST", path, target.name, "String", "text/plain")); } _ => {} } } }
+share fn dec MapError(error_type: String, status: Int32, public_message: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_error", RouteErrorDescriptor(error_type, status, public_message)); } _ => {} } } }
+share fn dec Inject() { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "dependency", "", no_strings())); } _ => {} } } }
+share fn dec Path(key: String, validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "path", key, validators)); } _ => {} } } }
+share fn dec Body(validators: Array<String>) { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "json_body", "", validators)); } _ => {} } } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/errors.zrk"),
+        r#"share class ServiceFailure implements Throwable {
+    construct() {}
+    message(): String { return "internal secret must not escape"; }
+    code(): String { return "SERVICE_FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/services.zrk"),
+        r#"import { Provide } from "./framework";
+import { stdout } from std.io;
+share class ApplicationService implements Resource<Error> {
+    private mut visits: Int32;
+    private mut closed: Boolean;
+    construct() { this.visits = 0; this.closed = false; }
+    next(): Int32 { this.visits = this.visits + 1; return this.visits; }
+    private nothing(): Void { return; }
+    close(): Result<Void, Error> { this.closed = true; stdout.println("application-closed"); return Ok(this.nothing()); }
+    is_closed(): Boolean { return this.closed; }
+}
+share class RequestService implements Resource<Error> {
+    private mut visits: Int32;
+    private mut closed: Boolean;
+    construct() { this.visits = 0; this.closed = false; }
+    next(): Int32 { this.visits = this.visits + 1; return this.visits; }
+    private nothing(): Void { return; }
+    close(): Result<Void, Error> { this.closed = true; stdout.println("request-closed"); return Ok(this.nothing()); }
+    is_closed(): Boolean { return this.closed; }
+}
+@Provide("ApplicationService", "application") share fn make_application_service(): ApplicationService { return ApplicationService(); }
+@Provide("RequestService", "request") share fn make_request_service(): RequestService { return RequestService(); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/routes.zrk"),
+        r#"import { HTTPResponse } from std.http;
+import { Route, MapError, Inject, Path, Body, no_strings } from "./framework";
+import { ApplicationService, RequestService } from "./services";
+import { ServiceFailure } from "./errors";
+@MapError("ServiceFailure", 503, "service unavailable") @Route("/scope/\{id\}") share fn scoped(@Path("id", ["min:1"]) id: Int32, @Body(no_strings()) count: Int32, @Inject application: ApplicationService, @Inject request: RequestService): HTTPResponse throws ServiceFailure {
+    if id == 9 { throw ServiceFailure(); }
+    mut application_visit: Int32 = application.next();
+    mut request_visit: Int32 = request.next();
+    return HTTPResponse.from_text(200, id.to_string() + ":" + count.to_string() + ":" + application_visit.to_string() + ":" + request_visit.to_string());
+}
+"#,
+    )
+    .unwrap();
+    write_entry(
+        project.join("src/main.zrk"),
+        format!(
+            r#"import {{ HTTPRouter, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+import {{ scoped }} from "./routes";
+import {{ make_application_service, make_request_service }} from "./services";
+fn main(): Void {{
+    mut router: HTTPRouter = HTTPRouter();
+    match router.register_route_table(_zirk_framework_routes_create()) {{
+        Error(_) => stdout.println("route registration failed");
+        Ok(_) => match HTTPServer.bind("tcp://{address}") {{
+            Error(_) => stdout.println("server bind failed");
+            Ok(listener) => match router.serve(listener, 3) {{
+                Error(_) => stdout.println("server failed");
+                Ok(_) => stdout.println("served");
+            }}
+        }}
+    }}
+}}"#
+        ),
+    )
+    .unwrap();
+    seed_exact_test_consent(&project, &home);
+    let mut frontend_diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    let frontend = zirk_cli::frontend::run_frontend(&project, &mut frontend_diagnostics)
+        .unwrap_or_else(|| {
+            panic!(
+                "generated route frontend failed: {}",
+                frontend_diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+            )
+        });
+    let api_document = zirk_cli::framework_openapi::generate(
+        &frontend.framework_metadata_graph,
+        &frontend.route_parameter_bindings,
+        "Generated scopes fixture",
+    )
+    .expect("typed generated HTTP metadata must produce an API document");
+    let api_document: serde_json::Value =
+        serde_json::from_str(&api_document).expect("OpenAPI output must be valid JSON");
+    assert_eq!(
+        api_document["paths"]["/scope/{id}"]["post"]["requestBody"]["content"]["application/json"]
+            ["schema"]["type"],
+        "integer"
+    );
+    assert_eq!(
+        api_document["paths"]["/scope/{id}"]["post"]["responses"]["200"]["content"]["text/plain"]["schema"]
+            ["type"],
+        "string"
+    );
+    assert_eq!(
+        api_document["paths"]["/scope/{id}"]["post"]["responses"]["503"]["description"],
+        "service unavailable"
+    );
+    assert!(
+        frontend
+            .checked
+            .functions
+            .contains_key("_zirk_framework_routes_create"),
+        "metadata: {:?}; provider plan: {:?}; bindings: {:?}; generated sources: {:?}",
+        frontend
+            .framework_metadata_graph
+            .iter()
+            .map(|record| (
+                record.schema.as_str(),
+                record.target_name.as_str(),
+                record.target.id.as_str()
+            ))
+            .collect::<Vec<_>>(),
+        frontend.provider_plan,
+        frontend.route_parameter_bindings,
+        frontend
+            .sources
+            .files()
+            .map(|(_, source)| source.name().to_owned())
+            .collect::<Vec<_>>()
+    );
+    let generated_di_source = frontend
+        .sources
+        .files()
+        .find(|(_, source)| source.name().ends_with(".zirk-framework-di.generated.zrk"))
+        .map(|(_, source)| source.text())
+        .expect("generated provider and route source");
+    assert!(
+        generated_di_source
+            .contains("HTTPRouteHandler.create_with_lifecycle(\"POST\", \"/scope/:id\""),
+        "route was silently omitted; metadata: {:?}; provider plan: {:?}; bindings: {:?}; generated source: {generated_di_source}",
+        frontend
+            .framework_metadata_graph
+            .iter()
+            .map(|record| (
+                record.schema.as_str(),
+                record.target_name.as_str(),
+                record.target.id.as_str(),
+                &record.descriptor
+            ))
+            .collect::<Vec<_>>(),
+        frontend.provider_plan,
+        frontend.route_parameter_bindings,
+    );
+    let mut child = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start generated framework HTTP server");
+
+    let client_result = (|| -> Result<Vec<String>, String> {
+        let mut bodies = Vec::new();
+        for (request_path, body) in [("/scope/2", "3"), ("/scope/0", "0"), ("/scope/9", "3")] {
+            let deadline = std::time::Instant::now()
+                + std::time::Duration::from_secs(LOOPBACK_CONNECT_ATTEMPTS as u64 / 20);
+            let mut stream = loop {
+                match std::net::TcpStream::connect(address) {
+                    Ok(stream) => break stream,
+                    Err(error) if std::time::Instant::now() < deadline => {
+                        let _ = error;
+                        std::thread::sleep(std::time::Duration::from_millis(25));
+                    }
+                    Err(error) => {
+                        return Err(format!("could not connect to scoped route: {error}"));
+                    }
+                }
+            };
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .map_err(|error| error.to_string())?;
+            stream
+                .write_all(format!("POST {request_path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len()).as_bytes())
+                .map_err(|error| error.to_string())?;
+            let mut response = Vec::new();
+            stream
+                .read_to_end(&mut response)
+                .map_err(|error| error.to_string())?;
+            let response = String::from_utf8(response).map_err(|error| error.to_string())?;
+            let (headers, body) = response
+                .split_once("\r\n\r\n")
+                .ok_or_else(|| format!("malformed HTTP response: {response:?}"))?;
+            bodies.push(format!("{headers}\n{body}"));
+        }
+        Ok(bodies)
+    })();
+
+    if let Err(error) = client_result {
+        let _ = child.kill();
+        let output = child.wait_with_output().unwrap();
+        panic!(
+            "scoped route client failed: {error}; stdout: {}; stderr: {}",
+            String::from_utf8_lossy(&output.stdout),
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let bodies = client_result.unwrap();
+    assert!(
+        bodies[2].starts_with("HTTP/1.1 503"),
+        "declared application errors use the declared status: {}",
+        bodies[2]
+    );
+    assert!(
+        bodies[2].ends_with("service unavailable"),
+        "declared application errors use the safe public message: {}",
+        bodies[2]
+    );
+    assert!(
+        !bodies[2].contains("internal secret"),
+        "internal error details must not reach the client"
+    );
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert!(bodies[0].contains("HTTP/1.1 200"), "{}", bodies[0]);
+    assert!(bodies[0].ends_with("2:3:1:1"), "{}", bodies[0]);
+    assert!(bodies[1].contains("HTTP/1.1 400"), "{}", bodies[1]);
+    assert!(
+        bodies[1].ends_with("Invalid route parameter"),
+        "{}",
+        bodies[1]
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "request-closed\nrequest-closed\nrequest-closed\napplication-closed\nserved"
+    );
+}
+
+#[test]
+fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let project = workspace("framework_demo_fastapi");
+    let home = workspace("framework_demo_fastapi_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/62-fastapi-service");
+    let manifest = include_str!("../../../demo/62-fastapi-service/.zkinit")
+        .replace("127.0.0.1:18762", &address.to_string());
+    std::fs::write(project.join(".zkinit"), manifest).unwrap();
+    for file in ["framework.zrk", "errors.zrk", "services.zrk", "routes.zrk"] {
+        std::fs::copy(demo.join("src").join(file), project.join("src").join(file)).unwrap();
+    }
+    let main = include_str!("../../../demo/62-fastapi-service/src/main.zrk")
+        .replace("127.0.0.1:18762", &address.to_string());
+    std::fs::write(project.join("src/main.zrk"), main).unwrap();
+    let manifest = zirk_cli::project::parse_manifest(
+        &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
+    )
+    .unwrap();
+    let mut scopes = test_permission_scopes(&manifest);
+    scopes.network_listen = [address.to_string()].into();
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+
+    let mut child = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the FastAPI-like demo");
+    let client_result = (|| -> Result<Vec<String>, String> {
+        let mut responses = Vec::new();
+        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        for (path, body) in [("/items/2", "3"), ("/items/0", "3"), ("/items/9", "3")] {
+            let mut stream = None;
+            while std::time::Instant::now() < startup_deadline {
+                if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                    return Err(format!(
+                        "demo exited before opening the listener (status {status})"
+                    ));
+                }
+                match std::net::TcpStream::connect_timeout(
+                    &address,
+                    std::time::Duration::from_millis(50),
+                ) {
+                    Ok(connected) => {
+                        stream = Some(connected);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            let mut stream = stream
+                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .map_err(|error| error.to_string())?;
+            write!(
+                stream,
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            )
+            .map_err(|error| error.to_string())?;
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .map_err(|error| error.to_string())?;
+            responses.push(response);
+        }
+        Ok(responses)
+    })();
+    let responses = match client_result {
+        Ok(responses) => responses,
+        Err(error) => {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "FastAPI-like demo loopback request failed: {error}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    assert!(responses[0].starts_with("HTTP/1.1 200"), "{}", responses[0]);
+    assert!(responses[0].ends_with("2:3:1:1"), "{}", responses[0]);
+    assert!(responses[1].starts_with("HTTP/1.1 400"), "{}", responses[1]);
+    assert!(responses[2].starts_with("HTTP/1.1 503"), "{}", responses[2]);
+    assert!(
+        responses[2].ends_with("service temporarily unavailable"),
+        "{}",
+        responses[2]
+    );
+    assert!(
+        !responses[2].contains("internal database credential detail"),
+        "internal exception details must not reach clients"
+    );
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let project = workspace("framework_demo_nestjs");
+    let home = workspace("framework_demo_nestjs_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/63-nestjs-modules");
+    std::fs::copy(demo.join(".zkinit"), project.join(".zkinit")).unwrap();
+    for file in [
+        "framework.zrk",
+        "providers.zrk",
+        "catalog-controller.zrk",
+        "catalog-routes.zrk",
+    ] {
+        std::fs::copy(demo.join("src").join(file), project.join("src").join(file)).unwrap();
+    }
+    let main = std::fs::read_to_string(demo.join("src/main.zrk"))
+        .unwrap()
+        .replace("127.0.0.1:18763", &address.to_string());
+    std::fs::write(project.join("src/main.zrk"), main).unwrap();
+    let manifest = zirk_cli::project::parse_manifest(
+        &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
+    )
+    .unwrap();
+    let mut scopes = test_permission_scopes(&manifest);
+    scopes.network_listen = [address.to_string()].into();
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+
+    let mut child = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the NestJS-like demo");
+    let client_result = (|| -> Result<Vec<String>, String> {
+        let mut responses = Vec::new();
+        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        for authorization in [None, Some("Bearer demo")] {
+            let mut stream = None;
+            while std::time::Instant::now() < startup_deadline {
+                if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+                    return Err(format!(
+                        "demo exited before opening the listener (status {status})"
+                    ));
+                }
+                match std::net::TcpStream::connect_timeout(
+                    &address,
+                    std::time::Duration::from_millis(50),
+                ) {
+                    Ok(connected) => {
+                        stream = Some(connected);
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                        std::thread::sleep(std::time::Duration::from_millis(50));
+                    }
+                    Err(error) => return Err(error.to_string()),
+                }
+            }
+            let mut stream = stream
+                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .map_err(|error| error.to_string())?;
+            let auth_header = authorization
+                .map(|value| format!("Authorization: {value}\r\n"))
+                .unwrap_or_default();
+            write!(
+                stream,
+                "POST /catalog HTTP/1.1\r\nHost: localhost\r\n{auth_header}Connection: close\r\nContent-Length: 0\r\n\r\n"
+            )
+            .map_err(|error| error.to_string())?;
+            let mut response = String::new();
+            stream
+                .read_to_string(&mut response)
+                .map_err(|error| error.to_string())?;
+            responses.push(response);
+        }
+        Ok(responses)
+    })();
+    let responses = match client_result {
+        Ok(responses) => responses,
+        Err(error) => {
+            let _ = child.kill();
+            let output = child.wait_with_output().unwrap();
+            panic!(
+                "NestJS-like demo loopback request failed: {error}; stdout: {}; stderr: {}",
+                String::from_utf8_lossy(&output.stdout),
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
+    };
+    assert!(responses[0].starts_with("HTTP/1.1 401"), "{}", responses[0]);
+    assert!(responses[0].ends_with("unauthorized"), "{}", responses[0]);
+    assert!(responses[1].starts_with("HTTP/1.1 200"), "{}", responses[1]);
+    assert!(responses[1].ends_with("catalog:1:1"), "{}", responses[1]);
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "interceptor-before\ninterceptor-after\nrequest-closed\napplication-closed\nserved\n"
+    );
+}
+
+#[test]
+fn spring_like_demo_commits_rolls_back_and_closes_transactions() {
+    let project = workspace("framework_demo_spring");
+    let home = workspace("framework_demo_spring_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/64-spring-service");
+    std::fs::copy(demo.join(".zkinit"), project.join(".zkinit")).unwrap();
+    for file in [
+        "entity.zrk",
+        "transaction.zrk",
+        "repository.zrk",
+        "main.zrk",
+    ] {
+        std::fs::copy(demo.join("src").join(file), project.join("src").join(file)).unwrap();
+    }
+
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .output()
+        .expect("run the Spring-like service demo");
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "begin\ncommit\nsaved:42\ntransaction-closed\nbegin\nrollback\nfailed:write failed\ntransaction-closed\n"
+    );
+}
+
+#[test]
+fn generated_application_startup_closes_resources_and_preserves_cleanup_errors() {
+    let project = workspace("framework_startup_cleanup");
+    let home = workspace("framework_startup_cleanup_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project \"framework.startup.cleanup.fixture\"\nkind application\nentry \"src/main.zrk\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/framework.zrk"),
+        r#"share class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
+share class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
+share class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
+share fn no_strings(): Array<String> { return []; }
+share fn dec Provide(token: String, scope: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, no_strings())); } _ => {} } } }
+share fn dec ProvideDepends(token: String, scope: String, dependencies: Array<String>) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, dependencies)); } _ => {} } } }
+share fn dec Route(path: String) { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, "HTTPResponse", "text/plain")); } _ => {} } } }
+share fn dec Inject() { parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "dependency", "", no_strings())); } _ => {} } } }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/errors.zrk"),
+        r#"share class CloseFailure implements Error {
+    construct() {}
+    message(): String { return "close failure"; }
+    code(): String { return "CLOSE"; }
+    cause(): Error? { return null; }
+}
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/services.zrk"),
+        r#"import { Provide, ProvideDepends } from "./framework";
+import { CloseFailure } from "./errors";
+import { stdout } from std.io;
+share class PrimaryFailure implements Throwable {
+    construct() {}
+    message(): String { return "startup failure"; }
+    code(): String { return "STARTUP"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+share class FirstService implements Resource<CloseFailure> {
+    private mut closed: Boolean;
+    construct() { this.closed = false; }
+    private nothing(): Void { return; }
+    is_closed(): Boolean { return this.closed; }
+    close(): Result<Void, CloseFailure> { this.closed = true; stdout.println("closed-first"); return Error(CloseFailure()); }
+}
+share class SecondService { construct() {} }
+@Provide("FirstService", "application") share fn make_first(): FirstService { return FirstService(); }
+@ProvideDepends("SecondService", "application", ["FirstService"]) share fn make_second(first: FirstService): SecondService throws PrimaryFailure { throw PrimaryFailure(); }
+"#,
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("src/routes.zrk"),
+        r#"import { HTTPResponse } from std.http;
+import { Route, Inject } from "./framework";
+import { FirstService, SecondService } from "./services";
+@Route("/health") share fn health(@Inject first: FirstService, @Inject second: SecondService): HTTPResponse { return HTTPResponse.from_text(200, "ok"); }
+"#,
+    )
+    .unwrap();
+    write_entry(
+        project.join("src/main.zrk"),
+        r#"import { stdout } from std.io;
+import { HTTPRouteHandler } from std.http;
+import { PrimaryFailure } from "./services";
+import { health } from "./routes";
+fn main(): Void {
+    try { _ = _zirk_framework_routes_create(); stdout.println("unexpected startup success"); }
+    catch PrimaryFailure(primary) {
+        stdout.println("startup failure retained");
+        mut cleanup: Error? = primary.suppressed();
+        if cleanup != null { stdout.println("cleanup failure retained"); }
+        else { stdout.println("missing cleanup failure"); }
+    }
+}"#,
+    )
+    .unwrap();
+    seed_exact_test_consent(&project, &home);
+    let mut diagnostics = zirk_diagnostics::DiagnosticSink::new();
+    let frontend =
+        zirk_cli::frontend::run_frontend(&project, &mut diagnostics).unwrap_or_else(|| {
+            panic!(
+                "generated startup fixture failed: {}",
+                diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+            )
+        });
+    assert_eq!(
+        frontend.provider_plan.construction_order.len(),
+        2,
+        "provider plan: {:?}; metadata: {:?}",
+        frontend.provider_plan,
+        frontend
+            .framework_metadata_graph
+            .iter()
+            .map(|record| (&record.schema, &record.target_name, &record.descriptor))
+            .collect::<Vec<_>>()
+    );
+    let generated_source = frontend
+        .sources
+        .files()
+        .find(|(_, source)| source.name().ends_with(".zirk-framework-di.generated.zrk"))
+        .map(|(_, source)| source.text())
+        .expect("generated provider and route source");
+    assert!(
+        generated_source.contains("make_second"),
+        "generated source: {generated_source}"
+    );
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .output()
+        .expect("run generated startup cleanup fixture");
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout).trim(),
+        "closed-first\nstartup failure retained\ncleanup failure retained"
+    );
+}
+
+#[test]
 fn bundled_http_server_contains_handler_throwable_and_continues_finite_scope() {
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
@@ -8460,21 +9135,63 @@ fn bundled_http2_tls_disconnect_cancels_only_one_sibling_handler() {
     };
     let source = format!(
         r#"import {{ TLSListener }} from std.net::tls;
-import {{ HTTPError, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
+import {{ HTTPResponse, HTTPRouter, HTTPServer }} from std.http;
 import {{ stdout }} from std.io;
-share class RequestStats {{
+share class ProviderDescriptor {{ construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {{}} }}
+share class RouteDescriptor {{ construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {{}} }}
+share class RouteParameterDescriptor {{ construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {{}} }}
+share fn no_strings(): Array<String> {{ return []; }}
+share fn dec Provide(token: String, scope: String, dependencies: Array<String>) {{ function(target) {{ match target.transform {{ Augment(builder) => {{ builder.emit_metadata("provider", ProviderDescriptor(token, "", target.name, "", scope, dependencies)); }} _ => {{}} }} }} }}
+share fn dec Route(path: String) {{ function(target) {{ match target.transform {{ Augment(builder) => {{ builder.emit_metadata("route", RouteDescriptor("GET", path, target.name, "HTTPResponse", "text/plain")); }} _ => {{}} }} }} }}
+share fn dec Inject() {{ parameter(target) {{ match target.transform {{ Augment(builder) => {{ builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, target.position, target.name, target.type_name, "dependency", "", no_strings())); }} _ => {{}} }} }} }}
+share class RequestStats implements Resource<Error> {{
     private mut active: Int32;
     private mut maximum: Int32;
-    construct() {{ this.active = 0; this.maximum = 0; }}
+    private mut closed: Boolean;
+    construct() {{ this.active = 0; this.maximum = 0; this.closed = false; }}
     enter(): Void {{
         this.active += 1;
-        if this.active > this.maximum {{ this.maximum = this.active; }}
+        if this.active > this.maximum {{ this.maximum = this.active; stdout.println("max-active " + this.maximum.to_string()); }}
     }}
     leave(): Void {{ this.active -= 1; }}
     max_active(): Int32 {{ return this.maximum; }}
+    private nothing(): Void {{ return; }}
+    close(): Result<Void, Error> {{ if !this.closed {{ this.closed = true; stdout.println("application-closed"); }} return Ok(this.nothing()); }}
+    is_closed(): Boolean {{ return this.closed; }}
+}}
+share class MarkerResource implements Resource<Error> {{
+    private inmut stats: RequestStats;
+    private mut closed: Boolean;
+    construct(stats: RequestStats) {{ this.stats = stats; this.closed = false; }}
+    private nothing(): Void {{ return; }}
+    close(): Result<Void, Error> {{ if !this.closed {{ this.closed = true; stdout.println("application-marker-closed"); }} return Ok(this.nothing()); }}
+    is_closed(): Boolean {{ return this.closed; }}
+}}
+share class RequestService implements Resource<Error> {{
+    private inmut stats: RequestStats;
+    private mut closed: Boolean;
+    construct(stats: RequestStats) {{ this.stats = stats; this.closed = false; }}
+    enter(): Void {{ this.stats.enter(); }}
+    leave(): Void {{ if !this.closed {{ this.closed = true; this.stats.leave(); stdout.println("request-closed"); }} }}
+    max_active(): Int32 {{ return this.stats.max_active(); }}
+    private nothing(): Void {{ return; }}
+    close(): Result<Void, Error> {{ this.leave(); return Ok(this.nothing()); }}
+    is_closed(): Boolean {{ return this.closed; }}
+}}
+@Provide("RequestStats", "application", no_strings()) share fn make_request_stats(): RequestStats {{ return RequestStats(); }}
+@Provide("ApplicationMarker", "application", ["RequestStats"]) share fn make_marker_resource(stats: RequestStats): MarkerResource {{ return MarkerResource(stats); }}
+@Provide("RequestService", "request", ["RequestStats"]) share fn make_request_service(stats: RequestStats): RequestService {{ return RequestService(stats); }}
+@Route("/ping/one") share fn first_request(@Inject service: RequestService): HTTPResponse {{
+    service.enter();
+    Timer.sleep(10000ms);
+    return HTTPResponse.from_text(200, "slow");
+}}
+@Route("/ping/two") share fn second_request(@Inject service: RequestService): HTTPResponse {{
+    service.enter();
+    Timer.sleep(100ms);
+    return HTTPResponse.from_text(200, "h2 " + service.max_active().to_string());
 }}
 fn main(): Void {{
-    mut stats: RequestStats = RequestStats();
     mut cert: Array<Byte> = [{certificate}];
     mut key: Array<Byte> = [{private_key}];
     mut chain: Array<Array<Byte>> = [cert];
@@ -8483,18 +9200,12 @@ fn main(): Void {{
         Ok(listener) => {{
             stdout.println("ready");
             mut router: HTTPRouter = HTTPRouter();
-            match router.route(HTTPMethod.Get, "/ping/:id", (request: HTTPRequest, params: HTTPRouteParameters): HTTPResponse => {{
-                stats.enter();
-                if request.path() == "/ping/one" {{ Timer.sleep(10000ms); }}
-                else {{ Timer.sleep(100ms); }}
-                stats.leave();
-                return HTTPResponse.from_text(200, "h2 " + request.path());
-            }}) {{
-                Error(_) => stdout.println("route failed");
+            match router.register_route_table(_zirk_framework_routes_create()) {{
+                Error(_) => stdout.println("route registration failed");
                 Ok(_) => match listener.accept() {{
                     Error(error) => stdout.println(error.to_string());
                     Ok(stream) => match router.serve_tls_many(stream, 2) {{
-                        Ok(_) => {{ stdout.println("served"); stdout.println("max-active " + stats.max_active().to_string()); }}
+                        Ok(_) => stdout.println("served");
                         Error(error) => stdout.println(error.to_string());
                     }};
                 }};
@@ -8529,7 +9240,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -8632,7 +9343,7 @@ fn main(): Void {{
         );
     }
     let response = result.unwrap();
-    assert_eq!(response, (200, "h2 /ping/two".to_owned()));
+    assert_eq!(response, (200, "h2 2".to_owned()));
     let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
     loop {
         if child.try_wait().unwrap().is_some() {
@@ -8666,6 +9377,25 @@ fn main(): Void {{
     assert!(
         stdout.contains("max-active 2\n"),
         "HTTP/2 handlers did not overlap:\n{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("request-closed\n").count(),
+        2,
+        "each request resource must close once, including the disconnected sibling:\n{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("application-marker-closed\n").count(),
+        1,
+        "application resource cleanup must run once:\n{stdout}"
+    );
+    assert_eq!(
+        stdout.matches("application-closed\n").count(),
+        1,
+        "shared application scope must close once across route entries:\n{stdout}"
+    );
+    assert!(
+        stdout.find("application-marker-closed\n") < stdout.find("application-closed\n"),
+        "application resources must close in reverse successful construction order:\n{stdout}"
     );
 }
 
@@ -10138,6 +10868,36 @@ fn bundled_http_router_rejects_duplicate_and_ambiguous_route_registrations() {
 }
 
 #[test]
+fn bundled_http_router_installs_generated_route_tables_atomically() {
+    let output = crate_of(
+        "http_generated_route_table",
+        &[(
+            "main.zrk",
+            "import { HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters, HTTPRouter } from std.http;\n\
+             import { stdout } from std.io;\n\
+             fn handler(_request: HTTPRequest, _params: HTTPRouteParameters): HTTPResponse { return HTTPResponse.from_text(200, \"generated\"); }\n\
+             fn route(pattern: String): HTTPRouteHandler { return HTTPRouteHandler.create(\"GET\", pattern, -1, handler); }\n\
+             fn main(): Void {\n\
+                 mut router: HTTPRouter = HTTPRouter();\n\
+                 mut invalid_batch: List<HTTPRouteHandler> = List();\n\
+                 invalid_batch.add(route(\"/generated/:id\"));\n\
+                 invalid_batch.add(route(\"/generated/:name\"));\n\
+                 match router.register_route_table(invalid_batch) { Ok(_) => stdout.println(\"invalid batch accepted\"); Error(_) => stdout.println(\"invalid batch rejected\"); }\n\
+                 mut valid_batch: List<HTTPRouteHandler> = List();\n\
+                 valid_batch.add(route(\"/generated/:id\"));\n\
+                 match router.register_route_table(valid_batch) { Ok(_) => stdout.println(\"valid batch registered\"); Error(_) => stdout.println(\"valid batch rejected\"); }\n\
+             }",
+        )],
+    );
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "invalid batch rejected\nvalid batch registered\n"
+    );
+}
+
+#[test]
 fn bundled_http_route_validation_runs_in_zirk_and_rejects_unsafe_patterns() {
     let source = r#"import { HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter } from std.http;
 import { stdout } from std.io;
@@ -10842,6 +11602,29 @@ fn union_narrowing_payload_survives_error_cleanup_and_forced_gc() {
         "payload stays live through cleanup\npayload stays live through cleanup\npayload stays live through cleanup\ncleanup\n"
     );
     assert!(output.stderr.contains("[zirk-gc] collection"));
+}
+
+#[test]
+fn throwable_can_explicitly_retain_a_secondary_cleanup_failure() {
+    let source = r#"import { stdout } from std.io;
+class Failure implements Throwable {
+    inmut detail: String;
+    construct(detail: String) { this.detail = detail; }
+    message(): String { return this.detail; }
+    code(): String { return "FAILURE"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn main(): Void {
+    inmut primary: Failure = Failure("startup failed");
+    inmut cleanup: Failure = Failure("resource close failed");
+    primary.add_suppressed(cleanup);
+    if primary.suppressed() != null { stdout.println("secondary failure retained"); }
+    else { stdout.println("missing cleanup failure"); }
+}"#;
+    let output = zirk_with_env(source, "throwable_explicit_suppressed", &[]);
+    assert_eq!(output.status, 0, "stderr: {}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "secondary failure retained\n");
 }
 
 #[test]

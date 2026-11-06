@@ -1,0 +1,23 @@
+project {
+    name: "demo.components";
+    version: "1.0.0";
+    type: package;
+    root: "src/main.zrk";
+}
+dependencies {
+    acme.template-generator: { from: "path:generator"; version: "=1.0.0"; }
+}
+generators {
+    component_view: {
+        package: "acme.template-generator";
+        version: "1.0.0";
+        inputs: ["templates/card.html"];
+        output: "generated/views";
+        budget: {
+            max_steps: 1000;
+            max_input_bytes: 4096;
+            max_output_bytes: 8192;
+            max_files: 4;
+        };
+    }
+}

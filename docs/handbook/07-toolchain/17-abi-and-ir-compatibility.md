@@ -30,10 +30,11 @@ builds emit a versioned union ABI metadata sidecar under `build/`. A consuming
 build reads that independently built metadata and validates imported layouts
 before object emission; stale fingerprints fail with rebuild guidance.
 Source-only dependencies without a sidecar are validated from the verified
-compilation graph. This closes the local compiled-package metadata check, but
-it does not introduce a portable `.zpkg` loader or serializer. See
-[Portable IR](../09-packages/03-portable-ir.md) for the exact metadata
-contract.
+compilation graph. Local `.zpkg` v1 creation and verification serialize and
+check a versioned portable-IR envelope alongside typed API and provenance.
+Artifact import currently rebuilds the final target module from packaged
+project inputs. See [Portable IR](../09-packages/03-portable-ir.md) for the
+exact metadata contract.
 
 ---
 

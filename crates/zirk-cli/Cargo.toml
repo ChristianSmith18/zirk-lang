@@ -15,7 +15,7 @@ path = "src/bin/zirk-check.rs"
 
 [features]
 default = ["backend"]
-backend = ["dep:zirk-ir", "dep:zirk-codegen-llvm"]
+backend = ["dep:zirk-ir", "dep:zirk-codegen-llvm", "dep:zirk-interpreter"]
 
 [dependencies]
 zirk-diagnostics.workspace = true
@@ -28,6 +28,7 @@ zirk-decorators.workspace = true
 zirk-runtime-core.workspace = true
 zirk-format.workspace = true
 zirk-ir = { workspace = true, optional = true }
+zirk-interpreter = { workspace = true, optional = true }
 sha2.workspace = true
 hmac.workspace = true
 serde.workspace = true

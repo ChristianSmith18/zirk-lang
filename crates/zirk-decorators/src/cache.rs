@@ -230,7 +230,7 @@ impl CachedEvent {
             arguments: event
                 .arguments
                 .iter()
-                .map(|value| CachedInput::encode(value, sources))
+                .map(CachedInput::encode)
                 .collect::<Option<Vec<_>>>()?,
             span: CachedSpan::encode(event.span, sources),
         })
@@ -268,19 +268,19 @@ impl CachedSpan {
 }
 
 impl CachedInput {
-    fn encode(input: &CompileTimeInput, sources: &SourceMap) -> Option<Self> {
+    fn encode(input: &CompileTimeInput) -> Option<Self> {
         Some(match input {
             CompileTimeInput::String(value) => Self::String(value.clone()),
             CompileTimeInput::Sequence(values) => Self::Sequence(
                 values
                     .iter()
-                    .map(|value| Self::encode(value, sources))
+                    .map(Self::encode)
                     .collect::<Option<Vec<_>>>()?,
             ),
             CompileTimeInput::Record(values) => Self::Record(
                 values
                     .iter()
-                    .map(|value| Self::encode(value, sources))
+                    .map(Self::encode)
                     .collect::<Option<Vec<_>>>()?,
             ),
             CompileTimeInput::TypedRecord {
@@ -298,7 +298,7 @@ impl CachedInput {
                     type_name: type_name.clone(),
                     fields: fields
                         .iter()
-                        .map(|(name, value)| Some((name.clone(), Self::encode(value, sources)?)))
+                        .map(|(name, value)| Some((name.clone(), Self::encode(value)?)))
                         .collect::<Option<Vec<_>>>()?,
                 }
             }

@@ -1,0 +1,19 @@
+import { HTTPResponse } from std.http;
+import { Body, Inject, MapError, Path, Route, no_strings } from "./framework";
+import { ServiceFailure } from "./errors";
+import { ApplicationVisits, RequestVisits } from "./services";
+
+@MapError("ServiceFailure", 503, "service temporarily unavailable")
+@Route("/items/\{id\}")
+share fn item(
+    @Path("id", ["min:1"]) id: Int32,
+    @Body(no_strings()) quantity: Int32,
+    @Inject application: ApplicationVisits,
+    @Inject request: RequestVisits,
+): HTTPResponse throws ServiceFailure {
+    if id == 9 { throw ServiceFailure(); }
+    return HTTPResponse.from_text(
+        200,
+        id.to_string() + ":" + quantity.to_string() + ":" + application.next().to_string() + ":" + request.next().to_string(),
+    );
+}

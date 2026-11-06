@@ -131,6 +131,61 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
     }
+    // Decorator-generated lambda bodies keep their definition-site spans,
+    // which can sit outside the decorated generic declaration's source
+    // range. Materialize every generic callable template (and every closure
+    // whose captured type depends on a generic parameter) under each emitted
+    // substitution so those cloned bodies resolve the same concrete layouts.
+    let mut generic_callable_ids: HashSet<u32> = checked
+        .fn_types
+        .iter()
+        .enumerate()
+        .filter_map(|(id, function)| {
+            function
+                .params
+                .iter()
+                .chain(std::iter::once(&function.returns))
+                .any(|ty| type_contains_param(&checked, *ty, &mut HashSet::new()))
+                .then_some(id as u32)
+        })
+        .collect();
+    for lambda in checked.lambdas.values().filter(|lambda| {
+        lambda
+            .captures
+            .iter()
+            .any(|capture| type_contains_param(&checked, capture.ty, &mut HashSet::new()))
+    }) {
+        generic_callable_ids.insert(lambda.fn_type);
+    }
+    let mut generic_substitutions: Vec<HashMap<u32, Type>> = generic_function_specializations
+        .iter()
+        .map(|(_, substitution)| substitution.clone())
+        .chain(
+            generic_static_method_specializations
+                .iter()
+                .map(|(_, _, _, _, substitution)| substitution.clone()),
+        )
+        .chain(
+            generic_contract_method_specializations
+                .iter()
+                .map(|(_, _, _, _, substitution)| substitution.clone()),
+        )
+        .chain(
+            generic_contract_default_specializations
+                .iter()
+                .map(|(_, _, _, _, substitution)| substitution.clone()),
+        )
+        .collect();
+    let mut seen_substitutions = HashSet::new();
+    generic_substitutions
+        .retain(|substitution| seen_substitutions.insert(specialization_key(substitution)));
+    let mut generic_callable_ids: Vec<u32> = generic_callable_ids.into_iter().collect();
+    generic_callable_ids.sort_unstable();
+    for substitution in &generic_substitutions {
+        for id in &generic_callable_ids {
+            materialize_specialized_type(&mut checked, Type::of(Base::Function(*id)), substitution);
+        }
+    }
     let specialized: Vec<ClassType> = checked
         .generic_instances
         .clone()
@@ -163,7 +218,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `UnionTypeLayout` canonicalizes alternatives before assigning tags.
         // Build the bridge enum in that exact order so each tag's payload
         // type agrees with the ABI descriptor even when source order differs.
-        let mut canonical_members = members.iter().copied().collect::<Vec<_>>();
+        let mut canonical_members = members.to_vec();
         canonical_members.sort_by_key(|member| union_member_canonical_key(*member, &checked));
         let variants = canonical_members
             .iter()
@@ -2512,12 +2567,13 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     // own body (each capture's type comes from the *slot* it lives in
     // there, not from anything this pre-pass can see) — `Self::lower_lambda`
     // overwrites `module.closures[id]` in place when it reaches it.
-    let capturing_fn_types: std::collections::HashSet<u32> = checked
+    let mut capturing_fn_types: std::collections::HashSet<u32> = checked
         .lambdas
         .values()
         .filter(|info| !info.captures.is_empty())
         .map(|info| info.fn_type)
         .collect();
+    capturing_fn_types.extend(checked.specialized_capturing_fn_types.values().copied());
 
     for (index, shape) in checked.fn_types.iter().enumerate() {
         if capturing_fn_types.contains(&(index as u32))
@@ -2535,6 +2591,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                 captures: Vec::new(),
                 params: Vec::new(),
                 returns: IrType::Void,
+                variadic: None,
             });
             continue;
         }
@@ -2543,9 +2600,26 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             params: shape
                 .params
                 .iter()
-                .map(|t| ir_type(*t, instance_base, enum_instance_base, checked))
+                .enumerate()
+                .map(|(index, ty)| {
+                    if shape.variadic == Some(index) {
+                        let element = ir_type(*ty, instance_base, enum_instance_base, checked);
+                        let list_id = checked
+                            .list_types
+                            .iter()
+                            .position(|candidate| {
+                                ir_type(*candidate, instance_base, enum_instance_base, checked)
+                                    == element
+                            })
+                            .expect("the checker interns each variadic callable's List<T>");
+                        IrType::List(list_id as u32)
+                    } else {
+                        ir_type(*ty, instance_base, enum_instance_base, checked)
+                    }
+                })
                 .collect(),
             returns: ir_type(shape.returns, instance_base, enum_instance_base, checked),
+            variadic: shape.variadic,
         });
     }
 
@@ -4054,18 +4128,50 @@ fn materialize_specialized_type(
                 .map(|parameter| materialize_specialized_type(checked, *parameter, substitution))
                 .collect::<Vec<_>>();
             let returns = materialize_specialized_type(checked, function.returns, substitution);
-            if params == function.params && returns == function.returns {
+            let is_capturing_lambda = checked
+                .lambdas
+                .values()
+                .any(|lambda| lambda.fn_type == id && !lambda.captures.is_empty());
+            let capturing_ids = capturing_lambda_fn_type_ids(checked);
+            if is_capturing_lambda && !substitution.is_empty() {
+                let key = (id, specialization_key(substitution));
+                let function_id = if let Some(existing) =
+                    checked.specialized_capturing_fn_types.get(&key).copied()
+                {
+                    existing
+                } else {
+                    let function_id = checked.fn_types.len() as u32;
+                    checked.fn_types.push(zirk_sema::FnType {
+                        params,
+                        returns,
+                        variadic: function.variadic,
+                    });
+                    checked
+                        .specialized_capturing_fn_types
+                        .insert(key, function_id);
+                    function_id
+                };
+                Base::Function(function_id)
+            } else if params == function.params && returns == function.returns {
                 Base::Function(id)
             } else {
                 let function_id = checked
                     .fn_types
                     .iter()
-                    .position(|candidate| {
-                        candidate.params == params && candidate.returns == returns
+                    .enumerate()
+                    .position(|(candidate_id, candidate)| {
+                        !capturing_ids.contains(&(candidate_id as u32))
+                            && candidate.params == params
+                            && candidate.returns == returns
+                            && candidate.variadic == function.variadic
                     })
                     .unwrap_or_else(|| {
                         let function_id = checked.fn_types.len() as u32;
-                        checked.fn_types.push(zirk_sema::FnType { params, returns });
+                        checked.fn_types.push(zirk_sema::FnType {
+                            params,
+                            returns,
+                            variadic: function.variadic,
+                        });
                         function_id as usize
                     });
                 Base::Function(function_id as u32)
@@ -4256,6 +4362,25 @@ fn materialize_specialized_type(
     ty.with_base(base)
 }
 
+fn specialization_key(substitution: &HashMap<u32, Type>) -> Vec<(u32, Type)> {
+    let mut key: Vec<_> = substitution
+        .iter()
+        .map(|(parameter, ty)| (*parameter, *ty))
+        .collect();
+    key.sort_by_key(|(parameter, _)| *parameter);
+    key
+}
+
+fn capturing_lambda_fn_type_ids(checked: &CheckedProgram) -> HashSet<u32> {
+    checked
+        .lambdas
+        .values()
+        .filter(|lambda| !lambda.captures.is_empty())
+        .map(|lambda| lambda.fn_type)
+        .chain(checked.specialized_capturing_fn_types.values().copied())
+        .collect()
+}
+
 /// Replaces generic parameters inside already-interned compound types. The
 /// checker interns concrete call-site shapes while validating the invocation;
 /// this lookup keeps lowering from inventing type identities of its own.
@@ -4320,6 +4445,12 @@ fn substitute_specialized_type(
                     .map(|id| Type::of(Base::EnumInstance(id as u32)))
             }),
         Base::Function(id) => checked.fn_types.get(id as usize).and_then(|function| {
+            if let Some(specialized_id) = checked
+                .specialized_capturing_fn_types
+                .get(&(id, specialization_key(substitution)))
+            {
+                return Some(Type::of(Base::Function(*specialized_id)));
+            }
             let params: Vec<_> = function
                 .params
                 .iter()
@@ -4329,10 +4460,17 @@ fn substitute_specialized_type(
             if params == function.params && returns == function.returns {
                 return Some(Type::of(Base::Function(id)));
             }
+            let capturing_ids = capturing_lambda_fn_type_ids(checked);
             checked
                 .fn_types
                 .iter()
-                .position(|candidate| candidate.params == params && candidate.returns == returns)
+                .enumerate()
+                .position(|(candidate_id, candidate)| {
+                    !capturing_ids.contains(&(candidate_id as u32))
+                        && candidate.params == params
+                        && candidate.returns == returns
+                        && candidate.variadic == function.variadic
+                })
                 .map(|id| Type::of(Base::Function(id as u32)))
         }),
         Base::Job(id) => checked.job_types.get(id as usize).and_then(|inner| {
@@ -5960,6 +6098,7 @@ impl<'a> FunctionLowering<'a> {
             captures: vec![],
             params: vec![],
             returns: IrType::Void,
+            variadic: None,
         });
         let entry = BlockId(0);
         let mut block = Block::new(entry);
@@ -6060,6 +6199,23 @@ impl<'a> FunctionLowering<'a> {
             self.enum_instance_base,
             self.checked,
         )
+    }
+
+    fn ir_parameter_type(&self, ty: Type, variadic: bool) -> IrType {
+        let element = self.ir_type(ty);
+        if !variadic {
+            return element;
+        }
+        let list_id =
+            self.checked
+                .list_types
+                .iter()
+                .position(|candidate| {
+                    !type_contains_param(self.checked, *candidate, &mut HashSet::new())
+                        && self.ir_type(*candidate) == element
+                })
+                .expect("the checker interns the variadic parameter's List<T>") as u32;
+        IrType::List(list_id)
     }
 
     /// Human-readable name for a semantic `Type`, used for `value.type`.
@@ -6187,7 +6343,7 @@ impl<'a> FunctionLowering<'a> {
 
     fn lookup_slot(&self, name: &str) -> SlotId {
         self.try_lookup_slot(name)
-            .expect("a verified program only names declared variables")
+            .unwrap_or_else(|| panic!("verified program references unbound variable `{name}`"))
     }
 
     fn try_lookup_slot(&self, name: &str) -> Option<SlotId> {
@@ -6215,6 +6371,10 @@ impl<'a> FunctionLowering<'a> {
         let shape = FnType {
             params: signature.param_types(),
             returns: signature.returns,
+            variadic: signature
+                .params
+                .iter()
+                .position(|parameter| parameter.variadic),
         };
         let id = self
             .checked
@@ -6325,7 +6485,7 @@ impl<'a> FunctionLowering<'a> {
     /// (roadmap task 11.1). A bare `Box` without arguments is the ordinary,
     /// unspecialized class it always was.
     fn resolve_written_type(&self, reference: &ast::TypeRef) -> Type {
-        if let Some(value) = reference.value.as_ref().or_else(|| {
+        if let Some(value) = reference.value.as_ref().or({
             if let Some(ast::TypeExpr::Value { value, .. }) = reference.expression.as_deref() {
                 Some(value)
             } else {
@@ -6538,7 +6698,11 @@ impl<'a> FunctionLowering<'a> {
                     .collect();
                 let mut returns = self.resolve_written_type(&function.returns);
                 returns.nullable = function.returns.nullable;
-                let shape = FnType { params, returns };
+                let shape = FnType {
+                    params,
+                    returns,
+                    variadic: None,
+                };
                 let id = self
                     .checked
                     .fn_types
@@ -6930,6 +7094,98 @@ impl<'a> FunctionLowering<'a> {
             .collect()
     }
 
+    /// Lowers arguments to a callable value, collecting a variadic tail into
+    /// the single `List<T>` slot used by the closure's runtime ABI.
+    fn lower_callable_args(
+        &mut self,
+        call: &ast::CallExpr,
+        layout: &ClosureLayout,
+    ) -> Vec<Operand> {
+        let Some(variadic_index) = layout.variadic else {
+            return self.lower_held_args(&call.args, &layout.params);
+        };
+        let fixed_count = variadic_index;
+        let list_ty = layout.params[variadic_index];
+        let IrType::List(list_id) = list_ty else {
+            unreachable!("a variadic callable uses a List<T> ABI slot")
+        };
+        let element_ty = self.module.list_types[list_id as usize];
+
+        // The wrapper's common forwarding form passes its already-collected
+        // rest list directly. Avoid allocating and copying a second list.
+        if fixed_count == 0
+            && call.args.len() == 1
+            && call.args[0].is_spread
+            && self.type_of(&call.args[0].value, call.args[0].span) == list_ty
+        {
+            return vec![self.lower_expr(&call.args[0].value)];
+        }
+
+        let list = self.emit(
+            InstKind::ListNew {
+                element_id: list_id,
+            },
+            list_ty,
+            call.span,
+        );
+        let list_slot = self.spill(list, list_ty, call.span);
+        let mut fixed_slots: Vec<Option<Held>> = (0..fixed_count).map(|_| None).collect();
+        let mut next_fixed = 0usize;
+
+        for (position, arg) in call.args.iter().enumerate() {
+            let branches_later = call.args[position + 1..]
+                .iter()
+                .any(|later| self.opens_blocks(&later.value));
+            if arg.is_spread {
+                let source = self.lower_expr(&arg.value);
+                let source_ty = self.type_of_operand(source);
+                let source_slot =
+                    self.declare_slot("<callable spread source>", source_ty, arg.span);
+                self.emit_effect(InstKind::Store(source_slot, source), arg.span);
+                self.lower_iterable_elements(
+                    source_slot,
+                    source_ty,
+                    element_ty,
+                    arg.span,
+                    |this, element| {
+                        let receiver = this.emit(InstKind::Load(list_slot), list_ty, arg.span);
+                        this.emit_effect(
+                            InstKind::ListAdd {
+                                receiver,
+                                value: element,
+                            },
+                            arg.span,
+                        );
+                    },
+                );
+                continue;
+            }
+            if next_fixed < fixed_count {
+                fixed_slots[next_fixed] = Some(self.lower_and_hold_as(
+                    &arg.value,
+                    layout.params[next_fixed],
+                    branches_later,
+                ));
+                next_fixed += 1;
+                continue;
+            }
+            let value = self.lower_and_hold_as(&arg.value, element_ty, branches_later);
+            let receiver = self.emit(InstKind::Load(list_slot), list_ty, call.span);
+            let value = self.reload(value, arg.span);
+            self.emit_effect(InstKind::ListAdd { receiver, value }, call.span);
+        }
+
+        let mut args = Vec::with_capacity(fixed_count + 1);
+        for slot in fixed_slots {
+            let Some(value) = slot else {
+                unreachable!("the checker enforces fixed callable arguments")
+            };
+            args.push(self.reload(value, call.span));
+        }
+        args.push(self.emit(InstKind::Load(list_slot), list_ty, call.span));
+        args
+    }
+
     /// [`Self::lower_and_hold`], lowering into an expected type.
     fn lower_and_hold_as(&mut self, expr: &ast::Expr, ty: IrType, will_branch: bool) -> Held {
         let value = self.lower_expr_as(expr, ty);
@@ -7222,16 +7478,14 @@ impl<'a> FunctionLowering<'a> {
         // representation and must own the original runtime type tag.  In
         // particular, an open `Object` cannot be stored in a `Dynamic` slot
         // by merely retyping its pointer.
-        if expected == IrType::Dynamic {
-            if actual.dynamic_tag().is_some() {
-                return self.emit(InstKind::DynamicPack { value }, expected, expr.span());
-            }
+        if expected == IrType::Dynamic && actual.dynamic_tag().is_some() {
+            return self.emit(InstKind::DynamicPack { value }, expected, expr.span());
         }
 
-        if let IrType::Contract(contract) = expected {
-            if actual == IrType::ObjectAny {
-                return self.lower_object_contract_conversion(value, contract, expr.span());
-            }
+        if let IrType::Contract(contract) = expected
+            && actual == IrType::ObjectAny
+        {
+            return self.lower_object_contract_conversion(value, contract, expr.span());
         }
 
         // A statically verified class-to-contract view keeps the class
@@ -7754,7 +8008,12 @@ impl<'a> FunctionLowering<'a> {
             .classes
             .get(id as usize)
             .and_then(|c| c.constructors.get(index))
-            .map(|params| params.iter().map(|p| self.ir_type(p.ty)).collect())
+            .map(|params| {
+                params
+                    .iter()
+                    .map(|parameter| self.ir_parameter_type(parameter.ty, parameter.variadic))
+                    .collect()
+            })
             .expect("the checker records every constructor");
 
         params.extend(
@@ -8050,7 +8309,11 @@ impl<'a> FunctionLowering<'a> {
             })
             .expect("the checker records every method");
         self.return_type = self.ir_type(found.returns);
-        let resolved: Vec<IrType> = found.params.iter().map(|p| self.ir_type(p.ty)).collect();
+        let resolved: Vec<IrType> = found
+            .params
+            .iter()
+            .map(|parameter| self.ir_parameter_type(parameter.ty, parameter.variadic))
+            .collect();
 
         let is_static = found.is_static;
 
@@ -11088,10 +11351,10 @@ impl<'a> FunctionLowering<'a> {
             }
 
             ast::Expr::Binary(e) => {
-                if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq) {
-                    if let Some(result) = self.lower_union_singleton_comparison(e, span) {
-                        return result;
-                    }
+                if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
+                    && let Some(result) = self.lower_union_singleton_comparison(e, span)
+                {
+                    return result;
                 }
                 // The binary itself may introduce a guard branch (integer or
                 // `Float` arithmetic, `Shl`/`Shr`), in which case the left
@@ -11290,12 +11553,12 @@ impl<'a> FunctionLowering<'a> {
                 let IrType::Callable(id) = self.type_of(&e.callee, e.callee.span()) else {
                     unreachable!("checked by `is_callable_call`")
                 };
+                let layout = self.module.closures[id as usize].clone();
                 let branching = e.args.iter().any(|a| self.opens_blocks(&a.value));
                 let held = self.lower_and_hold(&e.callee, branching);
 
-                let expected = self.module.closures[id as usize].params.clone();
-                let returns = self.module.closures[id as usize].returns;
-                let args = self.lower_held_args(&e.args, &expected);
+                let returns = layout.returns;
+                let args = self.lower_callable_args(e, &layout);
                 let callee = self.reload(held, e.callee.span());
                 self.emit(
                     InstKind::CallCallable {
@@ -15129,6 +15392,7 @@ impl<'a> FunctionLowering<'a> {
                 captures: capture_types.clone(),
                 params: Vec::new(),
                 returns,
+                variadic: None,
             };
         }
 
@@ -15207,6 +15471,7 @@ impl<'a> FunctionLowering<'a> {
                 captures: capture_types.clone(),
                 params: Vec::new(),
                 returns: IrType::Void,
+                variadic: None,
             };
             let lifted = self.lift_branch_body(
                 &target,
@@ -15237,6 +15502,7 @@ impl<'a> FunctionLowering<'a> {
                 captures: vec![callback_ty],
                 params: Vec::new(),
                 returns: IrType::Void,
+                variadic: None,
             });
             let target = format!("background.invoke.{}.{}", span.file.0, span.start);
             let mut inner = FunctionLowering::new(
@@ -17805,6 +18071,7 @@ impl<'a> FunctionLowering<'a> {
             captures: vec![callback_ty, element_ty],
             params: Vec::new(),
             returns: result_ty,
+            variadic: None,
         });
         let mut inner = FunctionLowering::new(
             self.module,
@@ -19727,9 +19994,33 @@ impl<'a> FunctionLowering<'a> {
             .iter()
             .map(|slot| self.slot_type(*slot))
             .collect();
-        let signature = &self.checked.fn_types[info.fn_type as usize];
-        let mut param_types: Vec<IrType> =
-            signature.params.iter().map(|t| self.ir_type(*t)).collect();
+        let IrType::Callable(mut id) = self.ir_type(Type::of(Base::Function(info.fn_type))) else {
+            unreachable!("a checked lambda has a callable function type")
+        };
+        let signature = &self.checked.fn_types[id as usize];
+        let variadic = signature.variadic;
+        let mut param_types: Vec<IrType> = signature
+            .params
+            .iter()
+            .enumerate()
+            .map(|(index, ty)| {
+                let element = self.ir_type(*ty);
+                if variadic == Some(index) {
+                    let list_id = self
+                        .checked
+                        .list_types
+                        .iter()
+                        .position(|candidate| {
+                            !type_contains_param(self.checked, *candidate, &mut HashSet::new())
+                                && self.ir_type(*candidate) == element
+                        })
+                        .expect("the checker interns each variadic callable's List<T>");
+                    IrType::List(list_id as u32)
+                } else {
+                    element
+                }
+            })
+            .collect();
         let mutex_view = self.checked.mutex_view_lambdas.get(&expr.span).copied();
         if let Some(mutex_type) = mutex_view {
             assert_eq!(
@@ -19757,13 +20048,13 @@ impl<'a> FunctionLowering<'a> {
         // lambda shares its canonical id with every other value of the same
         // shape (design D12).
         let name = format!("lambda.{}.{}", expr.span.file.0, expr.span.start);
-        let mut id = info.fn_type;
         if mutex_view.is_some() && info.captures.is_empty() {
             id = self.module.closures.len() as u32;
             self.module.closures.push(ClosureLayout {
                 captures: capture_types.clone(),
                 params: param_types.clone(),
                 returns,
+                variadic,
             });
         }
 
@@ -19784,9 +20075,9 @@ impl<'a> FunctionLowering<'a> {
                 captures: capture_types.clone(),
                 params: param_types.clone(),
                 returns,
+                variadic,
             };
         }
-
         // The captures are read in the enclosing function, where their slots
         // live, before the body is lifted out.
         let captures: Vec<Operand> = capture_slots
@@ -19844,7 +20135,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = returns;
 
         let entry = inner.new_block();
@@ -21588,6 +21880,17 @@ impl<'a> FunctionLowering<'a> {
             .expect("a program that can throw registered the exception hierarchy");
         let IrType::Object(id) = self.ir_type(Type::of(Base::Class(native.throwable))) else {
             unreachable!("`Throwable` is an ordinary class")
+        };
+        id
+    }
+
+    fn error_object_id(&self) -> u32 {
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program that can throw registered the exception hierarchy");
+        let IrType::Object(id) = self.ir_type(Type::of(Base::Class(native.error))) else {
+            unreachable!("`Error` is an ordinary class")
         };
         id
     }
@@ -23542,6 +23845,7 @@ impl<'a> FunctionLowering<'a> {
             captures: capture_types.clone(),
             params: Vec::new(),
             returns: IrType::Void,
+            variadic: None,
         };
 
         let lifted =
@@ -24405,14 +24709,20 @@ impl<'a> FunctionLowering<'a> {
         })
     }
 
-    /// `Throwable.stack_trace()` and `Throwable.suppressed()` are compiler
+    /// `Throwable.stack_trace()`, `Throwable.suppressed()`, and
+    /// `Throwable.add_suppressed(error)` are compiler
     /// intrinsics: they are not dispatched through the object's method table,
     /// but answered by the runtime from metadata attached to the exception.
     fn exception_intrinsic_type(&self, call: &ast::CallExpr) -> Option<IrType> {
         let ast::Expr::Field(field) = &*call.callee else {
             return None;
         };
-        if !call.args.is_empty() || field.safe {
+        match field.name.name.as_str() {
+            "stack_trace" | "suppressed" if call.args.is_empty() => {}
+            "add_suppressed" if call.args.len() == 1 => {}
+            _ => return None,
+        }
+        if field.safe {
             return None;
         }
         let IrType::Object(id) = self.type_of(&field.object, field.object.span()) else {
@@ -24421,11 +24731,10 @@ impl<'a> FunctionLowering<'a> {
         if !self.is_throwable_class(id) {
             return None;
         }
-        match field.name.name.as_str() {
-            "stack_trace" => Some(IrType::String),
-            "suppressed" => Some(IrType::Nullable(Nullable::Object(
-                self.throwable_object_id(),
-            ))),
+        match (field.name.name.as_str(), call.args.len()) {
+            ("stack_trace", 0) => Some(IrType::String),
+            ("suppressed", 0) => Some(IrType::Nullable(Nullable::Object(self.error_object_id()))),
+            ("add_suppressed", 1) => Some(IrType::Void),
             _ => None,
         }
     }
@@ -25138,7 +25447,7 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let sema = self.checked.expr_types.get(&field.object.span()).copied()?;
-        let sema = substitute_specialized_type(&self.checked, sema, &self.type_substitution);
+        let sema = substitute_specialized_type(self.checked, sema, &self.type_substitution);
         let base = sema.base;
         if base == zirk_sema::Base::TimeShift
             && field.name.name == "apply_to"
@@ -27011,6 +27320,7 @@ impl<'a> FunctionLowering<'a> {
 
     /// Builds a `Result<T, ParentError>` while retaining a concrete runtime
     /// error subtype selected by a stable runtime error code.
+    #[allow(clippy::too_many_arguments)] // Call-site, result, and error mapping data stay explicit at this boundary.
     fn build_result_from_flag_with_error_codes(
         &mut self,
         call: &ast::CallExpr,
@@ -28666,6 +28976,7 @@ impl<'a> FunctionLowering<'a> {
             captures: capture_types.clone(),
             params: Vec::new(),
             returns: IrType::Void,
+            variadic: None,
         });
         let name = format!("parallel_map.{}.{}", span.file.0, span.start);
         let lifted = self.lift_parallel_sequence_map_body(
@@ -28941,6 +29252,7 @@ impl<'a> FunctionLowering<'a> {
             captures: capture_types.clone(),
             params: Vec::new(),
             returns: IrType::Void,
+            variadic: None,
         });
         let name = format!("parallel_each.{}.{}", span.file.0, span.start);
         let mut inner = FunctionLowering::new(
@@ -29070,6 +29382,7 @@ impl<'a> FunctionLowering<'a> {
             captures: capture_types.clone(),
             params: Vec::new(),
             returns: IrType::Void,
+            variadic: None,
         });
         let name = format!("parallel_reduce.{}.{}", span.file.0, span.start);
         let lifted = self.lift_parallel_sequence_reduce_body(
@@ -29221,6 +29534,7 @@ impl<'a> FunctionLowering<'a> {
             captures: capture_types.clone(),
             params: Vec::new(),
             returns: IrType::Void,
+            variadic: None,
         });
         let name = format!("parallel_sum.{}.{}", span.file.0, span.start);
         let lifted = self.lift_parallel_sequence_sum_body(
@@ -32069,10 +32383,21 @@ impl<'a> FunctionLowering<'a> {
         };
         let receiver = self.lower_expr(&field.object);
         let result = match field.name.name.as_str() {
+            "add_suppressed" => {
+                let suppressed = self.lower_expr(&call.args[0].value);
+                self.emit(
+                    InstKind::SetSuppressed {
+                        exception: receiver,
+                        suppressed,
+                    },
+                    IrType::Void,
+                    span,
+                )
+            }
             "stack_trace" => self.emit(InstKind::StackTrace(receiver), IrType::String, span),
             "suppressed" => self.emit(
                 InstKind::Suppressed(receiver),
-                IrType::Nullable(Nullable::Object(self.throwable_object_id())),
+                IrType::Nullable(Nullable::Object(self.error_object_id())),
                 span,
             ),
             _ => return None,
@@ -37205,6 +37530,9 @@ impl<'a> FunctionLowering<'a> {
     /// them would leave a value nobody reads.
     fn lower_expr_for_effect(&mut self, expr: &ast::Expr) {
         match expr {
+            ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
+                let _ = self.lower_exception_intrinsic_call(e, expr.span());
+            }
             ast::Expr::Call(e) if self.checked.project_global_calls.contains_key(&e.span) => {
                 let _ = self.lower_expr(expr);
             }

@@ -29,7 +29,7 @@ use zirk_diagnostics::Span;
 
 /// Stable identity of a source module, independent from how it was reached on
 /// disk. Package loading assigns it before semantic resolution.
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub struct ModuleIdentity {
     pub package: String,
     pub canonical_path: String,
@@ -80,7 +80,7 @@ mod module_identity_tests {
 /// A program is one file of a crate. Which files make up the crate, and how
 /// their names resolve to each other, is decided by module resolution, not
 /// here.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Program {
     /// Declares the package that owns this source file.
     pub package: Option<PackageDecl>,
@@ -115,14 +115,14 @@ pub struct Program {
 pub const GENERATED_ENTRYPOINT: &str = "$zirk.entry";
 
 /// `package acme.web;` — the package identity of a source file.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageDecl {
     pub path: String,
     pub span: Span,
 }
 
 /// `mod stdout { ... }` or `share mod stdout { ... }`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModuleDecl {
     pub name: Ident,
     pub shared: bool,
@@ -131,7 +131,7 @@ pub struct ModuleDecl {
 }
 
 /// `share mod stdout from "./stdout";`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ModuleReexport {
     pub name: Ident,
     pub source_path: String,
@@ -143,7 +143,7 @@ pub struct ModuleReexport {
 /// Transparent: the alias and its target are the same static type
 /// (`ZIRK_LANGUAGE_SPEC.md` section 7), so it carries no representation of its
 /// own — resolving a reference to it resolves `target` instead.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TypeAliasDecl {
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
@@ -154,7 +154,7 @@ pub struct TypeAliasDecl {
 }
 
 /// `import { A, B -> C } from "./path";`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ImportDecl {
     pub names: Vec<ImportName>,
     pub source: ImportSource,
@@ -162,7 +162,7 @@ pub struct ImportDecl {
 }
 
 /// One name inside an `import` list, with its optional alias.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ImportName {
     pub name: Ident,
     /// Present for `name -> alias`.
@@ -181,7 +181,7 @@ impl ImportName {
 ///
 /// The quotes are what distinguishes them, per `ZIRK_LANGUAGE_SPEC.md`
 /// section 10: local paths are quoted, standard modules are not.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ImportSource {
     /// `"./domain/user"`, without the `.zrk` extension.
     Local { path: String, span: Span },
@@ -204,7 +204,7 @@ impl ImportSource {
 }
 
 /// `use stdout;`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UseDecl {
     pub name: Ident,
     pub span: Span,
@@ -212,7 +212,7 @@ pub struct UseDecl {
 
 /// `enum Direction { North, South }`, or `enum Shape { Circle(Int32), Point }`
 /// with associated data (`ZIRK_LANGUAGE_SPEC.md` section 7).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnumDecl {
     pub name: Ident,
     pub type_params: Vec<TypeParam>,
@@ -230,7 +230,7 @@ pub struct EnumDecl {
 /// `(...)`, and is unpacked only by `match`. A variant is one shape or the
 /// other, never both: `associated` and `mapping` are not simultaneously
 /// non-empty/`Some`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnumVariant {
     pub name: Ident,
     /// `(name: Type, name: Type, ...)`, empty for a traditional variant.
@@ -242,7 +242,7 @@ pub struct EnumVariant {
 
 /// One named, typed value an algebraic variant carries, as in `progress:
 /// Float64` inside `Loading(progress: Float64)`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AssociatedField {
     pub name: Ident,
     pub ty: TypeRef,
@@ -251,7 +251,7 @@ pub struct AssociatedField {
 
 /// A nominal class declaration. Legacy `record` syntax is parsed only to
 /// provide a migration diagnostic and is recovered as a class node.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ClassDecl {
     pub name: Ident,
     /// Ordered compile-time decorator applications attached to this class.
@@ -286,7 +286,7 @@ pub struct ClassDecl {
 
 /// What kind of nominal type a [`ClassDecl`] declares, per
 /// `ZIRK_LANGUAGE_SPEC.md` section 7's three-way split.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ClassKind {
     /// Identity, state, inheritance, a custom `construct`.
     Class,
@@ -311,7 +311,7 @@ impl ClassKind {
 /// Both share one node because traits add default operation bodies to the
 /// property-and-operation shape declared by contracts. Properties are
 /// requirements only; they never carry storage or initializers here.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContractDecl {
     pub name: Ident,
     pub kind: ContractKind,
@@ -327,7 +327,7 @@ pub struct ContractDecl {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum ContractKind {
     /// Signatures only.
     Contract,
@@ -345,7 +345,7 @@ impl ContractKind {
 }
 
 /// A field of a class.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FieldDecl {
     pub name: Ident,
     /// Ordered compile-time decorator applications attached to this field.
@@ -368,7 +368,7 @@ pub struct FieldDecl {
 }
 
 /// `construct(...) { ... }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConstructDecl {
     pub params: Vec<Param>,
     /// Declared constructor failure contract, when present.
@@ -379,7 +379,7 @@ pub struct ConstructDecl {
 }
 
 /// A method of a class.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MethodDecl {
     pub name: Ident,
     /// Ordered compile-time decorator applications attached to this method.
@@ -412,7 +412,7 @@ pub struct MethodDecl {
 }
 
 /// Access level of a class member, per `ZIRK_LANGUAGE_SPEC.md` section 7.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Visibility {
     Public,
     Private,
@@ -430,7 +430,7 @@ impl Visibility {
 }
 
 /// Function declaration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FnDecl {
     pub name: Ident,
     /// Ordered compile-time decorator applications attached to this function.
@@ -455,7 +455,7 @@ pub struct FnDecl {
 
 /// `extern "C" fn name(params): ReturnType;` — a bodyless native declaration
 /// (roadmap Phase 4e, `ADR-015-declaracion-extern.md`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExternFnDecl {
     pub name: Ident,
     /// The calling-convention literal as written, e.g. `"C"`. Kept even
@@ -468,7 +468,7 @@ pub struct ExternFnDecl {
 }
 
 /// A function parameter.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Param {
     pub name: Ident,
     /// Ordered compile-time decorator applications attached to this parameter.
@@ -487,14 +487,14 @@ pub struct Param {
 }
 
 /// The member shape carried by a promoted constructor parameter.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PromotedParam {
     pub visibility: Visibility,
     pub mutability: Mutability,
 }
 
 /// `fn dec Name(parameters) { target-blocks }`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecoratorDecl {
     pub name: Ident,
     pub parameters: Vec<Param>,
@@ -507,14 +507,14 @@ pub struct DecoratorDecl {
 }
 
 /// A `requires`/`before`/`after decorators [...]` declaration constraint.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecoratorDependency {
     pub kind: DecoratorDependencyKind,
     pub names: Vec<Ident>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DecoratorDependencyKind {
     Requires,
     Before,
@@ -522,7 +522,7 @@ pub enum DecoratorDependencyKind {
 }
 
 /// One target-specific executable block inside a decorator declaration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecoratorTargetBlock {
     pub kind: DecoratorTargetKind,
     pub binding: Ident,
@@ -530,7 +530,7 @@ pub struct DecoratorTargetBlock {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum DecoratorTargetKind {
     Class,
     Attribute,
@@ -540,7 +540,7 @@ pub enum DecoratorTargetKind {
 }
 
 /// `@Name` or `@Name(arguments)`, preserved in source order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct DecoratorApplication {
     pub name: Ident,
     pub arguments: Vec<Arg>,
@@ -735,7 +735,7 @@ mod decorator_ast_tests {
 }
 
 /// An identifier together with its location.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Ident {
     pub name: String,
     pub span: Span,
@@ -755,7 +755,7 @@ impl Ident {
 /// `TypeRef` remains as the declaration-facing compatibility wrapper while
 /// existing semantic consumers migrate. Composite expressions preserve their
 /// full tree here so grouping cannot overwrite alternatives.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeExpr {
     Named {
         name: String,
@@ -794,7 +794,7 @@ pub enum TypeExpr {
 }
 
 /// A built-in literal value written directly in type position.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TypeValue {
     Int(IntLit),
     Float(FloatLit),
@@ -810,7 +810,7 @@ pub enum TypeValue {
     },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TemporalType {
     Date,
     Time,
@@ -818,7 +818,7 @@ pub enum TemporalType {
 }
 
 /// One property in an anonymous structural object type expression.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeShapeProperty {
     pub name: Ident,
     pub optional: bool,
@@ -831,7 +831,7 @@ pub struct TypeShapeProperty {
 ///
 /// This is what the user **wrote**, not the resolved type: `zirk-sema` turns it
 /// into a type of the system and emits the diagnostic if it does not exist.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeRef {
     pub name: String,
     /// Type arguments, as in `Box<Int32>`.
@@ -873,13 +873,13 @@ pub struct TypeRef {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TemplateLiteralType {
     pub parts: Vec<TemplateTypePart>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum TemplateTypePart {
     Literal { text: String, span: Span },
     Interpolation { ty: Box<TypeRef>, span: Span },
@@ -998,7 +998,7 @@ impl TypeRef {
 
 /// The parameter list and result of a written `Fn(P...) => R` type — see
 /// [`TypeRef::function`].
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FnTypeRef {
     pub params: Vec<FnTypeParamRef>,
     pub returns: Box<TypeRef>,
@@ -1011,7 +1011,7 @@ pub struct FnTypeRef {
 /// named arguments), so a label here documents intent without being
 /// semantically load-bearing the way a declared function's own parameter
 /// name is.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FnTypeParamRef {
     pub label: Option<Ident>,
     /// `name?: T`.
@@ -1023,7 +1023,7 @@ pub struct FnTypeParamRef {
 }
 
 /// A declared type parameter, as in `<T from Serializable>` or `<T = Int32>`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct TypeParam {
     pub name: Ident,
     /// Written `in T` or `out T`. Invariant when neither is written.
@@ -1039,7 +1039,7 @@ pub struct TypeParam {
 }
 
 /// Declared variance of a generic parameter, `ZIRK_LANGUAGE_SPEC.md` section 7.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Variance {
     /// Neither `in` nor `out`: the default, and the only option a mutable
     /// attribute may use.
@@ -1051,14 +1051,14 @@ pub enum Variance {
 }
 
 /// A block of statements with its own scope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub statements: Vec<Stmt>,
     pub span: Span,
 }
 
 /// Mutability of a variable declaration.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Mutability {
     /// `mut`: allows reassignment.
     Mutable,
@@ -1074,7 +1074,7 @@ pub enum Mutability {
 // Keep recursive AST payloads inline; boxing every large arm would add heap
 // allocations to traversal and alter the public AST representation.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Stmt {
     /// `mut x: Int32 = 0;`
     Let(LetStmt),
@@ -1157,7 +1157,7 @@ impl Stmt {
 }
 
 /// A structured `concurrent { ... }` scope.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConcurrentBlock {
     /// The source body, including direct bindings and ordinary statements.
     pub body: Block,
@@ -1169,7 +1169,7 @@ pub struct ConcurrentBlock {
 }
 
 /// One direct binding that becomes a branch of a [`ConcurrentBlock`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ConcurrentBinding {
     pub name: Ident,
     /// Index into [`ConcurrentBlock::body`]'s statements.
@@ -1182,7 +1182,7 @@ pub struct ConcurrentBinding {
 /// the `;`-separated `name: expr` header entries in source order (e.g.
 /// `cores`, reserved `chunk`); empty when the bare `parallel { }` form is
 /// used. Shared between `Stmt::Parallel` and `Expr::Parallel`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ParallelBlock {
     pub options: Vec<(Ident, Expr)>,
     pub body: Block,
@@ -1191,7 +1191,7 @@ pub struct ParallelBlock {
 
 /// `unsafe { ... }`, in either statement or expression position (roadmap
 /// Phase 4e). See design D3/D4 for the checker context this opens.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnsafeBlock {
     pub body: Block,
     pub span: Span,
@@ -1200,7 +1200,7 @@ pub struct UnsafeBlock {
 /// `commit { ... }`, in either statement or expression position (roadmap
 /// Phase 4e). Legal only nested inside an enclosing `unsafe {}` — a rule the
 /// checker enforces (design D3), not the grammar.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CommitBlock {
     pub body: Block,
     pub span: Span,
@@ -1212,7 +1212,7 @@ pub struct CommitBlock {
 /// (`docs/ERROR_RESOURCE_PERMISSION_SEMANTICS.md` section 3: "legal only in a
 /// catch and preserves exact identity, original throw point, cause,
 /// suppressed list, and trace").
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ThrowStmt {
     pub value: Option<Expr>,
     pub span: Span,
@@ -1223,7 +1223,7 @@ pub struct ThrowStmt {
 /// At least one `catch` or a `finally` — a bare `try { }` with neither is
 /// rejected by the parser the same way an `if` with no `else` used as an
 /// expression is: syntactically total, semantically pointless.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TryStmt {
     pub body: Block,
     pub catches: Vec<CatchClause>,
@@ -1236,7 +1236,7 @@ pub struct TryStmt {
 /// By class type only — no variant pattern (`catch NetworkError.Timeout(d)`)
 /// yet, since a user exception has no way to declare one (roadmap Phase 4b's
 /// own "fuera de alcance").
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CatchClause {
     pub ty: TypeRef,
     pub binding: Ident,
@@ -1254,7 +1254,7 @@ pub struct CatchClause {
 /// `do { b } while c;` shares that shape too: the only difference is which
 /// block execution enters first, which is one edge in the lowering rather than
 /// a node of its own.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LoopStmt {
     /// The syntactic form written, kept for diagnostics.
     pub kind: LoopKind,
@@ -1268,7 +1268,7 @@ pub struct LoopStmt {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum LoopKind {
     For,
     While,
@@ -1294,7 +1294,7 @@ impl LoopKind {
 }
 
 /// `for binding in iterable { }`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ForInStmt {
     pub binding: Ident,
     pub iterable: Expr,
@@ -1303,13 +1303,13 @@ pub struct ForInStmt {
 }
 
 /// `break;` or `continue;`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct JumpStmt {
     pub span: Span,
 }
 
 /// A variable declaration.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LetStmt {
     pub mutability: Mutability,
     pub pattern: Pattern,
@@ -1329,7 +1329,7 @@ pub struct LetStmt {
 /// is written; its length is preserved as parsed even when it does not match
 /// `names.len()`, so the checker can emit the targeted arity diagnostic
 /// (`design.md` D1/D5) instead of a generic one.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MultiLetStmt {
     pub mutability: Mutability,
     pub names: Vec<Ident>,
@@ -1342,7 +1342,7 @@ pub struct MultiLetStmt {
 }
 
 /// Reassignment of an existing variable.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct AssignStmt {
     pub target: AssignTarget,
     pub value: Expr,
@@ -1358,7 +1358,7 @@ pub struct AssignStmt {
 /// instead of a generic one. Lowering evaluates every `values[i]` before
 /// writing any `targets[i]` (`design.md` D3), which is what makes the swap
 /// scenario correct.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MultiAssignStmt {
     pub targets: Vec<AssignTarget>,
     pub values: Vec<Expr>,
@@ -1370,7 +1370,7 @@ pub struct MultiAssignStmt {
 /// Not every expression is one: `f() = 1` names no storage. Keeping the
 /// admissible forms in their own type is what lets the parser reject the rest
 /// where it reads them, instead of every later layer having to ask again.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum AssignTarget {
     /// `count = 1`
     Name(Ident),
@@ -1408,7 +1408,7 @@ impl AssignTarget {
 /// Conditional as a statement.
 ///
 /// `if` as an expression belongs to Phase 2, even though the spec allows it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IfStmt {
     pub condition: Expr,
     pub then_branch: Block,
@@ -1420,26 +1420,26 @@ pub struct IfStmt {
 ///
 /// A block is distinguished from a chain so `else if` does not lose its shape
 /// in the tree.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ElseBranch {
     Block(Block),
     If(Box<IfStmt>),
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ReturnStmt {
     pub value: Option<Expr>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExprStmt {
     pub expr: Expr,
     pub span: Span,
 }
 
 /// An expression.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Expr {
     Int(IntLit),
     /// A fractional or scientific literal (roadmap Phase 3b).
@@ -1549,21 +1549,21 @@ pub enum Expr {
 impl Eq for Expr {}
 
 /// The body of a [`SpawnExpr`].
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum SpawnBody {
     Expr(Box<Expr>),
     Block(Block),
 }
 
 /// A dynamic branch expression.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpawnExpr {
     pub body: SpawnBody,
     pub span: Span,
 }
 
 /// `expr as Type`, `expr as? Type`, or `<Type>expr`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CastExpr {
     pub expr: Box<Expr>,
     pub target: TypeRef,
@@ -1573,7 +1573,7 @@ pub struct CastExpr {
 }
 
 /// `expr satisfies Type`: a checked expression that keeps the original type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SatisfiesExpr {
     pub expr: Box<Expr>,
     pub target: TypeRef,
@@ -1581,7 +1581,7 @@ pub struct SatisfiesExpr {
 }
 
 /// `transfer(expr)` — ownership transfer of a `TransferableResource`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TransferExpr {
     pub expr: Box<Expr>,
     pub span: Span,
@@ -1633,7 +1633,7 @@ impl Expr {
 /// One piece of an interpolated string literal, in the order it was written.
 // Expressions are the primary payload; retain the existing inline visitor shape.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InterpolatedPart {
     /// Text between `{...}` sections, with escapes already resolved.
     Literal(String),
@@ -1642,13 +1642,13 @@ pub enum InterpolatedPart {
 }
 
 /// `"text {expr} more text"`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct InterpolatedStrExpr {
     pub parts: Vec<InterpolatedPart>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct NullLit {
     pub span: Span,
 }
@@ -1658,7 +1658,7 @@ pub struct NullLit {
 ///
 /// The legacy second-`..` step spelling (`start..end..step`) is still parsed
 /// for recovery but reported as a migration warning.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RangeExpr {
     pub start: Box<Expr>,
     pub end: Box<Expr>,
@@ -1679,7 +1679,7 @@ pub struct RangeExpr {
 }
 
 /// `(a, b, ...)` — a tuple literal (roadmap Phase 3b).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TupleExpr {
     pub elements: Vec<Expr>,
     pub span: Span,
@@ -1692,7 +1692,7 @@ pub struct TupleExpr {
 /// into its generated sequence in place; there is no nested-range escape
 /// hatch. An explicit spread element (`...expr`) expands its `Iterable<T>`
 /// source in place. An empty literal (`[]`) is valid.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CollectionLiteralExpr {
     pub elements: Vec<CollectionElement>,
     pub span: Span,
@@ -1700,7 +1700,7 @@ pub struct CollectionLiteralExpr {
 
 /// One element of a collection literal: a scalar expression or an explicit
 /// spread (`...expr`).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum CollectionElement {
     Scalar(Expr),
     Spread(SpreadElement),
@@ -1716,7 +1716,7 @@ impl CollectionElement {
 }
 
 /// `...expr` in a call argument or a collection literal.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SpreadElement {
     pub expr: Expr,
     pub span: Span,
@@ -1725,7 +1725,7 @@ pub struct SpreadElement {
 /// One element of a record/object literal.
 // These AST variants intentionally keep their current inline representation.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ObjectLiteralElement {
     Field(ObjectLiteralField),
     Spread(SpreadElement),
@@ -1741,7 +1741,7 @@ impl ObjectLiteralElement {
 }
 
 /// `field: value` in a record/object literal.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectLiteralField {
     /// The static key spelling. Quoted string keys are stored here without
     /// quotes; interpolated keys use an empty placeholder and `dynamic_key`.
@@ -1753,20 +1753,20 @@ pub struct ObjectLiteralField {
 }
 
 /// `{ ...source, field: value, ... }` — a record/object literal.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectLiteralExpr {
     pub elements: Vec<ObjectLiteralElement>,
     pub span: Span,
 }
 
 /// `this`
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ThisExpr {
     pub span: Span,
 }
 
 /// `super` or `TraitName.super`.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct SuperExpr {
     /// When `Some`, this is the `TraitName` in `TraitName.super`.
     pub trait_name: Option<Ident>,
@@ -1774,7 +1774,7 @@ pub struct SuperExpr {
 }
 
 /// `object.field` or `object?.field`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct FieldExpr {
     pub object: Box<Expr>,
     pub name: Ident,
@@ -1787,7 +1787,7 @@ pub struct FieldExpr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum FieldAccess {
     Dot,
 }
@@ -1798,7 +1798,7 @@ pub enum FieldAccess {
 /// (today, `NativeSlice<T>`/`NativeSliceMut<T>`), through an explicitly
 /// extensible dispatch table Phase 7's `Array<T>`/`List<T>` can register
 /// into later.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IndexExpr {
     pub receiver: Box<Expr>,
     pub index: Box<Expr>,
@@ -1807,7 +1807,7 @@ pub struct IndexExpr {
 
 /// `receiver[start:end:step]` (roadmap Phase 7, `String` slicing) — each
 /// part is optional, so `s[:]`, `s[::2]` and `s[1:]` all parse.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct SliceExpr {
     pub receiver: Box<Expr>,
     pub start: Option<Box<Expr>>,
@@ -1817,7 +1817,7 @@ pub struct SliceExpr {
 }
 
 /// `condition ? when_true : when_false`
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TernaryExpr {
     pub condition: Box<Expr>,
     pub when_true: Box<Expr>,
@@ -1829,7 +1829,7 @@ pub struct TernaryExpr {
 }
 
 /// `i++`, `++i`, `i--` or `--i` in expression position.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct IncrementExpr {
     /// The place being incremented. It must be assignable and mutable.
     pub target: AssignTarget,
@@ -1839,7 +1839,7 @@ pub struct IncrementExpr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IncrementOp {
     /// `++`
     Increment,
@@ -1865,7 +1865,7 @@ impl IncrementOp {
 }
 
 /// Which value the expression produces, per `ZIRK_LANGUAGE_SPEC.md` section 4.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum IncrementFix {
     /// `++i`: the operand is updated first and the expression is the new value.
     Prefix,
@@ -1875,7 +1875,7 @@ pub enum IncrementFix {
 }
 
 /// One acquisition clause of a (possibly grouped) `match ... with`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MatchAcquisition {
     pub expr: Box<Expr>,
     pub binding: Ident,
@@ -1890,7 +1890,7 @@ pub struct MatchAcquisition {
 /// The grouped form stores its clauses in `acquisitions`, a single `body` and
 /// an optional `error` branch. When `acquisitions` is empty the single form is
 /// used and `scrutinee`/`with_binding`/`arms` carry the original structure.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MatchExpr {
     pub scrutinee: Box<Expr>,
     pub with_binding: Option<Ident>,
@@ -1901,7 +1901,7 @@ pub struct MatchExpr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct MatchArm {
     pub pattern: Pattern,
     pub body: ArmBody,
@@ -1911,7 +1911,7 @@ pub struct MatchArm {
 /// The body of a `match` arm.
 // These AST variants intentionally keep their current inline representation.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum ArmBody {
     Expr(Expr),
     Block(Block),
@@ -1931,7 +1931,7 @@ impl ArmBody {
 /// Destructuring and patterns over unions need records and unions, which are
 /// Phase 3. This phase covers what a closed set of constructors needs in order
 /// for exhaustiveness to mean something.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Pattern {
     /// `_`
     Wildcard(Span),
@@ -1963,7 +1963,7 @@ pub enum Pattern {
 
 /// `re'pattern' name?` in pattern position (roadmap Phase 7, `zirk-regex`
 /// "Regex integration in match statements").
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct RegexPattern {
     /// The source pattern, escapes intact (same payload a `RegexLit`
     /// expression carries).
@@ -2025,7 +2025,7 @@ impl ObjectPatternField {
 }
 
 /// `Direction.North` in expression position.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VariantExpr {
     pub enum_name: Ident,
     pub variant: Ident,
@@ -2034,7 +2034,7 @@ pub struct VariantExpr {
 
 /// `Direction.North` in pattern position, or `Shape.Circle(radius)`
 /// destructuring an algebraic variant's associated data.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct VariantPattern {
     pub enum_name: Ident,
     pub variant: Ident,
@@ -2045,7 +2045,7 @@ pub struct VariantPattern {
 }
 
 /// `(a, b)` in pattern position — one pattern per element, in source order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct TuplePattern {
     pub elements: Vec<Pattern>,
     pub span: Span,
@@ -2053,7 +2053,7 @@ pub struct TuplePattern {
 
 /// `[first, ...rest]` in pattern position — one pattern per scalar element
 /// and an optional final `...rest` binding.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CollectionPattern {
     pub elements: Vec<Pattern>,
     /// Final `...rest` binding, if present.
@@ -2063,7 +2063,7 @@ pub struct CollectionPattern {
 
 /// `{ id, name: n, ...details }` in pattern position — a fixed field selection
 /// and an optional final `...rest` binding that collects the remaining fields.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectPattern {
     pub fields: Vec<ObjectPatternField>,
     /// Final `...rest` binding, if present.
@@ -2073,7 +2073,7 @@ pub struct ObjectPattern {
 
 /// One field of a record pattern. The shorthand `name` binds `name` to the
 /// field `name`; the long form `field: binding` binds `binding` to `field`.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectPatternField {
     pub name: Ident,
     pub binding: Option<Ident>,
@@ -2081,7 +2081,7 @@ pub struct ObjectPatternField {
 }
 
 /// A lambda, which is a function value.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct LambdaExpr {
     pub params: Vec<Param>,
     pub return_type: TypeRef,
@@ -2091,13 +2091,13 @@ pub struct LambdaExpr {
 
 // Lambda bodies intentionally preserve the same inline shape as match arms.
 #[allow(clippy::large_enum_variant)]
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum LambdaBody {
     Expr(Expr),
     Block(Block),
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct IntLit {
     /// Value already normalized, without separators. Stored as `i128` so
     /// overflow of the destination type can be detected in `zirk-sema` instead
@@ -2107,14 +2107,14 @@ pub struct IntLit {
 }
 
 /// A duration literal, stored as nanoseconds.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct DurationLit {
     pub nanos: i64,
     pub span: Span,
 }
 
 /// A regex literal, stored as the source pattern.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct RegexLit {
     pub pattern: String,
     pub span: Span,
@@ -2128,7 +2128,7 @@ pub struct RegexLit {
 /// parsing here would decide, in the wrong layer, a precision the target
 /// type may not lose. `zirk-codegen-llvm` parses this same text once, at
 /// its own destination width, through LLVM's own literal parser.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct FloatLit {
     /// Digits, decimal point and exponent as written, without `_` or a width
     /// suffix.
@@ -2139,7 +2139,7 @@ pub struct FloatLit {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct StrLit {
     /// Contents with escapes already resolved.
     pub value: String,
@@ -2152,26 +2152,26 @@ pub struct StrLit {
 /// (`zirk_lexer::character()`'s own doc comment) — that is `zirk-sema`'s
 /// `check_char_literal`, which needs Unicode segmentation the lexer does not
 /// have.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct CharLit {
     pub value: String,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct BoolLit {
     pub value: bool,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct UnaryExpr {
     pub op: UnaryOp,
     pub operand: Box<Expr>,
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnaryOp {
     /// `-x`
     Neg,
@@ -2191,7 +2191,7 @@ impl UnaryOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct BinaryExpr {
     pub op: BinaryOp,
     pub left: Box<Expr>,
@@ -2201,7 +2201,7 @@ pub struct BinaryExpr {
     pub span: Span,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BinaryOp {
     Add,
     Sub,
@@ -2274,7 +2274,7 @@ impl BinaryOp {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct CallExpr {
     /// What is being called.
     ///
@@ -2289,7 +2289,7 @@ pub struct CallExpr {
 }
 
 /// One argument of a call.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Arg {
     /// Present for `name: value`, which matches by name instead of position.
     pub name: Option<Ident>,
@@ -2311,7 +2311,7 @@ impl Arg {
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct PrintlnExpr {
     /// Arguments are evaluated and printed from left to right.
     pub args: Vec<Expr>,

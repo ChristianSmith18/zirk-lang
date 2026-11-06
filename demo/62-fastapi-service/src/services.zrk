@@ -1,0 +1,21 @@
+import { Provide, ProvideDepends } from "./framework";
+
+share class ApplicationVisits {
+    private mut count: Int32;
+    construct() { this.count = 0; }
+    next(): Int32 { this.count = this.count + 1; return this.count; }
+}
+
+share class RequestVisits {
+    private mut count: Int32;
+    construct() { this.count = 0; }
+    next(): Int32 { this.count = this.count + 1; return this.count; }
+}
+
+@Provide("ApplicationVisits", "application")
+share fn make_application_visits(): ApplicationVisits { return ApplicationVisits(); }
+
+@ProvideDepends("RequestVisits", "request", ["ApplicationVisits"])
+share fn make_request_visits(_application: ApplicationVisits): RequestVisits {
+    return RequestVisits();
+}

@@ -48,7 +48,7 @@ struct RequirementNode {
 enum ConsentState {
     Missing,
     Stale,
-    Current(PermissionScopes),
+    Current(Box<PermissionScopes>),
 }
 
 fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
@@ -128,6 +128,32 @@ fn collect_package_requirements(
     digest_path_field(fingerprint, root);
     digest_field(fingerprint, &lock_bytes);
 
+    collect_package_requirements_from_lock(
+        root,
+        root,
+        manifest,
+        &lock,
+        effective_requires,
+        requirement_tree,
+        path,
+        fingerprint,
+    )
+}
+
+#[allow(clippy::too_many_arguments)] // Recursive graph walk threads its roots and shared approval accumulators explicitly.
+fn collect_package_requirements_from_lock(
+    root: &Path,
+    consumer_root: &Path,
+    manifest: &ProjectManifest,
+    lock: &project::Lockfile,
+    effective_requires: &mut BTreeSet<crate::project::Capability>,
+    requirement_tree: &mut Vec<RequirementNode>,
+    path: &mut Vec<String>,
+    fingerprint: &mut Sha256,
+) -> Result<(), ApprovalError> {
+    if manifest.dependencies.is_empty() {
+        return Ok(());
+    }
     for dependency in manifest.dependencies.values() {
         let entry = lock.packages.get(&dependency.name).ok_or_else(|| {
             ApprovalError(format!(
@@ -135,7 +161,20 @@ fn collect_package_requirements(
                 dependency.name
             ))
         })?;
-        let package_root = project::resolved_dependency_root(root, dependency, entry)
+        let resolution_root = match &dependency.source {
+            project::DependencySource::Local(path) | project::DependencySource::Vendored(path)
+                if path
+                    .extension()
+                    .is_some_and(|extension| extension == "zpkg") =>
+            {
+                consumer_root
+            }
+            project::DependencySource::Registry(_) | project::DependencySource::Git(_) => {
+                consumer_root
+            }
+            _ => root,
+        };
+        let package_root = project::resolved_dependency_root(resolution_root, dependency, entry)
             .ok_or_else(|| {
                 ApprovalError(format!("dependency `{}` is unresolved", dependency.name))
             })?
@@ -182,9 +221,36 @@ fn collect_package_requirements(
             continue;
         }
         path.push(package_manifest.name.clone());
-        collect_package_requirements(
+        let package_lock_path = package_root.join("zirk.lock");
+        let package_lock_bytes = if package_lock_path.is_file() {
+            Some(std::fs::read(&package_lock_path).map_err(|error| {
+                ApprovalError(format!(
+                    "could not read dependency lockfile `{}`: {error}",
+                    package_lock_path.display()
+                ))
+            })?)
+        } else {
+            None
+        };
+        let package_lock = package_lock_bytes
+            .as_deref()
+            .map(|bytes| {
+                let text = std::str::from_utf8(bytes).map_err(|error| {
+                    ApprovalError(format!("dependency lockfile is not UTF-8: {error}"))
+                })?;
+                let package_lock = project::parse_lockfile(text).map_err(project_error)?;
+                project::validate_lockfile(&package_root, &package_manifest, Some(&package_lock))
+                    .map_err(project_error)?;
+                digest_path_field(fingerprint, &package_root);
+                digest_field(fingerprint, bytes);
+                Ok::<_, ApprovalError>(package_lock)
+            })
+            .transpose()?;
+        collect_package_requirements_from_lock(
             &package_root,
+            consumer_root,
             &package_manifest,
+            package_lock.as_ref().unwrap_or(lock),
             effective_requires,
             requirement_tree,
             path,
@@ -257,7 +323,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let consent = load_consent_state(&context, &data_root()?)?;
     let scopes = match &consent {
-        ConsentState::Current(scopes) => scopes.clone(),
+        ConsentState::Current(scopes) => (**scopes).clone(),
         ConsentState::Missing | ConsentState::Stale => PermissionScopes::default(),
     };
     println!("Project: {}", context.project_name);
@@ -375,7 +441,7 @@ fn load_consent_state(
     {
         return Ok(ConsentState::Stale);
     }
-    Ok(ConsentState::Current(verified.scopes().clone()))
+    Ok(ConsentState::Current(Box::new(verified.scopes().clone())))
 }
 
 fn requesters_for(
@@ -402,28 +468,29 @@ fn requesters_for(
 
 fn scope_entries(scopes: &PermissionScopes) -> Vec<(String, String)> {
     let mut entries = Vec::new();
-    let mut add = |capability: &str, values: &BTreeSet<String>| {
-        entries.extend(
-            values
-                .iter()
-                .cloned()
-                .map(|resource| (capability.to_owned(), resource)),
-        );
-    };
-    add("filesystem.read", &scopes.filesystem_read);
-    add("filesystem.write", &scopes.filesystem_write);
-    add("filesystem.metadata", &scopes.filesystem_metadata);
-    add("environment.read", &scopes.environment_read);
-    add("secrets.read", &scopes.environment_secrets);
-    add("network.connect", &scopes.network_connect);
-    add("network.listen", &scopes.network_listen);
-    add("network.udp.send", &scopes.network_udp_destinations);
-    add("network.udp.listen", &scopes.network_udp_listen);
-    add("network.local.connect", &scopes.network_local_connect);
-    add("network.local.listen", &scopes.network_local_listen);
-    add("process.execute", &scopes.process_execute);
-    add("process.shell", &scopes.process_shell);
-    drop(add);
+    {
+        let mut add = |capability: &str, values: &BTreeSet<String>| {
+            entries.extend(
+                values
+                    .iter()
+                    .cloned()
+                    .map(|resource| (capability.to_owned(), resource)),
+            );
+        };
+        add("filesystem.read", &scopes.filesystem_read);
+        add("filesystem.write", &scopes.filesystem_write);
+        add("filesystem.metadata", &scopes.filesystem_metadata);
+        add("environment.read", &scopes.environment_read);
+        add("secrets.read", &scopes.environment_secrets);
+        add("network.connect", &scopes.network_connect);
+        add("network.listen", &scopes.network_listen);
+        add("network.udp.send", &scopes.network_udp_destinations);
+        add("network.udp.listen", &scopes.network_udp_listen);
+        add("network.local.connect", &scopes.network_local_connect);
+        add("network.local.listen", &scopes.network_local_listen);
+        add("process.execute", &scopes.process_execute);
+        add("process.shell", &scopes.process_shell);
+    }
     entries.extend(scopes.filesystem_operations.iter().map(|scope| {
         let extent = match scope.extent {
             FilesystemScopeExtent::Exact => "exact object",
@@ -700,6 +767,7 @@ fn standalone_runtime_environment(
         dev_dependencies: BTreeMap::new(),
         globals: BTreeMap::new(),
         requires: BTreeSet::new(),
+        generators: BTreeMap::new(),
         spans: Default::default(),
         environment_permissions: Default::default(),
         network_permissions: Default::default(),

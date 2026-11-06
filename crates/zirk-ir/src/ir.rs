@@ -14,12 +14,46 @@
 
 use zirk_diagnostics::Span;
 
+mod span_string_map {
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+    use std::collections::HashMap;
+    use zirk_diagnostics::Span;
+
+    pub fn serialize<S>(values: &HashMap<Span, String>, serializer: S) -> Result<S::Ok, S::Error>
+    where
+        S: Serializer,
+    {
+        let mut entries = values
+            .iter()
+            .map(|(span, value)| (*span, value))
+            .collect::<Vec<_>>();
+        entries.sort_by_key(|(span, _)| *span);
+        entries.serialize(serializer)
+    }
+
+    pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<Span, String>, D::Error>
+    where
+        D: Deserializer<'de>,
+    {
+        let entries = Vec::<(Span, String)>::deserialize(deserializer)?;
+        let mut values = HashMap::with_capacity(entries.len());
+        for (span, value) in entries {
+            if values.insert(span, value).is_some() {
+                return Err(serde::de::Error::custom(
+                    "duplicate source span in capability requester map",
+                ));
+            }
+        }
+        Ok(values)
+    }
+}
+
 /// Every integer width the IR represents (roadmap Phase 3b) — its own type,
 /// not `zirk_sema::IntWidth`, for the same reason `IrType` itself stays
 /// independent of `zirk_sema::Type`: this is the boundary a `.zpkg`
 /// distributes, and it must not move every time the frontend's own
 /// representation changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IntWidth {
     I8,
     I16,
@@ -72,7 +106,7 @@ impl IntWidth {
 /// Every float width the IR represents (roadmap Phase 3b) — its own type,
 /// independent of `zirk_sema::FloatWidth`, for the same reason [`IntWidth`]
 /// above is independent of `zirk_sema::IntWidth`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum FloatWidth {
     F16,
     F32,
@@ -107,7 +141,7 @@ impl FloatWidth {
 /// Deliberately independent of `zirk_sema::Type`: the IR is the boundary that
 /// gets distributed inside a `.zpkg`, and it must not move every time the
 /// frontend's type representation changes.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum IrType {
     /// A borrowed pointer to a mutex payload, available only as the first
     /// parameter of a dedicated synchronous MutexWithCall callback. It is a
@@ -302,7 +336,7 @@ pub enum IrType {
 /// Kept apart from [`IrType`] so a nullable type stays `Copy`: wrapping an
 /// `IrType` would need a box, and `T??` does not exist, so one level is all
 /// there is to express.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum Nullable {
     Int(IntWidth),
     Float(FloatWidth),
@@ -573,27 +607,37 @@ impl IrType {
 }
 
 /// Identifier of a basic block within a function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct BlockId(pub u32);
 
 /// Function-local mutex identity tracked by verifier dataflow.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct MutexId(pub u32);
 
 /// Identifier of a local slot within a function.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct SlotId(pub u32);
 
 /// Identifier of a value produced by an instruction.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct ValueId(pub u32);
 
 /// Identifier of a string literal in the module table.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, serde::Serialize, serde::Deserialize,
+)]
 pub struct StringId(pub u32);
 
 /// One statically known property required by a runtime contract check.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectConformanceRequirement {
     pub key: String,
     /// Exact runtime Dynamic tag, or zero when only key presence is required.
@@ -601,12 +645,13 @@ pub struct ObjectConformanceRequirement {
 }
 
 /// A compiled module: everything that came from one source file.
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
     pub functions: Vec<Function>,
     /// Package identity at compiler-resolved protected API call sites. The
     /// native backend brackets the corresponding runtime operation with this
     /// requester so prompts identify the package that actually called it.
+    #[serde(with = "span_string_map")]
     pub capability_requesters: std::collections::HashMap<Span, String>,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
@@ -677,7 +722,7 @@ pub struct Module {
 }
 
 /// One `extern "C" fn` declaration (roadmap Phase 4e, design D7).
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ExternFn {
     pub name: String,
     pub params: Vec<IrType>,
@@ -685,7 +730,7 @@ pub struct ExternFn {
 }
 
 /// One typed application global carried from `.zkinit` into native lowering.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectGlobalLayout {
     pub name: String,
     pub payload: IrType,
@@ -701,7 +746,7 @@ pub struct ProjectGlobalLayout {
 /// The event object a watched global replacement populates while the cell is
 /// locked. `current` is prepared by lowering; the backend fills `previous`
 /// from the locked cell and the runtime stamps `revision` before enqueueing.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ProjectGlobalWatchEvent {
     pub object_slot: SlotId,
     pub previous_field: u32,
@@ -728,7 +773,7 @@ pub struct ProjectGlobalWatchEvent {
 /// Inherited fields come before a class's own, in the order the hierarchy
 /// declares them, so a subclass's prefix matches its superclass's and reaching
 /// an inherited field is the same offset whoever is looking.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectLayout {
     /// The name of the class, which the descriptor is emitted under.
     pub name: String,
@@ -766,7 +811,7 @@ impl ObjectLayout {
 }
 
 /// The dispatch table of one contract, as one class satisfies it.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ContractTable {
     /// Which contract this table answers for.
     pub contract: u32,
@@ -778,7 +823,7 @@ pub struct ContractTable {
 }
 
 /// Runtime-visible operation names for structural contract views.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ContractLayout {
     pub name: String,
     /// Non-static operation names in contract index order.
@@ -786,14 +831,14 @@ pub struct ContractLayout {
 }
 
 /// One field inside an object layout.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
 }
 
 /// What one tuple holds: its inline elements in declaration order.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct ValueLayout {
     pub name: String,
     pub fields: Vec<ObjectField>,
@@ -815,7 +860,7 @@ impl ValueLayout {
 /// reinterpreted — at the cost of a layout sized for every variant's fields
 /// at once rather than only the largest one. The set of variants in this
 /// phase is small, so the trade is not tight.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct EnumLayout {
     pub name: String,
     pub fields: Vec<ObjectField>,
@@ -840,11 +885,14 @@ pub struct EnumLayout {
 /// they have the same captures — the target a given value calls is
 /// [`InstKind::MakeClosure`]'s own `target` field instead, one per value
 /// built, not one per shape.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct ClosureLayout {
     pub captures: Vec<IrType>,
     pub params: Vec<IrType>,
     pub returns: IrType,
+    /// Index of a trailing variadic parameter. Its runtime ABI slot in
+    /// `params` is a `List<T>` containing the spread elements.
+    pub variadic: Option<usize>,
 }
 
 impl Module {
@@ -1068,7 +1116,7 @@ impl Module {
 }
 
 /// A function in IR form.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Function {
     pub name: String,
     pub params: Vec<SlotId>,
@@ -1099,7 +1147,7 @@ impl Function {
 }
 
 /// Local storage for a variable or parameter.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Slot {
     pub name: String,
     pub ty: IrType,
@@ -1107,7 +1155,7 @@ pub struct Slot {
 }
 
 /// A basic block: a straight-line sequence ending in exactly one terminator.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Block {
     pub id: BlockId,
     pub instructions: Vec<Instruction>,
@@ -1127,7 +1175,7 @@ impl Block {
 }
 
 /// An instruction that may produce a value.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Instruction {
     /// Value produced. `None` for instructions executed for their effect.
     pub result: Option<ValueId>,
@@ -1154,7 +1202,7 @@ impl Instruction {
 }
 
 /// What an instruction does.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InstKind {
     /// Creates the GC mutex cell for one project global from its manifest
     /// default. Initialization is emitted before imported module bodies.
@@ -3297,10 +3345,10 @@ pub enum InstKind {
 ///
 /// Only values produced by earlier instructions: constants have their own
 /// instruction so every operand carries a type and a location uniformly.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Operand(pub ValueId);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum UnaryOp {
     Neg,
     Not,
@@ -3309,7 +3357,7 @@ pub enum UnaryOp {
 
 /// Which runtime entry point a [`InstKind::BranchStart`] uses, and whether the
 /// scope awaits the branch or cancels it on exit.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BranchKind {
     /// `spawn` — the scope registers and awaits the branch.
     Spawn,
@@ -3326,7 +3374,7 @@ impl BranchKind {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum SetOperation {
     Union,
     Intersection,
@@ -3337,7 +3385,7 @@ pub enum SetOperation {
     IsDisjoint,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum BinaryOp {
     Add,
     Sub,
@@ -3376,7 +3424,7 @@ impl BinaryOp {
 }
 
 /// How a basic block ends.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum Terminator {
     Return(Option<Operand>),
     /// Propagates cooperative cancellation after this function's cleanup.

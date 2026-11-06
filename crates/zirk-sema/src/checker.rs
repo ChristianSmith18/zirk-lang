@@ -160,13 +160,11 @@ fn json_codec_schema_type(
                             let mut properties = serde_json::Map::new();
                             let mut required = Vec::new();
                             for field in &variant.associated {
-                                let Some(schema) = json_codec_schema_type(
+                                let schema = json_codec_schema_type(
                                     &field.ty,
                                     generated_types,
                                     generated_enums,
-                                ) else {
-                                    return None;
-                                };
+                                )?;
                                 properties.insert(field.name.name.clone(), schema);
                                 required.push(field.name.name.clone());
                             }
@@ -195,6 +193,7 @@ fn json_codec_schema_type(
     Some(base_schema)
 }
 
+#[allow(clippy::too_many_arguments)] // Recursive codec generation threads one shared output and ID counter.
 fn json_codec_decode_code(
     reference: &TypeRef,
     input: &str,
@@ -263,8 +262,6 @@ fn json_codec_decode_code(
             output.push_str(&format!(
                 "{target}[{index}] = {converted};\n{index} += 1;\n"
             ));
-        } else if reference.name == "Set" {
-            output.push_str(&format!("{target}.add({converted});\n"));
         } else {
             output.push_str(&format!("{target}.add({converted});\n"));
         }
@@ -1112,6 +1109,11 @@ pub struct CheckedProgram {
     /// lambda uniquely without inventing a numbering the parser would have to
     /// maintain.
     pub lambdas: HashMap<Span, LambdaInfo>,
+    /// Captureful lambda callable layouts materialized for concrete generic
+    /// substitutions by `zirk-ir`. The source callable id alone is not enough
+    /// for these values: each specialization can capture a different runtime
+    /// layout even when its callable signature is structurally identical.
+    pub specialized_capturing_fn_types: HashMap<(u32, Vec<(u32, Type)>), u32>,
     /// Names written under an import alias, keyed by the use site.
     ///
     /// `import { Role -> DomainRole }` lets a file write `DomainRole` for a
@@ -2455,6 +2457,8 @@ impl TypeNames for Names<'_> {
     }
 }
 
+type KeyofMemo = RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>;
+
 struct Checker<'a> {
     sources: &'a mut SourceMap,
     sink: &'a mut DiagnosticSink,
@@ -2486,7 +2490,7 @@ struct Checker<'a> {
     deferred_keyof_constraints: HashMap<u32, Vec<u32>>,
     deferred_indexed_accesses: HashMap<u32, (Type, u32, Span)>,
     mapped_memo: RefCell<HashMap<String, Type>>,
-    keyof_memo: RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>,
+    keyof_memo: KeyofMemo,
     current_function: Option<Span>,
     direct_function_calls: HashMap<Span, HashSet<Span>>,
     capability_function_calls: HashMap<Span, HashSet<Span>>,
@@ -3824,7 +3828,7 @@ impl<'a> Checker<'a> {
                     Some("const functions currently require a pure scalar signature and one return expression".into()),
                 );
             };
-            if function.is_unsafe || function.type_params.len() > 0 || function.throws.is_some() {
+            if function.is_unsafe || !function.type_params.is_empty() || function.throws.is_some() {
                 fail(
                     self,
                     "const functions cannot be unsafe, generic, or declare throws",
@@ -4679,9 +4683,9 @@ impl<'a> Checker<'a> {
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
         for (call_span, target) in &self.direct_function_call_sites {
-            if !callable_capability_effects
+            if callable_capability_effects
                 .get(target)
-                .is_some_and(|effects| !effects.is_empty())
+                .is_none_or(|effects| effects.is_empty())
             {
                 continue;
             }
@@ -4809,6 +4813,7 @@ impl<'a> Checker<'a> {
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
             lambdas: self.lambdas,
+            specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
             service_spawns: self.service_spawns,
             service_ready_calls: self.service_ready_calls,
@@ -5979,16 +5984,15 @@ impl<'a> Checker<'a> {
                 class
                     .methods
                     .extend(generated_class.methods.iter().cloned());
-                if uses_immutable_default_constructor {
-                    if let Some(generated_target_class) = generated
+                if uses_immutable_default_constructor
+                    && let Some(generated_target_class) = generated
                         .classes
                         .iter()
                         .find(|generated_class| generated_class.name.name == class.name.name)
-                    {
-                        class
-                            .constructors
-                            .extend(generated_target_class.constructors.iter().cloned());
-                    }
+                {
+                    class
+                        .constructors
+                        .extend(generated_target_class.constructors.iter().cloned());
                 }
             }
         }
@@ -6384,6 +6388,7 @@ impl<'a> Checker<'a> {
             name.contains("/stdlib/std/") || name.starts_with("std.")
         }
 
+        #[allow(clippy::too_many_arguments)] // Symbol metadata is assembled from independent source facts.
         fn push_symbol(
             declarations: &mut Vec<SemanticSymbolData>,
             sources: &SourceMap,
@@ -6588,7 +6593,7 @@ impl<'a> Checker<'a> {
                 TypeMapKind::Field => SemanticSymbolKind::Field,
                 TypeMapKind::Expression => continue,
             };
-            let visibility = visibilities.get(&entry.span).copied().unwrap_or_else(|| {
+            let visibility = visibilities.get(&entry.span).copied().unwrap_or({
                 if matches!(
                     kind,
                     SemanticSymbolKind::Variable | SemanticSymbolKind::Parameter
@@ -6888,52 +6893,67 @@ impl<'a> Checker<'a> {
                     .insert(file, module.name.name.clone());
             }
         }
+        fn shared_members(module: &zirk_ast::ModuleDecl) -> Vec<String> {
+            let mut members = Vec::new();
+            members.extend(
+                module
+                    .body
+                    .functions
+                    .iter()
+                    .filter(|decl| decl.shared)
+                    .map(|decl| decl.name.name.clone()),
+            );
+            members.extend(
+                module
+                    .body
+                    .classes
+                    .iter()
+                    .filter(|decl| decl.shared)
+                    .map(|decl| decl.name.name.clone()),
+            );
+            members.extend(
+                module
+                    .body
+                    .enums
+                    .iter()
+                    .filter(|decl| decl.shared)
+                    .map(|decl| decl.name.name.clone()),
+            );
+            members.extend(
+                module
+                    .body
+                    .contracts
+                    .iter()
+                    .filter(|decl| decl.shared)
+                    .map(|decl| decl.name.name.clone()),
+            );
+            members.extend(
+                module
+                    .body
+                    .type_aliases
+                    .iter()
+                    .filter(|decl| decl.shared)
+                    .map(|decl| decl.name.name.clone()),
+            );
+            members
+        }
+
         let module_members: HashMap<String, Vec<String>> = program
             .modules
             .iter()
-            .map(|module| {
-                let mut members = Vec::new();
-                members.extend(
-                    module
-                        .body
-                        .functions
-                        .iter()
-                        .filter(|decl| decl.shared)
-                        .map(|decl| decl.name.name.clone()),
-                );
-                members.extend(
-                    module
-                        .body
-                        .classes
-                        .iter()
-                        .filter(|decl| decl.shared)
-                        .map(|decl| decl.name.name.clone()),
-                );
-                members.extend(
-                    module
-                        .body
-                        .enums
-                        .iter()
-                        .filter(|decl| decl.shared)
-                        .map(|decl| decl.name.name.clone()),
-                );
-                members.extend(
-                    module
-                        .body
-                        .contracts
-                        .iter()
-                        .filter(|decl| decl.shared)
-                        .map(|decl| decl.name.name.clone()),
-                );
-                members.extend(
-                    module
-                        .body
-                        .type_aliases
-                        .iter()
-                        .filter(|decl| decl.shared)
-                        .map(|decl| decl.name.name.clone()),
-                );
-                (module.name.name.clone(), members)
+            .map(|module| (module.name.name.clone(), shared_members(module)))
+            .collect();
+        let package_module_members: HashMap<(String, String), Vec<String>> = program
+            .modules
+            .iter()
+            .filter_map(|module| {
+                let package = self
+                    .sources
+                    .file(module.body.span.file)
+                    .identity()?
+                    .package
+                    .clone();
+                Some(((package, module.name.name.clone()), shared_members(module)))
             })
             .collect();
         for import in &program.imports {
@@ -6963,7 +6983,17 @@ impl<'a> Checker<'a> {
                         .unwrap_or(&name.name.name),
                     ImportSource::Local { .. } => &name.name.name,
                 };
-                if let Some(members) = module_members.get(imported_module) {
+                let package_members = match &import.source {
+                    ImportSource::Package { path, .. } => {
+                        path.rsplit_once("::").and_then(|(package, module)| {
+                            package_module_members.get(&(package.to_owned(), module.to_owned()))
+                        })
+                    }
+                    ImportSource::Local { .. } => None,
+                };
+                if let Some(members) =
+                    package_members.or_else(|| module_members.get(imported_module))
+                {
                     // A direct member import names the published declaration,
                     // not the module itself: `import { clear } from
                     // acme.cli::terminal`. Keep the module binding absent
@@ -7293,6 +7323,14 @@ impl<'a> Checker<'a> {
         if owner.file == used_file {
             return;
         }
+        // Decorator target snapshots are compiler-created, per-application
+        // types in the decorated declaration's source file. An imported
+        // decorator must be able to type-check against the snapshot supplied
+        // for this one invocation; the reserved synthetic name is never a
+        // user declaration or a runtime importable symbol.
+        if what == "class" && used.name.starts_with("$zirk.decorator.target.") {
+            return;
+        }
         // Generated codecs are expanded as ordinary methods and inherit the
         // source class's imports. The compiler-injected JSON helper is the
         // sole additional import in that generated scope.
@@ -7322,6 +7360,19 @@ impl<'a> Checker<'a> {
             || (what == "contract" && used.name == "Resource")
             || (what == "contract" && matches!(used.name.as_str(), "Iterable" | "Iterator"))
             || (what == "enum" && used.name == "Iteration")
+        {
+            return;
+        }
+        // Other compiler-registered native classes (including concrete
+        // throwable types and `StackTrace`) use an empty synthetic source
+        // span rather than a source declaration that can be imported. They
+        // are part of the language prelude in every module, just like the
+        // abstract error roots above.
+        if matches!(what, "class" | "abstract class")
+            && self
+                .classes
+                .iter()
+                .any(|class| class.name == used.name && class.span == Span::empty(0))
         {
             return;
         }
@@ -8792,7 +8843,7 @@ impl<'a> Checker<'a> {
                         let second = self.contracts[*contract as usize].name.clone();
                         self.error(
                             codes::DUPLICATE_DECLARATION,
-                            self.contracts[i as usize].span,
+                            self.contracts[i].span,
                             format!("contracts `{first}` and `{second}` use `{}` as both an operation and a property", property.name),
                             "a member name has one shape in a contract hierarchy",
                             None,
@@ -8805,7 +8856,7 @@ impl<'a> Checker<'a> {
                             let second = self.contracts[*contract as usize].name.clone();
                             self.error(
                                 codes::DUPLICATE_DECLARATION,
-                                self.contracts[i as usize].span,
+                                self.contracts[i].span,
                                 format!("contracts `{first}` and `{second}` have incompatible property `{}`", property.name),
                                 "a contract implementing both must expose one compatible property shape",
                                 Some("make both contracts declare compatible property types and mutability, or implement only one contract".into()),
@@ -8823,7 +8874,7 @@ impl<'a> Checker<'a> {
                         let second = self.contracts[*contract as usize].name.clone();
                         self.error(
                             codes::DUPLICATE_DECLARATION,
-                            self.contracts[i as usize].span,
+                            self.contracts[i].span,
                             format!("contracts `{first}` and `{second}` use `{}` as both a property and an operation", method.name),
                             "a member name has one shape in a contract hierarchy",
                             None,
@@ -11731,6 +11782,22 @@ impl<'a> Checker<'a> {
         self.implements_abstract_class(id, native.throwable)
     }
 
+    /// Whether `ty` is a non-null value implementing the compiler's native
+    /// `Error` base. Resource close failures use this contract independently
+    /// of the stricter `Throwable` effect used by `throw`.
+    fn is_error_type(&self, ty: Type) -> bool {
+        if ty.nullable {
+            return false;
+        }
+        let Some(native) = self.native_exceptions else {
+            return false;
+        };
+        let Some(id) = self.throwable_class_id(ty, native) else {
+            return false;
+        };
+        self.implements_abstract_class(id, native.error)
+    }
+
     fn throwable_class_id(&self, ty: Type, native: NativeExceptions) -> Option<u32> {
         match ty.base {
             Base::Class(id) => Some(id),
@@ -11849,9 +11916,7 @@ impl<'a> Checker<'a> {
             // A recursive proof cycle is not evidence of assignability.
             return Ok(false);
         }
-        budget
-            .charge(crate::type_budget::BudgetKind::RelationPairVisits, 1)
-            .map_err(|error| error)?;
+        budget.charge(crate::type_budget::BudgetKind::RelationPairVisits, 1)?;
         let result = budget.with_depth(crate::type_budget::BudgetKind::RelationDepth, |budget| {
             self.assignable_relation_inner_body(expected, actual, budget, active)
         });
@@ -12145,6 +12210,9 @@ impl<'a> Checker<'a> {
             return Ok(false);
         };
         if expected.params.len() != actual.params.len() {
+            return Ok(false);
+        }
+        if expected.variadic != actual.variadic {
             return Ok(false);
         }
         // Function inputs are contravariant: an implementation must accept
@@ -12456,7 +12524,9 @@ impl<'a> Checker<'a> {
                     .collect::<Option<_>>()?;
                 let returns = self.substitute_relation_type(function.returns, subst)?;
                 Base::Function(self.fn_types.iter().position(|candidate| {
-                    candidate.params == params && candidate.returns == returns
+                    candidate.params == params
+                        && candidate.returns == returns
+                        && candidate.variadic == function.variadic
                 })? as u32)
             }
             Base::Union(id) => {
@@ -12738,7 +12808,12 @@ impl<'a> Checker<'a> {
 
         for param in params {
             let info = self.resolve_param(param);
-            let text = self.name(info.ty);
+            let binding_ty = if info.variadic {
+                Type::of(Base::List(self.intern_list_type(info.ty)))
+            } else {
+                info.ty
+            };
+            let text = self.name(binding_ty);
             self.decl_type_entries.push(TypeMapEntry {
                 name: Some(info.name.clone()),
                 kind: TypeMapKind::Parameter,
@@ -12748,7 +12823,7 @@ impl<'a> Checker<'a> {
             });
             self.declare_local(Binding {
                 name: info.name,
-                ty: info.ty,
+                ty: binding_ty,
                 mutability: Mutability::Immutable,
                 span: param.name.span,
                 initialized: true,
@@ -12919,14 +12994,7 @@ impl<'a> Checker<'a> {
                 Self::collect_type_ref_polarities(argument, parameter, 0, uses);
             }
         } else {
-            let variances = if matches!(
-                reference.name.as_str(),
-                "Array" | "List" | "Set" | "Map" | "Atomic" | "Mutex" | "Channel"
-            ) {
-                vec![Variance::Invariant; reference.arguments.len()]
-            } else {
-                vec![Variance::Invariant; reference.arguments.len()]
-            };
+            let variances = vec![Variance::Invariant; reference.arguments.len()];
             for (argument, variance) in reference.arguments.iter().zip(variances) {
                 let nested = match variance {
                     Variance::Out => polarity,
@@ -13584,9 +13652,9 @@ impl<'a> Checker<'a> {
             return utility;
         }
         let value = (reference.union_with.is_empty() && reference.intersection_with.is_empty())
-            .then(|| reference.value.as_ref())
+            .then_some(reference.value.as_ref())
             .flatten()
-            .or_else(|| {
+            .or({
                 if let Some(TypeExpr::Value { value, .. }) = reference.expression.as_deref() {
                     Some(value)
                 } else {
@@ -13646,7 +13714,7 @@ impl<'a> Checker<'a> {
                 .as_deref()
                 .is_some_and(Self::type_expr_has_intersection);
         let simple_intersection = reference.union_with.is_empty()
-            && reference.intersection_with.len() >= 1
+            && !reference.intersection_with.is_empty()
             && reference.expression.as_deref().is_some_and(|expression| {
                 matches!(expression, TypeExpr::Intersection { members, .. }
                     if members.len() == reference.intersection_with.len() + 1
@@ -14422,7 +14490,7 @@ impl<'a> Checker<'a> {
     fn type_expr_has_intersection(expression: &TypeExpr) -> bool {
         match expression {
             TypeExpr::Named { arguments, .. } => arguments.iter().any(|argument| {
-                argument.intersection_with.len() > 0
+                !argument.intersection_with.is_empty()
                     || argument
                         .expression
                         .as_deref()
@@ -14829,7 +14897,6 @@ impl<'a> Checker<'a> {
                 base: members[0],
                 nullable,
                 borrowed_scope,
-                ..Type::UNKNOWN
             },
             _ => {
                 let before = self.intersections.len();
@@ -14845,7 +14912,6 @@ impl<'a> Checker<'a> {
                     base: Base::Intersection(id),
                     nullable,
                     borrowed_scope,
-                    ..Type::UNKNOWN
                 }
             }
         }
@@ -14872,7 +14938,11 @@ impl<'a> Checker<'a> {
             .map(|p| self.resolve_type(&p.ty))
             .collect();
         let returns = self.resolve_type(&function.returns);
-        let id = self.intern_fn_type(FnType { params, returns });
+        let id = self.intern_fn_type(FnType {
+            params,
+            returns,
+            variadic: None,
+        });
         let ty = Type::of(Base::Function(id));
         if nullable { ty.as_nullable() } else { ty }
     }
@@ -15121,6 +15191,7 @@ impl<'a> Checker<'a> {
             .unwrap_or(FnType {
                 params: Vec::new(),
                 returns: Type::UNKNOWN,
+                variadic: None,
             });
         if signature.params.len() != 1 {
             self.error(
@@ -17718,7 +17789,11 @@ impl<'a> Checker<'a> {
                     .map(|param| self.substitute_type(param, subst))
                     .collect();
                 let returns = self.substitute_type(function.returns, subst);
-                Base::Function(self.intern_fn_type(FnType { params, returns }))
+                Base::Function(self.intern_fn_type(FnType {
+                    params,
+                    returns,
+                    variadic: function.variadic,
+                }))
             }
             Base::Array(id) => {
                 let element = self.substitute_type(self.array_types[id as usize], subst);
@@ -17811,6 +17886,7 @@ impl<'a> Checker<'a> {
                     return false;
                 };
                 left.params.len() == right.params.len()
+                    && left.variadic == right.variadic
                     && left
                         .params
                         .iter()
@@ -18404,6 +18480,7 @@ impl<'a> Checker<'a> {
             self.fn_types.push(FnType {
                 params: Vec::new(),
                 returns: result,
+                variadic: None,
             });
             let fn_type = (self.fn_types.len() - 1) as u32;
             self.lambdas.insert(
@@ -18704,6 +18781,7 @@ impl<'a> Checker<'a> {
         let outer_main = std::mem::replace(&mut self.in_main_scope, false);
         let outer_expected = self.expected_type.take();
         let outer_recursive = self.recursive_binding.take();
+        let outer_throws = std::mem::take(&mut self.current_throws);
 
         match key {
             InferKey::Fn(name) => {
@@ -18731,6 +18809,7 @@ impl<'a> Checker<'a> {
         self.in_main_scope = outer_main;
         self.expected_type = outer_expected;
         self.recursive_binding = outer_recursive;
+        self.current_throws = outer_throws;
     }
 
     /// Collect-checks a function's body and writes the joined return type
@@ -19526,6 +19605,7 @@ impl<'a> Checker<'a> {
         self.fn_types.push(FnType {
             params: Vec::new(),
             returns: Type::VOID,
+            variadic: None,
         });
         let fn_type = (self.fn_types.len() - 1) as u32;
         self.lambdas.insert(
@@ -22710,6 +22790,7 @@ impl<'a> Checker<'a> {
         self.fn_types.push(FnType {
             params: Vec::new(),
             returns: result,
+            variadic: None,
         });
         let fn_type = (self.fn_types.len() - 1) as u32;
         self.current_function = enclosing_function;
@@ -23386,6 +23467,10 @@ impl<'a> Checker<'a> {
             let id = self.intern_fn_type(FnType {
                 params: signature.param_types(),
                 returns: signature.returns,
+                variadic: signature
+                    .params
+                    .iter()
+                    .position(|parameter| parameter.variadic),
             });
             return Type::of(Base::Function(id));
         }
@@ -24962,10 +25047,7 @@ impl<'a> Checker<'a> {
             _ => None,
         };
         let Some(family) = family else { return true };
-        match self.assignable_relation(expected, family) {
-            Ok(compatible) => compatible,
-            Err(_) => true,
-        }
+        self.assignable_relation(expected, family).unwrap_or(true)
     }
 
     fn evaluate_candidate_constant(&self, expression: &Expr) -> Option<CanonicalConst> {
@@ -25338,7 +25420,14 @@ impl<'a> Checker<'a> {
                             self.substitute_type(method.returns, &substitution)
                         };
                         Type::of(Base::Function(
-                            self.intern_fn_type(FnType { params, returns }),
+                            self.intern_fn_type(FnType {
+                                params,
+                                returns,
+                                variadic: method
+                                    .params
+                                    .iter()
+                                    .position(|parameter| parameter.variadic),
+                            }),
                         ))
                     });
                     let previous_expected = self.expected_type;
@@ -29253,9 +29342,22 @@ impl<'a> Checker<'a> {
                 self.expected_type = previous_expected;
                 self.expect_assignable(info.ty, actual, default.span(), "the default value");
             }
+            let binding_ty = if info.variadic {
+                Type::of(Base::List(self.intern_list_type(info.ty)))
+            } else {
+                info.ty
+            };
+            let text = self.name(binding_ty);
+            self.decl_type_entries.push(TypeMapEntry {
+                name: Some(info.name.clone()),
+                kind: TypeMapKind::Parameter,
+                span: param.name.span,
+                text,
+                inferred: false,
+            });
             self.declare_local(Binding {
                 name: info.name.clone(),
-                ty: info.ty,
+                ty: binding_ty,
                 mutability: if is_mutex_view && index == 0 {
                     Mutability::Mutable
                 } else {
@@ -29301,6 +29403,7 @@ impl<'a> Checker<'a> {
         let shape = FnType {
             params: params.iter().map(|p| p.ty).collect(),
             returns,
+            variadic: params.iter().position(|parameter| parameter.variadic),
         };
 
         // A lambda that captures nothing is, at the representation level,
@@ -30074,8 +30177,8 @@ impl<'a> Checker<'a> {
             .get(union_id as usize)
             .cloned()
             .unwrap_or_default();
-        let mut signatures: Vec<(Vec<ParamInfo>, Type, Vec<Type>, Option<Span>, Vec<u32>)> =
-            Vec::new();
+        type MethodSignature = (Vec<ParamInfo>, Type, Vec<Type>, Option<Span>, Vec<u32>);
+        let mut signatures: Vec<MethodSignature> = Vec::new();
         for alternative in alternatives {
             let actual = Type::of(alternative);
             let found = match actual.base {
@@ -30281,8 +30384,8 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
-        for signature_index in 1..signatures.len() {
-            let other_type_params = signatures[signature_index].4.clone();
+        for signature in signatures.iter_mut().skip(1) {
+            let other_type_params = signature.4.clone();
             let substitutions: Vec<_> = other_type_params
                 .iter()
                 .copied()
@@ -30327,7 +30430,6 @@ impl<'a> Checker<'a> {
                     return Type::UNKNOWN;
                 }
             }
-            let signature = &mut signatures[signature_index];
             for parameter in &mut signature.0 {
                 parameter.ty = self.substitute_type(parameter.ty, &substitutions);
             }
@@ -36248,10 +36350,13 @@ impl<'a> Checker<'a> {
                 }
             }
 
-            if object.base == Base::Period && !field.safe && !object.nullable {
-                if field.name.name == "to_iso_string" && expr.args.is_empty() {
-                    return Type::STRING;
-                }
+            if object.base == Base::Period
+                && !field.safe
+                && !object.nullable
+                && field.name.name == "to_iso_string"
+                && expr.args.is_empty()
+            {
+                return Type::STRING;
             }
 
             // Civil temporal methods (`temporal-rich-api`): comparison
@@ -36813,10 +36918,33 @@ impl<'a> Checker<'a> {
                     let native = self.native_exceptions.expect("Throwable is registered");
                     return match field.name.name.as_str() {
                         "stack_trace" => Type::STRING,
-                        "suppressed" => Type::of(Base::Class(native.throwable)).as_nullable(),
+                        "suppressed" => Type::of(Base::Class(native.error)).as_nullable(),
                         _ => Type::UNKNOWN,
                     };
                 }
+            }
+
+            // `Throwable.add_suppressed(error)` is a compiler intrinsic: it
+            // appends one secondary failure to the receiver without exposing
+            // a mutable collection or an ambient exception registry.
+            if field.name.name == "add_suppressed" && !field.safe && expr.args.len() == 1 {
+                let receiver = self.check_expr(&field.object);
+                let suppressed = self.check_expr(&expr.args[0].value);
+                if self.is_throwable_type(receiver) && self.is_error_type(suppressed) {
+                    return Type::VOID;
+                }
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    expr.span,
+                    "`add_suppressed` requires a Throwable receiver and an Error argument",
+                    format!(
+                        "received `{}` and `{}`",
+                        self.name(receiver),
+                        self.name(suppressed)
+                    ),
+                    Some("pass an error value implementing Error".into()),
+                );
+                return Type::UNKNOWN;
             }
 
             // `result.is_ok()`, `.unwrap()`, … : `Result<T,E>`'s own method
@@ -37186,27 +37314,90 @@ impl<'a> Checker<'a> {
             }
         }
 
-        if arguments.len() != fn_type.params.len() {
+        let fixed_count = fn_type.variadic.unwrap_or(fn_type.params.len());
+        if arguments.len() < fixed_count
+            || (fn_type.variadic.is_none() && arguments.len() != fixed_count)
+        {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
                 format!(
-                    "this closure expects {} argument(s) and received {}",
-                    fn_type.params.len(),
+                    "this closure requires at least {} argument(s) and received {}",
+                    fixed_count,
                     arguments.len()
                 ),
-                "the number of arguments must match the closure's type",
+                if fn_type.variadic.is_some() {
+                    "every fixed parameter must be supplied before its variadic tail"
+                } else {
+                    "the number of arguments must match the closure's type"
+                },
                 None,
             );
-            return fn_type.returns;
         }
 
-        for (index, (actual, expected)) in arguments.iter().zip(&fn_type.params).enumerate() {
-            let name = format!("argument {}", index + 1);
-            if self.reject_dependent_escape(*expected, *actual, expr.args[index].span, &name) {
+        let mut next_parameter = 0usize;
+        for (index, (actual, arg)) in arguments.iter().zip(&expr.args).enumerate() {
+            if arg.is_spread {
+                let Some(variadic_index) =
+                    fn_type.variadic.filter(|_| next_parameter >= fixed_count)
+                else {
+                    self.error(
+                        codes::WRONG_ARGUMENT_COUNT,
+                        arg.span,
+                        "a spread argument requires a variadic closure parameter",
+                        "spread cannot fill a fixed-arity closure parameter",
+                        Some("make the final closure parameter variadic".into()),
+                    );
+                    continue;
+                };
+                match self.element_type_of(*actual) {
+                    Some(element) => {
+                        let expected = fn_type.params[variadic_index];
+                        self.expect_assignable(
+                            expected,
+                            element,
+                            arg.span,
+                            &format!("spread element for argument {}", variadic_index + 1),
+                        );
+                    }
+                    None => {
+                        let found = self.name(*actual);
+                        self.error(
+                            codes::NOT_ITERABLE,
+                            arg.span,
+                            format!("spread source has type `{found}`, which is not iterable"),
+                            "spread requires `Iterable<T>`",
+                            None,
+                        );
+                    }
+                }
+                next_parameter = variadic_index;
                 continue;
             }
-            self.expect_assignable(*expected, *actual, expr.args[index].span, &name);
+
+            let parameter = if next_parameter < fixed_count {
+                let current = next_parameter;
+                next_parameter += 1;
+                Some(current)
+            } else {
+                fn_type.variadic
+            };
+            let Some(parameter) = parameter else {
+                self.error(
+                    codes::WRONG_ARGUMENT_COUNT,
+                    arg.span,
+                    "too many arguments for this closure",
+                    format!("it declares {} parameter(s)", fn_type.params.len()),
+                    None,
+                );
+                continue;
+            };
+            let expected = fn_type.params[parameter];
+            let name = format!("argument {}", index + 1);
+            if self.reject_dependent_escape(expected, *actual, arg.span, &name) {
+                continue;
+            }
+            self.expect_assignable(expected, *actual, arg.span, &name);
         }
 
         fn_type.returns
@@ -38289,7 +38480,11 @@ impl<'a> Checker<'a> {
                     .map(|ty| self.substitute(ty, substitution))
                     .collect();
                 let returns = self.substitute(function.returns, substitution);
-                Base::Function(self.intern_fn_type(FnType { params, returns }))
+                Base::Function(self.intern_fn_type(FnType {
+                    params,
+                    returns,
+                    variadic: function.variadic,
+                }))
             }
             Base::Job(id) => {
                 let result = self.substitute(self.job_types[id as usize], substitution);
@@ -39960,11 +40155,13 @@ mod borrowed_view_checker_tests {
             checker.fn_types.push(FnType {
                 params: vec![expected],
                 returns: Type::VOID,
+                variadic: None,
             });
             let actual_id = checker.fn_types.len() as u32;
             checker.fn_types.push(FnType {
                 params: vec![actual],
                 returns: Type::VOID,
+                variadic: None,
             });
             expected = Type::of(Base::Function(expected_id));
             actual = Type::of(Base::Function(actual_id));
@@ -40050,8 +40247,8 @@ mod borrowed_view_checker_tests {
             },
         ];
         for value in &temporal {
-            let rendered = canonical_singleton_name(&value);
-            assert_eq!(rendered, canonical_singleton_name(&value));
+            let rendered = canonical_singleton_name(value);
+            assert_eq!(rendered, canonical_singleton_name(value));
             assert!(rendered.len() <= MAX_SINGLETON_DISPLAY_BYTES);
             assert!(std::str::from_utf8(rendered.as_bytes()).is_ok());
         }

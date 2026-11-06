@@ -1,0 +1,28 @@
+import { ApplicationStore, RequestStore } from "./providers";
+import { ProvideDepends } from "./framework";
+import { HTTPResponse } from std.http;
+
+share class CatalogController {
+    private application: ApplicationStore;
+    private request: RequestStore;
+
+    construct(application: ApplicationStore, request: RequestStore) {
+        this.application = application;
+        this.request = request;
+    }
+
+    list(): HTTPResponse {
+        return HTTPResponse.from_text(
+            200,
+            "catalog:" + this.application.next().to_string() + ":" + this.request.next().to_string(),
+        );
+    }
+}
+
+@ProvideDepends("CatalogController", "request", ["ApplicationStore", "RequestStore"])
+share fn make_catalog_controller(
+    application: ApplicationStore,
+    request: RequestStore,
+): CatalogController {
+    return CatalogController(application, request);
+}

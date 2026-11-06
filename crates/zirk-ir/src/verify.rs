@@ -26,6 +26,21 @@ impl std::fmt::Display for IrError {
 
 /// Verifies an entire module.
 pub fn verify(module: &Module) -> Result<(), Vec<IrError>> {
+    let functions = module
+        .functions
+        .iter()
+        .map(|function| function.name.clone())
+        .collect();
+    verify_functions(module, &functions)
+}
+
+/// Verifies module layouts and only the bodies named by `function_names`.
+/// This supports static execution profiles that prove and execute a reachable
+/// call graph without rejecting unrelated runtime-only function bodies.
+pub fn verify_functions(
+    module: &Module,
+    function_names: &std::collections::HashSet<String>,
+) -> Result<(), Vec<IrError>> {
     let mut errors = Vec::new();
 
     verify_module_layouts(module, &mut errors);
@@ -37,7 +52,11 @@ pub fn verify(module: &Module) -> Result<(), Vec<IrError>> {
     if errors.is_empty() {
         let direct_effects = direct_call_effects(module);
         let mutex_callback_functions = mutex_callback_functions(module);
-        for function in &module.functions {
+        for function in module
+            .functions
+            .iter()
+            .filter(|function| function_names.contains(&function.name))
+        {
             verify_function(
                 module,
                 function,
@@ -2896,7 +2915,7 @@ fn verify_instruction(
                 (key, IrType::String, "key"),
                 (value, IrType::Dynamic, "value"),
             ] {
-                if let Some(actual) = type_of(&operand)
+                if let Some(actual) = type_of(operand)
                     && actual != expected
                 {
                     report(format!(
@@ -2920,7 +2939,7 @@ fn verify_instruction(
                 (object, IrType::ObjectAny, "receiver"),
                 (key, IrType::String, "key"),
             ] {
-                if let Some(actual) = type_of(&operand)
+                if let Some(actual) = type_of(operand)
                     && actual != expected
                 {
                     report(format!(
@@ -8073,11 +8092,13 @@ fn verify_instruction(
                     None
                 }
             };
-            if expected_element.is_some() && actual_element != expected_element {
+            if let Some(expected_element) = expected_element
+                && actual_element != Some(expected_element)
+            {
                 report(format!(
                     "{position}: map snapshot element is {}, expected {}",
-                    actual_element.map_or_else(|| "<invalid>".into(), |ty| ty.as_str()),
-                    expected_element.expect("checked above").as_str()
+                    actual_element.map_or_else(|| "<invalid>", |ty| ty.as_str()),
+                    expected_element.as_str()
                 ));
             }
         }
@@ -8221,11 +8242,13 @@ fn verify_instruction(
                     None
                 }
             };
-            if element.is_some() && actual != element {
+            if let Some(element) = element
+                && actual != Some(element)
+            {
                 report(format!(
                     "{position}: SetValues element is {}, expected {}",
-                    actual.map_or_else(|| "<invalid>".into(), |ty| ty.as_str()),
-                    element.expect("checked above").as_str()
+                    actual.map_or_else(|| "<invalid>", |ty| ty.as_str()),
+                    element.as_str()
                 ));
             }
         }

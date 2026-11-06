@@ -1,0 +1,409 @@
+//! Deterministic OpenAPI 3.1 emission from checked framework metadata.
+
+use std::collections::BTreeMap;
+
+use crate::zpkg::{
+    PortableFrameworkRecord, PortableFrameworkValue, PortableRouteParameterBinding,
+    PortableSourceRange,
+};
+use zirk_decorators::RouteParameterBinding;
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OpenApiError {
+    pub route: String,
+    pub type_name: String,
+    pub source: PortableSourceRange,
+}
+
+/// Produces canonical OpenAPI JSON. The input contains only compiler-checked
+/// route records and typed bindings, so output needs no runtime reflection.
+pub fn generate(
+    records: &[PortableFrameworkRecord],
+    bindings: &[PortableRouteParameterBinding],
+    title: &str,
+) -> Result<String, OpenApiError> {
+    let mut routes = records
+        .iter()
+        .filter(|record| record.schema == "route")
+        .collect::<Vec<_>>();
+    routes.sort_by(|left, right| {
+        route_field(left, "path")
+            .cmp(route_field(right, "path"))
+            .then_with(|| route_field(left, "method").cmp(route_field(right, "method")))
+            .then_with(|| left.target.id.cmp(&right.target.id))
+    });
+    let mut paths = BTreeMap::<String, serde_json::Map<String, serde_json::Value>>::new();
+    for route in routes {
+        let path = route_field(route, "path");
+        let method = route_field(route, "method").to_ascii_lowercase();
+        let response_type = route_field(route, "response_type");
+        let media_types = route_field(route, "media_types")
+            .split(',')
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_owned)
+            .collect::<Vec<_>>();
+        let route_bindings = bindings
+            .iter()
+            .filter(|binding| binding.route.id == route.target.id)
+            .collect::<Vec<_>>();
+        let mut parameters = Vec::new();
+        let mut request_body = None;
+        for binding in route_bindings {
+            if binding.is_variadic || binding.binding == RouteParameterBinding::Dependency {
+                continue;
+            }
+            let schema = schema_for(&binding.type_name).ok_or_else(|| OpenApiError {
+                route: route.target.declaration.clone(),
+                type_name: binding.type_name.clone(),
+                source: route.target_source.clone(),
+            })?;
+            let schema = apply_validators(schema, binding);
+            let required = !binding.is_optional && !binding.has_default;
+            match binding.binding {
+                RouteParameterBinding::Path
+                | RouteParameterBinding::Query
+                | RouteParameterBinding::Header
+                | RouteParameterBinding::Cookie => {
+                    let location = match binding.binding {
+                        RouteParameterBinding::Path => "path",
+                        RouteParameterBinding::Query => "query",
+                        RouteParameterBinding::Header => "header",
+                        RouteParameterBinding::Cookie => "cookie",
+                        _ => unreachable!(),
+                    };
+                    parameters.push(serde_json::json!({
+                        "name": binding.key.as_deref().unwrap_or(&binding.label),
+                        "in": location,
+                        "required": location == "path" || required,
+                        "schema": schema,
+                    }));
+                }
+                RouteParameterBinding::JsonBody => {
+                    let content_type = media_types
+                        .iter()
+                        .find(|media| media.as_str() == "application/json")
+                        .cloned()
+                        .unwrap_or_else(|| "application/json".to_owned());
+                    let mut content = serde_json::Map::new();
+                    content.insert(content_type, serde_json::json!({ "schema": schema }));
+                    request_body =
+                        Some(serde_json::json!({ "required": required, "content": content }));
+                }
+                RouteParameterBinding::Dependency => {}
+            }
+        }
+        let response_schema = if response_type == "Void" || response_type == "Unit" {
+            None
+        } else {
+            Some(schema_for(response_type).ok_or_else(|| OpenApiError {
+                route: route.target.declaration.clone(),
+                type_name: response_type.to_owned(),
+                source: route.target_source.clone(),
+            })?)
+        };
+        let mut response = serde_json::Map::new();
+        response.insert(
+            "description".into(),
+            serde_json::json!("Successful response"),
+        );
+        if let Some(schema) = response_schema {
+            let mut content = serde_json::Map::new();
+            for media_type in &media_types {
+                content.insert(media_type.clone(), serde_json::json!({ "schema": schema }));
+            }
+            response.insert("content".into(), serde_json::Value::Object(content));
+        }
+        let mut responses = BTreeMap::new();
+        responses.insert("200".to_owned(), serde_json::Value::Object(response));
+        for error in records
+            .iter()
+            .filter(|record| record.schema == "route_error" && record.target.id == route.target.id)
+        {
+            let status = route_integer_field(error, "status")
+                .and_then(|value| u16::try_from(value).ok())
+                .filter(|status| (400..=599).contains(status));
+            let Some(status) = status else {
+                continue;
+            };
+            let description = route_field(error, "public_message");
+            responses.insert(
+                status.to_string(),
+                serde_json::json!({ "description": description }),
+            );
+        }
+        let operation = serde_json::json!({
+            "operationId": format!("{}_{}", route.target.module.replace('.', "_"), route.target.declaration),
+            "parameters": parameters,
+            "responses": responses,
+        });
+        let mut operation = operation.as_object().cloned().unwrap_or_default();
+        if let Some(request_body) = request_body {
+            operation.insert("requestBody".into(), request_body);
+        }
+        paths
+            .entry(normalize_openapi_path(path))
+            .or_default()
+            .insert(method, serde_json::Value::Object(operation));
+    }
+    let document = serde_json::json!({
+        "openapi": "3.1.0",
+        "info": { "title": title, "version": "1.0.0" },
+        "paths": paths,
+    });
+    serde_json::to_string_pretty(&document).map_err(|_| OpenApiError {
+        route: "<document>".into(),
+        type_name: "<serialization>".into(),
+        source: PortableSourceRange {
+            file: "<generated>".into(),
+            start: 0,
+            end: 0,
+        },
+    })
+}
+
+fn route_field<'a>(record: &'a PortableFrameworkRecord, name: &str) -> &'a str {
+    let PortableFrameworkValue::TypedRecord { fields, .. } = &record.descriptor else {
+        return "";
+    };
+    fields
+        .iter()
+        .find_map(|(key, value)| {
+            if key != name {
+                return None;
+            }
+            match value {
+                PortableFrameworkValue::String(value) => Some(value.as_str()),
+                _ => None,
+            }
+        })
+        .unwrap_or("")
+}
+
+fn route_integer_field(record: &PortableFrameworkRecord, name: &str) -> Option<i128> {
+    let PortableFrameworkValue::TypedRecord { fields, .. } = &record.descriptor else {
+        return None;
+    };
+    fields.iter().find_map(|(key, value)| {
+        if key != name {
+            return None;
+        }
+        match value {
+            PortableFrameworkValue::Integer { value, .. } => value.parse().ok(),
+            _ => None,
+        }
+    })
+}
+
+fn normalize_openapi_path(path: &str) -> String {
+    let mut normalized = String::new();
+    let mut rest = path;
+    while let Some(start) = rest.find(':') {
+        normalized.push_str(&rest[..start]);
+        let parameter = &rest[start + 1..];
+        let end = parameter.find('/').unwrap_or(parameter.len());
+        normalized.push('{');
+        normalized.push_str(&parameter[..end]);
+        normalized.push('}');
+        rest = &parameter[end..];
+    }
+    normalized.push_str(rest);
+    normalized
+}
+
+fn schema_for(type_name: &str) -> Option<serde_json::Value> {
+    let (base, nullable) = type_name
+        .strip_suffix('?')
+        .map_or((type_name, false), |base| (base, true));
+    let mut schema = match base {
+        "String" | "Char" => serde_json::json!({ "type": "string" }),
+        "Boolean" => serde_json::json!({ "type": "boolean" }),
+        "Byte" | "UInt8" => {
+            serde_json::json!({ "type": "integer", "format": "int32", "minimum": 0, "maximum": 255 })
+        }
+        "Int8" => {
+            serde_json::json!({ "type": "integer", "format": "int32", "minimum": -128, "maximum": 127 })
+        }
+        "Int16" => serde_json::json!({ "type": "integer", "format": "int32" }),
+        "Int32" => serde_json::json!({ "type": "integer", "format": "int32" }),
+        "UInt16" | "UInt32" => {
+            serde_json::json!({ "type": "integer", "format": "int64", "minimum": 0 })
+        }
+        "Int64" => serde_json::json!({ "type": "integer", "format": "int64" }),
+        "UInt64" => serde_json::json!({ "type": "integer", "format": "int64", "minimum": 0 }),
+        "Float32" => serde_json::json!({ "type": "number", "format": "float" }),
+        "Float64" => serde_json::json!({ "type": "number", "format": "double" }),
+        "List" | "Array" => return None,
+        _ => {
+            for container in ["List<", "Array<"] {
+                if let Some(inner) = base
+                    .strip_prefix(container)
+                    .and_then(|value| value.strip_suffix('>'))
+                {
+                    return Some(
+                        serde_json::json!({ "type": "array", "items": schema_for(inner)? }),
+                    );
+                }
+            }
+            return None;
+        }
+    };
+    if nullable {
+        schema = serde_json::json!({ "anyOf": [schema, { "type": "null" }] });
+    }
+    Some(schema)
+}
+
+fn apply_validators(
+    mut schema: serde_json::Value,
+    binding: &PortableRouteParameterBinding,
+) -> serde_json::Value {
+    if schema.get("type").is_none()
+        && let Some(target) = schema
+            .get_mut("anyOf")
+            .and_then(serde_json::Value::as_array_mut)
+            .and_then(|items| items.first_mut())
+    {
+        apply_constraints(target, binding);
+        return schema;
+    }
+    apply_constraints(&mut schema, binding);
+    schema
+}
+
+fn apply_constraints(target: &mut serde_json::Value, binding: &PortableRouteParameterBinding) {
+    for validator in &binding.validators {
+        match validator {
+            zirk_decorators::RouteValidator::MinValue(value) => {
+                target["minimum"] = serde_json::json!(value);
+            }
+            zirk_decorators::RouteValidator::MaxValue(value) => {
+                target["maximum"] = serde_json::json!(value);
+            }
+            zirk_decorators::RouteValidator::MinLength(value) => {
+                target["minLength"] = serde_json::json!(value);
+            }
+            zirk_decorators::RouteValidator::MaxLength(value) => {
+                target["maxLength"] = serde_json::json!(value);
+            }
+            zirk_decorators::RouteValidator::NonEmpty => {
+                target["minLength"] = serde_json::json!(1);
+            }
+            zirk_decorators::RouteValidator::Required => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::zpkg::{PortableFrameworkReference, PortableSourceRange};
+
+    fn reference(declaration: &str, id: &str) -> PortableFrameworkReference {
+        PortableFrameworkReference {
+            package: "demo".into(),
+            module: "api".into(),
+            declaration: declaration.into(),
+            source_anchor: format!("api:{declaration}"),
+            visibility: "share".into(),
+            contract_fingerprint: "sha256:test".into(),
+            id: id.into(),
+        }
+    }
+
+    fn route(response_type: &str) -> PortableFrameworkRecord {
+        PortableFrameworkRecord {
+            schema: "route".into(),
+            record_type: "RouteDescriptor".into(),
+            target: reference("get_user", "route-1"),
+            target_kind: "function".into(),
+            target_name: "get_user".into(),
+            decorator_name: "Route".into(),
+            target_source: PortableSourceRange {
+                file: "src/api.zrk".into(),
+                start: 100,
+                end: 180,
+            },
+            application: PortableSourceRange {
+                file: "src/api.zrk".into(),
+                start: 100,
+                end: 120,
+            },
+            descriptor: PortableFrameworkValue::TypedRecord {
+                type_name: "RouteDescriptor".into(),
+                fields: vec![
+                    (
+                        "method".into(),
+                        PortableFrameworkValue::String("GET".into()),
+                    ),
+                    (
+                        "path".into(),
+                        PortableFrameworkValue::String("/users/:id".into()),
+                    ),
+                    (
+                        "handler".into(),
+                        PortableFrameworkValue::String("get_user".into()),
+                    ),
+                    (
+                        "response_type".into(),
+                        PortableFrameworkValue::String(response_type.into()),
+                    ),
+                    (
+                        "media_types".into(),
+                        PortableFrameworkValue::String("application/json".into()),
+                    ),
+                ],
+            },
+            target_metadata: PortableFrameworkValue::Null,
+        }
+    }
+
+    fn binding(type_name: &str) -> PortableRouteParameterBinding {
+        PortableRouteParameterBinding {
+            route: reference("get_user", "route-1"),
+            parameter: reference("id", "parameter-1"),
+            position: 0,
+            label: "id".into(),
+            type_name: type_name.into(),
+            binding: RouteParameterBinding::Path,
+            key: Some("id".into()),
+            validators: vec![zirk_decorators::RouteValidator::MinValue(1)],
+            is_optional: false,
+            is_variadic: false,
+            has_default: false,
+        }
+    }
+
+    #[test]
+    fn emits_deterministic_openapi_paths_parameters_validators_and_response_schemas() {
+        let records = vec![route("String")];
+        let bindings = vec![binding("Int32")];
+        let first = generate(&records, &bindings, "User API").unwrap();
+        let second = generate(&records, &bindings, "User API").unwrap();
+        assert_eq!(first, second);
+        let document: serde_json::Value = serde_json::from_str(&first).unwrap();
+        assert_eq!(document["openapi"], "3.1.0");
+        assert_eq!(
+            document["paths"]["/users/{id}"]["get"]["parameters"][0]["required"],
+            true
+        );
+        assert_eq!(
+            document["paths"]["/users/{id}"]["get"]["parameters"][0]["schema"]["minimum"],
+            1
+        );
+        assert_eq!(
+            document["paths"]["/users/{id}"]["get"]["responses"]["200"]["content"]["application/json"]
+                ["schema"]["type"],
+            "string"
+        );
+    }
+
+    #[test]
+    fn unsupported_types_report_the_route_source_range() {
+        let error = generate(&[route("Void")], &[binding("User")], "User API").unwrap_err();
+        assert_eq!(error.type_name, "User");
+        assert_eq!(error.route, "get_user");
+        assert_eq!(error.source.file, "src/api.zrk");
+        assert_eq!(error.source.start, 100);
+    }
+}

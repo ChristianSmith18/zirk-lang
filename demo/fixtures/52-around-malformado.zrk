@@ -1,10 +1,10 @@
-fn dec VariadicAround() {
+fn dec InvalidAround() {
     function(target) {
         match target.transform {
             Wrap(wrapper) => {
                 match target.wrap {
                     Around(next) => {
-                        return next(values);
+                        return next();
                     }
                     _ => {}
                 }
@@ -14,13 +14,7 @@ fn dec VariadicAround() {
     }
 }
 
-@VariadicAround
-fn first(...values: String): String {
-    return values[0];
+@InvalidAround
+fn identity(value: Int32): Int32 {
+    return value;
 }
-
-fn main(): Void {
-    _ = first("one", "two");
-}
-
-main();

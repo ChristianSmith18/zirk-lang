@@ -1,0 +1,157 @@
+share class ProviderDescriptor {
+    construct(
+        public token: String,
+        public qualifier: String,
+        public implementation: String,
+        public factory: String,
+        public scope: String,
+        public dependencies: Array<String>,
+    ) {}
+}
+share class RouteDescriptor {
+    construct(
+        public method: String,
+        public path: String,
+        public handler: String,
+        public response_type: String,
+        public media_types: String,
+    ) {}
+}
+share class RouteErrorDescriptor {
+    construct(public error_type: String, public status: Int32, public public_message: String) {}
+}
+share class RouteParameterDescriptor {
+    construct(
+        public parameter: String,
+        public position: String,
+        public label: String,
+        public type_name: String,
+        public binding: String,
+        public key: String,
+        public validators: Array<String>,
+    ) {}
+}
+
+share fn no_strings(): Array<String> { return []; }
+
+share fn dec Provide(token: String, scope: String) {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "provider",
+                    ProviderDescriptor(token, "", target.name, "", scope, no_strings()),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec ProvideDepends(token: String, scope: String, dependencies: Array<String>) {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "provider",
+                    ProviderDescriptor(token, "", target.name, "", scope, dependencies),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Route(path: String) {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route",
+                    RouteDescriptor("POST", path, target.name, "String", "text/plain"),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec MapError(error_type: String, status: Int32, public_message: String) {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_error",
+                    RouteErrorDescriptor(error_type, status, public_message),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Inject() {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "dependency",
+                        "",
+                        no_strings(),
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Path(key: String, validators: Array<String>) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "path",
+                        key,
+                        validators,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+share fn dec Body(validators: Array<String>) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route_parameter",
+                    RouteParameterDescriptor(
+                        target.name,
+                        target.position,
+                        target.name,
+                        target.type_name,
+                        "json_body",
+                        "",
+                        validators,
+                    ),
+                );
+            }
+            _ => {}
+        }
+    }
+}

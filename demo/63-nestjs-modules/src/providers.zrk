@@ -1,0 +1,36 @@
+import { Provide, ProvideDepends } from "./framework";
+import { stdout } from std.io;
+
+share class ApplicationStore implements Resource<Error> {
+    private mut visits: Int32;
+    private mut closed: Boolean;
+    construct() { this.visits = 0; this.closed = false; }
+    next(): Int32 { this.visits = this.visits + 1; return this.visits; }
+    private nothing(): Void { return; }
+    close(): Result<Void, Error> {
+        this.closed = true;
+        stdout.println("application-closed");
+        return Ok(this.nothing());
+    }
+    is_closed(): Boolean { return this.closed; }
+}
+
+share class RequestStore implements Resource<Error> {
+    private mut visits: Int32;
+    private mut closed: Boolean;
+    construct() { this.visits = 0; this.closed = false; }
+    next(): Int32 { this.visits = this.visits + 1; return this.visits; }
+    private nothing(): Void { return; }
+    close(): Result<Void, Error> {
+        this.closed = true;
+        stdout.println("request-closed");
+        return Ok(this.nothing());
+    }
+    is_closed(): Boolean { return this.closed; }
+}
+
+@Provide("ApplicationStore", "application")
+share fn make_application_store(): ApplicationStore { return ApplicationStore(); }
+
+@Provide("RequestStore", "request")
+share fn make_request_store(): RequestStore { return RequestStore(); }

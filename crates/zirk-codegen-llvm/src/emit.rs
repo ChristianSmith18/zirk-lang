@@ -2016,10 +2016,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .sources
                     .file(slot.span.file)
                     .line_column(slot.span.start);
-                let is_parameter = function
-                    .params
-                    .iter()
-                    .any(|parameter| *parameter == slot_id);
+                let is_parameter = function.params.contains(&slot_id);
                 let variable = if is_parameter {
                     // Parameters are copied into Zirk slots by the function
                     // prologue. Describing them as formal LLVM arguments
@@ -2969,7 +2966,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .builder
                         .build_pointer_cast(
                             source_payload,
-                            payload_ty.ptr_type(AddressSpace::default()),
+                            self.context.ptr_type(AddressSpace::default()),
                             "key.union.source.typed",
                         )
                         .expect("cast union source payload");
@@ -2981,7 +2978,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .builder
                         .build_pointer_cast(
                             target_payload,
-                            payload_ty.ptr_type(AddressSpace::default()),
+                            self.context.ptr_type(AddressSpace::default()),
                             "key.union.target.typed",
                         )
                         .expect("cast union target payload");

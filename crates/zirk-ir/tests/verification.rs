@@ -289,22 +289,24 @@ fn verifier_accepts_nested_union_alternatives_with_consistent_bridge_layouts() {
             ty: *ty,
         })
         .collect();
-    let mut module = Module::default();
-    module.enums = vec![
-        EnumLayout {
-            name: "$Union0".into(),
-            fields: inner_fields,
-            variants: vec![vec![0], vec![1]],
-            union_layout: None,
-        },
-        EnumLayout {
-            name: "$Union1".into(),
-            fields: outer_fields,
-            variants: vec![vec![0], vec![1]],
-            union_layout: None,
-        },
-    ];
-    module.union_types = vec![inner, outer];
+    let mut module = Module {
+        enums: vec![
+            EnumLayout {
+                name: "$Union0".into(),
+                fields: inner_fields,
+                variants: vec![vec![0], vec![1]],
+                union_layout: None,
+            },
+            EnumLayout {
+                name: "$Union1".into(),
+                fields: outer_fields,
+                variants: vec![vec![0], vec![1]],
+                union_layout: None,
+            },
+        ],
+        union_types: vec![inner, outer],
+        ..Module::default()
+    };
     install_union_descriptors(&mut module);
     assert!(verify(&module).is_ok(), "{:?}", verify(&module));
 }
@@ -411,12 +413,14 @@ fn verifier_accepts_nullable_nested_union_alternatives() {
             .collect(),
         union_layout: None,
     };
-    let mut module = Module::default();
-    module.enums = vec![
-        layout("$Union0", &inner.alternatives),
-        layout("$Union1", &outer.alternatives),
-    ];
-    module.union_types = vec![inner, outer];
+    let mut module = Module {
+        enums: vec![
+            layout("$Union0", &inner.alternatives),
+            layout("$Union1", &outer.alternatives),
+        ],
+        union_types: vec![inner, outer],
+        ..Module::default()
+    };
     install_union_descriptors(&mut module);
     assert!(verify(&module).is_ok(), "{:?}", verify(&module));
 }
@@ -573,6 +577,7 @@ fn mutex_with_call_verifies_typed_callback_and_result_slot() {
             captures: vec![],
             params: vec![view_ty],
             returns: payload,
+            variadic: None,
         }],
         mutex_types: vec![payload],
         ..Module::default()
@@ -654,6 +659,7 @@ fn mutex_with_call_rejects_mismatched_payload_and_ordinary_callback_call() {
             captures: vec![],
             params: vec![view_ty],
             returns: IrType::Void,
+            variadic: None,
         }],
         mutex_types: vec![payload],
         ..Module::default()
@@ -1543,6 +1549,7 @@ fn borrowed_view_cannot_be_a_closure_or_lambda_layout_parameter() {
             mutex_type: 0,
         }],
         returns: IrType::Void,
+        variadic: None,
     });
 
     let errors = errors_of(&module);
@@ -1647,6 +1654,7 @@ fn background_start_module() -> Module {
         captures: Vec::new(),
         params: Vec::new(),
         returns: IrType::Void,
+        variadic: None,
     });
     module.functions.push(Function {
         name: "branch".into(),

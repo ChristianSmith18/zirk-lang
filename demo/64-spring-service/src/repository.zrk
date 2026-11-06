@@ -1,0 +1,13 @@
+import { Transaction, Transactional } from "./transaction";
+
+share class UserRepository {
+    @Transactional
+    save(
+        transaction: Transaction,
+        value: Int32,
+        should_fail: Boolean,
+    ): Int32 throws InvalidArgumentError {
+        if should_fail { throw InvalidArgumentError("write failed"); }
+        return value;
+    }
+}

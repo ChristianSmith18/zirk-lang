@@ -386,7 +386,7 @@ fn evaluate_inner_body(
                 "TimeZone",
                 ConstValue::TimeZone {
                     identifier,
-                    rule_data: iana_tzdb_version().into(),
+                    rule_data: iana_tzdb_version(),
                 },
             )
         }
@@ -729,7 +729,7 @@ fn evaluate_constructor(
             ConstValue::String(iana_tzdb_version().to_string()),
         )),
         ("Period.years" | "Period.months" | "Period.weeks" | "Period.days", [value]) => {
-            let Some(value) = integer_arg(value).and_then(|v| i32::try_from(v).ok()) else {
+            let Some(value) = integer_arg(value) else {
                 return Err(ConstEvalError::at(call.span, ConstEvalErrorKind::Overflow));
             };
             let mut period = [0_i32; 4];
@@ -753,7 +753,7 @@ fn evaluate_constructor(
         ("Period", values) if values.len() == 4 => {
             let Some([years, months, weeks, days]) = values
                 .iter()
-                .map(|value| integer_arg(value).and_then(|v| i32::try_from(v).ok()))
+                .map(integer_arg)
                 .collect::<Option<Vec<_>>>()
                 .and_then(|values| <[i32; 4]>::try_from(values).ok())
             else {
@@ -1300,6 +1300,7 @@ fn time_value(
     ))
 }
 
+#[allow(clippy::too_many_arguments)] // The constructor mirrors DateTime's ordered optional precision fields.
 fn datetime_components(
     span: Span,
     year: &CanonicalConst,
@@ -1366,11 +1367,11 @@ fn evaluate_unary(
         (UnaryOp::BitNot, ConstValue::Integer { width, value }) => {
             let raw = (!(value as u128)) & integer_mask(width.bits());
             let result = integer_from_raw(width, raw).map_err(map_value_error)?;
-            Ok(make(&width.name(), result))
+            Ok(make(width.name(), result))
         }
         (UnaryOp::BitNot, ConstValue::BigUnsigned { width, value }) => {
             let result = integer_from_raw(width, !value).map_err(map_value_error)?;
-            Ok(make(&width.name(), result))
+            Ok(make(width.name(), result))
         }
         (UnaryOp::Neg, ConstValue::Decimal { coefficient, scale }) => {
             let coefficient = coefficient
@@ -1460,10 +1461,10 @@ fn evaluate_binary(
         return result;
     }
 
-    if matches!(op, BinaryOp::Shl | BinaryOp::Shr) {
-        if let Some(result) = evaluate_integer_shift(op, &left.value, &right.value) {
-            return result;
-        }
+    if matches!(op, BinaryOp::Shl | BinaryOp::Shr)
+        && let Some(result) = evaluate_integer_shift(op, &left.value, &right.value)
+    {
+        return result;
     }
 
     if let Some(result) = evaluate_unsigned_integer_binary(op, &left.value, &right.value) {
@@ -1821,7 +1822,7 @@ fn evaluate_binary(
                     | BinaryOp::Shr
             ) {
                 let value = integer_bitwise(width, a as u128, b, op)?;
-                return Ok(make(&width.name(), value));
+                return Ok(make(width.name(), value));
             }
             let value = match op {
                 BinaryOp::Add => a.checked_add(b),
@@ -1850,8 +1851,8 @@ fn evaluate_binary(
                 scale: sb,
             },
         ) => match op {
-            BinaryOp::Eq => return Ok(make("Boolean", ConstValue::Boolean(a == b && sa == sb))),
-            BinaryOp::NotEq => return Ok(make("Boolean", ConstValue::Boolean(a != b || sa != sb))),
+            BinaryOp::Eq => Ok(make("Boolean", ConstValue::Boolean(a == b && sa == sb))),
+            BinaryOp::NotEq => Ok(make("Boolean", ConstValue::Boolean(a != b || sa != sb))),
             BinaryOp::Add | BinaryOp::Sub => {
                 let scale = sa.max(sb);
                 let a = scale_decimal(a, sa, scale)?;
@@ -2290,7 +2291,7 @@ fn evaluate_unsigned_integer_binary(
             Err(_) => return Some(Err(ConstEvalErrorKind::InvalidLiteral)),
         };
         return Some(
-            integer_bitwise(width, left_value, right, op).map(|value| make(&width.name(), value)),
+            integer_bitwise(width, left_value, right, op).map(|value| make(width.name(), value)),
         );
     }
 
@@ -2347,7 +2348,7 @@ fn evaluate_unsigned_integer_binary(
         _ => return None,
     };
     Some(match result {
-        Some(Ok(value)) => Ok(make(&width.name(), value)),
+        Some(Ok(value)) => Ok(make(width.name(), value)),
         Some(Err(error)) => Err(error),
         None => Err(ConstEvalErrorKind::Overflow),
     })
@@ -2407,7 +2408,7 @@ fn evaluate_signed_integer_binary(
     if matches!(op, BinaryOp::BitAnd | BinaryOp::BitOr | BinaryOp::BitXor) {
         return Some(
             integer_bitwise(width, left_value as u128, right_value, op)
-                .map(|value| make(&width.name(), value)),
+                .map(|value| make(width.name(), value)),
         );
     }
 

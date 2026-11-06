@@ -1,0 +1,32 @@
+import { stdout } from std.io;
+
+repeatable fn dec Layer(label: String) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Around(next) => {
+                        stdout.println(label);
+                        return next();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Layer("one")
+@Layer("two")
+@Layer("three")
+@Layer("four")
+fn operation(): String {
+    return "ok";
+}
+
+fn main(): Void {
+    operation();
+}
+
+main();

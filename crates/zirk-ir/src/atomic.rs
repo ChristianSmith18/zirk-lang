@@ -17,7 +17,7 @@
 use crate::{ExternFn, IntWidth, IrType, Module};
 
 /// Memory-order discriminants shared with `zirk-runtime`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(u32)]
 pub enum AtomicOrder {
     Relaxed = 0,
@@ -28,7 +28,7 @@ pub enum AtomicOrder {
 }
 
 /// Operation selected by managed Atomic IR instructions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum ManagedAtomicOperation {
     Load,
     Store,
@@ -158,7 +158,7 @@ pub fn declare_managed_abi(module: &mut Module) -> Result<(), &'static str> {
 }
 
 /// Stable `AtomicKind` discriminants from `zirk-runtime`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 #[repr(u32)]
 pub enum AtomicKind {
     Boolean = 0,

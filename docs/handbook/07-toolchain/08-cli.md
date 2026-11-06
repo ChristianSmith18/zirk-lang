@@ -1,9 +1,27 @@
 # CLI
 
 The implemented CLI includes `init`, `run`, `build`, `check`, `migrate`,
-dependency resolution commands, and `permissions inspect|diff|approve|revoke|history`.
+`package create|verify`, dependency resolution commands, and
+`permissions inspect|diff|approve|revoke|history`.
 Other documented Zirk 1.x commands remain subject to the feature status
 catalog.
+
+## Local package artifacts
+
+```sh
+zirk package create [PROJECT] --output FILE.zpkg
+zirk package verify FILE.zpkg
+```
+
+Version 1 uses a 48-byte `ZPKG` header (little-endian format version and index
+length, zero flags, and a 32-byte SHA-256 integrity root), followed by a
+canonical JSON index and path-sorted uncompressed entries. Verification checks
+the root, per-entry digests, normalized paths, bounded sizes, manifest/API/IR/
+source-map/provenance schemas, and provenance references before exposing a
+package. Limits are 4 MiB for the index, 100,000 entries, 64 MiB per entry,
+512 MiB total content, and 1,024 UTF-8 bytes per path. Local `path:` references
+to `.zpkg` files retain the package's logical identity and lock the verified
+artifact digest. Remote registries, publishing, and signing are not included.
 
 ## Initialize a project
 
@@ -17,6 +35,24 @@ accepts the default; optional metadata and target lists can be left blank.
 `-y` selects application type, a directory-derived name, version `0.1.0`,
 entry `src/main.zrk`, and source root `src`. It works without a terminal.
 Neither mode overwrites `.zkinit` or creates source files.
+
+## Run declared framework generators
+
+```bash
+zirk generate [PROJECT]
+zirk generate [PROJECT] --check
+```
+
+Generation is explicit: ordinary `check`, `build`, and `run` do not execute
+project generators. The command requires the project's `zirk.lock`, verifies
+the exact locked package and its portable IR, reads only manifest-declared
+inputs, and runs the exported generator in the bounded compile-time profile.
+Output paths, file count, and total bytes are checked before publication.
+Generated roots are staged and replaced as a rollback-capable batch;
+`--check` executes the generator and verifies its fingerprint and file hashes
+without writing files. Generator functions use the `generate_<id>` export and
+return the versioned JSON file bundle described in the project generator
+specification.
 
 ## Run an application
 

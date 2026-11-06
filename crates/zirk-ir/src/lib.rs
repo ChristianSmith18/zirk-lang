@@ -50,4 +50,5 @@ pub use unions::{
     UnionLayoutDescriptor, UnionMetadataError, UnionPackageMetadata, UnionTypeLayout,
     validate_package_union_imports,
 };
+pub use verify::verify_functions;
 pub use verify::{IrError, verify};

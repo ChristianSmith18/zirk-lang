@@ -36,11 +36,16 @@ fn main() {
 fn dispatch(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
         Some("check") => check(&args[1..]),
+        Some("openapi") => openapi(&args[1..]),
+        #[cfg(feature = "backend")]
+        Some("generate") => generate(&args[1..]),
         Some("format") => format(&args[1..]),
         Some("migrate") => migrate(&args[1..]),
         Some("init") => init(&args[1..]),
         Some("install") if args.len() == 1 => install(false),
         Some("update") if args.len() == 1 => install(true),
+        #[cfg(feature = "backend")]
+        Some("package") => package(&args[1..]),
         #[cfg(not(target_arch = "wasm32"))]
         Some("permissions") => permissions(&args[1..]),
         Some("uninstall") => uninstall(&args[1..]),
@@ -307,6 +312,117 @@ fn install(update: bool) -> i32 {
     }
 }
 
+#[cfg(feature = "backend")]
+fn package(args: &[String]) -> i32 {
+    let Some(action) = args.first().map(String::as_str) else {
+        return fail(
+            codes::INVALID_USAGE,
+            "`zirk package` requires `create` or `verify`",
+            "package operations need an explicit artifact action",
+            Some(
+                "run `zirk package create [project] [--output FILE]` or `zirk package verify FILE.zpkg`",
+            ),
+        );
+    };
+    match action {
+        "create" => {
+            let mut project = std::path::PathBuf::from(".");
+            let mut output = None;
+            let mut positional_seen = false;
+            let mut index = 1;
+            while index < args.len() {
+                match args[index].as_str() {
+                    "--output" if index + 1 < args.len() && output.is_none() => {
+                        output = Some(std::path::PathBuf::from(&args[index + 1]));
+                        index += 2;
+                    }
+                    value if value.starts_with('-') => {
+                        return fail(
+                            codes::INVALID_USAGE,
+                            "invalid `zirk package create` option",
+                            &format!("unsupported option `{value}`"),
+                            Some("use `--output FILE` to choose the artifact path"),
+                        );
+                    }
+                    value if !positional_seen => {
+                        project = std::path::PathBuf::from(value);
+                        positional_seen = true;
+                        index += 1;
+                    }
+                    _ => {
+                        return fail(
+                            codes::INVALID_USAGE,
+                            "invalid `zirk package create` arguments",
+                            "create accepts at most one project path",
+                            Some("run `zirk package create [project] [--output FILE]`"),
+                        );
+                    }
+                }
+            }
+            let output = output.unwrap_or_else(|| {
+                let manifest = zirk_cli::project::discover(&project)
+                    .and_then(|path| zirk_cli::project::read_manifest(&path).ok());
+                match manifest {
+                    Some(manifest) => std::path::PathBuf::from("build")
+                        .join(format!("{}-{}.zpkg", manifest.name, manifest.version)),
+                    None => std::path::PathBuf::from("build/package.zpkg"),
+                }
+            });
+            match zirk_cli::zpkg::create_from_project(&project, &output) {
+                Ok(artifact) => {
+                    println!("{}", output.display());
+                    println!(
+                        "{} {} {}",
+                        artifact.index.package, artifact.index.version, artifact.integrity
+                    );
+                    0
+                }
+                Err(error) => fail(
+                    codes::INVALID_PROJECT,
+                    "could not create `.zpkg` artifact",
+                    &error.to_string(),
+                    Some("check the package manifest, sources, and output directory"),
+                ),
+            }
+        }
+        "verify" if args.len() == 2 => {
+            let path = std::path::Path::new(&args[1]);
+            match zirk_cli::zpkg::read(path).and_then(|artifact| {
+                zirk_cli::zpkg::verify_payload(&artifact)?;
+                Ok(artifact)
+            }) {
+                Ok(artifact) => {
+                    println!(
+                        "Verified {} {} {}",
+                        artifact.index.package, artifact.index.version, artifact.integrity
+                    );
+                    0
+                }
+                Err(error) => fail(
+                    codes::INVALID_PROJECT,
+                    "could not verify `.zpkg` artifact",
+                    &error.to_string(),
+                    Some(
+                        "rebuild the artifact with a compatible compiler if its schema is unsupported",
+                    ),
+                ),
+            }
+        }
+        "verify" => fail(
+            codes::INVALID_USAGE,
+            "`zirk package verify` requires one artifact path",
+            "verification accepts exactly one `.zpkg` file",
+            Some("run `zirk package verify FILE.zpkg`"),
+        ),
+        _ => fail(
+            codes::INVALID_USAGE,
+            "unknown `zirk package` action",
+            &format!("unsupported action `{action}`"),
+            Some("run `zirk package create` or `zirk package verify`"),
+        ),
+    }
+}
+
 fn collect_format_targets(path: &std::path::Path, output: &mut Vec<std::path::PathBuf>) {
     if path.is_file() {
         output.push(path.to_path_buf());
@@ -380,6 +496,163 @@ fn check(args: &[String]) -> i32 {
     }
 
     if sink.has_errors() { 1 } else { 0 }
+}
+
+fn openapi(args: &[String]) -> i32 {
+    let json = args.iter().any(|arg| arg == "--json");
+    let color = frontend::resolve_color(color_choice(args).as_deref());
+    let mut input = None;
+    let mut output = None;
+    let mut index = 0;
+    while index < args.len() {
+        match args[index].as_str() {
+            "--json" | "--color=auto" | "--color=always" | "--color=never" => index += 1,
+            "--output" if index + 1 < args.len() => {
+                output = Some(std::path::PathBuf::from(&args[index + 1]));
+                index += 2;
+            }
+            arg if arg.starts_with("--output=") => {
+                output = Some(std::path::PathBuf::from(&arg[9..]));
+                index += 1;
+            }
+            arg if arg.starts_with('-') => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "invalid `zirk openapi` option",
+                    &format!("unsupported option `{arg}`"),
+                    Some("run `zirk openapi [project-or-source] [--output FILE]`"),
+                );
+            }
+            _ if input.is_none() => {
+                input = Some(args[index].clone());
+                index += 1;
+            }
+            _ => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "too many `zirk openapi` inputs",
+                    "the command accepts one project or source path",
+                    Some("run `zirk openapi [project-or-source] [--output FILE]`"),
+                );
+            }
+        }
+    }
+    let path = input.map_or_else(
+        || std::path::PathBuf::from("."),
+        |input| {
+            let raw = std::path::Path::new(&input);
+            if raw.is_dir() || raw.file_name().is_some_and(|name| name == ".zkinit") {
+                raw.to_path_buf()
+            } else {
+                frontend::resolve_source_path(&input)
+            }
+        },
+    );
+    let mut sink = zirk_diagnostics::DiagnosticSink::new();
+    let Some(result) = frontend::run_frontend(&path, &mut sink) else {
+        if !sink.is_empty() {
+            eprint!("{}", frontend::render(&sink, json, color));
+        }
+        return 1;
+    };
+    if !sink.is_empty() {
+        eprint!("{}", frontend::render(&sink, json, color));
+    }
+    let title = result
+        .project
+        .as_ref()
+        .map_or("Zirk API", |project| project.manifest.name.as_str());
+    let document = match zirk_cli::framework_openapi::generate(
+        &result.framework_metadata_graph,
+        &result.route_parameter_bindings,
+        title,
+    ) {
+        Ok(document) => document,
+        Err(error) => {
+            let location = result.sources.find(&error.source.file).map(|file| {
+                result.sources.location(zirk_diagnostics::Span::in_file(
+                    file,
+                    error.source.start,
+                    error.source.end,
+                ))
+            });
+            let diagnostic = zirk_diagnostics::Diagnostic::error(
+                zirk_diagnostics::Code::new("E0497"),
+                format!("cannot generate API schema for route `{}`", error.route),
+            )
+            .with_cause(format!(
+                "type `{}` is outside the supported OpenAPI subset",
+                error.type_name
+            ))
+            .with_help("add an explicit generated schema codec for this request or response type");
+            let diagnostic =
+                location.map_or(diagnostic.clone(), |location| diagnostic.at(location));
+            let mut diagnostics = zirk_diagnostics::DiagnosticSink::new();
+            diagnostics.emit(diagnostic);
+            eprint!("{}", frontend::render(&diagnostics, json, color));
+            return 1;
+        }
+    };
+    if let Some(output) = output {
+        match std::fs::write(&output, format!("{document}\n")) {
+            Ok(()) => println!("{}", output.display()),
+            Err(error) => {
+                return fail(
+                    codes::INVALID_PROJECT,
+                    "could not write the OpenAPI document",
+                    &error.to_string(),
+                    Some("choose a writable output path or omit `--output` to print to stdout"),
+                );
+            }
+        }
+    } else {
+        println!("{document}");
+    }
+    0
+}
+
+#[cfg(feature = "backend")]
+fn generate(args: &[String]) -> i32 {
+    let check = args.iter().any(|arg| arg == "--check");
+    let inputs: Vec<_> = args.iter().filter(|arg| !arg.starts_with('-')).collect();
+    if args
+        .iter()
+        .any(|arg| arg.starts_with('-') && arg != "--check")
+        || inputs.len() > 1
+    {
+        return fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk generate` arguments",
+            "the command accepts one project directory and optional `--check`",
+            Some("run `zirk generate [project] [--check]`"),
+        );
+    }
+    let start = inputs
+        .first()
+        .map_or_else(|| PathBuf::from("."), |path| PathBuf::from(path.as_str()));
+    let manifest_path = if start.is_dir() {
+        start.join(".zkinit")
+    } else {
+        start
+    };
+    let root = manifest_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or(std::path::Path::new("."));
+    match zirk_cli::generator::run_project_generators(root, check) {
+        Ok(messages) => {
+            for message in messages {
+                println!("{message}");
+            }
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            "generator execution failed",
+            &error.to_string(),
+            Some("check the exact locked package, declared inputs, and generator resource budgets"),
+        ),
+    }
 }
 
 #[cfg(feature = "backend")]
@@ -514,17 +787,16 @@ fn compile(args: &[String], action: Action) -> i32 {
                 );
             }
         };
-        if let Some(manifest) = &manifest {
-            if manifest.kind == zirk_cli::project::ProjectKind::Package
-                && !manifest.build_targets.is_empty()
-            {
-                return fail(
-                    codes::INVALID_PROJECT,
-                    "a package cannot select application build targets",
-                    "`build_targets` is an application-only manifest field",
-                    Some("remove `build_targets` from the package `.zkinit`"),
-                );
-            }
+        if let Some(manifest) = &manifest
+            && manifest.kind == zirk_cli::project::ProjectKind::Package
+            && !manifest.build_targets.is_empty()
+        {
+            return fail(
+                codes::INVALID_PROJECT,
+                "a package cannot select application build targets",
+                "`build_targets` is an application-only manifest field",
+                Some("remove `build_targets` from the package `.zkinit`"),
+            );
         }
         let host_target = host_target_name();
         let selected = select_build_targets(
@@ -877,6 +1149,9 @@ fn help() {
     println!();
     println!("Subcommands:");
     println!("  check <file>       validate the frontend only");
+    println!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
+    #[cfg(feature = "backend")]
+    println!("  generate [project] [--check]  run locked project generators explicitly");
     println!("  format [--check] [--diff] <target>...  canonicalize Zirk source files");
     println!(
         "  migrate --check|--apply [project-or-.zkinit]  preview or apply legacy manifest migration"
@@ -884,6 +1159,11 @@ fn help() {
     println!("  init [-y]          create a canonical `.zkinit` manifest");
     println!("  install            resolve dependencies and write `zirk.lock`");
     println!("  update             refresh locked dependency selections");
+    #[cfg(feature = "backend")]
+    {
+        println!("  package create [project] [--output FILE]  create a portable `.zpkg`");
+        println!("  package verify <FILE.zpkg>  verify artifact integrity and schemas");
+    }
     #[cfg(not(target_arch = "wasm32"))]
     println!(
         "  permissions inspect|diff|history|revoke <project>  review requirements and saved consent"
@@ -907,6 +1187,15 @@ fn help() {
     println!("The `.zrk` extension is optional: `main` and `main.zrk` are equivalent.");
     println!();
     println!("Artifacts are written to `{OUTPUT_DIR}/`.");
+}
+
+#[cfg(feature = "backend")]
+fn list_targets() {
+    println!("host: {}", zirk_codegen_llvm::host_triple());
+    println!();
+    for target in zirk_codegen_llvm::TARGETS {
+        println!("  {:<16} {}", target.name, target.triple);
+    }
 }
 
 #[cfg(test)]
@@ -954,14 +1243,5 @@ mod tests {
             legacy
         );
         std::fs::remove_dir_all(root).unwrap();
-    }
-}
-
-#[cfg(feature = "backend")]
-fn list_targets() {
-    println!("host: {}", zirk_codegen_llvm::host_triple());
-    println!();
-    for target in zirk_codegen_llvm::TARGETS {
-        println!("  {:<16} {}", target.name, target.triple);
     }
 }

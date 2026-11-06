@@ -1,0 +1,7 @@
+project {
+    name: "demo.nestjs.modules";
+    version: "1.0.0";
+    type: application;
+    entry: "src/main.zrk";
+}
+requires { network.listen; }

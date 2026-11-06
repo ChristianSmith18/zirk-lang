@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use zirk_diagnostics::Span;
-use zirk_ir::{InstKind, Module, Operand, verify};
+use zirk_ir::{InstKind, Module, Operand};
 
 use crate::{
     BrowserSupport, CapabilityFailure, ExecutionResult, HeapEntry, Interpreter, InterpreterHost,
@@ -54,6 +54,10 @@ pub struct CompileTimeIntrinsicEvent {
 #[derive(Debug, Clone, PartialEq)]
 pub struct CompileTimeExecution {
     pub result: ExecutionResult,
+    /// Heap-independent copy of a supported scalar or string return value.
+    /// Heap handles in `result` remain invocation-local and must not cross the
+    /// executor boundary.
+    pub detached_result: Option<CompileTimeInput>,
     pub intrinsics: Vec<CompileTimeIntrinsicEvent>,
 }
 
@@ -72,6 +76,7 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "builder.add_contract"
             | "builder.add_descriptor"
             | "builder.add_registry_entry"
+            | "builder.emit_metadata"
             | "builder.apply_to_target"
             | "builder.require_nonempty"
             | "builder.require_at_least"
@@ -357,16 +362,13 @@ fn static_callable_targets_for_function(function: &zirk_ir::Function) -> StaticC
 /// contract. Every new IR instruction remains excluded until the interpreter
 /// explicitly classifies it as direct or runtime-core deterministic behavior.
 pub fn preflight_compile_time(module: &Module, entry: &str) -> Result<(), Vec<CapabilityFailure>> {
-    if let Err(errors) = verify(module) {
-        return Err(errors
-            .into_iter()
-            .map(|error| CapabilityFailure {
-                code: "ZCT001".into(),
-                message: format!("compile-time IR verification failed: {error}"),
-                span: None,
-            })
-            .collect());
-    }
+    preflight_compile_time_functions(module, entry).map(|_| ())
+}
+
+fn preflight_compile_time_functions(
+    module: &Module,
+    entry: &str,
+) -> Result<HashSet<String>, Vec<CapabilityFailure>> {
     let functions = module
         .functions
         .iter()
@@ -582,6 +584,17 @@ pub fn preflight_compile_time(module: &Module, entry: &str) -> Result<(), Vec<Ca
             }
         }
     }
+    let reachable_functions = reachable
+        .iter()
+        .map(|index| module.functions[*index].name.clone())
+        .collect::<HashSet<_>>();
+    if let Err(errors) = zirk_ir::verify_functions(module, &reachable_functions) {
+        failures.extend(errors.into_iter().map(|error| CapabilityFailure {
+            code: "ZCT001".into(),
+            message: format!("compile-time IR verification failed: {error}"),
+            span: None,
+        }));
+    }
     failures.sort_by_key(|failure| {
         (
             failure.span.map(|span| span.file.0).unwrap_or(u32::MAX),
@@ -590,7 +603,7 @@ pub fn preflight_compile_time(module: &Module, entry: &str) -> Result<(), Vec<Ca
         )
     });
     if failures.is_empty() {
-        Ok(())
+        Ok(reachable_functions)
     } else {
         Err(failures)
     }
@@ -602,6 +615,7 @@ pub fn preflight_compile_time(module: &Module, entry: &str) -> Result<(), Vec<Ca
 pub struct CompileTimeExecutor {
     module: Module,
     entry: String,
+    verified_functions: HashSet<String>,
     limits: CompileTimeLimits,
     budget: CompileTimeBudget,
 }
@@ -629,10 +643,11 @@ impl CompileTimeExecutor {
         limits
             .interpreter_limits()
             .map_err(|message| vec![failure("ZCT008", message, None)])?;
-        preflight_compile_time(&module, &entry)?;
+        let verified_functions = preflight_compile_time_functions(&module, &entry)?;
         Ok(Self {
             module,
             entry,
+            verified_functions,
             limits,
             budget,
         })
@@ -673,6 +688,7 @@ impl CompileTimeExecutor {
         if cancellation.load(Ordering::Relaxed) {
             return CompileTimeExecution {
                 result: ExecutionResult::LimitFailure(crate::LimitFailure::Cancelled),
+                detached_result: None,
                 intrinsics: Vec::new(),
             };
         }
@@ -684,6 +700,7 @@ impl CompileTimeExecutor {
                         message,
                         span: None,
                     }),
+                    detached_result: None,
                     intrinsics: Vec::new(),
                 };
             }
@@ -694,13 +711,18 @@ impl CompileTimeExecutor {
                 Err(failure) => {
                     return CompileTimeExecution {
                         result: ExecutionResult::LimitFailure(failure),
+                        detached_result: None,
                         intrinsics: Vec::new(),
                     };
                 }
             };
         interpreter_limits.instructions = reserved_fuel;
         interpreter_limits.heap_bytes = reserved_allocations;
-        let mut interpreter = match Interpreter::new(&self.module, interpreter_limits) {
+        let mut interpreter = match Interpreter::new_with_verified_functions(
+            &self.module,
+            interpreter_limits,
+            &self.verified_functions,
+        ) {
             Ok(interpreter) => interpreter,
             Err(failure) => {
                 self.budget.refund(
@@ -710,6 +732,7 @@ impl CompileTimeExecutor {
                 );
                 return CompileTimeExecution {
                     result: ExecutionResult::InternalFailure(failure),
+                    detached_result: None,
                     intrinsics: Vec::new(),
                 };
             }
@@ -781,6 +804,7 @@ impl CompileTimeExecutor {
                 &mut DeniedHost { cancellation },
             )
         })();
+        let detached_result = detach_compile_time_result(&interpreter, &result);
         let used_fuel = interpreter.executed_steps;
         let used_allocations = interpreter.heap.used_bytes();
         let used_builder_operations = interpreter.compile_time_builder_operations;
@@ -790,7 +814,11 @@ impl CompileTimeExecutor {
             reserved_allocations.saturating_sub(used_allocations),
             reserved_builder_operations.saturating_sub(used_builder_operations),
         );
-        CompileTimeExecution { result, intrinsics }
+        CompileTimeExecution {
+            result,
+            detached_result,
+            intrinsics,
+        }
     }
 
     /// Executes with cooperative cancellation at the interpreter's
@@ -804,6 +832,37 @@ impl CompileTimeExecutor {
             arguments.into_iter().map(CompileTimeInput::Value).collect(),
             cancellation,
         )
+    }
+}
+
+fn detach_compile_time_result(
+    interpreter: &Interpreter<'_>,
+    result: &ExecutionResult,
+) -> Option<CompileTimeInput> {
+    let ExecutionResult::Completed { value: Some(value) } = result else {
+        return None;
+    };
+    match value {
+        Value::Heap(id) => match interpreter.heap.get(*id)? {
+            HeapEntry::String(value) | HeapEntry::Char(value) => {
+                Some(CompileTimeInput::String(value.clone()))
+            }
+            _ => None,
+        },
+        Value::Nullable(Some(value)) => detach_compile_time_scalar(value),
+        value => detach_compile_time_scalar(value),
+    }
+}
+
+fn detach_compile_time_scalar(value: &Value) -> Option<CompileTimeInput> {
+    match value {
+        Value::Void | Value::Never | Value::Undefined => None,
+        Value::Int(_) | Value::Float { .. } | Value::Decimal(_) | Value::Boolean(_) => {
+            Some(CompileTimeInput::Value(value.clone()))
+        }
+        Value::Nullable(None) => Some(CompileTimeInput::Value(value.clone())),
+        Value::Nullable(Some(inner)) => detach_compile_time_scalar(inner),
+        Value::Heap(_) => None,
     }
 }
 
@@ -823,7 +882,7 @@ fn materialize_input(
             let bytes = value
                 .len()
                 .checked_add(std::mem::size_of::<String>())
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let id = interpreter
                 .heap
@@ -853,7 +912,7 @@ fn materialize_input(
                 .len()
                 .checked_mul(std::mem::size_of::<Value>())
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<Value>>()))
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let mut values = Vec::new();
             values
@@ -916,7 +975,7 @@ fn materialize_input(
                 .len()
                 .checked_mul(std::mem::size_of::<Value>())
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<Value>>()))
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let mut values = Vec::new();
             values
@@ -1051,7 +1110,7 @@ fn materialize_input(
                 .len()
                 .checked_mul(std::mem::size_of::<Value>())
                 .and_then(|bytes| bytes.checked_add(std::mem::size_of::<Vec<Value>>()))
-                .ok_or_else(|| ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
+                .ok_or(ExecutionResult::LimitFailure(crate::LimitFailure::Heap))?;
             ensure_input_allocation_fits(interpreter, bytes, limits)?;
             let entry = if let Some(layout) = object_layout {
                 HeapEntry::Object {
@@ -1137,13 +1196,11 @@ fn failure(code: &str, message: String, span: Option<Span>) -> CapabilityFailure
 }
 
 fn instruction_name(instruction: &InstKind) -> String {
-    format!(
-        "{}",
-        format!("{instruction:?}")
-            .split(['(', ' ', '{'])
-            .next()
-            .unwrap_or("unknown")
-    )
+    format!("{instruction:?}")
+        .split(['(', ' ', '{'])
+        .next()
+        .unwrap_or("unknown")
+        .to_string()
 }
 
 #[cfg(test)]
@@ -1290,10 +1347,7 @@ mod tests {
         let base = ObjectLayout {
             name: "Base".into(),
             fields: Vec::new(),
-            contracts: contract_call
-                .then(|| contract_table())
-                .into_iter()
-                .collect(),
+            contracts: contract_call.then(contract_table).into_iter().collect(),
             methods: vec![target.into()],
             ancestors: vec![0],
         };
@@ -1469,6 +1523,7 @@ mod tests {
                 captures: Vec::new(),
                 params: Vec::new(),
                 returns: int,
+                variadic: None,
             }],
             ..Module::default()
         }
@@ -1687,6 +1742,30 @@ mod tests {
                 result => panic!("unexpected compile-time result: {result:?}"),
             }
         }
+    }
+
+    #[test]
+    fn compile_time_profile_detaches_returned_strings_from_the_temporary_heap() {
+        let executor = CompileTimeExecutor::new(
+            typed_string_argument_module(),
+            "identity",
+            CompileTimeLimits::default(),
+        )
+        .unwrap();
+        let result = executor.execute_inputs_with_intrinsics(vec![CompileTimeInput::String(
+            "generated source".into(),
+        )]);
+
+        assert!(matches!(
+            result.result,
+            ExecutionResult::Completed {
+                value: Some(Value::Heap(_))
+            }
+        ));
+        assert_eq!(
+            result.detached_result,
+            Some(CompileTimeInput::String("generated source".into()))
+        );
     }
 
     #[test]

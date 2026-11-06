@@ -24,7 +24,7 @@ const MAX_REFERENCE_PATH_DEPTH: usize = 64;
 
 /// Canonical tagged-union layout. Alternatives are ordered by canonical,
 /// ID-free type encodings; this order defines the tag assignment.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnionTypeLayout {
     pub alternatives: Vec<IrType>,
     /// Canonical, ID-free type encodings in the same order as `alternatives`.
@@ -163,7 +163,7 @@ pub struct UnionAbiExport {
 /// and alignments are expressed in bits; pointer-bearing layouts use Zirk's
 /// supported 64-bit target ABI. Reference paths are field-index paths inside
 /// the payload for the tagged alternative, never byte offsets.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnionLayoutDescriptor {
     pub tag_bits: u16,
     pub size_bits: u64,
@@ -172,7 +172,7 @@ pub struct UnionLayoutDescriptor {
     pub alternatives: Vec<UnionAlternativeDescriptor>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct UnionAlternativeDescriptor {
     pub tag: u32,
     pub payload_size_bits: u64,
@@ -420,7 +420,9 @@ impl UnionLayoutDescriptor {
             || self.alternatives.len() > MAX_ALTERNATIVES
             || self.alignment_bits == 0
             || !self.alignment_bits.is_power_of_two()
-            || self.size_bits % u64::from(self.alignment_bits) != 0
+            || !self
+                .size_bits
+                .is_multiple_of(u64::from(self.alignment_bits))
             || self
                 .alternatives
                 .iter()

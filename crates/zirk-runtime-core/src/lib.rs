@@ -16,6 +16,8 @@ pub mod decimal;
 pub mod duration;
 pub mod environment;
 #[cfg(feature = "native-http")]
+pub mod http_binding;
+#[cfg(feature = "native-http")]
 pub mod http_cache;
 #[cfg(feature = "native-http")]
 pub mod http_cookie;
@@ -25,6 +27,8 @@ pub mod http_encoding;
 pub mod http_form;
 #[cfg(feature = "native-http")]
 pub mod http_multipart;
+#[cfg(feature = "native-http")]
+pub mod http_pipeline;
 #[cfg(feature = "native-http")]
 pub mod http_proxy;
 #[cfg(feature = "native-http")]
@@ -40,6 +44,7 @@ pub mod locale;
 #[cfg(feature = "native-http")]
 pub mod network_policy;
 pub mod permission_grant;
+pub mod provider_scope;
 pub mod range;
 pub mod regex;
 pub mod scalar;
