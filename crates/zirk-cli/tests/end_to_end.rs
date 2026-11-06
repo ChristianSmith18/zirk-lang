@@ -7779,8 +7779,10 @@ fn main(): Void {{
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut bodies = Vec::new();
         for (request_path, body) in [("/scope/2", "3"), ("/scope/0", "0"), ("/scope/9", "3")] {
-            let deadline = std::time::Instant::now()
-                + std::time::Duration::from_secs(LOOPBACK_CONNECT_ATTEMPTS as u64 / 20);
+            // This generated application compiles several framework modules
+            // before it binds the listener. Under a full workspace run, allow
+            // enough time for that first native build to finish.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
             let mut stream = loop {
                 match std::net::TcpStream::connect(address) {
                     Ok(stream) => break stream,
