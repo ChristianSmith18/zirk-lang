@@ -1,6 +1,12 @@
 schema: spec-driven
 
 context: |
+  Build hygiene: after builds and relevant tests finish, agents MUST clean
+  task-owned regenerable Cargo target directories (including custom
+  CARGO_TARGET_DIR paths) and temporary build/test output before reporting
+  completion. Follow AGENTS.md: preserve requested deliverables, source,
+  uncommitted work, and artifacts still used by another running task.
+
   Zirk is a compiled language implemented in Rust with an LLVM 20 backend.
   Public language documentation lives under docs/handbook, while implementation
   status is reported through Feature Status, Current Limitations, the compiler
