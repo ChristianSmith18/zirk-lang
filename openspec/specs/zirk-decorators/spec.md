@@ -184,23 +184,32 @@ Generated declarations SHALL NOT inherit or acquire decorator applications impli
 - **WHEN** an expansion repeatedly generates the same decorated structure
 - **THEN** compilation stops with an expansion-cycle diagnostic linked to every participating application
 
-### Requirement: Decorator expansion is deterministic and incremental
+### Requirement: Decorator expansion is pure, bounded, and incremental
 
-The expansion cache key SHALL cover the decorator implementation and version, arguments, typed target, relevant configuration, capability requirements and saved-consent fingerprint, all observed external build inputs, and transitive dependencies. Unchanged fingerprints SHALL reuse validated results, while changes SHALL invalidate only affected expansions.
+Decorator expansion SHALL be a deterministic pure transformation of the decorator implementation, explicit arguments, and immutable metadata for the decorated target. Expansion SHALL have no host capabilities, external input access, consent prompts, or cross-target metadata lookup. The compiler SHALL enforce deterministic resource budgets. The expansion cache key SHALL cover the decorator implementation and version, explicit arguments, typed target metadata, and transitive source dependencies. Unchanged fingerprints SHALL reuse validated results, while changes SHALL invalidate only affected expansions.
 
 #### Scenario: No decorator input changes
 
 - **WHEN** a project rebuilds with matching decorator and observed-input fingerprints
 - **THEN** the compiler reuses the validated expansion without executing it again
 
-### Requirement: Decorator effects use unified capabilities
+### Requirement: Decorator metadata is target-local
 
-Decorator arguments and expansion SHALL declare privileged effects through the same finite `requires` vocabulary used by applications and packages. The manifest SHALL NOT add compile-time permission blocks or `during` phases. Before a decorator performs a concrete protected effect, the compiler SHALL check or request consent for its exact resource and requester path. An unapproved or rejected compile-time effect SHALL not read or modify the resource and SHALL produce an expansion diagnostic at that operation. Every observed value SHALL become a tracked build input. Secrets SHALL NOT appear in generated public structure, IR, diagnostics, logs, or cache keys.
+An expansion SHALL observe only its explicitly supplied immutable target metadata and explicit application arguments. It SHALL NOT inspect another declaration, a package-wide aggregate, or runtime program state. Cross-target aggregation SHALL be a separate compiler-owned phase over statically reachable declarations.
 
-#### Scenario: Decorator reads an unapproved environment variable
+#### Scenario: Decorator attempts to inspect a sibling declaration
 
-- **WHEN** a decorator attempts an environment read without saved consent for the exact name
-- **THEN** expansion stops before the read and the diagnostic identifies the decorator, resource, and dependency path
+- **WHEN** a decorator requests metadata not included in its target handle
+- **THEN** expansion is rejected without exposing that declaration's metadata
+
+### Requirement: Runtime wrapper composition is bounded
+
+The compiler SHALL permit at most three non-transparent runtime wrapper layers on one executable target after compile-time composition. A fourth layer SHALL fail compilation with a stable diagnostic at the overflowing application. Transparent `Around` layers that are eliminated during compile-time materialization SHALL not count toward this runtime limit.
+
+#### Scenario: A target receives a fourth runtime wrapper
+
+- **WHEN** four non-transparent wrappers are staged for one executable target
+- **THEN** compilation fails at the fourth application and no wrapped target is emitted
 
 ### Requirement: Generic decorators expand once per declaration
 

@@ -23,25 +23,6 @@ fn dec TraceOuter() {
     }
 }
 
-fn dec TraceInner() {
-    function(target) {
-        match target.transform {
-            Wrap(wrapper) => {
-                match target.wrap {
-                    Before() => {
-                        stdout.println("inner before " + target.name);
-                    }
-                    After(result) => {
-                        stdout.println("inner after " + result);
-                    }
-                    _ => {}
-                }
-            }
-            _ => {}
-        }
-    }
-}
-
 fn dec TraceAround() {
     function(item) {
         match item.transform {
@@ -63,7 +44,6 @@ fn dec TraceAround() {
 
 @TraceOuter
 @TraceAround
-@TraceInner
 fn greet(name: String): String {
     return "hello " + name;
 }

@@ -10,9 +10,12 @@ after expansion.
 > `String` non-empty and `Int32` minimum validation, function and concrete
 > method `Before`/`After`/supported `Around`/typed `Catch` wrappers, bounded
 > generated-application rounds, and a project-scoped expansion cache. Generic
-> or variadic `Around`, repeatable runtime wrappers, and complete `.zpkg`
-> provenance are not available. See the [feature status](../../init/ZIRK_FEATURE_STATUS.md)
-> and [normative semantics](../06-metaprogramming/01-decorators.md).
+> and variadic `Around` and per-application repeatable runtime wrappers are
+> implemented with native/interpreter parity. The local `.zpkg` v1 flow
+> packages and verifies typed API, portable IR, and provenance before locked
+> imports. Remote registries and signed publication remain unavailable. See
+> the [feature status](../../init/ZIRK_FEATURE_STATUS.md) and [normative
+> semantics](../06-metaprogramming/01-decorators.md).
 
 **Prerequisites:** [Decorator Semantics](../06-metaprogramming/01-decorators.md),
 pattern matching, callable types, and generated diagnostics.
@@ -47,9 +50,15 @@ demonstrates `Catch(error)` recovery while preserving rethrown variants.
 Wrapping a bodyless method is rejected by
 [`53-decorador-metodo-sin-cuerpo.zrk`](../../../demo/fixtures/53-decorador-metodo-sin-cuerpo.zrk).
 
-`Around` is currently restricted when a callable contract is generic or
-variadic. Every supported wrapper is checked against the original parameters,
-return type, visibility, receiver, and declared `throws` contract.
+`Around` retains generic parameters and constraints and forwards variadic
+arguments with explicit spread. The [generic/variadic demo
+57](../../../demo/57-decorador-around-generico-variadico.zrk) covers functions,
+methods, defaults, labels, declared errors, and zero/one/multiple rest values.
+The [repeatable runtime demo
+56](../../../demo/56-decoradores-repetibles-runtime.zrk) binds distinct
+configuration literals into separate checked wrapper layers. Every wrapper is
+checked against the original parameters, return type, visibility, receiver,
+and declared `throws` contract.
 
 ## Generate public class data
 

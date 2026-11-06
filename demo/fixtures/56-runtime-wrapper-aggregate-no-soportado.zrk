@@ -1,0 +1,19 @@
+import { stdout } from std.io;
+
+repeatable fn dec Summary(values: List<Int32>) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => { stdout.println(values.length.to_string()); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Summary([1, 2])
+@Summary([3])
+fn target(): Void {}

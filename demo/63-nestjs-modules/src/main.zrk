@@ -1,0 +1,34 @@
+import { HTTPNext, HTTPRequest, HTTPResponse, HTTPRouter, HTTPServer } from std.http;
+import { stdout } from std.io;
+
+import { list_catalog } from "./catalog-routes";
+
+fn authorization_guard(request: HTTPRequest, next: HTTPNext): HTTPResponse {
+    match request.header_values("authorization") {
+        Ok(values) => {
+            if values.length == 1 && values[0] == "Bearer demo" {
+                return next.proceed(request);
+            }
+        }
+        Error(_) => {}
+    }
+    return HTTPResponse.from_text(401, "unauthorized");
+}
+
+fn main(): Void {
+    mut router: HTTPRouter = HTTPRouter();
+    _ = router.add_middleware(authorization_guard);
+
+    match router.register_route_table(_zirk_framework_routes_create()) {
+        Error(_) => stdout.println("route registration failed");
+        Ok(_) => match HTTPServer.bind("tcp://127.0.0.1:18763") {
+            Error(_) => stdout.println("server bind failed");
+            Ok(listener) => match router.serve(listener, 2) {
+                Error(_) => stdout.println("server failed");
+                Ok(_) => stdout.println("served");
+            }
+        }
+    }
+}
+
+main();

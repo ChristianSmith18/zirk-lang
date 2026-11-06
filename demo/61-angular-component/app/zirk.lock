@@ -1,0 +1,14 @@
+{
+  "lock_version": 2,
+  "packages": {
+    "demo.components": {
+      "name": "demo.components",
+      "version": "1.0.0",
+      "source": "local",
+      "locator": "path:../component.zpkg",
+      "revision": null,
+      "hash": "sha256:a0d012419488026c6253ebbfa7ca3e6e6cfc3ebe76679fe6c39842eca5aea140",
+      "package_root": "src/main.zrk"
+    }
+  }
+}

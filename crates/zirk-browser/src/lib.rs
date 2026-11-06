@@ -198,6 +198,7 @@ fn request_failure(code: &str, message: &str) -> contract::Response {
 pub struct FrontendResult {
     pub program: zirk_ast::Program,
     pub checked: zirk_sema::CheckedProgram,
+    pub framework_metadata: Vec<zirk_decorators::TargetMetadataEmission>,
     pub sources: SourceMap,
 }
 
@@ -290,6 +291,7 @@ pub fn check_source(
         Some(FrontendResult {
             program: expanded.program,
             checked: expanded.checked,
+            framework_metadata: expanded.framework_metadata,
             sources,
         }),
         sink,
@@ -1472,6 +1474,60 @@ mod tests {
     }
 
     #[test]
+    fn browser_frontend_exposes_target_local_framework_metadata() {
+        let source = include_str!("../../../demo/fixtures/framework-metadata-frontend.zrk");
+        let (result, diagnostics) = check_source(source, "framework-metadata.zrk");
+        assert!(
+            diagnostics.is_empty(),
+            "{}",
+            diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+        );
+        let result = result.expect("browser compile-time metadata is emitted");
+        assert_eq!(result.framework_metadata.len(), 1);
+        assert_eq!(result.framework_metadata[0].schema, "route");
+        assert_eq!(result.framework_metadata[0].target_name, "list_items");
+
+        let (repeat, repeat_diagnostics) = check_source(source, "framework-metadata.zrk");
+        assert!(repeat_diagnostics.is_empty());
+        assert_eq!(
+            repeat
+                .expect("second browser metadata expansion")
+                .framework_metadata,
+            result.framework_metadata,
+            "compile-time metadata must be deterministic across browser frontend runs"
+        );
+
+        let native_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../demo/fixtures/framework-metadata-frontend.zrk");
+        let mut native_sink = zirk_diagnostics::DiagnosticSink::new();
+        let native = zirk_cli::frontend::run_frontend(&native_path, &mut native_sink)
+            .unwrap_or_else(|| {
+                panic!(
+                    "{}",
+                    native_sink.render(zirk_diagnostics::RenderStyle::Human)
+                )
+            });
+        assert_eq!(native.framework_metadata_graph.len(), 1);
+        assert_eq!(
+            native.framework_metadata_graph[0].schema,
+            result.framework_metadata[0].schema
+        );
+        assert_eq!(
+            native.framework_metadata_graph[0].target_name,
+            result.framework_metadata[0].target_name
+        );
+        let native_descriptor = format!("{:?}", native.framework_metadata_graph[0].descriptor);
+        let browser_descriptor = format!("{:?}", result.framework_metadata[0].value);
+        for expected in ["GET", "/items", "list_items", "String", "text/plain"] {
+            assert!(native_descriptor.contains(expected), "{native_descriptor}");
+            assert!(
+                browser_descriptor.contains(expected),
+                "{browser_descriptor}"
+            );
+        }
+    }
+
+    #[test]
     fn browser_diagnostics_include_generated_decorator_origins() {
         let source = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
             @Build class Widget {}\n\
@@ -1768,8 +1824,12 @@ mod tests {
                 response.failure,
                 Some(crate::contract::Failure {
                     kind: FailureKind::Capability,
+                    ref code,
+                    ref message,
                     ..
                 })
+                if code == "ZB006"
+                && message.contains("explicit host capability")
             ),
             "browser HTTP must remain fail-closed without a host capability: {response:?}"
         );

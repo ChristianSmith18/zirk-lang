@@ -1,0 +1,28 @@
+import { HTTPResponse } from std.http;
+
+class RouteDescriptor {
+    construct(
+        public method: String,
+        public path: String,
+        public handler: String,
+        public response_type: String,
+        public media_types: String
+    ) {}
+}
+
+fn dec Route() {
+    function(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "route",
+                    RouteDescriptor("GET", "/items", "list_items", "String", "text/plain")
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+@Route
+share fn list_items(): HTTPResponse { return HTTPResponse.from_text(200, "items"); }

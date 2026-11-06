@@ -1,0 +1,16 @@
+import { Inject, Route } from "./framework";
+import { CatalogController } from "./catalog-controller";
+import { HTTPResponse } from std.http;
+import { stdout } from std.io;
+
+fn trace_interceptor(controller: CatalogController): HTTPResponse {
+    stdout.println("interceptor-before");
+    mut response = controller.list();
+    stdout.println("interceptor-after");
+    return response;
+}
+
+@Route("/catalog")
+share fn list_catalog(@Inject controller: CatalogController): HTTPResponse {
+    return trace_interceptor(controller);
+}

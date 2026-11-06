@@ -94,6 +94,34 @@ pub struct ManifestSpans {
     pub requirements: BTreeMap<Capability, ManifestSpan>,
     pub source_roots: Vec<ManifestSpan>,
     pub build_targets: Vec<ManifestSpan>,
+    pub generators: BTreeMap<String, ManifestSpan>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GeneratorConfigValue {
+    String(String),
+    Integer(i64),
+    Boolean(bool),
+    Array(Vec<GeneratorConfigValue>),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct GeneratorResourceBudget {
+    pub max_steps: u64,
+    pub max_input_bytes: u64,
+    pub max_output_bytes: u64,
+    pub max_files: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GeneratorDeclaration {
+    pub id: String,
+    pub package: String,
+    pub version: String,
+    pub inputs: Vec<PathBuf>,
+    pub output_root: PathBuf,
+    pub budget: GeneratorResourceBudget,
+    pub config: BTreeMap<String, GeneratorConfigValue>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,6 +168,7 @@ pub struct ProjectManifest {
     pub dev_dependencies: BTreeMap<String, Dependency>,
     pub globals: BTreeMap<String, GlobalVariable>,
     pub requires: std::collections::BTreeSet<Capability>,
+    pub generators: BTreeMap<String, GeneratorDeclaration>,
     pub spans: ManifestSpans,
     /// Environment requirements declared by this application or package.
     /// Declarations describe requested authority only; they never grant it.
@@ -185,6 +214,170 @@ pub struct LockedPackage {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Lockfile {
     pub packages: BTreeMap<String, LockedPackage>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ValidatedGeneratorDeclaration {
+    pub declaration: GeneratorDeclaration,
+    pub locked_package: LockedPackage,
+    pub inputs: Vec<PathBuf>,
+    pub output_root: PathBuf,
+}
+
+/// Verifies generator identity against the lockfile and resolves every input
+/// and output beneath the project root before a caller reads input bytes.
+pub fn validate_generators(
+    manifest: &ProjectManifest,
+    lockfile: &Lockfile,
+    project_root: &Path,
+) -> Result<BTreeMap<String, ValidatedGeneratorDeclaration>, ProjectError> {
+    let root = project_root.canonicalize().map_err(|error| {
+        ProjectError(format!(
+            "could not resolve project root `{}`: {error}",
+            project_root.display()
+        ))
+    })?;
+    let mut validated = BTreeMap::new();
+    for (id, declaration) in &manifest.generators {
+        let locked_package = lockfile.packages.get(&declaration.package).ok_or_else(|| {
+            ProjectError(format!(
+                "generator `{id}` package `{}` is not present in the dependency lockfile",
+                declaration.package
+            ))
+        })?;
+        if locked_package.name != declaration.package
+            || locked_package.version != declaration.version
+        {
+            return Err(ProjectError(format!(
+                "generator `{id}` requires locked package {}@{}, but the lockfile selects {}@{}",
+                declaration.package,
+                declaration.version,
+                locked_package.name,
+                locked_package.version
+            )));
+        }
+        if !valid_lock_integrity(&locked_package.hash) || locked_package.locator.trim().is_empty() {
+            return Err(ProjectError(format!(
+                "generator `{id}` lock entry is missing artifact integrity or source identity"
+            )));
+        }
+        let mut inputs = Vec::with_capacity(declaration.inputs.len());
+        let mut input_bytes = 0u64;
+        for input in &declaration.inputs {
+            let requested = root.join(input);
+            let resolved = requested.canonicalize().map_err(|error| {
+                ProjectError(format!(
+                    "generator `{id}` input `{}` cannot be resolved: {error}",
+                    input.display()
+                ))
+            })?;
+            if !resolved.starts_with(&root) || !resolved.is_file() {
+                return Err(ProjectError(format!(
+                    "generator `{id}` input `{}` escapes the project or is not a file",
+                    input.display()
+                )));
+            }
+            let size = resolved
+                .metadata()
+                .map_err(|error| {
+                    ProjectError(format!("could not inspect generator input: {error}"))
+                })?
+                .len();
+            input_bytes = input_bytes
+                .checked_add(size)
+                .ok_or_else(|| ProjectError(format!("generator `{id}` input size overflowed")))?;
+            inputs.push(resolved);
+        }
+        if input_bytes > declaration.budget.max_input_bytes {
+            return Err(ProjectError(format!(
+                "generator `{id}` declared inputs total {input_bytes} bytes, above max_input_bytes {}",
+                declaration.budget.max_input_bytes
+            )));
+        }
+        let output_root = resolve_generator_output_root(&root, &declaration.output_root)?;
+        if output_root == root {
+            return Err(ProjectError(format!(
+                "generator `{id}` output root cannot be the project root"
+            )));
+        }
+        if output_root.exists() && !output_root.is_dir() {
+            return Err(ProjectError(format!(
+                "generator `{id}` output root is not a directory"
+            )));
+        }
+        if inputs
+            .iter()
+            .any(|input| input.starts_with(&output_root) || output_root.starts_with(input))
+        {
+            return Err(ProjectError(format!(
+                "generator `{id}` output overlaps one of its declared inputs"
+            )));
+        }
+        validated.insert(
+            id.clone(),
+            ValidatedGeneratorDeclaration {
+                declaration: declaration.clone(),
+                locked_package: locked_package.clone(),
+                inputs,
+                output_root,
+            },
+        );
+    }
+    let outputs = validated.iter().collect::<Vec<_>>();
+    for (index, (left_id, left)) in outputs.iter().enumerate() {
+        for (right_id, right) in outputs.iter().skip(index + 1) {
+            if left.output_root.starts_with(&right.output_root)
+                || right.output_root.starts_with(&left.output_root)
+            {
+                return Err(ProjectError(format!(
+                    "generator outputs `{left_id}` and `{right_id}` resolve to overlapping roots"
+                )));
+            }
+        }
+    }
+    Ok(validated)
+}
+
+fn resolve_generator_output_root(root: &Path, relative: &Path) -> Result<PathBuf, ProjectError> {
+    let requested = root.join(relative);
+    let mut ancestor = requested.as_path();
+    let mut suffix = Vec::new();
+    while std::fs::symlink_metadata(ancestor).is_err() {
+        let component = ancestor.file_name().ok_or_else(|| {
+            ProjectError(format!(
+                "generator output `{}` has no existing parent",
+                relative.display()
+            ))
+        })?;
+        suffix.push(component.to_os_string());
+        ancestor = ancestor.parent().ok_or_else(|| {
+            ProjectError(format!(
+                "generator output `{}` has no existing parent",
+                relative.display()
+            ))
+        })?;
+    }
+    let mut resolved = ancestor.canonicalize().map_err(|error| {
+        ProjectError(format!(
+            "could not resolve generator output parent: {error}"
+        ))
+    })?;
+    for component in suffix.iter().rev() {
+        resolved.push(component);
+    }
+    if !resolved.starts_with(root) {
+        return Err(ProjectError(format!(
+            "generator output `{}` escapes the project through a symbolic link",
+            relative.display()
+        )));
+    }
+    Ok(resolved)
+}
+
+fn valid_lock_integrity(value: &str) -> bool {
+    value.strip_prefix("sha256:").is_some_and(|digest| {
+        digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit())
+    })
 }
 
 /// Public, deterministic summary used by package inspection and later `.zpkg`
@@ -265,6 +458,43 @@ pub fn package_api_with_metadata(
                 &mut api.origins,
                 &declaration,
                 field.span,
+                sources,
+                decorator_origins,
+            );
+        }
+        for parameter in class
+            .constructors
+            .iter()
+            .flat_map(|constructor| &constructor.params)
+            .filter(|parameter| {
+                parameter
+                    .promoted
+                    .is_some_and(|promoted| promoted.visibility == zirk_ast::Visibility::Public)
+            })
+        {
+            let promoted = parameter.promoted.expect("filtered promoted parameter");
+            let declaration = format!(
+                "field {}.{}: {} [{} {}]",
+                class.name.name,
+                parameter.name.name,
+                package_type_name(&parameter.ty),
+                promoted.visibility.as_str(),
+                match promoted.mutability {
+                    zirk_ast::Mutability::Mutable => "mut",
+                    zirk_ast::Mutability::Immutable => "inmut",
+                    zirk_ast::Mutability::Strict => "inmut::strict",
+                },
+            );
+            add_package_documentation(
+                &mut api.documentation,
+                &declaration,
+                parameter.name.span,
+                sources,
+            );
+            append_package_origins(
+                &mut api.origins,
+                &declaration,
+                parameter.name.span,
                 sources,
                 decorator_origins,
             );
@@ -432,6 +662,30 @@ pub fn package_api(package: impl Into<String>, program: &Program) -> PackageApi 
                     zirk_ast::Mutability::Strict => "inmut::strict",
                 },
                 if field.is_static { " static" } else { "" },
+            ));
+        }
+        for parameter in class
+            .constructors
+            .iter()
+            .flat_map(|constructor| &constructor.params)
+            .filter(|parameter| {
+                parameter
+                    .promoted
+                    .is_some_and(|promoted| promoted.visibility == zirk_ast::Visibility::Public)
+            })
+        {
+            let promoted = parameter.promoted.expect("filtered promoted parameter");
+            declarations.push(format!(
+                "field {}.{}: {} [{} {}]",
+                class.name.name,
+                parameter.name.name,
+                package_type_name(&parameter.ty),
+                promoted.visibility.as_str(),
+                match promoted.mutability {
+                    zirk_ast::Mutability::Mutable => "mut",
+                    zirk_ast::Mutability::Immutable => "inmut",
+                    zirk_ast::Mutability::Strict => "inmut::strict",
+                },
             ));
         }
         for method in class
@@ -855,6 +1109,7 @@ pub fn parse_legacy_manifest(text: &str) -> Result<ProjectManifest, ProjectError
         dev_dependencies: BTreeMap::new(),
         globals: BTreeMap::new(),
         requires,
+        generators: BTreeMap::new(),
         spans: ManifestSpans::default(),
         environment_permissions,
         network_permissions,
@@ -1561,13 +1816,16 @@ pub fn resolve_package_roots_with_dev(
 ) -> Result<BTreeMap<String, PathBuf>, ProjectError> {
     fn visit(
         root: &Path,
+        consumer_root: &Path,
         manifest: &ProjectManifest,
         lock: &Lockfile,
         roots: &mut BTreeMap<String, PathBuf>,
         visited: &mut BTreeSet<PathBuf>,
         include_root_dev_dependencies: bool,
     ) -> Result<(), ProjectError> {
-        validate_lockfile_with_dev(root, manifest, Some(lock), include_root_dev_dependencies)?;
+        if root == consumer_root {
+            validate_lockfile_with_dev(root, manifest, Some(lock), include_root_dev_dependencies)?;
+        }
         let mut dependencies: Vec<_> = manifest.dependencies.values().collect();
         if include_root_dev_dependencies {
             dependencies.extend(manifest.dev_dependencies.values());
@@ -1579,14 +1837,36 @@ pub fn resolve_package_roots_with_dev(
                     dependency.name
                 ))
             })?;
-            let package_root =
-                resolved_dependency_root(root, dependency, entry).ok_or_else(|| {
+            let resolution_root = match dependency.source {
+                DependencySource::Local(ref path) | DependencySource::Vendored(ref path)
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "zpkg") =>
+                {
+                    consumer_root
+                }
+                _ => root,
+            };
+            let package_root = resolved_dependency_root(resolution_root, dependency, entry)
+                .ok_or_else(|| {
                     ProjectError(format!(
                         "dependency `{}` has no materialized package identity",
                         dependency.name
                     ))
                 })?;
             let canonical_root = match &dependency.source {
+                DependencySource::Local(path) | DependencySource::Vendored(path)
+                    if path
+                        .extension()
+                        .is_some_and(|extension| extension == "zpkg") =>
+                {
+                    package_root.canonicalize().map_err(|error| {
+                        ProjectError(format!(
+                            "could not resolve materialized artifact dependency `{}`: {error}",
+                            package_root.display()
+                        ))
+                    })?
+                }
                 DependencySource::Local(path) | DependencySource::Vendored(path) => {
                     canonical_child_without_symlinks(
                         root,
@@ -1612,6 +1892,7 @@ pub fn resolve_package_roots_with_dev(
             if visited.insert(canonical_root.clone()) {
                 visit(
                     &canonical_root,
+                    consumer_root,
                     &package_manifest,
                     lock,
                     roots,
@@ -1625,6 +1906,7 @@ pub fn resolve_package_roots_with_dev(
 
     let mut roots = BTreeMap::new();
     visit(
+        root,
         root,
         manifest,
         lock,
@@ -1651,7 +1933,21 @@ pub fn resolved_dependency_root(
 ) -> Option<PathBuf> {
     match dependency.source {
         DependencySource::Local(ref path) | DependencySource::Vendored(ref path) => {
-            Some(root.join(path))
+            if path
+                .extension()
+                .is_some_and(|extension| extension == "zpkg")
+            {
+                let identity = lock.hash.strip_prefix("sha256:")?;
+                Some(
+                    root.join(".zirk")
+                        .join("packages")
+                        .join(&dependency.name)
+                        .join(&lock.version)
+                        .join(identity),
+                )
+            } else {
+                Some(root.join(path))
+            }
         }
         DependencySource::Registry(_) | DependencySource::Git(_) => {
             let identity = lock
@@ -1765,6 +2061,75 @@ pub fn validate_lockfile_with_dev(
         }
 
         if let Some(package_root) = resolved_dependency_root(root, dependency, entry) {
+            if let DependencySource::Local(path) | DependencySource::Vendored(path) =
+                &dependency.source
+                && path
+                    .extension()
+                    .is_some_and(|extension| extension == "zpkg")
+            {
+                let artifact_path = canonical_child_without_symlinks(
+                    root,
+                    path,
+                    &format!("dependency `{}` artifact", dependency.name),
+                )?;
+                let artifact = crate::zpkg::read(&artifact_path)?;
+                crate::zpkg::verify_payload(&artifact)?;
+                if artifact.index.package != dependency.name {
+                    return Err(ProjectError(format!(
+                        "dependency `{}` resolves to artifact package `{}`",
+                        dependency.name, artifact.index.package
+                    )));
+                }
+                if artifact.index.version != entry.version
+                    || !version_matches(&dependency.constraint, &entry.version)?
+                {
+                    return Err(ProjectError(format!(
+                        "artifact version `{}` for dependency `{}` does not match lock version `{}` or constraint `{}`",
+                        artifact.index.version,
+                        dependency.name,
+                        entry.version,
+                        dependency.constraint
+                    )));
+                }
+                if entry.hash != artifact.integrity {
+                    return Err(ProjectError(format!(
+                        "artifact for dependency `{}` does not match the integrity hash in `zirk.lock`",
+                        dependency.name
+                    )));
+                }
+                let manifest_bytes = artifact
+                    .entries
+                    .get("manifest.zkinit")
+                    .ok_or_else(|| ProjectError("`.zpkg` is missing its manifest".into()))?;
+                let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|error| {
+                    ProjectError(format!("`.zpkg` manifest is not UTF-8: {error}"))
+                })?;
+                let package_manifest = parse_manifest(manifest_text)?;
+                if entry.package_root != package_manifest.entry.to_string_lossy() {
+                    return Err(ProjectError(format!(
+                        "lock entry `{}` points at `{}` but the artifact entry is `{}`",
+                        dependency.name,
+                        entry.package_root,
+                        package_manifest.entry.display()
+                    )));
+                }
+                if let Some(expected_integrity) = &dependency.integrity
+                    && expected_integrity != &artifact.integrity
+                {
+                    return Err(ProjectError(format!(
+                        "artifact for dependency `{}` differs from the manifest integrity value",
+                        dependency.name
+                    )));
+                }
+                let materialized_root = package_root.canonicalize().map_err(|error| {
+                    ProjectError(format!(
+                        "could not resolve materialized artifact `{}`: {error}; run `zirk install`",
+                        package_root.display()
+                    ))
+                })?;
+                crate::zpkg::verify_materialized_api_package(&artifact, &materialized_root)?;
+                continue;
+            }
             let canonical_root = match &dependency.source {
                 DependencySource::Local(path) | DependencySource::Vendored(path) => {
                     canonical_child_without_symlinks(
@@ -1967,6 +2332,17 @@ dependencies {
     acme.shared: { from: "path:../shared"; }
     acme.crypto: { from: "git+https://code.example/acme/crypto"; rev: "v1.4.2"; }
     acme.private: { from: "registry:company"; version: "^3.0"; }
+    acme.generator: { from: "registry:company"; version: "=1.2.3"; }
+}
+generators {
+    html: {
+        package: "acme.generator";
+        version: "1.2.3";
+        inputs: ["templates/home.html", "schemas/view.zrk"];
+        output: "generated/html";
+        budget: { max_steps: 10000; max_input_bytes: 100000; max_output_bytes: 500000; max_files: 32; };
+        config: { title: "Welcome"; minify: true; port: 8080; labels: ["home", "public"]; }
+    }
 }
 dev_dependencies { acme.testkit: "^0.8"; }
 globals {
@@ -1997,6 +2373,14 @@ requires { filesystem.read; network.listen; }
             Some("v1.4.2")
         );
         assert!(manifest.dev_dependencies.contains_key("acme.testkit"));
+        assert_eq!(manifest.generators["html"].package, "acme.generator");
+        assert_eq!(manifest.generators["html"].version, "1.2.3");
+        assert_eq!(manifest.generators["html"].inputs.len(), 2);
+        assert_eq!(manifest.generators["html"].budget.max_files, 32);
+        assert_eq!(
+            manifest.generators["html"].config["minify"],
+            GeneratorConfigValue::Boolean(true)
+        );
         assert_eq!(manifest.globals["settings"].type_name, "Settings");
         assert!(manifest.globals["settings"].readonly);
         assert_eq!(
@@ -2014,6 +2398,7 @@ requires { filesystem.read; network.listen; }
                 .contains_key("dependencies.acme.crypto.rev")
         );
         assert!(manifest.spans.globals.contains_key("settings"));
+        assert!(manifest.spans.generators.contains_key("html"));
         assert!(manifest.spans.fields.contains_key("globals.settings.from"));
         assert!(
             manifest
@@ -2044,6 +2429,176 @@ requires { network.listen; filesystem.read; }
         assert_eq!(reparsed.dependencies, manifest.dependencies);
         assert_eq!(reparsed.requires, manifest.requires);
         assert_eq!(format_manifest(&reparsed), formatted);
+    }
+
+    #[test]
+    fn generator_manifest_is_typed_locked_and_formatting_is_idempotent() {
+        let manifest = parse_manifest(
+            r#"project { name: "app"; version: "0.1.0"; type: application; }
+dependencies { acme.gen: "=1.0.0"; }
+generators {
+    assets: {
+        package: "acme.gen";
+        version: "1.0.0";
+        inputs: ["templates/page.html"];
+        output: "generated/assets";
+        budget: { max_steps: 100; max_input_bytes: 1000; max_output_bytes: 2000; max_files: 4; };
+        config: { enabled: true; title: "Demo"; retries: 3; tags: ["a", "b"]; }
+    }
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(manifest.generators["assets"].budget.max_steps, 100);
+        assert_eq!(
+            manifest.generators["assets"].output_root,
+            PathBuf::from("generated/assets")
+        );
+        let formatted = format_manifest(&manifest);
+        let reparsed = parse_manifest(&formatted).unwrap();
+        assert_eq!(reparsed.generators, manifest.generators);
+        assert_eq!(format_manifest(&reparsed), formatted);
+    }
+
+    #[test]
+    fn generator_manifest_rejects_unlocked_versions_unsafe_paths_and_overlapping_outputs() {
+        let missing_dependency = r#"project { name: "app"; version: "0.1.0"; type: application; }
+generators { assets: { package: "acme.gen"; version: "1.0.0"; inputs: ["templates/a.html"]; output: "generated/a"; budget: { max_steps: 1; max_input_bytes: 1; max_output_bytes: 1; max_files: 1; }; } }
+"#;
+        assert!(
+            parse_manifest(missing_dependency)
+                .unwrap_err()
+                .to_string()
+                .contains("declared locked dependency")
+        );
+
+        let invalid_path = r#"project { name: "app"; version: "0.1.0"; type: application; }
+dependencies { acme.gen: "=1.0.0"; }
+generators { assets: { package: "acme.gen"; version: "1.0.0"; inputs: ["../secret.txt"]; output: "generated/a"; budget: { max_steps: 1; max_input_bytes: 1; max_output_bytes: 1; max_files: 1; }; } }
+"#;
+        assert!(
+            parse_manifest(invalid_path)
+                .unwrap_err()
+                .to_string()
+                .contains("project-relative path")
+        );
+
+        let overlapping = r#"project { name: "app"; version: "0.1.0"; type: application; }
+dependencies { acme.gen: "=1.0.0"; }
+generators {
+    first: { package: "acme.gen"; version: "1.0.0"; inputs: ["a.in"]; output: "generated"; budget: { max_steps: 1; max_input_bytes: 1; max_output_bytes: 1; max_files: 1; }; }
+    second: { package: "acme.gen"; version: "1.0.0"; inputs: ["b.in"]; output: "generated/child"; budget: { max_steps: 1; max_input_bytes: 1; max_output_bytes: 1; max_files: 1; }; }
+}
+"#;
+        assert!(
+            parse_manifest(overlapping)
+                .unwrap_err()
+                .to_string()
+                .contains("outputs `generated` and `generated/child` overlap")
+        );
+    }
+
+    #[test]
+    fn generator_validation_checks_exact_lock_identity_and_resolves_paths_inside_project() {
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let root = std::env::temp_dir().join(format!("zirk-generator-validation-{unique}"));
+        std::fs::create_dir_all(root.join("templates")).unwrap();
+        std::fs::write(root.join("templates/page.html"), "<main/>").unwrap();
+        let manifest = parse_manifest(
+            r#"project { name: "app"; version: "0.1.0"; type: application; }
+dependencies { acme.gen: "=1.0.0"; }
+generators { assets: { package: "acme.gen"; version: "1.0.0"; inputs: ["templates/page.html"]; output: "generated/assets"; budget: { max_steps: 100; max_input_bytes: 100; max_output_bytes: 1000; max_files: 4; }; } }
+"#,
+        )
+        .unwrap();
+        let locked = LockedPackage {
+            name: "acme.gen".into(),
+            version: "1.0.0".into(),
+            source: "registry".into(),
+            locator: "registry:company/acme.gen".into(),
+            revision: None,
+            hash: format!("sha256:{}", "a".repeat(64)),
+            package_root: "packages/acme.gen".into(),
+        };
+        let lockfile = Lockfile {
+            packages: [("acme.gen".into(), locked.clone())].into(),
+        };
+        let validated = validate_generators(&manifest, &lockfile, &root).unwrap();
+        assert_eq!(validated["assets"].locked_package, locked);
+        assert_eq!(validated["assets"].inputs.len(), 1);
+        assert!(
+            validated["assets"]
+                .output_root
+                .starts_with(root.canonicalize().unwrap())
+        );
+
+        let mut wrong_lock = lockfile.clone();
+        wrong_lock.packages.get_mut("acme.gen").unwrap().version = "1.1.0".into();
+        assert!(
+            validate_generators(&manifest, &wrong_lock, &root)
+                .unwrap_err()
+                .to_string()
+                .contains("lockfile selects acme.gen@1.1.0")
+        );
+
+        let mut over_budget = manifest.clone();
+        over_budget
+            .generators
+            .get_mut("assets")
+            .unwrap()
+            .budget
+            .max_input_bytes = 4;
+        assert!(
+            validate_generators(&over_budget, &lockfile, &root)
+                .unwrap_err()
+                .to_string()
+                .contains("above max_input_bytes")
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::symlink;
+            let outside = root
+                .parent()
+                .unwrap()
+                .join(format!("zirk-generator-outside-{unique}"));
+            std::fs::write(&outside, "private").unwrap();
+            symlink(&outside, root.join("templates/escape.html")).unwrap();
+            let mut escaped = manifest.clone();
+            escaped.generators.get_mut("assets").unwrap().inputs =
+                vec![PathBuf::from("templates/escape.html")];
+            assert!(
+                validate_generators(&escaped, &lockfile, &root)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("escapes the project")
+            );
+            std::fs::remove_file(outside).unwrap();
+
+            let outside_dir = root
+                .parent()
+                .unwrap()
+                .join(format!("zirk-generator-output-outside-{unique}"));
+            std::fs::create_dir_all(&outside_dir).unwrap();
+            symlink(&outside_dir, root.join("generated")).unwrap();
+            let mut escaped_output = manifest.clone();
+            escaped_output
+                .generators
+                .get_mut("assets")
+                .unwrap()
+                .output_root = PathBuf::from("generated/subdir");
+            assert!(
+                validate_generators(&escaped_output, &lockfile, &root)
+                    .unwrap_err()
+                    .to_string()
+                    .contains("escapes the project through a symbolic link")
+            );
+            std::fs::remove_dir_all(outside_dir).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

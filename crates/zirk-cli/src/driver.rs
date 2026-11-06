@@ -6,6 +6,7 @@
 //!
 //! This module is only compiled when the `backend` feature is enabled.
 
+use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 #[cfg(unix)]
@@ -83,7 +84,44 @@ fn compile_internal(
         return Compilation::failed(sink);
     };
 
-    let ir = zirk_ir::lower(&program, &checked);
+    let mut ir = zirk_ir::lower(&program, &checked);
+    let mut portable_packages = match load_portable_package_links(&module_roots) {
+        Ok(packages) => packages,
+        Err(error) => {
+            sink.emit(
+                Diagnostic::error(
+                    codes::PACKAGE_RESOLUTION,
+                    "could not load a dependency's portable package IR",
+                )
+                .with_cause(error)
+                .with_help("reinstall the package artifact or rebuild it with this compiler"),
+            );
+            return Compilation::failed(sink);
+        }
+    };
+    if let Err(error) = wire_portable_package_dependencies(&mut portable_packages) {
+        sink.emit(
+            Diagnostic::error(
+                codes::PACKAGE_RESOLUTION,
+                "could not validate a portable package dependency",
+            )
+            .with_cause(error)
+            .with_help("install the exact dependency artifact used to build the package"),
+        );
+        return Compilation::failed(sink);
+    }
+    let package_refs = portable_packages.iter().collect::<Vec<_>>();
+    if let Err(error) = wire_portable_package_imports(&mut ir, &package_refs) {
+        sink.emit(
+            Diagnostic::error(
+                codes::PACKAGE_RESOLUTION,
+                "could not link the imported package API to its portable IR",
+            )
+            .with_cause(error)
+            .with_help("rebuild the package artifact and its client with the same Zirk compiler"),
+        );
+        return Compilation::failed(sink);
+    }
 
     if let Some((_, size_bytes, span)) = ir.oversized_union_payloads().into_iter().next() {
         sink.emit(
@@ -166,15 +204,37 @@ fn compile_internal(
         return Compilation::failed(sink);
     }
 
-    if let Err(diagnostic) = link(&object, &executable, debug_info) {
-        sink.emit(*diagnostic);
-        return Compilation::failed(sink);
-    }
-    if debug_info {
-        if let Err(diagnostic) = write_native_debug_symbols(&executable) {
+    let mut link_objects = vec![object.clone()];
+    for package in &portable_packages {
+        let package_object = output_dir.join(format!(
+            "package-{}{}",
+            package.object_stem,
+            object_extension()
+        ));
+        let emission = if optimization == CodegenOptimizationLevel::None {
+            compile_to_object(&package.module, &package.object_stem, &package_object)
+        } else {
+            compile_to_object_with_optimization(
+                &package.module,
+                &package.object_stem,
+                &package_object,
+                optimization,
+            )
+        };
+        if let Err(diagnostic) = emission {
             sink.emit(*diagnostic);
             return Compilation::failed(sink);
         }
+        link_objects.push(package_object);
+    }
+
+    if let Err(diagnostic) = link(&link_objects, &executable, debug_info) {
+        sink.emit(*diagnostic);
+        return Compilation::failed(sink);
+    }
+    if debug_info && let Err(diagnostic) = write_native_debug_symbols(&executable) {
+        sink.emit(*diagnostic);
+        return Compilation::failed(sink);
     }
 
     if let Some(project) = project.as_ref()
@@ -556,7 +616,7 @@ fn write_compiled_package_union_metadata(
 
 /// Links the object with the Zirk runtime.
 fn link(
-    object: &Path,
+    objects: &[PathBuf],
     executable: &Path,
     preserve_debug_info: bool,
 ) -> Result<(), Box<Diagnostic>> {
@@ -564,7 +624,7 @@ fn link(
     let driver = link_driver();
 
     let output = Command::new(&driver)
-        .arg(object)
+        .args(objects)
         .arg(&runtime)
         .args(system_libraries())
         .arg(dead_strip_flag())
@@ -603,6 +663,287 @@ fn link(
             .boxed());
     }
 
+    Ok(())
+}
+
+pub(crate) struct PortablePackageLink {
+    pub(crate) package: String,
+    pub(crate) version: String,
+    pub(crate) api_fingerprint: String,
+    pub(crate) module: zirk_ir::Module,
+    pub(crate) object_stem: String,
+    pub(crate) exports: BTreeMap<String, String>,
+    pub(crate) export_records: Vec<crate::zpkg::PortableIrExport>,
+    pub(crate) generic_prefixes: Vec<String>,
+    dependencies: Vec<crate::zpkg::PortableIrDependency>,
+}
+
+pub(crate) fn load_portable_package_links(
+    module_roots: &crate::modules::ModuleRoots,
+) -> Result<Vec<PortablePackageLink>, String> {
+    let mut packages = module_roots.packages.iter().collect::<Vec<_>>();
+    packages.sort_by(|left, right| left.0.cmp(right.0));
+    let mut links = Vec::new();
+    for (package_name, package_source_root) in packages {
+        let Some(package_root) = package_manifest_root(package_source_root) else {
+            continue;
+        };
+        let sidecar = package_root.join(".zirk/portable.ir.json");
+        let ir_bytes = match std::fs::read(&sidecar) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(format!(
+                    "could not read portable IR for `{package_name}` at `{}`: {error}",
+                    sidecar.display()
+                ));
+            }
+        };
+        if ir_bytes.len() > 64 * 1024 * 1024 {
+            return Err(format!(
+                "portable IR for `{package_name}` exceeds the 64 MiB limit"
+            ));
+        }
+        let api_path = package_root.join(".zirk/public.api.json");
+        let api_bytes = std::fs::read(&api_path).map_err(|error| {
+            format!(
+                "could not read portable API for `{package_name}` at `{}`: {error}",
+                api_path.display()
+            )
+        })?;
+        if api_bytes.len() > 64 * 1024 * 1024 {
+            return Err(format!(
+                "portable API for `{package_name}` exceeds the 64 MiB limit"
+            ));
+        }
+        let envelope: crate::zpkg::PortableIrEnvelope = serde_json::from_slice(&ir_bytes)
+            .map_err(|error| format!("portable IR for `{package_name}` is invalid: {error}"))?;
+        let api: crate::zpkg::PortableApi = serde_json::from_slice(&api_bytes)
+            .map_err(|error| format!("portable API for `{package_name}` is invalid: {error}"))?;
+        let manifest = crate::project::read_manifest(&package_root.join(".zkinit"))
+            .map_err(|error| format!("manifest for `{package_name}` is invalid: {error}"))?;
+        if envelope.schema_version != 1
+            || api.schema_version != 1
+            || envelope.package != *package_name
+            || api.package != *package_name
+            || envelope.version != api.version
+            || manifest.name != *package_name
+            || envelope.version != manifest.version
+        {
+            return Err(format!(
+                "portable API/IR identity or schema does not match `{package_name}`"
+            ));
+        }
+        crate::zpkg::validate_portable_ir_dependencies(&envelope.package, &envelope.dependencies)
+            .map_err(|error| {
+            format!("portable dependencies for `{package_name}` are invalid: {error}")
+        })?;
+        let mut module = envelope.module;
+        module
+            .functions
+            .retain(|function| function.name != "$zirk.entry");
+        zirk_ir::verify(&module).map_err(|errors| {
+            format!(
+                "portable IR for `{package_name}` failed verification: {}",
+                errors
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join("; ")
+            )
+        })?;
+        crate::zpkg::validate_portable_ir_exports(&module, &envelope.exports)
+            .map_err(|error| error.0)?;
+        if crate::zpkg::build_portable_ir_exports(&api, &module).map_err(|error| error.0)?
+            != envelope.exports
+        {
+            return Err(format!(
+                "portable IR exports for `{package_name}` differ from the typed public API"
+            ));
+        }
+        let exports = envelope
+            .exports
+            .iter()
+            .map(|export| {
+                (
+                    export.api_symbol.clone(),
+                    format!("zk_{}", export.ir_symbol),
+                )
+            })
+            .collect();
+        let mut hasher = sha2::Sha256::new();
+        use sha2::Digest;
+        hasher.update(package_name.as_bytes());
+        let digest = hasher.finalize();
+        let object_stem = format!(
+            "zpkg-{}",
+            digest[..8]
+                .iter()
+                .map(|byte| format!("{byte:02x}"))
+                .collect::<String>()
+        );
+        links.push(PortablePackageLink {
+            package: package_name.clone(),
+            version: envelope.version,
+            api_fingerprint: api.fingerprint.clone(),
+            module,
+            object_stem,
+            exports,
+            export_records: envelope.exports,
+            generic_prefixes: portable_api_generic_prefixes(&api),
+            dependencies: envelope.dependencies,
+        });
+    }
+    Ok(links)
+}
+
+fn portable_api_generic_prefixes(api: &crate::zpkg::PortableApi) -> Vec<String> {
+    let mut prefixes = Vec::new();
+    for declaration in &api.declarations {
+        if declaration.kind == "function" && !declaration.type_parameters.is_empty() {
+            prefixes.push(format!("{}$generic$", declaration.name));
+        }
+        if matches!(declaration.kind.as_str(), "class" | "abstract class") {
+            for member in &declaration.members {
+                if member.kind != "method" || member.type_parameters.is_empty() {
+                    continue;
+                }
+                let method = if member.is_static {
+                    format!("{}$static${}", declaration.name, member.name)
+                } else {
+                    format!("{}${}", declaration.name, member.name)
+                };
+                prefixes.push(format!("{method}$generic$"));
+            }
+        }
+    }
+    prefixes.sort();
+    prefixes.dedup();
+    prefixes
+}
+
+pub(crate) fn wire_portable_package_imports(
+    module: &mut zirk_ir::Module,
+    packages: &[&PortablePackageLink],
+) -> Result<(), String> {
+    let mut rewrite = BTreeMap::new();
+    for package in packages {
+        for (source_symbol, link_symbol) in &package.exports {
+            if let Some(previous) = rewrite.insert(source_symbol.clone(), link_symbol.clone())
+                && previous != *link_symbol
+            {
+                return Err(format!(
+                    "public symbol `{source_symbol}` resolves to multiple portable packages"
+                ));
+            }
+        }
+        let portable_functions = package
+            .module
+            .functions
+            .iter()
+            .map(|function| function.name.as_str())
+            .collect::<std::collections::BTreeSet<_>>();
+        for function in &module.functions {
+            let Some(_prefix) = package
+                .generic_prefixes
+                .iter()
+                .find(|prefix| function.name.starts_with(prefix.as_str()))
+            else {
+                continue;
+            };
+            let portable_name =
+                crate::zpkg::portable_ir_function_name(&package.package, &function.name);
+            if !portable_functions.contains(portable_name.as_str()) {
+                // An unused generic body is carried as a source-free template
+                // and specialized from the client's checked type arguments.
+                // Reuse a package specialization only when this exact one was
+                // already emitted by the package compiler.
+                continue;
+            }
+            rewrite.insert(function.name.clone(), format!("zk_{portable_name}"));
+        }
+    }
+    if rewrite.is_empty() {
+        return Ok(());
+    }
+
+    let mut externs = Vec::new();
+    let mut linked_functions = std::collections::BTreeSet::new();
+    for function in &module.functions {
+        let Some(link_symbol) = rewrite.get(&function.name) else {
+            continue;
+        };
+        let parameters = function
+            .params
+            .iter()
+            .map(|slot| {
+                function.slot(*slot).map(|slot| slot.ty).ok_or_else(|| {
+                    format!(
+                        "portable API function `{}` has an invalid parameter slot",
+                        function.name
+                    )
+                })
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        externs.push(zirk_ir::ExternFn {
+            name: link_symbol.clone(),
+            params: parameters,
+            return_type: function.return_type,
+        });
+        linked_functions.insert(function.name.clone());
+    }
+    if linked_functions.is_empty() {
+        return Ok(());
+    }
+    module
+        .functions
+        .retain(|function| !linked_functions.contains(&function.name));
+    let mut value = serde_json::to_value(&*module)
+        .map_err(|error| format!("could not rewrite portable package imports: {error}"))?;
+    crate::zpkg::rewrite_ir_symbol_values(&mut value, &rewrite);
+    *module = serde_json::from_value(value)
+        .map_err(|error| format!("could not decode rewritten package imports: {error}"))?;
+    module.externs.extend(externs);
+    Ok(())
+}
+
+fn wire_portable_package_dependencies(packages: &mut [PortablePackageLink]) -> Result<(), String> {
+    for index in 0..packages.len() {
+        let (before, current_and_after) = packages.split_at_mut(index);
+        let (current, after) = current_and_after
+            .split_first_mut()
+            .expect("package index is in bounds");
+        let candidates = before.iter().chain(after.iter()).collect::<Vec<_>>();
+        let mut dependencies = Vec::with_capacity(current.dependencies.len());
+        for expected in &current.dependencies {
+            let actual = candidates
+                .iter()
+                .find(|candidate| candidate.package == expected.package)
+                .copied()
+                .ok_or_else(|| {
+                    format!(
+                        "package `{}` requires portable dependency `{}` version `{}`",
+                        current.package, expected.package, expected.version
+                    )
+                })?;
+            if actual.version != expected.version
+                || actual.api_fingerprint != expected.api_fingerprint
+                || actual.export_records != expected.exports
+            {
+                return Err(format!(
+                    "package `{}` was built against a different API/ABI for dependency `{}`; expected {} ({})",
+                    current.package, expected.package, expected.version, expected.api_fingerprint
+                ));
+            }
+            dependencies.push(actual);
+        }
+        wire_portable_package_imports(&mut current.module, &dependencies).map_err(|error| {
+            format!(
+                "could not link package `{}` to its portable dependencies: {error}",
+                current.package
+            )
+        })?;
+    }
     Ok(())
 }
 

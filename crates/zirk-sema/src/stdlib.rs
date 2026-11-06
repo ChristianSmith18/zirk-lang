@@ -412,6 +412,7 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "text_native" => Some("std.http.response_text"),
         "header_values_native" => Some("std.http.response_header_values"),
         "request_header_values_native" => Some("std.http.request_header_values"),
+        "decode_body_text_native" => Some("std.http.response_text"),
         "route_match_native" => Some("std.http.route_match"),
         "decode_fields_intrinsic" => Some("std.http.form_parse"),
         "multipart_parse_intrinsic" => Some("std.http.multipart_parse"),

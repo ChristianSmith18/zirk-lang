@@ -12,10 +12,17 @@ Decorators inspect declarations and generate or wrap validated syntax during com
 > values; Int32 parameters can require a minimum. Explicit generated
 > applications run in bounded later rounds, and project builds cache validated
 > expansion events. Diagnostics carry origins through CLI, LSP, and browser
-> responses. Native/browser output, diagnostic, and generated public-symbol
-> parity is covered for all five targets and supported wrapper forms. Generic
-> and variadic `Around`, repeatable runtime wrappers, and complete `.zpkg`
-> package provenance remain incomplete.
+> responses. `Around` retains generic constraints/defaults and forwards
+> variadic arguments with explicit spread. Repeatable wrappers bind supported
+> typed scalar values into one runtime layer per application.
+> forwarding `Around` layers that call `next` once with the complete signature
+> are inlined to direct expression calls, removing callable captures from
+> each invocation; dynamic bodies retain the general callable path. Native/browser
+> output, diagnostic, and generated public-symbol parity is covered for all
+> five targets and supported wrapper forms. Local `.zpkg` v1 creation,
+> verification, artifact-backed imports, and package-to-package linking with
+> API/ABI identity checks include typed API and provenance;
+> remote registries and signed publication remain unavailable.
 
 ```zirk
 @Authorized(Role.Admin)

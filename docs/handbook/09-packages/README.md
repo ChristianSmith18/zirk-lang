@@ -6,9 +6,11 @@ integrity metadata. Applications and packages declare capability needs in the
 same `requires` block; signed user consent remains outside the package and
 lockfile and applies to exact resources at runtime.
 
-Local/vendored graph traversal, logical imports, and lock metadata validation
-are implemented. Registry/Git acquisition, verified remote archives, and
-publication remain partial; check the
+Local/vendored graph traversal, logical imports, lock metadata validation,
+local `.zpkg` v1 create/verify/import, and package-to-package linking with API
+and ABI identity checks are implemented. Applications declare the local
+artifact dependencies required by their portable packages. Registry/Git
+acquisition, signing, and publication remain partial; check the
 [feature status catalog](../../init/ZIRK_FEATURE_STATUS.md) before relying on
 the broader package lifecycle contract.
 

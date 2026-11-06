@@ -1918,6 +1918,7 @@ fn background_start_emits_runtime_call_with_branch_thunk_capture_and_u32_status(
         captures: vec![zirk_ir::IrType::Int(zirk_ir::IntWidth::I32)],
         params: Vec::new(),
         returns: zirk_ir::IrType::Void,
+        variadic: None,
     });
     module.functions.push(zirk_ir::Function {
         name: "background_branch".into(),
@@ -2613,6 +2614,7 @@ fn thread_run_emits_managed_callback_adapter_and_rooted_output_abi() {
             captures: vec![IrType::String],
             params: vec![],
             returns: IrType::String,
+            variadic: None,
         }],
         objects: vec![ObjectLayout {
             name: "Throwable".into(),
@@ -2851,6 +2853,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
             captures: vec![IrType::Value(0)],
             params: vec![view_ty],
             returns: payload,
+            variadic: None,
         }],
         values: vec![
             ValueLayout {
@@ -3087,6 +3090,7 @@ fn borrowed_value_field_projection_emits_typed_gep_access() {
             captures: vec![],
             params: vec![view],
             returns: IrType::Void,
+            variadic: None,
         }],
         values: vec![ValueLayout {
             name: "Payload".into(),

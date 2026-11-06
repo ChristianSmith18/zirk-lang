@@ -1403,6 +1403,15 @@ share class HTTPRequest {
     target(): String { return this.target_value; }
     body(): Array<Byte> { return this.body_value; }
 
+    // Strictly decodes a bounded request body as UTF-8 for typed JSON and
+    // text bindings. Invalid byte sequences remain a typed client error.
+    text_body(): Result<String, HTTPError> {
+        if this.body_value.length > 1048576 {
+            return Error(HTTPError.BodyTooLarge);
+        }
+        return HTTPRequest.decode_body_text_native(this.body_value);
+    }
+
     // The server routes on the origin-form path and keeps the query separate.
     path(): String { return this.target_value.split("?")[0]; }
 
@@ -1421,6 +1430,10 @@ share class HTTPRequest {
         name: String,
     ): Result<List<String>, HTTPError> {
         return Error(HTTPError.Protocol);
+    }
+
+    private static decode_body_text_native(bytes: Array<Byte>): Result<String, HTTPError> {
+        return Error(HTTPError.InvalidText);
     }
 }
 
@@ -2883,17 +2896,20 @@ share class HTTPRouteHandler {
     private inmut pattern_value: String;
     private inmut specificity_value: Int32;
     private inmut callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse;
+    private inmut lifecycle_close: Fn() => Void;
 
     private construct(
         method: String,
         pattern: String,
         specificity: Int32,
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
+        lifecycle_close: Fn() => Void,
     ) {
         this.method_value = method;
         this.pattern_value = pattern;
         this.specificity_value = specificity;
         this.callback = callback;
+        this.lifecycle_close = lifecycle_close;
     }
 
     method_name(): String { return this.method_value; }
@@ -2909,13 +2925,38 @@ share class HTTPRouteHandler {
         return handler(request, HTTPRouteParameters.create(values));
     }
 
+    close_lifecycle(): Void {
+        mut callback: Fn() => Void = this.lifecycle_close;
+        callback();
+    }
+
+    with_specificity(specificity: Int32): HTTPRouteHandler {
+        return HTTPRouteHandler(
+            this.method_value,
+            this.pattern_value,
+            specificity,
+            this.callback,
+            this.lifecycle_close,
+        );
+    }
+
     static create(
         method: String,
         pattern: String,
         specificity: Int32,
         callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
     ): HTTPRouteHandler {
-        return HTTPRouteHandler(method, pattern, specificity, callback);
+        return HTTPRouteHandler(method, pattern, specificity, callback, (): Void => {});
+    }
+
+    static create_with_lifecycle(
+        method: String,
+        pattern: String,
+        specificity: Int32,
+        callback: Fn(HTTPRequest, HTTPRouteParameters) => HTTPResponse,
+        lifecycle_close: Fn() => Void,
+    ): HTTPRouteHandler {
+        return HTTPRouteHandler(method, pattern, specificity, callback, lifecycle_close);
     }
 }
 
@@ -3019,6 +3060,93 @@ share class HTTPRouter {
         return HTTPRouter.route_ok();
     }
 
+    // Adds a compiler-generated static route table through the same checked
+    // registry used by hand-written routes. The complete batch is validated
+    // before mutation, so a collision cannot leave a partially installed
+    // generated table. Call this before passing the router to HTTPServer.
+    register_route_table(handlers: List<HTTPRouteHandler>): Result<Void, HTTPRouteError> {
+        if this.routes.length + handlers.length > 1024 {
+            return HTTPRouter.route_limit_error();
+        }
+        mut staged_patterns: List<String> = List();
+        mut staged_methods: List<String> = List();
+        mut index: UInt64 = 0;
+        while index < handlers.length {
+            mut candidate: HTTPRouteHandler = handlers[index];
+            mut method_name: String = candidate.method_name();
+            if !HTTPRouter.supported_route_method(method_name) {
+                return HTTPRouter.route_pattern_error();
+            }
+            mut pattern: String = candidate.pattern();
+            if HTTPRouteMatcher.validate_pattern(pattern) != 0 {
+                return HTTPRouter.route_pattern_error();
+            }
+            mut existing_index: UInt64 = 0;
+            while existing_index < this.routes.length {
+                mut existing: HTTPRouteHandler = this.routes[existing_index];
+                if existing.method_name() == method_name {
+                    mut conflict: Int32 = HTTPRouteMatcher.conflict(
+                        method_name,
+                        existing.pattern(),
+                        pattern,
+                    );
+                    if conflict == 1 { return HTTPRouter.route_duplicate_error(); }
+                    if conflict == 2 { return HTTPRouter.route_ambiguous_error(); }
+                    if conflict != 0 { return HTTPRouter.route_pattern_error(); }
+                }
+                existing_index += 1;
+            }
+            mut staged_index: UInt64 = 0;
+            while staged_index < staged_patterns.length {
+                if staged_methods[staged_index] == method_name {
+                    mut conflict: Int32 = HTTPRouteMatcher.conflict(
+                        method_name,
+                        staged_patterns[staged_index],
+                        pattern,
+                    );
+                    if conflict == 1 { return HTTPRouter.route_duplicate_error(); }
+                    if conflict == 2 { return HTTPRouter.route_ambiguous_error(); }
+                    if conflict != 0 { return HTTPRouter.route_pattern_error(); }
+                }
+                staged_index += 1;
+            }
+            staged_patterns.add(pattern);
+            staged_methods.add(method_name);
+            index += 1;
+        }
+
+        index = 0;
+        while index < handlers.length {
+            mut handler: HTTPRouteHandler = handlers[index];
+            mut pattern: String = handler.pattern();
+            mut method_name: String = handler.method_name();
+            this.routes.add(handler.with_specificity(HTTPRouter.static_specificity(pattern)));
+            this.route_patterns.add(pattern);
+            this.route_methods.add(method_name);
+            index += 1;
+        }
+        return HTTPRouter.route_ok();
+    }
+
+    // Closes route-owned application lifecycles once the router's serving
+    // scope ends. Generated application containers make their close operation
+    // idempotent because several route entries can share the same scope.
+    close_route_table(): Void {
+        mut index: UInt64 = this.routes.length;
+        while index > 0 {
+            index -= 1;
+            mut handler: HTTPRouteHandler = this.routes[index];
+            handler.close_lifecycle();
+        }
+    }
+
+    private static supported_route_method(method: String): Boolean {
+        return method == "GET" || method == "HEAD" || method == "POST" ||
+        method == "PUT" || method == "PATCH" || method == "DELETE" ||
+        method == "OPTIONS" || method == "CONNECT" || method == "TRACE" ||
+        method == "QUERY";
+    }
+
     // Result-returning handlers map application errors to a generic 500. The
     // error value is intentionally not exposed in the HTTP response.
     route_result(
@@ -3113,32 +3241,50 @@ share class HTTPRouter {
 
     serve(listener: TCPListener, max_requests: UInt64): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServer.serve_many(
-            listener,
-            max_requests,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_many(
+                listener,
+                max_requests,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // Finite plain-HTTP service scope; releases the listening socket after
     // the request bound or the first server error.
     serve_and_close(listener: TCPListener, max_requests: UInt64): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServer.serve_many_and_close(
-            listener,
-            max_requests,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_many_and_close(
+                listener,
+                max_requests,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // Routes every accepted TCP connection until the serving task is
     // cancelled. The loop admits one connection at a time.
     serve_forever(listener: TCPListener): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServer.serve_forever(
-            listener,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_forever(
+                listener,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // Controlled service loop for applications that need to request shutdown
@@ -3149,12 +3295,18 @@ share class HTTPRouter {
         options: HTTPServerOptions,
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServer.serve_until_shutdown(
-            listener,
-            control,
-            options,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_until_shutdown(
+                listener,
+                control,
+                options,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // Serves a bounded number of accepted TLS connections through this route
@@ -3165,20 +3317,26 @@ share class HTTPRouter {
         mut completed: UInt64 = 0;
         mut failed: Boolean = false;
         mut failure: HTTPError = HTTPError.Transport;
-        while completed < max_requests && ! failed {
-            match listener.accept() {
-                Ok(stream) => match HTTPServer.serve_tls_once(
-                    stream,
-                    (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                ) {
-                    Ok(_) => { completed += 1; true; }
-                    Error(error) => { failed = true; failure = error; true; }
-                };
-                Error(error) => { failed = true; failure = HTTPRouter.map_tls_error(error); true; }
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            while completed < max_requests && ! failed {
+                match listener.accept() {
+                    Ok(stream) => match HTTPServer.serve_tls_once(
+                        stream,
+                        (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                    ) {
+                        Ok(_) => { completed += 1; true; }
+                        Error(error) => { failed = true; failure = error; true; }
+                    };
+                    Error(error) => { failed = true; failure = HTTPRouter.map_tls_error(error); true; }
+                }
             }
+            if failed { outcome = HTTPRouter.serve_tls_error(failure); }
+            else { outcome = Ok<UInt64, HTTPError>(completed); }
+        } finally {
+            router.close_route_table();
         }
-        if failed { return HTTPRouter.serve_tls_error(failure); }
-        return Ok<UInt64, HTTPError>(completed);
+        return outcome;
     }
 
     // Finite TLS service scope; closes the caller-provided listener after
@@ -3204,31 +3362,37 @@ share class HTTPRouter {
         mut completed: UInt64 = 0;
         mut stopped: Boolean = false;
         mut failure: HTTPError = HTTPError.Transport;
-        while ! stopped {
-            match listener.accept() {
-                Ok(stream) => match HTTPServer.serve_tls_once(
-                    stream,
-                    (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                ) {
-                    Ok(_) => { completed += 1; true; }
-                    Error(error) => {
-                        if error == HTTPError.Cancelled {
-                            stopped = true;
-                            failure = error;
-                        } else {
-                            completed += 1;
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            while ! stopped {
+                match listener.accept() {
+                    Ok(stream) => match HTTPServer.serve_tls_once(
+                        stream,
+                        (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                    ) {
+                        Ok(_) => { completed += 1; true; }
+                        Error(error) => {
+                            if error == HTTPError.Cancelled {
+                                stopped = true;
+                                failure = error;
+                            } else {
+                                completed += 1;
+                            }
+                            true;
                         }
+                    };
+                    Error(error) => {
+                        stopped = true;
+                        failure = HTTPRouter.map_tls_error(error);
                         true;
                     }
-                };
-                Error(error) => {
-                    stopped = true;
-                    failure = HTTPRouter.map_tls_error(error);
-                    true;
                 }
             }
+            outcome = HTTPRouter.serve_tls_error(failure);
+        } finally {
+            router.close_route_table();
         }
-        return HTTPRouter.serve_tls_error(failure);
+        return outcome;
     }
 
     // TLS counterpart to serve_until_shutdown; shutdown also interrupts a
@@ -3239,12 +3403,18 @@ share class HTTPRouter {
         options: HTTPServerOptions,
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServer.serve_tls_until_shutdown(
-            listener,
-            control,
-            options,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_tls_until_shutdown(
+                listener,
+                control,
+                options,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // HTTP/3 counterpart routed through this router's immutable route table.
@@ -3258,25 +3428,37 @@ share class HTTPRouter {
         options: HTTPServerOptions,
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServerControl.serve_http3(
-            control,
-            endpoint,
-            certificate_chain_der,
-            private_key_der,
-            options,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServerControl.serve_http3(
+                control,
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                options,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     // Handles up to max_requests multiplexed HTTP/2 streams on one accepted
     // TLS connection, invoking every route on the current Zirk task.
     serve_tls_many(stream: TLSStream, max_requests: UInt64): Result<Void, HTTPError> {
         mut router: HTTPRouter = this;
-        return HTTPServer.serve_tls_many(
-            stream,
-            max_requests,
-            (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-        );
+        mut outcome: Result<Void, HTTPError> = Error<Void, HTTPError>(HTTPError.Transport);
+        try {
+            outcome = HTTPServer.serve_tls_many(
+                stream,
+                max_requests,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
+        } finally {
+            router.close_route_table();
+        }
+        return outcome;
     }
 
     private static map_tls_error(error: TLSError): HTTPError {

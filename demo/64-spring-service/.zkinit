@@ -1,0 +1,6 @@
+project {
+    name: "demo.spring.service";
+    version: "1.0.0";
+    type: application;
+    entry: "src/main.zrk";
+}

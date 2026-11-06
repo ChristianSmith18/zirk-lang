@@ -1,0 +1,45 @@
+import { stdout } from std.io;
+
+share class Transaction implements Resource<Error> {
+    private mut closed: Boolean;
+    construct() { this.closed = false; }
+    begin(): Void { stdout.println("begin"); }
+    commit_transaction(): Void { stdout.println("commit"); }
+    rollback(): Void { stdout.println("rollback"); }
+    private nothing(): Void { return; }
+    close(): Result<Void, Error> {
+        this.closed = true;
+        stdout.println("transaction-closed");
+        return Ok(this.nothing());
+    }
+    is_closed(): Boolean { return this.closed; }
+}
+
+share fn open_transaction(): Result<Transaction, Error> {
+    return Ok(Transaction());
+}
+
+share fn dec Transactional() {
+    method(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        transaction.begin();
+                        mut result: Int32 = 0;
+                        try {
+                            result = next(transaction, value, should_fail);
+                            transaction.commit_transaction();
+                        } catch InvalidArgumentError(error) {
+                            transaction.rollback();
+                            throw error;
+                        }
+                        return result;
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}

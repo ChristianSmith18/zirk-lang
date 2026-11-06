@@ -14,8 +14,10 @@ not runtime reflection and not unvalidated textual macros.
 > bounded generated-application rounds, project cache reuse, and CLI/LSP/browser
 > diagnostic origins are implemented. Native/browser output, diagnostics, and
 > generated public-symbol parity is tested for all five targets and supported
-> wrappers. Generic/variadic `Around`, repeatable runtime wrappers, and complete
-> `.zpkg` provenance remain incomplete.
+> wrappers. Generic/variadic `Around` and per-application repeatable runtime
+> layers are implemented. Local `.zpkg` v1 creation, verification, and locked
+> artifact import preserve typed API and structured provenance; remote package
+> acquisition and signing remain unimplemented.
 > This chapter also describes the full required compiler behavior. The
 > language-facing API is owned by the [Metaprogramming](../06-metaprogramming/README.md)
 > unit and [Decorator Semantics](../../DECORATOR_SEMANTICS.md).

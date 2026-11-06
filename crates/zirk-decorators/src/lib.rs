@@ -7,18 +7,33 @@
 #![forbid(unsafe_code)]
 
 mod cache;
+mod framework_metadata;
+mod wrapper_spans;
 pub use cache::DecoratorCacheStats;
+pub use framework_metadata::{
+    ComponentBinding, ComponentBindingKind, ComponentDescriptor, DeclarationIdentity,
+    DeclarationReference, FRAMEWORK_METADATA_SCHEMA_VERSION, FrameworkDescriptor,
+    FrameworkMetadata, HttpMethod, MetadataError, PersistenceConstraint, PersistenceConstraintKind,
+    PersistenceDescriptor, PersistenceField, ProviderConstructionStep, ProviderDependency,
+    ProviderDescriptor, ProviderGraphError, ProviderGraphOverlay, ProviderOverlayError,
+    ProviderPlan, ProviderQualifier, ProviderScope, ProviderToken, ResolvedProviderDependency,
+    RouteDescriptor, RouteParameterBinding, RouteParameterDescriptor, RouteValidator,
+    parse_route_validator, resolve_provider_graph, resolve_provider_graph_with_overlay,
+};
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use zirk_ast::*;
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, Severity, SourceMap, Span};
+use zirk_diagnostics::{
+    Code, Diagnostic, DiagnosticSink, FileId, Severity, SourceFile, SourceMap, Span,
+};
 use zirk_interpreter::{
     CapabilityFailure, CompileTimeBudget, CompileTimeExecution, CompileTimeExecutor,
-    CompileTimeInput, CompileTimeIntrinsicEvent, CompileTimeLimits, ExecutionResult, Value,
+    CompileTimeIntrinsicEvent, CompileTimeLimits, ExecutionResult,
 };
+pub use zirk_interpreter::{CompileTimeInput, Value};
 use zirk_sema::{
     CheckedProgram, ProjectGlobalSpec, check_for_decorator_expansion,
     check_for_decorator_expansion_with_globals,
@@ -27,6 +42,7 @@ use zirk_sema::{
 };
 
 const MAX_EXPANSION_ROUNDS: usize = 3;
+const MAX_RUNTIME_WRAPPER_LAYERS: usize = 3;
 const MAX_GENERATED_NODES_PER_EXPANSION: usize = 10_000;
 const MAX_GENERATED_BYTES_PER_EXPANSION: usize = 4 * 1024 * 1024;
 const MAX_GENERATED_NODES_PER_COMPILATION: usize = 100_000;
@@ -137,6 +153,11 @@ struct StagedGeneratedWrapper {
     returns: Option<zirk_sema::Type>,
     returns_type_name: Option<String>,
     throws_types: Vec<TypeRef>,
+    /// Compile-time decorator parameters bound as ordinary typed locals in
+    /// this runtime layer. Each repeatable application owns its own values.
+    parameter_bindings: Vec<(Param, Expr)>,
+    /// Source decorator parameter names mapped to hygienic runtime locals.
+    parameter_renames: HashMap<String, String>,
     arm: DecoratorArm,
 }
 
@@ -147,6 +168,45 @@ pub struct ExpansionOrigin {
     pub generated_end: u32,
     pub application_span: Span,
     pub message: String,
+    pub id: String,
+    pub decorator_name: String,
+    pub decorator_declaration: PortableSourceRange,
+    pub application: PortableSourceRange,
+    pub target_identity: String,
+    pub target_kind: String,
+    pub target_name: String,
+    pub phase: String,
+    pub operation: String,
+    pub generated_range: PortableSourceRange,
+    pub original_range: PortableSourceRange,
+    pub expansion_round: u32,
+    pub parent: Option<String>,
+}
+
+/// Detached metadata emitted by one decorator application for exactly one
+/// decorated declaration. Graph aggregation is intentionally a later phase.
+#[derive(Debug, Clone, PartialEq)]
+pub struct TargetMetadataEmission {
+    pub schema: String,
+    pub record_type: String,
+    pub value: CompileTimeInput,
+    pub target_metadata: CompileTimeInput,
+    pub target_reference: DeclarationReference,
+    pub target_kind: DecoratorTargetKind,
+    pub target_name: String,
+    pub target_span: Span,
+    /// The exact intrinsic call site, used to retain one emission when the
+    /// coordinator revisits the same application in a later expansion round.
+    pub intrinsic_span: Span,
+    pub decorator_name: String,
+    pub application_span: Span,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PortableSourceRange {
+    pub file: String,
+    pub start: u32,
+    pub end: u32,
 }
 
 impl Default for ExpansionBudget {
@@ -192,7 +252,7 @@ impl ExpansionBudget {
             // canonical budget units, not `size_of` values, so the same
             // source reaches the same limit on 32-bit and 64-bit hosts.
             let materialized_nodes: usize = match event.operation.as_str() {
-                "builder.add_member" | "builder.add_registry_entry" => 3,
+                "builder.add_member" | "builder.add_registry_entry" | "builder.emit_metadata" => 3,
                 "builder.apply_to_target" => 1,
                 "builder.require_nonempty" | "builder.require_at_least" => 12,
                 _ => 0,
@@ -260,6 +320,97 @@ impl ExpansionBudget {
         self.generated_bytes = total_bytes;
         Ok(())
     }
+
+    /// Reserves every synthesized wrapper layer as one transaction. Source
+    /// bytes are used as a conservative node upper bound: each source AST
+    /// node consumes at least one byte, while generated bindings and lambda
+    /// shells receive explicit units of their own.
+    fn stage_wrapper_output(
+        &mut self,
+        sources: &SourceMap,
+        wrappers: &[StagedGeneratedWrapper],
+    ) -> Result<(), ExpansionLimitFailure> {
+        let mut expansion_nodes = 0usize;
+        let mut expansion_bytes = 0usize;
+        for wrapper in wrappers {
+            let source = sources.file(wrapper.arm.span.file).text();
+            let start = (wrapper.arm.span.start as usize).min(source.len());
+            let end = (wrapper.arm.span.end as usize).min(source.len());
+            let arm_bytes = end.saturating_sub(start);
+            let binding_bytes =
+                wrapper
+                    .parameter_bindings
+                    .iter()
+                    .try_fold(0usize, |bytes, (parameter, value)| {
+                        bytes
+                            .checked_add(parameter.name.name.len())
+                            .and_then(|bytes| bytes.checked_add(parameter.ty.name.len()))
+                            .and_then(|bytes| bytes.checked_add(wrapper_literal_size(value)))
+                    });
+            let Some(binding_bytes) = binding_bytes else {
+                return Err(ExpansionLimitFailure::GeneratedBytes {
+                    limit: self.limits.bytes_per_expansion,
+                });
+            };
+            expansion_nodes = expansion_nodes
+                .checked_add(arm_bytes)
+                .and_then(|nodes| nodes.checked_add(wrapper.parameter_bindings.len()))
+                .and_then(|nodes| nodes.checked_add(1))
+                .ok_or(ExpansionLimitFailure::GeneratedNodes {
+                    limit: self.limits.nodes_per_expansion,
+                })?;
+            expansion_bytes = expansion_bytes
+                .checked_add(arm_bytes)
+                .and_then(|bytes| bytes.checked_add(binding_bytes))
+                .and_then(|bytes| bytes.checked_add(GENERATED_NODE_OVERHEAD_BYTES))
+                .ok_or(ExpansionLimitFailure::GeneratedBytes {
+                    limit: self.limits.bytes_per_expansion,
+                })?;
+        }
+        if expansion_nodes > self.limits.nodes_per_expansion {
+            return Err(ExpansionLimitFailure::GeneratedNodes {
+                limit: self.limits.nodes_per_expansion,
+            });
+        }
+        if expansion_bytes > self.limits.bytes_per_expansion {
+            return Err(ExpansionLimitFailure::GeneratedBytes {
+                limit: self.limits.bytes_per_expansion,
+            });
+        }
+        let total_nodes = self.generated_nodes.checked_add(expansion_nodes).ok_or(
+            ExpansionLimitFailure::GeneratedNodes {
+                limit: self.limits.nodes_per_compilation,
+            },
+        )?;
+        let total_bytes = self.generated_bytes.checked_add(expansion_bytes).ok_or(
+            ExpansionLimitFailure::GeneratedBytes {
+                limit: self.limits.bytes_per_compilation,
+            },
+        )?;
+        if total_nodes > self.limits.nodes_per_compilation {
+            return Err(ExpansionLimitFailure::GeneratedNodes {
+                limit: self.limits.nodes_per_compilation,
+            });
+        }
+        if total_bytes > self.limits.bytes_per_compilation {
+            return Err(ExpansionLimitFailure::GeneratedBytes {
+                limit: self.limits.bytes_per_compilation,
+            });
+        }
+        self.generated_nodes = total_nodes;
+        self.generated_bytes = total_bytes;
+        Ok(())
+    }
+}
+
+fn wrapper_literal_size(expression: &Expr) -> usize {
+    match expression {
+        Expr::Int(_) | Expr::Duration(_) => GENERATED_SCALAR_BYTES,
+        Expr::Char(value) => value.value.len() + GENERATED_NODE_OVERHEAD_BYTES,
+        Expr::Str(value) => value.value.len() + GENERATED_NODE_OVERHEAD_BYTES,
+        Expr::Bool(_) | Expr::Null(_) => GENERATED_SCALAR_BYTES,
+        _ => GENERATED_SCALAR_BYTES,
+    }
 }
 
 fn input_node_count(input: &CompileTimeInput) -> Option<usize> {
@@ -314,6 +465,8 @@ pub struct ExpansionResult {
     pub cache_stats: DecoratorCacheStats,
     /// Generated-code to application mappings, including later-round parents.
     pub origins: Vec<ExpansionOrigin>,
+    /// Typed, target-local metadata records for compiler-owned aggregation.
+    pub framework_metadata: Vec<TargetMetadataEmission>,
 }
 
 /// Source identity retained for a verified compile-time helper dependency.
@@ -422,6 +575,7 @@ impl PreparedCompileTimeCallable {
                     message: "compile-time callable has no decorator application metadata".into(),
                     span: None,
                 }),
+                detached_result: None,
                 intrinsics: Vec::new(),
             };
         };
@@ -443,6 +597,7 @@ fn execute_cached_application(
     if let Some(intrinsics) = cache.read(&slot, &key, sources) {
         return CompileTimeExecution {
             result: ExecutionResult::Completed { value: None },
+            detached_result: None,
             intrinsics,
         };
     }
@@ -470,6 +625,7 @@ fn decorator_cache_slot(
     ])
 }
 
+#[allow(clippy::too_many_arguments)] // Expansion diagnostics need source, target, phase, and event context.
 fn register_execution_origins(
     sources: &SourceMap,
     origins: &mut Vec<ExpansionOrigin>,
@@ -479,6 +635,7 @@ fn register_execution_origins(
     target_kind: DecoratorTargetKind,
     target_name: &str,
     phase: &str,
+    expansion_round: u32,
 ) {
     for event in events {
         for application in applications {
@@ -487,6 +644,14 @@ fn register_execution_origins(
                 origins,
                 event.span,
                 application.application_span,
+                decorator_name,
+                application.decorator_span,
+                target_kind,
+                target_name,
+                application.target_span,
+                phase,
+                &event.operation,
+                expansion_round,
                 format!(
                     "generated by `@{decorator_name}` {phase} for {} `{target_name}`",
                     decorator_target_name(target_kind)
@@ -496,6 +661,7 @@ fn register_execution_origins(
     }
 }
 
+#[allow(clippy::too_many_arguments)] // Cache identity includes all independent inputs that affect generated output.
 fn decorator_cache_key(
     sources: &SourceMap,
     program: &Program,
@@ -511,6 +677,8 @@ fn decorator_cache_key(
         env!("CARGO_PKG_VERSION").to_owned(),
         "portable-ir-v1".to_owned(),
         "compile-time-api-v1".to_owned(),
+        format!("framework-metadata-schema-v{FRAMEWORK_METADATA_SCHEMA_VERSION}"),
+        "declaration-reference-v1".to_owned(),
         cache.project_identity().to_owned(),
         phase.to_owned(),
         format!("{:?}:{}", group.target_kind, group.target_name),
@@ -568,20 +736,140 @@ fn source_name(sources: &SourceMap, span: Span) -> &str {
     sources.file(span.file).name()
 }
 
+#[allow(clippy::too_many_arguments)] // Each field in the provenance node comes from a different expansion boundary.
 fn register_expansion_origin(
     sources: &SourceMap,
     origins: &mut Vec<ExpansionOrigin>,
     generated_span: Span,
     application_span: Span,
+    decorator_name: &str,
+    decorator_declaration_span: Span,
+    target_kind: DecoratorTargetKind,
+    target_name: &str,
+    target_span: Span,
+    phase: &str,
+    operation: &str,
+    expansion_round: u32,
     message: String,
 ) {
+    let generated_file = source_name(sources, generated_span).to_owned();
+    let generated_range = portable_range(sources, generated_span);
+    let original_range = portable_range(sources, application_span);
+    let application = portable_range(sources, application_span);
+    let decorator_declaration = portable_range(sources, decorator_declaration_span);
+    let target_range = portable_range(sources, target_span);
+    let target_kind = decorator_target_name(target_kind).to_owned();
+    let target_identity = format!(
+        "{}::{}::{}::{}",
+        target_range.file, target_kind, target_name, target_range.start
+    );
+    let parent = origins
+        .iter()
+        .filter(|origin| {
+            origin.generated_range.file == application.file
+                && origin.generated_range.start <= application.start
+                && application.start <= origin.generated_range.end
+        })
+        .min_by_key(|origin| {
+            origin
+                .generated_range
+                .end
+                .saturating_sub(origin.generated_range.start)
+        })
+        .map(|origin| origin.id.clone());
+    let id = stable_origin_id(&[
+        decorator_name,
+        &decorator_declaration.file,
+        &decorator_declaration.start.to_string(),
+        &decorator_declaration.end.to_string(),
+        &application.file,
+        &application.start.to_string(),
+        &application.end.to_string(),
+        &target_identity,
+        phase,
+        operation,
+        &generated_range.file,
+        &generated_range.start.to_string(),
+        &generated_range.end.to_string(),
+        &expansion_round.to_string(),
+        parent.as_deref().unwrap_or(""),
+    ]);
+    if origins.iter().any(|origin| origin.id == id) {
+        return;
+    }
     origins.push(ExpansionOrigin {
-        generated_file: source_name(sources, generated_span).to_owned(),
+        generated_file,
         generated_start: generated_span.start,
         generated_end: generated_span.end,
         application_span,
         message,
+        id,
+        decorator_name: decorator_name.to_owned(),
+        decorator_declaration,
+        application,
+        target_identity,
+        target_kind,
+        target_name: target_name.to_owned(),
+        phase: phase.to_owned(),
+        operation: operation.to_owned(),
+        generated_range,
+        original_range,
+        expansion_round,
+        parent,
     });
+}
+
+fn portable_range(sources: &SourceMap, span: Span) -> PortableSourceRange {
+    PortableSourceRange {
+        file: portable_source_name(sources, span),
+        start: span.start,
+        end: span.end,
+    }
+}
+
+fn portable_source_name(sources: &SourceMap, span: Span) -> String {
+    let source = sources.file(span.file);
+    if let Some(identity) = source.identity() {
+        let source_path = std::path::Path::new(source.name()).canonicalize();
+        let package_root = std::path::Path::new(&identity.package_root).canonicalize();
+        if let (Ok(source_path), Ok(package_root)) = (source_path, package_root)
+            && let Ok(relative) = source_path.strip_prefix(package_root)
+        {
+            let relative = relative.to_string_lossy().replace('\\', "/");
+            if !relative.is_empty()
+                && relative
+                    .split('/')
+                    .all(|part| !part.is_empty() && part != "." && part != "..")
+            {
+                return format!("{}/{relative}", identity.package);
+            }
+        }
+        let module = identity
+            .canonical_module_path
+            .split('.')
+            .filter(|part| !part.is_empty())
+            .collect::<Vec<_>>();
+        if !module.is_empty()
+            && module
+                .iter()
+                .all(|part| !part.contains(['/', '\\', ':']) && *part != ".." && *part != ".")
+        {
+            return format!("{}/{}.zrk", identity.package, module.join("/"));
+        }
+        return format!("{}/<entry>.zrk", identity.package);
+    }
+    source.name().replace('\\', "/")
+}
+
+fn stable_origin_id(parts: &[&str]) -> String {
+    use sha2::{Digest, Sha256};
+    let mut digest = Sha256::new();
+    digest.update(b"zirk-decorator-origin-v1\0");
+    for part in parts {
+        digest.update((part.len() as u64).to_be_bytes());
+        digest.update(part.as_bytes());
+    }
+    format!("sha256:{:x}", digest.finalize())
 }
 
 fn attach_expansion_origins(
@@ -876,6 +1164,7 @@ fn lower_decorator_application_group_callable_for_phase_with_budget(
     )
 }
 
+#[allow(clippy::too_many_arguments)] // Lowering combines declaration, target, phase, and budget context.
 fn lower_decorator_callable(
     sources: &mut SourceMap,
     program: &Program,
@@ -1189,15 +1478,16 @@ fn lower_decorator_callable(
             &application_class.name.name,
             group.target_span,
         ));
-        let mut call_arguments = Vec::new();
-        call_arguments.push(Arg::positional(Expr::Path(Ident::new(
-            applications_name,
-            generated_applications_binding_span,
-        ))));
-        call_arguments.push(Arg::positional(Expr::Path(Ident::new(
-            target_parameter_name,
-            generated_entry_target_parameter_span,
-        ))));
+        let call_arguments = vec![
+            Arg::positional(Expr::Path(Ident::new(
+                applications_name,
+                generated_applications_binding_span,
+            ))),
+            Arg::positional(Expr::Path(Ident::new(
+                target_parameter_name,
+                generated_entry_target_parameter_span,
+            ))),
+        ];
         let call = Expr::Call(CallExpr {
             callee: Box::new(Expr::Path(Ident::new(&body_entry, target.span))),
             type_args: Vec::new(),
@@ -1661,6 +1951,7 @@ fn rewrite_compile_time_diagnostics(
                                         | "add_contract"
                                         | "add_descriptor"
                                         | "add_registry_entry"
+                                        | "emit_metadata"
                                         | "apply_to_target"
                                         | "require_nonempty"
                                         | "require_at_least"
@@ -1684,6 +1975,7 @@ fn rewrite_compile_time_diagnostics(
                         || (operation == "builder.require_nonempty" && !call.args.is_empty())
                         || (operation == "builder.require_at_least" && call.args.len() != 1)
                         || (operation == "builder.apply_to_target" && call.args.len() != 1)
+                        || (operation == "builder.emit_metadata" && call.args.len() != 2)
                         || call
                             .args
                             .iter()
@@ -1710,7 +2002,7 @@ fn rewrite_compile_time_diagnostics(
                         "$zirk.decorator.intrinsic.{operation}.{}",
                         (u64::from(call.span.file.0) << 32) | u64::from(call.span.start)
                     );
-                    call.callee = Box::new(Expr::Path(Ident::new(&event_name, call.span)));
+                    *call.callee = Expr::Path(Ident::new(&event_name, call.span));
                     let params = call
                         .args
                         .iter()
@@ -1722,6 +2014,7 @@ fn rewrite_compile_time_diagnostics(
                                 if is_diagnostic
                                     || (operation == "builder.add_descriptor" && index == 0)
                                     || (operation == "builder.add_registry_entry" && index == 0)
+                                    || (operation == "builder.emit_metadata" && index == 0)
                                     || (operation == "builder.require_at_least" && index == 0)
                                     || operation == "builder.apply_to_target"
                                     || operation == "wrapper.add"
@@ -2125,7 +2418,7 @@ fn decorator_target_metadata_classes(name: &str, span: Span) -> Vec<ClassDecl> {
                     span,
                 }))
                 .chain(
-                    ["is_optional", "is_variadic"]
+                    ["is_optional", "is_variadic", "has_default"]
                         .into_iter()
                         .map(boolean_field),
                 )
@@ -2371,9 +2664,7 @@ fn decorator_target_metadata_input(
 
 fn contracts_for_type_name(program: &Program, type_name: &str) -> Vec<String> {
     fn find_contracts<'a>(contracts: &'a [ContractDecl], name: &str) -> Option<&'a ContractDecl> {
-        contracts
-            .iter()
-            .find_map(|contract| (contract.name.name == name).then_some(contract))
+        contracts.iter().find(|contract| contract.name.name == name)
     }
 
     fn find_contract_by_name<'a>(program: &'a Program, name: &str) -> Option<&'a ContractDecl> {
@@ -2570,6 +2861,7 @@ struct TargetParameterMetadata {
     position: usize,
     is_optional: bool,
     is_variadic: bool,
+    has_default: bool,
 }
 
 impl TargetParameterMetadata {
@@ -2588,6 +2880,7 @@ impl TargetParameterMetadata {
             ),
             CompileTimeInput::Value(Value::Boolean(self.is_optional)),
             CompileTimeInput::Value(Value::Boolean(self.is_variadic)),
+            CompileTimeInput::Value(Value::Boolean(self.has_default)),
         ])
     }
 }
@@ -2637,6 +2930,29 @@ impl TargetTypeParameterMetadata {
 impl DecoratorTargetInputData {
     fn new(sources: &SourceMap, application: &zirk_sema::ResolvedDecoratorApplication) -> Self {
         let location = sources.location(application.target_span);
+        let source_file = sources
+            .file(application.target_span.file)
+            .identity()
+            .map(|identity| {
+                let source_path = std::path::Path::new(&identity.written_path)
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&identity.written_path));
+                let package_root = std::path::Path::new(&identity.package_root)
+                    .canonicalize()
+                    .unwrap_or_else(|_| std::path::PathBuf::from(&identity.package_root));
+                let relative = source_path
+                    .strip_prefix(&package_root)
+                    .map(|path| path.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_else(|_| identity.canonical_module_path.replace('.', "/"));
+                format!("{}/{relative}", identity.package)
+            })
+            .unwrap_or_else(|| {
+                std::path::Path::new(&location.file)
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or(&location.file)
+                    .to_owned()
+            });
         Self {
             name: application.target_name.clone(),
             kind: decorator_target_name(application.target_kind).to_owned(),
@@ -2644,7 +2960,7 @@ impl DecoratorTargetInputData {
             signature: String::new(),
             visibility: String::new(),
             mutability: String::new(),
-            source_file: location.file,
+            source_file,
             source_start: application.target_span.start.to_string(),
             source_end: application.target_span.end.to_string(),
             position: String::new(),
@@ -2684,6 +3000,7 @@ fn find_decorator_target_data(
                 position,
                 is_optional: parameter.optional,
                 is_variadic: parameter.variadic,
+                has_default: parameter.default.is_some(),
             })
             .collect()
     }
@@ -2780,6 +3097,7 @@ fn find_decorator_target_data(
             position,
             is_optional: parameter.optional,
             is_variadic: parameter.variadic,
+            has_default: parameter.default.is_some(),
         }];
         if let Some(promoted) = parameter.promoted {
             data.visibility = promoted.visibility.as_str().to_owned();
@@ -2787,6 +3105,7 @@ fn find_decorator_target_data(
         }
     }
 
+    #[allow(clippy::too_many_arguments)] // One target callable is projected into a fixed metadata record.
     fn fill_callable(
         data: &mut DecoratorTargetInputData,
         params: &[Param],
@@ -3956,6 +4275,7 @@ fn expand_inner_with_limits_and_cache(
     result
 }
 
+#[allow(clippy::too_many_arguments)] // A round threads shared expansion state without copying it.
 fn expand_inner_round(
     sources: &mut SourceMap,
     program: &Program,
@@ -4002,6 +4322,7 @@ fn expand_inner_round(
             resolved: CheckedProgram::default(),
             cache_stats,
             origins: Vec::new(),
+            framework_metadata: Vec::new(),
         });
     }
 
@@ -4058,6 +4379,7 @@ fn expand_inner_round(
     let mut staged_generated_members = Vec::new();
     let mut staged_generated_contracts = Vec::new();
     let mut staged_registry_entries = Vec::new();
+    let mut staged_framework_metadata = Vec::new();
     let mut staged_generated_applications = Vec::new();
     let mut staged_generated_validators = Vec::new();
     let mut staged_generated_wrappers = Vec::new();
@@ -4143,37 +4465,6 @@ fn expand_inner_round(
                 Some("use `Around(next)` alone, or compose `Before`, `After`, and `Catch` without `Around`"),
             ));
         }
-        let unsupported_around_signature = if target_has_generic_parameters(program, group) {
-            Some((
-                "the current generated callable layers cannot retain declaration type parameters and constraints",
-                "use `Before` or `After` until generic Around layers are represented explicitly",
-            ))
-        } else if target_has_variadic_parameters(program, group) {
-            Some((
-                "the current generated callable layers cannot forward a variadic parameter list without changing its call contract",
-                "use `Before` or `After` until variadic Around forwarding is represented explicitly",
-            ))
-        } else {
-            None
-        };
-        if has_around && let Some((reason, help)) = unsupported_around_signature {
-            invalid_phase = true;
-            let arm = wrapper_arms
-                .iter()
-                .find(|arm| arm.variant == "Around")
-                .expect("has_around came from an Around arm");
-            sink.emit(source_error(
-                sources,
-                Code::new("E0497"),
-                format!(
-                    "decorator `@{}` cannot preserve the callable contract of `{}` with `Around`",
-                    declaration.name.name, group.target_name
-                ),
-                arm.span,
-                reason,
-                Some(help),
-            ));
-        }
         for arm in wrapper_arms.iter().filter(|arm| arm.variant == "Catch") {
             let valid_payload = arm.bindings.len() == 1
                 && matches!(
@@ -4207,20 +4498,6 @@ fn expand_inner_round(
                     Some("declare the thrown error types on the callable or remove the Catch arm"),
                 ));
             }
-        }
-        if declaration.repeatable && group.applications.len() > 1 && !wrapper_arms.is_empty() {
-            invalid_phase = true;
-            sink.emit(source_error(
-                sources,
-                Code::new("E0497"),
-                format!(
-                    "repeatable decorator `@{}` cannot materialize more than one runtime wrapper yet",
-                    declaration.name.name
-                ),
-                group.applications[1].application_span,
-                "the application group is source ordered, but runtime wrapper argument substitution is not yet materialized",
-                Some("use one application per target until repeatable wrapper composition is implemented"),
-            ));
         }
         if let Some(returns) = target_return_type(&resolved, group) {
             for arm in wrapper_arms.iter().filter(|arm| arm.variant == "After") {
@@ -4350,43 +4627,74 @@ fn expand_inner_round(
             unsupported = true;
             continue;
         }
-        for arm in wrapper_arms.iter().filter(|arm| {
-            matches!(
-                arm.variant.as_str(),
-                "Before" | "After" | "Around" | "Catch"
-            )
-        }) {
+        if !wrapper_arms.is_empty() {
             for application in &group.applications {
-                register_expansion_origin(
+                let parameter_bindings = match runtime_wrapper_parameter_bindings(
                     sources,
-                    origins,
-                    arm.span,
-                    application.application_span,
-                    format!(
-                        "generated by `@{}` Wrap for {} `{}`",
-                        declaration.name.name,
-                        decorator_target_name(group.target_kind),
-                        group.target_name
-                    ),
-                );
+                    &resolved,
+                    declaration,
+                    application,
+                ) {
+                    Ok(bindings) => bindings,
+                    Err(diagnostic) => {
+                        sink.emit(diagnostic);
+                        unsupported = true;
+                        break;
+                    }
+                };
+                for arm in wrapper_arms.iter().filter(|arm| {
+                    matches!(
+                        arm.variant.as_str(),
+                        "Before" | "After" | "Around" | "Catch"
+                    )
+                }) {
+                    register_expansion_origin(
+                        sources,
+                        origins,
+                        arm.span,
+                        application.application_span,
+                        &declaration.name.name,
+                        declaration.span,
+                        group.target_kind,
+                        &group.target_name,
+                        group.target_span,
+                        "Wrap",
+                        &arm.variant,
+                        expansion_budget.rounds as u32,
+                        format!(
+                            "generated by `@{}` Wrap for {} `{}`",
+                            declaration.name.name,
+                            decorator_target_name(group.target_kind),
+                            group.target_name
+                        ),
+                    );
+                    let (parameter_bindings, parameter_renames) =
+                        hygienic_wrapper_parameter_bindings(
+                            parameter_bindings.clone(),
+                            group.target_span,
+                            application.application_span,
+                            arm.span,
+                        );
+                    staged_generated_wrappers.push(StagedGeneratedWrapper {
+                        target_span: group.target_span,
+                        target_kind: group.target_kind,
+                        target_binding: target.binding.name.clone(),
+                        target_name: group.target_name.clone(),
+                        decorator_name: declaration.name.name.clone(),
+                        application_span: application.application_span,
+                        returns: target_return_type(&resolved, group),
+                        returns_type_name: target_return_type(&resolved, group)
+                            .map(|returns| resolved.describe_type(returns)),
+                        throws_types: target_throws_types(&resolved, group, arm.span),
+                        parameter_bindings,
+                        parameter_renames,
+                        arm: arm.clone(),
+                    });
+                }
+                if unsupported {
+                    break;
+                }
             }
-            staged_generated_wrappers.push(StagedGeneratedWrapper {
-                target_span: group.target_span,
-                target_kind: group.target_kind,
-                target_binding: target.binding.name.clone(),
-                target_name: group.target_name.clone(),
-                decorator_name: declaration.name.name.clone(),
-                application_span: group
-                    .applications
-                    .first()
-                    .map(|application| application.application_span)
-                    .unwrap_or(group.target_span),
-                returns: target_return_type(&resolved, group),
-                returns_type_name: target_return_type(&resolved, group)
-                    .map(|returns| resolved.describe_type(returns)),
-                throws_types: target_throws_types(&resolved, group, arm.span),
-                arm: arm.clone(),
-            });
         }
         for phase in decorator_execution_phases(target) {
             let report_evaluation = if phase == "Inspect"
@@ -4414,6 +4722,14 @@ fn expand_inner_round(
                                 origins,
                                 *span,
                                 application.application_span,
+                                &declaration.name.name,
+                                declaration.span,
+                                group.target_kind,
+                                &group.target_name,
+                                group.target_span,
+                                "Inspect",
+                                "target.diagnostic",
+                                expansion_budget.rounds as u32,
                                 format!(
                                     "reported by `@{}` Inspect for {} `{}`",
                                     declaration.name.name,
@@ -4496,6 +4812,7 @@ fn expand_inner_round(
                             group.target_kind,
                             &group.target_name,
                             phase,
+                            expansion_budget.rounds as u32,
                         );
                         let output_limit =
                             if matches!(&execution.result, ExecutionResult::Completed { .. }) {
@@ -4525,11 +4842,20 @@ fn expand_inner_round(
                             fallback_span,
                             group.target_span,
                             fallback_span,
+                            decorator_target_metadata_input(
+                                sources,
+                                program,
+                                group
+                                    .applications
+                                    .first()
+                                    .expect("resolved groups are non-empty"),
+                            ),
                             execution,
                             &mut staged_reports,
                             &mut staged_generated_members,
                             &mut staged_generated_contracts,
                             &mut staged_registry_entries,
+                            &mut staged_framework_metadata,
                             &mut staged_generated_applications,
                             &mut staged_generated_validators,
                         ) {
@@ -4606,6 +4932,7 @@ fn expand_inner_round(
                                 group.target_kind,
                                 &group.target_name,
                                 phase,
+                                expansion_budget.rounds as u32,
                             );
                             let output_limit =
                                 if matches!(&execution.result, ExecutionResult::Completed { .. }) {
@@ -4636,11 +4963,13 @@ fn expand_inner_round(
                                 application.application_span,
                                 group.target_span,
                                 application.application_span,
+                                decorator_target_metadata_input(sources, program, application),
                                 execution,
                                 &mut staged_reports,
                                 &mut staged_generated_members,
                                 &mut staged_generated_contracts,
                                 &mut staged_registry_entries,
+                                &mut staged_framework_metadata,
                                 &mut staged_generated_applications,
                                 &mut staged_generated_validators,
                             ) {
@@ -4656,6 +4985,22 @@ fn expand_inner_round(
                 break;
             }
         }
+    }
+    if !unsupported
+        && let Some(wrapper) = staged_generated_wrappers.first()
+        && let Err(failure) =
+            expansion_budget.stage_wrapper_output(sources, &staged_generated_wrappers)
+    {
+        sink.emit(expansion_limit_diagnostic(
+            sources,
+            &wrapper.decorator_name,
+            &wrapper.target_name,
+            wrapper.target_kind,
+            "Wrap",
+            wrapper.application_span,
+            failure,
+        ));
+        unsupported = true;
     }
     if unsupported {
         return None;
@@ -4710,6 +5055,7 @@ fn expand_inner_round(
         generated_application_shapes,
         generated_application_trace,
         origins,
+        expansion_budget.rounds as u32,
         sink,
     ) || sink.has_errors()
     {
@@ -4730,6 +5076,44 @@ fn expand_inner_round(
             cache,
             sink,
         )?;
+        for emission in staged_framework_metadata {
+            let repeated_call = next.framework_metadata.iter().any(|existing| {
+                existing.target_span == emission.target_span
+                    && existing.application_span == emission.application_span
+                    && existing.intrinsic_span == emission.intrinsic_span
+                    && existing.target_kind == emission.target_kind
+                    && existing.decorator_name == emission.decorator_name
+                    && existing.schema == emission.schema
+            });
+            if !repeated_call {
+                next.framework_metadata.push(emission);
+            }
+        }
+        next.framework_metadata.sort_by(|left, right| {
+            left.target_reference
+                .package()
+                .cmp(right.target_reference.package())
+                .then_with(|| {
+                    left.target_reference
+                        .module()
+                        .cmp(right.target_reference.module())
+                })
+                .then_with(|| {
+                    left.target_reference
+                        .stable_id()
+                        .cmp(right.target_reference.stable_id())
+                })
+                .then_with(|| left.schema.cmp(&right.schema))
+                .then_with(|| {
+                    left.application_span
+                        .start
+                        .cmp(&right.application_span.start)
+                })
+                .then_with(|| left.intrinsic_span.start.cmp(&right.intrinsic_span.start))
+        });
+        if !validate_framework_metadata_collisions(sources, &next.framework_metadata, sink) {
+            return None;
+        }
         merge_resolved_decorator_applications(&mut resolved, &next.resolved);
         next.resolved = resolved;
         return Some(next);
@@ -4748,6 +5132,30 @@ fn expand_inner_round(
         DecoratorCacheStats::default,
         cache::DecoratorExpansionCache::stats,
     );
+    staged_framework_metadata.sort_by(|left, right| {
+        left.target_reference
+            .package()
+            .cmp(right.target_reference.package())
+            .then_with(|| {
+                left.target_reference
+                    .module()
+                    .cmp(right.target_reference.module())
+            })
+            .then_with(|| {
+                left.target_reference
+                    .stable_id()
+                    .cmp(right.target_reference.stable_id())
+            })
+            .then_with(|| left.schema.cmp(&right.schema))
+            .then_with(|| {
+                left.application_span
+                    .start
+                    .cmp(&right.application_span.start)
+            })
+    });
+    if !validate_framework_metadata_collisions(sources, &staged_framework_metadata, sink) {
+        return None;
+    }
     if let Some(cache) = cache.take() {
         cache.commit();
     }
@@ -4757,7 +5165,246 @@ fn expand_inner_round(
         resolved,
         cache_stats,
         origins: origins.clone(),
+        framework_metadata: staged_framework_metadata,
     })
+}
+
+fn metadata_record_field<'a>(
+    emission: &'a TargetMetadataEmission,
+    name: &str,
+) -> Option<&'a CompileTimeInput> {
+    let CompileTimeInput::TypedRecord { fields, .. } = &emission.value else {
+        return None;
+    };
+    fields
+        .iter()
+        .find(|(field, _)| field == name)
+        .map(|(_, value)| value)
+}
+
+fn metadata_string_field<'a>(emission: &'a TargetMetadataEmission, name: &str) -> Option<&'a str> {
+    match metadata_record_field(emission, name)? {
+        CompileTimeInput::String(value) => Some(value),
+        _ => None,
+    }
+}
+
+fn validate_framework_metadata_collisions(
+    sources: &SourceMap,
+    emissions: &[TargetMetadataEmission],
+    sink: &mut DiagnosticSink,
+) -> bool {
+    let mut route_keys = HashMap::<String, &TargetMetadataEmission>::new();
+    let mut registry_keys = HashMap::<String, &TargetMetadataEmission>::new();
+    let mut valid = true;
+    for emission in emissions
+        .iter()
+        .filter(|emission| emission.schema == "route")
+    {
+        let (Some(method), Some(path)) = (
+            metadata_string_field(emission, "method"),
+            metadata_string_field(emission, "path"),
+        ) else {
+            continue;
+        };
+        let method = method.to_ascii_uppercase();
+        if !matches!(
+            method.as_str(),
+            "GET" | "POST" | "PUT" | "PATCH" | "DELETE" | "OPTIONS" | "HEAD"
+        ) {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` emitted unsupported HTTP method `{method}`",
+                    emission.decorator_name
+                ),
+                emission.application_span,
+                "route method must be one of the supported HTTP methods",
+                Some("use GET, POST, PUT, PATCH, DELETE, OPTIONS, or HEAD"),
+            ));
+            valid = false;
+            continue;
+        }
+        let Some(normalized_path) = normalize_framework_route_path(path) else {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` emitted an invalid route path `{path}`",
+                    emission.decorator_name
+                ),
+                emission.application_span,
+                "route paths must be absolute normalized paths without query or fragment text",
+                Some("move query and fragment data into separate typed binding metadata"),
+            ));
+            valid = false;
+            continue;
+        };
+        let Some(route_pattern) = framework_route_pattern_key(&normalized_path) else {
+            continue;
+        };
+        let key = format!("{method} {route_pattern}");
+        if let Some(first) = route_keys.get(&key) {
+            let mut diagnostic = source_error(
+                sources,
+                Code::new("E0497"),
+                format!("duplicate framework route `{key}`"),
+                emission.application_span,
+                &format!(
+                    "`{}` from decorator `@{}` already claims this normalized route",
+                    first.target_name, first.decorator_name
+                ),
+                Some("change the method or normalized path so each route key is unique"),
+            );
+            diagnostic.related.push(zirk_diagnostics::RelatedLocation {
+                message: format!(
+                    "first route declaration `{}` from `@{}`",
+                    first.target_name, first.decorator_name
+                ),
+                location: sources.location(first.application_span),
+                snippet: Some(
+                    sources
+                        .file(first.application_span.file)
+                        .snippet(first.application_span),
+                ),
+            });
+            sink.emit(diagnostic);
+            valid = false;
+        } else {
+            route_keys.insert(key, emission);
+        }
+    }
+    for emission in emissions.iter().filter(|emission| {
+        matches!(
+            emission.schema.as_str(),
+            "provider" | "component" | "persistence"
+        )
+    }) {
+        let key = match emission.schema.as_str() {
+            "provider" => metadata_string_field(emission, "token").map(|token| {
+                format!(
+                    "provider {token} qualifier {}",
+                    metadata_string_field(emission, "qualifier").unwrap_or("")
+                )
+            }),
+            "component" => metadata_string_field(emission, "component")
+                .map(|component| format!("component {component}")),
+            "persistence" => metadata_string_field(emission, "table")
+                .map(|table| format!("persistence table {table}")),
+            _ => None,
+        };
+        let Some(key) = key else {
+            continue;
+        };
+        if let Some(first) = registry_keys.get(&key) {
+            emit_metadata_duplicate(sources, sink, emission, first, &key);
+            valid = false;
+        } else {
+            registry_keys.insert(key, emission);
+        }
+    }
+    valid
+}
+
+pub fn normalize_framework_route_path(path: &str) -> Option<String> {
+    if !path.starts_with('/')
+        || path.contains("//")
+        || path.contains(['?', '#', '\\'])
+        || path.chars().any(char::is_control)
+        || path.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    let canonical = if path.len() > 1 {
+        path.trim_end_matches('/')
+    } else {
+        path
+    };
+    if canonical == "/" {
+        return Some(canonical.to_owned());
+    }
+    for segment in canonical.split('/').skip(1) {
+        if segment.is_empty() || matches!(segment, "." | "..") {
+            return None;
+        }
+        let open = segment.matches('{').count();
+        let close = segment.matches('}').count();
+        if open != close || open > 1 {
+            return None;
+        }
+        if open == 1 {
+            let (Some(start), Some(end)) = (segment.find('{'), segment.find('}')) else {
+                return None;
+            };
+            if start != 0 || end + 1 != segment.len() || start >= end || start + 1 == end {
+                return None;
+            }
+            let name = &segment[start + 1..end];
+            if !name.chars().enumerate().all(|(index, character)| {
+                character == '_'
+                    || character.is_alphanumeric() && (index > 0 || !character.is_numeric())
+            }) {
+                return None;
+            }
+        }
+    }
+    Some(canonical.to_owned())
+}
+
+/// Returns the dispatch-equivalence key for a normalized route path. Parameter
+/// labels are handler-local names and do not distinguish two route patterns.
+pub fn framework_route_pattern_key(path: &str) -> Option<String> {
+    let normalized = normalize_framework_route_path(path)?;
+    if normalized == "/" {
+        return Some(normalized);
+    }
+    Some(
+        normalized
+            .split('/')
+            .map(|segment| {
+                if segment.starts_with('{') && segment.ends_with('}') {
+                    "{}"
+                } else {
+                    segment
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("/"),
+    )
+}
+
+fn emit_metadata_duplicate(
+    sources: &SourceMap,
+    sink: &mut DiagnosticSink,
+    emission: &TargetMetadataEmission,
+    first: &TargetMetadataEmission,
+    key: &str,
+) {
+    let mut diagnostic = source_error(
+        sources,
+        Code::new("E0497"),
+        format!("duplicate framework metadata key `{key}`"),
+        emission.application_span,
+        &format!(
+            "`{}` from decorator `@{}` already declares this key",
+            first.target_name, first.decorator_name
+        ),
+        Some("use a unique typed key for each framework declaration"),
+    );
+    diagnostic.related.push(zirk_diagnostics::RelatedLocation {
+        message: format!(
+            "first declaration `{}` from `@{}`",
+            first.target_name, first.decorator_name
+        ),
+        location: sources.location(first.application_span),
+        snippet: Some(
+            sources
+                .file(first.application_span.file)
+                .snippet(first.application_span),
+        ),
+    });
+    sink.emit(diagnostic);
 }
 
 fn target_block_uses_builder(target: &DecoratorTargetBlock) -> bool {
@@ -5227,6 +5874,7 @@ fn valid_generated_identifier(name: &str) -> bool {
         && !matches!(name, "construct" | "this" | "super" | "self")
 }
 
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
 fn decode_generated_member(
     sources: &SourceMap,
     decorator_name: &str,
@@ -5376,6 +6024,7 @@ fn decode_generated_member(
     })
 }
 
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
 fn decode_generated_contract(
     sources: &SourceMap,
     decorator_name: &str,
@@ -5498,6 +6147,175 @@ fn compile_time_input_expression(value: &CompileTimeInput, span: Span) -> Option
     }
 }
 
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
+/// Converts one checked application into immutable, source-independent
+/// bindings for a generated runtime wrapper. The checker interns evaluable
+/// scalar constants as singleton types, so a non-singleton expression fails
+/// closed instead of being copied into runtime code and re-evaluated.
+fn runtime_wrapper_parameter_bindings(
+    sources: &SourceMap,
+    checked: &CheckedProgram,
+    declaration: &DecoratorDecl,
+    application: &zirk_sema::ResolvedDecoratorApplication,
+) -> Result<Vec<(Param, Expr)>, Diagnostic> {
+    let fail = |span, message: &str, cause: &str| {
+        source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "runtime wrapper `@{}` cannot bind its application values",
+                declaration.name.name
+            ),
+            span,
+            cause,
+            Some(message),
+        )
+    };
+    if declaration
+        .parameters
+        .iter()
+        .any(|parameter| parameter.variadic)
+    {
+        return Err(fail(
+            application.application_span,
+            "use fixed scalar decorator parameters for runtime wrapper layers",
+            "variadic decorator parameters do not yet have a source-level runtime literal form",
+        ));
+    }
+
+    let mut values = vec![None; declaration.parameters.len()];
+    let mut next_positional = 0usize;
+    for argument in &application.arguments {
+        if argument.is_spread {
+            return Err(fail(
+                argument.span,
+                "pass wrapper values as ordinary positional or named constants",
+                "spread application values cannot be materialized as scalar wrapper bindings",
+            ));
+        }
+        let index = if let Some(name) = &argument.name {
+            declaration
+                .parameters
+                .iter()
+                .position(|parameter| parameter.name.name == *name)
+        } else {
+            while next_positional < values.len() && values[next_positional].is_some() {
+                next_positional += 1;
+            }
+            let index = (next_positional < values.len()).then_some(next_positional);
+            next_positional = next_positional.saturating_add(1);
+            index
+        };
+        let Some(index) = index else {
+            return Err(fail(
+                argument.span,
+                "match every supplied value to a declared decorator parameter",
+                "the resolved application argument has no decorator parameter slot",
+            ));
+        };
+        if values[index].is_some() {
+            return Err(fail(
+                argument.span,
+                "supply each runtime wrapper parameter once",
+                "the decorator parameter receives multiple values",
+            ));
+        }
+        let expression = match argument.ty.base {
+            zirk_sema::Base::Singleton(id) => checked
+                .singleton_values
+                .get(id as usize)
+                .and_then(|value| wrapper_literal_from_constant(value, argument.span)),
+            _ => wrapper_literal_from_source(&argument.expression),
+        };
+        let Some(expression) = expression else {
+            return Err(fail(
+                argument.span,
+                "use an immutable scalar constant (String, Boolean, integer, Char, Duration, or null)",
+                "runtime wrappers receive detached literals only; aggregates, handles, and dynamic expressions are not captured",
+            ));
+        };
+        values[index] = Some(expression);
+    }
+
+    declaration
+        .parameters
+        .iter()
+        .zip(values)
+        .map(|(parameter, value)| {
+            let expression = match value {
+                Some(expression) => expression,
+                None => match parameter.default.as_ref() {
+                    Some(default) => wrapper_literal_from_source(default).ok_or_else(|| {
+                        fail(
+                            default.span(),
+                            "write a supported literal default for parameters captured by runtime wrappers",
+                            "a default expression cannot be re-evaluated by generated runtime code",
+                        )
+                    })?,
+                    None if parameter.optional => Expr::Null(NullLit {
+                        span: application.application_span,
+                    }),
+                    None => {
+                        return Err(fail(
+                            application.application_span,
+                            "supply every required decorator parameter",
+                            "a required wrapper parameter has no value in this application",
+                        ));
+                    }
+                },
+            };
+            let mut parameter = parameter.clone();
+            parameter.decorators.clear();
+            Ok((parameter, expression))
+        })
+        .collect()
+}
+
+fn wrapper_literal_from_source(expression: &Expr) -> Option<Expr> {
+    match expression {
+        Expr::Int(value) => Some(Expr::Int(value.clone())),
+        Expr::Duration(value) => Some(Expr::Duration(value.clone())),
+        Expr::Char(value) => Some(Expr::Char(value.clone())),
+        Expr::Str(value) => Some(Expr::Str(value.clone())),
+        Expr::Bool(value) => Some(Expr::Bool(value.clone())),
+        Expr::Null(value) => Some(Expr::Null(value.clone())),
+        _ => None,
+    }
+}
+
+fn wrapper_literal_from_constant(value: &zirk_sema::CanonicalConst, span: Span) -> Option<Expr> {
+    use zirk_sema::ConstValue;
+    Some(match &value.value {
+        ConstValue::Boolean(value) => Expr::Bool(BoolLit {
+            value: *value,
+            span,
+        }),
+        ConstValue::Integer { value, .. } => Expr::Int(IntLit {
+            value: *value,
+            span,
+        }),
+        ConstValue::BigUnsigned { value, .. } => Expr::Int(IntLit {
+            value: i128::try_from(*value).ok()?,
+            span,
+        }),
+        ConstValue::String(value) => Expr::Str(StrLit {
+            value: value.clone(),
+            span,
+        }),
+        ConstValue::Char(value) => Expr::Char(CharLit {
+            value: value.clone(),
+            span,
+        }),
+        ConstValue::Duration(nanos) => Expr::Duration(DurationLit {
+            nanos: *nanos,
+            span,
+        }),
+        ConstValue::Null => Expr::Null(NullLit { span }),
+        _ => return None,
+    })
+}
+
+#[allow(clippy::result_large_err)] // Diagnostics carry multiple source labels and related expansion context.
 fn decode_generated_descriptor(
     sources: &SourceMap,
     decorator_name: &str,
@@ -5581,6 +6399,313 @@ fn decode_generated_descriptor(
     })
 }
 
+// The metadata decoder needs the declaration and both source origins to emit
+// complete, actionable diagnostics without dropping provenance.
+#[allow(clippy::result_large_err, clippy::too_many_arguments)]
+fn decode_framework_metadata_emission(
+    sources: &SourceMap,
+    decorator_name: &str,
+    target_name: &str,
+    target_kind: DecoratorTargetKind,
+    target_span: Span,
+    application_span: Span,
+    target_metadata: CompileTimeInput,
+    intrinsic: &CompileTimeIntrinsicEvent,
+) -> Result<TargetMetadataEmission, Diagnostic> {
+    let [
+        CompileTimeInput::String(schema),
+        value @ CompileTimeInput::TypedRecord {
+            type_name, fields, ..
+        },
+    ] = intrinsic.arguments.as_slice()
+    else {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` requires a schema name and typed record for `builder.emit_metadata`"
+            ),
+            intrinsic.span,
+            "framework metadata emission accepts `(schema: String, descriptor: typed-record)`",
+            Some(
+                "use one of `route`, `provider`, `component`, or `persistence` with its matching descriptor record",
+            ),
+        ));
+    };
+    let fields_for_schema: (&str, &[&str]) = match schema.as_str() {
+        "route" => (
+            "RouteDescriptor",
+            &["method", "path", "handler", "response_type", "media_types"],
+        ),
+        "route_parameter" => (
+            "RouteParameterDescriptor",
+            &[
+                "parameter",
+                "position",
+                "label",
+                "type_name",
+                "binding",
+                "key",
+                "validators",
+            ],
+        ),
+        "route_error" => (
+            "RouteErrorDescriptor",
+            &["error_type", "status", "public_message"],
+        ),
+        "provider" => (
+            "ProviderDescriptor",
+            &[
+                "token",
+                "qualifier",
+                "implementation",
+                "factory",
+                "scope",
+                "dependencies",
+            ],
+        ),
+        "component" => (
+            "ComponentDescriptor",
+            &["component", "template_input", "bindings"],
+        ),
+        "persistence" => (
+            "PersistenceDescriptor",
+            &["entity", "table", "fields", "constraints"],
+        ),
+        _ => ("", &[]),
+    };
+    if fields_for_schema.0.is_empty() || type_name != fields_for_schema.0 {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` emitted an unsupported framework metadata schema `{schema}`"
+            ),
+            intrinsic.span,
+            "framework metadata uses closed version-1 schemas and each schema has one matching nominal descriptor type",
+            Some(
+                "match `route` with `RouteDescriptor`, `provider` with `ProviderDescriptor`, `component` with `ComponentDescriptor`, or `persistence` with `PersistenceDescriptor`",
+            ),
+        ));
+    }
+    if schema == "route_parameter" && target_kind != DecoratorTargetKind::Parameter {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` can emit route parameter metadata only for a parameter target"
+            ),
+            intrinsic.span,
+            "route parameter bindings are attached to one declared parameter",
+            Some("apply the decorator to a function or method parameter"),
+        ));
+    }
+    if schema == "route_error"
+        && !matches!(
+            target_kind,
+            DecoratorTargetKind::Function | DecoratorTargetKind::Method
+        )
+    {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` can emit route error metadata only for a function or method target"
+            ),
+            intrinsic.span,
+            "declared HTTP error mappings belong to the route handler that declares the effect",
+            Some("apply the error mapping decorator to the route handler"),
+        ));
+    }
+    let actual_fields = fields
+        .iter()
+        .map(|(name, _)| name.as_str())
+        .collect::<std::collections::HashSet<_>>();
+    if actual_fields.len() != fields.len()
+        || actual_fields.len() != fields_for_schema.1.len()
+        || fields_for_schema
+            .1
+            .iter()
+            .any(|field| !actual_fields.contains(field))
+        || fields
+            .iter()
+            .any(|(_, value)| compile_time_input_expression(value, intrinsic.span).is_none())
+    {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` emitted malformed `{schema}` metadata for `{target_name}`"
+            ),
+            intrinsic.span,
+            "metadata descriptors require every declared field exactly once and only detached scalar, sequence, or record values",
+            Some(
+                "check the closed descriptor field list and remove duplicate, unknown, or non-detached fields",
+            ),
+        ));
+    }
+    if schema == "route_parameter" {
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value)
+        };
+        let string_field = |name: &str| match field(name) {
+            Some(CompileTimeInput::String(value)) => Some(value.as_str()),
+            _ => None,
+        };
+        let binding = string_field("binding");
+        let position = string_field("position").and_then(|value| value.parse::<u32>().ok());
+        let validators = match field("validators") {
+            Some(CompileTimeInput::Sequence(values)) => values.iter().all(|value| {
+                matches!(value, CompileTimeInput::String(name) if parse_route_validator(name).is_ok())
+            }),
+            _ => false,
+        };
+        if !matches!(
+            binding,
+            Some("path" | "query" | "header" | "cookie" | "json_body" | "dependency")
+        ) || position.is_none()
+            || !validators
+        {
+            return Err(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{decorator_name}` emitted an invalid route parameter binding for `{target_name}`"
+                ),
+                intrinsic.span,
+                "route bindings require a supported source, a non-negative parameter position, and closed validators",
+                Some(
+                    "use path, query, header, cookie, json_body, or dependency with required, non_empty, min, max, min_length, or max_length validators",
+                ),
+            ));
+        }
+    }
+    if schema == "route_error" {
+        let field = |name: &str| {
+            fields
+                .iter()
+                .find(|(field, _)| field == name)
+                .map(|(_, value)| value)
+        };
+        let error_type = matches!(field("error_type"), Some(CompileTimeInput::String(value)) if !value.is_empty());
+        let status = matches!(field("status"), Some(CompileTimeInput::Value(value)) if value.as_signed_integer().is_some_and(|(_, status)| (400..=599).contains(&status)));
+        let public_message = matches!(field("public_message"), Some(CompileTimeInput::String(value)) if !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control));
+        if !error_type || !status || !public_message {
+            return Err(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{decorator_name}` emitted an invalid route error mapping for `{target_name}`"
+                ),
+                intrinsic.span,
+                "route error mappings require a declared error type, an HTTP status from 400 through 599, and a safe public message of at most 256 characters",
+                Some(
+                    "use RouteErrorDescriptor(error_type, status, public_message) with a valid declared error",
+                ),
+            ));
+        }
+    }
+    let target_reference = compiler_declaration_reference(
+        sources,
+        target_span,
+        target_name,
+        target_kind,
+        &target_metadata,
+    );
+    if schema == "route"
+        && matches!(
+            target_kind,
+            DecoratorTargetKind::Function | DecoratorTargetKind::Method
+        )
+        && target_reference.visibility() != "public"
+    {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` cannot export inaccessible route target `{target_name}`"
+            ),
+            intrinsic.span,
+            "route handlers must be publicly visible to the generated router",
+            Some(
+                "make the route handler public or emit a framework descriptor that does not expose it as an HTTP handler",
+            ),
+        ));
+    }
+    Ok(TargetMetadataEmission {
+        schema: schema.clone(),
+        record_type: type_name.clone(),
+        value: value.clone(),
+        target_metadata,
+        target_reference,
+        target_kind,
+        target_name: target_name.to_owned(),
+        target_span,
+        intrinsic_span: intrinsic.span,
+        decorator_name: decorator_name.to_owned(),
+        application_span,
+    })
+}
+
+fn compiler_declaration_reference(
+    sources: &SourceMap,
+    target_span: Span,
+    target_name: &str,
+    target_kind: DecoratorTargetKind,
+    target_metadata: &CompileTimeInput,
+) -> DeclarationReference {
+    use sha2::{Digest, Sha256};
+
+    let source = sources.file(target_span.file);
+    let (package, module) = source.identity().map_or_else(
+        || {
+            let module = std::path::Path::new(source.name())
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or(source.name())
+                .to_owned();
+            ("<local>".to_owned(), module)
+        },
+        |identity| {
+            (
+                identity.package.clone(),
+                identity.canonical_module_path.clone(),
+            )
+        },
+    );
+    let visibility = match target_metadata {
+        CompileTimeInput::Record(values) => match values.get(4) {
+            Some(CompileTimeInput::String(value)) => value.clone(),
+            _ => "internal".to_owned(),
+        },
+        _ => "internal".to_owned(),
+    };
+    let mut contract_digest = Sha256::new();
+    contract_digest.update(b"zirk-framework-target-contract-v1\0");
+    contract_digest.update(format!("{target_metadata:?}").as_bytes());
+    let contract_fingerprint = format!("sha256:{:x}", contract_digest.finalize());
+    let source_anchor = format!(
+        "{}:{}:{}:{}:{}",
+        package,
+        module,
+        decorator_target_name(target_kind),
+        target_span.start,
+        target_span.end
+    );
+    DeclarationReference::compiler_generated(
+        package,
+        module,
+        target_name,
+        source_anchor,
+        visibility,
+        contract_fingerprint,
+    )
+}
+
+#[allow(clippy::result_large_err)] // Staging returns diagnostics by value and boxes only at external boundaries.
 fn decode_registry_entry(
     sources: &SourceMap,
     decorator_name: &str,
@@ -5655,6 +6780,7 @@ fn decode_registry_entry(
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::result_large_err)] // Staging carries application provenance with its diagnostic.
 fn decode_generated_application(
     sources: &SourceMap,
     decorator_name: &str,
@@ -5710,6 +6836,7 @@ fn decode_generated_application(
     })
 }
 
+#[allow(clippy::too_many_arguments, clippy::result_large_err)] // Staging carries application provenance with its diagnostic.
 fn decode_generated_validator(
     sources: &SourceMap,
     decorator_name: &str,
@@ -6032,6 +7159,51 @@ fn wrapper_arm_block(arm: &DecoratorArm) -> Block {
     }
 }
 
+fn wrapper_template_file(
+    sources: &mut SourceMap,
+    application_span: Span,
+    template_span: Span,
+    files: &mut HashMap<Span, FileId>,
+) -> FileId {
+    if let Some(file) = files.get(&application_span) {
+        return *file;
+    }
+    let source = sources.file(template_span.file);
+    let source_name = source.name().to_owned();
+    let source_text = source.text().to_owned();
+    // Keep the original name and text so diagnostics retain the template's
+    // source line and expansion-origin lookup can still find its declaration.
+    // A distinct FileId gives semantic maps a per-application key.
+    let generated = sources.add(SourceFile::new(source_name, source_text));
+    files.insert(application_span, generated);
+    generated
+}
+
+fn import_for_wrapper_file(import: &ImportDecl, file: FileId) -> ImportDecl {
+    let mut import = import.clone();
+    import.span = Span::in_file(file, import.span.start, import.span.end);
+    for name in &mut import.names {
+        name.span = Span::in_file(file, name.span.start, name.span.end);
+        name.name.span = Span::in_file(file, name.name.span.start, name.name.span.end);
+        if let Some(alias) = &mut name.alias {
+            alias.span = Span::in_file(file, alias.span.start, alias.span.end);
+        }
+    }
+    match &mut import.source {
+        ImportSource::Local { span, .. } | ImportSource::Package { span, .. } => {
+            *span = Span::in_file(file, span.start, span.end);
+        }
+    }
+    import
+}
+
+fn use_for_wrapper_file(use_decl: &UseDecl, file: FileId) -> UseDecl {
+    let mut use_decl = use_decl.clone();
+    use_decl.span = Span::in_file(file, use_decl.span.start, use_decl.span.end);
+    use_decl.name.span = Span::in_file(file, use_decl.name.span.start, use_decl.name.span.end);
+    use_decl
+}
+
 fn renamed_wrapper_params(
     params: &[Param],
     target_span: Span,
@@ -6056,6 +7228,7 @@ fn renamed_wrapper_params(
     (renamed, renames)
 }
 
+#[allow(clippy::too_many_arguments)] // Wrapper composition consumes a complete target expansion context.
 fn compose_wrapper_layers(
     target_body: &mut Block,
     target_params: &[Param],
@@ -6065,6 +7238,7 @@ fn compose_wrapper_layers(
     target_name: &str,
     target_span: Span,
     sources: &SourceMap,
+    template_files: &HashMap<Span, FileId>,
     sink: &mut DiagnosticSink,
 ) -> bool {
     let Some(returns_type_name) = returns_type_name else {
@@ -6119,68 +7293,89 @@ fn compose_wrapper_layers(
 
     let mut current_callable = base_name;
     for (layer_index, wrapper) in wrappers.iter().rev().enumerate() {
-        let (layer_params, layer_renames) =
+        let template_file = *template_files
+            .get(&wrapper.application_span)
+            .expect("each staged wrapper has a unique template source file");
+        let mut arm = wrapper.arm.clone();
+        arm.span = Span::in_file(template_file, arm.span.start, arm.span.end);
+        for binding in &mut arm.bindings {
+            wrapper_spans::pattern(binding, template_file);
+        }
+        wrapper_spans::arm_body(&mut arm.body, template_file);
+        let (layer_params, mut layer_renames) =
             renamed_wrapper_params(target_params, target_span, layer_index + 1);
+        // Captures and target parameters receive separate generated locals.
+        // If source names collide, the decorator's declared parameter keeps
+        // lexical precedence inside its own wrapper template.
+        layer_renames.extend(wrapper.parameter_renames.clone());
         let mut layer_statements = Vec::new();
-        match wrapper.arm.variant.as_str() {
+        match arm.variant.as_str() {
             "Around" => {
-                if let Some(Pattern::Binding(next)) = wrapper.arm.bindings.first() {
-                    layer_statements.push(Stmt::Let(LetStmt {
+                if let Some(Pattern::Binding(next)) = arm.bindings.first() {
+                    let binding = Stmt::Let(LetStmt {
                         mutability: Mutability::Immutable,
                         pattern: Pattern::Binding(next.clone()),
                         ty: None,
-                        init: Some(Expr::Path(Ident::new(&current_callable, wrapper.arm.span))),
-                        span: wrapper.arm.span,
-                    }));
-                }
-                let mut body = wrapper_arm_block(&wrapper.arm);
-                replace_target_name_in_block(
-                    &mut body,
-                    &wrapper.target_binding,
-                    target_name,
-                    Some(&layer_renames),
-                );
-                layer_statements.extend(body.statements);
-            }
-            "Before" => {
-                let mut body = wrapper_arm_block(&wrapper.arm);
-                replace_target_name_in_block(
-                    &mut body,
-                    &wrapper.target_binding,
-                    target_name,
-                    Some(&layer_renames),
-                );
-                layer_statements.extend(body.statements);
-                let call =
-                    call_decorator_callable(&current_callable, &layer_params, wrapper.arm.span);
-                if is_void {
-                    layer_statements.push(Stmt::Expr(ExprStmt {
-                        expr: call,
-                        span: wrapper.arm.span,
-                    }));
-                } else {
-                    layer_statements.push(Stmt::Return(ReturnStmt {
-                        value: Some(call),
-                        span: wrapper.arm.span,
-                    }));
-                }
-            }
-            "After" => {
-                let call =
-                    call_decorator_callable(&current_callable, &layer_params, wrapper.arm.span);
-                if is_void {
-                    layer_statements.push(Stmt::Expr(ExprStmt {
-                        expr: call,
-                        span: wrapper.arm.span,
-                    }));
-                    let mut body = wrapper_arm_block(&wrapper.arm);
+                        init: Some(Expr::Path(Ident::new(&current_callable, arm.span))),
+                        span: arm.span,
+                    });
+                    let mut body = wrapper_arm_block(&arm);
+                    body.statements.insert(0, binding);
                     replace_target_name_in_block(
                         &mut body,
                         &wrapper.target_binding,
                         target_name,
                         Some(&layer_renames),
                     );
-                    layer_statements.extend(body.statements);
+                    append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
+                } else {
+                    let mut body = wrapper_arm_block(&arm);
+                    replace_target_name_in_block(
+                        &mut body,
+                        &wrapper.target_binding,
+                        target_name,
+                        Some(&layer_renames),
+                    );
+                    append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
+                }
+            }
+            "Before" => {
+                let mut body = wrapper_arm_block(&arm);
+                replace_target_name_in_block(
+                    &mut body,
+                    &wrapper.target_binding,
+                    target_name,
+                    Some(&layer_renames),
+                );
+                append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
+                let call = call_decorator_callable(&current_callable, &layer_params, arm.span);
+                if is_void {
+                    layer_statements.push(Stmt::Expr(ExprStmt {
+                        expr: call,
+                        span: arm.span,
+                    }));
+                } else {
+                    layer_statements.push(Stmt::Return(ReturnStmt {
+                        value: Some(call),
+                        span: arm.span,
+                    }));
+                }
+            }
+            "After" => {
+                let call = call_decorator_callable(&current_callable, &layer_params, arm.span);
+                if is_void {
+                    layer_statements.push(Stmt::Expr(ExprStmt {
+                        expr: call,
+                        span: arm.span,
+                    }));
+                    let mut body = wrapper_arm_block(&arm);
+                    replace_target_name_in_block(
+                        &mut body,
+                        &wrapper.target_binding,
+                        target_name,
+                        Some(&layer_renames),
+                    );
+                    append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
                 } else {
                     let result_name = format!(
                         "__zirk_internal_decorator_result_{}_{}_{}",
@@ -6188,31 +7383,31 @@ fn compose_wrapper_layers(
                     );
                     layer_statements.push(Stmt::Let(LetStmt {
                         mutability: Mutability::Mutable,
-                        pattern: Pattern::Binding(Ident::new(&result_name, wrapper.arm.span)),
+                        pattern: Pattern::Binding(Ident::new(&result_name, arm.span)),
                         ty: None,
                         init: Some(call),
-                        span: wrapper.arm.span,
+                        span: arm.span,
                     }));
-                    let mut body = wrapper_arm_block(&wrapper.arm);
+                    let mut body = wrapper_arm_block(&arm);
                     replace_target_name_in_block(
                         &mut body,
                         &wrapper.target_binding,
                         target_name,
                         Some(&layer_renames),
                     );
-                    if let Some(Pattern::Binding(result_binding)) = wrapper.arm.bindings.first() {
+                    if let Some(Pattern::Binding(result_binding)) = arm.bindings.first() {
                         body.statements.insert(
                             0,
                             Stmt::Let(LetStmt {
                                 mutability: Mutability::Immutable,
                                 pattern: Pattern::Binding(result_binding.clone()),
                                 ty: None,
-                                init: Some(Expr::Path(Ident::new(&result_name, wrapper.arm.span))),
-                                span: wrapper.arm.span,
+                                init: Some(Expr::Path(Ident::new(&result_name, arm.span))),
+                                span: arm.span,
                             }),
                         );
                     }
-                    if let Some(Pattern::Binding(transform)) = wrapper.arm.bindings.get(1)
+                    if let Some(Pattern::Binding(transform)) = arm.bindings.get(1)
                         && !rewrite_after_transform_calls(&mut body, &transform.name, &result_name)
                     {
                         sink.emit(source_error(
@@ -6228,10 +7423,10 @@ fn compose_wrapper_layers(
                         ));
                         return false;
                     }
-                    layer_statements.extend(body.statements);
+                    append_runtime_wrapper_body(&mut layer_statements, body, wrapper);
                     layer_statements.push(Stmt::Return(ReturnStmt {
-                        value: Some(Expr::Path(Ident::new(&result_name, wrapper.arm.span))),
-                        span: wrapper.arm.span,
+                        value: Some(Expr::Path(Ident::new(&result_name, arm.span))),
+                        span: arm.span,
                     }));
                 }
             }
@@ -6243,16 +7438,16 @@ fn compose_wrapper_layers(
             return_type: TypeRef::new(returns_type_name, target_span),
             body: Box::new(LambdaBody::Block(Block {
                 statements: layer_statements,
-                span: wrapper.arm.span,
+                span: arm.span,
             })),
-            span: wrapper.arm.span,
+            span: arm.span,
         });
         statements.push(Stmt::Let(LetStmt {
             mutability: Mutability::Immutable,
-            pattern: Pattern::Binding(Ident::new(&layer_name, wrapper.arm.span)),
+            pattern: Pattern::Binding(Ident::new(&layer_name, arm.span)),
             ty: None,
             init: Some(layer_lambda),
-            span: wrapper.arm.span,
+            span: arm.span,
         }));
         current_callable = layer_name;
     }
@@ -6271,6 +7466,254 @@ fn compose_wrapper_layers(
     }
     target_body.statements = statements;
     true
+}
+
+/// A wrapper that does nothing except forward the exact target arguments has
+/// no runtime effect. Removing that layer avoids allocating its boxed
+/// `next` callable on every invocation while preserving the checked target
+/// contract, including generic and variadic argument shape.
+fn is_transparent_around_layer(wrapper: &StagedGeneratedWrapper, params: &[Param]) -> bool {
+    if params
+        .iter()
+        .any(|parameter| wrapper.parameter_renames.contains_key(&parameter.name.name))
+    {
+        return false;
+    }
+    let Some(Pattern::Binding(next)) = wrapper.arm.bindings.first() else {
+        return false;
+    };
+    if wrapper.arm.variant != "Around" || wrapper.arm.bindings.len() != 1 {
+        return false;
+    }
+    let ArmBody::Block(block) = &wrapper.arm.body else {
+        return false;
+    };
+    if block.statements.len() != 1 {
+        return false;
+    }
+    let Stmt::Return(return_stmt) = &block.statements[0] else {
+        return false;
+    };
+    let Some(Expr::Call(call)) = return_stmt.value.as_ref() else {
+        return false;
+    };
+    let Expr::Path(callee) = call.callee.as_ref() else {
+        return false;
+    };
+    if callee.name != next.name || !call.type_args.is_empty() || call.args.len() != params.len() {
+        return false;
+    }
+    call.args.iter().zip(params).all(|(argument, parameter)| {
+        if argument.name.is_some() || argument.is_spread != parameter.variadic {
+            return false;
+        }
+        matches!(
+            &argument.value,
+            Expr::Path(value) if value.name == parameter.name.name
+        )
+    })
+}
+
+/// Inlines a checked `Around` chain when each layer forwards the complete
+/// target signature exactly once and returns an expression around that call.
+/// The common path then becomes one ordinary target body instead of building
+/// one captured callable per layer on every invocation. More dynamic wrapper
+/// bodies keep the general callable implementation below.
+fn inline_forwarding_around_layers(
+    target_body: &mut Block,
+    target_params: &[Param],
+    wrappers: &[StagedGeneratedWrapper],
+    target_name: &str,
+    sources: &SourceMap,
+    template_files: &HashMap<Span, FileId>,
+) -> bool {
+    let [
+        Stmt::Return(ReturnStmt {
+            value: Some(target_expression),
+            span: return_span,
+        }),
+    ] = target_body.statements.as_slice()
+    else {
+        return false;
+    };
+    if wrappers.is_empty()
+        || wrappers
+            .iter()
+            .any(|wrapper| wrapper.arm.variant != "Around")
+    {
+        return false;
+    }
+
+    let next_names = wrappers
+        .iter()
+        .filter_map(|wrapper| match wrapper.arm.bindings.first() {
+            Some(Pattern::Binding(binding)) => Some(binding.name.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>();
+    if next_names.len() != wrappers.len()
+        || target_params
+            .iter()
+            .any(|parameter| next_names.contains(&parameter.name.name.as_str()))
+    {
+        return false;
+    }
+    let target_source = sources.slice(target_body.span);
+    if target_source
+        .split(|character: char| !(character.is_ascii_alphanumeric() || character == '_'))
+        .any(|word| next_names.contains(&word))
+    {
+        return false;
+    }
+
+    let mut expression = target_expression.clone();
+    for wrapper in wrappers.iter().rev() {
+        let template_file = *template_files
+            .get(&wrapper.application_span)
+            .expect("each staged wrapper has a unique template source file");
+        let mut arm = wrapper.arm.clone();
+        arm.span = Span::in_file(template_file, arm.span.start, arm.span.end);
+        for binding in &mut arm.bindings {
+            wrapper_spans::pattern(binding, template_file);
+        }
+        wrapper_spans::arm_body(&mut arm.body, template_file);
+        let Some(Pattern::Binding(next)) = arm.bindings.first() else {
+            return false;
+        };
+        let mut wrapper_body = wrapper_arm_block(&arm);
+        if wrapper_body.statements.len() != 1 {
+            return false;
+        }
+        replace_target_name_in_block(
+            &mut wrapper_body,
+            &wrapper.target_binding,
+            target_name,
+            Some(&wrapper.parameter_renames),
+        );
+        let Stmt::Return(ReturnStmt {
+            value: Some(mut wrapper_expression),
+            ..
+        }) = wrapper_body.statements.pop().expect("one wrapper return")
+        else {
+            return false;
+        };
+        let mut next_calls = 0;
+        if !replace_forwarded_next_call(
+            &mut wrapper_expression,
+            &next.name,
+            target_params,
+            &expression,
+            &mut next_calls,
+        ) || next_calls != 1
+        {
+            return false;
+        }
+        expression = wrapper_expression;
+    }
+
+    // Decorator arguments are compile-time-validated scalar expressions. The
+    // generated names are scoped in one block so they cannot collide with
+    // user locals in the target body.
+    let mut statements = Vec::new();
+    for wrapper in wrappers {
+        for (parameter, value) in &wrapper.parameter_bindings {
+            statements.push(Stmt::Let(LetStmt {
+                mutability: Mutability::Immutable,
+                pattern: Pattern::Binding(parameter.name.clone()),
+                ty: Some(parameter.ty.clone()),
+                init: Some(value.clone()),
+                span: wrapper.application_span,
+            }));
+        }
+    }
+    statements.push(Stmt::Return(ReturnStmt {
+        value: Some(expression),
+        span: *return_span,
+    }));
+    target_body.statements = vec![Stmt::Block(Block {
+        statements,
+        span: target_body.span,
+    })];
+    true
+}
+
+fn replace_forwarded_next_call(
+    expression: &mut Expr,
+    next_name: &str,
+    target_params: &[Param],
+    replacement: &Expr,
+    count: &mut usize,
+) -> bool {
+    match expression {
+        Expr::Call(call) if matches!(call.callee.as_ref(), Expr::Path(path) if path.name == next_name) =>
+        {
+            let forwards_target_arguments = call.type_args.is_empty()
+                && call.args.len() == target_params.len()
+                && call
+                    .args
+                    .iter()
+                    .zip(target_params)
+                    .all(|(argument, parameter)| {
+                        argument.name.is_none()
+                            && argument.is_spread == parameter.variadic
+                            && matches!(
+                                &argument.value,
+                                Expr::Path(path) if path.name == parameter.name.name
+                            )
+                    });
+            if !forwards_target_arguments {
+                return false;
+            }
+            *expression = replacement.clone();
+            *count += 1;
+            true
+        }
+        Expr::Binary(binary) => {
+            replace_forwarded_next_call(
+                &mut binary.left,
+                next_name,
+                target_params,
+                replacement,
+                count,
+            ) && replace_forwarded_next_call(
+                &mut binary.right,
+                next_name,
+                target_params,
+                replacement,
+                count,
+            )
+        }
+        Expr::Path(path) => path.name != next_name,
+        Expr::Int(_)
+        | Expr::Float(_)
+        | Expr::Duration(_)
+        | Expr::Regex(_)
+        | Expr::Char(_)
+        | Expr::Str(_)
+        | Expr::Bool(_)
+        | Expr::Null(_) => true,
+        _ => false,
+    }
+}
+
+fn hygienic_wrapper_parameter_bindings(
+    mut bindings: Vec<(Param, Expr)>,
+    target_span: Span,
+    application_span: Span,
+    arm_span: Span,
+) -> (Vec<(Param, Expr)>, HashMap<String, String>) {
+    let mut renames = HashMap::new();
+    for (index, (parameter, _)) in bindings.iter_mut().enumerate() {
+        let source_name = parameter.name.name.clone();
+        let generated_name = format!(
+            "__zirk_internal_decorator_capture_{}_{}_{}_{}_{}",
+            target_span.file.0, target_span.start, application_span.start, arm_span.start, index
+        );
+        renames.insert(source_name, generated_name.clone());
+        parameter.name = Ident::new(generated_name, parameter.name.span);
+        parameter.decorators.clear();
+    }
+    (bindings, renames)
 }
 
 fn call_decorator_callable(name: &str, params: &[Param], span: Span) -> Expr {
@@ -6297,7 +7740,7 @@ fn call_decorator_callable(name: &str, params: &[Param], span: Span) -> Expr {
 }
 
 fn apply_staged_generated_wrappers(
-    sources: &SourceMap,
+    sources: &mut SourceMap,
     program: &mut Program,
     staged: Vec<StagedGeneratedWrapper>,
     sink: &mut DiagnosticSink,
@@ -6316,6 +7759,7 @@ fn apply_staged_generated_wrappers(
     targets.sort_by_key(|(span, _)| (span.file.0, span.start));
 
     let mut valid = true;
+    let mut template_files = HashMap::new();
     for (_, mut wrappers) in targets {
         wrappers.sort_by_key(|wrapper| {
             (
@@ -6327,6 +7771,31 @@ fn apply_staged_generated_wrappers(
         let target_kind = wrappers[0].target_kind;
         let target_name = wrappers[0].target_name.clone();
         let returns = wrappers.iter().find_map(|wrapper| wrapper.returns);
+        for wrapper in &wrappers {
+            if template_files.contains_key(&wrapper.application_span) {
+                continue;
+            }
+            let template_file = wrapper_template_file(
+                sources,
+                wrapper.application_span,
+                wrapper.arm.span,
+                &mut template_files,
+            );
+            let imports = program
+                .imports
+                .iter()
+                .filter(|import| import.span.file == wrapper.arm.span.file)
+                .map(|import| import_for_wrapper_file(import, template_file))
+                .collect::<Vec<_>>();
+            program.imports.extend(imports);
+            let uses = program
+                .uses
+                .iter()
+                .filter(|use_decl| use_decl.span.file == wrapper.arm.span.file)
+                .map(|use_decl| use_for_wrapper_file(use_decl, template_file))
+                .collect::<Vec<_>>();
+            program.uses.extend(uses);
+        }
         let target_parts = match target_kind {
             DecoratorTargetKind::Function => {
                 find_function_at_span_mut(program, wrappers[0].target_span)
@@ -6359,10 +7828,43 @@ fn apply_staged_generated_wrappers(
             continue;
         };
 
+        // Keep provenance and compile-time expansion events, but omit a
+        // per-call callable allocation for layers that only forward `next`.
+        wrappers.retain(|wrapper| !is_transparent_around_layer(wrapper, &params));
+        if wrappers.is_empty() {
+            continue;
+        }
+
+        if wrappers.len() > MAX_RUNTIME_WRAPPER_LAYERS {
+            let overflowing = &wrappers[MAX_RUNTIME_WRAPPER_LAYERS];
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorated target `{target_name}` exceeds the maximum of {MAX_RUNTIME_WRAPPER_LAYERS} runtime wrapper layers"
+                ),
+                overflowing.application_span,
+                "remove a runtime wrapper or combine its behavior with another layer",
+                None,
+            ));
+            valid = false;
+            continue;
+        }
+
         if wrappers
             .iter()
             .any(|wrapper| wrapper.arm.variant == "Around")
         {
+            if inline_forwarding_around_layers(
+                body,
+                &params,
+                &wrappers,
+                &target_name,
+                sources,
+                &template_files,
+            ) {
+                continue;
+            }
             if !compose_wrapper_layers(
                 body,
                 &params,
@@ -6372,6 +7874,7 @@ fn apply_staged_generated_wrappers(
                 &target_name,
                 wrappers[0].target_span,
                 sources,
+                &template_files,
                 sink,
             ) {
                 valid = false;
@@ -6404,8 +7907,9 @@ fn apply_staged_generated_wrappers(
                     &mut block,
                     &wrapper.target_binding,
                     &target_name,
-                    None,
+                    Some(&wrapper.parameter_renames),
                 );
+                prepend_runtime_parameter_bindings(&mut block, wrapper);
                 block
             })
             .collect::<Vec<_>>();
@@ -6417,8 +7921,9 @@ fn apply_staged_generated_wrappers(
                     &mut block,
                     &wrapper.target_binding,
                     &target_name,
-                    None,
+                    Some(&wrapper.parameter_renames),
                 );
+                prepend_runtime_parameter_bindings(&mut block, wrapper);
                 block
             })
             .collect::<Vec<_>>();
@@ -6492,7 +7997,18 @@ fn wrap_target_with_catches(
             return false;
         }
         let mut handler = wrapper_arm_block(&wrapper.arm);
-        replace_target_name_in_block(&mut handler, &wrapper.target_binding, target_name, None);
+        replace_target_name_in_block(
+            &mut handler,
+            &wrapper.target_binding,
+            target_name,
+            Some(&wrapper.parameter_renames),
+        );
+        let mut scoped_handler = Vec::new();
+        append_runtime_wrapper_body(&mut scoped_handler, handler, wrapper);
+        handler = Block {
+            statements: scoped_handler,
+            span: wrapper.arm.span,
+        };
         let binding_name = match wrapper.arm.bindings.first() {
             Some(Pattern::Binding(binding)) => binding.name.clone(),
             Some(Pattern::Wildcard(_)) => format!(
@@ -6536,6 +8052,48 @@ fn wrap_target_with_catches(
     }
     *target_body = inner;
     true
+}
+
+fn prepend_runtime_parameter_bindings(block: &mut Block, wrapper: &StagedGeneratedWrapper) {
+    if wrapper.parameter_bindings.is_empty() {
+        return;
+    }
+    let mut bindings = wrapper
+        .parameter_bindings
+        .iter()
+        .map(|(parameter, value)| {
+            Stmt::Let(LetStmt {
+                mutability: Mutability::Immutable,
+                pattern: Pattern::Binding(parameter.name.clone()),
+                ty: Some(parameter.ty.clone()),
+                init: Some(value.clone()),
+                span: wrapper.application_span,
+            })
+        })
+        .collect::<Vec<_>>();
+    bindings.append(&mut block.statements);
+    block.statements = bindings;
+}
+
+fn append_runtime_wrapper_body(
+    output: &mut Vec<Stmt>,
+    body: Block,
+    wrapper: &StagedGeneratedWrapper,
+) {
+    if wrapper.parameter_bindings.is_empty() {
+        output.push(Stmt::Block(body));
+        return;
+    }
+    // Captured decorator values live in a separate lexical scope from both
+    // target parameters and locals declared by the wrapper template. This
+    // keeps a parameter such as `value` from colliding with a target argument
+    // or changing the meaning of a same-named local inside the template.
+    let mut captures = Block {
+        statements: vec![Stmt::Block(body)],
+        span: wrapper.application_span,
+    };
+    prepend_runtime_parameter_bindings(&mut captures, wrapper);
+    output.push(Stmt::Block(captures));
 }
 
 fn apply_staged_generated_validators(
@@ -6755,12 +8313,12 @@ fn insert_parameter_validation(
                 }
             }
             for method in &mut class.methods {
-                if method.params.iter().any(|parameter| parameter.span == span) {
-                    if let Some(body) = &mut method.body {
-                        include_throw_type(&mut method.throws, throw_type, generated_span);
-                        body.statements.insert(0, statement.clone());
-                        return true;
-                    }
+                if method.params.iter().any(|parameter| parameter.span == span)
+                    && let Some(body) = &mut method.body
+                {
+                    include_throw_type(&mut method.throws, throw_type, generated_span);
+                    body.statements.insert(0, statement.clone());
+                    return true;
                 }
             }
             if in_classes(
@@ -6930,6 +8488,7 @@ fn insert_validation_before_returns_and_at_end(block: &mut Block, statement: Stm
     visit(block, &statement, true);
 }
 
+#[allow(clippy::too_many_arguments)] // Return rewriting shares one target and wrapper validation context.
 fn rewrite_target_returns(
     block: &mut Block,
     wrappers: &[StagedGeneratedWrapper],
@@ -6950,7 +8509,12 @@ fn rewrite_target_returns(
         valid: &mut bool,
     ) -> Block {
         let mut block = wrapper_arm_block(&wrapper.arm);
-        replace_target_name_in_block(&mut block, &wrapper.target_binding, target_name, None);
+        replace_target_name_in_block(
+            &mut block,
+            &wrapper.target_binding,
+            target_name,
+            Some(&wrapper.parameter_renames),
+        );
         if let Some(value_name) = value_name {
             let result_pattern = wrapper.arm.bindings.first();
             if let Some(Pattern::Binding(binding)) = result_pattern {
@@ -6984,9 +8548,15 @@ fn rewrite_target_returns(
                 Some("write `transform(value);` as a direct statement in the `After` arm"),
             ));
         }
-        block
+        let mut scoped = Vec::new();
+        append_runtime_wrapper_body(&mut scoped, block, wrapper);
+        Block {
+            statements: scoped,
+            span: wrapper.arm.span,
+        }
     }
 
+    #[allow(clippy::too_many_arguments)] // Recursive rewriting shares the same validation and diagnostic state.
     fn wrap_return(
         statement: ReturnStmt,
         wrappers: &[StagedGeneratedWrapper],
@@ -7037,6 +8607,7 @@ fn rewrite_target_returns(
         output
     }
 
+    #[allow(clippy::too_many_arguments)] // Recursive rewriting shares the same validation and diagnostic state.
     fn visit_block(
         block: &mut Block,
         wrappers: &[StagedGeneratedWrapper],
@@ -7718,6 +9289,7 @@ fn apply_staged_generated_members(
     true
 }
 
+#[allow(clippy::too_many_arguments)] // Expansion state is shared across bounded transactional rounds.
 fn apply_staged_generated_applications(
     sources: &SourceMap,
     program: &mut Program,
@@ -7725,6 +9297,7 @@ fn apply_staged_generated_applications(
     generated_application_shapes: &mut HashSet<String>,
     generated_application_trace: &mut Vec<String>,
     origins: &mut Vec<ExpansionOrigin>,
+    expansion_round: u32,
     sink: &mut DiagnosticSink,
 ) -> bool {
     for generated in staged {
@@ -7766,11 +9339,24 @@ fn apply_staged_generated_applications(
             "@{} -> @{} on class `{}`",
             generated.source_decorator_name, generated.decorator_name, generated.target_name
         ));
+        let decorator_declaration_span = program
+            .decorator_declarations
+            .iter()
+            .find(|declaration| declaration.name.name == generated.decorator_name)
+            .map_or(generated.intrinsic_span, |declaration| declaration.span);
         register_expansion_origin(
             sources,
             origins,
             generated.intrinsic_span,
             generated.application_span,
+            &generated.decorator_name,
+            decorator_declaration_span,
+            DecoratorTargetKind::Class,
+            &generated.target_name,
+            generated.target_span,
+            "GeneratedApplication",
+            "builder.apply_to_target",
+            expansion_round,
             format!(
                 "`@{}` generated `@{}` on class `{}`",
                 generated.source_decorator_name, generated.decorator_name, generated.target_name
@@ -7843,6 +9429,7 @@ fn merge_resolved_decorator_applications(
         .extend(source.decorator_application_groups.iter().cloned());
 }
 
+#[allow(clippy::too_many_arguments)] // This staging boundary needs every output collection to remain transaction-local.
 fn compile_time_execution_diagnostic(
     sources: &SourceMap,
     decorator_name: &str,
@@ -7852,11 +9439,13 @@ fn compile_time_execution_diagnostic(
     fallback_span: Span,
     target_span: Span,
     application_span: Span,
+    target_metadata: CompileTimeInput,
     execution: CompileTimeExecution,
     reports: &mut Vec<TargetReport>,
     staged_members: &mut Vec<StagedGeneratedMember>,
     staged_contracts: &mut Vec<StagedGeneratedContract>,
     staged_registry_entries: &mut Vec<StagedRegistryEntry>,
+    staged_framework_metadata: &mut Vec<TargetMetadataEmission>,
     staged_applications: &mut Vec<StagedDecoratorApplication>,
     staged_validators: &mut Vec<StagedGeneratedValidator>,
 ) -> Option<Diagnostic> {
@@ -7939,6 +9528,24 @@ fn compile_time_execution_diagnostic(
                 ) {
                     Ok(entry) => {
                         staged_registry_entries.push(entry);
+                        continue;
+                    }
+                    Err(diagnostic) => return Some(diagnostic),
+                }
+            }
+            if intrinsic.operation == "builder.emit_metadata" {
+                match decode_framework_metadata_emission(
+                    sources,
+                    decorator_name,
+                    target_name,
+                    target_kind,
+                    target_span,
+                    application_span,
+                    target_metadata.clone(),
+                    &intrinsic,
+                ) {
+                    Ok(emission) => {
+                        staged_framework_metadata.push(emission);
                         continue;
                     }
                     Err(diagnostic) => return Some(diagnostic),
@@ -8129,7 +9736,7 @@ fn target_reports(
         data
     });
     if let Some(metadata) = &mut metadata {
-        metadata.contracts = contracts_for_target_data(program, &metadata);
+        metadata.contracts = contracts_for_target_data(program, metadata);
     }
     let kind = match target.kind {
         DecoratorTargetKind::Class => "class",
@@ -8547,96 +10154,6 @@ fn method_has_body(
     }
 
     in_program(program, group)
-}
-
-fn target_has_generic_parameters(
-    program: &Program,
-    group: &zirk_sema::DecoratorApplicationGroup,
-) -> bool {
-    fn matches(span: Span, group: &zirk_sema::DecoratorApplicationGroup) -> bool {
-        span.file == group.target_span.file
-            && group.target_span.start <= span.start
-            && span.start <= group.target_span.end
-    }
-
-    fn in_program(program: &Program, group: &zirk_sema::DecoratorApplicationGroup) -> bool {
-        let function_has_generics = program
-            .functions
-            .iter()
-            .any(|function| matches(function.span, group) && !function.type_params.is_empty());
-        let method_has_generics = program.classes.iter().any(|class| {
-            class
-                .methods
-                .iter()
-                .any(|method| matches(method.span, group) && !method.type_params.is_empty())
-                || in_classes(&class.nested, group)
-        });
-        function_has_generics
-            || method_has_generics
-            || program
-                .modules
-                .iter()
-                .any(|module| in_program(&module.body, group))
-    }
-
-    fn in_classes(classes: &[ClassDecl], group: &zirk_sema::DecoratorApplicationGroup) -> bool {
-        classes.iter().any(|class| {
-            class
-                .methods
-                .iter()
-                .any(|method| matches(method.span, group) && !method.type_params.is_empty())
-                || in_classes(&class.nested, group)
-        })
-    }
-
-    match group.target_kind {
-        DecoratorTargetKind::Function | DecoratorTargetKind::Method => in_program(program, group),
-        _ => false,
-    }
-}
-
-fn target_has_variadic_parameters(
-    program: &Program,
-    group: &zirk_sema::DecoratorApplicationGroup,
-) -> bool {
-    fn matches(span: Span, group: &zirk_sema::DecoratorApplicationGroup) -> bool {
-        span.file == group.target_span.file
-            && group.target_span.start <= span.start
-            && span.start <= group.target_span.end
-    }
-
-    fn in_program(program: &Program, group: &zirk_sema::DecoratorApplicationGroup) -> bool {
-        let function_has_variadic = program.functions.iter().any(|function| {
-            matches(function.span, group)
-                && function.params.iter().any(|parameter| parameter.variadic)
-        });
-        let method_has_variadic = program.classes.iter().any(|class| {
-            class.methods.iter().any(|method| {
-                matches(method.span, group)
-                    && method.params.iter().any(|parameter| parameter.variadic)
-            }) || in_classes(&class.nested, group)
-        });
-        function_has_variadic
-            || method_has_variadic
-            || program
-                .modules
-                .iter()
-                .any(|module| in_program(&module.body, group))
-    }
-
-    fn in_classes(classes: &[ClassDecl], group: &zirk_sema::DecoratorApplicationGroup) -> bool {
-        classes.iter().any(|class| {
-            class.methods.iter().any(|method| {
-                matches(method.span, group)
-                    && method.params.iter().any(|parameter| parameter.variadic)
-            }) || in_classes(&class.nested, group)
-        })
-    }
-
-    match group.target_kind {
-        DecoratorTargetKind::Function | DecoratorTargetKind::Method => in_program(program, group),
-        _ => false,
-    }
 }
 
 #[derive(Debug, Clone)]
@@ -9674,6 +11191,28 @@ mod tests {
     }
 
     #[test]
+    fn route_path_normalization_rejects_traversal_and_malformed_parameters() {
+        assert_eq!(
+            normalize_framework_route_path("/users/{user_id}/"),
+            Some("/users/{user_id}".into())
+        );
+        assert_eq!(normalize_framework_route_path("/"), Some("/".into()));
+        for invalid in [
+            "users",
+            "/users//items",
+            "/users/../admin",
+            "/users/./items",
+            "/users/{}/items",
+            "/users/{id/items",
+            "/users/{id}suffix",
+            "/users?active=true",
+            "/users\\admin",
+        ] {
+            assert_eq!(normalize_framework_route_path(invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn empty_target_decorators_resolve_then_erase_before_runtime_checking() {
         let (mut sources, program, mut sink) =
             parsed("@Noop fn main(): Void {}\nfn dec Noop() { function(target) {} }");
@@ -9782,6 +11321,82 @@ mod tests {
         .expect("expansion after one same-length target edit succeeds");
         assert!(changed_result.cache_stats.hits > 0);
         assert!(changed_result.cache_stats.invalidated_entries > 0);
+
+        let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    #[test]
+    fn persistent_cache_recomputes_changed_metadata_target_and_reuses_unchanged_peer() {
+        let source = "class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }\n\
+            fn dec Route() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"route\", RouteDescriptor(\"GET\", \"/\" + target.name, target.name, \"Void\", \"application/json\")); } _ => {} } } }\n\
+            @Route share fn Alpha(key: Int32): Void {}\n\
+            @Route share fn Bravo(key: Int32): Void {}";
+        let changed = source.replace("Alpha(key: Int32)", "Alpha(qty: Int32)");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-framework-metadata-cache-{unique}"));
+
+        let (mut cold_sources, cold_program, mut cold_sink) = parsed(source);
+        let cold = expand_with_project_cache(
+            &mut cold_sources,
+            &cold_program,
+            &[],
+            &cache_directory,
+            "/test/metadata-project",
+            &mut cold_sink,
+        )
+        .unwrap_or_else(|| panic!("{}", cold_sink.render(zirk_diagnostics::RenderStyle::Human)));
+        assert_eq!(cold.framework_metadata.len(), 2);
+
+        let (mut changed_sources, changed_program, mut changed_sink) = parsed(&changed);
+        let recomputed = expand_with_project_cache(
+            &mut changed_sources,
+            &changed_program,
+            &[],
+            &cache_directory,
+            "/test/metadata-project",
+            &mut changed_sink,
+        )
+        .unwrap_or_else(|| {
+            panic!(
+                "{}",
+                changed_sink.render(zirk_diagnostics::RenderStyle::Human)
+            )
+        });
+        assert!(recomputed.cache_stats.hits > 0);
+        assert!(recomputed.cache_stats.invalidated_entries > 0);
+        assert_eq!(recomputed.framework_metadata.len(), 2);
+        let cold_bravo = cold
+            .framework_metadata
+            .iter()
+            .find(|entry| entry.target_name == "Bravo")
+            .unwrap();
+        let cold_alpha = cold
+            .framework_metadata
+            .iter()
+            .find(|entry| entry.target_name == "Alpha")
+            .unwrap();
+        let new_alpha = recomputed
+            .framework_metadata
+            .iter()
+            .find(|entry| entry.target_name == "Alpha")
+            .unwrap();
+        let new_bravo = recomputed
+            .framework_metadata
+            .iter()
+            .find(|entry| entry.target_name == "Bravo")
+            .unwrap();
+        assert_eq!(
+            cold_bravo.target_reference.stable_id(),
+            new_bravo.target_reference.stable_id()
+        );
+        assert_ne!(
+            cold_alpha.target_reference.stable_id(),
+            new_alpha.target_reference.stable_id()
+        );
 
         let _ = std::fs::remove_dir_all(cache_directory);
     }
@@ -11016,6 +12631,217 @@ mod tests {
     }
 
     #[test]
+    fn framework_metadata_emission_is_detached_and_target_local_for_all_targets() {
+        let source = "class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }\n\
+             fn dec Route() {\n\
+                 class(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"route\", RouteDescriptor(\"GET\", \"/{target.kind}/{target.name}/{target.source_start}\", \"list_items\", \"List<Item>\", \"application/json\")); } _ => {} } }\n\
+                 attribute(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"route\", RouteDescriptor(\"GET\", \"/{target.kind}/{target.name}/{target.source_start}\", \"list_items\", \"List<Item>\", \"application/json\")); } _ => {} } }\n\
+                 function(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"route\", RouteDescriptor(\"GET\", \"/{target.kind}/{target.name}/{target.source_start}\", \"list_items\", \"List<Item>\", \"application/json\")); } _ => {} } }\n\
+                 method(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"route\", RouteDescriptor(\"GET\", \"/{target.kind}/{target.name}/{target.source_start}\", \"list_items\", \"List<Item>\", \"application/json\")); } _ => {} } }\n\
+                 parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"route\", RouteDescriptor(\"GET\", \"/{target.kind}/{target.name}/{target.source_start}\", \"list_items\", \"List<Item>\", \"application/json\")); } _ => {} } }\n\
+             }\n\
+             @Route class Controller { @Route id: Int32; @Route item(@Route id: Int32): Void {} }\n\
+             contract NamedValue {}\n\
+             @Route share fn generic<T from NamedValue>(value: T): T throws InvalidArgumentError { return value; }";
+        let (mut sources, program, mut sink) = parsed(source);
+        let result = expand(&mut sources, &program, &mut sink)
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+        assert_eq!(result.framework_metadata.len(), 5);
+        assert!(result.framework_metadata.windows(2).all(|pair| {
+            (
+                pair[0].target_reference.package(),
+                pair[0].target_reference.module(),
+                pair[0].target_reference.stable_id(),
+                pair[0].schema.as_str(),
+                pair[0].application_span.start,
+            ) <= (
+                pair[1].target_reference.package(),
+                pair[1].target_reference.module(),
+                pair[1].target_reference.stable_id(),
+                pair[1].schema.as_str(),
+                pair[1].application_span.start,
+            )
+        }));
+        for kind in [
+            DecoratorTargetKind::Class,
+            DecoratorTargetKind::Attribute,
+            DecoratorTargetKind::Function,
+            DecoratorTargetKind::Method,
+            DecoratorTargetKind::Parameter,
+        ] {
+            assert!(
+                result
+                    .framework_metadata
+                    .iter()
+                    .any(|record| record.target_kind == kind)
+            );
+        }
+        assert!(result.framework_metadata.iter().all(|record| {
+            record.schema == "route"
+                && record.record_type == "RouteDescriptor"
+                && record.application_span.file == record.target_span.file
+                && !record.target_name.is_empty()
+                && record.target_reference.package() == "<local>"
+                && record.target_reference.declaration() == record.target_name
+                && record.target_reference.stable_id().starts_with("sha256:")
+                && matches!(
+                    &record.target_metadata,
+                    CompileTimeInput::Record(values)
+                        if values.first() == Some(&CompileTimeInput::String(record.target_name.clone()))
+                )
+        }));
+        let generic_reference = result
+            .framework_metadata
+            .iter()
+            .find(|record| record.target_name == "generic")
+            .expect("generic handler metadata is emitted");
+        let CompileTimeInput::Record(target_metadata) = &generic_reference.target_metadata else {
+            panic!("the target snapshot is a typed record");
+        };
+        assert!(matches!(
+            target_metadata.get(3),
+            Some(CompileTimeInput::String(signature))
+                if signature.contains("<T from NamedValue>(value: T) -> T throws InvalidArgumentError")
+        ));
+        assert_eq!(generic_reference.target_reference.package(), "<local>");
+        assert_eq!(generic_reference.target_reference.visibility(), "public");
+        assert!(
+            generic_reference
+                .target_reference
+                .source_anchor()
+                .starts_with("<local>:decorator-expansion.zrk:function:")
+        );
+        assert!(
+            generic_reference
+                .target_reference
+                .contract_fingerprint()
+                .starts_with("sha256:")
+        );
+    }
+
+    #[test]
+    fn framework_metadata_emission_rejects_unknown_schemas_and_malformed_records() {
+        for (schema, record_fields, record_args) in [
+            (
+                "routes",
+                "public method: String, public path: String, public handler: String, public response_type: String, public media_types: String",
+                "\"GET\", \"/items\", \"list_items\", \"List<Item>\", \"application/json\"",
+            ),
+            (
+                "route",
+                "public method: String, public path: String, public handler: String, public response_type: String",
+                "\"GET\", \"/items\", \"list_items\", \"List<Item>\"",
+            ),
+        ] {
+            let source = format!(
+                "class RouteDescriptor {{ construct({record_fields}) {{}} }}\n\
+                 @Route fn list(): Void {{}}\n\
+                 fn dec Route() {{ function(target) {{ match target.transform {{ Augment(builder) => {{ builder.emit_metadata(\"{schema}\", RouteDescriptor({record_args})); }} _ => {{}} }} }} }}"
+            );
+            let (mut sources, program, mut sink) = parsed(&source);
+            assert!(expand(&mut sources, &program, &mut sink).is_none());
+            assert!(
+                sink.diagnostics().iter().any(|diagnostic| {
+                    diagnostic.code == Code::new("E0497") && diagnostic.message.contains("metadata")
+                }),
+                "{}",
+                sink.render(zirk_diagnostics::RenderStyle::Human)
+            );
+        }
+
+        let private_route = r#"class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
+            fn dec Route() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/private", "secret", "Void", "application/json")); } _ => {} } } }
+            @Route fn secret(): Void {}"#;
+        let (mut sources, program, mut sink) = parsed(private_route);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        assert!(sink.diagnostics().iter().any(|diagnostic| {
+            diagnostic.code == Code::new("E0497")
+                && diagnostic
+                    .message
+                    .contains("inaccessible route target `secret`")
+        }));
+    }
+
+    #[test]
+    fn duplicate_provider_metadata_reports_both_applications() {
+        let source = r#"class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: String) {} }
+            fn dec Provider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor("Logger", "", target.name, "", "application", "")); } _ => {} } } }
+            @Provider share fn LoggerA(): Void {}
+            @Provider share fn LoggerB(): Void {}"#;
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let duplicate = sink
+            .diagnostics()
+            .iter()
+            .find(|diagnostic| {
+                diagnostic
+                    .message
+                    .contains("duplicate framework metadata key")
+            })
+            .expect("duplicate provider key is diagnosed");
+        assert!(
+            duplicate
+                .related
+                .iter()
+                .any(|related| { related.message.contains("LoggerA") })
+        );
+    }
+
+    #[test]
+    fn route_parameter_metadata_is_limited_to_parameter_targets() {
+        let source = r#"class RouteParameterDescriptor { construct(public parameter: String, public position: String, public label: String, public type_name: String, public binding: String, public key: String, public validators: Array<String>) {} }
+            fn dec Query() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, "0", "page", target.type_name, "query", "page", ["required"])); } _ => {} } } parameter(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route_parameter", RouteParameterDescriptor(target.name, "0", "page", target.type_name, "query", "page", ["required"])); } _ => {} } } }
+            fn list(@Query page: Int32): Void {}"#;
+        let (mut sources, program, mut sink) = parsed(source);
+        let result = expand(&mut sources, &program, &mut sink)
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+        assert_eq!(result.framework_metadata.len(), 1);
+        assert_eq!(result.framework_metadata[0].schema, "route_parameter");
+        assert_eq!(
+            result.framework_metadata[0].target_kind,
+            DecoratorTargetKind::Parameter
+        );
+
+        let invalid = source.replace("fn list(@Query page", "@Query fn list(page");
+        let (mut sources, program, mut sink) = parsed(&invalid);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        assert!(
+            sink.diagnostics()
+                .iter()
+                .any(|diagnostic| { diagnostic.message.contains("only for a parameter target") }),
+            "{}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
+    }
+
+    #[test]
+    fn declaration_reference_ids_ignore_checkout_absolute_paths() {
+        let source = r#"class RouteDescriptor { construct(public method: String, public path: String, public handler: String, public response_type: String, public media_types: String) {} }
+            fn dec Route() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("route", RouteDescriptor("GET", "/items", target.name, "Void", "application/json")); } _ => {} } } }
+            @Route share fn list(): Void {}"#;
+        let mut ids = Vec::new();
+        for name in [
+            "/tmp/checkout-one/src/main.zrk",
+            "/Users/another-user/checkout-two/src/main.zrk",
+        ] {
+            let mut sources = SourceMap::new();
+            let file = sources.add(SourceFile::new(name, source));
+            let mut sink = DiagnosticSink::new();
+            let tokens = tokenize(sources.file(file), &mut sink);
+            let program = parse(sources.file(file), &tokens, &mut sink);
+            let result = expand(&mut sources, &program, &mut sink)
+                .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+            ids.push(
+                result.framework_metadata[0]
+                    .target_reference
+                    .stable_id()
+                    .to_owned(),
+            );
+        }
+        assert_eq!(ids[0], ids[1]);
+    }
+
+    #[test]
     fn metadata_inspection_uses_the_matching_value_for_all_five_target_kinds() {
         let (mut sources, program, mut sink) = parsed(
             "@Describe class User {\n\
@@ -11067,6 +12893,28 @@ mod tests {
                 "missing target metadata `{expected}` in {messages:?}"
             );
         }
+    }
+
+    #[test]
+    fn target_parameter_metadata_preserves_default_arguments_for_factory_generation() {
+        let (mut sources, program, mut sink) = parsed(
+            "@Check fn with_default(value: String = \"fallback\"): Void {}\n\
+             fn dec Check() { function(target) {\n\
+                 if target.name == \"with_default\" && target.parameters.length == 1 &&\n\
+                     target.parameters[0].name == \"value\" && target.parameters[0].has_default {\n\
+                     return 1;\n\
+                 }\n\
+                 return 0;\n\
+             } }",
+        );
+        let result = expand(&mut sources, &program, &mut sink)
+            .expect("typed default parameter metadata is available to expansion");
+        assert!(result.origins.is_empty());
+        assert!(
+            !sink.has_errors(),
+            "{}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
     }
 
     #[test]
@@ -11453,14 +13301,20 @@ mod tests {
             greet.body.statements.first(),
             Some(Stmt::Block(_))
         ));
-        assert!(
-            matches!(greet.body.statements.get(2), Some(Stmt::Block(block))
-            if block.statements.iter().any(|statement| {
-                matches!(statement, Stmt::Assign(assign)
-                    if matches!(&assign.target, AssignTarget::Name(name)
-                        if name.name.starts_with("__zirk_internal_decorator_result_")))
-            }))
-        );
+        fn contains_result_assignment(block: &Block) -> bool {
+            block.statements.iter().any(|statement| match statement {
+                Stmt::Assign(assign) => matches!(
+                    &assign.target,
+                    AssignTarget::Name(name)
+                        if name.name.starts_with("__zirk_internal_decorator_result_")
+                ),
+                Stmt::Block(nested) => contains_result_assignment(nested),
+                _ => false,
+            })
+        }
+        assert!(greet.body.statements.iter().any(|statement| {
+            matches!(statement, Stmt::Block(block) if contains_result_assignment(block))
+        }));
         assert!(
             matches!(greet.body.statements.last(), Some(Stmt::Return(ReturnStmt {
             value: Some(Expr::Path(name)), ..

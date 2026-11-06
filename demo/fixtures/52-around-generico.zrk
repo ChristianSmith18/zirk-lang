@@ -1,3 +1,5 @@
+import { stdout } from std.io;
+
 fn dec GenericAround() {
     function(target) {
         match target.transform {
@@ -20,7 +22,7 @@ fn identity<T>(value: T): T {
 }
 
 fn main(): Void {
-    _ = identity(7);
+    stdout.println(identity(7).to_string());
 }
 
 main();

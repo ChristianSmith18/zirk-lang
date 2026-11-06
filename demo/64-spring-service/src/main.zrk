@@ -1,0 +1,25 @@
+import { stdout } from std.io;
+import { UserRepository } from "./repository";
+import { open_transaction } from "./transaction";
+
+fn run_save(repository: UserRepository, should_fail: Boolean): Void {
+    match open_transaction() with transaction {
+        Ok(transaction) => {
+            try {
+                mut saved: Int32 = repository.save(transaction, 42, should_fail);
+                stdout.println("saved:" + saved.to_string());
+            } catch InvalidArgumentError(error) {
+                stdout.println("failed:" + error.message());
+            }
+        }
+        Error(_) => stdout.println("transaction-open-failed");
+    }
+}
+
+fn main(): Void {
+    mut repository: UserRepository = UserRepository();
+    run_save(repository, false);
+    run_save(repository, true);
+}
+
+main();

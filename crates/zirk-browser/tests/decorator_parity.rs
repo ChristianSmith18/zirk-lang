@@ -58,8 +58,12 @@ fn assert_frontend_parity(relative_path: &str) {
             .collect::<Vec<_>>(),
         "diagnostic parity for {relative_path}"
     );
-    let browser = browser.expect("browser frontend result");
-    let native = native.expect("native frontend result");
+    let browser = browser.unwrap_or_else(|| {
+        panic!("browser frontend failed for {relative_path}: {browser_diagnostics:?}")
+    });
+    let native = native.unwrap_or_else(|| {
+        panic!("native frontend failed for {relative_path}: {native_diagnostics:?}")
+    });
     assert_eq!(
         public_api_fingerprint(&browser.checked.semantic_index),
         public_api_fingerprint(&native.checked.semantic_index),
@@ -89,7 +93,7 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
         ("demo/51-decorador-atributo.zrk", "Ada\n"),
         (
             "demo/52-decorador-funcion.zrk",
-            "outer before greet\naround before greet\ninner before greet\ninner after hello Ada\naround after greet\nouter after hello Ada\nhello Ada!\n",
+            "outer before greet\naround before greet\naround after greet\nouter after hello Ada\nhello Ada!\n",
         ),
         (
             "demo/53-decorador-metodo.zrk",

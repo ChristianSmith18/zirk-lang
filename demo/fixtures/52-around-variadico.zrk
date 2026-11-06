@@ -1,0 +1,28 @@
+import { stdout } from std.io;
+
+fn dec VariadicAround() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        return next(...values);
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@VariadicAround
+fn first(...values: String): String {
+    return values[0];
+}
+
+fn main(): Void {
+    stdout.println(first("one", "two"));
+}
+
+main();

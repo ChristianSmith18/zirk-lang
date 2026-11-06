@@ -1,0 +1,9 @@
+import { Card } from demo.components;
+import { _zirk_render_Card } from demo.components::zirk_framework_components_generated;
+
+fn main(): Void throws InvalidArgumentError {
+    mut rendered: String = _zirk_render_Card(Card());
+    if rendered != "<article><h1>Zirk</h1><button>Guardar</button></article>" {
+        throw InvalidArgumentError("generated component output did not match the template");
+    }
+}

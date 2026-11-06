@@ -1,0 +1,55 @@
+class PersistenceFieldDescriptor {
+    construct(
+        public field: String,
+        public column: String,
+        public codec: String,
+        public key: Boolean,
+        public relation: String,
+    ) {}
+}
+
+class PersistenceConstraintDescriptor {
+    construct(public name: String, public kind: String, public fields: Array<String>) {}
+}
+
+class PersistenceDescriptor {
+    construct(
+        public entity: String,
+        public table: String,
+        public fields: List<PersistenceFieldDescriptor>,
+        public constraints: List<PersistenceConstraintDescriptor>,
+    ) {}
+}
+
+fn user_fields(): List<PersistenceFieldDescriptor> {
+    mut fields: List<PersistenceFieldDescriptor> = List();
+    fields.add(PersistenceFieldDescriptor("id", "user_id", "int32", true, ""));
+    fields.add(PersistenceFieldDescriptor("name", "display_name", "string", false, ""));
+    return fields;
+}
+
+fn user_constraints(): List<PersistenceConstraintDescriptor> {
+    mut constraints: List<PersistenceConstraintDescriptor> = List();
+    constraints.add(PersistenceConstraintDescriptor("users_name_idx", "index", ["name"]));
+    return constraints;
+}
+
+fn dec Entity(table: String) {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.emit_metadata(
+                    "persistence",
+                    PersistenceDescriptor(target.name, table, user_fields(), user_constraints()),
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+@Entity("users")
+share class User {
+    public inmut id: Int32;
+    public inmut name: String;
+}
