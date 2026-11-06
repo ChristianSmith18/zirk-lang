@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use zirk_diagnostics::Span;
-use zirk_ir::{InstKind, Module, Operand};
+use zirk_ir::{InstKind, IrType, Module, Operand};
 
 use crate::{
     BrowserSupport, CapabilityFailure, ExecutionResult, HeapEntry, Interpreter, InterpreterHost,
@@ -28,8 +28,43 @@ pub enum CompileTimeInput {
     TypedRecord {
         identity: CompileTimeRecordIdentity,
         type_name: String,
+        /// Statically declared field types, kept alongside runtime values so
+        /// compiler intrinsics can validate closed descriptor schemas.
+        field_types: Vec<(String, String)>,
         fields: Vec<(String, CompileTimeInput)>,
     },
+}
+
+/// Returns a stable source-style spelling for the IR types used in detached
+/// compile-time record layouts. Unknown shapes keep an explicit IR spelling
+/// and therefore cannot accidentally match one of the closed metadata types.
+pub(crate) fn ir_type_name(module: &Module, ty: IrType) -> Option<String> {
+    Some(match ty {
+        IrType::Void => "Void".into(),
+        IrType::Never => "Never".into(),
+        IrType::Int(width) => width.as_str().into(),
+        IrType::Float(width) => width.as_str().into(),
+        IrType::Decimal => "Decimal".into(),
+        IrType::Boolean => "Boolean".into(),
+        IrType::String => "String".into(),
+        IrType::Char => "Char".into(),
+        IrType::Object(id) => module.objects.get(id as usize)?.name.clone(),
+        IrType::Value(id) => module.values.get(id as usize)?.name.clone(),
+        IrType::Contract(id) => module.contracts.get(id as usize)?.name.clone(),
+        IrType::Enum(id) => module.enums.get(id as usize)?.name.clone(),
+        IrType::Array(id) => format!(
+            "Array<{}>",
+            ir_type_name(module, *module.array_types.get(id as usize)?)?
+        ),
+        IrType::List(id) => format!(
+            "List<{}>",
+            ir_type_name(module, *module.list_types.get(id as usize)?)?
+        ),
+        IrType::Nullable(nullable) => {
+            format!("{}?", ir_type_name(module, nullable.inner())?)
+        }
+        other => format!("{other:?}"),
+    })
 }
 
 /// Build-local nominal identity of a detached record type.
@@ -1020,6 +1055,7 @@ fn materialize_input(
         CompileTimeInput::TypedRecord {
             identity,
             type_name,
+            field_types,
             fields,
         } => {
             let (expected_identity, expected_name, layout_fields, object_layout) = match expected {
@@ -1054,11 +1090,28 @@ fn materialize_input(
             if expected_identity != *identity
                 || expected_name != type_name
                 || layout_fields.len() != fields.len()
+                || layout_fields.len() != field_types.len()
             {
                 return Err(ExecutionResult::InternalFailure(crate::InternalFailure {
                     message: format!(
                         "typed compile-time record `{type_name}` does not match {expected:?}"
                     ),
+                    span: Some(span),
+                }));
+            }
+            let actual_field_types = layout_fields
+                .iter()
+                .map(|field| ir_type_name(module, field.ty).map(|name| (field.name.clone(), name)))
+                .collect::<Option<Vec<_>>>()
+                .ok_or_else(|| {
+                    ExecutionResult::InternalFailure(crate::InternalFailure {
+                        message: "typed compile-time record has an invalid field type".into(),
+                        span: Some(span),
+                    })
+                })?;
+            if actual_field_types != *field_types {
+                return Err(ExecutionResult::InternalFailure(crate::InternalFailure {
+                    message: "typed compile-time record field types do not match its layout".into(),
                     span: Some(span),
                 }));
             }
@@ -1808,6 +1861,10 @@ mod tests {
             executor.execute_inputs_with_intrinsics(vec![CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Object(0),
                 type_name: "MemberDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("public".into(), "Boolean".into()),
+                ],
                 fields: vec![
                     (
                         "public".into(),
@@ -1827,6 +1884,10 @@ mod tests {
                 arguments: vec![CompileTimeInput::TypedRecord {
                     identity: CompileTimeRecordIdentity::Object(0),
                     type_name: "MemberDescriptor".into(),
+                    field_types: vec![
+                        ("name".into(), "String".into()),
+                        ("public".into(), "Boolean".into()),
+                    ],
                     fields: vec![
                         ("name".into(), CompileTimeInput::String("generated".into())),
                         (
@@ -1852,6 +1913,10 @@ mod tests {
             CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Object(1),
                 type_name: "MemberDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("public".into(), "Boolean".into()),
+                ],
                 fields: vec![
                     ("name".into(), CompileTimeInput::String("generated".into())),
                     (
@@ -1863,6 +1928,10 @@ mod tests {
             CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Object(0),
                 type_name: "OtherDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("public".into(), "Boolean".into()),
+                ],
                 fields: vec![
                     ("name".into(), CompileTimeInput::String("generated".into())),
                     (
@@ -1874,6 +1943,10 @@ mod tests {
             CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Object(0),
                 type_name: "MemberDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("public".into(), "Boolean".into()),
+                ],
                 fields: vec![
                     ("name".into(), CompileTimeInput::String("generated".into())),
                     ("name".into(), CompileTimeInput::String("duplicate".into())),
@@ -1882,6 +1955,10 @@ mod tests {
             CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Object(0),
                 type_name: "MemberDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("public".into(), "Boolean".into()),
+                ],
                 fields: vec![
                     ("name".into(), CompileTimeInput::String("generated".into())),
                     (
@@ -1897,6 +1974,10 @@ mod tests {
             CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Object(0),
                 type_name: "MemberDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("public".into(), "Boolean".into()),
+                ],
                 fields: vec![
                     ("name".into(), CompileTimeInput::Value(Value::Boolean(true))),
                     (

@@ -294,6 +294,8 @@ pub enum PortableFrameworkValue {
     Record(Vec<PortableFrameworkValue>),
     TypedRecord {
         type_name: String,
+        #[serde(default)]
+        field_types: Vec<(String, String)>,
         fields: Vec<(String, PortableFrameworkValue)>,
     },
 }
@@ -1143,13 +1145,17 @@ fn portable_framework_value(
             .collect::<Result<Vec<_>, _>>()
             .map(PortableFrameworkValue::Record),
         CompileTimeInput::TypedRecord {
-            type_name, fields, ..
+            type_name,
+            field_types,
+            fields,
+            ..
         } => fields
             .iter()
             .map(|(name, value)| Ok((name.clone(), portable_framework_value(value)?)))
             .collect::<Result<Vec<_>, ProjectError>>()
             .map(|fields| PortableFrameworkValue::TypedRecord {
                 type_name: type_name.clone(),
+                field_types: field_types.clone(),
                 fields,
             }),
         CompileTimeInput::Value(Value::Boolean(value)) => {
@@ -1401,7 +1407,7 @@ fn build_portable_framework_metadata(
         Vec::new()
     };
     let metadata = PortableFrameworkMetadata {
-        schema_version: 1,
+        schema_version: 2,
         package: package.to_owned(),
         records: build_portable_framework_records(
             &frontend.sources,
@@ -2711,13 +2717,16 @@ fn validate_portable_framework_metadata(
     package: &str,
     source_paths: Option<&std::collections::BTreeSet<&str>>,
 ) -> Result<(), ProjectError> {
-    if metadata.schema_version != 1 || metadata.package != package {
+    if !matches!(metadata.schema_version, 1 | 2) || metadata.package != package {
         return Err(ProjectError(
             "`.zpkg` framework metadata identity or schema is unsupported".into(),
         ));
     }
     let mut previous = None;
     for record in &metadata.records {
+        if metadata.schema_version >= 2 {
+            validate_portable_framework_descriptor(record)?;
+        }
         let reference = &record.target;
         if reference.package != package
             || reference.module.is_empty()
@@ -2882,6 +2891,105 @@ fn validate_portable_framework_metadata(
         previous_generator = Some(key);
     }
     Ok(())
+}
+
+fn validate_portable_framework_descriptor(
+    record: &PortableFrameworkRecord,
+) -> Result<(), ProjectError> {
+    let expected_type = zirk_decorators::framework_metadata_schema_record_type(&record.schema)
+        .ok_or_else(|| {
+            ProjectError(format!(
+                "unknown portable framework schema `{}`",
+                record.schema
+            ))
+        })?;
+    let PortableFrameworkValue::TypedRecord {
+        type_name,
+        field_types,
+        fields,
+    } = &record.descriptor
+    else {
+        return Err(ProjectError(
+            "portable framework descriptor is not a typed record".into(),
+        ));
+    };
+    if type_name != expected_type {
+        return Err(ProjectError(format!(
+            "portable framework schema `{}` requires `{expected_type}`",
+            record.schema
+        )));
+    }
+    let schema = zirk_decorators::framework_metadata_record_schema(type_name)
+        .ok_or_else(|| ProjectError(format!("unknown portable framework record `{type_name}`")))?;
+    let actual_fields = field_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), ty.as_str()))
+        .collect::<Vec<_>>();
+    if actual_fields != schema {
+        return Err(ProjectError(format!(
+            "portable framework descriptor `{type_name}` has incompatible declared field types"
+        )));
+    }
+    if fields.len() != schema.len()
+        || fields
+            .iter()
+            .zip(schema)
+            .any(|((name, value), (expected, ty))| {
+                name != expected || !portable_value_matches_framework_type(value, ty)
+            })
+    {
+        return Err(ProjectError(format!(
+            "portable framework descriptor `{type_name}` has incompatible fields"
+        )));
+    }
+    Ok(())
+}
+
+fn portable_value_matches_framework_type(value: &PortableFrameworkValue, expected: &str) -> bool {
+    match expected {
+        "String" => matches!(value, PortableFrameworkValue::String(_)),
+        "Boolean" => matches!(value, PortableFrameworkValue::Boolean(_)),
+        "Int32" => {
+            matches!(value, PortableFrameworkValue::Integer { width, .. } if width == "Int32")
+        }
+        _ => {
+            for collection in ["Array<", "List<"] {
+                if let Some(element_type) = expected
+                    .strip_prefix(collection)
+                    .and_then(|rest| rest.strip_suffix('>'))
+                {
+                    return matches!(value, PortableFrameworkValue::Sequence(values)
+                        if values.iter().all(|item| portable_value_matches_framework_type(item, element_type)));
+                }
+            }
+            let Some(expected_record) = zirk_decorators::framework_metadata_record_schema(expected)
+            else {
+                return false;
+            };
+            let PortableFrameworkValue::TypedRecord {
+                type_name,
+                field_types,
+                fields,
+            } = value
+            else {
+                return false;
+            };
+            if type_name != expected
+                || field_types.len() != expected_record.len()
+                || fields.len() != expected_record.len()
+            {
+                return false;
+            }
+            expected_record.iter().all(|(name, ty)| {
+                field_types
+                    .iter()
+                    .any(|(field, declared)| field == name && declared == ty)
+                    && fields.iter().any(|(field, actual)| {
+                        field == name && portable_value_matches_framework_type(actual, ty)
+                    })
+            })
+        }
+    }
 }
 
 pub(crate) fn load_reachable_framework_metadata(
@@ -6036,8 +6144,9 @@ mod tests {
                 .replace("@WithId\nclass User", "@WithId\nshare class User");
             source.push_str(
                 r#"
-                class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: String) {} }
-                fn dec HealthProvider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor("Health", "", target.name, "", "application", "")); } _ => {} } } }
+                class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
+                fn no_dependencies(): Array<String> { return []; }
+                fn dec HealthProvider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor("Health", "", target.name, "", "application", no_dependencies())); } _ => {} } } }
                 @HealthProvider share fn health(): String { return "ok"; }
                 "#,
             );
@@ -6102,10 +6211,21 @@ mod tests {
         assert!(!provenance.origins.is_empty());
         let framework_metadata: PortableFrameworkMetadata =
             serde_json::from_slice(&first.entries["framework-metadata.json"]).unwrap();
-        assert_eq!(framework_metadata.schema_version, 1);
+        assert_eq!(framework_metadata.schema_version, 2);
         assert_eq!(framework_metadata.package, "acme.models");
         assert_eq!(framework_metadata.records.len(), 1);
         assert_eq!(framework_metadata.records[0].schema, "provider");
+        let PortableFrameworkValue::TypedRecord { field_types, .. } =
+            &framework_metadata.records[0].descriptor
+        else {
+            panic!("provider metadata descriptor is not a typed record");
+        };
+        assert_eq!(
+            field_types
+                .last()
+                .map(|(name, ty)| (name.as_str(), ty.as_str())),
+            Some(("dependencies", "Array<String>"))
+        );
         assert_eq!(framework_metadata.records[0].target.package, "acme.models");
         let materialized = first_root.join("cache");
         std::fs::create_dir_all(materialized.join(".zirk")).unwrap();

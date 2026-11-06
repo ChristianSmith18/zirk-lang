@@ -2827,6 +2827,14 @@ impl<'module> Interpreter<'module> {
                         if layout.fields.len() != fields.len() {
                             None
                         } else {
+                            let field_types = layout
+                                .fields
+                                .iter()
+                                .map(|field| {
+                                    compile_time::ir_type_name(self.module.as_ref(), field.ty)
+                                        .map(|type_name| (field.name.clone(), type_name))
+                                })
+                                .collect::<Option<Vec<_>>>()?;
                             layout
                                 .fields
                                 .iter()
@@ -2839,6 +2847,7 @@ impl<'module> Interpreter<'module> {
                                 .map(|fields| CompileTimeInput::TypedRecord {
                                     identity: CompileTimeRecordIdentity::Value(layout_id),
                                     type_name: layout.name.clone(),
+                                    field_types,
                                     fields,
                                 })
                         }
@@ -2854,6 +2863,14 @@ impl<'module> Interpreter<'module> {
                         if layout.fields.len() != fields.len() {
                             None
                         } else {
+                            let field_types = layout
+                                .fields
+                                .iter()
+                                .map(|field| {
+                                    compile_time::ir_type_name(self.module.as_ref(), field.ty)
+                                        .map(|type_name| (field.name.clone(), type_name))
+                                })
+                                .collect::<Option<Vec<_>>>()?;
                             layout
                                 .fields
                                 .iter()
@@ -2866,6 +2883,7 @@ impl<'module> Interpreter<'module> {
                                 .map(|fields| CompileTimeInput::TypedRecord {
                                     identity: CompileTimeRecordIdentity::Object(layout_id),
                                     type_name: layout.name.clone(),
+                                    field_types,
                                     fields,
                                 })
                         }

@@ -1009,9 +1009,10 @@ fn persistence_mappings_reject_incompatible_codecs_before_generating_sources() {
     project.write(
         "entity.zrk",
         r#"class PersistenceFieldDescriptor { construct(public field: String, public column: String, public codec: String, public key: Boolean, public relation: String) {} }
-class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<String>) {} }
+class PersistenceConstraintDescriptor { construct(public name: String, public kind: String, public fields: Array<String>) {} }
+class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<PersistenceConstraintDescriptor>) {} }
 fn persistence_fields(): List<PersistenceFieldDescriptor> { mut fields: List<PersistenceFieldDescriptor> = List(); fields.add(PersistenceFieldDescriptor("id", "user_id", "string", true, "")); return fields; }
-fn no_constraints(): List<String> { return List(); }
+fn no_constraints(): List<PersistenceConstraintDescriptor> { return List(); }
 fn dec Entity() { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("persistence", PersistenceDescriptor(target.name, "users", persistence_fields(), no_constraints())); } _ => {} } } }
 @Entity share class User { public inmut id: Int32; }
 "#,
@@ -1046,8 +1047,9 @@ fn persistence_mappings_resolve_relations_to_typed_entity_keys() {
     project.write(
         "entities.zrk",
         r#"class PersistenceFieldDescriptor { construct(public field: String, public column: String, public codec: String, public key: Boolean, public relation: String) {} }
-class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<String>) {} }
-fn no_constraints(): List<String> { return List(); }
+class PersistenceConstraintDescriptor { construct(public name: String, public kind: String, public fields: Array<String>) {} }
+class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<PersistenceConstraintDescriptor>) {} }
+fn no_constraints(): List<PersistenceConstraintDescriptor> { return List(); }
 fn user_fields(): List<PersistenceFieldDescriptor> { mut fields: List<PersistenceFieldDescriptor> = List(); fields.add(PersistenceFieldDescriptor("id", "user_id", "int32", true, "")); return fields; }
 fn post_fields(): List<PersistenceFieldDescriptor> { mut fields: List<PersistenceFieldDescriptor> = List(); fields.add(PersistenceFieldDescriptor("id", "post_id", "int32", true, "")); fields.add(PersistenceFieldDescriptor("author", "author_id", "int32", false, "User")); return fields; }
 fn dec UserEntity() { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("persistence", PersistenceDescriptor(target.name, "users", user_fields(), no_constraints())); } _ => {} } } }

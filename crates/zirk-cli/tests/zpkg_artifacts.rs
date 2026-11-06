@@ -124,6 +124,7 @@ fn dec Component() { class(target) { match target.transform { Augment(builder) =
     zirk_cli::zpkg::verify_payload(&verified).unwrap();
     let metadata: serde_json::Value =
         serde_json::from_slice(&verified.entries["framework-metadata.json"]).unwrap();
+    assert_eq!(metadata["schema_version"], 2);
     let mappings = metadata["component_templates"].as_array().unwrap();
     assert_eq!(mappings.len(), 2);
     assert!(mappings.iter().all(|mapping| {
@@ -228,6 +229,21 @@ fn dec Component() { class(target) { match target.transform { Augment(builder) =
         "source-free consumer check failed:\n{}",
         String::from_utf8_lossy(&checked.stderr)
     );
+    let mut incompatible_types = verified.clone();
+    let mut tampered_types: serde_json::Value =
+        serde_json::from_slice(&incompatible_types.entries["framework-metadata.json"]).unwrap();
+    tampered_types["records"][0]["descriptor"]["value"]["field_types"][0][1] =
+        serde_json::Value::String("Boolean".into());
+    incompatible_types.entries.insert(
+        "framework-metadata.json".into(),
+        serde_json::to_vec(&tampered_types).unwrap(),
+    );
+    assert!(
+        zirk_cli::zpkg::verify_payload(&incompatible_types)
+            .unwrap_err()
+            .0
+            .contains("incompatible declared field types")
+    );
     let mut invalid = verified.clone();
     let mut tampered: serde_json::Value =
         serde_json::from_slice(&invalid.entries["framework-metadata.json"]).unwrap();
@@ -259,8 +275,9 @@ fn persistence_mapping_provenance_is_portable_and_source_free() {
         package.join("src/main.zrk"),
         r#"package acme.persistence;
 class PersistenceFieldDescriptor { construct(public field: String, public column: String, public codec: String, public key: Boolean, public relation: String) {} }
-class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<String>) {} }
-fn no_constraints(): List<String> { return List(); }
+class PersistenceConstraintDescriptor { construct(public name: String, public kind: String, public fields: Array<String>) {} }
+class PersistenceDescriptor { construct(public entity: String, public table: String, public fields: List<PersistenceFieldDescriptor>, public constraints: List<PersistenceConstraintDescriptor>) {} }
+fn no_constraints(): List<PersistenceConstraintDescriptor> { return List(); }
 fn user_fields(): List<PersistenceFieldDescriptor> { mut fields: List<PersistenceFieldDescriptor> = List(); fields.add(PersistenceFieldDescriptor("id", "user_id", "int32", true, "")); fields.add(PersistenceFieldDescriptor("name", "display_name", "string", false, "")); return fields; }
 fn dec Entity() { class(target) { match target.transform { Augment(builder) => { builder.emit_metadata("persistence", PersistenceDescriptor(target.name, "users", user_fields(), no_constraints())); } _ => {} } } }
 @Entity share class User { public inmut id: Int32; public inmut name: String; }
@@ -426,8 +443,9 @@ fn decorated_zpkg_is_created_verified_locked_imported_and_run_natively() {
     std::fs::write(
         package.join("src/package.zrk"),
         "package acme.models;\nshare mod api from \"./api\"; share mod types from \"./types\";\n\
-         share class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: String) {} }\n\
-         fn dec HealthProvider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"provider\", ProviderDescriptor(\"Health\", \"\", target.name, \"\", \"application\", \"\")); } _ => {} } } }\n\
+         share class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }\n\
+         fn no_dependencies(): Array<String> { return []; }\n\
+         fn dec HealthProvider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata(\"provider\", ProviderDescriptor(\"Health\", \"\", target.name, \"\", \"application\", no_dependencies())); } _ => {} } } }\n\
          @HealthProvider share fn health(): String { return \"ok\"; }",
     )
     .expect("write package module root");

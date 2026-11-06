@@ -18,7 +18,8 @@ pub use framework_metadata::{
     ProviderDescriptor, ProviderGraphError, ProviderGraphOverlay, ProviderOverlayError,
     ProviderPlan, ProviderQualifier, ProviderScope, ProviderToken, ResolvedProviderDependency,
     RouteDescriptor, RouteParameterBinding, RouteParameterDescriptor, RouteValidator,
-    parse_route_validator, resolve_provider_graph, resolve_provider_graph_with_overlay,
+    framework_metadata_record_schema, framework_metadata_schema_record_type, parse_route_validator,
+    resolve_provider_graph, resolve_provider_graph_with_overlay,
 };
 
 use std::collections::{HashMap, HashSet};
@@ -5889,6 +5890,7 @@ fn decode_generated_member(
             identity: zirk_interpreter::CompileTimeRecordIdentity::Object(_),
             type_name,
             fields,
+            ..
         },
     ] = intrinsic.arguments.as_slice()
     else {
@@ -6039,6 +6041,7 @@ fn decode_generated_contract(
             identity: zirk_interpreter::CompileTimeRecordIdentity::Object(_),
             type_name,
             fields,
+            ..
         },
     ] = intrinsic.arguments.as_slice()
     else {
@@ -6488,6 +6491,26 @@ fn decode_framework_metadata_emission(
             ),
         ));
     }
+    if !framework_metadata_record_matches_schema(value, schema) {
+        let actual = match value {
+            CompileTimeInput::TypedRecord {
+                type_name,
+                field_types,
+                ..
+            } => format!("{type_name} {field_types:?}"),
+            _ => "non-record value".into(),
+        };
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` emitted `{schema}` metadata with incompatible declared field types: {actual}"
+            ),
+            intrinsic.span,
+            "framework metadata fields must match the closed schema's declared Zirk types, including generic element types",
+            Some("use the exact field types documented for this metadata schema"),
+        ));
+    }
     if schema == "route_parameter" && target_kind != DecoratorTargetKind::Parameter {
         return Err(source_error(
             sources,
@@ -6648,6 +6671,87 @@ fn decode_framework_metadata_emission(
         decorator_name: decorator_name.to_owned(),
         application_span,
     })
+}
+
+fn framework_metadata_record_matches_schema(record: &CompileTimeInput, schema: &str) -> bool {
+    let CompileTimeInput::TypedRecord { type_name, .. } = record else {
+        return false;
+    };
+    if framework_metadata_schema_record_type(schema) != Some(type_name.as_str()) {
+        return false;
+    }
+    typed_record_matches_closed_schema(record, type_name)
+}
+
+fn typed_record_matches_closed_schema(record: &CompileTimeInput, expected_type: &str) -> bool {
+    let CompileTimeInput::TypedRecord {
+        type_name,
+        field_types,
+        fields,
+        ..
+    } = record
+    else {
+        return false;
+    };
+    if type_name != expected_type {
+        return false;
+    }
+    let Some(expected_fields) = framework_metadata_record_schema(expected_type) else {
+        return false;
+    };
+    if field_types.len() != expected_fields.len() || fields.len() != expected_fields.len() {
+        return false;
+    }
+    let declared_types = field_types
+        .iter()
+        .map(|(name, ty)| (name.as_str(), ty.as_str()))
+        .collect::<HashMap<_, _>>();
+    let values = fields
+        .iter()
+        .map(|(name, value)| (name.as_str(), value))
+        .collect::<HashMap<_, _>>();
+    if declared_types.len() != field_types.len() || values.len() != fields.len() {
+        return false;
+    }
+    expected_fields.iter().all(|(name, expected_type)| {
+        declared_types
+            .get(name)
+            .is_some_and(|actual_type| **actual_type == **expected_type)
+            && values
+                .get(name)
+                .is_some_and(|value| compile_time_value_matches_metadata_type(value, expected_type))
+    })
+}
+
+fn compile_time_value_matches_metadata_type(value: &CompileTimeInput, expected_type: &str) -> bool {
+    if expected_type == "String" {
+        return matches!(value, CompileTimeInput::String(_));
+    }
+    if expected_type == "Boolean" {
+        return matches!(value, CompileTimeInput::Value(Value::Boolean(_)));
+    }
+    if expected_type == "Int32" {
+        return matches!(
+            value,
+            CompileTimeInput::Value(Value::Int(value))
+                if Value::Int(*value)
+                    .as_signed_integer()
+                    .is_some_and(|(width, _)| width.as_str() == "Int32")
+        );
+    }
+    for collection in ["Array<", "List<"] {
+        if let Some(element_type) = expected_type
+            .strip_prefix(collection)
+            .and_then(|rest| rest.strip_suffix('>'))
+        {
+            return matches!(value, CompileTimeInput::Sequence(values)
+                if values.iter().all(|item| compile_time_value_matches_metadata_type(item, element_type)));
+        }
+    }
+    if framework_metadata_record_schema(expected_type).is_some() {
+        return typed_record_matches_closed_schema(value, expected_type);
+    }
+    false
 }
 
 fn compiler_declaration_reference(
@@ -12763,9 +12867,55 @@ mod tests {
     }
 
     #[test]
+    fn framework_metadata_emission_checks_declared_field_types_even_for_empty_sequences() {
+        let source = r#"class RouteParameterDescriptor {
+                construct(
+                    public parameter: String,
+                    public position: String,
+                    public label: String,
+                    public type_name: String,
+                    public binding: String,
+                    public key: String,
+                    public validators: Array<Int32>,
+                ) {}
+            }
+            fn empty_ints(): Array<Int32> { return []; }
+            fn dec Query() {
+                parameter(target) {
+                    match target.transform {
+                        Augment(builder) => {
+                            builder.emit_metadata(
+                                "route_parameter",
+                                RouteParameterDescriptor(
+                                    target.name, "0", target.name, target.type_name,
+                                    "query", "page", empty_ints(),
+                                ),
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn list(@Query page: Int32): Void {}"#;
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        assert!(
+            sink.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code == Code::new("E0497")
+                    && diagnostic
+                        .message
+                        .contains("incompatible declared field types")
+            }),
+            "{}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
+    }
+
+    #[test]
     fn duplicate_provider_metadata_reports_both_applications() {
-        let source = r#"class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: String) {} }
-            fn dec Provider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor("Logger", "", target.name, "", "application", "")); } _ => {} } } }
+        let source = r#"class ProviderDescriptor { construct(public token: String, public qualifier: String, public implementation: String, public factory: String, public scope: String, public dependencies: Array<String>) {} }
+            fn no_dependencies(): Array<String> { return []; }
+            fn dec Provider() { function(target) { match target.transform { Augment(builder) => { builder.emit_metadata("provider", ProviderDescriptor("Logger", "", target.name, "", "application", no_dependencies())); } _ => {} } } }
             @Provider share fn LoggerA(): Void {}
             @Provider share fn LoggerB(): Void {}"#;
         let (mut sources, program, mut sink) = parsed(source);
@@ -13041,6 +13191,7 @@ mod tests {
                 identity: zirk_interpreter::CompileTimeRecordIdentity::Object(_),
                 type_name,
                 fields,
+                ..
             }]
                 if type_name == "MemberDescriptor"
                     && fields == &vec![
