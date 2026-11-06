@@ -10553,9 +10553,9 @@ fn invalid_collection_keys_reject_unsupported_aggregate_types() {
 
 #[test]
 fn structural_keys_without_canonical_equality_are_rejected_early() {
-    for source in ["type Key = { id: Int32 };\n\
-         fn main(): Void { mut values: Set<Key> = Set(); }"]
     {
+        let source = "type Key = { id: Int32 };\n\
+         fn main(): Void { mut values: Set<Key> = Set(); }";
         let output = rejected(source);
         assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
         assert!(output.contains("unhashable"), "{output}");

@@ -274,12 +274,12 @@ pub(crate) unsafe fn mark_union_entries(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_list_length(list: *mut c_void) -> usize {
     if !list.is_null() && unsafe { read_ptr(list, 0) } == crate::deque::deque_descriptor() {
-        return crate::deque::zirk_rt_deque_length(list) as usize;
+        return unsafe { crate::deque::zirk_rt_deque_length(list) as usize };
     }
     if !list.is_null()
         && unsafe { read_ptr(list, 0) } == crate::priority_queue::priority_queue_descriptor()
     {
-        return crate::priority_queue::zirk_rt_priority_queue_length(list) as usize;
+        return unsafe { crate::priority_queue::zirk_rt_priority_queue_length(list) as usize };
     }
     unsafe { read_usize(list, LENGTH_OFFSET) }
 }

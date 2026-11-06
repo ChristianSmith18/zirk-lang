@@ -196,10 +196,7 @@ pub unsafe extern "C" fn zirk_rt_global_watch_publish(
                 bytes.as_ptr(),
             )
         };
-        if result == crate::channel::CHAN_FULL {
-            subscription.lagged = true;
-            unsafe { crate::channel::zirk_rt_chan_close(subscription.channel as *mut c_void) };
-        } else if result != crate::channel::CHAN_SENT {
+        if result != crate::channel::CHAN_SENT {
             subscription.lagged = true;
             unsafe { crate::channel::zirk_rt_chan_close(subscription.channel as *mut c_void) };
         }

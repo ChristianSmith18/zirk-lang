@@ -1441,7 +1441,7 @@ fn link_read_target(path: &str) -> Result<FilesystemOut, FsError> {
         .parent
         .read_link_contents(&resolved.name)
         .map_err(map_io)?;
-    Ok(output_string(&target.to_str().ok_or(FsError::InvalidPath)?))
+    Ok(output_string(target.to_str().ok_or(FsError::InvalidPath)?))
 }
 
 fn link_create(target: &str, destination: &str, kind: u64) -> Result<(), FsError> {
@@ -1549,6 +1549,7 @@ fn open_new_file_nofollow(
     directory.open_with(name, &options).map_err(map_io)
 }
 
+#[allow(clippy::too_many_arguments)] // Recursive traversal carries explicit depth, entry, and byte limits.
 fn copy_directory_tree(
     source: &Dir,
     destination: &Dir,
@@ -1719,6 +1720,7 @@ fn replace_destination_entry(
     )
 }
 
+#[allow(clippy::too_many_arguments)] // Recursive removal threads authorization and traversal limits unchanged.
 fn remove_tree_entry_with_operation(
     parent: &Dir,
     name: &std::ffi::OsStr,
@@ -3262,6 +3264,7 @@ fn decode_text(bytes: &[u8], encoding: u64) -> Result<String, FsError> {
     }
 }
 
+#[cfg(test)]
 fn read_bounded(file: &mut cap_std::fs::File, requested: u64) -> Result<Vec<u8>, FsError> {
     read_bounded_authorized(file, requested, || Ok(()))
 }
@@ -3483,9 +3486,9 @@ fn open_file_resource(path: &str, flags: u32) -> Result<OpenFile, FsError> {
     })
 }
 
-fn snapshot_open_file(
-    handle: u64,
-) -> Result<(cap_std::fs::File, String, bool, bool, bool, Arc<Mutex<()>>), FsError> {
+type OpenFileSnapshot = (cap_std::fs::File, String, bool, bool, bool, Arc<Mutex<()>>);
+
+fn snapshot_open_file(handle: u64) -> Result<OpenFileSnapshot, FsError> {
     let files = files()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);

@@ -190,45 +190,6 @@ fn configure_test_home(command: &mut Command, home: &Path) {
     command.env("LOCALAPPDATA", home.join("AppData/Local"));
 }
 
-/// Restores only operating-system and native-linker variables after a test
-/// deliberately clears the environment. On Windows, `clang` needs these to
-/// locate the MSVC linker/SDK and to start child tools; the test still supplies
-/// its own PATH and controlled application variables.
-fn preserve_native_toolchain_environment(command: &mut Command) {
-    #[cfg(windows)]
-    for name in [
-        "SYSTEMROOT",
-        "WINDIR",
-        "TEMP",
-        "TMP",
-        "PATHEXT",
-        "COMSPEC",
-        "VSINSTALLDIR",
-        "VCINSTALLDIR",
-        "VCIDEInstallDir",
-        "VCToolsInstallDir",
-        "VCToolsVersion",
-        "WindowsSdkDir",
-        "UniversalCRTSdkDir",
-        "UCRTVersion",
-        "VisualStudioVersion",
-        "VSCMD_VER",
-        "VSCMD_ARG_HOST_ARCH",
-        "VSCMD_ARG_TGT_ARCH",
-        "VSCMD_ARG_app_plat",
-        "DevEnvDir",
-        "INCLUDE",
-        "LIB",
-        "LIBPATH",
-    ] {
-        if let Some(value) = std::env::var_os(name) {
-            command.env(name, value);
-        }
-    }
-    #[cfg(not(windows))]
-    let _ = command;
-}
-
 /// Runs the compiler over a source file, from its own working directory.
 fn zirk(subcommand: &str, source: &Path, name: &str, extra: &[&str]) -> Output {
     let file_name = source.file_name().expect("file name").to_string_lossy();
@@ -2954,7 +2915,7 @@ import { stdout } from std.io;
 
 #[test]
 fn bundled_std_http_get_and_head_return_managed_responses_under_an_exact_grant() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -3142,7 +3103,6 @@ fn bundled_std_http_get_and_head_return_managed_responses_under_an_exact_grant()
 #[test]
 fn bundled_std_http_websocket_server_dispatches_approved_owner_task_session() {
     use futures_util::{SinkExt, StreamExt};
-    use std::io::Write;
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
     let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3261,7 +3221,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_http_tls_websocket_server_dispatches_approved_owner_task_session() {
-    use std::io::Write;
     use tokio_tungstenite::tungstenite::{Message, client::IntoClientRequest};
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -3421,7 +3380,6 @@ fn main(): Void {{
 #[allow(clippy::result_large_err)]
 fn bundled_std_http_websocket_client_exchanges_typed_messages_with_approved_origin() {
     use futures_util::{SinkExt, StreamExt};
-    use std::io::Write;
     use tokio_tungstenite::tungstenite::Message;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -4083,7 +4041,7 @@ fn bundled_std_http1_client_interoperates_with_independent_hyper_peer() {
 
 #[test]
 fn bundled_std_http_client_reuses_connection_and_scopes_cookie_jar() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -4263,7 +4221,7 @@ fn bundled_std_http_client_reuses_connection_and_scopes_cookie_jar() {
 
 #[test]
 fn reusable_client_redirect_policy_preserves_method_and_strips_cross_origin_credentials() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let first_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let first_address = first_listener.local_addr().unwrap();
@@ -4485,7 +4443,7 @@ fn main(): Void {{
 
 #[test]
 fn reusable_client_preserves_body_variants_for_method_preserving_redirects() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -4637,7 +4595,7 @@ fn main(): Void {{
 
 #[test]
 fn reusable_client_307_restarts_deterministic_stream_from_zero() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -4776,7 +4734,7 @@ fn main(): Void {{
 
 #[test]
 fn reusable_client_303_preserves_head_and_discards_request_body() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -4889,7 +4847,7 @@ fn main(): Void {{
 
 #[test]
 fn reusable_client_rejects_ambiguous_redirect_location_without_following() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -5321,7 +5279,7 @@ fn main(): Void {{
 
 #[test]
 fn cancelled_shared_http_client_close_can_be_retried() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -5433,7 +5391,7 @@ fn main(): Void {{
 
 #[test]
 fn reusable_http_client_retries_safe_requests_and_rejects_unsafe_retry_policy() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     fn read_request(reader: &mut BufReader<std::net::TcpStream>) -> (String, Vec<u8>, bool) {
         let mut request_line = String::new();
@@ -5936,7 +5894,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_http_explicit_cache_reuses_get_and_revalidates_query() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
     use std::time::{Duration, Instant};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -6148,7 +6106,7 @@ fn bundled_std_http_get_fails_closed_without_a_network_approval() {
 
 #[test]
 fn bundled_std_http_query_and_text_post_use_exact_grant_and_media_contracts() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -6567,7 +6525,7 @@ fn main(): Void {
 
 #[test]
 fn bundled_std_net_tls_client_completes_approved_trusted_public_api_handshake() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -6699,7 +6657,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_net_tcp_upgrades_the_same_authorized_socket_to_tls() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -6841,8 +6799,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_net_tls_client_identity_completes_approved_mutual_authentication() {
-    use std::io::Write;
-
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
     use tokio_rustls::rustls::{RootCertStore, server::WebPkiClientVerifier};
@@ -7151,7 +7107,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_net_tls_listener_completes_approved_public_api_handshake() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reserved.local_addr().unwrap().port();
@@ -7291,7 +7247,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_std_net_tls_listener_requires_client_identity_and_exposes_validated_fingerprint() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     use sha2::{Digest, Sha256};
 
@@ -7511,7 +7467,6 @@ fn main(): Void {{
 #[test]
 fn bundled_http1_server_interoperates_with_independent_hyper_peer() {
     use hyper::client::conn::http1;
-    use std::io::Write;
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
@@ -7530,7 +7485,7 @@ fn bundled_http1_server_interoperates_with_independent_hyper_peer() {
     .unwrap();
     write_entry(project.join("src/main.zrk"),
         format!(
-            r#"import {{ HTTPError, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
+            r#"import {{ HTTPError, HTTPMethod, HTTPNext, HTTPRequest, HTTPResponse, HTTPRouteHandler, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
 import {{ stdout }} from std.io;
 fn reply(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
     return HTTPResponse.from_text(200, "zirk-http1-server");
@@ -7540,7 +7495,9 @@ fn main(): Void {{
         Error(error) => stdout.println(error.to_string());
         Ok(listener) => {{
             mut router: HTTPRouter = HTTPRouter();
-            _ = router.route(HTTPMethod.Get, "/interop", reply);
+            mut generated_routes: List<HTTPRouteHandler> = List();
+            generated_routes.add(HTTPRouteHandler.create("GET", "/interop", -1, reply));
+            _ = router.register_route_table(generated_routes);
             match router.serve_and_close(listener, 1) {{
                 Error(error) => stdout.println(error.to_string());
                 Ok(_) => stdout.println("served");
@@ -8447,7 +8404,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http_server_serves_over_an_accepted_tls_stream() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = reserved.local_addr().unwrap().port();
@@ -8605,8 +8562,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http_server_long_lived_loop_serves_until_cancelled_and_releases_listener() {
-    use std::io::Write;
-
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -8687,7 +8642,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http_server_job_cancellation_stops_an_active_cooperative_handler() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
@@ -8807,8 +8762,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http2_tls_peer_disconnect_cancels_the_zirk_handler() {
-    use std::io::Write;
-
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -9009,8 +8962,6 @@ fn main(): Void {{
 
 #[test]
 fn bundled_https_server_job_cancellation_releases_pending_listener() {
-    use std::io::Write;
-
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = reserved.local_addr().unwrap();
     drop(reserved);
@@ -10032,9 +9983,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     std::fs::create_dir_all(&home).unwrap();
     std::fs::write(
         project.join(".zkinit"),
-        format!(
-            "project {{ name: \"std.net.listener.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }}\nrequires {{ network.listen; }}\n"
-        ),
+        "project { name: \"std.net.listener.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { network.listen; }\n",
     )
     .unwrap();
     write_entry(project.join("src/main.zrk"),
@@ -10190,7 +10139,7 @@ fn captured_http_style_handler_survives_list_storage() {
 
 #[test]
 fn bundled_http_server_sse_stream_emits_configured_heartbeats() {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::net::TcpStream;
     use std::time::{Duration, Instant};
 
@@ -10528,7 +10477,7 @@ fn bundled_http_server_invokes_handler_on_accepted_stream() {
 
 #[test]
 fn bundled_http_multipart_parser_preserves_binary_parts_and_untrusted_filename_metadata() {
-    use std::io::{Read, Write};
+    use std::io::Read;
     use std::thread;
     use std::time::Duration;
 
@@ -13032,7 +12981,7 @@ fn main(): Void {
 
 #[test]
 fn bundled_std_http_post_json_value_serializes_and_sends_json_media_type() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -13143,7 +13092,7 @@ class JsonFlag implements HTTPJsonSerializable<JsonFlag> {{
 
 #[test]
 fn bundled_http_form_builder_encodes_and_sends_a_bounded_request_body() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -13510,7 +13459,7 @@ fn main(): Void {{
 
 #[test]
 fn bundled_http_streaming_post_sends_bounded_chunks_with_backpressure() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     fn read_chunked_upload(
         listener: &std::net::TcpListener,
@@ -13676,7 +13625,7 @@ fn main(): Void {{
 
 #[test]
 fn http_stream_producer_errors_are_typed_and_abort_before_connecting() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
@@ -13774,7 +13723,7 @@ fn main(): Void {{
 
 #[test]
 fn buffered_http_response_can_transfer_its_one_shot_body_to_streaming_reader() {
-    use std::io::{Read, Write};
+    use std::io::Read;
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
@@ -13881,7 +13830,7 @@ fn main(): Void {{
 
 #[test]
 fn cancelling_structured_task_aborts_streaming_http_upload() {
-    use std::io::{BufRead, BufReader, Read, Write};
+    use std::io::{BufRead, BufReader, Read};
 
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let address = listener.local_addr().unwrap();
