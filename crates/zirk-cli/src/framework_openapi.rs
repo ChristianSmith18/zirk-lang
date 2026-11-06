@@ -331,6 +331,13 @@ mod tests {
             },
             descriptor: PortableFrameworkValue::TypedRecord {
                 type_name: "RouteDescriptor".into(),
+                field_types: vec![
+                    ("method".into(), "String".into()),
+                    ("path".into(), "String".into()),
+                    ("handler".into(), "String".into()),
+                    ("response_type".into(), "String".into()),
+                    ("media_types".into(), "String".into()),
+                ],
                 fields: vec![
                     (
                         "method".into(),

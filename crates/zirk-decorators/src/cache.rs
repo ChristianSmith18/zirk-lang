@@ -17,8 +17,8 @@ use zirk_interpreter::{
 };
 use zirk_ir::{FloatWidth, IntWidth};
 
-const CACHE_SCHEMA_VERSION: u32 = 1;
-const CACHE_API_VERSION: &str = "zirk-decorator-compile-time-api-1";
+const CACHE_SCHEMA_VERSION: u32 = 2;
+const CACHE_API_VERSION: &str = "zirk-decorator-compile-time-api-2";
 const MAX_CACHE_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
@@ -205,6 +205,7 @@ enum CachedInput {
         identity_kind: String,
         identity: u32,
         type_name: String,
+        field_types: Vec<(String, String)>,
         fields: Vec<(String, CachedInput)>,
     },
     Void,
@@ -286,6 +287,7 @@ impl CachedInput {
             CompileTimeInput::TypedRecord {
                 identity,
                 type_name,
+                field_types,
                 fields,
             } => {
                 let (identity_kind, identity) = match identity {
@@ -296,6 +298,7 @@ impl CachedInput {
                     identity_kind: identity_kind.into(),
                     identity,
                     type_name: type_name.clone(),
+                    field_types: field_types.clone(),
                     fields: fields
                         .iter()
                         .map(|(name, value)| Some((name.clone(), Self::encode(value)?)))
@@ -356,6 +359,7 @@ impl CachedInput {
                 identity_kind,
                 identity,
                 type_name,
+                field_types,
                 fields,
             } => CompileTimeInput::TypedRecord {
                 identity: match identity_kind.as_str() {
@@ -364,6 +368,7 @@ impl CachedInput {
                     _ => return None,
                 },
                 type_name: type_name.clone(),
+                field_types: field_types.clone(),
                 fields: fields
                     .iter()
                     .map(|(name, value)| Some((name.clone(), value.decode()?)))
@@ -504,6 +509,7 @@ mod tests {
             arguments: vec![CompileTimeInput::TypedRecord {
                 identity: CompileTimeRecordIdentity::Value(9),
                 type_name: "FieldDescriptor".into(),
+                field_types: vec![("name".into(), "String".into())],
                 fields: vec![("name".into(), CompileTimeInput::String("id".into()))],
             }],
             span: Span::in_file(file, 0, 1),

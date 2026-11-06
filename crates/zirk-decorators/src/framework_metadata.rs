@@ -9,6 +9,86 @@ use std::collections::BTreeMap;
 
 pub const FRAMEWORK_METADATA_SCHEMA_VERSION: u16 = 1;
 
+/// Closed source-level record contracts accepted by framework metadata
+/// emission. The field spellings are captured from each materialized record's
+/// IR layout and checked before the record can enter a compiler graph.
+pub fn framework_metadata_record_schema(
+    type_name: &str,
+) -> Option<&'static [(&'static str, &'static str)]> {
+    Some(match type_name {
+        "RouteDescriptor" => &[
+            ("method", "String"),
+            ("path", "String"),
+            ("handler", "String"),
+            ("response_type", "String"),
+            ("media_types", "String"),
+        ],
+        "RouteParameterDescriptor" => &[
+            ("parameter", "String"),
+            ("position", "String"),
+            ("label", "String"),
+            ("type_name", "String"),
+            ("binding", "String"),
+            ("key", "String"),
+            ("validators", "Array<String>"),
+        ],
+        "RouteErrorDescriptor" => &[
+            ("error_type", "String"),
+            ("status", "Int32"),
+            ("public_message", "String"),
+        ],
+        "ProviderDescriptor" => &[
+            ("token", "String"),
+            ("qualifier", "String"),
+            ("implementation", "String"),
+            ("factory", "String"),
+            ("scope", "String"),
+            ("dependencies", "Array<String>"),
+        ],
+        "ComponentDescriptor" => &[
+            ("component", "String"),
+            ("template_input", "String"),
+            ("bindings", "List<ComponentBinding>"),
+        ],
+        "ComponentBinding" => &[
+            ("template_name", "String"),
+            ("member", "String"),
+            ("kind", "String"),
+        ],
+        "PersistenceDescriptor" => &[
+            ("entity", "String"),
+            ("table", "String"),
+            ("fields", "List<PersistenceFieldDescriptor>"),
+            ("constraints", "List<PersistenceConstraintDescriptor>"),
+        ],
+        "PersistenceFieldDescriptor" => &[
+            ("field", "String"),
+            ("column", "String"),
+            ("codec", "String"),
+            ("key", "Boolean"),
+            ("relation", "String"),
+        ],
+        "PersistenceConstraintDescriptor" => &[
+            ("name", "String"),
+            ("kind", "String"),
+            ("fields", "Array<String>"),
+        ],
+        _ => return None,
+    })
+}
+
+pub fn framework_metadata_schema_record_type(schema: &str) -> Option<&'static str> {
+    match schema {
+        "route" => Some("RouteDescriptor"),
+        "route_parameter" => Some("RouteParameterDescriptor"),
+        "route_error" => Some("RouteErrorDescriptor"),
+        "provider" => Some("ProviderDescriptor"),
+        "component" => Some("ComponentDescriptor"),
+        "persistence" => Some("PersistenceDescriptor"),
+        _ => None,
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct FrameworkMetadata {
