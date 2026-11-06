@@ -254,6 +254,10 @@ fn priority_order(order: i32) -> Option<PriorityOrder> {
 
 /// Inserts after existing equal-priority entries. Returns 0 on success and 2
 /// when any required allocation fails; failure leaves the queue unchanged.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module. When
+/// its element size is nonzero, `value` must point to that many readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_priority_queue_enqueue(
     queue: *mut c_void,
@@ -350,6 +354,12 @@ unsafe fn read(queue: *mut c_void, output: *mut c_void, remove: bool) -> i32 {
 }
 
 #[unsafe(no_mangle)]
+/// Copies the next item without removal; returns 1 if present, 0 if empty.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module. When
+/// a value is present and its size is nonzero, `output` must be writable for
+/// that size.
 pub unsafe extern "C" fn zirk_rt_priority_queue_peek(
     queue: *mut c_void,
     output: *mut c_void,
@@ -358,6 +368,12 @@ pub unsafe extern "C" fn zirk_rt_priority_queue_peek(
 }
 
 #[unsafe(no_mangle)]
+/// Copies and removes the next item; returns 1 if present, 0 if empty.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module. When
+/// a value is present and its size is nonzero, `output` must be writable for
+/// that size.
 pub unsafe extern "C" fn zirk_rt_priority_queue_dequeue(
     queue: *mut c_void,
     output: *mut c_void,
@@ -366,7 +382,11 @@ pub unsafe extern "C" fn zirk_rt_priority_queue_dequeue(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_priority_queue_length(queue: *mut c_void) -> u64 {
+/// Returns the queue length, or zero for a null handle.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module.
+pub unsafe extern "C" fn zirk_rt_priority_queue_length(queue: *mut c_void) -> u64 {
     if queue.is_null() {
         0
     } else {
@@ -375,12 +395,20 @@ pub extern "C" fn zirk_rt_priority_queue_length(queue: *mut c_void) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_priority_queue_is_empty(queue: *mut c_void) -> i32 {
-    (zirk_rt_priority_queue_length(queue) == 0) as i32
+/// Returns 1 when the queue is empty, or for a null handle.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module.
+pub unsafe extern "C" fn zirk_rt_priority_queue_is_empty(queue: *mut c_void) -> i32 {
+    (unsafe { zirk_rt_priority_queue_length(queue) } == 0) as i32
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_priority_queue_version(queue: *mut c_void) -> u64 {
+/// Returns the queue structural version, or zero for a null handle.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module.
+pub unsafe extern "C" fn zirk_rt_priority_queue_version(queue: *mut c_void) -> u64 {
     if queue.is_null() {
         0
     } else {
@@ -389,7 +417,11 @@ pub extern "C" fn zirk_rt_priority_queue_version(queue: *mut c_void) -> u64 {
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_priority_queue_clear(queue: *mut c_void) {
+/// Removes every queued element and invalidates any ordered snapshot.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module.
+pub unsafe extern "C" fn zirk_rt_priority_queue_clear(queue: *mut c_void) {
     if queue.is_null() {
         return;
     }
@@ -402,6 +434,10 @@ pub extern "C" fn zirk_rt_priority_queue_clear(queue: *mut c_void) {
 }
 
 /// Returns the address of an item in dequeue order for generic iteration.
+///
+/// # Safety
+/// `queue` must be null or a live priority queue created by this module. A
+/// returned element pointer is valid only until the queue is mutated/collected.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_priority_queue_element(
     queue: *mut c_void,

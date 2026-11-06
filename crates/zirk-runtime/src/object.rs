@@ -337,7 +337,7 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_new(
 /// Return the static runtime type tag for a dynamic value, or zero for an
 /// invalid handle.
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_dynamic_value_tag(value: *mut c_void) -> u32 {
+extern "C" fn zirk_rt_dynamic_value_tag(value: *mut c_void) -> u32 {
     if value.is_null() {
         return 0;
     }
@@ -1569,11 +1569,7 @@ pub extern "C" fn zirk_rt_object_key_at(object: *mut c_void, index: usize) -> *m
 /// values can be replaced after sealing; language-level mutability is
 /// enforced by the checker.
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_object_set(
-    object: *mut c_void,
-    key: *mut c_void,
-    value: *mut c_void,
-) -> i32 {
+extern "C" fn zirk_rt_object_set(object: *mut c_void, key: *mut c_void, value: *mut c_void) -> i32 {
     let Some(key) = key_text(key) else {
         return -1;
     };

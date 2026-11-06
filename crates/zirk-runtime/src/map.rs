@@ -1195,10 +1195,9 @@ mod tests {
             1
         );
         assert_eq!(i64::from_ne_bytes(output), 19);
-        assert_eq!(
-            unsafe { zirk_rt_map_keys(map, WORD * 2, WORD, reference_offsets.as_ptr(), 1) }
-                .is_null(),
-            false
+        assert!(
+            !unsafe { zirk_rt_map_keys(map, WORD * 2, WORD, reference_offsets.as_ptr(), 1) }
+                .is_null()
         );
         crate::collector::reset_state_for_tests();
     }

@@ -32,6 +32,10 @@ thread_local! {
 
 /// Sets the package identity for the protected operation emitted next to this
 /// call. The generated code always supplies a valid UTF-8 identifier.
+///
+/// # Safety
+/// When `length` is nonzero, `requester` must point to `length` readable bytes
+/// that remain valid for this synchronous call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_permission_requester_set(requester: *const u8, length: u64) {
     let Ok(length) = usize::try_from(length) else {
@@ -591,12 +595,11 @@ fn add_scope(scopes: &mut PermissionScopes, capability: &str, resource: &str) {
     if capability == "network.udp.send"
         && let Some(destination) = resource.strip_prefix("udp://")
         && let Ok(address) = destination.parse::<std::net::SocketAddr>()
+        && is_ipv4_broadcast(address)
     {
-        if is_ipv4_broadcast(address) {
-            scopes
-                .network_udp_broadcast_destinations
-                .insert(resource.to_owned());
-        }
+        scopes
+            .network_udp_broadcast_destinations
+            .insert(resource.to_owned());
     }
 }
 
