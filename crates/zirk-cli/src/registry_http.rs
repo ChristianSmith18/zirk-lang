@@ -948,6 +948,28 @@ mod tests {
     fn caller_cancellation_interrupts_an_in_flight_tls_body_read() {
         use std::io::{BufRead, BufReader, Write};
 
+        // SIGINT reaches the whole process, so it would also cancel requests
+        // made by tests running in parallel. Exercise it in a child process.
+        const CHILD_ENV: &str = "ZIRK_TEST_REGISTRY_CANCELLATION_CHILD";
+        if std::env::var_os(CHILD_ENV).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "registry_http::tests::caller_cancellation_interrupts_an_in_flight_tls_body_read",
+                    "--nocapture",
+                ])
+                .env(CHILD_ENV, "1")
+                .output()
+                .unwrap();
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            assert!(
+                output.status.success() && stdout.contains("1 passed"),
+                "{stdout}{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+            return;
+        }
+
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let (headers_sent_tx, headers_sent_rx) = std::sync::mpsc::channel();
