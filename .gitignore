@@ -37,3 +37,8 @@
 game-assets/node_modules/
 
 .env
+# Caché que genera el compilador en cada proyecto.
+.zirk/
+
+# Paquetes generados por los demos.
+/demo/**/*.zpkg
