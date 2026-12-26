@@ -11,6 +11,11 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 
+# Clean up when done. See scripts/artifacts.py; fcntl is missing on Windows.
+if [[ -z "${ZIRK_ARTIFACTS_RUN:-}" ]] && python3 -c 'import fcntl' 2>/dev/null; then
+    exec python3 scripts/artifacts.py run -- ./scripts/check-local.sh
+fi
+
 blue()  { printf '\033[1;34m%s\033[0m\n' "$1"; }
 green() { printf '\033[1;32m%s\033[0m\n' "$1"; }
 red()   { printf '\033[1;31m%s\033[0m\n' "$1"; }

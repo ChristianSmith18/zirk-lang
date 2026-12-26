@@ -10,7 +10,7 @@
 
 ## Verification
 
-- Tests: `cargo test -p <crate>` (zirk-lexer, zirk-parser, zirk-sema,
+- Tests: `./scripts/artifacts.py run -- cargo test -p <crate>` (zirk-lexer, zirk-parser, zirk-sema,
   zirk-ir, zirk-cli).
 - VS Code extension: after editing `editors/vscode/*`, copy to
   `~/.devin/extensions/christiansmith.zirk-lang-0.4.2/` and validate the
@@ -21,19 +21,23 @@
 
 ## Build artifact cleanup
 
-- After builds and their relevant tests have finished, remove regenerable build
-  artifacts created or reused by the task. This is required before reporting
-  completion: parallel worktrees and cross-target builds can consume hundreds
-  of gigabytes.
-- Clean each task-owned Cargo target directory, including custom
-  `CARGO_TARGET_DIR` paths, using `cargo clean --target-dir <verified-path>`.
-  Remove task-generated temporary test/build output after preserving any
-  requested deliverables and recording the validation results.
-- Confirm that no build, test, server, or other agent is using a directory
-  before cleaning it. Coordinate shared target directories; never interrupt
-  another task or remove artifacts while it is still running.
-- Preserve source files, uncommitted work, Git metadata, installed toolchains,
-  and requested release packages. Do not delete an entire worktree or use
-  `git clean -fdx` as a substitute for scoped artifact cleanup.
-- Report what was cleaned and any artifacts temporarily retained because they
-  are still in use; clean those once their dependent work has finished.
+- Run every build and test through the runner, never plain `cargo`:
+  `./scripts/artifacts.py run -- cargo test -p <crate>`. It cleans up when the
+  command ends. Runs do not wait for each other, so parallel work is fine.
+- **Success:** temporary files are removed. A secondary worktree also loses its
+  `target/`; the main worktree keeps its own up to 20 GB. If more runs will
+  follow in the same task, add `--keep "<reason>"`.
+- **Failure, and you will continue:** the cache is kept so you can resume. You
+  now own that cleanup: do not report the task as finished until a final `run`
+  without `--keep` succeeds or you run `./scripts/clean.sh --here`.
+- **Failure, and the cache is useless or the work stops:** clean everything, with
+  `run --discard` or `./scripts/clean.sh --here`.
+- `./scripts/clean.sh` cleans every worktree of the repository. A person can run
+  it at any time, for example when an agent runs out of quota. It skips anything
+  a live process is using; `--dry-run` only lists. `./scripts/artifacts.py
+  status` shows what is running, pending, or interrupted.
+- Do not run the global clean while another agent has pending work it will
+  resume. Never interrupt another task to clean.
+- Never delete source files, uncommitted work, Git metadata, toolchains, release
+  packages, or a whole worktree as cleanup, and never use `git clean -fdx`.
+- Report what was cleaned and any cache you left, with the reason.
