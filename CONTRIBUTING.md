@@ -71,6 +71,15 @@ Commit messages themselves stay in Spanish (see [Language](#language) below). Co
 
 Runs the same thing CI runs — formatting, clippy, and tests — detecting `LLVM_SYS_201_PREFIX` and validating the LLVM version before starting.
 
+### Cleaning up builds
+
+```sh
+./scripts/clean.sh --dry-run   # what would be removed
+./scripts/clean.sh             # clean every worktree
+```
+
+It removes Cargo `target/` directories and test temporaries, and skips whatever a live process is using. To clean up automatically after a command, run it through `./scripts/artifacts.py run -- cargo test -p <crate>`; `./scripts/artifacts.py --help` explains when the cache is kept.
+
 ### Where each platform is verified
 
 CI covers `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, and `windows-x86_64`.
