@@ -1,11 +1,15 @@
-import { stdout } from std.io;
+type Choice = Int32 | String;
 
-repeatable fn dec Summary(values: List<Int32>) {
+const fn echo(value: Choice): Choice {
+    return value;
+}
+
+repeatable fn dec Choice(value: Choice) {
     function(target) {
         match target.transform {
             Wrap(wrapper, applications) => {
                 match target.wrap {
-                    Before() => { stdout.println(values.length.to_string()); }
+                    Before() => {}
                     _ => {}
                 }
             }
@@ -14,6 +18,5 @@ repeatable fn dec Summary(values: List<Int32>) {
     }
 }
 
-@Summary([1, 2])
-@Summary([3])
+@Choice(echo(1))
 fn target(): Void {}

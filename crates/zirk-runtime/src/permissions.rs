@@ -35,7 +35,7 @@ thread_local! {
 ///
 /// # Safety
 /// When `length` is nonzero, `requester` must point to `length` readable bytes
-/// that remain valid for this synchronous call.
+/// that remain valid for this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_permission_requester_set(requester: *const u8, length: u64) {
     let Ok(length) = usize::try_from(length) else {

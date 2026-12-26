@@ -1,0 +1,16 @@
+class MemberDescriptor {
+    construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {}
+}
+
+fn dec InvalidMember() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_member(MemberDescriptor("hidden", "String", "private", "immutable", false)); }
+            _ => {}
+        }
+    }
+}
+
+@InvalidMember class Widget {}
+fn main(): Void {}
+main();

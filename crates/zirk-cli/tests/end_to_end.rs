@@ -2161,6 +2161,8 @@ share fn demo(): Int32 {
                     source: "local".into(),
                     locator: "path:dep".into(),
                     revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
                     hash: format!("sha256:{package_hash}"),
                     package_root: "src/package.zrk".into(),
                 },
@@ -8291,6 +8293,14 @@ fn fail(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse t
     throw HandlerFailure();
 }}
 
+fn fail_safely(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse {{
+    try {{
+        return fail(request, parameters);
+    }} catch Throwable(_) {{
+        return HTTPResponse.from_text(500, "Internal Server Error");
+    }}
+}}
+
 fn succeed(_request: HTTPRequest, _parameters: HTTPRouteParameters): HTTPResponse {{
     return HTTPResponse.from_text(200, "still serving");
 }}
@@ -8309,7 +8319,7 @@ fn main(): Void {{
         Error(error) => stdout.println(error.to_string());
         Ok(listener) => {{
             mut router: HTTPRouter = HTTPRouter();
-            _ = router.route(HTTPMethod.Get, "/fail", fail);
+            _ = router.route(HTTPMethod.Get, "/fail", fail_safely);
             _ = router.route_result(HTTPMethod.Get, "/structured", fail_structured);
             _ = router.route(HTTPMethod.Get, "/ok", succeed);
             _ = router.add_middleware_result(middleware_result);
@@ -10965,6 +10975,8 @@ fn an_external_package_reexport_compiles_and_runs_through_the_native_backend() {
                     source: "local".into(),
                     locator: "path:dep".into(),
                     revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
                     hash: format!("sha256:{hash}"),
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
@@ -11031,6 +11043,8 @@ fn generic_union_aliases_cross_external_source_package_boundaries() {
                     source: "local".into(),
                     locator: "path:dep".into(),
                     revision: None,
+                    registry_identity: None,
+                    signing_key_id: None,
                     hash: format!("sha256:{hash}"),
                     package_root: manifest.entry.to_string_lossy().into_owned(),
                 },
@@ -11127,6 +11141,8 @@ fn compiled_package_union_metadata_is_checked_before_link() {
                         source: "local".into(),
                         locator: "path:dep".into(),
                         revision: None,
+                        registry_identity: None,
+                        signing_key_id: None,
                         hash: format!("sha256:{hash}"),
                         package_root: "src/package.zrk".into(),
                     },

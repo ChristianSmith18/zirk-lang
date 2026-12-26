@@ -40,6 +40,17 @@ The manifest also carries `trace`, which describes the opt-in execution trace
 (event kinds, bounds, `effect: "observation"`). Wire a consumer to it only
 through the `run` request's `trace` option; see ADR-022.
 
+The optional `packageGraph` request field accepts caller-supplied canonical
+base64 `.zpkg` artifacts, detached signatures, exact lock bindings, and trust
+roots. The browser validates these in memory and returns verified identity,
+API fingerprint, and decorator provenance in `packageProvenance`. It makes no
+registry request and stores no package data. At this implementation boundary,
+package inputs support frontend API checking, generated declarations, generic
+free-function and class-method specialization, and transitive calls between
+generic package templates. Linking non-generic portable IR functions (including
+across transitive dependencies), generic constructors, and generic contract
+methods remains excluded and is stated by `manifest.json`.
+
 The build optimizes the WASM with `wasm-opt -Oz` and proves the result is
 observably identical to the unoptimized binary; `verify-browser-package.sh`
 reruns the same behavioral suite against the delivered package. The manifest

@@ -19,6 +19,6 @@ fn runtime_label(): String {
     return "dynamic";
 }
 
-@Label(runtime_label())
 @Label("constant")
+@Label(runtime_label())
 fn target(): Void {}

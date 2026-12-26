@@ -744,6 +744,8 @@ generators {
         source: "local".into(),
         locator: "path:gen".into(),
         revision: None,
+        registry_identity: None,
+        signing_key_id: None,
         hash: format!("sha256:{hash}"),
         package_root: "src/package.zrk".into(),
     };
@@ -1109,6 +1111,8 @@ fn invalid_component_template_reports_the_exact_binding_range() {
         source: "local".into(),
         locator: "path:gen".into(),
         revision: None,
+        registry_identity: None,
+        signing_key_id: None,
         hash: format!("sha256:{hash}"),
         package_root: "src/package.zrk".into(),
     };

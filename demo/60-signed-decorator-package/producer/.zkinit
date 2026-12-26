@@ -1,0 +1,8 @@
+project {
+    name: "acme.decorated";
+    version: "1.0.0";
+    type: package;
+    root: "src/package.zrk";
+}
+
+source "src";

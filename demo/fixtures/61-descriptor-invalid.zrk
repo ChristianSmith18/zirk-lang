@@ -1,0 +1,12 @@
+fn dec InvalidDescriptor() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_descriptor("items", [1, 2]); }
+            _ => {}
+        }
+    }
+}
+
+@InvalidDescriptor class Widget {}
+fn main(): Void {}
+main();

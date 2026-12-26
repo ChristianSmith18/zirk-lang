@@ -207,6 +207,10 @@ pub struct LockedPackage {
     pub locator: String,
     #[serde(default)]
     pub revision: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub registry_identity: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signing_key_id: Option<String>,
     pub hash: String,
     pub package_root: String,
 }
@@ -1458,9 +1462,9 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, ProjectError> {
             .get("lock_version")
             .and_then(serde_json::Value::as_u64)
             .ok_or_else(|| ProjectError("`zirk.lock` is missing numeric `lock_version`".into()))?;
-        if version != 2 {
+        if !matches!(version, 2 | 3) {
             return Err(ProjectError(format!(
-                "unsupported `zirk.lock` version {version}; expected 2"
+                "unsupported `zirk.lock` version {version}; expected 2 or 3"
             )));
         }
         let packages = document
@@ -1506,6 +1510,8 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, ProjectError> {
             source: fields[2].into(),
             locator: String::new(),
             revision: None,
+            registry_identity: None,
+            signing_key_id: None,
             hash: fields[3].into(),
             package_root: fields[4].into(),
         };
@@ -1516,7 +1522,7 @@ pub fn parse_lockfile(text: &str) -> Result<Lockfile, ProjectError> {
 
 pub fn format_lockfile(lock: &Lockfile) -> String {
     let value = serde_json::json!({
-        "lock_version": 2,
+        "lock_version": 3,
         "packages": lock.packages,
     });
     serde_json::to_string_pretty(&value).unwrap_or_else(|_| "{}".into()) + "\n"
@@ -2206,6 +2212,15 @@ pub fn validate_lockfile_with_dev(
                     dependency.name
                 )));
             }
+            if matches!(&dependency.source, DependencySource::Registry(_)) {
+                crate::packages::verify_locked_registry_package(
+                    root,
+                    dependency,
+                    entry,
+                    &canonical_root,
+                )?;
+                continue;
+            }
             let actual_hash = package_integrity_hash(&canonical_root, &package_manifest)?;
             if expected_hash != actual_hash {
                 return Err(ProjectError(format!(
@@ -2520,6 +2535,8 @@ generators { assets: { package: "acme.gen"; version: "1.0.0"; inputs: ["template
             source: "registry".into(),
             locator: "registry:company/acme.gen".into(),
             revision: None,
+            registry_identity: None,
+            signing_key_id: None,
             hash: format!("sha256:{}", "a".repeat(64)),
             package_root: "packages/acme.gen".into(),
         };
@@ -2991,6 +3008,8 @@ inspect_interfaces: { enabled: true; during: runtime; }
             source: "git".into(),
             locator: "git+https://code.example/acme/crypto".into(),
             revision: Some("0123456789abcdef0123456789abcdef01234567".into()),
+            registry_identity: None,
+            signing_key_id: None,
             hash: format!("sha256:{}", "a".repeat(64)),
             package_root: "src/package.zrk".into(),
         };
@@ -3000,7 +3019,39 @@ inspect_interfaces: { enabled: true; during: runtime; }
         let encoded = format_lockfile(&lock);
         let decoded = parse_lockfile(&encoded).unwrap();
         assert_eq!(decoded, lock);
-        assert!(encoded.contains("\"lock_version\": 2"));
+        assert!(encoded.contains("\"lock_version\": 3"));
+    }
+
+    #[test]
+    fn lockfile_v3_pins_registry_identity_digest_and_signing_key_and_reads_v2() {
+        let package = LockedPackage {
+            name: "acme.models".into(),
+            version: "1.2.3".into(),
+            source: "registry".into(),
+            locator: "registry:company".into(),
+            revision: None,
+            registry_identity: Some("https://packages.example.test/zirk".into()),
+            signing_key_id: Some("release-2026".into()),
+            hash: format!("sha256:{}", "c".repeat(64)),
+            package_root: "src/package.zrk".into(),
+        };
+        let lock = Lockfile {
+            packages: [(package.name.clone(), package)].into(),
+        };
+        let encoded = format_lockfile(&lock);
+        assert!(encoded.contains("\"lock_version\": 3"));
+        assert!(encoded.contains("\"registry_identity\": \"https://packages.example.test/zirk\""));
+        assert!(encoded.contains("\"signing_key_id\": \"release-2026\""));
+        assert_eq!(format_lockfile(&parse_lockfile(&encoded).unwrap()), encoded);
+
+        let legacy_v2 = format!(
+            "{{\"lock_version\":2,\"packages\":{{\"acme.models\":{{\"name\":\"acme.models\",\"version\":\"1.2.3\",\"source\":\"registry\",\"locator\":\"registry:company\",\"revision\":null,\"hash\":\"sha256:{}\",\"package_root\":\"src/package.zrk\"}}}}}}",
+            "d".repeat(64)
+        );
+        let decoded = parse_lockfile(&legacy_v2).unwrap();
+        assert_eq!(decoded.packages["acme.models"].registry_identity, None);
+        assert_eq!(decoded.packages["acme.models"].signing_key_id, None);
+        assert!(format_lockfile(&decoded).contains("\"lock_version\": 3"));
     }
 
     #[test]
@@ -3015,7 +3066,7 @@ inspect_interfaces: { enabled: true; during: runtime; }
     }
 
     #[test]
-    fn cached_registry_package_has_the_same_logical_root_as_a_local_package() {
+    fn registry_lock_resolution_uses_the_logical_package_cache_path() {
         let root = std::env::temp_dir().join(format!("zirk-registry-root-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         let staging = root.join("staging-package");
@@ -3043,17 +3094,21 @@ inspect_interfaces: { enabled: true; during: runtime; }
             source: "registry".into(),
             locator: "registry:default".into(),
             revision: None,
+            registry_identity: None,
+            signing_key_id: None,
             hash: format!("sha256:{hash}"),
             package_root: "src/package.zrk".into(),
         };
         let lock = Lockfile {
             packages: [(package.name.clone(), package)].into(),
         };
-        validate_lockfile(&root, &manifest, Some(&lock)).unwrap();
-        let roots = resolve_package_roots(&root, &manifest, &lock).unwrap();
+        let dependency = manifest.dependencies.get("acme.web").unwrap();
+        let resolved =
+            resolved_dependency_root(&root, dependency, &lock.packages["acme.web"]).unwrap();
+        assert_eq!(resolved, cached);
         assert_eq!(
-            roots["acme.web"],
-            cached.join("src/package.zrk").canonicalize().unwrap()
+            resolved.join(&lock.packages["acme.web"].package_root),
+            cached.join("src/package.zrk")
         );
     }
 

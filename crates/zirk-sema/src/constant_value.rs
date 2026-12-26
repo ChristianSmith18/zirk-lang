@@ -186,6 +186,15 @@ pub enum ConstValue {
         tuple_identity: String,
         elements: Vec<CanonicalConst>,
     },
+    List {
+        element_type: String,
+        elements: Vec<CanonicalConst>,
+    },
+    Map {
+        key_type: String,
+        value_type: String,
+        entries: Vec<(CanonicalConst, CanonicalConst)>,
+    },
     Aggregate {
         type_identity: String,
         fields: Vec<(String, CanonicalConst)>,
@@ -231,6 +240,46 @@ impl CanonicalConst {
                 }
                 for element in elements {
                     element.verify_immutable_value()?;
+                }
+            }
+            ConstValue::List {
+                element_type,
+                elements,
+            } => {
+                if elements
+                    .iter()
+                    .any(|element| element.type_identity != *element_type)
+                {
+                    return Err("list elements do not share their declared immutable element type");
+                }
+                for element in elements {
+                    element.verify_immutable_value()?;
+                }
+            }
+            ConstValue::Map {
+                key_type,
+                value_type,
+                entries,
+            } => {
+                if entries.iter().any(|(key, value)| {
+                    key.type_identity != *key_type || value.type_identity != *value_type
+                }) {
+                    return Err(
+                        "map entries do not share their declared immutable key/value types",
+                    );
+                }
+                let mut previous: Option<Vec<u8>> = None;
+                for (key, value) in entries {
+                    let encoded_key = key.encode();
+                    if previous.as_ref().is_some_and(|prior| prior >= &encoded_key) {
+                        return Err("map keys are not uniquely sorted by canonical encoding");
+                    }
+                    previous = Some(encoded_key);
+                    key.verify_immutable_value()?;
+                    value.verify_immutable_value()?;
+                }
+                if self.type_identity != format!("Map<{key_type}, {value_type}>") {
+                    return Err("map value identity does not match its declared key/value types");
                 }
             }
             ConstValue::Aggregate {
@@ -279,7 +328,11 @@ impl CanonicalConst {
     ) -> Result<(), crate::type_budget::BudgetExceeded> {
         if !matches!(
             self.value,
-            ConstValue::Enum { .. } | ConstValue::Tuple { .. } | ConstValue::Aggregate { .. }
+            ConstValue::Enum { .. }
+                | ConstValue::Tuple { .. }
+                | ConstValue::List { .. }
+                | ConstValue::Map { .. }
+                | ConstValue::Aggregate { .. }
         ) {
             return Ok(());
         }
@@ -293,6 +346,17 @@ impl CanonicalConst {
                 ConstValue::Tuple { elements, .. } => {
                     for child in elements {
                         child.charge_aggregate_depth(budget)?;
+                    }
+                }
+                ConstValue::List { elements, .. } => {
+                    for child in elements {
+                        child.charge_aggregate_depth(budget)?;
+                    }
+                }
+                ConstValue::Map { entries, .. } => {
+                    for (key, value) in entries {
+                        key.charge_aggregate_depth(budget)?;
+                        value.charge_aggregate_depth(budget)?;
                     }
                 }
                 ConstValue::Aggregate { fields, .. } => {
@@ -377,6 +441,28 @@ fn value_len_limited(value: &ConstValue, limit: u64) -> Option<u64> {
             values_len(elements, limit)?,
             limit,
         ),
+        ConstValue::List {
+            element_type,
+            elements,
+        } => add_limited(
+            add_limited(1, text_len(element_type, limit)?, limit)?,
+            values_len(elements, limit)?,
+            limit,
+        ),
+        ConstValue::Map {
+            key_type,
+            value_type,
+            entries,
+        } => {
+            let mut length = add_limited(1, text_len(key_type, limit)?, limit)?;
+            length = add_limited(length, text_len(value_type, limit)?, limit)?;
+            length = add_limited(length, 8, limit)?;
+            for (key, value) in entries {
+                length = add_limited(length, child_len(key, limit)?, limit)?;
+                length = add_limited(length, child_len(value, limit)?, limit)?;
+            }
+            Some(length)
+        }
         ConstValue::Aggregate {
             type_identity,
             fields,
@@ -574,6 +660,28 @@ impl ConstValue {
                 output.push(13);
                 put_text(output, tuple_identity);
                 put_values(output, elements);
+            }
+            Self::List {
+                element_type,
+                elements,
+            } => {
+                output.push(19);
+                put_text(output, element_type);
+                put_values(output, elements);
+            }
+            Self::Map {
+                key_type,
+                value_type,
+                entries,
+            } => {
+                output.push(20);
+                put_text(output, key_type);
+                put_text(output, value_type);
+                put_len(output, entries.len());
+                for (key, value) in entries {
+                    put_value(output, key);
+                    put_value(output, value);
+                }
             }
             Self::Aggregate {
                 type_identity,

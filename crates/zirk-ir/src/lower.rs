@@ -4144,6 +4144,7 @@ fn materialize_specialized_type(
                     checked.fn_types.push(zirk_sema::FnType {
                         params,
                         returns,
+                        throws: function.throws.clone(),
                         variadic: function.variadic,
                     });
                     checked
@@ -4152,7 +4153,10 @@ fn materialize_specialized_type(
                     function_id
                 };
                 Base::Function(function_id)
-            } else if params == function.params && returns == function.returns {
+            } else if params == function.params
+                && returns == function.returns
+                && function.throws == checked.fn_types[id as usize].throws
+            {
                 Base::Function(id)
             } else {
                 let function_id = checked
@@ -4163,6 +4167,7 @@ fn materialize_specialized_type(
                         !capturing_ids.contains(&(candidate_id as u32))
                             && candidate.params == params
                             && candidate.returns == returns
+                            && candidate.throws == function.throws
                             && candidate.variadic == function.variadic
                     })
                     .unwrap_or_else(|| {
@@ -4170,6 +4175,7 @@ fn materialize_specialized_type(
                         checked.fn_types.push(zirk_sema::FnType {
                             params,
                             returns,
+                            throws: function.throws.clone(),
                             variadic: function.variadic,
                         });
                         function_id as usize
@@ -6371,6 +6377,7 @@ impl<'a> FunctionLowering<'a> {
         let shape = FnType {
             params: signature.param_types(),
             returns: signature.returns,
+            throws: signature.throws.clone(),
             variadic: signature
                 .params
                 .iter()
@@ -6701,6 +6708,7 @@ impl<'a> FunctionLowering<'a> {
                 let shape = FnType {
                     params,
                     returns,
+                    throws: Vec::new(),
                     variadic: None,
                 };
                 let id = self
@@ -11560,14 +11568,15 @@ impl<'a> FunctionLowering<'a> {
                 let returns = layout.returns;
                 let args = self.lower_callable_args(e, &layout);
                 let callee = self.reload(held, e.callee.span());
-                self.emit(
+                let result = self.emit(
                     InstKind::CallCallable {
                         callable: callee,
                         args,
                     },
                     returns,
                     span,
-                )
+                );
+                self.lower_throws_check(result, returns, span)
             }
 
             ast::Expr::Call(e) => {
@@ -31723,8 +31732,36 @@ impl<'a> FunctionLowering<'a> {
                     span,
                 ))
             }
-            ("Map", Base::Map(id)) if call.args.is_empty() => {
-                Some(self.emit(InstKind::MapNew { map_id: id }, IrType::Map(id), span))
+            ("Map", Base::Map(id)) => {
+                let map = self.emit(InstKind::MapNew { map_id: id }, IrType::Map(id), span);
+                let map_slot = self.spill(map, IrType::Map(id), span);
+                let (key_ty, value_ty) = self.module.map_types[id as usize];
+                for argument in &call.args {
+                    let ast::Expr::Tuple(pair) = &argument.value else {
+                        return Some(map);
+                    };
+                    if pair.elements.len() != 2 {
+                        return Some(map);
+                    }
+                    let key = self.lower_expr_as(&pair.elements[0], key_ty);
+                    let key_slot = self.spill(key, key_ty, pair.elements[0].span());
+                    let value = self.lower_expr_as(&pair.elements[1], value_ty);
+                    let value_slot = self.spill(value, value_ty, pair.elements[1].span());
+                    let key = self.emit(InstKind::Load(key_slot), key_ty, pair.span);
+                    let value = self.emit(InstKind::Load(value_slot), value_ty, pair.span);
+                    let receiver = self.emit(InstKind::Load(map_slot), IrType::Map(id), pair.span);
+                    let status = self.emit(
+                        InstKind::MapSet {
+                            receiver,
+                            key,
+                            value,
+                        },
+                        IrType::Int(IntWidth::I32),
+                        pair.span,
+                    );
+                    self.lower_collection_allocation_check(status, pair.span);
+                }
+                Some(self.emit(InstKind::Load(map_slot), IrType::Map(id), span))
             }
             ("Set", Base::Set(id)) if call.args.is_empty() => {
                 Some(self.emit(InstKind::SetNew { set_id: id }, IrType::Set(id), span))

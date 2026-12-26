@@ -1209,6 +1209,8 @@ mod tests {
             source: "local".into(),
             locator: "path:dep".into(),
             revision: None,
+            registry_identity: None,
+            signing_key_id: None,
             hash: format!("sha256:{hash}"),
             package_root: "src/package.zrk".into(),
         };
@@ -1261,6 +1263,8 @@ mod tests {
             source: "local".into(),
             locator: "path:vendor/runtime".into(),
             revision: None,
+            registry_identity: None,
+            signing_key_id: None,
             hash: format!("sha256:{hash}"),
             package_root: "src/package.zrk".into(),
         };
@@ -1358,6 +1362,8 @@ mod tests {
                 source: "local".into(),
                 locator: locator.into(),
                 revision: None,
+                registry_identity: None,
+                signing_key_id: None,
                 hash: format!("sha256:{hash}"),
                 package_root: manifest.entry.to_string_lossy().into_owned(),
             };

@@ -1,0 +1,31 @@
+class MethodDescriptor {
+    name: String;
+    function_name: String;
+
+    construct(name: String, function_name: String) {
+        this.name = name;
+        this.function_name = function_name;
+    }
+}
+
+fn identity_helper<T>(value: T): T {
+    return value;
+}
+
+fn dec AddIdentityMethod() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_method(MethodDescriptor("existing", "identity_helper"));
+            }
+            _ => {}
+        }
+    }
+}
+
+@AddIdentityMethod
+class Factory {
+    existing(): String {
+        return "user";
+    }
+}

@@ -1,0 +1,91 @@
+import { stdout } from std.io;
+
+fn dec StringLength(minimum: Int32, maximum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_min_length(minimum);
+                builder.require_max_length(maximum);
+            }
+            _ => {}
+        }
+    }
+}
+
+class Label {
+    @StringLength(2, 4)
+    value: String;
+
+    construct(value: String) {
+        this.value = value;
+    }
+
+    update(next: String): Void {
+        this.value = next;
+    }
+}
+
+fn update_label(label: Label, next: String): Void {
+    label.value = next;
+}
+
+fn update_label_from_lambda(label: Label, next: String): Void throws InvalidArgumentError {
+    inmut setter = (candidate: String): Void => {
+        label.value = candidate;
+    };
+    setter(next);
+}
+
+fn update_label_from_expression(label: Label, next: String): String {
+    return if next.length > 2 {
+        label.value = next;
+        "updated"
+    } else {
+        label.value = next;
+        "short"
+    };
+}
+
+fn main(): Void {
+    try {
+        mut label: Label = Label("good");
+        try {
+            label.update("x");
+        } catch InvalidArgumentError(error) {
+            stdout.println(error.message());
+        }
+        stdout.println(label.value);
+
+        try {
+            stdout.println(update_label_from_expression(label, "x"));
+        } catch InvalidArgumentError(error) {
+            stdout.println(error.message());
+        }
+        stdout.println(label.value);
+
+        try {
+            stdout.println(update_label_from_expression(label, "new"));
+        } catch InvalidArgumentError(error) {
+            stdout.println(error.message());
+        }
+        stdout.println(label.value);
+
+        try {
+            update_label_from_lambda(label, "q");
+        } catch InvalidArgumentError(error) {
+            stdout.println(error.message());
+        }
+        stdout.println(label.value);
+
+        try {
+            update_label(label, "toolong");
+        } catch InvalidArgumentError(error) {
+            stdout.println(error.message());
+        }
+        stdout.println(label.value);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

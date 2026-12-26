@@ -44,7 +44,7 @@ pub(crate) fn deque_descriptor() -> *mut c_void {
 ///
 /// # Safety
 /// `deque` must be null or a live deque created by this module. A returned
-/// element pointer is valid only until the deque is mutated or collected.
+/// element pointer remains valid only until mutation or collection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_element(deque: *mut c_void, index: usize) -> *mut c_void {
     if deque.is_null() {
@@ -313,7 +313,7 @@ unsafe fn push(deque: *mut c_void, element: *const c_void, front: bool) -> i32 {
 /// Pushes an element at the front: 0 succeeds, 2 reports allocation failure.
 ///
 /// # Safety
-/// `deque` must be null or a live deque created by this module. When its
+/// `deque` must be null or a live deque created by this module. When the
 /// element size is nonzero, `element` must point to that many readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_push_front(
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn zirk_rt_deque_push_front(
 /// Pushes an element at the back: 0 succeeds, 2 reports allocation failure.
 ///
 /// # Safety
-/// `deque` must be null or a live deque created by this module. When its
+/// `deque` must be null or a live deque created by this module. When the
 /// element size is nonzero, `element` must point to that many readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_deque_push_back(

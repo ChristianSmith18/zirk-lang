@@ -1,0 +1,22 @@
+class Item {
+    construct(public name: String) {}
+}
+
+repeatable fn dec Register(name: String) {
+    class(target) {
+        match target.transform {
+            Augment(builder, applications) => {
+                for application in applications {
+                    builder.add_registry_entry("items", Item(application.arguments.name));
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Register("first")
+@Register("second")
+class Catalog {}
+fn main(): Void {}
+main();

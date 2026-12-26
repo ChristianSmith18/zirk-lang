@@ -1,0 +1,29 @@
+class MethodDescriptor {
+    name: String;
+    function_name: String;
+    visibility: String;
+
+    construct(name: String, function_name: String, visibility: String) {
+        this.name = name;
+        this.function_name = function_name;
+        this.visibility = visibility;
+    }
+}
+
+fn identity_helper(value: Int32): Int32 {
+    return value;
+}
+
+fn dec AddIdentityMethod() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_method(MethodDescriptor("identity", "identity_helper", "private"));
+            }
+            _ => {}
+        }
+    }
+}
+
+@AddIdentityMethod
+class Factory {}

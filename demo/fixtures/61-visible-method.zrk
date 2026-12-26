@@ -1,0 +1,37 @@
+import { stdout } from std.io;
+
+class VisibleMethodDescriptor {
+    construct(public name: String, public function_name: String, public visibility: String) {}
+}
+
+contract Sizeable {
+    size(): Int32;
+}
+
+class Token implements Sizeable {
+    size(): Int32 {
+        return 17;
+    }
+}
+
+fn size_of<T from Sizeable>(value: T): Int32 {
+    return value.size();
+}
+
+fn dec AddVisible() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_method(VisibleMethodDescriptor("size_of", "size_of", "public")); }
+            _ => {}
+        }
+    }
+}
+
+@AddVisible class Echo {}
+
+fn main(): Void {
+    inmut echo: Echo = Echo();
+    stdout.println(echo.size_of(Token()).to_string());
+}
+
+main();

@@ -1,0 +1,16 @@
+fn dec Minimum(minimum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_at_least(minimum);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn main(): Void {
+    inmut checked = (@Minimum(3) value: String): String => value;
+}
+
+main();

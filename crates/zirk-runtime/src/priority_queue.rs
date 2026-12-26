@@ -257,7 +257,7 @@ fn priority_order(order: i32) -> Option<PriorityOrder> {
 ///
 /// # Safety
 /// `queue` must be null or a live priority queue created by this module. When
-/// its element size is nonzero, `value` must point to that many readable bytes.
+/// the element size is nonzero, `value` must point to that many readable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_priority_queue_enqueue(
     queue: *mut c_void,
@@ -437,7 +437,7 @@ pub unsafe extern "C" fn zirk_rt_priority_queue_clear(queue: *mut c_void) {
 ///
 /// # Safety
 /// `queue` must be null or a live priority queue created by this module. A
-/// returned element pointer is valid only until the queue is mutated/collected.
+/// returned element pointer remains valid only until mutation or collection.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_priority_queue_element(
     queue: *mut c_void,

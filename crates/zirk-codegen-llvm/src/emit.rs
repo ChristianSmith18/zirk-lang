@@ -656,6 +656,8 @@ fn emit_inner<'ctx>(
             value_types: HashMap::new(),
             slots: HashMap::new(),
             slot_types: HashMap::new(),
+            element_scratch_slots: std::collections::BTreeMap::new(),
+            current_instruction: 0,
             blocks: HashMap::new(),
         }
         .emit(function, functions[&function.name]);
@@ -1951,6 +1953,11 @@ struct FunctionEmitter<'ctx, 'a> {
     /// static type, which its `alloca` alone (an opaque `ptr` under LLVM's
     /// opaque-pointer model) does not carry.
     slot_types: HashMap<ir::SlotId, ir::IrType>,
+    /// Per-instruction element staging slots live in the function entry block.
+    /// Allocating them at the current insertion point would grow the native
+    /// stack on every loop iteration that appends to a collection.
+    element_scratch_slots: std::collections::BTreeMap<usize, (PointerValue<'ctx>, ir::IrType)>,
+    current_instruction: usize,
     blocks: HashMap<ir::BlockId, inkwell::basic_block::BasicBlock<'ctx>>,
 }
 
@@ -2081,6 +2088,52 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.slot_types.insert(ir::SlotId(index as u32), slot.ty);
         }
 
+        // Collection/channel helpers take element values by pointer. Keep one
+        // scratch slot per static helper instruction in the entry frame so a
+        // helper inside a loop cannot emit a fresh dynamic alloca each trip.
+        let instruction_value_types = function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .filter_map(|instruction| instruction.result.map(|id| (id, instruction.ty)))
+            .collect::<HashMap<_, _>>();
+        for (instruction_id, instruction) in function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .enumerate()
+        {
+            let element_ty = match &instruction.kind {
+                ir::InstKind::ListAdd { receiver, .. }
+                | ir::InstKind::ListInsert { receiver, .. }
+                | ir::InstKind::ListRemoveValue { receiver, .. } => {
+                    match instruction_value_types.get(&receiver.0).copied() {
+                        Some(ir::IrType::List(id) | ir::IrType::Array(id)) => {
+                            Some(self.module.list_types[id as usize])
+                        }
+                        _ => None,
+                    }
+                }
+                ir::InstKind::ChannelSend { value, .. }
+                | ir::InstKind::ChannelTrySend { value, .. } => {
+                    instruction_value_types.get(&value.0).copied()
+                }
+                _ => None,
+            };
+            let Some(element_ty) = element_ty else {
+                continue;
+            };
+            let llvm_ty = self
+                .llvm_type(element_ty)
+                .expect("collection helper element has an LLVM type");
+            let scratch = self
+                .builder
+                .build_alloca(llvm_ty, "collection.element.scratch")
+                .expect("collection element scratch allocation");
+            self.element_scratch_slots
+                .insert(instruction_id, (scratch, element_ty));
+        }
+
         // Design D5 (`fase-4e-colector-mark-sweep`): every reference-typed
         // slot is zero-initialized immediately after its own `alloca`,
         // before any other codegen for this function runs — so a
@@ -2095,6 +2148,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.builder
                 .build_store(pointer, ty.const_zero())
                 .expect("zero-initialize a reference slot");
+        }
+        for &(pointer, ty) in self.element_scratch_slots.values() {
+            if ty.is_managed_reference(self.module) {
+                let llvm_ty = self
+                    .llvm_type(ty)
+                    .expect("collection element scratch has an LLVM type");
+                self.builder
+                    .build_store(pointer, llvm_ty.const_zero())
+                    .expect("zero-initialize a collection element GC root");
+            }
         }
 
         // Design D2: this activation's shadow-stack frame is pushed once,
@@ -2150,6 +2213,44 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
             for path in gc_reference_paths_of(self.module, slot.ty) {
                 root_addrs.push(self.apply_gc_path(base_ptr, slot.ty, &path));
+            }
+        }
+        for &(base_ptr, ty) in self.element_scratch_slots.values() {
+            if let Some((representation, nullable)) = direct_union_type(ty)
+                && let Some((union_id, _)) =
+                    self.module.union_type_for_representation(representation)
+            {
+                let (union_value, present) = if nullable {
+                    let nullable_ty = nullable_struct(
+                        self.context,
+                        ty,
+                        &self.module.closures,
+                        &self.module.values,
+                        &self.module.enums,
+                    );
+                    (
+                        self.builder
+                            .build_struct_gep(nullable_ty, base_ptr, 1, "gc_scratch_union")
+                            .expect("collection scratch union payload"),
+                        self.builder
+                            .build_struct_gep(nullable_ty, base_ptr, 0, "gc_scratch_union_present")
+                            .expect("collection scratch union presence"),
+                    )
+                } else {
+                    (
+                        base_ptr,
+                        self.context.ptr_type(AddressSpace::default()).const_null(),
+                    )
+                };
+                union_roots.push((
+                    union_value,
+                    union_gc_descriptor(self.context, self.llvm, self.module, union_id),
+                    present,
+                ));
+                continue;
+            }
+            for path in gc_reference_paths_of(self.module, ty) {
+                root_addrs.push(self.apply_gc_path(base_ptr, ty, &path));
             }
         }
         let ptr_type = self.context.ptr_type(AddressSpace::default());
@@ -2272,10 +2373,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
         }
 
+        let mut instruction_id = 0usize;
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
 
             for instruction in &block.instructions {
+                self.current_instruction = instruction_id;
+                instruction_id += 1;
                 if let (Some(debug), Some(subprogram)) = (self.debug, self.subprogram) {
                     self.builder.set_current_debug_location(debug.location(
                         instruction.span,
@@ -3895,7 +3999,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let ty = self
             .llvm_type(element)
             .expect("an element type has an LLVM representation");
-        let slot = self.builder.build_alloca(ty, "list_value").expect("alloca");
+        let key = self.current_instruction;
+        let (slot, scratch_ty) = self
+            .element_scratch_slots
+            .get(&key)
+            .copied()
+            .expect("element staging slot is allocated in the function entry block");
+        assert_eq!(scratch_ty, element);
+        assert_eq!(ty, value.get_type());
         self.builder
             .build_store(slot, value)
             .expect("store element");

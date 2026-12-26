@@ -1,8 +1,8 @@
-//! Bounded evaluator for pure scalar constant expressions used in type position.
+//! Bounded evaluator for pure, recursively immutable constants used in type position.
 //!
 //! The evaluator deliberately accepts an explicit syntax subset. Calls and
 //! every AST form not handled below fail closed; const functions have checked
-//! scalar signatures and a deliberately bounded expression body.
+//! scalar, list, map, or immutable-object signatures and a deliberately bounded body.
 
 use crate::constant_value::{CanonicalConst, CanonicalConstError, ConstValue};
 use crate::type_budget::{BudgetExceeded, BudgetKind, TypeComputationBudget};
@@ -70,6 +70,36 @@ fn validate_const_expression(
         Expr::Tuple(tuple) => {
             for element in &tuple.elements {
                 validate_const_expression(element, parameters, const_function_names)?;
+            }
+            Ok(())
+        }
+        Expr::Collection(collection) => {
+            for element in &collection.elements {
+                let zirk_ast::CollectionElement::Scalar(value) = element else {
+                    return Err(ConstEvalError::at(
+                        element.span(),
+                        ConstEvalErrorKind::UnsupportedExpression,
+                    ));
+                };
+                validate_const_expression(value, parameters, const_function_names)?;
+            }
+            Ok(())
+        }
+        Expr::Object(object) => {
+            for element in &object.elements {
+                let zirk_ast::ObjectLiteralElement::Field(field) = element else {
+                    return Err(ConstEvalError::at(
+                        element.span(),
+                        ConstEvalErrorKind::UnsupportedExpression,
+                    ));
+                };
+                if field.dynamic_key.is_some() {
+                    return Err(ConstEvalError::at(
+                        field.span,
+                        ConstEvalErrorKind::UnsupportedExpression,
+                    ));
+                }
+                validate_const_expression(&field.value, parameters, const_function_names)?;
             }
             Ok(())
         }
@@ -150,7 +180,9 @@ fn is_const_constructor(name: &str) -> bool {
     integer_width(name).is_some()
         || matches!(
             name,
-            "Date"
+            "Map"
+                | "List"
+                | "Date"
                 | "Time"
                 | "DateTime"
                 | "Date.parse"
@@ -322,6 +354,48 @@ fn evaluate_inner_body(
                 },
             }
         }
+        Expr::Collection(collection) => {
+            let mut elements = Vec::with_capacity(collection.elements.len());
+            for element in &collection.elements {
+                let zirk_ast::CollectionElement::Scalar(value) = element else {
+                    return Err(ConstEvalError::at(
+                        element.span(),
+                        ConstEvalErrorKind::UnsupportedExpression,
+                    ));
+                };
+                elements.push(evaluate_inner(
+                    value,
+                    budget,
+                    functions,
+                    enum_variants,
+                    locals,
+                )?);
+            }
+            let Some(element_type) = elements.first().map(|value| value.type_identity.clone())
+            else {
+                return Err(ConstEvalError::at(
+                    collection.span,
+                    ConstEvalErrorKind::InvalidLiteral,
+                ));
+            };
+            if elements
+                .iter()
+                .any(|value| value.type_identity != element_type)
+            {
+                return Err(ConstEvalError::at(
+                    collection.span,
+                    ConstEvalErrorKind::TypeMismatch,
+                ));
+            }
+            let type_identity = format!("List<{element_type}>");
+            CanonicalConst {
+                type_identity,
+                value: ConstValue::List {
+                    element_type,
+                    elements,
+                },
+            }
+        }
         Expr::Object(object) => {
             // A compile-time object literal is an immutable value snapshot,
             // not a reference to a runtime class instance. Keep this form
@@ -464,6 +538,55 @@ fn make(type_identity: &str, value: ConstValue) -> CanonicalConst {
     }
 }
 
+/// Constructs a canonical empty map when a surrounding declaration supplies
+/// its otherwise uninferable key and value types.
+pub fn empty_map_constant(type_identity: &str) -> Option<CanonicalConst> {
+    let arguments = type_identity.strip_prefix("Map<")?.strip_suffix('>')?;
+    let (key_type, value_type) = split_generic_arguments(arguments)?;
+    if key_type.is_empty() || value_type.is_empty() {
+        return None;
+    }
+    Some(make(
+        type_identity,
+        ConstValue::Map {
+            key_type: key_type.to_owned(),
+            value_type: value_type.to_owned(),
+            entries: Vec::new(),
+        },
+    ))
+}
+
+/// Constructs a canonical empty list when its surrounding type is known.
+pub fn empty_list_constant(type_identity: &str) -> Option<CanonicalConst> {
+    let element_type = type_identity.strip_prefix("List<")?.strip_suffix('>')?;
+    if element_type.is_empty() {
+        return None;
+    }
+    Some(make(
+        type_identity,
+        ConstValue::List {
+            element_type: element_type.to_owned(),
+            elements: Vec::new(),
+        },
+    ))
+}
+
+fn split_generic_arguments(arguments: &str) -> Option<(&str, &str)> {
+    let mut nested = 0usize;
+    for (index, character) in arguments.char_indices() {
+        match character {
+            '<' => nested = nested.checked_add(1)?,
+            '>' => nested = nested.checked_sub(1)?,
+            ',' if nested == 0 => {
+                let (left, right) = arguments.split_at(index);
+                return Some((left, right.strip_prefix(", ")?));
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 fn evaluate_constructor(
     call: &zirk_ast::CallExpr,
     budget: &mut TypeComputationBudget,
@@ -592,6 +715,76 @@ fn evaluate_constructor(
         ));
     }
 
+    if constructor == "Map" {
+        let mut entries = Vec::with_capacity(call.args.len());
+        let mut key_type: Option<String> = None;
+        let mut value_type: Option<String> = None;
+        for argument in &call.args {
+            if argument.name.is_some() || argument.is_spread {
+                return Err(ConstEvalError::at(
+                    argument.span,
+                    ConstEvalErrorKind::UnsupportedExpression,
+                ));
+            }
+            let Expr::Tuple(pair) = &argument.value else {
+                return Err(ConstEvalError::at(
+                    argument.span,
+                    ConstEvalErrorKind::TypeMismatch,
+                ));
+            };
+            if pair.elements.len() != 2 {
+                return Err(ConstEvalError::at(
+                    pair.span,
+                    ConstEvalErrorKind::TypeMismatch,
+                ));
+            }
+            let key = evaluate_inner(&pair.elements[0], budget, functions, enum_variants, locals)?;
+            let value =
+                evaluate_inner(&pair.elements[1], budget, functions, enum_variants, locals)?;
+            if key_type
+                .as_ref()
+                .is_some_and(|expected| expected != &key.type_identity)
+                || value_type
+                    .as_ref()
+                    .is_some_and(|expected| expected != &value.type_identity)
+            {
+                return Err(ConstEvalError::at(
+                    pair.span,
+                    ConstEvalErrorKind::TypeMismatch,
+                ));
+            }
+            key_type.get_or_insert_with(|| key.type_identity.clone());
+            value_type.get_or_insert_with(|| value.type_identity.clone());
+            entries.push((key, value));
+        }
+        if entries.is_empty() {
+            return Err(ConstEvalError::at(
+                call.span,
+                ConstEvalErrorKind::TypeMismatch,
+            ));
+        }
+        entries.sort_by(|left, right| left.0.encode().cmp(&right.0.encode()));
+        if entries
+            .windows(2)
+            .any(|pair| pair[0].0.encode() == pair[1].0.encode())
+        {
+            return Err(ConstEvalError::at(
+                call.span,
+                ConstEvalErrorKind::InvalidLiteral,
+            ));
+        }
+        let key_type = key_type.expect("nonempty map establishes its key type");
+        let value_type = value_type.expect("nonempty map establishes its value type");
+        return Ok(make(
+            &format!("Map<{key_type}, {value_type}>"),
+            ConstValue::Map {
+                key_type,
+                value_type,
+                entries,
+            },
+        ));
+    }
+
     if call
         .args
         .iter()
@@ -626,7 +819,7 @@ fn evaluate_constructor(
             || values
                 .iter()
                 .zip(&function.parameter_types)
-                .any(|(value, ty)| value.type_identity != *ty)
+                .any(|(value, ty)| !const_value_matches_declared_type(value, ty))
         {
             return Err(ConstEvalError::at(
                 call.span,
@@ -639,8 +832,22 @@ fn evaluate_constructor(
             .cloned()
             .zip(values)
             .collect::<HashMap<_, _>>();
-        let value = evaluate_inner(&function.body, budget, functions, enum_variants, &bindings)?;
-        if value.type_identity != function.return_type {
+        let empty_aggregate_helper = matches!(
+            &function.body,
+            Expr::Call(map_call)
+                if matches!(expression_name(&map_call.callee).as_str(), "Map" | "List")
+                    && map_call.args.is_empty()
+        ) || matches!(&function.body, Expr::Collection(collection) if collection.elements.is_empty());
+        let value = if empty_aggregate_helper && function.return_type.starts_with("Map<") {
+            empty_map_constant(&function.return_type)
+                .ok_or_else(|| ConstEvalError::at(call.span, ConstEvalErrorKind::TypeMismatch))?
+        } else if empty_aggregate_helper && function.return_type.starts_with("List<") {
+            empty_list_constant(&function.return_type)
+                .ok_or_else(|| ConstEvalError::at(call.span, ConstEvalErrorKind::TypeMismatch))?
+        } else {
+            evaluate_inner(&function.body, budget, functions, enum_variants, &bindings)?
+        };
+        if !const_value_matches_declared_type(&value, &function.return_type) {
             return Err(ConstEvalError::at(
                 call.span,
                 ConstEvalErrorKind::TypeMismatch,
@@ -921,6 +1128,13 @@ fn evaluate_constructor(
             classify_call_effect(&constructor),
         )),
     }
+}
+
+fn const_value_matches_declared_type(value: &CanonicalConst, declared: &str) -> bool {
+    value.type_identity == declared
+        || (declared == "Object" && value.type_identity.starts_with("Object<{"))
+        || (declared == "List" && value.type_identity.starts_with("List<"))
+        || (declared == "Map" && value.type_identity.starts_with("Map<"))
 }
 
 fn expression_name(expression: &Expr) -> String {
@@ -3078,6 +3292,56 @@ mod tests {
         };
         assert!(matches!(elements[0].value, ConstValue::Boolean(true)));
         assert!(matches!(elements[1].value, ConstValue::String(ref s) if s == "ready"));
+    }
+
+    #[test]
+    fn list_constants_preserve_order_and_element_type() {
+        let expression = parse_constant("const([1, 2, 3])");
+        let value = evaluate(&expression, &mut TypeComputationBudget::default()).unwrap();
+        assert_eq!(value.type_identity, "List<Int32>");
+        assert!(value.verify_immutable_value().is_ok());
+        let ConstValue::List { elements, .. } = &value.value else {
+            panic!("collection constants are detached immutable lists");
+        };
+        assert_eq!(elements.len(), 3);
+        assert!(matches!(
+            elements[0].value,
+            ConstValue::Integer { value: 1, .. }
+        ));
+        assert!(matches!(
+            elements[2].value,
+            ConstValue::Integer { value: 3, .. }
+        ));
+    }
+
+    #[test]
+    fn map_constants_are_key_canonical_and_reject_duplicate_canonical_keys() {
+        let pair = |key: &str, value: i128| {
+            Expr::Tuple(zirk_ast::TupleExpr {
+                elements: vec![string(key), int(value)],
+                span: S,
+            })
+        };
+        let first = call("Map", vec![pair("b", 2), pair("a", 1)]);
+        let reordered = call("Map", vec![pair("a", 1), pair("b", 2)]);
+        let first = evaluate(&first, &mut TypeComputationBudget::default()).unwrap();
+        let reordered = evaluate(&reordered, &mut TypeComputationBudget::default()).unwrap();
+        assert_eq!(first, reordered);
+        assert_eq!(first.type_identity, "Map<String, Int32>");
+        assert!(first.verify_immutable_value().is_ok());
+        let ConstValue::Map { entries, .. } = &first.value else {
+            panic!("Map constructor evaluates to a detached map constant");
+        };
+        assert_eq!(entries.len(), 2);
+        assert!(matches!(&entries[0].0.value, ConstValue::String(key) if key == "a"));
+
+        let duplicate = call("Map", vec![pair("same", 1), pair("same", 2)]);
+        assert!(matches!(
+            evaluate(&duplicate, &mut TypeComputationBudget::default())
+                .unwrap_err()
+                .kind,
+            ConstEvalErrorKind::InvalidLiteral
+        ));
     }
 
     #[test]
