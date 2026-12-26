@@ -1153,7 +1153,7 @@ fn read_secure_key(path: &Path) -> Result<Vec<u8>, ApprovalError> {
     Ok(key)
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 fn secure_directory(_path: &Path) -> Result<(), ApprovalError> {
     let metadata = std::fs::symlink_metadata(_path)
         .map_err(|error| ApprovalError(format!("could not inspect permission storage: {error}")))?;
