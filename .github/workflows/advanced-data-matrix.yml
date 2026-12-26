@@ -19,7 +19,7 @@ jobs:
       matrix:
         include:
           - name: linux-x86_64
-            runner: ubuntu-latest
+            runner: ubuntu-24.04
           - name: linux-aarch64
             runner: ubuntu-24.04-arm
           - name: windows-x86_64
@@ -46,11 +46,35 @@ jobs:
           sudo apt-get install -y "llvm-${LLVM_VERSION}-dev" "libpolly-${LLVM_VERSION}-dev" "lld-${LLVM_VERSION}"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-${LLVM_VERSION}" >> "$GITHUB_ENV"
 
-      - name: Install LLVM (macOS)
-        if: runner.os == 'macOS'
+      - name: Install LLVM (macOS ARM)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |
           brew install "llvm@${LLVM_VERSION}" "lld@${LLVM_VERSION}"
           echo "LLVM_SYS_201_PREFIX=$(brew --prefix llvm@${LLVM_VERSION})" >> "$GITHUB_ENV"
+
+      # Homebrew no longer ships Intel bottles for llvm@20, so installing it
+      # there compiles LLVM from source for hours. conda-forge still publishes
+      # the same version, static libraries included.
+      - name: Install LLVM (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: llvm
+          create-args: >-
+            -c conda-forge
+            llvmdev=${{ env.LLVM_FULL_VERSION }}
+            lld=${{ env.LLVM_FULL_VERSION }}
+          init-shell: none
+          cache-environment: true
+
+      # The conda libraries use @rpath install names, so test binaries need the
+      # environment's lib directory on their search path.
+      - name: Set LLVM prefix (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          prefix="$MAMBA_ROOT_PREFIX/envs/llvm"
+          echo "LLVM_SYS_201_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
 
       - name: Cache LLVM (Windows)
         if: runner.os == 'Windows'
