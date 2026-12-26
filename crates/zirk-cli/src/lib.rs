@@ -19,6 +19,8 @@ mod manifest_parser;
 pub mod modules;
 pub mod packages;
 pub mod project;
+pub mod registry;
+mod registry_http;
 pub mod zpkg;
 
 #[cfg(feature = "backend")]

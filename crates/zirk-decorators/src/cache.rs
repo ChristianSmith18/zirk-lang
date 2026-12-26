@@ -19,8 +19,311 @@ use zirk_ir::{FloatWidth, IntWidth};
 
 const CACHE_SCHEMA_VERSION: u32 = 2;
 const CACHE_API_VERSION: &str = "zirk-decorator-compile-time-api-2";
+const AGGREGATE_VALUE_SCHEMA: &[u8] = b"zirk-decorator-aggregate\0v1";
 const MAX_CACHE_ENTRY_BYTES: u64 = 8 * 1024 * 1024;
 static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn aggregate_schema_id() -> &'static str {
+    "zirk-decorator-aggregate-v1"
+}
+
+/// Immutable, detached value schema used for repeatable wrapper arguments.
+/// Map and record ordering is canonicalized during encoding; nominal compiler
+/// layout IDs and source locations are deliberately absent.
+// Map values enter through the bounded compile-time snapshot path in task 3.2.
+#[allow(dead_code)]
+#[derive(Debug, Clone, PartialEq)]
+enum CanonicalAggregateValue {
+    String(String),
+    Char(String),
+    Boolean(bool),
+    Integer {
+        width: String,
+        value: String,
+    },
+    Float {
+        width: String,
+        value: String,
+    },
+    Decimal(String),
+    Duration(i64),
+    Null,
+    List(Vec<Self>),
+    Map(Vec<(Self, Self)>),
+    Tuple(Vec<Self>),
+    TypedRecord {
+        name: String,
+        fields: Vec<(String, Self)>,
+    },
+}
+
+impl CanonicalAggregateValue {
+    fn from_canonical(value: &zirk_sema::CanonicalConst) -> Option<Self> {
+        use zirk_sema::ConstValue;
+        Some(match &value.value {
+            ConstValue::Boolean(value) => Self::Boolean(*value),
+            ConstValue::Integer { width, value } => Self::Integer {
+                width: int_width_name(*width).into(),
+                value: value.to_string(),
+            },
+            ConstValue::BigUnsigned { width, value } => Self::Integer {
+                width: int_width_name(*width).into(),
+                value: value.to_string(),
+            },
+            ConstValue::Decimal { coefficient, scale } => {
+                Self::Decimal(format!("{coefficient}e-{scale}"))
+            }
+            ConstValue::Float { width, bits } => Self::Float {
+                width: float_width_name(*width).into(),
+                value: format!("{bits:032x}"),
+            },
+            ConstValue::String(value) => Self::String(value.clone()),
+            ConstValue::Char(value) => Self::Char(value.clone()),
+            ConstValue::Null => Self::Null,
+            ConstValue::Duration(value) => Self::Duration(*value),
+            ConstValue::Tuple { elements, .. } => Self::Tuple(
+                elements
+                    .iter()
+                    .map(Self::from_canonical)
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            ConstValue::List { elements, .. } => Self::List(
+                elements
+                    .iter()
+                    .map(Self::from_canonical)
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            ConstValue::Map { entries, .. } => Self::Map(
+                entries
+                    .iter()
+                    .map(|(key, value)| {
+                        Some((Self::from_canonical(key)?, Self::from_canonical(value)?))
+                    })
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            ConstValue::Aggregate {
+                type_identity,
+                fields,
+            } => {
+                let mut fields = fields
+                    .iter()
+                    .map(|(name, value)| Some((name.clone(), Self::from_canonical(value)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                fields.sort_by(|left, right| left.0.cmp(&right.0));
+                if fields.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                    return None;
+                }
+                Self::TypedRecord {
+                    name: type_identity.clone(),
+                    fields,
+                }
+            }
+            ConstValue::Enum { .. }
+            | ConstValue::Date(_)
+            | ConstValue::Time(_)
+            | ConstValue::DateTime(_)
+            | ConstValue::Instant(_)
+            | ConstValue::TimeZone { .. }
+            | ConstValue::ZonedDateTime { .. }
+            | ConstValue::Period { .. } => return None,
+        })
+    }
+
+    fn from_input(input: &CompileTimeInput) -> Option<Self> {
+        Some(match input {
+            CompileTimeInput::String(value) => Self::String(value.clone()),
+            CompileTimeInput::Sequence(values) => Self::List(
+                values
+                    .iter()
+                    .map(Self::from_input)
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            CompileTimeInput::Record(values) => Self::Tuple(
+                values
+                    .iter()
+                    .map(Self::from_input)
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            CompileTimeInput::TypedRecord {
+                type_name, fields, ..
+            } => {
+                let mut fields = fields
+                    .iter()
+                    .map(|(name, value)| Some((name.clone(), Self::from_input(value)?)))
+                    .collect::<Option<Vec<_>>>()?;
+                fields.sort_by(|left, right| left.0.cmp(&right.0));
+                if fields.windows(2).any(|pair| pair[0].0 == pair[1].0) {
+                    return None;
+                }
+                Self::TypedRecord {
+                    name: type_name.clone(),
+                    fields,
+                }
+            }
+            CompileTimeInput::Value(Value::Boolean(value)) => Self::Boolean(*value),
+            CompileTimeInput::Value(Value::Int(value)) => {
+                let (width, value) =
+                    if let Some((width, value)) = Value::Int(*value).as_signed_integer() {
+                        (width.as_str(), value.to_string())
+                    } else {
+                        let (width, value) = Value::Int(*value).as_unsigned_integer()?;
+                        (width.as_str(), value.to_string())
+                    };
+                Self::Integer {
+                    width: width.into(),
+                    value,
+                }
+            }
+            CompileTimeInput::Value(Value::Float { width, text }) => Self::Float {
+                width: width.as_str().into(),
+                value: text.clone(),
+            },
+            CompileTimeInput::Value(Value::Decimal(value)) => Self::Decimal(value.clone()),
+            CompileTimeInput::Value(Value::Nullable(None)) => Self::Null,
+            CompileTimeInput::Value(Value::Nullable(Some(value))) => {
+                return Self::from_input(&CompileTimeInput::Value((**value).clone()));
+            }
+            // Heap handles, capabilities, undefined, and non-value sentinels
+            // cannot become portable decorator configuration.
+            CompileTimeInput::Value(
+                Value::Void | Value::Never | Value::Heap(_) | Value::Undefined,
+            ) => return None,
+        })
+    }
+
+    fn encode(&self, output: &mut Vec<u8>) {
+        match self {
+            Self::String(value) => {
+                output.push(1);
+                put_bytes(output, value.as_bytes());
+            }
+            Self::Char(value) => {
+                output.push(11);
+                put_bytes(output, value.as_bytes());
+            }
+            Self::Boolean(value) => {
+                output.push(2);
+                output.push(u8::from(*value));
+            }
+            Self::Integer { width, value } => {
+                output.push(3);
+                put_text(output, width);
+                put_text(output, value);
+            }
+            Self::Float { width, value } => {
+                output.push(4);
+                put_text(output, width);
+                put_text(output, value);
+            }
+            Self::Decimal(value) => {
+                output.push(5);
+                put_text(output, value);
+            }
+            Self::Duration(value) => {
+                output.push(12);
+                output.extend_from_slice(&value.to_be_bytes());
+            }
+            Self::Null => output.push(6),
+            Self::List(values) => {
+                output.push(7);
+                put_len(output, values.len());
+                for value in values {
+                    value.encode(output);
+                }
+            }
+            Self::Map(entries) => {
+                let mut encoded = entries
+                    .iter()
+                    .map(|(key, value)| {
+                        let mut key_bytes = Vec::new();
+                        key.encode(&mut key_bytes);
+                        let mut value_bytes = Vec::new();
+                        value.encode(&mut value_bytes);
+                        (key_bytes, value_bytes)
+                    })
+                    .collect::<Vec<_>>();
+                encoded.sort();
+                output.push(8);
+                put_len(output, encoded.len());
+                for (key, value) in encoded {
+                    put_bytes(output, &key);
+                    put_bytes(output, &value);
+                }
+            }
+            Self::Tuple(values) => {
+                output.push(9);
+                put_len(output, values.len());
+                for value in values {
+                    value.encode(output);
+                }
+            }
+            Self::TypedRecord { name, fields } => {
+                output.push(10);
+                put_text(output, name);
+                put_len(output, fields.len());
+                for (name, value) in fields {
+                    put_text(output, name);
+                    value.encode(output);
+                }
+            }
+        }
+    }
+
+    fn canonical_bytes(&self) -> Vec<u8> {
+        let mut output = AGGREGATE_VALUE_SCHEMA.to_vec();
+        self.encode(&mut output);
+        output
+    }
+}
+
+pub(crate) fn canonical_aggregate_bytes(input: &CompileTimeInput) -> Option<Vec<u8>> {
+    Some(CanonicalAggregateValue::from_input(input)?.canonical_bytes())
+}
+
+pub(crate) fn canonical_aggregate_digest(input: &CompileTimeInput) -> Option<String> {
+    Some(digest(&canonical_aggregate_bytes(input)?))
+}
+
+pub(crate) fn canonical_constant_bytes(value: &zirk_sema::CanonicalConst) -> Option<Vec<u8>> {
+    Some(CanonicalAggregateValue::from_canonical(value)?.canonical_bytes())
+}
+
+fn put_len(output: &mut Vec<u8>, length: usize) {
+    output.extend_from_slice(&(length as u64).to_be_bytes());
+}
+fn put_bytes(output: &mut Vec<u8>, bytes: &[u8]) {
+    put_len(output, bytes.len());
+    output.extend_from_slice(bytes);
+}
+fn put_text(output: &mut Vec<u8>, value: &str) {
+    put_bytes(output, value.as_bytes());
+}
+
+fn int_width_name(width: zirk_sema::IntWidth) -> &'static str {
+    use zirk_sema::IntWidth as S;
+    match width {
+        S::I8 => "Int8",
+        S::I16 => "Int16",
+        S::I32 => "Int32",
+        S::I64 => "Int64",
+        S::I128 => "Int128",
+        S::U8 => "UInt8",
+        S::U16 => "UInt16",
+        S::U32 => "UInt32",
+        S::U64 => "UInt64",
+        S::U128 => "UInt128",
+    }
+}
+
+fn float_width_name(width: zirk_sema::FloatWidth) -> &'static str {
+    use zirk_sema::FloatWidth as S;
+    match width {
+        S::F16 => "Float16",
+        S::F32 => "Float32",
+        S::F64 => "Float64",
+        S::F128 => "Float128",
+    }
+}
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct DecoratorCacheStats {
@@ -185,6 +488,7 @@ struct CacheDocument {
 struct CachedEvent {
     operation: String,
     arguments: Vec<CachedInput>,
+    argument_fingerprints: Vec<Option<String>>,
     span: CachedSpan,
 }
 
@@ -233,18 +537,32 @@ impl CachedEvent {
                 .iter()
                 .map(CachedInput::encode)
                 .collect::<Option<Vec<_>>>()?,
+            argument_fingerprints: event
+                .arguments
+                .iter()
+                .map(canonical_aggregate_digest)
+                .collect(),
             span: CachedSpan::encode(event.span, sources),
         })
     }
 
     fn decode(&self, sources: &SourceMap) -> Option<CompileTimeIntrinsicEvent> {
+        let arguments = self
+            .arguments
+            .iter()
+            .map(|value| value.decode())
+            .collect::<Option<Vec<_>>>()?;
+        if arguments.len() != self.argument_fingerprints.len()
+            || arguments
+                .iter()
+                .map(canonical_aggregate_digest)
+                .ne(self.argument_fingerprints.iter().cloned())
+        {
+            return None;
+        }
         Some(CompileTimeIntrinsicEvent {
             operation: self.operation.clone(),
-            arguments: self
-                .arguments
-                .iter()
-                .map(|value| value.decode())
-                .collect::<Option<Vec<_>>>()?,
+            arguments,
             span: self.span.decode(sources)?,
         })
     }
@@ -491,6 +809,128 @@ mod tests {
     use zirk_diagnostics::{SourceFile, SourceMap};
 
     use super::*;
+
+    #[test]
+    fn aggregate_encoding_is_versioned_and_independent_of_map_and_field_order() {
+        let map_a = CanonicalAggregateValue::Map(vec![
+            (
+                CanonicalAggregateValue::String("z".into()),
+                CanonicalAggregateValue::Boolean(false),
+            ),
+            (
+                CanonicalAggregateValue::String("a".into()),
+                CanonicalAggregateValue::Boolean(true),
+            ),
+        ]);
+        let map_b = CanonicalAggregateValue::Map(vec![
+            (
+                CanonicalAggregateValue::String("a".into()),
+                CanonicalAggregateValue::Boolean(true),
+            ),
+            (
+                CanonicalAggregateValue::String("z".into()),
+                CanonicalAggregateValue::Boolean(false),
+            ),
+        ]);
+        assert_eq!(map_a.canonical_bytes(), map_b.canonical_bytes());
+
+        let record_a = CompileTimeInput::TypedRecord {
+            identity: CompileTimeRecordIdentity::Value(5),
+            type_name: "Options".into(),
+            field_types: vec![
+                ("timeout".into(), "Int32".into()),
+                ("enabled".into(), "Boolean".into()),
+            ],
+            fields: vec![
+                (
+                    "timeout".into(),
+                    CompileTimeInput::Value(Value::integer(5, IntWidth::I32).unwrap()),
+                ),
+                (
+                    "enabled".into(),
+                    CompileTimeInput::Value(Value::Boolean(true)),
+                ),
+            ],
+        };
+        let record_b = CompileTimeInput::TypedRecord {
+            identity: CompileTimeRecordIdentity::Value(1),
+            type_name: "Options".into(),
+            field_types: vec![
+                ("enabled".into(), "Boolean".into()),
+                ("timeout".into(), "Int32".into()),
+            ],
+            fields: vec![
+                (
+                    "enabled".into(),
+                    CompileTimeInput::Value(Value::Boolean(true)),
+                ),
+                (
+                    "timeout".into(),
+                    CompileTimeInput::Value(Value::integer(5, IntWidth::I32).unwrap()),
+                ),
+            ],
+        };
+        let bytes_a = canonical_aggregate_bytes(&record_a).unwrap();
+        let bytes_b = canonical_aggregate_bytes(&record_b).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+        assert!(bytes_a.starts_with(AGGREGATE_VALUE_SCHEMA));
+        assert_eq!(digest(&bytes_a), digest(&bytes_b));
+    }
+
+    #[test]
+    fn canonical_map_constants_hash_independently_of_source_insertion_order() {
+        use zirk_sema::{CanonicalConst, ConstValue};
+        let string = |value: &str| CanonicalConst {
+            type_identity: "String".into(),
+            value: ConstValue::String(value.into()),
+        };
+        let integer = |value| CanonicalConst {
+            type_identity: "Int32".into(),
+            value: ConstValue::Integer {
+                width: zirk_sema::IntWidth::I32,
+                value,
+            },
+        };
+        let map = |entries| CanonicalConst {
+            type_identity: "Map<String, Int32>".into(),
+            value: ConstValue::Map {
+                key_type: "String".into(),
+                value_type: "Int32".into(),
+                entries,
+            },
+        };
+        let a = map(vec![(string("z"), integer(9)), (string("a"), integer(1))]);
+        let b = map(vec![(string("a"), integer(1)), (string("z"), integer(9))]);
+        let bytes_a = canonical_constant_bytes(&a).unwrap();
+        let bytes_b = canonical_constant_bytes(&b).unwrap();
+        assert_eq!(bytes_a, bytes_b);
+        assert_eq!(digest(&bytes_a), digest(&bytes_b));
+    }
+
+    #[test]
+    fn aggregate_encoding_excludes_checkout_paths_and_rejects_runtime_handles() {
+        let input = CompileTimeInput::TypedRecord {
+            identity: CompileTimeRecordIdentity::Object(987),
+            type_name: "Options".into(),
+            field_types: vec![("name".into(), "String".into())],
+            fields: vec![("name".into(), CompileTimeInput::String("demo".into()))],
+        };
+        let other_layout = CompileTimeInput::TypedRecord {
+            identity: CompileTimeRecordIdentity::Object(2),
+            type_name: "Options".into(),
+            field_types: vec![("name".into(), "String".into())],
+            fields: vec![("name".into(), CompileTimeInput::String("demo".into()))],
+        };
+        assert_eq!(
+            canonical_aggregate_bytes(&input),
+            canonical_aggregate_bytes(&other_layout)
+        );
+        assert_eq!(
+            canonical_aggregate_digest(&input),
+            canonical_aggregate_digest(&other_layout)
+        );
+        assert!(canonical_aggregate_bytes(&CompileTimeInput::Value(Value::Undefined)).is_none());
+    }
 
     fn temp_path(label: &str) -> PathBuf {
         let nanos = SystemTime::now()

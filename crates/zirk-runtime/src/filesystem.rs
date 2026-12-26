@@ -1549,7 +1549,9 @@ fn open_new_file_nofollow(
     directory.open_with(name, &options).map_err(map_io)
 }
 
-#[allow(clippy::too_many_arguments)] // Recursive traversal carries explicit depth, entry, and byte limits.
+// Keep per-tree budgets, scopes, and accounting visible at each recursive
+// call so authorization and resource checks cannot hide in shared state.
+#[allow(clippy::too_many_arguments)]
 fn copy_directory_tree(
     source: &Dir,
     destination: &Dir,
@@ -1720,7 +1722,9 @@ fn replace_destination_entry(
     )
 }
 
-#[allow(clippy::too_many_arguments)] // Recursive removal threads authorization and traversal limits unchanged.
+// Recursive deletion carries independent authorization and traversal limits;
+// keeping these explicit makes each descendant's pre-mutation checks auditable.
+#[allow(clippy::too_many_arguments)]
 fn remove_tree_entry_with_operation(
     parent: &Dir,
     name: &std::ffi::OsStr,
@@ -3486,28 +3490,41 @@ fn open_file_resource(path: &str, flags: u32) -> Result<OpenFile, FsError> {
     })
 }
 
-type OpenFileSnapshot = (cap_std::fs::File, String, bool, bool, bool, Arc<Mutex<()>>);
+struct OpenFileSnapshot {
+    file: cap_std::fs::File,
+    path: String,
+    read: bool,
+    write: bool,
+    append: bool,
+    io_lock: Arc<Mutex<()>>,
+}
 
 fn snapshot_open_file(handle: u64) -> Result<OpenFileSnapshot, FsError> {
     let files = files()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let open = files.get(&handle).ok_or(FsError::Closed)?;
-    Ok((
-        open.file.try_clone().map_err(map_io)?,
-        open.path.clone(),
-        open.read,
-        open.write,
-        open.append,
-        Arc::clone(&open.io_lock),
-    ))
+    Ok(OpenFileSnapshot {
+        file: open.file.try_clone().map_err(map_io)?,
+        path: open.path.clone(),
+        read: open.read,
+        write: open.write,
+        append: open.append,
+        io_lock: Arc::clone(&open.io_lock),
+    })
 }
 
 fn async_read_open_file(handle: u64, max_bytes: u64) -> Result<Vec<u8>, FsError> {
     if max_bytes > MAX_CHUNK_BYTES {
         return Err(FsError::Limit);
     }
-    let (mut file, path, read, _, _, io_lock) = snapshot_open_file(handle)?;
+    let OpenFileSnapshot {
+        mut file,
+        path,
+        read,
+        io_lock,
+        ..
+    } = snapshot_open_file(handle)?;
     if !read {
         return Err(FsError::InvalidOptions);
     }
@@ -3523,7 +3540,13 @@ fn async_read_exact_open_file(handle: u64, count: u64) -> Result<Vec<u8>, FsErro
     if count > MAX_CHUNK_BYTES {
         return Err(FsError::Limit);
     }
-    let (mut file, path, read, _, _, io_lock) = snapshot_open_file(handle)?;
+    let OpenFileSnapshot {
+        mut file,
+        path,
+        read,
+        io_lock,
+        ..
+    } = snapshot_open_file(handle)?;
     if !read {
         return Err(FsError::InvalidOptions);
     }
@@ -3541,7 +3564,13 @@ fn async_read_exact_open_file(handle: u64, count: u64) -> Result<Vec<u8>, FsErro
 }
 
 fn async_write_open_file(handle: u64, bytes: &[u8]) -> Result<u64, FsError> {
-    let (mut file, path, _, write, _, io_lock) = snapshot_open_file(handle)?;
+    let OpenFileSnapshot {
+        mut file,
+        path,
+        write,
+        io_lock,
+        ..
+    } = snapshot_open_file(handle)?;
     if !write {
         return Err(FsError::InvalidOptions);
     }
@@ -3552,7 +3581,14 @@ fn async_write_open_file(handle: u64, bytes: &[u8]) -> Result<u64, FsError> {
 }
 
 fn async_append_open_file(handle: u64, bytes: &[u8]) -> Result<(), FsError> {
-    let (mut file, path, _, write, append, io_lock) = snapshot_open_file(handle)?;
+    let OpenFileSnapshot {
+        mut file,
+        path,
+        write,
+        append,
+        io_lock,
+        ..
+    } = snapshot_open_file(handle)?;
     if !write || !append {
         return Err(FsError::InvalidOptions);
     }

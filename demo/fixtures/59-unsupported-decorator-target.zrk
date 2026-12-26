@@ -1,0 +1,10 @@
+fn dec InvalidTarget() {
+    construct(target) {}
+}
+
+@InvalidTarget
+enum Unsupported { Value }
+
+fn main(): Void {}
+
+main();

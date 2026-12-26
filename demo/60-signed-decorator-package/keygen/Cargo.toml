@@ -1,0 +1,11 @@
+[package]
+name = "zirk-decorator-demo-keygen"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[workspace]
+
+[dependencies]
+base64 = "0.22.1"
+ring = "0.17.14"

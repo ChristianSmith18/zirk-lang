@@ -158,6 +158,8 @@ pub fn generate(
             file: "<generated>".into(),
             start: 0,
             end: 0,
+            start_line: 0,
+            start_column: 0,
         },
     })
 }
@@ -323,11 +325,15 @@ mod tests {
                 file: "src/api.zrk".into(),
                 start: 100,
                 end: 180,
+                start_line: 0,
+                start_column: 0,
             },
             application: PortableSourceRange {
                 file: "src/api.zrk".into(),
                 start: 100,
                 end: 120,
+                start_line: 0,
+                start_column: 0,
             },
             descriptor: PortableFrameworkValue::TypedRecord {
                 type_name: "RouteDescriptor".into(),

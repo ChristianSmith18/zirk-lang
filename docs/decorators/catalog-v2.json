@@ -1,0 +1,117 @@
+{
+  "schema_version": 2,
+  "api_version": "zirk-decorator-builder-2",
+  "unsupported_operation_code": "E0497",
+  "operations": [
+    {
+      "name": "builder.add_member",
+      "targets": ["class"],
+      "input": "MemberDescriptor(name: String, type_name: String, visibility: String, mutability: String, is_static: Boolean)",
+      "generated": "One typed class field without an initializer",
+      "limits": ["Simple declared type name", "Public source-spellable visibility", "No duplicate or colliding field"],
+      "positive_fixture": "demo/59-decoradores-generacion-completa.zrk",
+      "negative_fixture": "demo/fixtures/61-member-invalid.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.add_method",
+      "targets": ["class"],
+      "input": "MethodDescriptor(name: String, function_name: String)",
+      "generated": "Public instance method copied from a checked top-level helper",
+      "limits": ["Helper must exist", "Source helper body is copied without decorator metadata", "Generated names must not collide"],
+      "positive_fixture": "demo/fixtures/59-metodo-generado-firma-completa.zrk",
+      "negative_fixture": "demo/fixtures/59-metodo-generado-colision.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.add_contract",
+      "targets": ["class"],
+      "input": "ContractDescriptor(name: String)",
+      "generated": "One named contract conformance followed by ordinary semantic rechecking",
+      "limits": ["Contract must exist and be compatible", "No duplicate conformance"],
+      "positive_fixture": "demo/59-decoradores-generacion-completa.zrk",
+      "negative_fixture": "demo/fixtures/61-contract-missing.zrk",
+      "negative_code": "E0402"
+    },
+    {
+      "name": "builder.add_descriptor",
+      "targets": ["class"],
+      "input": "Public name and detached typed record",
+      "generated": "Immutable public static field initialized from detached data",
+      "limits": ["Record values only", "Deterministic detached literals", "No duplicate or colliding field"],
+      "positive_fixture": "demo/59-decoradores-generacion-completa.zrk",
+      "negative_fixture": "demo/fixtures/61-descriptor-invalid.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.add_registry_entry",
+      "targets": ["class"],
+      "input": "Registry field name and detached typed record",
+      "generated": "Immutable public static List<T> in source order",
+      "limits": ["Every entry for a registry has the same record type", "Values are detached", "Group staging is transactional"],
+      "positive_fixture": "demo/fixtures/61-registry-positive.zrk",
+      "negative_fixture": "demo/fixtures/61-registry-mixed-type.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.apply_to_target",
+      "targets": ["class during Augment"],
+      "input": "One declared decorator name as String",
+      "generated": "One later-round application on the same class",
+      "limits": ["No arguments", "Expansion-round and cycle limits apply", "Generated application groups are transactional"],
+      "positive_fixture": "demo/fixtures/57-expansion-en-rondas.zrk",
+      "negative_fixture": "demo/fixtures/58-expansion-circular.zrk",
+      "negative_code": "ZCT010"
+    },
+    {
+      "name": "builder.require_nonempty",
+      "targets": ["non-static String attribute during Augment"],
+      "input": "No arguments",
+      "generated": "Checked constructor and single-assignment validation in statement and expression blocks, raising InvalidArgumentError",
+      "limits": ["String fields only", "Static fields are rejected", "Multi-assignment and effectful receivers fail with E0497"],
+      "positive_fixture": "demo/51-decorador-atributo.zrk",
+      "negative_fixture": "demo/fixtures/51-atributo-tipo-invalido.zrk",
+      "negative_code": "E0498"
+    },
+    {
+      "name": "builder.require_min_length",
+      "targets": ["non-static String attribute during Augment"],
+      "input": "One non-negative Int32 grapheme count",
+      "generated": "Checked constructor and single-assignment validation in statement and expression blocks, raising InvalidArgumentError",
+      "limits": ["String fields only", "Multi-assignment and effectful receivers fail with E0497", "Negative bounds fail with E0497"],
+      "positive_fixture": "demo/fixtures/61-string-length-valid.zrk",
+      "negative_fixture": "demo/fixtures/61-string-length-negative-bound.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.require_max_length",
+      "targets": ["non-static String attribute during Augment"],
+      "input": "One non-negative Int32 grapheme count",
+      "generated": "Checked constructor and single-assignment validation in statement and expression blocks, raising InvalidArgumentError",
+      "limits": ["String fields only", "Multi-assignment and effectful receivers fail with E0497", "Negative bounds fail with E0497"],
+      "positive_fixture": "demo/fixtures/61-string-length-valid.zrk",
+      "negative_fixture": "demo/fixtures/61-string-max-negative-bound.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.require_at_least",
+      "targets": ["non-variadic Int8 through UInt128, Float16 through Float128, or Decimal parameter on executable functions, methods, initializers, or lambdas during Augment"],
+      "input": "One detached finite lower bound from the same numeric family; integer bounds are represented by the supported signed 128-bit literal payload",
+      "generated": "Checked entry validation raising InvalidArgumentError",
+      "limits": ["Nullable, variadic, bodyless, unsupported, mismatched, or out-of-range combinations fail with E0497", "Binary-float bounds must match width", "Float128 bounds are round-tripped through exact decimal text", "Integer bounds use the signed 128-bit literal payload", "Bounds are checked in source order"],
+      "positive_fixture": "demo/fixtures/54-parametro-numerico-matriz.zrk",
+      "negative_fixture": "demo/fixtures/54-parametro-rango-tipo-invalido.zrk",
+      "negative_code": "E0497"
+    },
+    {
+      "name": "builder.require_at_most",
+      "targets": ["non-variadic Int8 through UInt128, Float16 through Float128, or Decimal parameter on executable functions, methods, initializers, or lambdas during Augment"],
+      "input": "One detached finite upper bound from the same numeric family; integer bounds are represented by the supported signed 128-bit literal payload",
+      "generated": "Checked entry validation raising InvalidArgumentError",
+      "limits": ["Nullable, variadic, bodyless, unsupported, mismatched, or out-of-range combinations fail with E0497", "Binary-float bounds must match width", "Float128 bounds are round-tripped through exact decimal text", "Integer bounds use the signed 128-bit literal payload", "Bounds are checked in source order"],
+      "positive_fixture": "demo/fixtures/54-parametro-numerico-matriz.zrk",
+      "negative_fixture": "demo/fixtures/54-parametro-rango-tipo-invalido.zrk",
+      "negative_code": "E0497"
+    }
+  ]
+}

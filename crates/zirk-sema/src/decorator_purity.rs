@@ -623,13 +623,17 @@ fn scan_expression<'a>(
                         name.as_str(),
                         "target.type.implements"
                             | "builder.add_member"
+                            | "builder.add_method"
                             | "builder.add_contract"
                             | "builder.add_descriptor"
                             | "builder.add_registry_entry"
                             | "builder.emit_metadata"
                             | "builder.apply_to_target"
                             | "builder.require_nonempty"
+                            | "builder.require_min_length"
+                            | "builder.require_max_length"
                             | "builder.require_at_least"
+                            | "builder.require_at_most"
                             | "wrapper.before"
                             | "wrapper.after"
                             | "wrapper.catch"
@@ -659,6 +663,15 @@ fn scan_expression<'a>(
                                 .unwrap_or(name.name.as_str());
                             if externs.contains(&(imported_name.to_owned(), file)) {
                                 issue_at_path(path, "extern/FFI call", call.span, output);
+                            } else if matches!(name.name.as_str(), "Map" | "List")
+                                && imported_name == name.name
+                                && !functions.contains_key(imported_name)
+                            {
+                                // `Map((key, value), ...)` and `List()` are
+                                // bounded deterministic value constructors.
+                                // The ordinary checker and const evaluator
+                                // validate their typed entries before
+                                // materialization.
                             } else if is_pure_descriptor_class(program, imported_name) {
                                 // A descriptor class with field storage and
                                 // constructors that only copy parameters into

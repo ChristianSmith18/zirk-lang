@@ -108,13 +108,17 @@ pub(super) fn compile_time_intrinsic_operation(name: &str) -> Option<&str> {
             | "target.warning"
             | "target.note"
             | "builder.add_member"
+            | "builder.add_method"
             | "builder.add_contract"
             | "builder.add_descriptor"
             | "builder.add_registry_entry"
             | "builder.emit_metadata"
             | "builder.apply_to_target"
             | "builder.require_nonempty"
+            | "builder.require_min_length"
+            | "builder.require_max_length"
             | "builder.require_at_least"
+            | "builder.require_at_most"
             | "wrapper.add"
     )
     .then_some(operation)

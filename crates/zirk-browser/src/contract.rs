@@ -77,6 +77,79 @@ pub struct Request {
     /// Opt-in execution trace for `run`. Absent by default.
     #[serde(default)]
     pub trace: Option<TraceOptions>,
+    /// Optional, caller-supplied package graph. Artifact bytes use canonical
+    /// standard base64 so request JSON remains portable across JS runtimes.
+    #[serde(default)]
+    pub package_graph: Option<PackageGraph>,
+}
+
+pub const MAX_PACKAGE_GRAPH_PACKAGES: usize = 32;
+pub const MAX_PACKAGE_GRAPH_BYTES: usize = 64 * 1024 * 1024;
+pub const MAX_PACKAGE_ARTIFACT_BYTES: usize = 32 * 1024 * 1024;
+pub const MAX_PACKAGE_TRUST_KEYS: usize = 64;
+pub const MAX_PACKAGE_TRUST_PREFIXES: usize = 32;
+pub const MAX_PACKAGE_IDENTITY_BYTES: usize = 256;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageGraph {
+    pub schema_version: u16,
+    pub packages: Vec<PackageArtifactInput>,
+    pub trust_roots: Vec<PackageTrustRoot>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageArtifactInput {
+    pub package: String,
+    pub version: String,
+    pub artifact_base64: String,
+    pub signature: PackageSignature,
+    pub lock: PackageLockBinding,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageSignature {
+    pub schema_version: u16,
+    pub registry_identity: String,
+    pub package: String,
+    pub version: String,
+    pub artifact_digest: String,
+    pub signing_key_id: String,
+    pub signature: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageLockBinding {
+    pub registry_identity: String,
+    pub version: String,
+    pub artifact_digest: String,
+    pub signing_key_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageTrustRoot {
+    pub registry_identity: String,
+    /// Trust-policy evaluation time supplied by the caller; the browser never
+    /// reads a clock to make trust decisions.
+    pub verified_at_unix: u64,
+    pub keys: Vec<PackageTrustedKey>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageTrustedKey {
+    pub key_id: String,
+    pub public_key_base64: String,
+    pub package_prefixes: Vec<String>,
+    pub valid_from_unix: u64,
+    #[serde(default)]
+    pub expires_at_unix: Option<u64>,
+    #[serde(default)]
+    pub revoked_at_unix: Option<u64>,
 }
 
 /// Event kinds a caller may select, in contract spelling.
@@ -215,11 +288,23 @@ pub struct Response {
     /// Execution trace; present only when the request enabled it.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub trace: Option<Trace>,
+    /// Verified package provenance for caller-supplied artifact graphs.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub package_provenance: Vec<PackageProvenance>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PackageProvenance {
+    pub package: String,
+    pub version: String,
+    pub api_fingerprint: String,
+    pub origins: Vec<serde_json::Value>,
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{Limits, Request};
+    use super::{Limits, PackageGraph, Request};
 
     #[test]
     fn caller_limits_can_only_tighten_the_package_policy() {
@@ -238,6 +323,28 @@ mod tests {
         assert!(
             serde_json::from_str::<Request>(
                 r#"{\"apiVersion\":1,\"source\":\"\",\"virtualName\":\"a.zrk\",\"extra\":true}"#
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn package_graph_contract_is_typed_additive_and_strict() {
+        let package_free: Request = serde_json::from_str(
+            r#"{"apiVersion":1,"source":"fn main(): Void {}","virtualName":"a.zrk"}"#,
+        )
+        .unwrap();
+        assert!(package_free.package_graph.is_none());
+
+        let request: Request = serde_json::from_str(
+            r#"{"apiVersion":1,"source":"","virtualName":"a.zrk","packageGraph":{"schemaVersion":1,"packages":[],"trustRoots":[]}}"#,
+        )
+        .unwrap();
+        assert_eq!(request.api_version, 1);
+        assert_eq!(request.package_graph.unwrap().schema_version, 1);
+        assert!(
+            serde_json::from_str::<PackageGraph>(
+                r#"{"schemaVersion":1,"packages":[],"trustRoots":[],"network":true}"#
             )
             .is_err()
         );

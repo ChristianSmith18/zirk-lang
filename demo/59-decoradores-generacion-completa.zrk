@@ -1,0 +1,79 @@
+import { stdout } from std.io;
+
+contract Named {
+    name(): String;
+}
+
+class MemberDescriptor {
+    construct(
+        public name: String,
+        public type_name: String,
+        public visibility: String,
+        public mutability: String,
+        public is_static: Boolean,
+    ) {}
+}
+
+class ContractDescriptor {
+    construct(public name: String) {}
+}
+
+class MethodDescriptor {
+    construct(public name: String, public function_name: String) {}
+}
+
+class RouteDescriptor {
+    method: String;
+    path: String;
+
+    construct(method: String, path: String) {
+        this.method = method;
+        this.path = path;
+    }
+}
+
+fn status_helper(): String {
+    return "ready";
+}
+
+fn name_helper(): String {
+    return "Ada";
+}
+
+fn display_name(value: Named): String {
+    return value.name();
+}
+
+fn dec CompleteClass() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_member(
+                    MemberDescriptor("id", "Int32", "public", "immutable", false),
+                );
+                builder.add_contract(ContractDescriptor("Named"));
+                builder.add_method(MethodDescriptor("name", "name_helper"));
+                builder.add_method(MethodDescriptor("status", "status_helper"));
+                builder.add_descriptor("route", RouteDescriptor("GET", "/users"));
+            }
+            _ => {}
+        }
+    }
+}
+
+@CompleteClass
+class User {
+}
+
+fn main(): Void {
+    inmut user: User = User();
+    inmut id: Int32 = user.id;
+    inmut status: String = user.status();
+    inmut route: RouteDescriptor = User.route;
+    stdout.println("generated field: " + id.to_string());
+    stdout.println("generated method: " + status);
+    stdout.println("generated contract: " + display_name(user));
+    stdout.println("generated descriptor: " + route.method + " " + route.path);
+}
+
+main();

@@ -1,0 +1,19 @@
+fn dec InspectSignature() {
+    method(target) {
+        match target.transform {
+            Inspect(context) => {
+                target.note("inspected abstract method " + target.name);
+            }
+            _ => {}
+        }
+    }
+}
+
+abstract class Reader {
+    @InspectSignature
+    abstract read(): String;
+}
+
+fn main(): Void {}
+
+main();

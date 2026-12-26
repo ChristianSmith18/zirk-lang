@@ -205,6 +205,7 @@ pub use string::{
 /// supported.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_init() {
+    collector::reset_registered_object_count();
     // Reset the portable host notification slot before starting the run.
     host_signal::reset();
     executor::reset_host_shutdown_signal();
@@ -276,6 +277,12 @@ pub unsafe extern "C-unwind" fn zirk_rt_run_main_cli(zirk_main: extern "C-unwind
     let signal = run_main_with_deadline_policy(zirk_main, true);
     watchdog.disarm();
     drop(_handlers);
+    if std::env::var_os("ZIRK_ALLOC_STATS").is_some() {
+        eprintln!(
+            "ZIRK_RUNTIME_STATS gc_managed_objects_allocated={}",
+            collector::registered_object_count()
+        );
+    }
     if let Some(signal) = signal {
         std::process::exit(128 + signal.min(127));
     }

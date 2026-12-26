@@ -29,6 +29,17 @@ if (!manifest.objectModel
 if (!manifest.trace || manifest.trace.effect !== "observation" || !Array.isArray(manifest.trace.kinds)) {
   throw new Error("manifest must describe the execution trace as an observation feature");
 }
+if (manifest.packageInputs?.schemaVersion !== 1
+    || manifest.packageInputs.mode !== "caller-supplied-in-memory"
+    || !Array.isArray(manifest.packageInputs.capabilities)
+    || !manifest.packageInputs.capabilities.includes("check-typed-api")
+    || !manifest.packageInputs.capabilities.includes("transitive-generic-package-calls")
+    || !Array.isArray(manifest.packageInputs.exclusions)
+    || !manifest.packageInputs.exclusions.includes("non-generic-portable-ir-execution-linking")
+    || !manifest.packageInputs.exclusions.includes("generic-contract-methods")
+    || !manifest.packageInputs.exclusions.includes("transitive-non-generic-package-ir-linking")) {
+  throw new Error("manifest must publish the verified package-input capabilities and exclusions");
+}
 if (!Array.isArray(manifest.files) || manifest.files.length === 0) {
   throw new Error("manifest has no artifact records");
 }

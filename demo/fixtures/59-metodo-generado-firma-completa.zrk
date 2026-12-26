@@ -1,0 +1,63 @@
+import { stdout } from std.io;
+
+class MethodDescriptor {
+    name: String;
+    function_name: String;
+
+    construct(name: String, function_name: String) {
+        this.name = name;
+        this.function_name = function_name;
+    }
+}
+
+fn identity_helper<T>(value: T): T {
+    return value;
+}
+
+fn greet_helper(name: String = "Ada"): String {
+    return "hello " + name;
+}
+
+fn first_helper(...items: String): String {
+    return items[0];
+}
+
+fn checked_helper(value: Int32): Int32 throws InvalidArgumentError {
+    if value < 0 {
+        throw InvalidArgumentError("negative");
+    }
+    return value;
+}
+
+fn dec AddMethods() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_method(MethodDescriptor("identity", "identity_helper"));
+                builder.add_method(MethodDescriptor("greet", "greet_helper"));
+                builder.add_method(MethodDescriptor("first", "first_helper"));
+                builder.add_method(MethodDescriptor("checked", "checked_helper"));
+            }
+            _ => {}
+        }
+    }
+}
+
+@AddMethods
+class Factory {}
+
+fn main(): Void {
+    inmut factory: Factory = Factory();
+    stdout.println(factory.identity(42).to_string());
+    stdout.println(factory.identity("typed"));
+    stdout.println(factory.greet());
+    stdout.println(factory.greet(name: "Lin"));
+    stdout.println(factory.first("one", "two"));
+    try {
+        _ = factory.checked(-1);
+    } catch InvalidArgumentError(error) {
+        stdout.println(error.message());
+    }
+}
+
+main();

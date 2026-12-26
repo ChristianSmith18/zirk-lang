@@ -229,3 +229,23 @@ or other ambient input authority to emulate stdin.
 #### Scenario: Stdin is unavailable
 - **WHEN** checked source has a reachable stdin read
 - **THEN** browser execution reports a capability failure without invoking an ambient API
+
+
+### Requirement: Browser package graphs are caller-supplied and verified in memory
+
+The browser compiler MAY accept an optional bounded `packageGraph` in API v1 requests. Each package entry SHALL include the signed artifact bytes, logical identity, exact lock binding, and scoped trust input required for verification. The compiler SHALL validate signatures, digests, package/API/IR/provenance schemas, dependency identities, missing nodes, cycles, and request-wide bounds before frontend import. It SHALL perform no registry lookup, filesystem access, artifact extraction, or persistent cache write. Omitting `packageGraph` SHALL preserve package-free API v1 behavior.
+
+For verified artifacts, `check` SHALL import generated public declarations and return provenance. `run` MAY specialize imported generic free functions and class methods, including transitive calls between generic templates. Non-generic package IR linking, generic constructors, and generic contract methods remain explicitly unsupported and SHALL fail closed.
+
+#### Scenario: Run a verified transitive generic package graph
+- **WHEN** a caller supplies a bounded, signed graph containing generic templates and exact lock/trust bindings
+- **THEN** the browser verifies all graph nodes before checking and runs supported transitive generic calls with package provenance
+- **AND** it performs no network or persistent-storage operation
+
+#### Scenario: Reject an invalid graph atomically
+- **WHEN** any artifact, lock, identity, dependency, provenance link, schema, or graph bound is invalid
+- **THEN** the browser returns a bounded stable package diagnostic and no partial compiler result
+
+#### Scenario: Preserve package-free requests
+- **WHEN** an API v1 request omits `packageGraph`
+- **THEN** the browser handles it with the existing package-free contract

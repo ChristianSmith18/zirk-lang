@@ -1,0 +1,20 @@
+class VisibleMethodDescriptor {
+    construct(public name: String, public function_name: String, public visibility: String) {}
+}
+
+fn identity(value: Int32): Int32 {
+    return value;
+}
+
+fn dec AddPrivate() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_method(VisibleMethodDescriptor("echo", "identity", "private")); }
+            _ => {}
+        }
+    }
+}
+
+@AddPrivate class Echo {}
+fn main(): Void {}
+main();

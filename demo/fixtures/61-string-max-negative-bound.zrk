@@ -1,0 +1,13 @@
+fn dec StringLength(maximum: Int32) {
+    attribute(target) {
+        match target.transform {
+            Augment(builder) => { builder.require_max_length(maximum); }
+            _ => {}
+        }
+    }
+}
+
+class Label {
+    @StringLength(-1)
+    value: String;
+}

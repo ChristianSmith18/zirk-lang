@@ -1,0 +1,16 @@
+class RouteDescriptor {
+    construct(public path: String) {}
+}
+
+fn dec AddBadName() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_descriptor("not-valid", RouteDescriptor("/")); }
+            _ => {}
+        }
+    }
+}
+
+@AddBadName class Routes {}
+fn main(): Void {}
+main();

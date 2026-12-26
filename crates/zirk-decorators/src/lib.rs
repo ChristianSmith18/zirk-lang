@@ -50,6 +50,9 @@ const MAX_GENERATED_NODES_PER_COMPILATION: usize = 100_000;
 const MAX_GENERATED_BYTES_PER_COMPILATION: usize = 32 * 1024 * 1024;
 const GENERATED_NODE_OVERHEAD_BYTES: usize = 8;
 const GENERATED_SCALAR_BYTES: usize = 16;
+const MAX_WRAPPER_AGGREGATE_DEPTH: usize = 16;
+const MAX_WRAPPER_AGGREGATE_ELEMENTS: usize = 4_096;
+const MAX_WRAPPER_AGGREGATE_BYTES: u64 = 256 * 1024;
 
 #[derive(Debug, Clone, Copy)]
 struct ExpansionLimits {
@@ -97,6 +100,18 @@ struct StagedGeneratedMember {
 }
 
 #[derive(Debug, Clone)]
+struct StagedGeneratedMethod {
+    target_span: Span,
+    target_name: String,
+    decorator_name: String,
+    application_span: Span,
+    name: String,
+    helper_name: String,
+    visibility: Visibility,
+    intrinsic_span: Span,
+}
+
+#[derive(Debug, Clone)]
 struct StagedGeneratedContract {
     target_span: Span,
     target_name: String,
@@ -120,7 +135,17 @@ struct StagedRegistryEntry {
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum GeneratedValidationRule {
     NonEmptyString,
-    MinimumInt32(i128),
+    MinimumStringLength(usize),
+    MaximumStringLength(usize),
+    MinimumNumeric(NumericBound),
+    MaximumNumeric(NumericBound),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum NumericBound {
+    Integer(i128),
+    Float { text: String, suffix: String },
+    Decimal(String),
 }
 
 #[derive(Debug, Clone)]
@@ -242,6 +267,7 @@ impl ExpansionBudget {
     fn stage_generated_output(
         &mut self,
         events: &[CompileTimeIntrinsicEvent],
+        program: Option<&Program>,
     ) -> Result<(), ExpansionLimitFailure> {
         let mut expansion_nodes = 0usize;
         let mut expansion_bytes = 0usize;
@@ -252,14 +278,51 @@ impl ExpansionBudget {
             // the typed AST nodes created by supported operations. These are
             // canonical budget units, not `size_of` values, so the same
             // source reaches the same limit on 32-bit and 64-bit hosts.
-            let materialized_nodes: usize = match event.operation.as_str() {
-                "builder.add_member" | "builder.add_registry_entry" | "builder.emit_metadata" => 3,
+            let mut materialized_nodes: usize = match event.operation.as_str() {
+                "builder.add_member"
+                | "builder.add_method"
+                | "builder.add_registry_entry"
+                | "builder.emit_metadata" => 3,
                 "builder.apply_to_target" => 1,
-                "builder.require_nonempty" | "builder.require_at_least" => 12,
+                "builder.require_nonempty"
+                | "builder.require_min_length"
+                | "builder.require_max_length"
+                | "builder.require_at_least"
+                | "builder.require_at_most" => 12,
                 _ => 0,
             };
+            let copied_helper_bytes = if event.operation == "builder.add_method" {
+                event
+                    .arguments
+                    .first()
+                    .and_then(|argument| match argument {
+                        CompileTimeInput::TypedRecord { fields, .. } => {
+                            descriptor_string_field(fields, "function_name")
+                        }
+                        _ => None,
+                    })
+                    .and_then(|helper_name| {
+                        program?
+                            .functions
+                            .iter()
+                            .find(|function| function.name.name == helper_name)
+                    })
+                    .and_then(|helper| helper.span.end.checked_sub(helper.span.start))
+                    .map_or(0, |length| length as usize)
+            } else {
+                0
+            };
+            // A generated method copies its helper body and signature. Source
+            // span length is a conservative host-independent upper bound for
+            // cloned syntax nodes and the corresponding source bytes.
+            materialized_nodes = materialized_nodes.checked_add(copied_helper_bytes).ok_or(
+                ExpansionLimitFailure::GeneratedNodes {
+                    limit: self.limits.nodes_per_expansion,
+                },
+            )?;
             let materialized_bytes = materialized_nodes
                 .checked_mul(GENERATED_NODE_OVERHEAD_BYTES)
+                .and_then(|bytes| bytes.checked_add(copied_helper_bytes))
                 .ok_or(ExpansionLimitFailure::GeneratedBytes {
                     limit: self.limits.bytes_per_expansion,
                 })?;
@@ -680,6 +743,10 @@ fn decorator_cache_key(
         "compile-time-api-v1".to_owned(),
         format!("framework-metadata-schema-v{FRAMEWORK_METADATA_SCHEMA_VERSION}"),
         "declaration-reference-v1".to_owned(),
+        cache::aggregate_schema_id().to_owned(),
+        format!(
+            "aggregate-limits:depth={MAX_WRAPPER_AGGREGATE_DEPTH}:elements={MAX_WRAPPER_AGGREGATE_ELEMENTS}:bytes={MAX_WRAPPER_AGGREGATE_BYTES}:fuel=1000000:allocation-bytes=33554432"
+        ),
         cache.project_identity().to_owned(),
         phase.to_owned(),
         format!("{:?}:{}", group.target_kind, group.target_name),
@@ -1949,13 +2016,17 @@ fn rewrite_compile_time_diagnostics(
                                 matches!(
                                     *operation,
                                     "add_member"
+                                        | "add_method"
                                         | "add_contract"
                                         | "add_descriptor"
                                         | "add_registry_entry"
                                         | "emit_metadata"
                                         | "apply_to_target"
                                         | "require_nonempty"
+                                        | "require_min_length"
+                                        | "require_max_length"
                                         | "require_at_least"
+                                        | "require_at_most"
                                         | "add"
                                 )
                             })
@@ -1973,8 +2044,18 @@ fn rewrite_compile_time_diagnostics(
                 if let Some(operation) = operation {
                     let is_diagnostic = operation.starts_with("target.");
                     if (is_diagnostic && call.args.len() != 1)
+                        || (matches!(
+                            operation.as_str(),
+                            "builder.add_method" | "builder.add_contract"
+                        ) && call.args.len() != 1)
                         || (operation == "builder.require_nonempty" && !call.args.is_empty())
-                        || (operation == "builder.require_at_least" && call.args.len() != 1)
+                        || (matches!(
+                            operation.as_str(),
+                            "builder.require_min_length"
+                                | "builder.require_max_length"
+                                | "builder.require_at_least"
+                                | "builder.require_at_most"
+                        ) && call.args.len() != 1)
                         || (operation == "builder.apply_to_target" && call.args.len() != 1)
                         || (operation == "builder.emit_metadata" && call.args.len() != 2)
                         || call
@@ -2016,15 +2097,26 @@ fn rewrite_compile_time_diagnostics(
                                     || (operation == "builder.add_descriptor" && index == 0)
                                     || (operation == "builder.add_registry_entry" && index == 0)
                                     || (operation == "builder.emit_metadata" && index == 0)
-                                    || (operation == "builder.require_at_least" && index == 0)
+                                    || (matches!(
+                                        operation.as_str(),
+                                        "builder.require_min_length" | "builder.require_max_length"
+                                    ) && index == 0)
                                     || operation == "builder.apply_to_target"
                                     || operation == "wrapper.add"
                                 {
-                                    if operation == "builder.require_at_least" {
+                                    if matches!(
+                                        operation.as_str(),
+                                        "builder.require_min_length" | "builder.require_max_length"
+                                    ) {
                                         "Int32"
                                     } else {
                                         "String"
                                     }
+                                } else if matches!(
+                                    operation.as_str(),
+                                    "builder.require_at_least" | "builder.require_at_most"
+                                ) {
+                                    "Dynamic"
                                 } else {
                                     "Object"
                                 },
@@ -4378,6 +4470,7 @@ fn expand_inner_round(
     }
     let mut staged_reports = Vec::new();
     let mut staged_generated_members = Vec::new();
+    let mut staged_generated_methods = Vec::new();
     let mut staged_generated_contracts = Vec::new();
     let mut staged_registry_entries = Vec::new();
     let mut staged_framework_metadata = Vec::new();
@@ -4633,6 +4726,7 @@ fn expand_inner_round(
                 let parameter_bindings = match runtime_wrapper_parameter_bindings(
                     sources,
                     &resolved,
+                    program,
                     declaration,
                     application,
                 ) {
@@ -4742,6 +4836,32 @@ fn expand_inner_round(
                     }
                     staged_reports.extend(reports);
                 }
+                Err(restricted_diagnostic_reason)
+                    if restricted_diagnostic_reason.contains(
+                        "target metadata and diagnostic intrinsics must use the declared target binding",
+                    ) || restricted_diagnostic_reason.contains(
+                        "target diagnostic messages may use only strings and immutable target metadata",
+                    ) =>
+                {
+                    let application_span = group
+                        .applications
+                        .first()
+                        .map(|application| application.application_span)
+                        .unwrap_or(group.target_span);
+                    sink.emit(source_error(
+                        sources,
+                        Code::new("E0497"),
+                        format!(
+                            "decorator `@{}` uses unsupported target metadata in its diagnostic",
+                            declaration.name.name
+                        ),
+                        application_span,
+                        restricted_diagnostic_reason,
+                        Some("use only immutable metadata from the declared target binding"),
+                    ));
+                    unsupported = true;
+                    break;
+                }
                 Err(_restricted_diagnostic_reason) => {
                     let token = cancellation
                         .clone()
@@ -4818,7 +4938,7 @@ fn expand_inner_round(
                         let output_limit =
                             if matches!(&execution.result, ExecutionResult::Completed { .. }) {
                                 expansion_budget
-                                    .stage_generated_output(&execution.intrinsics)
+                                    .stage_generated_output(&execution.intrinsics, Some(program))
                                     .err()
                             } else {
                                 None
@@ -4854,6 +4974,7 @@ fn expand_inner_round(
                             execution,
                             &mut staged_reports,
                             &mut staged_generated_members,
+                            &mut staged_generated_methods,
                             &mut staged_generated_contracts,
                             &mut staged_registry_entries,
                             &mut staged_framework_metadata,
@@ -4938,7 +5059,10 @@ fn expand_inner_round(
                             let output_limit =
                                 if matches!(&execution.result, ExecutionResult::Completed { .. }) {
                                     expansion_budget
-                                        .stage_generated_output(&execution.intrinsics)
+                                        .stage_generated_output(
+                                            &execution.intrinsics,
+                                            Some(program),
+                                        )
                                         .err()
                                 } else {
                                     None
@@ -4968,6 +5092,7 @@ fn expand_inner_round(
                                 execution,
                                 &mut staged_reports,
                                 &mut staged_generated_members,
+                                &mut staged_generated_methods,
                                 &mut staged_generated_contracts,
                                 &mut staged_registry_entries,
                                 &mut staged_framework_metadata,
@@ -5032,6 +5157,7 @@ fn expand_inner_round(
         &mut erased,
         &resolved,
         staged_generated_members,
+        staged_generated_methods,
         staged_generated_contracts,
         sink,
     ) || sink.has_errors()
@@ -5043,8 +5169,13 @@ fn expand_inner_round(
     {
         return None;
     }
-    if !apply_staged_generated_validators(sources, &mut erased, staged_generated_validators, sink)
-        || sink.has_errors()
+    if !apply_staged_generated_validators(
+        sources,
+        &mut erased,
+        &resolved,
+        staged_generated_validators,
+        sink,
+    ) || sink.has_errors()
     {
         return None;
     }
@@ -5907,18 +6038,31 @@ fn decode_generated_member(
             ),
         ));
     };
-    let expected_fields = ["name", "type_name", "visibility", "mutability", "is_static"];
-    let fields_are_exact = fields.len() == expected_fields.len()
-        && expected_fields
-            .iter()
-            .all(|name| fields.iter().filter(|(field, _)| field == name).count() == 1);
+    let legacy_fields = ["name", "type_name", "visibility", "mutability", "is_static"];
+    let initialized_fields = [
+        "name",
+        "type_name",
+        "visibility",
+        "mutability",
+        "is_static",
+        "initializer",
+    ];
+    let has_exact_fields = |expected: &[&str]| {
+        fields.len() == expected.len()
+            && expected
+                .iter()
+                .all(|name| fields.iter().filter(|(field, _)| field == name).count() == 1)
+    };
+    let has_initializer =
+        type_name == "InitializedMemberDescriptor" && has_exact_fields(&initialized_fields);
+    let fields_are_exact =
+        (type_name == "MemberDescriptor" && has_exact_fields(&legacy_fields)) || has_initializer;
     let name = descriptor_string_field(fields, "name");
     let type_name_value = descriptor_string_field(fields, "type_name");
     let visibility = descriptor_string_field(fields, "visibility");
     let mutability = descriptor_string_field(fields, "mutability");
     let is_static = descriptor_boolean_field(fields, "is_static");
-    if type_name != "MemberDescriptor"
-        || !fields_are_exact
+    if !fields_are_exact
         || name.is_none()
         || type_name_value.is_none()
         || visibility.is_none()
@@ -5932,8 +6076,8 @@ fn decode_generated_member(
                 "decorator `@{decorator_name}` supplied a malformed member descriptor for `{target_name}`"
             ),
             intrinsic.span,
-            "`MemberDescriptor` requires String fields `name`, `type_name`, `visibility`, and `mutability`, plus Boolean `is_static`",
-            Some("construct the exact typed descriptor and use a bare declared type name"),
+            "`MemberDescriptor` requires the five legacy fields; `InitializedMemberDescriptor` adds one detached `initializer` value",
+            Some("construct an exact typed descriptor and use a bare declared type name"),
         ));
     }
     if target_kind != DecoratorTargetKind::Class {
@@ -6007,6 +6151,27 @@ fn decode_generated_member(
     };
     let name = name.unwrap();
     let type_name = type_name_value.unwrap();
+    let default = if has_initializer {
+        let Some(initializer) = fields
+            .iter()
+            .find_map(|(field, value)| (field == "initializer").then_some(value))
+            .and_then(|value| compile_time_input_expression(value, intrinsic.span))
+        else {
+            return Err(source_error(
+                sources,
+                Code::new("E0497"),
+                format!("decorator `@{decorator_name}` supplied an unsupported member initializer"),
+                intrinsic.span,
+                "initialized members accept detached scalar, sequence, or typed-record values",
+                Some(
+                    "use a deterministic literal initializer that matches the declared member type",
+                ),
+            ));
+        };
+        Some(initializer)
+    } else {
+        None
+    };
     Ok(StagedGeneratedMember {
         target_span,
         target_name: target_name.to_owned(),
@@ -6019,10 +6184,123 @@ fn decode_generated_member(
             visibility,
             mutability,
             explicit_modifiers: true,
-            default: None,
+            default,
             is_static: is_static.unwrap(),
             span: intrinsic.span,
         },
+    })
+}
+
+#[allow(clippy::result_large_err)]
+fn decode_generated_method(
+    sources: &SourceMap,
+    decorator_name: &str,
+    target_name: &str,
+    target_kind: DecoratorTargetKind,
+    target_span: Span,
+    application_span: Span,
+    intrinsic: &CompileTimeIntrinsicEvent,
+) -> Result<StagedGeneratedMethod, Diagnostic> {
+    let [
+        CompileTimeInput::TypedRecord {
+            identity: zirk_interpreter::CompileTimeRecordIdentity::Object(_),
+            type_name,
+            fields,
+            ..
+        },
+    ] = intrinsic.arguments.as_slice()
+    else {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` requires a typed `MethodDescriptor`"),
+            intrinsic.span,
+            "`builder.add_method` accepts one detached typed method descriptor",
+            Some("pass `MethodDescriptor(name, function_name)`"),
+        ));
+    };
+    let legacy_fields = ["name", "function_name"];
+    let visible_fields = ["name", "function_name", "visibility"];
+    let fields_are_exact = |expected: &[&str]| {
+        fields.len() == expected.len()
+            && expected
+                .iter()
+                .all(|field| fields.iter().filter(|(name, _)| name == field).count() == 1)
+    };
+    let legacy_descriptor = type_name == "MethodDescriptor" && fields_are_exact(&legacy_fields);
+    let visible_descriptor =
+        type_name == "VisibleMethodDescriptor" && fields_are_exact(&visible_fields);
+    let name = descriptor_string_field(fields, "name");
+    let helper_name = descriptor_string_field(fields, "function_name");
+    let visibility = if legacy_descriptor {
+        Some(Visibility::Public)
+    } else if visible_descriptor {
+        match descriptor_string_field(fields, "visibility") {
+            Some("public") => Some(Visibility::Public),
+            Some("private" | "protected") => {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` cannot generate a non-public method identity"
+                    ),
+                    intrinsic.span,
+                    "generated methods currently have public source-spellable identities",
+                    Some("use `VisibleMethodDescriptor(..., \"public\")`"),
+                ));
+            }
+            _ => None,
+        }
+    } else {
+        None
+    };
+    if (!legacy_descriptor && !visible_descriptor)
+        || name.is_none()
+        || helper_name.is_none()
+        || visibility.is_none()
+    {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` supplied a malformed MethodDescriptor"),
+            intrinsic.span,
+            "`MethodDescriptor` requires two String fields; `VisibleMethodDescriptor` adds public visibility",
+            Some("construct an exact typed descriptor using a top-level helper function"),
+        ));
+    }
+    if target_kind != DecoratorTargetKind::Class {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!("decorator `@{decorator_name}` can add methods only to classes"),
+            intrinsic.span,
+            "`builder.add_method` is a class augmentation operation",
+            Some("use it from a class decorator"),
+        ));
+    }
+    let name = name.unwrap();
+    let helper_name = helper_name.unwrap();
+    if !valid_generated_identifier(name) || !valid_generated_identifier(helper_name) {
+        return Err(source_error(
+            sources,
+            Code::new("E0497"),
+            format!(
+                "decorator `@{decorator_name}` supplied an invalid generated method descriptor"
+            ),
+            intrinsic.span,
+            "generated method and helper names must be simple Zirk identifiers",
+            Some("use declared top-level function names and a public method identifier"),
+        ));
+    }
+    Ok(StagedGeneratedMethod {
+        target_span,
+        target_name: target_name.to_owned(),
+        decorator_name: decorator_name.to_owned(),
+        application_span,
+        name: name.to_owned(),
+        helper_name: helper_name.to_owned(),
+        visibility: visibility.unwrap(),
+        intrinsic_span: intrinsic.span,
     })
 }
 
@@ -6158,9 +6436,11 @@ fn compile_time_input_expression(value: &CompileTimeInput, span: Span) -> Option
 fn runtime_wrapper_parameter_bindings(
     sources: &SourceMap,
     checked: &CheckedProgram,
+    program: &Program,
     declaration: &DecoratorDecl,
     application: &zirk_sema::ResolvedDecoratorApplication,
 ) -> Result<Vec<(Param, Expr)>, Diagnostic> {
+    let const_functions = wrapper_const_functions(program);
     let fail = |span, message: &str, cause: &str| {
         source_error(
             sources,
@@ -6187,6 +6467,10 @@ fn runtime_wrapper_parameter_bindings(
     }
 
     let mut values = vec![None; declaration.parameters.len()];
+    // `CheckedProgram::expr_types` is indexed by source span. Give the
+    // materialized nodes distinct spans so nested collection and object
+    // literals cannot overwrite one another's checked type during rechecking.
+    let mut next_literal_span = application.application_span.start;
     let mut next_positional = 0usize;
     for argument in &application.arguments {
         if argument.is_spread {
@@ -6223,18 +6507,52 @@ fn runtime_wrapper_parameter_bindings(
                 "the decorator parameter receives multiple values",
             ));
         }
-        let expression = match argument.ty.base {
-            zirk_sema::Base::Singleton(id) => checked
-                .singleton_values
-                .get(id as usize)
-                .and_then(|value| wrapper_literal_from_constant(value, argument.span)),
-            _ => wrapper_literal_from_source(&argument.expression),
+        let evaluated;
+        let value = match argument.ty.base {
+            zirk_sema::Base::Singleton(id) => checked.singleton_values.get(id as usize),
+            _ => {
+                let mut budget = zirk_sema::type_budget::TypeComputationBudget::default();
+                evaluated = match evaluate_wrapper_constant(
+                    &argument.expression,
+                    &declaration.parameters[index].ty,
+                    &mut budget,
+                    &const_functions,
+                ) {
+                    Ok(value) => Some(value),
+                    Err(error)
+                        if matches!(
+                            error.kind,
+                            zirk_sema::const_eval::ConstEvalErrorKind::BudgetExceeded(_)
+                        ) =>
+                    {
+                        return Err(fail(
+                            argument.span,
+                            "pure compile-time aggregate evaluation exceeds its deterministic fuel or value-size limit",
+                            "reduce the aggregate or the work needed to construct it",
+                        ));
+                    }
+                    Err(_) => None,
+                };
+                evaluated.as_ref()
+            }
+        };
+        let expression = if let Some(value) = value {
+            if let Err(limit) = validate_wrapper_aggregate(value) {
+                return Err(fail(
+                    argument.span,
+                    limit,
+                    "the detached constant exceeds the deterministic wrapper aggregate budget",
+                ));
+            }
+            wrapper_literal_from_constant(value, argument.span, &mut next_literal_span)
+        } else {
+            wrapper_literal_from_source(&argument.expression)
         };
         let Some(expression) = expression else {
             return Err(fail(
                 argument.span,
-                "use an immutable scalar constant (String, Boolean, integer, Char, Duration, or null)",
-                "runtime wrappers receive detached literals only; aggregates, handles, and dynamic expressions are not captured",
+                "use a detached immutable scalar, tuple, or typed record constant",
+                "runtime wrappers receive detached constants only; handles, capabilities, and dynamic expressions are not captured",
             ));
         };
         values[index] = Some(expression);
@@ -6248,13 +6566,59 @@ fn runtime_wrapper_parameter_bindings(
             let expression = match value {
                 Some(expression) => expression,
                 None => match parameter.default.as_ref() {
-                    Some(default) => wrapper_literal_from_source(default).ok_or_else(|| {
-                        fail(
-                            default.span(),
-                            "write a supported literal default for parameters captured by runtime wrappers",
-                            "a default expression cannot be re-evaluated by generated runtime code",
-                        )
-                    })?,
+                    Some(default) => {
+                        let mut budget =
+                            zirk_sema::type_budget::TypeComputationBudget::default();
+                        let evaluated = evaluate_wrapper_constant(
+                            default,
+                            &parameter.ty,
+                            &mut budget,
+                            &const_functions,
+                        );
+                        match evaluated {
+                            Ok(value) => {
+                                if let Err(limit) = validate_wrapper_aggregate(&value) {
+                                    return Err(fail(
+                                        default.span(),
+                                        limit,
+                                        "the detached default exceeds the deterministic wrapper aggregate budget",
+                                    ));
+                                }
+                                wrapper_literal_from_constant(
+                                    &value,
+                                    default.span(),
+                                    &mut next_literal_span,
+                                ).ok_or_else(
+                                    || {
+                                        fail(
+                                            default.span(),
+                                            "use a supported immutable literal default for parameters captured by runtime wrappers",
+                                            "the default cannot be represented as a detached runtime literal",
+                                        )
+                                    },
+                                )?
+                            }
+                            Err(error)
+                                if matches!(
+                                    error.kind,
+                                    zirk_sema::const_eval::ConstEvalErrorKind::BudgetExceeded(_)
+                                ) =>
+                            {
+                                return Err(fail(
+                                    default.span(),
+                                    "pure compile-time evaluation of the wrapper default exceeds its deterministic fuel or value-size limit",
+                                    "reduce the default aggregate or the work needed to construct it",
+                                ));
+                            }
+                            Err(_) => {
+                                return Err(fail(
+                                    default.span(),
+                                    "use a supported immutable literal default for parameters captured by runtime wrappers",
+                                    "a default expression cannot be re-evaluated by generated runtime code",
+                                ));
+                            }
+                        }
+                    }
                     None if parameter.optional => Expr::Null(NullLit {
                         span: application.application_span,
                     }),
@@ -6286,11 +6650,154 @@ fn wrapper_literal_from_source(expression: &Expr) -> Option<Expr> {
     }
 }
 
-fn wrapper_literal_from_constant(value: &zirk_sema::CanonicalConst, span: Span) -> Option<Expr> {
+fn wrapper_const_functions(
+    program: &Program,
+) -> HashMap<String, zirk_sema::const_eval::ConstFunction> {
+    let evaluator_type = |name: &str| {
+        if program.type_aliases.iter().any(|alias| {
+            alias.name.name == name
+                && alias.type_params.is_empty()
+                && matches!(
+                    alias.target.expression.as_deref(),
+                    Some(zirk_ast::TypeExpr::Object { .. })
+                )
+        }) {
+            "Object".to_owned()
+        } else {
+            name.to_owned()
+        }
+    };
+    let evaluator_type_ref = |ty: &TypeRef| {
+        if matches!(ty.name.as_str(), "Map" | "List") {
+            type_ref_display(ty)
+        } else {
+            evaluator_type(&ty.name)
+        }
+    };
+    program
+        .functions
+        .iter()
+        .filter(|function| function.is_const)
+        .filter_map(|function| {
+            let return_type = function.return_type.as_ref()?;
+            let [
+                Stmt::Return(ReturnStmt {
+                    value: Some(body), ..
+                }),
+            ] = function.body.statements.as_slice()
+            else {
+                return None;
+            };
+            Some((
+                function.name.name.clone(),
+                zirk_sema::const_eval::ConstFunction {
+                    parameter_names: function
+                        .params
+                        .iter()
+                        .map(|parameter| parameter.name.name.clone())
+                        .collect(),
+                    parameter_types: function
+                        .params
+                        .iter()
+                        .map(|parameter| evaluator_type_ref(&parameter.ty))
+                        .collect(),
+                    return_type: evaluator_type_ref(return_type),
+                    body: body.clone(),
+                },
+            ))
+        })
+        .collect()
+}
+
+fn evaluate_wrapper_constant(
+    expression: &Expr,
+    expected_type: &TypeRef,
+    budget: &mut zirk_sema::type_budget::TypeComputationBudget,
+    functions: &HashMap<String, zirk_sema::const_eval::ConstFunction>,
+) -> Result<zirk_sema::CanonicalConst, zirk_sema::const_eval::ConstEvalError> {
+    if expected_type.name == "Map"
+        && matches!(
+            expression,
+            Expr::Call(call)
+                if matches!(call.callee.as_ref(), Expr::Path(name) if name.name == "Map")
+                    && call.args.is_empty()
+        )
+    {
+        return zirk_sema::const_eval::empty_map_constant(&type_ref_display(expected_type)).ok_or(
+            zirk_sema::const_eval::ConstEvalError {
+                span: expression.span(),
+                kind: zirk_sema::const_eval::ConstEvalErrorKind::TypeMismatch,
+            },
+        );
+    }
+    if expected_type.name == "List"
+        && (matches!(expression, Expr::Collection(collection) if collection.elements.is_empty())
+            || matches!(expression, Expr::Call(call)
+                if matches!(call.callee.as_ref(), Expr::Path(name) if name.name == "List")
+                    && call.args.is_empty()))
+    {
+        return zirk_sema::const_eval::empty_list_constant(&type_ref_display(expected_type)).ok_or(
+            zirk_sema::const_eval::ConstEvalError {
+                span: expression.span(),
+                kind: zirk_sema::const_eval::ConstEvalErrorKind::TypeMismatch,
+            },
+        );
+    }
+    zirk_sema::const_eval::evaluate_with_functions(expression, budget, functions)
+}
+
+fn wrapper_literal_from_constant(
+    value: &zirk_sema::CanonicalConst,
+    source_span: Span,
+    next_span: &mut u32,
+) -> Option<Expr> {
     use zirk_sema::ConstValue;
+    let start = *next_span;
+    *next_span = next_span.checked_add(1)?;
+    let span = Span::in_file(source_span.file, start, start.checked_add(1)?);
     Some(match &value.value {
         ConstValue::Boolean(value) => Expr::Bool(BoolLit {
             value: *value,
+            span,
+        }),
+        ConstValue::Float { width, bits } => {
+            let text = match width {
+                zirk_sema::FloatWidth::F16 => {
+                    zirk_runtime_core::scalar::float16_to_f64(*bits as u16).to_string()
+                }
+                zirk_sema::FloatWidth::F32 => f32::from_bits(*bits as u32).to_string(),
+                zirk_sema::FloatWidth::F64 => f64::from_bits(*bits as u64).to_string(),
+                zirk_sema::FloatWidth::F128 => {
+                    zirk_runtime_core::binary_float::Float128::from_bits(*bits)
+                        .to_decimal_string()
+                        .ok()?
+                }
+            };
+            if text == "inf" || text == "-inf" || text == "NaN" {
+                return None;
+            }
+            Expr::Float(FloatLit {
+                text,
+                width: Some(
+                    match width {
+                        zirk_sema::FloatWidth::F16 => "f16",
+                        zirk_sema::FloatWidth::F32 => "f32",
+                        zirk_sema::FloatWidth::F64 => "f64",
+                        zirk_sema::FloatWidth::F128 => "f128",
+                    }
+                    .into(),
+                ),
+                span,
+            })
+        }
+        ConstValue::Decimal { coefficient, scale } => Expr::Call(CallExpr {
+            callee: Box::new(Expr::Path(Ident::new("Decimal", span))),
+            type_args: Vec::new(),
+            args: vec![Arg::positional(Expr::Float(FloatLit {
+                text: decimal_literal_text(*coefficient, *scale),
+                width: None,
+                span,
+            }))],
             span,
         }),
         ConstValue::Integer { value, .. } => Expr::Int(IntLit {
@@ -6314,8 +6821,135 @@ fn wrapper_literal_from_constant(value: &zirk_sema::CanonicalConst, span: Span) 
             span,
         }),
         ConstValue::Null => Expr::Null(NullLit { span }),
+        ConstValue::Tuple { elements, .. } => Expr::Tuple(TupleExpr {
+            elements: elements
+                .iter()
+                .map(|element| wrapper_literal_from_constant(element, source_span, next_span))
+                .collect::<Option<Vec<_>>>()?,
+            span,
+        }),
+        ConstValue::List { elements, .. } => Expr::Collection(CollectionLiteralExpr {
+            elements: elements
+                .iter()
+                .map(|element| {
+                    wrapper_literal_from_constant(element, source_span, next_span)
+                        .map(CollectionElement::Scalar)
+                })
+                .collect::<Option<Vec<_>>>()?,
+            span,
+        }),
+        ConstValue::Map { entries, .. } => Expr::Call(CallExpr {
+            callee: Box::new(Expr::Path(Ident::new("Map", span))),
+            type_args: Vec::new(),
+            args: entries
+                .iter()
+                .map(|(key, value)| {
+                    Some(Arg::positional(Expr::Tuple(TupleExpr {
+                        elements: vec![
+                            wrapper_literal_from_constant(key, source_span, next_span)?,
+                            wrapper_literal_from_constant(value, source_span, next_span)?,
+                        ],
+                        span,
+                    })))
+                })
+                .collect::<Option<Vec<_>>>()?,
+            span,
+        }),
+        ConstValue::Aggregate { fields, .. } => Expr::Object(ObjectLiteralExpr {
+            elements: fields
+                .iter()
+                .map(|(name, value)| {
+                    Some(ObjectLiteralElement::Field(ObjectLiteralField {
+                        name: Ident::new(name, span),
+                        dynamic_key: None,
+                        value: wrapper_literal_from_constant(value, source_span, next_span)?,
+                        span,
+                    }))
+                })
+                .collect::<Option<Vec<_>>>()?,
+            span,
+        }),
         _ => return None,
     })
+}
+
+fn decimal_literal_text(coefficient: i128, scale: u8) -> String {
+    let negative = coefficient < 0;
+    let mut digits = coefficient.unsigned_abs().to_string();
+    let scale = scale as usize;
+    if scale > 0 {
+        if digits.len() <= scale {
+            digits.insert_str(0, &"0".repeat(scale + 1 - digits.len()));
+        }
+        digits.insert(digits.len() - scale, '.');
+    }
+    if negative {
+        digits.insert(0, '-');
+    }
+    digits
+}
+
+fn validate_wrapper_aggregate(value: &zirk_sema::CanonicalConst) -> Result<(), &'static str> {
+    value
+        .verify_immutable_value()
+        .map_err(|_| "wrapper aggregate is not a canonical recursively immutable value")?;
+    if value
+        .encoded_len_limited(zirk_sema::type_budget::BudgetKind::CanonicalValueBytes.limit())
+        .is_none()
+    {
+        return Err("aggregate wrapper arguments exceed the semantic constant-value byte limit");
+    }
+    let Some(bytes) = cache::canonical_constant_bytes(value) else {
+        return Err("aggregate wrapper argument contains a value outside the portable schema");
+    };
+    if bytes.len() as u64 > MAX_WRAPPER_AGGREGATE_BYTES {
+        return Err("aggregate wrapper arguments exceed the 262144-byte canonical encoding limit");
+    }
+    let mut elements = 0usize;
+    validate_wrapper_aggregate_node(value, 0, &mut elements)
+}
+
+fn validate_wrapper_aggregate_node(
+    value: &zirk_sema::CanonicalConst,
+    depth: usize,
+    elements: &mut usize,
+) -> Result<(), &'static str> {
+    use zirk_sema::ConstValue;
+    let (children, is_aggregate) = match &value.value {
+        ConstValue::Tuple {
+            elements: values, ..
+        }
+        | ConstValue::List {
+            elements: values, ..
+        } => (values.iter().collect::<Vec<_>>(), true),
+        ConstValue::Map { entries, .. } => (
+            entries
+                .iter()
+                .flat_map(|(key, value)| [key, value])
+                .collect::<Vec<_>>(),
+            true,
+        ),
+        ConstValue::Aggregate { fields, .. } => (
+            fields.iter().map(|(_, value)| value).collect::<Vec<_>>(),
+            true,
+        ),
+        _ => (Vec::new(), false),
+    };
+    if !is_aggregate {
+        return Ok(());
+    }
+    let next_depth = depth + 1;
+    if next_depth > MAX_WRAPPER_AGGREGATE_DEPTH {
+        return Err("aggregate wrapper arguments exceed the nesting limit of 16");
+    }
+    *elements = (*elements).saturating_add(children.len());
+    if *elements > MAX_WRAPPER_AGGREGATE_ELEMENTS {
+        return Err("aggregate wrapper arguments exceed the element limit of 4096");
+    }
+    for child in children {
+        validate_wrapper_aggregate_node(child, next_depth, elements)?;
+    }
+    Ok(())
 }
 
 #[allow(clippy::result_large_err)] // Diagnostics carry multiple source labels and related expansion context.
@@ -6951,6 +7585,44 @@ fn decode_generated_validator(
     phase: &str,
     intrinsic: &CompileTimeIntrinsicEvent,
 ) -> Result<StagedGeneratedValidator, Diagnostic> {
+    fn decode_numeric_bound(value: &Value) -> Option<NumericBound> {
+        if let Some((_, integer)) = value.as_signed_integer() {
+            return Some(NumericBound::Integer(integer));
+        }
+        if let Some((_, integer)) = value.as_unsigned_integer() {
+            return i128::try_from(integer).ok().map(NumericBound::Integer);
+        }
+        match value {
+            Value::Float { width, text } => {
+                if *width != zirk_ir::FloatWidth::F128 && !text.parse::<f64>().ok()?.is_finite() {
+                    return None;
+                }
+                let suffix = match width {
+                    zirk_ir::FloatWidth::F16 => "f16",
+                    zirk_ir::FloatWidth::F32 => "f32",
+                    zirk_ir::FloatWidth::F64 => "f64",
+                    zirk_ir::FloatWidth::F128 => {
+                        let decimal =
+                            zirk_runtime_core::binary_float::Float128::from_wire_or_decimal(text)
+                                .ok()?
+                                .to_decimal_string()
+                                .ok()?;
+                        return Some(NumericBound::Float {
+                            text: decimal,
+                            suffix: "f128".to_owned(),
+                        });
+                    }
+                };
+                Some(NumericBound::Float {
+                    text: text.clone(),
+                    suffix: suffix.to_owned(),
+                })
+            }
+            Value::Decimal(text) => Some(NumericBound::Decimal(text.clone())),
+            _ => None,
+        }
+    }
+
     let rule = match intrinsic.operation.as_str() {
         "builder.require_nonempty"
             if target_kind == DecoratorTargetKind::Attribute
@@ -6958,6 +7630,74 @@ fn decode_generated_validator(
                 && intrinsic.arguments.is_empty() =>
         {
             GeneratedValidationRule::NonEmptyString
+        }
+        "builder.require_min_length"
+            if target_kind == DecoratorTargetKind::Attribute && phase == "Augment" =>
+        {
+            let [CompileTimeInput::Value(value)] = intrinsic.arguments.as_slice() else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid String length bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_min_length` accepts one non-negative Int32 grapheme count",
+                    Some("pass a non-negative constant Int32 bound"),
+                ));
+            };
+            let Some((_, minimum)) = value
+                .as_signed_integer()
+                .filter(|(_, value)| *value >= 0)
+                .and_then(|(_, value)| usize::try_from(value).ok())
+                .map(|value| ((), value))
+            else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid String length bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_min_length` accepts one non-negative Int32 grapheme count",
+                    Some("pass a non-negative constant Int32 bound"),
+                ));
+            };
+            GeneratedValidationRule::MinimumStringLength(minimum)
+        }
+        "builder.require_max_length"
+            if target_kind == DecoratorTargetKind::Attribute && phase == "Augment" =>
+        {
+            let [CompileTimeInput::Value(value)] = intrinsic.arguments.as_slice() else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid String length bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_max_length` accepts one non-negative Int32 grapheme count",
+                    Some("pass a non-negative constant Int32 bound"),
+                ));
+            };
+            let Some((_, maximum)) = value
+                .as_signed_integer()
+                .filter(|(_, value)| *value >= 0)
+                .and_then(|(_, value)| usize::try_from(value).ok())
+                .map(|value| ((), value))
+            else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid String length bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_max_length` accepts one non-negative Int32 grapheme count",
+                    Some("pass a non-negative constant Int32 bound"),
+                ));
+            };
+            GeneratedValidationRule::MaximumStringLength(maximum)
         }
         "builder.require_at_least"
             if target_kind == DecoratorTargetKind::Parameter && phase == "Augment" =>
@@ -6970,11 +7710,11 @@ fn decode_generated_validator(
                         "decorator `@{decorator_name}` supplied an invalid numeric validation bound"
                     ),
                     intrinsic.span,
-                    "`builder.require_at_least` accepts one signed integer bound",
-                    Some("pass an Int32 lower bound from a parameter decorator"),
+                    "`builder.require_at_least` accepts one finite integer, binary-float, or Decimal bound",
+                    Some("pass a detached numeric lower bound from a parameter decorator"),
                 ));
             };
-            let Some((_, minimum)) = value.as_signed_integer() else {
+            let Some(minimum) = decode_numeric_bound(value) else {
                 return Err(source_error(
                     sources,
                     Code::new("E0497"),
@@ -6982,11 +7722,40 @@ fn decode_generated_validator(
                         "decorator `@{decorator_name}` supplied an invalid numeric validation bound"
                     ),
                     intrinsic.span,
-                    "`builder.require_at_least` accepts one signed integer bound",
-                    Some("pass an Int32 lower bound from a parameter decorator"),
+                    "`builder.require_at_least` accepts one finite numeric scalar bound",
+                    Some("pass a compile-time integer, binary float, or Decimal lower bound"),
                 ));
             };
-            GeneratedValidationRule::MinimumInt32(minimum)
+            GeneratedValidationRule::MinimumNumeric(minimum)
+        }
+        "builder.require_at_most"
+            if target_kind == DecoratorTargetKind::Parameter && phase == "Augment" =>
+        {
+            let [CompileTimeInput::Value(value)] = intrinsic.arguments.as_slice() else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid numeric validation bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_at_most` accepts one finite integer, binary-float, or Decimal bound",
+                    Some("pass a detached numeric upper bound from a parameter decorator"),
+                ));
+            };
+            let Some(maximum) = decode_numeric_bound(value) else {
+                return Err(source_error(
+                    sources,
+                    Code::new("E0497"),
+                    format!(
+                        "decorator `@{decorator_name}` supplied an invalid numeric validation bound"
+                    ),
+                    intrinsic.span,
+                    "`builder.require_at_most` accepts one finite numeric scalar bound",
+                    Some("pass a compile-time integer, binary float, or Decimal upper bound"),
+                ));
+            };
+            GeneratedValidationRule::MaximumNumeric(maximum)
         }
         _ => {
             return Err(source_error(
@@ -8203,12 +8972,13 @@ fn append_runtime_wrapper_body(
 fn apply_staged_generated_validators(
     sources: &SourceMap,
     program: &mut Program,
+    checked: &CheckedProgram,
     validators: Vec<StagedGeneratedValidator>,
     sink: &mut DiagnosticSink,
 ) -> bool {
     let mut valid = true;
     for validator in &validators {
-        let supported = match validator.rule {
+        let supported = match &validator.rule {
             GeneratedValidationRule::NonEmptyString => {
                 find_class_with_field(&program.classes, validator.target_span).is_some_and(
                     |class| {
@@ -8221,8 +8991,23 @@ fn apply_staged_generated_validators(
                     },
                 )
             }
-            GeneratedValidationRule::MinimumInt32(_) => {
-                parameter_validation_supported(program, validator.target_span)
+            GeneratedValidationRule::MinimumStringLength(_)
+            | GeneratedValidationRule::MaximumStringLength(_) => {
+                find_class_with_field(&program.classes, validator.target_span).is_some_and(
+                    |class| {
+                        class.fields.iter().any(|field| {
+                            field.span == validator.target_span
+                                && field.ty.name == "String"
+                                && field.ty.arguments.is_empty()
+                                && !field.is_static
+                        })
+                    },
+                )
+            }
+            GeneratedValidationRule::MinimumNumeric(bound)
+            | GeneratedValidationRule::MaximumNumeric(bound) => {
+                parameter_validation_type(program, validator.target_span)
+                    .is_some_and(|name| numeric_bound_matches_parameter(bound, &name))
             }
         };
         if !supported {
@@ -8230,8 +9015,17 @@ fn apply_staged_generated_validators(
                 GeneratedValidationRule::NonEmptyString => {
                     "`builder.require_nonempty()` requires a non-static String attribute"
                 }
-                GeneratedValidationRule::MinimumInt32(_) => {
-                    "`builder.require_at_least(minimum)` requires a non-variadic Int32 parameter on an executable function, method, or constructor"
+                GeneratedValidationRule::MinimumStringLength(_) => {
+                    "`builder.require_min_length(minimum)` requires a non-static String attribute"
+                }
+                GeneratedValidationRule::MaximumStringLength(_) => {
+                    "`builder.require_max_length(maximum)` requires a non-static String attribute"
+                }
+                GeneratedValidationRule::MinimumNumeric(_) => {
+                    "`builder.require_at_least(minimum)` requires a non-variadic integer, binary-float, or Decimal parameter and a comparable bound of the same numeric family"
+                }
+                GeneratedValidationRule::MaximumNumeric(_) => {
+                    "`builder.require_at_most(maximum)` requires a non-variadic integer, binary-float, or Decimal parameter and a comparable bound of the same numeric family"
                 }
             };
             sink.emit(source_error(
@@ -8254,12 +9048,18 @@ fn apply_staged_generated_validators(
         return false;
     }
 
+    if !apply_string_assignment_validators(sources, program, checked, &validators, sink) {
+        return false;
+    }
+
     // Prefix operations are inserted in reverse so their runtime order stays
-    // identical to source order. Attribute rules run after constructor
+    // identical to source order. Constructor rules run after constructor
     // assignments, immediately before every normal exit.
     for validator in validators.iter().rev() {
-        match validator.rule {
-            GeneratedValidationRule::NonEmptyString => {
+        match &validator.rule {
+            rule @ (GeneratedValidationRule::NonEmptyString
+            | GeneratedValidationRule::MinimumStringLength(_)
+            | GeneratedValidationRule::MaximumStringLength(_)) => {
                 let Some(class) =
                     find_class_with_field_mut(&mut program.classes, validator.target_span)
                 else {
@@ -8271,11 +9071,32 @@ fn apply_staged_generated_validators(
                     .find(|field| field.span == validator.target_span)
                     .map(|field| field.name.name.clone())
                     .expect("prevalidated generated attribute target");
-                let validation = nonempty_field_check(
-                    &field_name,
-                    &validator.decorator_name,
-                    validator.application_span,
-                );
+                let validation = match rule {
+                    GeneratedValidationRule::NonEmptyString => nonempty_field_check(
+                        &field_name,
+                        &validator.decorator_name,
+                        validator.application_span,
+                    ),
+                    GeneratedValidationRule::MinimumStringLength(minimum) => {
+                        string_length_field_check(
+                            &field_name,
+                            *minimum,
+                            true,
+                            &validator.decorator_name,
+                            validator.application_span,
+                        )
+                    }
+                    GeneratedValidationRule::MaximumStringLength(maximum) => {
+                        string_length_field_check(
+                            &field_name,
+                            *maximum,
+                            false,
+                            &validator.decorator_name,
+                            validator.application_span,
+                        )
+                    }
+                    _ => unreachable!("the match arm limits string validation rules"),
+                };
                 if class.constructors.is_empty() {
                     class.constructors.push(ConstructDecl {
                         params: Vec::new(),
@@ -8304,10 +9125,39 @@ fn apply_staged_generated_validators(
                     }
                 }
             }
-            GeneratedValidationRule::MinimumInt32(minimum) => {
+            GeneratedValidationRule::MinimumNumeric(minimum) => {
+                let Some(parameter_type) =
+                    parameter_validation_type(program, validator.target_span)
+                else {
+                    return false;
+                };
                 let statement = minimum_parameter_check(
                     &validator.target_name,
+                    &parameter_type,
                     minimum,
+                    &validator.decorator_name,
+                    validator.application_span,
+                );
+                if !insert_parameter_validation(
+                    program,
+                    validator.target_span,
+                    "InvalidArgumentError",
+                    validator.application_span,
+                    statement,
+                ) {
+                    return false;
+                }
+            }
+            GeneratedValidationRule::MaximumNumeric(maximum) => {
+                let Some(parameter_type) =
+                    parameter_validation_type(program, validator.target_span)
+                else {
+                    return false;
+                };
+                let statement = maximum_parameter_check(
+                    &validator.target_name,
+                    &parameter_type,
+                    maximum,
                     &validator.decorator_name,
                     validator.application_span,
                 );
@@ -8324,6 +9174,848 @@ fn apply_staged_generated_validators(
         }
     }
     true
+}
+
+fn apply_string_assignment_validators(
+    sources: &SourceMap,
+    program: &mut Program,
+    checked: &CheckedProgram,
+    validators: &[StagedGeneratedValidator],
+    sink: &mut DiagnosticSink,
+) -> bool {
+    fn is_string_rule(rule: &GeneratedValidationRule) -> bool {
+        matches!(
+            rule,
+            GeneratedValidationRule::NonEmptyString
+                | GeneratedValidationRule::MinimumStringLength(_)
+                | GeneratedValidationRule::MaximumStringLength(_)
+        )
+    }
+
+    fn matching_validators<'a>(
+        checked: &CheckedProgram,
+        validators: &'a [StagedGeneratedValidator],
+        field: &FieldExpr,
+    ) -> Vec<&'a StagedGeneratedValidator> {
+        let Some(receiver_type) = checked.expr_types.get(&field.object.span()) else {
+            return Vec::new();
+        };
+        let zirk_sema::Base::Class(class_id) = receiver_type.base else {
+            return Vec::new();
+        };
+        let Some(class) = checked.classes.get(class_id as usize) else {
+            return Vec::new();
+        };
+        let Some(declared) = class
+            .fields
+            .iter()
+            .find(|declared| declared.name == field.name.name && !declared.is_static)
+        else {
+            return Vec::new();
+        };
+        validators
+            .iter()
+            .filter(|validator| is_string_rule(&validator.rule))
+            .filter(|validator| {
+                validator.target_span.file == declared.span.file
+                    && validator.target_span.start <= declared.span.start
+                    && declared.span.end <= validator.target_span.end
+            })
+            .collect()
+    }
+
+    fn value_check(
+        value_name: &str,
+        field_name: &str,
+        validator: &StagedGeneratedValidator,
+    ) -> Stmt {
+        let span = validator.application_span;
+        let length = Expr::Field(FieldExpr {
+            object: Box::new(Expr::Path(Ident::new(value_name, span))),
+            name: Ident::new("length", span),
+            safe: false,
+            access: FieldAccess::Dot,
+            span,
+        });
+        let (condition, message) = match validator.rule {
+            GeneratedValidationRule::NonEmptyString => (
+                Expr::Binary(BinaryExpr {
+                    op: BinaryOp::Eq,
+                    left: Box::new(length),
+                    right: Box::new(Expr::Int(IntLit { value: 0, span })),
+                    op_span: span,
+                    span,
+                }),
+                format!(
+                    "@{} requires `{field_name}` to be non-empty",
+                    validator.decorator_name
+                ),
+            ),
+            GeneratedValidationRule::MinimumStringLength(minimum) => (
+                Expr::Binary(BinaryExpr {
+                    op: BinaryOp::Lt,
+                    left: Box::new(length),
+                    right: Box::new(Expr::Int(IntLit {
+                        value: minimum as i128,
+                        span,
+                    })),
+                    op_span: span,
+                    span,
+                }),
+                format!(
+                    "@{} requires `{field_name}` to have at least {minimum} graphemes",
+                    validator.decorator_name
+                ),
+            ),
+            GeneratedValidationRule::MaximumStringLength(maximum) => (
+                Expr::Binary(BinaryExpr {
+                    op: BinaryOp::Gt,
+                    left: Box::new(length),
+                    right: Box::new(Expr::Int(IntLit {
+                        value: maximum as i128,
+                        span,
+                    })),
+                    op_span: span,
+                    span,
+                }),
+                format!(
+                    "@{} requires `{field_name}` to have at most {maximum} graphemes",
+                    validator.decorator_name
+                ),
+            ),
+            _ => unreachable!("value checks are only generated for string rules"),
+        };
+        validation_if(condition, message, span)
+    }
+
+    fn rewrite_block(
+        block: &mut Block,
+        checked: &CheckedProgram,
+        validators: &[StagedGeneratedValidator],
+        sources: &SourceMap,
+        sink: &mut DiagnosticSink,
+    ) -> Result<bool, ()> {
+        fn rewrite_expression_blocks(
+            expression: &mut Expr,
+            checked: &CheckedProgram,
+            validators: &[StagedGeneratedValidator],
+            sources: &SourceMap,
+            sink: &mut DiagnosticSink,
+        ) -> Result<bool, ()> {
+            fn rewrite_arm_body(
+                body: &mut ArmBody,
+                checked: &CheckedProgram,
+                validators: &[StagedGeneratedValidator],
+                sources: &SourceMap,
+                sink: &mut DiagnosticSink,
+            ) -> Result<bool, ()> {
+                match body {
+                    ArmBody::Expr(value) => {
+                        rewrite_expression_blocks(value, checked, validators, sources, sink)
+                    }
+                    ArmBody::Block(block) => {
+                        rewrite_block(block, checked, validators, sources, sink)
+                    }
+                }
+            }
+            fn rewrite_else(
+                branch: &mut ElseBranch,
+                checked: &CheckedProgram,
+                validators: &[StagedGeneratedValidator],
+                sources: &SourceMap,
+                sink: &mut DiagnosticSink,
+            ) -> Result<bool, ()> {
+                match branch {
+                    ElseBranch::Block(block) => {
+                        rewrite_block(block, checked, validators, sources, sink)
+                    }
+                    ElseBranch::If(branch) => {
+                        let mut changed = rewrite_expression_blocks(
+                            &mut branch.condition,
+                            checked,
+                            validators,
+                            sources,
+                            sink,
+                        )?;
+                        changed |= rewrite_block(
+                            &mut branch.then_branch,
+                            checked,
+                            validators,
+                            sources,
+                            sink,
+                        )?;
+                        if let Some(alternative) = &mut branch.else_branch {
+                            changed |=
+                                rewrite_else(alternative, checked, validators, sources, sink)?;
+                        }
+                        Ok(changed)
+                    }
+                }
+            }
+
+            let mut changed = false;
+            match expression {
+                Expr::Unary(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.operand,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?
+                }
+                Expr::Binary(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.left,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |= rewrite_expression_blocks(
+                        &mut value.right,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
+                Expr::Call(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.callee,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    for argument in &mut value.args {
+                        changed |= rewrite_expression_blocks(
+                            &mut argument.value,
+                            checked,
+                            validators,
+                            sources,
+                            sink,
+                        )?;
+                    }
+                }
+                Expr::Range(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.start,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |= rewrite_expression_blocks(
+                        &mut value.end,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    if let Some(step) = &mut value.step {
+                        changed |=
+                            rewrite_expression_blocks(step, checked, validators, sources, sink)?;
+                    }
+                }
+                Expr::Collection(value) => {
+                    for element in &mut value.elements {
+                        match element {
+                            CollectionElement::Scalar(item) => {
+                                changed |= rewrite_expression_blocks(
+                                    item, checked, validators, sources, sink,
+                                )?
+                            }
+                            CollectionElement::Spread(item) => {
+                                changed |= rewrite_expression_blocks(
+                                    &mut item.expr,
+                                    checked,
+                                    validators,
+                                    sources,
+                                    sink,
+                                )?
+                            }
+                        }
+                    }
+                }
+                Expr::Object(value) => {
+                    for element in &mut value.elements {
+                        match element {
+                            ObjectLiteralElement::Field(field) => {
+                                if let Some(key) = &mut field.dynamic_key {
+                                    changed |= rewrite_expression_blocks(
+                                        key, checked, validators, sources, sink,
+                                    )?;
+                                }
+                                changed |= rewrite_expression_blocks(
+                                    &mut field.value,
+                                    checked,
+                                    validators,
+                                    sources,
+                                    sink,
+                                )?;
+                            }
+                            ObjectLiteralElement::Spread(item) => {
+                                changed |= rewrite_expression_blocks(
+                                    &mut item.expr,
+                                    checked,
+                                    validators,
+                                    sources,
+                                    sink,
+                                )?
+                            }
+                        }
+                    }
+                }
+                Expr::If(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.condition,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |=
+                        rewrite_block(&mut value.then_branch, checked, validators, sources, sink)?;
+                    if let Some(alternative) = &mut value.else_branch {
+                        changed |= rewrite_else(alternative, checked, validators, sources, sink)?;
+                    }
+                }
+                Expr::Ternary(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.condition,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |= rewrite_expression_blocks(
+                        &mut value.when_true,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |= rewrite_expression_blocks(
+                        &mut value.when_false,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
+                Expr::Increment(value) => {
+                    if let AssignTarget::Field(field) = &mut value.target {
+                        changed |= rewrite_expression_blocks(
+                            &mut field.object,
+                            checked,
+                            validators,
+                            sources,
+                            sink,
+                        )?;
+                    }
+                }
+                Expr::Field(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.object,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?
+                }
+                Expr::Index(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.receiver,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |= rewrite_expression_blocks(
+                        &mut value.index,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
+                Expr::Slice(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.receiver,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    for part in [&mut value.start, &mut value.end, &mut value.step]
+                        .into_iter()
+                        .flatten()
+                    {
+                        changed |=
+                            rewrite_expression_blocks(part, checked, validators, sources, sink)?;
+                    }
+                }
+                Expr::Match(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.scrutinee,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    for acquisition in &mut value.acquisitions {
+                        changed |= rewrite_expression_blocks(
+                            &mut acquisition.expr,
+                            checked,
+                            validators,
+                            sources,
+                            sink,
+                        )?;
+                    }
+                    for arm in &mut value.arms {
+                        if let Pattern::Constant(item) = &mut arm.pattern {
+                            changed |= rewrite_expression_blocks(
+                                item, checked, validators, sources, sink,
+                            )?;
+                        }
+                        changed |=
+                            rewrite_arm_body(&mut arm.body, checked, validators, sources, sink)?;
+                    }
+                    if let Some(body) = &mut value.body {
+                        changed |= rewrite_arm_body(body, checked, validators, sources, sink)?;
+                    }
+                    if let Some(error) = &mut value.error {
+                        changed |=
+                            rewrite_arm_body(&mut error.body, checked, validators, sources, sink)?;
+                    }
+                }
+                // Lambda bodies are visited independently after their containing
+                // declaration has been rewritten.
+                Expr::Lambda(_) => {}
+                Expr::Println(value) => {
+                    for argument in &mut value.args {
+                        changed |= rewrite_expression_blocks(
+                            argument, checked, validators, sources, sink,
+                        )?;
+                    }
+                }
+                Expr::Cast(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.expr,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?
+                }
+                Expr::Satisfies(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.expr,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?
+                }
+                Expr::Interpolated(value) => {
+                    for part in &mut value.parts {
+                        if let InterpolatedPart::Expr(item) = part {
+                            changed |= rewrite_expression_blocks(
+                                item, checked, validators, sources, sink,
+                            )?;
+                        }
+                    }
+                }
+                Expr::Unsafe(value) => {
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?
+                }
+                Expr::Commit(value) => {
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?
+                }
+                Expr::Parallel(value) => {
+                    for (_, option) in &mut value.options {
+                        changed |=
+                            rewrite_expression_blocks(option, checked, validators, sources, sink)?;
+                    }
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?;
+                }
+                Expr::Transfer(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.expr,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?
+                }
+                Expr::Tuple(value) => {
+                    for item in &mut value.elements {
+                        changed |=
+                            rewrite_expression_blocks(item, checked, validators, sources, sink)?;
+                    }
+                }
+                Expr::Spawn(value) => match &mut value.body {
+                    SpawnBody::Expr(body) => {
+                        changed |=
+                            rewrite_expression_blocks(body, checked, validators, sources, sink)?
+                    }
+                    SpawnBody::Block(body) => {
+                        changed |= rewrite_block(body, checked, validators, sources, sink)?
+                    }
+                },
+                Expr::Int(_)
+                | Expr::Float(_)
+                | Expr::Duration(_)
+                | Expr::Regex(_)
+                | Expr::Char(_)
+                | Expr::Str(_)
+                | Expr::Bool(_)
+                | Expr::Null(_)
+                | Expr::Path(_)
+                | Expr::This(_)
+                | Expr::Super(_)
+                | Expr::Variant(_) => {}
+            }
+            Ok(changed)
+        }
+
+        let mut changed = false;
+        let mut output = Vec::with_capacity(block.statements.len());
+        for mut statement in std::mem::take(&mut block.statements) {
+            match &mut statement {
+                Stmt::Assign(assign) => {
+                    if let AssignTarget::Field(field) = &mut assign.target {
+                        changed |= rewrite_expression_blocks(
+                            &mut field.object,
+                            checked,
+                            validators,
+                            sources,
+                            sink,
+                        )?;
+                    }
+                    changed |= rewrite_expression_blocks(
+                        &mut assign.value,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    if let AssignTarget::Field(field) = &assign.target {
+                        let matching = matching_validators(checked, validators, field);
+                        if !matching.is_empty() {
+                            let field_name = field.name.name.clone();
+                            let span = assign.span;
+                            let value_name = format!(
+                                "__zirk_internal_validator_assigned_value_{}_{}",
+                                span.file.0, span.start
+                            );
+                            if !matches!(field.object.as_ref(), Expr::Path(_) | Expr::This(_)) {
+                                let validator = matching[0];
+                                sink.emit(source_error(
+                                    sources,
+                                    Code::new("E0497"),
+                                    format!(
+                                        "decorator `@{}` cannot preserve evaluation order while validating `{field_name}`",
+                                        validator.decorator_name
+                                    ),
+                                    span,
+                                    "validated field assignment requires a simple local or `this` receiver",
+                                    Some("store the receiver in a local variable before assigning the field"),
+                                ));
+                                return Err(());
+                            }
+                            let original_field = field.clone();
+                            let generated_span = matching
+                                .first()
+                                .map_or(span, |validator| validator.application_span);
+                            let original_value = std::mem::replace(
+                                &mut assign.value,
+                                Expr::Path(Ident::new(&value_name, generated_span)),
+                            );
+                            let mut statements = vec![Stmt::Let(LetStmt {
+                                mutability: Mutability::Immutable,
+                                pattern: Pattern::Binding(Ident::new(&value_name, generated_span)),
+                                ty: Some(TypeRef::new("String", generated_span)),
+                                init: Some(original_value),
+                                span,
+                            })];
+                            for validator in matching {
+                                statements.push(value_check(&value_name, &field_name, validator));
+                            }
+                            statements.push(Stmt::Assign(AssignStmt {
+                                target: AssignTarget::Field(original_field),
+                                value: Expr::Path(Ident::new(&value_name, generated_span)),
+                                span,
+                            }));
+                            output.push(Stmt::Block(Block { statements, span }));
+                            changed = true;
+                            continue;
+                        }
+                    }
+                }
+                Stmt::Let(value) => {
+                    if let Some(init) = &mut value.init {
+                        changed |=
+                            rewrite_expression_blocks(init, checked, validators, sources, sink)?;
+                    }
+                }
+                Stmt::MultiLet(value) => {
+                    for init in &mut value.inits {
+                        changed |=
+                            rewrite_expression_blocks(init, checked, validators, sources, sink)?;
+                    }
+                }
+                Stmt::Expr(value) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut value.expr,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?
+                }
+                Stmt::Return(value) => {
+                    if let Some(item) = &mut value.value {
+                        changed |=
+                            rewrite_expression_blocks(item, checked, validators, sources, sink)?;
+                    }
+                }
+                Stmt::Throw(value) => {
+                    if let Some(item) = &mut value.value {
+                        changed |=
+                            rewrite_expression_blocks(item, checked, validators, sources, sink)?;
+                    }
+                }
+                Stmt::If(branch) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut branch.condition,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |=
+                        rewrite_block(&mut branch.then_branch, checked, validators, sources, sink)?;
+                    if let Some(alternative) = &mut branch.else_branch {
+                        changed |= match alternative {
+                            ElseBranch::Block(nested) => {
+                                rewrite_block(nested, checked, validators, sources, sink)?
+                            }
+                            ElseBranch::If(nested) => rewrite_block(
+                                &mut nested.then_branch,
+                                checked,
+                                validators,
+                                sources,
+                                sink,
+                            )?,
+                        };
+                    }
+                }
+                Stmt::Loop(loop_statement) => {
+                    if let Some(condition) = &mut loop_statement.condition {
+                        changed |= rewrite_expression_blocks(
+                            condition, checked, validators, sources, sink,
+                        )?;
+                    }
+                    if let Some(init) = &mut loop_statement.init {
+                        changed |= rewrite_statement(init, checked, validators, sources, sink)?;
+                    }
+                    if let Some(step) = &mut loop_statement.step {
+                        changed |= rewrite_statement(step, checked, validators, sources, sink)?;
+                    }
+                    changed |= rewrite_block(
+                        &mut loop_statement.body,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
+                Stmt::ForIn(loop_statement) => {
+                    changed |= rewrite_expression_blocks(
+                        &mut loop_statement.iterable,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                    changed |= rewrite_block(
+                        &mut loop_statement.body,
+                        checked,
+                        validators,
+                        sources,
+                        sink,
+                    )?;
+                }
+                Stmt::Block(nested) => {
+                    changed |= rewrite_block(nested, checked, validators, sources, sink)?;
+                }
+                Stmt::Concurrent(value) => {
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?;
+                }
+                Stmt::Parallel(value) => {
+                    for (_, option) in &mut value.options {
+                        changed |=
+                            rewrite_expression_blocks(option, checked, validators, sources, sink)?;
+                    }
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?;
+                }
+                Stmt::Try(value) => {
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?;
+                    for clause in &mut value.catches {
+                        changed |=
+                            rewrite_block(&mut clause.body, checked, validators, sources, sink)?;
+                    }
+                    if let Some(finally) = &mut value.finally {
+                        changed |= rewrite_block(finally, checked, validators, sources, sink)?;
+                    }
+                }
+                Stmt::Unsafe(value) => {
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?;
+                }
+                Stmt::Commit(value) => {
+                    changed |= rewrite_block(&mut value.body, checked, validators, sources, sink)?;
+                }
+                Stmt::LocalClass(class) => {
+                    changed |= rewrite_class(class, checked, validators, sources, sink)?;
+                }
+                Stmt::MultiAssign(value) => {
+                    for item in &mut value.values {
+                        changed |=
+                            rewrite_expression_blocks(item, checked, validators, sources, sink)?;
+                    }
+                    for target in &value.targets {
+                        if let AssignTarget::Field(field) = target
+                            && let Some(validator) =
+                                matching_validators(checked, validators, field).first()
+                        {
+                            sink.emit(source_error(
+                                sources,
+                                Code::new("E0497"),
+                                format!(
+                                    "decorator `@{}` cannot guard a simultaneous write to `{}`",
+                                    validator.decorator_name, field.name.name
+                                ),
+                                value.span,
+                                "string validation currently supports one stored-field assignment at a time",
+                                Some("split the simultaneous assignment into checked single-field writes"),
+                            ));
+                            return Err(());
+                        }
+                    }
+                }
+                Stmt::Break(_) | Stmt::Continue(_) => {}
+            }
+            output.push(statement);
+        }
+        block.statements = output;
+        let _ = (sources, sink);
+        Ok(changed)
+    }
+
+    fn rewrite_statement(
+        statement: &mut Stmt,
+        checked: &CheckedProgram,
+        validators: &[StagedGeneratedValidator],
+        sources: &SourceMap,
+        sink: &mut DiagnosticSink,
+    ) -> Result<bool, ()> {
+        let span = statement.span();
+        let original = std::mem::replace(
+            statement,
+            Stmt::Block(Block {
+                statements: Vec::new(),
+                span,
+            }),
+        );
+        let mut temporary = Block {
+            statements: vec![original],
+            span,
+        };
+        let changed = rewrite_block(&mut temporary, checked, validators, sources, sink)?;
+        if temporary.statements.len() == 1 {
+            *statement = temporary.statements.remove(0);
+        } else {
+            *statement = Stmt::Block(temporary);
+        }
+        Ok(changed)
+    }
+
+    fn rewrite_class(
+        class: &mut ClassDecl,
+        checked: &CheckedProgram,
+        validators: &[StagedGeneratedValidator],
+        sources: &SourceMap,
+        sink: &mut DiagnosticSink,
+    ) -> Result<bool, ()> {
+        let mut changed = false;
+        for method in &mut class.methods {
+            if let Some(body) = &mut method.body
+                && rewrite_block(body, checked, validators, sources, sink)?
+            {
+                if let Some(validator) = validators
+                    .iter()
+                    .find(|validator| is_string_rule(&validator.rule))
+                {
+                    include_throw_type(
+                        &mut method.throws,
+                        "InvalidArgumentError",
+                        validator.application_span,
+                    );
+                }
+                changed = true;
+            }
+        }
+        for nested in &mut class.nested {
+            changed |= rewrite_class(nested, checked, validators, sources, sink)?;
+        }
+        Ok(changed)
+    }
+
+    let mut top_level = Block {
+        statements: std::mem::take(&mut program.body),
+        span: program.span,
+    };
+    if rewrite_block(&mut top_level, checked, validators, sources, sink).is_err() {
+        return false;
+    }
+    program.body = top_level.statements;
+
+    for function in &mut program.functions {
+        match rewrite_block(&mut function.body, checked, validators, sources, sink) {
+            Ok(true) => {
+                if let Some(validator) = validators
+                    .iter()
+                    .find(|validator| is_string_rule(&validator.rule))
+                {
+                    include_throw_type(
+                        &mut function.throws,
+                        "InvalidArgumentError",
+                        validator.application_span,
+                    );
+                }
+            }
+            Ok(false) => {}
+            Err(()) => return false,
+        }
+    }
+    for class in &mut program.classes {
+        if rewrite_class(class, checked, validators, sources, sink).is_err() {
+            return false;
+        }
+    }
+
+    let mut lambdas_valid = true;
+    let _ = visit_program_lambdas_mut(program, &mut |lambda| {
+        if let LambdaBody::Block(body) = lambda.body.as_mut()
+            && rewrite_block(body, checked, validators, sources, sink).is_err()
+        {
+            lambdas_valid = false;
+        }
+        false
+    });
+    lambdas_valid
 }
 
 fn find_class_with_field(classes: &[ClassDecl], span: Span) -> Option<&ClassDecl> {
@@ -8350,34 +10042,402 @@ fn find_class_with_field_mut(classes: &mut [ClassDecl], span: Span) -> Option<&m
     None
 }
 
-fn parameter_validation_supported(program: &Program, span: Span) -> bool {
-    fn supports(params: &[Param], span: Span, has_body: bool) -> bool {
-        params.iter().any(|parameter| {
-            parameter.span == span
-                && parameter.ty.name == "Int32"
+fn visit_program_lambdas_mut(
+    program: &mut Program,
+    visitor: &mut impl FnMut(&mut LambdaExpr) -> bool,
+) -> bool {
+    fn block(block: &mut Block, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        block
+            .statements
+            .iter_mut()
+            .any(|statement| stmt(statement, visitor))
+    }
+
+    fn assign_target(
+        target: &mut AssignTarget,
+        visitor: &mut impl FnMut(&mut LambdaExpr) -> bool,
+    ) -> bool {
+        match target {
+            AssignTarget::Name(_) => false,
+            AssignTarget::Field(field) => expression(&mut field.object, visitor),
+            AssignTarget::Index(index) => {
+                expression(&mut index.receiver, visitor) || expression(&mut index.index, visitor)
+            }
+        }
+    }
+
+    fn arm_body(body: &mut ArmBody, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        match body {
+            ArmBody::Expr(value) => expression(value, visitor),
+            ArmBody::Block(value) => block(value, visitor),
+        }
+    }
+
+    fn class(value: &mut ClassDecl, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        for field in &mut value.fields {
+            if field
+                .default
+                .as_mut()
+                .is_some_and(|default| expression(default, visitor))
+            {
+                return true;
+            }
+        }
+        for constructor in &mut value.constructors {
+            if constructor.params.iter_mut().any(|parameter| {
+                parameter
+                    .default
+                    .as_mut()
+                    .is_some_and(|default| expression(default, visitor))
+            }) || block(&mut constructor.body, visitor)
+            {
+                return true;
+            }
+        }
+        for method in &mut value.methods {
+            if method.params.iter_mut().any(|parameter| {
+                parameter
+                    .default
+                    .as_mut()
+                    .is_some_and(|default| expression(default, visitor))
+            }) || method
+                .body
+                .as_mut()
+                .is_some_and(|body| block(body, visitor))
+            {
+                return true;
+            }
+        }
+        value.nested.iter_mut().any(|nested| class(nested, visitor))
+    }
+
+    fn stmt(value: &mut Stmt, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        match value {
+            Stmt::Let(value) => value
+                .init
+                .as_mut()
+                .is_some_and(|init| expression(init, visitor)),
+            Stmt::MultiLet(value) => value.inits.iter_mut().any(|init| expression(init, visitor)),
+            Stmt::Assign(value) => {
+                assign_target(&mut value.target, visitor) || expression(&mut value.value, visitor)
+            }
+            Stmt::MultiAssign(value) => {
+                value
+                    .targets
+                    .iter_mut()
+                    .any(|target| assign_target(target, visitor))
+                    || value
+                        .values
+                        .iter_mut()
+                        .any(|item| expression(item, visitor))
+            }
+            Stmt::If(value) => {
+                expression(&mut value.condition, visitor)
+                    || block(&mut value.then_branch, visitor)
+                    || value
+                        .else_branch
+                        .as_mut()
+                        .is_some_and(|alternative| match alternative {
+                            ElseBranch::Block(block_value) => block(block_value, visitor),
+                            ElseBranch::If(branch) => {
+                                expression(&mut branch.condition, visitor)
+                                    || block(&mut branch.then_branch, visitor)
+                            }
+                        })
+            }
+            Stmt::Loop(value) => {
+                value.init.as_mut().is_some_and(|init| stmt(init, visitor))
+                    || value
+                        .condition
+                        .as_mut()
+                        .is_some_and(|condition| expression(condition, visitor))
+                    || value.step.as_mut().is_some_and(|step| stmt(step, visitor))
+                    || block(&mut value.body, visitor)
+            }
+            Stmt::ForIn(value) => {
+                expression(&mut value.iterable, visitor) || block(&mut value.body, visitor)
+            }
+            Stmt::Return(value) => value
+                .value
+                .as_mut()
+                .is_some_and(|item| expression(item, visitor)),
+            Stmt::Expr(value) => expression(&mut value.expr, visitor),
+            Stmt::Block(value) => block(value, visitor),
+            Stmt::Concurrent(value) => block(&mut value.body, visitor),
+            Stmt::Parallel(value) => {
+                value
+                    .options
+                    .iter_mut()
+                    .any(|(_, option)| expression(option, visitor))
+                    || block(&mut value.body, visitor)
+            }
+            Stmt::Throw(value) => value
+                .value
+                .as_mut()
+                .is_some_and(|item| expression(item, visitor)),
+            Stmt::Try(value) => {
+                block(&mut value.body, visitor)
+                    || value
+                        .catches
+                        .iter_mut()
+                        .any(|clause| block(&mut clause.body, visitor))
+                    || value
+                        .finally
+                        .as_mut()
+                        .is_some_and(|finally| block(finally, visitor))
+            }
+            Stmt::Unsafe(value) => block(&mut value.body, visitor),
+            Stmt::Commit(value) => block(&mut value.body, visitor),
+            Stmt::LocalClass(value) => class(value, visitor),
+            Stmt::Break(_) | Stmt::Continue(_) => false,
+        }
+    }
+
+    fn expression(value: &mut Expr, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        match value {
+            Expr::Unary(value) => expression(&mut value.operand, visitor),
+            Expr::Binary(value) => {
+                expression(&mut value.left, visitor) || expression(&mut value.right, visitor)
+            }
+            Expr::Call(value) => {
+                expression(&mut value.callee, visitor)
+                    || value
+                        .args
+                        .iter_mut()
+                        .any(|argument| expression(&mut argument.value, visitor))
+            }
+            Expr::Range(value) => {
+                expression(&mut value.start, visitor)
+                    || expression(&mut value.end, visitor)
+                    || value
+                        .step
+                        .as_mut()
+                        .is_some_and(|step| expression(step, visitor))
+            }
+            Expr::Collection(value) => value.elements.iter_mut().any(|element| match element {
+                CollectionElement::Scalar(item) => expression(item, visitor),
+                CollectionElement::Spread(item) => expression(&mut item.expr, visitor),
+            }),
+            Expr::Object(value) => value.elements.iter_mut().any(|element| match element {
+                ObjectLiteralElement::Field(field) => {
+                    field
+                        .dynamic_key
+                        .as_mut()
+                        .is_some_and(|key| expression(key, visitor))
+                        || expression(&mut field.value, visitor)
+                }
+                ObjectLiteralElement::Spread(item) => expression(&mut item.expr, visitor),
+            }),
+            Expr::If(value) => {
+                expression(&mut value.condition, visitor)
+                    || block(&mut value.then_branch, visitor)
+                    || value
+                        .else_branch
+                        .as_mut()
+                        .is_some_and(|alternative| match alternative {
+                            ElseBranch::Block(block_value) => block(block_value, visitor),
+                            ElseBranch::If(branch) => {
+                                expression(&mut branch.condition, visitor)
+                                    || block(&mut branch.then_branch, visitor)
+                            }
+                        })
+            }
+            Expr::Ternary(value) => {
+                expression(&mut value.condition, visitor)
+                    || expression(&mut value.when_true, visitor)
+                    || expression(&mut value.when_false, visitor)
+            }
+            Expr::Increment(value) => assign_target(&mut value.target, visitor),
+            Expr::Field(value) => expression(&mut value.object, visitor),
+            Expr::Index(value) => {
+                expression(&mut value.receiver, visitor) || expression(&mut value.index, visitor)
+            }
+            Expr::Slice(value) => {
+                expression(&mut value.receiver, visitor)
+                    || value
+                        .start
+                        .as_mut()
+                        .is_some_and(|part| expression(part, visitor))
+                    || value
+                        .end
+                        .as_mut()
+                        .is_some_and(|part| expression(part, visitor))
+                    || value
+                        .step
+                        .as_mut()
+                        .is_some_and(|part| expression(part, visitor))
+            }
+            Expr::Match(value) => {
+                expression(&mut value.scrutinee, visitor)
+                    || value
+                        .acquisitions
+                        .iter_mut()
+                        .any(|item| expression(&mut item.expr, visitor))
+                    || value.arms.iter_mut().any(|arm| {
+                        let pattern_contains_lambda =
+                            if let Pattern::Constant(item) = &mut arm.pattern {
+                                expression(item, visitor)
+                            } else {
+                                false
+                            };
+                        pattern_contains_lambda || arm_body(&mut arm.body, visitor)
+                    })
+                    || value
+                        .body
+                        .as_mut()
+                        .is_some_and(|body| arm_body(body, visitor))
+                    || value
+                        .error
+                        .as_mut()
+                        .is_some_and(|arm| arm_body(&mut arm.body, visitor))
+            }
+            Expr::Lambda(lambda) => {
+                if visitor(lambda) {
+                    return true;
+                }
+                lambda.params.iter_mut().any(|parameter| {
+                    parameter
+                        .default
+                        .as_mut()
+                        .is_some_and(|default| expression(default, visitor))
+                }) || match lambda.body.as_mut() {
+                    LambdaBody::Expr(body) => expression(body, visitor),
+                    LambdaBody::Block(body) => block(body, visitor),
+                }
+            }
+            Expr::Println(value) => value
+                .args
+                .iter_mut()
+                .any(|argument| expression(argument, visitor)),
+            Expr::Cast(value) => expression(&mut value.expr, visitor),
+            Expr::Satisfies(value) => expression(&mut value.expr, visitor),
+            Expr::Interpolated(value) => value.parts.iter_mut().any(|part| match part {
+                InterpolatedPart::Expr(item) => expression(item, visitor),
+                InterpolatedPart::Literal(_) => false,
+            }),
+            Expr::Unsafe(value) => block(&mut value.body, visitor),
+            Expr::Commit(value) => block(&mut value.body, visitor),
+            Expr::Parallel(value) => {
+                value
+                    .options
+                    .iter_mut()
+                    .any(|(_, option)| expression(option, visitor))
+                    || block(&mut value.body, visitor)
+            }
+            Expr::Transfer(value) => expression(&mut value.expr, visitor),
+            Expr::Tuple(value) => value
+                .elements
+                .iter_mut()
+                .any(|item| expression(item, visitor)),
+            Expr::Spawn(value) => match &mut value.body {
+                SpawnBody::Expr(body) => expression(body, visitor),
+                SpawnBody::Block(body) => block(body, visitor),
+            },
+            Expr::Int(_)
+            | Expr::Float(_)
+            | Expr::Duration(_)
+            | Expr::Regex(_)
+            | Expr::Char(_)
+            | Expr::Str(_)
+            | Expr::Bool(_)
+            | Expr::Null(_)
+            | Expr::Path(_)
+            | Expr::This(_)
+            | Expr::Super(_)
+            | Expr::Variant(_) => false,
+        }
+    }
+
+    fn module(program: &mut Program, visitor: &mut impl FnMut(&mut LambdaExpr) -> bool) -> bool {
+        for function in &mut program.functions {
+            if function.params.iter_mut().any(|parameter| {
+                parameter
+                    .default
+                    .as_mut()
+                    .is_some_and(|default| expression(default, visitor))
+            }) || block(&mut function.body, visitor)
+            {
+                return true;
+            }
+        }
+        if program
+            .classes
+            .iter_mut()
+            .any(|class_value| class(class_value, visitor))
+            || program.contracts.iter_mut().any(|contract| {
+                contract.methods.iter_mut().any(|method| {
+                    method.params.iter_mut().any(|parameter| {
+                        parameter
+                            .default
+                            .as_mut()
+                            .is_some_and(|default| expression(default, visitor))
+                    }) || method
+                        .body
+                        .as_mut()
+                        .is_some_and(|body| block(body, visitor))
+                })
+            })
+            || program
+                .body
+                .iter_mut()
+                .any(|statement| stmt(statement, visitor))
+        {
+            return true;
+        }
+        program
+            .modules
+            .iter_mut()
+            .any(|child| module(&mut child.body, visitor))
+    }
+
+    module(program, visitor)
+}
+
+fn parameter_validation_type(program: &mut Program, span: Span) -> Option<String> {
+    fn find(params: &[Param], span: Span, has_body: bool) -> Option<String> {
+        params.iter().find_map(|parameter| {
+            (parameter.span == span
                 && parameter.ty.arguments.is_empty()
+                && !parameter.ty.nullable
+                && parameter.ty.union_with.is_empty()
+                && parameter.ty.intersection_with.is_empty()
                 && !parameter.variadic
-                && has_body
+                && !parameter.optional
+                && has_body)
+                .then(|| parameter.ty.name.clone())
         })
     }
-    fn in_classes(classes: &[ClassDecl], span: Span) -> bool {
-        classes.iter().any(|class| {
-            class
-                .constructors
-                .iter()
-                .any(|constructor| supports(&constructor.params, span, true))
-                || class
-                    .methods
-                    .iter()
-                    .any(|method| supports(&method.params, span, method.body.is_some()))
-                || in_classes(&class.nested, span)
-        })
+    fn in_classes(classes: &[ClassDecl], span: Span) -> Option<String> {
+        for class in classes {
+            for constructor in &class.constructors {
+                if let Some(name) = find(&constructor.params, span, true) {
+                    return Some(name);
+                }
+            }
+            for method in &class.methods {
+                if let Some(name) = find(&method.params, span, method.body.is_some()) {
+                    return Some(name);
+                }
+            }
+            if let Some(name) = in_classes(&class.nested, span) {
+                return Some(name);
+            }
+        }
+        None
     }
     program
         .functions
         .iter()
-        .any(|function| supports(&function.params, span, true))
-        || in_classes(&program.classes, span)
+        .find_map(|function| find(&function.params, span, true))
+        .or_else(|| in_classes(&program.classes, span))
+        .or_else(|| {
+            let mut target_type = None;
+            let _ = visit_program_lambdas_mut(program, &mut |lambda| {
+                target_type = find(&lambda.params, span, true);
+                target_type.is_some()
+            });
+            target_type
+        })
 }
 
 fn include_throw_type(throws: &mut Option<TypeRef>, name: &str, span: Span) {
@@ -8448,13 +10508,46 @@ fn insert_parameter_validation(
             return true;
         }
     }
-    in_classes(
+    if in_classes(
         &mut program.classes,
         span,
         throw_type,
         generated_span,
         &statement,
-    )
+    ) {
+        return true;
+    }
+    visit_program_lambdas_mut(program, &mut |lambda| {
+        if !lambda.params.iter().any(|parameter| parameter.span == span) {
+            return false;
+        }
+        match lambda.body.as_mut() {
+            LambdaBody::Block(body) => body.statements.insert(0, statement.clone()),
+            LambdaBody::Expr(_) => {
+                let body = std::mem::replace(
+                    lambda.body.as_mut(),
+                    LambdaBody::Block(Block {
+                        statements: Vec::new(),
+                        span: lambda.span,
+                    }),
+                );
+                let LambdaBody::Expr(expression) = body else {
+                    unreachable!("the lambda body was matched as an expression")
+                };
+                *lambda.body = LambdaBody::Block(Block {
+                    statements: vec![
+                        statement.clone(),
+                        Stmt::Return(ReturnStmt {
+                            value: Some(expression),
+                            span: generated_span,
+                        }),
+                    ],
+                    span: lambda.span,
+                });
+            }
+        }
+        true
+    })
 }
 
 fn nonempty_field_check(field_name: &str, decorator_name: &str, span: Span) -> Stmt {
@@ -8499,24 +10592,201 @@ fn nonempty_field_check(field_name: &str, decorator_name: &str, span: Span) -> S
     })
 }
 
-fn minimum_parameter_check(
-    parameter_name: &str,
-    minimum: i128,
+fn string_length_field_check(
+    field_name: &str,
+    bound: usize,
+    minimum: bool,
     decorator_name: &str,
     span: Span,
 ) -> Stmt {
-    validation_if(
+    let value_name = format!("__zirk_internal_validator_value_{field_name}");
+    let field_value = Expr::Field(FieldExpr {
+        object: Box::new(Expr::This(ThisExpr { span })),
+        name: Ident::new(field_name, span),
+        safe: false,
+        access: FieldAccess::Dot,
+        span,
+    });
+    let length = Expr::Field(FieldExpr {
+        object: Box::new(Expr::Path(Ident::new(&value_name, span))),
+        name: Ident::new("length", span),
+        safe: false,
+        access: FieldAccess::Dot,
+        span,
+    });
+    let operator = if minimum { BinaryOp::Lt } else { BinaryOp::Gt };
+    let relation = if minimum { "at least" } else { "at most" };
+    let failure = validation_if(
         Expr::Binary(BinaryExpr {
-            op: BinaryOp::Lt,
-            left: Box::new(Expr::Path(Ident::new(parameter_name, span))),
+            op: operator,
+            left: Box::new(length),
             right: Box::new(Expr::Int(IntLit {
-                value: minimum,
+                value: bound as i128,
                 span,
             })),
             op_span: span,
             span,
         }),
-        format!("@{decorator_name} requires `{parameter_name}` to be at least {minimum}"),
+        format!("@{decorator_name} requires `{field_name}` to have {relation} {bound} graphemes"),
+        span,
+    );
+    Stmt::Block(Block {
+        statements: vec![
+            Stmt::Let(LetStmt {
+                mutability: Mutability::Immutable,
+                pattern: Pattern::Binding(Ident::new(&value_name, span)),
+                ty: Some(TypeRef::new("String", span)),
+                init: Some(field_value),
+                span,
+            }),
+            failure,
+        ],
+        span,
+    })
+}
+
+fn numeric_bound_matches_parameter(bound: &NumericBound, type_name: &str) -> bool {
+    match bound {
+        NumericBound::Integer(value) => {
+            let Some(ty) = zirk_sema::Type::from_name(type_name) else {
+                return false;
+            };
+            if ty.nullable {
+                return false;
+            }
+            match ty.base {
+                zirk_sema::Base::Int(width) => {
+                    let (minimum, maximum) = width.literal_range();
+                    (*value >= minimum) && (*value <= maximum)
+                }
+                zirk_sema::Base::Float(width) => {
+                    let magnitude = value.unsigned_abs();
+                    let significant_bits = u128::BITS - magnitude.leading_zeros();
+                    magnitude == 0 || significant_bits <= width.mantissa_bits() + 1
+                }
+                zirk_sema::Base::Decimal => true,
+                _ => false,
+            }
+        }
+        NumericBound::Float { suffix, .. } => {
+            let target_suffix = match type_name {
+                "Float16" => "f16",
+                "Float32" => "f32",
+                "Float64" | "Float" => "f64",
+                "Float128" => "f128",
+                _ => return false,
+            };
+            suffix == target_suffix
+        }
+        NumericBound::Decimal(_) => matches!(type_name, "Decimal" | "Dec"),
+    }
+}
+
+fn numeric_bound_expression(bound: &NumericBound, type_name: &str, span: Span) -> Expr {
+    match bound {
+        NumericBound::Integer(value) => {
+            match zirk_sema::Type::from_name(type_name).map(|ty| ty.base) {
+                Some(zirk_sema::Base::Int(_)) => Expr::Cast(CastExpr {
+                    expr: Box::new(Expr::Int(IntLit {
+                        value: *value,
+                        span,
+                    })),
+                    target: TypeRef::new(type_name, span),
+                    optional: false,
+                    span,
+                }),
+                Some(zirk_sema::Base::Float(width)) => Expr::Float(FloatLit {
+                    text: value.to_string(),
+                    width: Some(
+                        match width {
+                            zirk_sema::FloatWidth::F16 => "f16",
+                            zirk_sema::FloatWidth::F32 => "f32",
+                            zirk_sema::FloatWidth::F64 => "f64",
+                            zirk_sema::FloatWidth::F128 => "f128",
+                        }
+                        .to_owned(),
+                    ),
+                    span,
+                }),
+                Some(zirk_sema::Base::Decimal) => Expr::Cast(CastExpr {
+                    expr: Box::new(Expr::Float(FloatLit {
+                        text: value.to_string(),
+                        width: None,
+                        span,
+                    })),
+                    target: TypeRef::new(type_name, span),
+                    optional: false,
+                    span,
+                }),
+                _ => Expr::Int(IntLit {
+                    value: *value,
+                    span,
+                }),
+            }
+        }
+        NumericBound::Float { text, suffix } => Expr::Float(FloatLit {
+            text: text.clone(),
+            width: Some(suffix.clone()),
+            span,
+        }),
+        NumericBound::Decimal(text) => Expr::Cast(CastExpr {
+            expr: Box::new(Expr::Float(FloatLit {
+                text: text.clone(),
+                width: None,
+                span,
+            })),
+            target: TypeRef::new(type_name, span),
+            optional: false,
+            span,
+        }),
+    }
+}
+
+fn numeric_bound_text(bound: &NumericBound) -> String {
+    match bound {
+        NumericBound::Integer(value) => value.to_string(),
+        NumericBound::Float { text, .. } | NumericBound::Decimal(text) => text.clone(),
+    }
+}
+
+fn minimum_parameter_check(
+    parameter_name: &str,
+    parameter_type: &str,
+    minimum: &NumericBound,
+    decorator_name: &str,
+    span: Span,
+) -> Stmt {
+    let shown = numeric_bound_text(minimum);
+    validation_if(
+        Expr::Binary(BinaryExpr {
+            op: BinaryOp::Lt,
+            left: Box::new(Expr::Path(Ident::new(parameter_name, span))),
+            right: Box::new(numeric_bound_expression(minimum, parameter_type, span)),
+            op_span: span,
+            span,
+        }),
+        format!("@{decorator_name} requires `{parameter_name}` to be at least {shown}"),
+        span,
+    )
+}
+
+fn maximum_parameter_check(
+    parameter_name: &str,
+    parameter_type: &str,
+    maximum: &NumericBound,
+    decorator_name: &str,
+    span: Span,
+) -> Stmt {
+    let shown = numeric_bound_text(maximum);
+    validation_if(
+        Expr::Binary(BinaryExpr {
+            op: BinaryOp::Gt,
+            left: Box::new(Expr::Path(Ident::new(parameter_name, span))),
+            right: Box::new(numeric_bound_expression(maximum, parameter_type, span)),
+            op_span: span,
+            span,
+        }),
+        format!("@{decorator_name} requires `{parameter_name}` to be at most {shown}"),
         span,
     )
 }
@@ -9204,6 +11474,7 @@ fn apply_staged_generated_members(
     program: &mut Program,
     resolved: &CheckedProgram,
     staged: Vec<StagedGeneratedMember>,
+    staged_methods: Vec<StagedGeneratedMethod>,
     staged_contracts: Vec<StagedGeneratedContract>,
     sink: &mut DiagnosticSink,
 ) -> bool {
@@ -9294,6 +11565,95 @@ fn apply_staged_generated_members(
             valid = false;
         } else {
             staged_names.insert(key, index);
+        }
+    }
+    for (index, generated) in staged_methods.iter().enumerate() {
+        let Some(class) = find_class_at_span(program, generated.target_span) else {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` lost class target `{}` before generated methods were staged",
+                    generated.decorator_name, generated.target_name
+                ),
+                generated.application_span,
+                "a staged method must still name its original class declaration",
+                Some("refresh the target snapshot and rerun expansion"),
+            ));
+            valid = false;
+            continue;
+        };
+        let name = &generated.name;
+        let exists = class.fields.iter().any(|field| field.name.name == *name)
+            || class.methods.iter().any(|method| method.name.name == *name)
+            || resolved.classes.iter().any(|resolved_class| {
+                resolved_class.span == class.name.span
+                    && (resolved_class
+                        .fields
+                        .iter()
+                        .any(|field| field.name == *name)
+                        || resolved_class
+                            .methods
+                            .iter()
+                            .any(|method| method.name == *name))
+            })
+            || staged.iter().any(|member| {
+                member.target_span == generated.target_span && member.member.name.name == *name
+            });
+        if exists
+            || staged_methods[..index]
+                .iter()
+                .any(|prior| prior.target_span == generated.target_span && prior.name == *name)
+        {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` generated public method `{name}` that conflicts on class `{}`",
+                    generated.decorator_name, generated.target_name
+                ),
+                generated.intrinsic_span,
+                "generated public names cannot replace or duplicate a user or generated declaration",
+                Some("choose a distinct public method name"),
+            ));
+            valid = false;
+        }
+        let helper = program
+            .functions
+            .iter()
+            .find(|function| function.name.name == generated.helper_name);
+        if helper.is_none() {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` cannot generate method `{name}` because helper function `{}` does not exist",
+                    generated.decorator_name, generated.helper_name
+                ),
+                generated.intrinsic_span,
+                "`MethodDescriptor.function_name` must name one declared top-level function",
+                Some("declare the helper function before compiling the decorated class"),
+            ));
+            valid = false;
+        } else if helper.is_some_and(|helper| {
+            !helper.decorators.is_empty()
+                || helper
+                    .params
+                    .iter()
+                    .any(|parameter| !parameter.decorators.is_empty())
+        }) {
+            sink.emit(source_error(
+                sources,
+                Code::new("E0497"),
+                format!(
+                    "decorator `@{}` cannot copy decorated helper `{}` into method `{name}`",
+                    generated.decorator_name, generated.helper_name
+                ),
+                generated.intrinsic_span,
+                "copying a helper body must not bypass wrapper or parameter decorator semantics",
+                Some("use an undecorated top-level helper for the generated method body"),
+            ));
+            valid = false;
         }
     }
     let mut staged_contract_names: HashMap<_, usize> = HashMap::new();
@@ -9390,7 +11750,50 @@ fn apply_staged_generated_members(
         };
         class.fields.push(generated.member);
     }
+    let mut methods = Vec::with_capacity(staged_methods.len());
+    for generated in &staged_methods {
+        let Some(helper) = program
+            .functions
+            .iter()
+            .find(|function| function.name.name == generated.helper_name)
+        else {
+            return false;
+        };
+        methods.push(generated_method_from_helper(generated, helper));
+    }
+    for (generated, method) in staged_methods.into_iter().zip(methods) {
+        let Some(class) = find_class_at_span_mut(program, generated.target_span) else {
+            return false;
+        };
+        class.methods.push(method);
+    }
     true
+}
+
+fn generated_method_from_helper(generated: &StagedGeneratedMethod, helper: &FnDecl) -> MethodDecl {
+    MethodDecl {
+        name: Ident::new(&generated.name, generated.intrinsic_span),
+        decorators: Vec::new(),
+        type_params: helper.type_params.clone(),
+        is_override: false,
+        is_final: false,
+        is_static: false,
+        params: helper
+            .params
+            .iter()
+            .cloned()
+            .map(|mut parameter| {
+                parameter.decorators.clear();
+                parameter
+            })
+            .collect(),
+        return_type: helper.return_type.clone(),
+        throws: helper.throws.clone(),
+        body: Some(helper.body.clone()),
+        visibility: generated.visibility,
+        is_abstract: false,
+        span: generated.intrinsic_span,
+    }
 }
 
 #[allow(clippy::too_many_arguments)] // Expansion state is shared across bounded transactional rounds.
@@ -9547,6 +11950,7 @@ fn compile_time_execution_diagnostic(
     execution: CompileTimeExecution,
     reports: &mut Vec<TargetReport>,
     staged_members: &mut Vec<StagedGeneratedMember>,
+    staged_methods: &mut Vec<StagedGeneratedMethod>,
     staged_contracts: &mut Vec<StagedGeneratedContract>,
     staged_registry_entries: &mut Vec<StagedRegistryEntry>,
     staged_framework_metadata: &mut Vec<TargetMetadataEmission>,
@@ -9569,6 +11973,23 @@ fn compile_time_execution_diagnostic(
         if intrinsic.operation.starts_with("builder.")
             || intrinsic.operation.starts_with("wrapper.")
         {
+            if intrinsic.operation == "builder.add_method" {
+                match decode_generated_method(
+                    sources,
+                    decorator_name,
+                    target_name,
+                    target_kind,
+                    target_span,
+                    application_span,
+                    &intrinsic,
+                ) {
+                    Ok(method) => {
+                        staged_methods.push(method);
+                        continue;
+                    }
+                    Err(diagnostic) => return Some(diagnostic),
+                }
+            }
             if intrinsic.operation == "builder.add_member" {
                 match decode_generated_member(
                     sources,
@@ -9675,7 +12096,11 @@ fn compile_time_execution_diagnostic(
             }
             if matches!(
                 intrinsic.operation.as_str(),
-                "builder.require_nonempty" | "builder.require_at_least"
+                "builder.require_nonempty"
+                    | "builder.require_min_length"
+                    | "builder.require_max_length"
+                    | "builder.require_at_least"
+                    | "builder.require_at_most"
             ) {
                 match decode_generated_validator(
                     sources,
@@ -11317,6 +13742,265 @@ mod tests {
     }
 
     #[test]
+    fn rejected_later_wrapper_application_discards_the_entire_group() {
+        let source = r#"
+            repeatable fn dec Capture(value: String) {
+                function(target) {
+                    match target.transform {
+                        Wrap(wrapper, applications) => {
+                            match target.wrap {
+                                Before() => {}
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn dynamic_value(): String { return "runtime"; }
+            @Capture("valid first layer")
+            @Capture(dynamic_value())
+            fn target(): Void {}
+        "#;
+        let (mut sources, program, mut sink) = parsed(source);
+
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("E0497"), "{rendered}");
+        assert!(
+            rendered.contains("runtime wrappers receive detached constants only"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("@Capture(dynamic_value())"), "{rendered}");
+    }
+
+    #[test]
+    fn wrapper_arguments_reject_closures_and_callable_handles() {
+        let decorator = r#"
+            repeatable fn dec Capture(value: Fn(Int32) => Int32) {
+                function(target) {
+                    match target.transform {
+                        Wrap(wrapper, applications) => {
+                            match target.wrap {
+                                Before() => {}
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        "#;
+        let cases = [
+            (
+                "closure",
+                r#"@Capture((number: Int32): Int32 => number + 1) fn target(): Void {}"#,
+            ),
+            (
+                "callable handle",
+                "fn identity(number: Int32): Int32 { return number; }\n@Capture(identity) fn target(): Void {}",
+            ),
+        ];
+
+        for (label, application) in cases {
+            let source = format!("{decorator}\n{application}");
+            let (mut sources, program, mut sink) = parsed(&source);
+            assert!(
+                expand(&mut sources, &program, &mut sink).is_none(),
+                "{label} must not be captured by a runtime wrapper"
+            );
+            let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+            assert!(rendered.contains("E0497"), "{label}: {rendered}");
+            assert!(
+                rendered.contains("runtime wrappers receive detached constants only"),
+                "{label}: {rendered}"
+            );
+        }
+    }
+
+    #[test]
+    fn wrapper_aggregate_limits_reject_depth_elements_and_bytes_deterministically() {
+        use zirk_sema::{CanonicalConst, ConstValue};
+
+        fn object(child: CanonicalConst) -> CanonicalConst {
+            CanonicalConst {
+                type_identity: "Object<{next: Object}>".into(),
+                value: ConstValue::Aggregate {
+                    type_identity: "Object<{next: Object}>".into(),
+                    fields: vec![("next".into(), child)],
+                },
+            }
+        }
+        let leaf = CanonicalConst {
+            type_identity: "String".into(),
+            value: ConstValue::String("x".into()),
+        };
+        let too_deep =
+            (0..MAX_WRAPPER_AGGREGATE_DEPTH + 1).fold(leaf.clone(), |value, _| object(value));
+        assert_eq!(
+            validate_wrapper_aggregate(&too_deep),
+            Err("aggregate wrapper arguments exceed the nesting limit of 16")
+        );
+
+        let children = (0..MAX_WRAPPER_AGGREGATE_ELEMENTS + 1)
+            .map(|_| leaf.clone())
+            .collect::<Vec<_>>();
+        let too_many = CanonicalConst {
+            type_identity: "Tuple<String>".into(),
+            value: ConstValue::Tuple {
+                tuple_identity: "Tuple<String>".into(),
+                elements: children,
+            },
+        };
+        assert_eq!(
+            validate_wrapper_aggregate(&too_many),
+            Err("aggregate wrapper arguments exceed the element limit of 4096")
+        );
+
+        let too_many_map_entries = CanonicalConst {
+            type_identity: "Map<String, String>".into(),
+            value: ConstValue::Map {
+                key_type: "String".into(),
+                value_type: "String".into(),
+                entries: (0..=MAX_WRAPPER_AGGREGATE_ELEMENTS / 2)
+                    .map(|index| {
+                        (
+                            CanonicalConst {
+                                type_identity: "String".into(),
+                                value: ConstValue::String(format!("{index:05}")),
+                            },
+                            leaf.clone(),
+                        )
+                    })
+                    .collect(),
+            },
+        };
+        assert_eq!(
+            validate_wrapper_aggregate(&too_many_map_entries),
+            Err("aggregate wrapper arguments exceed the element limit of 4096")
+        );
+
+        let too_large = CanonicalConst {
+            type_identity: "String".into(),
+            value: ConstValue::String("x".repeat(MAX_WRAPPER_AGGREGATE_BYTES as usize)),
+        };
+        assert_eq!(
+            validate_wrapper_aggregate(&too_large),
+            Err("aggregate wrapper arguments exceed the 262144-byte canonical encoding limit")
+        );
+    }
+
+    #[test]
+    fn oversized_wrapper_aggregate_reports_the_originating_application() {
+        let entries = std::iter::repeat_n("1", MAX_WRAPPER_AGGREGATE_ELEMENTS + 1)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let source = format!(
+            "repeatable fn dec Capture(values: List<Int32>) {{\
+                function(target) {{ match target.transform {{\
+                    Wrap(wrapper, applications) => {{ match target.wrap {{\
+                        Before() => {{}} _ => {{}}\
+                    }} }} _ => {{}}\
+                }} }} }}\n\
+             @Capture([{entries}]) fn target(): Void {{}}\n"
+        );
+        let (mut sources, program, mut sink) = parsed(&source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("E0497"), "{rendered}");
+        assert!(
+            rendered.contains("aggregate wrapper arguments exceed the element limit of 4096"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("@Capture(["), "{rendered}");
+    }
+
+    #[test]
+    fn exhausted_wrapper_constant_fuel_reports_the_originating_application() {
+        let entries = std::iter::repeat_n(
+            "1",
+            zirk_sema::type_budget::BudgetKind::ConstantFuel.limit() as usize,
+        )
+        .collect::<Vec<_>>()
+        .join(",");
+        let source = format!(
+            "repeatable fn dec Capture(values: List<Int32>) {{\
+                function(target) {{ match target.transform {{\
+                    Wrap(wrapper, applications) => {{ match target.wrap {{\
+                        Before() => {{}} _ => {{}}\
+                    }} }} _ => {{}}\
+                }} }} }}\n\
+             @Capture([{entries}]) fn target(): Void {{}}\n"
+        );
+        let (mut sources, program, mut sink) = parsed(&source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("E0497"), "{rendered}");
+        assert!(
+            rendered.contains("pure compile-time aggregate evaluation exceeds its deterministic fuel or value-size limit"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("@Capture(["), "{rendered}");
+    }
+
+    #[test]
+    fn excessive_wrapper_aggregate_depth_reports_the_originating_application() {
+        let depth = MAX_WRAPPER_AGGREGATE_DEPTH + 1;
+        let mut source = String::from("type Level0 = { value: String };\n");
+        for level in 1..=depth {
+            source.push_str(&format!(
+                "type Level{level} = {{ next: Level{} }};\n",
+                level - 1
+            ));
+        }
+        let mut value = "{ value: \"leaf\" }".to_owned();
+        for _ in 1..=depth {
+            value = format!("{{ next: {value} }}");
+        }
+        source.push_str(&format!(
+            "const fn deep_value(): Level{depth} {{ return {value}; }}\n"
+        ));
+        source.push_str("repeatable fn dec Capture(value: Level17) { function(target) { match target.transform { Wrap(wrapper, applications) => { match target.wrap { Before() => {} _ => {} } } _ => {} } } }\n");
+        source.push_str("@Capture(deep_value()) fn target(): Void {}\n");
+
+        let (mut sources, program, mut sink) = parsed(&source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("E0497"), "{rendered}");
+        assert!(
+            rendered.contains("aggregate wrapper arguments exceed the nesting limit of 16"),
+            "{rendered}"
+        );
+        assert!(rendered.contains("@Capture(deep_value())"), "{rendered}");
+    }
+
+    #[test]
+    fn oversized_wrapper_string_reports_the_originating_application() {
+        let value = "x".repeat(MAX_WRAPPER_AGGREGATE_BYTES as usize);
+        let source = format!(
+            "repeatable fn dec Capture(value: String) {{\
+                function(target) {{ match target.transform {{\
+                    Wrap(wrapper, applications) => {{ match target.wrap {{\
+                        Before() => {{}} _ => {{}}\
+                    }} }} _ => {{}}\
+                }} }} }}\n\
+             @Capture(\"{value}\") fn target(): Void {{}}\n"
+        );
+        let (mut sources, program, mut sink) = parsed(&source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+        assert!(rendered.contains("E0497"), "{rendered}");
+        assert!(
+            rendered.contains(
+                "aggregate wrapper arguments exceed the 262144-byte canonical encoding limit"
+            ),
+            "{rendered}"
+        );
+        assert!(rendered.contains("@Capture(\""), "{rendered}");
+    }
+
+    #[test]
     fn empty_target_decorators_resolve_then_erase_before_runtime_checking() {
         let (mut sources, program, mut sink) =
             parsed("@Noop fn main(): Void {}\nfn dec Noop() { function(target) {} }");
@@ -11610,6 +14294,54 @@ mod tests {
     }
 
     #[test]
+    fn persistent_cache_reuses_unchanged_aggregate_and_invalidates_only_its_target() {
+        let base = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
+            fn dec Generated(type_name: String) { class(target) { match target.transform {\n\
+                Augment(builder) => { builder.add_member(MemberDescriptor(\"id\", type_name, \"public\", \"immutable\", false)); }\n\
+                _ => {}\n\
+            } } }\n\
+            @Generated(\"Int32\") class First {}\n\
+            @Generated(\"String\") class Stable {}";
+        let changed = base.replace("@Generated(\"Int32\")", "@Generated(\"Float\")");
+        let unique = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .expect("system clock is after the Unix epoch")
+            .as_nanos();
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-decorator-cache-target-isolation-{unique}"));
+
+        let (mut sources, program, mut sink) = parsed(base);
+        let cold = expand_with_project_cache(
+            &mut sources,
+            &program,
+            &[],
+            &cache_directory,
+            "/test/project",
+            &mut sink,
+        )
+        .expect("cold expansion succeeds");
+        assert!(cold.cache_stats.executions > 0);
+
+        let (mut sources, program, mut sink) = parsed(&changed);
+        let warm = expand_with_project_cache(
+            &mut sources,
+            &program,
+            &[],
+            &cache_directory,
+            "/test/project",
+            &mut sink,
+        )
+        .expect("changed aggregate expansion succeeds");
+        assert!(warm.cache_stats.hits > 0, "unchanged target should be warm");
+        assert!(
+            warm.cache_stats.invalidated_entries > 0,
+            "changed aggregate must invalidate its target entry"
+        );
+        assert!(warm.cache_stats.executions > 0, "changed target recomputes");
+        let _ = std::fs::remove_dir_all(cache_directory);
+    }
+
+    #[test]
     fn corrupt_cache_recomputes_to_the_same_expansion_as_a_cold_build() {
         let source = "class MemberDescriptor { construct(public name: String, public type_name: String, public visibility: String, public mutability: String, public is_static: Boolean) {} }\n\
             fn dec Mark() { class(target) { match target.transform { Augment(builder) => { builder.add_member(MemberDescriptor(\"id\", \"Int32\", \"public\", \"immutable\", false)); } _ => {} } } }\n\
@@ -11753,7 +14485,7 @@ mod tests {
             span: Span::empty(2),
         };
         assert_eq!(
-            budget.stage_generated_output(&[event]),
+            budget.stage_generated_output(&[event], None),
             Err(ExpansionLimitFailure::GeneratedNodes { limit: 1 })
         );
         assert_eq!(budget.generated_nodes, 0);
@@ -11776,7 +14508,7 @@ mod tests {
             span: Span::empty(4),
         };
         assert_eq!(
-            budget.stage_generated_output(&[event]),
+            budget.stage_generated_output(&[event], None),
             Err(ExpansionLimitFailure::GeneratedNodes { limit: 1 })
         );
         assert_eq!(budget.generated_nodes, 0);
@@ -11794,11 +14526,48 @@ mod tests {
             span: Span::empty(4),
         };
         assert_eq!(
-            byte_budget.stage_generated_output(&[event]),
+            byte_budget.stage_generated_output(&[event], None),
             Err(ExpansionLimitFailure::GeneratedBytes { limit: 1 })
         );
         assert_eq!(byte_budget.generated_nodes, 0);
         assert_eq!(byte_budget.generated_bytes, 0);
+    }
+
+    #[test]
+    fn generated_method_budget_includes_the_copied_helper_signature_and_body() {
+        let (_sources, program, _sink) = parsed("fn helper<T>(value: T): T { return value; }");
+        let mut budget = ExpansionBudget::new(ExpansionLimits {
+            rounds: 3,
+            nodes_per_expansion: 16,
+            bytes_per_expansion: 4096,
+            nodes_per_compilation: 64,
+            bytes_per_compilation: 8192,
+        });
+        let event = CompileTimeIntrinsicEvent {
+            operation: "builder.add_method".into(),
+            arguments: vec![CompileTimeInput::TypedRecord {
+                identity: zirk_interpreter::CompileTimeRecordIdentity::Object(1),
+                type_name: "MethodDescriptor".into(),
+                field_types: vec![
+                    ("name".into(), "String".into()),
+                    ("function_name".into(), "String".into()),
+                ],
+                fields: vec![
+                    ("name".into(), CompileTimeInput::String("identity".into())),
+                    (
+                        "function_name".into(),
+                        CompileTimeInput::String("helper".into()),
+                    ),
+                ],
+            }],
+            span: Span::empty(1),
+        };
+        assert_eq!(
+            budget.stage_generated_output(&[event], Some(&program)),
+            Err(ExpansionLimitFailure::GeneratedNodes { limit: 16 })
+        );
+        assert_eq!(budget.generated_nodes, 0);
+        assert_eq!(budget.generated_bytes, 0);
     }
 
     #[test]
@@ -13424,6 +16193,47 @@ mod tests {
     }
 
     #[test]
+    fn registry_aggregation_keeps_source_order_in_the_generated_list() {
+        let source = "class Item { construct(public name: String) {} }\n\
+             fn dec AddFirst() { class(target) { match target.transform {\n\
+                 Augment(builder) => { builder.add_registry_entry(\"items\", Item(\"first\")); }\n\
+                 _ => {} } } }\n\
+             fn dec AddSecond() { class(target) { match target.transform {\n\
+                 Augment(builder) => { builder.add_registry_entry(\"items\", Item(\"second\")); }\n\
+                 _ => {} } } }\n\
+             @AddFirst @AddSecond class Catalog {}";
+        let (mut sources, program, mut sink) = parsed(source);
+        let result = expand(&mut sources, &program, &mut sink)
+            .unwrap_or_else(|| panic!("{}", sink.render(zirk_diagnostics::RenderStyle::Human)));
+        let catalog = result
+            .program
+            .classes
+            .iter()
+            .find(|class| class.name.name == "Catalog")
+            .expect("decorated catalog");
+        let Some(Expr::Collection(list)) = catalog
+            .fields
+            .iter()
+            .find(|field| field.name.name == "items")
+            .and_then(|field| field.default.as_ref())
+        else {
+            panic!("registry is emitted as an ordinary list literal");
+        };
+        let values = list
+            .elements
+            .iter()
+            .map(|element| match element {
+                CollectionElement::Scalar(Expr::Call(call)) => match &call.args[0].value {
+                    Expr::Str(value) => value.value.as_str(),
+                    _ => panic!("registry entry carries a string field"),
+                },
+                _ => panic!("registry entry is a constructed typed record"),
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(values, ["first", "second"]);
+    }
+
+    #[test]
     fn function_wrappers_materialize_before_after_and_one_shot_result_transform() {
         let source = "fn observe(value: String): Void {}\n\
              @Trace fn greet(name: String): String { return \"hello \" + name; }\n\
@@ -13548,6 +16358,64 @@ mod tests {
             })
             .collect::<Vec<_>>();
         assert_eq!(conflicts.len(), 2, "both generation sites get diagnostics");
+        assert!(
+            conflicts
+                .iter()
+                .all(|diagnostic| diagnostic.location.is_some())
+        );
+    }
+
+    #[test]
+    fn repeatable_class_builder_group_commits_all_or_nothing() {
+        let source = r#"
+            class MemberDescriptor {
+                construct(
+                    public name: String,
+                    public type_name: String,
+                    public visibility: String,
+                    public mutability: String,
+                    public is_static: Boolean,
+                ) {}
+            }
+            repeatable fn dec Build(name: String) {
+                class(target) {
+                    match target.transform {
+                        Augment(builder, applications) => {
+                            for application in applications {
+                                builder.add_member(MemberDescriptor(
+                                    application.arguments.name,
+                                    "String",
+                                    "public",
+                                    "immutable",
+                                    false,
+                                ));
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            @Build("generated")
+            @Build("generated")
+            class Widget {}
+        "#;
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        let conflicts = sink
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| {
+                diagnostic.code == Code::new("E0497")
+                    && diagnostic
+                        .message
+                        .contains("generated public member `generated`")
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            conflicts.len(),
+            1,
+            "the shared group builder site is rejected once"
+        );
         assert!(
             conflicts
                 .iter()
@@ -13810,6 +16678,57 @@ fn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; }
     }
 
     #[test]
+    fn later_expansion_round_failure_discards_earlier_generated_members() {
+        let source = r#"
+            class MemberDescriptor {
+                construct(
+                    public name: String,
+                    public type_name: String,
+                    public visibility: String,
+                    public mutability: String,
+                    public is_static: Boolean,
+                ) {}
+            }
+            fn dec First() {
+                class(target) {
+                    match target.transform {
+                        Augment(builder) => {
+                            builder.add_member(MemberDescriptor(
+                                "early", "String", "public", "immutable", false,
+                            ));
+                            builder.apply_to_target("Second");
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            fn dec Second() {
+                class(target) {
+                    match target.transform {
+                        Augment(builder) => {
+                            builder.add_member(MemberDescriptor(
+                                "late", "MissingType", "public", "immutable", false,
+                            ));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            @First
+            class Widget {}
+        "#;
+        let (mut sources, program, mut sink) = parsed(source);
+        assert!(expand(&mut sources, &program, &mut sink).is_none());
+        assert!(
+            sink.diagnostics().iter().any(|diagnostic| {
+                diagnostic.code == Code::new("E0402") && diagnostic.message.contains("MissingType")
+            }),
+            "{}",
+            sink.render(zirk_diagnostics::RenderStyle::Human)
+        );
+    }
+
+    #[test]
     fn generated_application_round_limit_points_to_the_pending_target_and_trace() {
         let source = "fn dec First() { class(target) { match target.transform { Augment(builder) => { builder.apply_to_target(\"Second\"); } _ => {} } } }\n\
              fn dec Second() { class(target) { match target.transform { Augment(builder) => { builder.apply_to_target(\"Third\"); } _ => {} } } }\n\
@@ -14043,7 +16962,7 @@ fn main(): Void { inmut user: User = User(); inmut id: Int32 = user.id; }
                 .diagnostics()
                 .iter()
                 .find(|diagnostic| diagnostic.code == Code::new("E0497"))
-                .expect("unsupported metadata access fails closed");
+                .unwrap_or_else(|| panic!("unsupported metadata access fails closed: {body}"));
             assert!(diagnostic.location.is_some());
         }
     }

@@ -1,0 +1,16 @@
+class ContractDescriptor {
+    construct(public name: String) {}
+}
+
+fn dec MissingContract() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => { builder.add_contract(ContractDescriptor("Missing")); }
+            _ => {}
+        }
+    }
+}
+
+@MissingContract class Widget {}
+fn main(): Void {}
+main();

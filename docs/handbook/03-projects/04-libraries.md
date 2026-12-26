@@ -26,10 +26,13 @@ capability requirements. It cannot declare application globals or grant
 consent. Transitive requirements retain their requester identity and dependency
 path in the consuming application's requirement tree.
 
-Local deterministic `.zpkg` v1 artifacts can be created, verified, and used as
-`path:` dependencies. Remote registry/Git acquisition, signing, and publication
-remain separate package-manager delivery limits; see the
-[package status catalog](../../init/ZIRK_FEATURE_STATUS.md).
+Local deterministic `.zpkg` v1 artifacts can be created and verified. Signed
+immutable artifacts can be published to and consumed from configured local
+directory or Git registries, while `path:` dependencies remain available for
+local artifacts. Registry trust and key identity are pinned in the lockfile.
+HTTPS publication and yank/unyank client behavior have deterministic loopback
+TLS fixture coverage. Interoperability with an independently hosted registry
+remains unverified; see the [package status catalog](../../init/ZIRK_FEATURE_STATUS.md).
 
 ---
 

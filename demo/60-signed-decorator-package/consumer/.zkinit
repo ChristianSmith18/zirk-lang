@@ -1,0 +1,15 @@
+project {
+    name: "decorated-consumer";
+    version: "0.1.0";
+    type: application;
+    entry: "src/main.zrk";
+}
+
+source "src";
+
+dependencies {
+    acme.decorated: {
+        from: "registry:demo";
+        version: "^1.0";
+    }
+}

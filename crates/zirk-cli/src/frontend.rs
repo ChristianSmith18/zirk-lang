@@ -60,14 +60,27 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
         return None;
     }
     let globals = project_global_specs(loaded.project.as_ref());
-    let (program, checked, decorator_origins, framework_metadata) = check_and_expand_decorators(
+    let expansion = check_and_expand_decorators(
         &mut loaded.sources,
         &program,
         &globals,
         loaded.project.as_ref(),
         None,
         sink,
-    )?;
+    );
+    if let Err(error) =
+        crate::zpkg::attach_imported_decorator_origins(&loaded.module_roots, &loaded.sources, sink)
+    {
+        sink.emit(
+            zirk_diagnostics::Diagnostic::error(
+                crate::codes::PACKAGE_RESOLUTION,
+                "could not restore imported decorator provenance",
+            )
+            .with_cause(error.0)
+            .with_help("reinstall the package artifact with `zirk install`"),
+        );
+    }
+    let (program, checked, decorator_origins, framework_metadata) = expansion?;
     if sink.has_errors() {
         return None;
     }
@@ -293,19 +306,18 @@ pub fn run_frontend_ide_with_overlay_cancellable(
         return None;
     }
     let globals = project_global_specs(loaded.project.as_ref());
-    let (program, checked, decorator_origins, framework_metadata) = match &cancellation {
+    let analysis = match &cancellation {
         _ if !program.decorator_syntax_spans.is_empty()
             || !program.decorator_declarations.is_empty() =>
         {
-            let (expanded, checked, origins, metadata) = check_and_expand_decorators(
+            check_and_expand_decorators(
                 &mut loaded.sources,
                 &program,
                 &globals,
                 loaded.project.as_ref(),
                 cancellation.clone(),
                 sink,
-            )?;
-            (expanded, checked, origins, metadata)
+            )
         }
         Some(token) => {
             let checked = zirk_sema::check_with_globals_cancellable(
@@ -319,15 +331,28 @@ pub fn run_frontend_ide_with_overlay_cancellable(
                 .expanded_program
                 .clone()
                 .unwrap_or_else(|| program.clone());
-            (expanded, checked, Vec::new(), Vec::new())
+            Some((expanded, checked, Vec::new(), Vec::new()))
         }
-        None => (
+        None => Some((
             program.clone(),
             zirk_sema::check_with_globals(&mut loaded.sources, &program, &globals, sink),
             Vec::new(),
             Vec::new(),
-        ),
+        )),
     };
+    if let Err(error) =
+        crate::zpkg::attach_imported_decorator_origins(&loaded.module_roots, &loaded.sources, sink)
+    {
+        sink.emit(
+            zirk_diagnostics::Diagnostic::error(
+                crate::codes::PACKAGE_RESOLUTION,
+                "could not restore imported decorator provenance",
+            )
+            .with_cause(error.0)
+            .with_help("reinstall the package artifact with `zirk install`"),
+        );
+    }
+    let (program, checked, decorator_origins, framework_metadata) = analysis?;
     if cancellation
         .as_ref()
         .is_some_and(|token| token.load(Ordering::Relaxed))
@@ -943,12 +968,17 @@ fn check_generated_component_templates(
                 project.manifest.name,
                 normalize_component_path(template_relative).ok()?
             );
+            let (start_line, start_column) = sources
+                .file(template_source)
+                .line_column(u32::try_from(mapping.template_start).ok()?);
             template_maps.push(crate::zpkg::PortableComponentTemplateMap {
                 component_reference: record.target.id.clone(),
                 template: crate::zpkg::PortableSourceRange {
                     file: template_file,
                     start: u32::try_from(mapping.template_start).ok()?,
                     end: u32::try_from(mapping.template_end).ok()?,
+                    start_line,
+                    start_column,
                 },
                 generated_file: normalize_component_path(&generated_relative).ok()?,
                 generated_line: base_line + mapping.generated_line.saturating_sub(1),

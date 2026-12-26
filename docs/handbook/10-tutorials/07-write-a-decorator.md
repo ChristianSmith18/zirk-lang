@@ -6,14 +6,18 @@ validated builders. Their applications and compile-time values are erased
 after expansion.
 
 > **Current implementation:** all five targets can be inspected. The compiler
-> supports additive class fields/contracts/descriptors and registries,
-> `String` non-empty and `Int32` minimum validation, function and concrete
-> method `Before`/`After`/supported `Around`/typed `Catch` wrappers, bounded
+> supports typed initialized members, checked-helper methods, contracts,
+> descriptors, ordered registries, string length validation, and numeric
+> bounds across built-in integer, binary-float, and Decimal families, and
+> function and concrete method `Before`/`After`/supported `Around`/typed `Catch` wrappers, bounded
 > generated-application rounds, and a project-scoped expansion cache. Generic
 > and variadic `Around` and per-application repeatable runtime wrappers are
-> implemented with native/interpreter parity. The local `.zpkg` v1 flow
-> packages and verifies typed API, portable IR, and provenance before locked
-> imports. Remote registries and signed publication remain unavailable. See
+> implemented with native/interpreter parity. The `.zpkg` v1 flow packages and
+> verifies typed API, portable IR, and provenance before locked imports.
+> Signed publication and yank/unyank client behavior are tested with local/Git
+> registries and loopback HTTPS fixtures. Browser imports support verified
+> in-memory graphs and selected generic calls. Independently hosted HTTPS
+> interoperability remains unverified. See
 > the [feature status](../../init/ZIRK_FEATURE_STATUS.md) and [normative
 > semantics](../06-metaprogramming/01-decorators.md).
 

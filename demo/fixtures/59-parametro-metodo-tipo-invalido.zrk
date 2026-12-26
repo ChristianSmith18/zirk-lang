@@ -1,0 +1,20 @@
+fn dec Minimum(minimum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_at_least(minimum);
+            }
+            _ => {}
+        }
+    }
+}
+
+class Counter {
+    checked(@Minimum(3) value: String): String {
+        return value;
+    }
+}
+
+fn main(): Void {}
+
+main();

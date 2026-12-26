@@ -65,6 +65,14 @@ const manifest = {
     supported: verdicts("supported"),
     excluded: verdicts("excluded"),
   },
+  packageInputs: {
+    schemaVersion: 1,
+    mode: "caller-supplied-in-memory",
+    verification: ["artifact-digest", "ed25519-signature", "lock-binding", "typed-api-fingerprint", "portable-ir-integrity", "decorator-provenance"],
+    limits: { packages: 32, artifactBytes: 33554432, graphBytes: 67108864 },
+    capabilities: ["check-typed-api", "generated-declarations", "verified-provenance", "generic-free-function-specialization", "generic-class-method-specialization", "transitive-generic-package-calls"],
+    exclusions: ["network-resolution", "filesystem", "persistent-storage", "non-generic-portable-ir-execution-linking", "generic-constructors", "generic-contract-methods", "transitive-non-generic-package-ir-linking"],
+  },
   trace: {
     kinds: ["alloc", "fieldWrite", "call", "return", "throw", "output"],
     limits: { events: 16384, bytes: 1048576, valueBytes: 256 },

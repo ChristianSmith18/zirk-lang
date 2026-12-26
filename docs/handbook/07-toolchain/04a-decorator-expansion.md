@@ -6,18 +6,26 @@ not runtime reflection and not unvalidated textual macros.
 
 > **Implementation status:** the compiler resolves applications, executes
 > bounded pure decorators, inspects all five targets, erases compile-time
-> syntax, and currently materializes class fields, compatible class contracts,
-> and named static descriptors. Function/concrete-method `Before`, `After`,
+> syntax, and materializes the closed typed builder catalog: initialized class
+> members, checked-helper methods, compatible contracts, immutable descriptors,
+> and ordered typed registries. Function/concrete-method `Before`, `After`,
 > `Around`, and typed `Catch` composition for declared `throws` types,
 > including one-shot result replacement, is implemented. Typed static registry
-> aggregation, String attribute validation, Int32 parameter minimums,
+> aggregation, String non-empty/minimum/maximum length validation, numeric
+> parameter bounds across built-in integer, binary-float, and Decimal families,
 > bounded generated-application rounds, project cache reuse, and CLI/LSP/browser
 > diagnostic origins are implemented. Native/browser output, diagnostics, and
 > generated public-symbol parity is tested for all five targets and supported
 > wrappers. Generic/variadic `Around` and per-application repeatable runtime
 > layers are implemented. Local `.zpkg` v1 creation, verification, and locked
-> artifact import preserve typed API and structured provenance; remote package
-> acquisition and signing remain unimplemented.
+> artifact import preserve typed API and structured provenance. The package
+> manager separately supports signed immutable artifacts from local-directory
+> and Git registries, verifies trust and raw artifact bytes before `.zpkg`
+> decoding, and carries imported origins into diagnostics. Browser package inputs verify caller-supplied signed graphs and support
+> generated declarations plus selected generic free-function/method execution.
+> HTTPS registry publication and yank/unyank client behavior are covered by
+> local TLS fixtures; independently hosted interoperability remains unverified. Registry transport and signing happen outside pure compile-time
+> decorator execution.
 > This chapter also describes the full required compiler behavior. The
 > language-facing API is owned by the [Metaprogramming](../06-metaprogramming/README.md)
 > unit and [Decorator Semantics](../../DECORATOR_SEMANTICS.md).
@@ -132,7 +140,9 @@ Generated diagnostics keep the location in decorator or generated source and
 attach related locations for the source application and each generated round.
 CLI and LSP preserve the chain; the browser diagnostic contract returns related
 source ranges. Portable IR and native debug locations retain generated source
-spans. Package artifact origin tables remain incomplete.
+spans. Source-free package consumers map tested generated-API diagnostics back
+to decorator origins; broader malformed-package and diagnostic combinations
+remain subject to the evidence in the support matrix.
 
 ## Erasure and runtime descriptors
 

@@ -1,0 +1,17 @@
+fn dec Range(minimum: Int32, maximum: Int32) {
+    parameter(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.require_at_least(minimum);
+                builder.require_at_most(maximum);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn invalid(@Range(2, 5) value: String): String {
+    return value;
+}
+
+fn main(): Void {}

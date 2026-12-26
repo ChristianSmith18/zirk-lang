@@ -1,0 +1,39 @@
+import { stdout } from std.io;
+
+const fn primary_entries(value: Int32): Map<String, Int32> {
+    return Map(("first", value), ("second", 2));
+}
+
+const fn empty_entries(): Map<String, Int32> {
+    return Map();
+}
+
+const fn retain_entries(entries: Map<String, Int32>): Map<String, Int32> {
+    return entries;
+}
+
+repeatable fn dec Config(entries: Map<String, Int32>) {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper, applications) => {
+                match target.wrap {
+                    Before() => {
+                        stdout.println(entries.length.to_string());
+                        stdout.println(entries.contains_key("first").to_string());
+                        stdout.println((entries.get("first") ?? 0).to_string());
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+@Config(retain_entries(primary_entries(10)))
+@Config(empty_entries())
+@Config(Map(("direct", 30)))
+fn target(): Void {}
+
+fn main(): Void { target(); }
+main();

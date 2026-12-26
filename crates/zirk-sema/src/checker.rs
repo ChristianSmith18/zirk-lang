@@ -3575,6 +3575,35 @@ fn write_const_value(
             write_const_children(writer, fields)
         }
         ConstValue::Tuple { elements, .. } => write_const_children(writer, elements),
+        ConstValue::List { elements, .. } => {
+            writer.write_str("[")?;
+            for (index, value) in elements.iter().enumerate() {
+                if index > 0 {
+                    writer.write_str(", ")?;
+                }
+                write!(writer, "{}(", value.type_identity)?;
+                write_const_value(writer, &value.value)?;
+                writer.write_str(")")?;
+            }
+            writer.write_str("]")
+        }
+        ConstValue::Map { entries, .. } => {
+            writer.write_str("Map(")?;
+            for (index, (key, value)) in entries.iter().enumerate() {
+                if index > 0 {
+                    writer.write_str(", ")?;
+                }
+                writer.write_str("(")?;
+                write!(writer, "{}(", key.type_identity)?;
+                write_const_value(writer, &key.value)?;
+                writer.write_str("), ")?;
+                write!(writer, "{}(", value.type_identity)?;
+                write_const_value(writer, &value.value)?;
+                writer.write_str(")")?;
+                writer.write_str(")")?;
+            }
+            writer.write_str(")")
+        }
         ConstValue::Aggregate { fields, .. } => {
             writer.write_str("{")?;
             for (index, (name, value)) in fields.iter().enumerate() {
@@ -3825,7 +3854,7 @@ impl<'a> Checker<'a> {
                     function.span,
                     format!("invalid const function `{}`", function.name.name),
                     reason,
-                    Some("const functions currently require a pure scalar signature and one return expression".into()),
+                    Some("const functions require a pure scalar or immutable Object signature and one return expression".into()),
                 );
             };
             if function.is_unsafe || !function.type_params.is_empty() || function.throws.is_some() {
@@ -3835,44 +3864,64 @@ impl<'a> Checker<'a> {
                 );
                 continue;
             }
+            let scalar_const_type = |name: &str| {
+                matches!(
+                    name,
+                    "Boolean"
+                        | "Int8"
+                        | "Int16"
+                        | "Int32"
+                        | "Int64"
+                        | "Int128"
+                        | "UInt8"
+                        | "UInt16"
+                        | "UInt32"
+                        | "UInt64"
+                        | "UInt128"
+                        | "Float16"
+                        | "Float32"
+                        | "Float64"
+                        | "Float128"
+                        | "Decimal"
+                        | "String"
+                        | "Char"
+                        | "Duration"
+                        | "Date"
+                        | "Time"
+                        | "DateTime"
+                        | "Instant"
+                )
+            };
             let simple_type = |ty: &TypeRef| {
-                ty.arguments.is_empty()
-                    && ty.union_with.is_empty()
+                ty.union_with.is_empty()
                     && ty.intersection_with.is_empty()
                     && !ty.nullable
                     && ty.expression.is_none()
-                    && matches!(
-                        ty.name.as_str(),
-                        "Boolean"
-                            | "Int8"
-                            | "Int16"
-                            | "Int32"
-                            | "Int64"
-                            | "Int128"
-                            | "UInt8"
-                            | "UInt16"
-                            | "UInt32"
-                            | "UInt64"
-                            | "UInt128"
-                            | "Float16"
-                            | "Float32"
-                            | "Float64"
-                            | "Float128"
-                            | "Decimal"
-                            | "String"
-                            | "Char"
-                            | "Duration"
-                            | "Date"
-                            | "Time"
-                            | "DateTime"
-                            | "Instant"
-                    )
+                    && ((ty.arguments.is_empty()
+                        && (scalar_const_type(&ty.name) || ty.name == "Object"))
+                        || (ty.name == "List"
+                            && ty.arguments.len() == 1
+                            && ty.arguments[0].arguments.is_empty()
+                            && scalar_const_type(&ty.arguments[0].name))
+                        || (ty.name == "Map"
+                            && ty.arguments.len() == 2
+                            && ty.arguments.iter().all(|argument| {
+                                argument.arguments.is_empty() && scalar_const_type(&argument.name)
+                            }))
+                        || program.type_aliases.iter().any(|alias| {
+                            alias.name.name == ty.name
+                                && alias.type_params.is_empty()
+                                && matches!(
+                                    alias.target.expression.as_deref(),
+                                    Some(TypeExpr::Object { .. })
+                                )
+                        }))
             };
             let Some(return_type) = function.return_type.as_ref().filter(|ty| simple_type(ty))
             else {
                 fail(
                     self,
-                    "a const function must declare a supported scalar return type",
+                    "a const function must declare a supported scalar or immutable Object return type",
                 );
                 continue;
             };
@@ -3885,7 +3934,7 @@ impl<'a> Checker<'a> {
             }) {
                 fail(
                     self,
-                    "const function parameters must have required scalar types",
+                    "const function parameters must have required scalar or immutable Object types",
                 );
                 continue;
             }
@@ -11947,6 +11996,9 @@ impl<'a> Checker<'a> {
             || (actual.base == Base::Object
                 && matches!(expected.base, Base::Contract(_) | Base::ContractInstance(_))
                 && (!actual.nullable || expected.nullable))
+            || (self.decorator_expansion_mode
+                && matches!(actual.base, Base::Class(id) if self.decorated_class_ids.contains(&id))
+                && matches!(expected.base, Base::Contract(_) | Base::ContractInstance(_)))
             || self.is_subclass_of(actual, expected)
             || self.bare_enum_matches_instance(actual, expected)
         {
@@ -12213,6 +12265,18 @@ impl<'a> Checker<'a> {
             return Ok(false);
         }
         if expected.variadic != actual.variadic {
+            return Ok(false);
+        }
+        // Errors are part of the callable effect contract. A value that may
+        // throw cannot be stored where the written function type promises no
+        // throws, since that would make a later indirect call evade the
+        // caller's catch/throws analysis.
+        if actual.throws.iter().any(|thrown| {
+            !expected
+                .throws
+                .iter()
+                .any(|allowed| self.is_subclass_of(*thrown, *allowed))
+        }) {
             return Ok(false);
         }
         // Function inputs are contravariant: an implementation must accept
@@ -14941,6 +15005,7 @@ impl<'a> Checker<'a> {
         let id = self.intern_fn_type(FnType {
             params,
             returns,
+            throws: Vec::new(),
             variadic: None,
         });
         let ty = Type::of(Base::Function(id));
@@ -15191,6 +15256,7 @@ impl<'a> Checker<'a> {
             .unwrap_or(FnType {
                 params: Vec::new(),
                 returns: Type::UNKNOWN,
+                throws: Vec::new(),
                 variadic: None,
             });
         if signature.params.len() != 1 {
@@ -17496,6 +17562,21 @@ impl<'a> Checker<'a> {
     /// without every `Clone`-eligible class needing to spell out
     /// `implements Clone` by hand.
     fn satisfies_constraint(&mut self, arg: Type, constraint: Type) -> bool {
+        // The expansion coordinator performs a provisional semantic pass
+        // before typed class builders have committed their additive
+        // conformance records. Permit a decorated class to satisfy a contract
+        // provisionally; the mandatory ordinary semantic recheck validates
+        // the actual generated contract and all required members before any
+        // program can proceed to code generation.
+        if self.decorator_expansion_mode
+            && matches!(arg.base, Base::Class(id) if self.decorated_class_ids.contains(&id))
+            && matches!(
+                constraint.base,
+                Base::Contract(_) | Base::ContractInstance(_)
+            )
+        {
+            return true;
+        }
         // Primitive parsers are compiler intrinsics and cannot declare a
         // source-level implementation of this static parsing protocol.
         if let Base::ContractInstance(instance_id) = constraint.base
@@ -17792,6 +17873,7 @@ impl<'a> Checker<'a> {
                 Base::Function(self.intern_fn_type(FnType {
                     params,
                     returns,
+                    throws: function.throws.clone(),
                     variadic: function.variadic,
                 }))
             }
@@ -18480,6 +18562,7 @@ impl<'a> Checker<'a> {
             self.fn_types.push(FnType {
                 params: Vec::new(),
                 returns: result,
+                throws: Vec::new(),
                 variadic: None,
             });
             let fn_type = (self.fn_types.len() - 1) as u32;
@@ -19605,6 +19688,7 @@ impl<'a> Checker<'a> {
         self.fn_types.push(FnType {
             params: Vec::new(),
             returns: Type::VOID,
+            throws: Vec::new(),
             variadic: None,
         });
         let fn_type = (self.fn_types.len() - 1) as u32;
@@ -22790,6 +22874,7 @@ impl<'a> Checker<'a> {
         self.fn_types.push(FnType {
             params: Vec::new(),
             returns: result,
+            throws: Vec::new(),
             variadic: None,
         });
         let fn_type = (self.fn_types.len() - 1) as u32;
@@ -23467,6 +23552,7 @@ impl<'a> Checker<'a> {
             let id = self.intern_fn_type(FnType {
                 params: signature.param_types(),
                 returns: signature.returns,
+                throws: signature.throws.clone(),
                 variadic: signature
                     .params
                     .iter()
@@ -25423,6 +25509,7 @@ impl<'a> Checker<'a> {
                             self.intern_fn_type(FnType {
                                 params,
                                 returns,
+                                throws: method.throws.clone(),
                                 variadic: method
                                     .params
                                     .iter()
@@ -29373,6 +29460,13 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // A lambda's body is checked when the closure is invoked, not when
+        // the closure value is created. Keep its escaping errors on the
+        // callable type so a later invocation participates in the caller's
+        // try/throws analysis. A surrounding catch does not lexically cover
+        // an invocation that may happen after the catch has ended.
+        let enclosing_pending_throws = std::mem::take(&mut self.pending_throws);
+        let enclosing_catch_type = self.catch_type.take();
         match &*expr.body {
             LambdaBody::Expr(e) => {
                 let saved_expected = self.expected_type;
@@ -29395,6 +29489,9 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+        let lambda_throws = std::mem::take(&mut self.pending_throws);
+        self.pending_throws = enclosing_pending_throws;
+        self.catch_type = enclosing_catch_type;
         let captures = self.finish_capture_scope(enclosing_depth);
         self.flow_state.restore(outer_flow);
         self.current_return = enclosing_return;
@@ -29403,6 +29500,7 @@ impl<'a> Checker<'a> {
         let shape = FnType {
             params: params.iter().map(|p| p.ty).collect(),
             returns,
+            throws: lambda_throws,
             variadic: params.iter().position(|parameter| parameter.variadic),
         };
 
@@ -30548,6 +30646,12 @@ impl<'a> Checker<'a> {
         let class = &self.classes[id as usize];
         let class_name = class.name.clone();
         let Some(method) = class.method(&field.name.name).cloned() else {
+            if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
+                for arg in &expr.args {
+                    self.check_expr(&arg.value);
+                }
+                return Type::DYNAMIC;
+            }
             // Naming a field where a method is called is its own mistake, and
             // saying "not callable" would send the reader looking for a typo.
             if class.field(&field.name.name).is_some() {
@@ -31389,54 +31493,125 @@ impl<'a> Checker<'a> {
         }
     }
 
-    /// `Map<K, V>()` is a built-in constructor; the key/value types come from
-    /// the surrounding expected type.
+    /// `Map()` uses its expected type, while `Map((key, value), ...)` can infer
+    /// a nonempty map from the first entry.
     fn check_map_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
-        let Some(expected) = expected else {
-            self.error(
-                codes::UNKNOWN_TYPE,
-                expr.span,
-                "`Map<K, V>()` needs a known type",
-                "write `let m: Map<K, V> = Map()` or use an explicit type annotation",
-                None,
-            );
-            for arg in &expr.args {
-                self.check_expr(&arg.value);
-            }
-            return Type::UNKNOWN;
-        };
-
-        let (key, value) = if let Base::Map(id) = expected.base {
-            self.map_types
+        let expected_result = expected.unwrap_or(Type::UNKNOWN);
+        let mut inferred_first = false;
+        let (key, value) = match expected {
+            Some(Type {
+                base: Base::Map(id),
+                ..
+            }) => self
+                .map_types
                 .get(id as usize)
-                .map(|m| (m.key, m.value))
-                .unwrap_or((Type::UNKNOWN, Type::UNKNOWN))
-        } else {
-            self.error(
-                codes::TYPE_MISMATCH,
-                expr.span,
-                "`Map` does not match the expected type",
-                format!("expected {}", self.name(expected)),
-                None,
-            );
-            return expected;
+                .map(|map| (map.key, map.value))
+                .unwrap_or((Type::UNKNOWN, Type::UNKNOWN)),
+            Some(expected) => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    expr.span,
+                    "`Map` does not match the expected type",
+                    format!("expected {}", self.name(expected)),
+                    None,
+                );
+                for argument in &expr.args {
+                    self.check_expr(&argument.value);
+                }
+                return expected;
+            }
+            None if expr.args.is_empty() => {
+                self.error(
+                    codes::UNKNOWN_TYPE,
+                    expr.span,
+                    "`Map<K, V>()` needs a known type",
+                    "write `let m: Map<K, V> = Map()` or add a typed `(key, value)` entry",
+                    None,
+                );
+                return Type::UNKNOWN;
+            }
+            None => {
+                let Some(Expr::Tuple(pair)) = expr.args.first().map(|argument| &argument.value)
+                else {
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        expr.args[0].span,
+                        "a Map constructor entry must be a `(key, value)` tuple",
+                        "the first entry supplies the key and value types",
+                        Some("write `Map((key, value), ...)`".into()),
+                    );
+                    for argument in &expr.args {
+                        self.check_expr(&argument.value);
+                    }
+                    return Type::UNKNOWN;
+                };
+                if expr.args[0].name.is_some() || expr.args[0].is_spread || pair.elements.len() != 2
+                {
+                    self.error(
+                        codes::WRONG_ARGUMENT_COUNT,
+                        expr.args[0].span,
+                        "the first Map entry takes exactly a key and value",
+                        "named, spread, and non-pair entries are not supported",
+                        Some("write the first entry as `(key, value)`".into()),
+                    );
+                    for argument in &expr.args {
+                        self.check_expr(&argument.value);
+                    }
+                    return Type::UNKNOWN;
+                }
+                inferred_first = true;
+                (
+                    self.check_expr(&pair.elements[0]),
+                    self.check_expr(&pair.elements[1]),
+                )
+            }
         };
 
-        if !expr.args.is_empty() {
-            self.error(
-                codes::WRONG_ARGUMENT_COUNT,
-                expr.span,
-                "`Map<K, V>()` takes no arguments",
-                format!("received {}", expr.args.len()),
-                None,
-            );
-            for arg in &expr.args {
-                self.check_expr(&arg.value);
+        for (argument_index, argument) in expr.args.iter().enumerate() {
+            if inferred_first && argument_index == 0 {
+                continue;
+            }
+            let Expr::Tuple(pair) = &argument.value else {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    argument.span,
+                    "a Map constructor entry must be a `(key, value)` tuple",
+                    "Map entries are provided as positional key/value pairs",
+                    Some("write `Map((key, value), ...)`".into()),
+                );
+                self.check_expr(&argument.value);
+                continue;
+            };
+            if argument.name.is_some() || argument.is_spread || pair.elements.len() != 2 {
+                self.error(
+                    codes::WRONG_ARGUMENT_COUNT,
+                    argument.span,
+                    "a Map constructor entry takes exactly a key and value",
+                    "named, spread, and non-pair entries are not supported",
+                    Some("write each entry as `(key, value)`".into()),
+                );
+                for element in &pair.elements {
+                    self.check_expr(element);
+                }
+                continue;
+            }
+            for (element, expected_type, label) in [
+                (&pair.elements[0], key, "map key"),
+                (&pair.elements[1], value, "map value"),
+            ] {
+                let previous_expected = self.expected_type;
+                self.expected_type = Some(expected_type);
+                let actual = self.check_expr(element);
+                self.expected_type = previous_expected;
+                let actual = self
+                    .contextual_literal_type(expected_type, element)
+                    .unwrap_or(actual);
+                self.expect_assignable(expected_type, actual, element.span(), label);
             }
         }
 
         if key.is_unknown() || value.is_unknown() {
-            return expected;
+            return expected_result;
         }
         let id = self.intern_map_type(key, value);
         Type::of(Base::Map(id))
@@ -37278,6 +37453,12 @@ impl<'a> Checker<'a> {
             return result;
         }
         let Base::Function(id) = callee.base else {
+            if self.decorator_expansion_mode && callee.base == Base::Dynamic {
+                for arg in &expr.args {
+                    self.check_expr(&arg.value);
+                }
+                return Type::DYNAMIC;
+            }
             if !callee.is_unknown() {
                 let name = self.name(callee);
                 self.error(
@@ -37400,6 +37581,7 @@ impl<'a> Checker<'a> {
             self.expect_assignable(expected, *actual, arg.span, &name);
         }
 
+        self.pending_throws.extend(fn_type.throws.iter().copied());
         fn_type.returns
     }
 
@@ -37459,6 +37641,11 @@ impl<'a> Checker<'a> {
                 self.error(codes::TYPE_MISMATCH, expr.span, "arguments are not valid for every callable alternative", "a union callable can refer to any member at runtime", Some("narrow the callable before calling it or use arguments accepted by all alternatives".into()));
                 return Some(Type::UNKNOWN);
             }
+            self.pending_throws.extend(
+                signatures
+                    .iter()
+                    .flat_map(|signature| signature.throws.iter().copied()),
+            );
             let returns = signatures
                 .into_iter()
                 .map(|signature| signature.returns)
@@ -38483,6 +38670,7 @@ impl<'a> Checker<'a> {
                 Base::Function(self.intern_fn_type(FnType {
                     params,
                     returns,
+                    throws: function.throws.clone(),
                     variadic: function.variadic,
                 }))
             }
@@ -39096,6 +39284,9 @@ impl<'a> Checker<'a> {
 
     /// Checks that a value may be stored where a type is expected.
     fn expect_assignable(&mut self, expected: Type, actual: Type, span: Span, context: &str) {
+        if self.decorator_expansion_mode && actual.base == Base::Dynamic {
+            return;
+        }
         match self.assignable_relation(expected, actual) {
             Ok(true) => return,
             Ok(false) => {}
@@ -40155,12 +40346,14 @@ mod borrowed_view_checker_tests {
             checker.fn_types.push(FnType {
                 params: vec![expected],
                 returns: Type::VOID,
+                throws: Vec::new(),
                 variadic: None,
             });
             let actual_id = checker.fn_types.len() as u32;
             checker.fn_types.push(FnType {
                 params: vec![actual],
                 returns: Type::VOID,
+                throws: Vec::new(),
                 variadic: None,
             });
             expected = Type::of(Base::Function(expected_id));
