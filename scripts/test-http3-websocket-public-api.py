@@ -58,16 +58,17 @@ def isolated_env(home: Path) -> dict[str, str]:
     return env
 
 
-def make_server(project: Path, port: int, certificate: bytes, private_key: bytes) -> None:
-    (project / "src").mkdir(parents=True, exist_ok=True)
+def write_manifest(project: Path, name: str, capability: str) -> None:
     (project / ".zkinit").write_text(
-        "project \"http3-websocket-server-test\"\n"
-        "kind application\nentry \"src/main.zrk\"\n"
-        "permissions {\nnetwork {\n"
-        f'udp_listen: {{ addresses: ["127.0.0.1:{port}"]; during: runtime; }}\n'
-        "}\n}\n",
+        f'project {{ name: "{name}"; version: "0.1.0"; type: application; entry: "src/main.zrk"; }}\n'
+        f"requires {{ {capability}; }}\n",
         encoding="utf-8",
     )
+
+
+def make_server(project: Path, port: int, certificate: bytes, private_key: bytes) -> None:
+    (project / "src").mkdir(parents=True, exist_ok=True)
+    write_manifest(project, "http3-websocket-server-test", "network.udp.listen")
     source = f'''import {{ HTTPServer, HTTPWebSocket, HTTPWebSocketMessage }} from std.http;
 import {{ stdout }} from std.io;
 fn handle(socket: HTTPWebSocket): Void {{
@@ -91,20 +92,14 @@ fn main(): Void {{
         Ok(_) => stdout.println("server-done");
     }}
 }}
+main();
 '''
     (project / "src" / "main.zrk").write_text(source, encoding="utf-8")
 
 
 def make_client(project: Path, port: int, root_certificate: bytes) -> None:
     (project / "src").mkdir(parents=True)
-    (project / ".zkinit").write_text(
-        "project \"http3-websocket-client-test\"\n"
-        "kind application\nentry \"src/main.zrk\"\n"
-        "permissions {\nnetwork {\n"
-        f'connect: {{ origins: ["https://127.0.0.1:{port}"]; during: runtime; }}\n'
-        "}\n}\n",
-        encoding="utf-8",
-    )
+    write_manifest(project, "http3-websocket-client-test", "network.connect")
     source = f'''import {{ HTTPWebSocket, HTTPWebSocketMessage, URL }} from std.http;
 import {{ stdout }} from std.io;
 fn main(): Void {{
@@ -134,6 +129,7 @@ fn main(): Void {{
         }}
     }}
 }}
+main();
 '''
     (project / "src" / "main.zrk").write_text(source, encoding="utf-8")
 
@@ -141,14 +137,7 @@ fn main(): Void {{
 def make_http3_client(project: Path, port: int, root_certificate: bytes) -> None:
     (project / "src").mkdir(parents=True)
     endpoint = f"https://127.0.0.1:{port}"
-    (project / ".zkinit").write_text(
-        "project \"http3-independent-peer-client\"\n"
-        "kind application\nentry \"src/main.zrk\"\n"
-        "permissions {\nnetwork {\n"
-        f'connect: {{ origins: ["{endpoint}"]; during: runtime; }}\n'
-        "}\n}\n",
-        encoding="utf-8",
-    )
+    write_manifest(project, "http3-independent-peer-client", "network.connect")
     query_body = byte_array(b'{"q":"zirk"}')
     source = f'''import {{ HTTPClient, HTTPClientOptions, HTTPHeaders, HTTPMethod, HTTPProtocolPreference, HTTPProtocolVersion, URL }} from std.http;
 import {{ stdout }} from std.io;
@@ -200,6 +189,7 @@ fn main(): Void {{
         }}
     }}
 }}
+main();
 '''
     (project / "src" / "main.zrk").write_text(source, encoding="utf-8")
 
@@ -207,14 +197,7 @@ fn main(): Void {{
 def make_unsupported_websocket_client(project: Path, port: int, root_certificate: bytes) -> None:
     (project / "src").mkdir(parents=True)
     endpoint = f"https://127.0.0.1:{port}"
-    (project / ".zkinit").write_text(
-        "project \"http3-unsupported-websocket-peer\"\n"
-        "kind application\nentry \"src/main.zrk\"\n"
-        "permissions {\nnetwork {\n"
-        f'connect: {{ origins: ["{endpoint}"]; during: runtime; }}\n'
-        "}\n}\n",
-        encoding="utf-8",
-    )
+    write_manifest(project, "http3-unsupported-websocket-peer", "network.connect")
     source = f'''import {{ HTTPWebSocket, URL }} from std.http;
 import {{ stdout }} from std.io;
 fn main(): Void {{
@@ -230,6 +213,7 @@ fn main(): Void {{
         }}
     }}
 }}
+main();
 '''
     (project / "src" / "main.zrk").write_text(source, encoding="utf-8")
 
@@ -237,14 +221,7 @@ fn main(): Void {{
 def make_auto_fallback_client(project: Path, port: int, root_certificate: bytes) -> None:
     (project / "src").mkdir(parents=True)
     endpoint = f"https://127.0.0.1:{port}"
-    (project / ".zkinit").write_text(
-        'project "http-auto-fallback-client-test"\n'
-        "kind application\nentry \"src/main.zrk\"\n"
-        "permissions {\nnetwork {\n"
-        f'connect: {{ origins: ["{endpoint}"]; during: runtime; }}\n'
-        "}\n}\n",
-        encoding="utf-8",
-    )
+    write_manifest(project, "http-auto-fallback-client-test", "network.connect")
     query_body = byte_array(b'{"fallback":true}')
     source = f'''import {{ HTTPClient, HTTPClientOptions, HTTPHeaders, HTTPMethod, HTTPProtocolPreference, HTTPProtocolVersion, URL }} from std.http;
 import {{ stdout }} from std.io;
@@ -275,19 +252,16 @@ fn main(): Void {{
         }}
     }}
 }}
+main();
 '''
     (project / "src" / "main.zrk").write_text(source, encoding="utf-8")
 
 
-def approve(zirk: Path, project: Path, env: dict[str, str]) -> None:
-    output = run(
-        [str(zirk), "permissions", "approve", "."],
-        cwd=project,
-        env=env,
-        input_text="approve\n",
-    )
-    if "Approval saved" not in output:
-        raise RuntimeError(f"permission approval did not complete:\n{output}")
+def seed_consent(project: Path, home: Path, env: dict[str, str], grant: str) -> None:
+    """Save the consent an interactive `y` would leave; prompts need a terminal."""
+    exe = "seed_test_consent.exe" if os.name == "nt" else "seed_test_consent"
+    helper = ROOT / "target" / "debug" / "examples" / exe
+    run([str(helper), str(project), str(home), grant], cwd=project, env=env)
 
 
 def wait_until_bound(server: subprocess.Popen[str], port: int) -> None:
@@ -871,6 +845,11 @@ def main() -> int:
         cwd=ROOT,
         env=os.environ.copy(),
     )
+    run(
+        ["cargo", "build", "-p", "zirk-cli", "--example", "seed_test_consent"],
+        cwd=ROOT,
+        env=os.environ.copy(),
+    )
     exe = "zirk.exe" if os.name == "nt" else "zirk"
     zirk = ROOT / "target" / "debug" / exe
     if not zirk.is_file():
@@ -916,11 +895,18 @@ def main() -> int:
         http_client_env = isolated_env(http_client_home)
         unsupported_websocket_env = isolated_env(unsupported_websocket_home)
         fallback_env = isolated_env(fallback_home)
-        approve(zirk, server_project, server_env)
-        approve(zirk, client_project, client_env)
-        approve(zirk, http_client_project, http_client_env)
-        approve(zirk, unsupported_websocket_project, unsupported_websocket_env)
-        approve(zirk, fallback_project, fallback_env)
+        listen = f"network.udp.listen=127.0.0.1:{port}"
+        connect = f"network.connect=https://127.0.0.1:{port}"
+        seed_consent(server_project, server_home, server_env, listen)
+        seed_consent(client_project, client_home, client_env, connect)
+        seed_consent(http_client_project, http_client_home, http_client_env, connect)
+        seed_consent(
+            unsupported_websocket_project,
+            unsupported_websocket_home,
+            unsupported_websocket_env,
+            connect,
+        )
+        seed_consent(fallback_project, fallback_home, fallback_env, connect)
         print("Approved all five isolated interoperability fixtures.", flush=True)
 
         server = subprocess.Popen(
