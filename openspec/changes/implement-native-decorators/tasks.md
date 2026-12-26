@@ -98,7 +98,7 @@
 
 - [x] 9.1 Run focused tests for `zirk-lexer`, `zirk-parser`, `zirk-ast`, `zirk-sema`, `zirk-ir`, `zirk-interpreter`, `zirk-decorators`, `zirk-cli`, `zirk-browser`, `zirk-format`, `zirk-ide`, and `zirk-lsp`; verify every package passes before broad validation.
 - [x] 9.2 Run all decorator demos through native `zirk run` and browser/interpreter execution where supported; verify expected outputs, diagnostics, wrapper order, registry contents, and no external host operation.
-- [ ] 9.3 Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `./scripts/check-format.sh`, and `cargo test --workspace -- --test-threads=1`; verify formatting, lint, canonical docs, and workspace tests all pass.
+- [x] 9.3 Run `cargo fmt --all --check`, `cargo clippy --workspace --all-targets -- -D warnings`, `./scripts/check-format.sh`, and `cargo test --workspace -- --test-threads=1`; verify formatting, lint, canonical docs, and workspace tests all pass.
 - [x] 9.4 Run `openspec validate implement-native-decorators --strict` and `openspec validate --specs --strict`; verify deltas match canonical specs and every documented scenario is represented by a test or explicit observable validation.
 - [x] 9.5 Review benchmark results for cold expansion, warm no-change build, one-target invalidation, repeated groups, and large bounded pure computations; record hardware/toolchain and select documented initial fuel, round, and output limits.
 - [x] 9.6 Review `git diff --check`, source/status claims, cache schema, all five target fixtures, runnable demo outputs, and the companion website diff; verify the feature is marked implemented only where the evidence matrix is complete.

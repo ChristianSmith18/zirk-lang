@@ -1,0 +1,10 @@
+fn invoke<T>(value: T): T {
+    inmut callback = (item: T): T => item;
+    return callback(value);
+}
+
+fn main(): Void {
+    _ = invoke(7);
+}
+
+main();
