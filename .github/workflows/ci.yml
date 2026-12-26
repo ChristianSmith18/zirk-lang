@@ -479,7 +479,8 @@ jobs:
 
       - name: Tests
         if: inputs.test_filter == '' && inputs.runtime_test_filter == ''
-        run: cargo test --workspace -- --test-threads=1 --nocapture
+        # Report every failing suite in one run instead of stopping at the first.
+        run: cargo test --workspace --no-fail-fast -- --test-threads=1 --nocapture
         env:
           RUST_BACKTRACE: "1"
           # Trazas del backend: un fallo dentro de LLVM puede abortar sin dejar
