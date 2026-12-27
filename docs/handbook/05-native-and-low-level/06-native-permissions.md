@@ -14,6 +14,26 @@ requires {
 
 The application does not need the declaration for its own native code.
 
+The declaration is not consent. Before a package's first native call, Zirk asks
+the user to allow that package to call native code, and stores the answer for
+that package alone. Without consent the call throws `PermissionDeniedError`
+(code `E_PERMISSION_DENIED`) before control, or any argument evaluation,
+reaches the native function:
+
+```text
+try {
+    native_library_call();
+} catch PermissionDeniedError(error) {
+    stdout.println(error.code());
+}
+```
+
+A function declared by a package needs that package's consent wherever it is
+called from, including through closures and re-exports. A package calling a
+function declared elsewhere needs its own. The application's own native
+functions run without a prompt. Native code is not confined once allowed: it
+can do anything the process can.
+
 `zirk prepare` audits the boundary; `zirk build` remains strict and noninteractive.
 
 `commit` acknowledges irreversibility; it is not authorization. Filesystem,

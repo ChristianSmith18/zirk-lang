@@ -153,14 +153,46 @@ pub(crate) fn replace_current_scopes_for_test(scopes: PermissionScopes) {
 /// Requests one concrete runtime resource. A successful response is persisted
 /// before the caller proceeds to its protected host effect.
 pub fn request_resource(capability: &str, resource: &str) -> bool {
-    let identity = active_requester();
+    request_resource_for(&active_requester(), capability, resource)
+}
+
+/// The resource a `native.call` consent names: the package's native code as a
+/// whole, since a call cannot be confined to less.
+const NATIVE_RESOURCE: &str = "native functions";
+
+/// Whether `package` may call native code, asking the user the first time.
+/// Generated code calls this before a package's native call and raises
+/// `PermissionDeniedError` when it answers 0.
+///
+/// # Safety
+/// `package` must be a live Zirk string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_native_call_check(package: *const std::ffi::c_void) -> i32 {
+    // SAFETY: generated code passes a constant string handle.
+    let Some(package) = (unsafe { crate::string::borrow(package) }) else {
+        return 0;
+    };
+    // SAFETY: the handle stays live for this call.
+    let package = unsafe { package.as_str() };
+    // Native calls can be hot: an approved package takes no copy of the scopes.
+    let approved = LIVE_SCOPES.get().is_some_and(|live| {
+        live.read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .requesters
+            .get(package)
+            .is_some_and(|scopes| scopes.native_call)
+    });
+    i32::from(approved || request_resource_for(package, "native.call", NATIVE_RESOURCE))
+}
+
+fn request_resource_for(identity: &str, capability: &str, resource: &str) -> bool {
     if !is_canonical_resource(capability, resource) {
-        let requester = requester_text();
+        let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
     }
     let current = current_scopes();
-    if scope_contains(&current.of(&identity), capability, resource) {
+    if scope_contains(&current.of(identity), capability, resource) {
         return true;
     }
 
@@ -168,16 +200,16 @@ pub fn request_resource(capability: &str, resource: &str) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = current_scopes();
-    if scope_contains(&current.of(&identity), capability, resource) {
+    if scope_contains(&current.of(identity), capability, resource) {
         return true;
     }
     if !io::stdin().is_terminal() {
-        let requester = requester_text();
+        let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
     }
 
-    let requester = requester_text();
+    let requester = requester_text(identity);
     eprint!(
         "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n  Requested by: {}\nAllow this exact operation? [y/N] ",
         std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into()),
@@ -199,8 +231,8 @@ pub fn request_resource(capability: &str, resource: &str) -> bool {
     }
 
     let mut updated = current;
-    add_scope(updated.of_mut(&identity), capability, resource);
-    if should_add_direct_requirement() {
+    add_scope(updated.of_mut(identity), capability, resource);
+    if identity == APPLICATION_REQUESTER {
         if !add_manifest_requirement(capability) {
             warn_denied(capability, resource, &requester);
             return false;
@@ -251,7 +283,7 @@ pub fn request_filesystem_operation(
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || !is_canonical_resource(capability, resource)
     {
-        let requester = requester_text();
+        let requester = requester_text(&active_requester());
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
     }
@@ -275,7 +307,7 @@ pub fn request_filesystem_operation(
     if filesystem_operation_scope_contains(&current, &requested) {
         return true;
     }
-    let requester = requester_text();
+    let requester = requester_text(&active_requester());
     if !io::stdin().is_terminal() {
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
@@ -457,6 +489,7 @@ fn scope_contains(scopes: &ResourceScopes, capability: &str, resource: &str) -> 
         "secrets.read" => scopes.environment_secrets.contains(resource),
         "process.execute" => scopes.process_execute.contains(resource),
         "process.shell" => scopes.process_shell.contains(resource),
+        "native.call" => scopes.native_call,
         _ => false,
     }
 }
@@ -500,6 +533,7 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
                 && path.to_str() == Some(resource)
         }
         "process.execute" | "process.shell" => false,
+        "native.call" => resource == NATIVE_RESOURCE,
         _ => false,
     }
 }
@@ -525,6 +559,7 @@ fn operation_description(capability: &str) -> &'static str {
         "secrets.read" => "read a secret environment value",
         "process.execute" => "execute a program",
         "process.shell" => "run a shell command",
+        "native.call" => "call native code",
         _ => "perform a protected operation",
     }
 }
@@ -538,6 +573,10 @@ fn add_scope(scopes: &mut ResourceScopes, capability: &str, resource: &str) {
     }
     if capability == "network.inspect_interfaces" {
         scopes.network_inspect_interfaces = true;
+        return;
+    }
+    if capability == "native.call" {
+        scopes.native_call = true;
         return;
     }
     if capability == "environment.list_names" {
@@ -572,8 +611,7 @@ fn add_scope(scopes: &mut ResourceScopes, capability: &str, resource: &str) {
     }
 }
 
-fn requester_text() -> String {
-    let identity = active_requester();
+fn requester_text(identity: &str) -> String {
     if identity == APPLICATION_REQUESTER {
         return format!(
             "{} (application)",
@@ -586,7 +624,7 @@ fn requester_text() -> String {
         .and_then(|value| {
             serde_json::from_str::<std::collections::BTreeMap<String, Vec<String>>>(&value).ok()
         })
-        .and_then(|packages| packages.get(&identity).cloned())
+        .and_then(|packages| packages.get(identity).cloned())
         .unwrap_or_default();
     if package_paths.is_empty() {
         format!("{identity} (dependency path unavailable)")
@@ -1111,6 +1149,7 @@ mod tests {
             ("secrets.read", "read a secret environment value"),
             ("process.execute", "execute a program"),
             ("process.shell", "run a shell command"),
+            ("native.call", "call native code"),
         ] {
             assert_eq!(
                 operation_description(capability),

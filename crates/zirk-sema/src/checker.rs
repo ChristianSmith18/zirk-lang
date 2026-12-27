@@ -1161,6 +1161,9 @@ pub struct CheckedProgram {
     /// package name. Standard-library files are absent. Empty when no file
     /// belongs to a package.
     pub source_packages: BTreeMap<FileId, String>,
+    /// Each native call a package is responsible for, by call span, with the
+    /// package whose consent it needs before it runs.
+    pub native_consent_calls: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -2061,6 +2064,9 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    /// Raised when consent for a protected operation that has no `Result` to
+    /// carry the denial, a package's native call, is missing.
+    pub permission_denied: u32,
 }
 
 /// What the checker learned about one lambda.
@@ -2828,6 +2834,10 @@ struct Checker<'a> {
     set_types: Vec<Type>,
     /// See [`CheckedProgram::externs`].
     externs: HashMap<String, ExternSignature>,
+    /// The file that declares each entry of `externs`.
+    extern_files: HashMap<String, FileId>,
+    /// See [`CheckedProgram::native_consent_calls`].
+    native_consent_calls: HashMap<Span, String>,
     /// Id of the language's own `Clone` contract, minted by
     /// [`Self::register_native_clone_contract`] (roadmap Phase 4e,
     /// `fase-4e-clone`, design D1) — unlike `Iterable`/`Resource`, it
@@ -3831,6 +3841,8 @@ impl<'a> Checker<'a> {
             map_types: Vec::new(),
             set_types: Vec::new(),
             externs: HashMap::new(),
+            extern_files: HashMap::new(),
+            native_consent_calls: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
             expr_types: HashMap::new(),
@@ -4911,6 +4923,7 @@ impl<'a> Checker<'a> {
             map_types: self.map_types,
             set_types: self.set_types,
             externs: self.externs,
+            native_consent_calls: self.native_consent_calls,
             expr_types: self.expr_types,
             result_projections: self.result_projections,
             type_map,
@@ -8333,6 +8346,7 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
             error,
@@ -8386,6 +8400,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            permission_denied,
         });
     }
 
@@ -13476,7 +13491,33 @@ impl<'a> Checker<'a> {
 
         self.externs
             .insert(f.name.name.clone(), ExternSignature { params, returns });
+        self.extern_files
+            .insert(f.name.name.clone(), f.name.span.file);
         self.require_native_call(f.name.span, &f.name.name, "declares");
+    }
+
+    /// The package that wrote `file`, when it is neither the application nor
+    /// the standard library.
+    fn dependency_package(&self, file: FileId) -> Option<String> {
+        self.sources
+            .file(file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .filter(|package| package != APPLICATION_REQUESTER && !package.starts_with("std."))
+    }
+
+    /// A native call needs the consent of the package that declared the
+    /// function, so re-exporting it changes nothing, or else of the package
+    /// that calls it.
+    fn record_native_call(&mut self, function: &str, call: Span) {
+        let package = self
+            .extern_files
+            .get(function)
+            .and_then(|&file| self.dependency_package(file))
+            .or_else(|| self.dependency_package(call.file));
+        if let Some(package) = package {
+            self.native_consent_calls.insert(call, package);
+        }
     }
 
     /// Rejects native code written by a package whose manifest does not say
@@ -37314,6 +37355,7 @@ impl<'a> Checker<'a> {
             // with no purity inference.
             if let Some(signature) = self.externs.get(&declared).cloned() {
                 self.require_native_call(expr.span, &declared, "calls");
+                self.record_native_call(&declared, expr.span);
                 self.mark_suspend_unknown();
                 if self.parallel_depth > 0 {
                     self.parallel_calls.push((expr.span, None));

@@ -254,7 +254,10 @@ APIs remain unavailable and their identifiers do not create access.
 
 `native.call` covers `extern "C"` code. A package that declares or calls a
 native function without requiring it does not compile. The application's own
-native code needs no declaration.
+native code needs no declaration. A package's native call also needs consent
+bound to that package, checked before the arguments are evaluated; denial
+throws the catchable `PermissionDeniedError`. The consent covers the package's
+native code as a whole, because native code cannot be confined further.
 
 ## 7. User-owned consent
 

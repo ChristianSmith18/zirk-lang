@@ -519,6 +519,9 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
         if scopes.environment_list_names {
             add("environment.list_names", "all environment names".into());
         }
+        if scopes.native_call {
+            add("native.call", "native functions".into());
+        }
         if scopes.network_inspect_interfaces {
             add("network.inspect_interfaces", "network interfaces".into());
         }
@@ -909,6 +912,7 @@ fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
         network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
         process_execute: Default::default(),
         process_shell: Default::default(),
+        native_call: false,
     };
     PermissionScopes {
         requesters: [(APPLICATION_REQUESTER.to_owned(), application)].into(),

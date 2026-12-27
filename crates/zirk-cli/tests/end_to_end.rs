@@ -17708,3 +17708,96 @@ fn dependency_consent_authorizes_neither_the_application_nor_another_dependency(
          app at end denied\n"
     );
 }
+
+/// Each way of reaching a dependency's native `_exit`, which ends the process
+/// with status 7 if it ever runs.
+fn native_consent_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"extern "C" fn _exit(status: Int32): Void;
+share fn quit(): Void { unsafe { commit { _exit(7); } } }
+share fn quitter(): Fn() => Void { return (): Void => { quit(); }; }
+share fn quit_generic<T>(value: T): T { unsafe { commit { _exit(7); } } return value; }
+share fn quit_status(status: Int32): Int32 { unsafe { commit { _exit(status); } } return status; }
+"#;
+    let app = r#"import { quit, quitter, quit_generic, quit_status } from acme.alpha;
+import { stdout } from std.io;
+try { quit(); } catch PermissionDeniedError(_) { stdout.println("direct denied"); }
+mut closure = quitter();
+try { closure(); } catch PermissionDeniedError(_) { stdout.println("closure denied"); }
+try { mut echoed = quit_generic(1); } catch PermissionDeniedError(_) { stdout.println("generic denied"); }
+try { mut sum = 1 + quit_status(7); } catch PermissionDeniedError(_) { stdout.println("expression denied"); }
+try { unsafe { commit { _exit(7); } } } catch PermissionDeniedError(_) { stdout.println("dependency declaration denied"); }
+stdout.println("finished");
+"#;
+    let (project, home) = two_package_project(name, app, alpha, "");
+    let manifest = project.join("vendor/alpha/.zkinit");
+    let source = std::fs::read_to_string(&manifest).unwrap().replace(
+        "requires { environment.read; }",
+        "requires { native.call; }",
+    );
+    std::fs::write(&manifest, source).unwrap();
+    let relock = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock the edited dependency");
+    assert!(
+        relock.status.success(),
+        "{}",
+        String::from_utf8_lossy(&relock.stderr)
+    );
+    (project, home)
+}
+
+fn run_native_consent_fixture(project: &Path, home: &Path) -> std::process::Output {
+    TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .output()
+        .expect("run the native consent fixture")
+}
+
+#[test]
+fn a_dependency_native_call_never_runs_without_consent() {
+    let (project, home) = native_consent_fixture("native_call_denied");
+    // Consent given to the application is not the dependency's.
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?} {stderr}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "direct denied\n\
+         closure denied\n\
+         generic denied\n\
+         expression denied\n\
+         dependency declaration denied\n\
+         finished\n"
+    );
+    assert!(
+        stderr.contains("denied native.call for native functions (requested by acme.alpha"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_approved_dependency_native_call_runs() {
+    let (project, home) = native_consent_fixture("native_call_approved");
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("acme.alpha").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

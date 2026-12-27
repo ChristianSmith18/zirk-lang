@@ -80,6 +80,8 @@ pub struct ResourceScopes {
     pub process_execute: BTreeSet<String>,
     #[serde(default)]
     pub process_shell: BTreeSet<String>,
+    #[serde(default)]
+    pub native_call: bool,
 }
 
 /// Extent recorded for an operation-specific filesystem approval.
@@ -454,6 +456,7 @@ mod tests {
             network_local_connect: ["unix:///tmp/zirk.sock".into()].into(),
             network_local_listen: ["npipe://./pipe/zirk".into()].into(),
             network_inspect_interfaces: true,
+            native_call: true,
             ..ResourceScopes::default()
         }
     }

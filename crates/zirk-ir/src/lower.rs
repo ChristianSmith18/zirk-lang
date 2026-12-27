@@ -21,6 +21,9 @@ use zirk_sema::{
     describe,
 };
 
+/// The runtime consent check emitted before a package's native call.
+const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
+
 /// The symbol every `abstract class`'s own method-table slot names (roadmap
 /// Phase 4b) — see `lower`'s own doc comment on the dummy function it
 /// points to.
@@ -3122,6 +3125,7 @@ fn synthesize_native_failure_bodies<'a>(
         (native.service_capacity_error, "E_SERVICE_CAPACITY"),
         (native.service_lifecycle_error, "E_SERVICE_LIFECYCLE"),
         (native.invalid_argument, "E_INVALID_ARGUMENT"),
+        (native.permission_denied, "E_PERMISSION_DENIED"),
     ];
 
     for (class_id, code) in classes {
@@ -21986,6 +21990,7 @@ impl<'a> FunctionLowering<'a> {
                 || id == n.service_capacity_error
                 || id == n.service_lifecycle_error
                 || id == n.invalid_argument
+                || id == n.permission_denied
         })
     }
 
@@ -39116,6 +39121,62 @@ impl<'a> FunctionLowering<'a> {
         acc
     }
 
+    /// Asks the runtime whether `package` may call native code and throws
+    /// `PermissionDeniedError` if not. It runs before the arguments, so no
+    /// value has to survive the branch and control never reaches the call.
+    fn lower_native_consent_check(&mut self, package: &str, span: Span) {
+        if !self
+            .module
+            .externs
+            .iter()
+            .any(|external| external.name == NATIVE_CALL_CHECK)
+        {
+            self.module.externs.push(ExternFn {
+                name: NATIVE_CALL_CHECK.into(),
+                params: vec![IrType::String],
+                return_type: IrType::Int(IntWidth::I32),
+            });
+        }
+        let text = self.module.intern_string(package);
+        let package = self.emit(InstKind::ConstString(text), IrType::String, span);
+        let allowed = self.emit(
+            InstKind::Call {
+                callee: NATIVE_CALL_CHECK.into(),
+                args: vec![package],
+            },
+            IrType::Int(IntWidth::I32),
+            span,
+        );
+        let no = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
+        let denied = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: allowed,
+                right: no,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let failure = self.new_block();
+        let continuation = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: denied,
+            then_block: failure,
+            else_block: continuation,
+        });
+        self.current = failure;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("permission errors are registered in the standard hierarchy");
+        self.throw_native_failure(
+            native.permission_denied,
+            "no consent to call native code",
+            span,
+        );
+        self.current = continuation;
+    }
+
     /// Lowers the arguments of a call into the parameters they fill.
     ///
     /// Named arguments are placed by name and omitted ones take their default.
@@ -39130,6 +39191,9 @@ impl<'a> FunctionLowering<'a> {
         // every argument is positional, so this needs none of the
         // held-argument reordering below.
         if let Some(signature) = self.checked.externs.get(&name).cloned() {
+            if let Some(package) = self.checked.native_consent_calls.get(&call.span).cloned() {
+                self.lower_native_consent_check(&package, call.span);
+            }
             let expected: Vec<IrType> = signature
                 .params
                 .iter()
