@@ -1037,9 +1037,6 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
             }
         }
     }
-    for (index, text) in texts.iter().enumerate() {
-        write_text_key(array, index, key_size, 0, key_size, text.as_deref());
-    }
     array
 }
 
