@@ -1153,6 +1153,8 @@ pub struct CheckedProgram {
     /// `std.testing` calls, keyed by call span, as the statements that carry
     /// each one out.
     pub testing_calls: HashMap<Span, Block>,
+    /// Whether the program carries the registry `zirk test` appends.
+    pub uses_test_runner: bool,
     /// Compiler-owned `std.environment` static calls resolved from the
     /// bundled class declaration and exact signature.
     pub standard_environment_calls: HashMap<Span, String>,
@@ -2614,6 +2616,8 @@ struct Checker<'a> {
     testing_calls: HashMap<Span, Block>,
     /// How many ranges of spans `std.testing` rewrites have taken.
     synth_count: u32,
+    /// Whether the program calls into the test runner.
+    uses_test_runner: bool,
     standard_environment_calls: HashMap<Span, String>,
     standard_network_calls: HashMap<Span, String>,
     standard_http_calls: HashMap<Span, String>,
@@ -3787,6 +3791,7 @@ impl<'a> Checker<'a> {
             standard_stream_calls: HashMap::new(),
             testing_calls: HashMap::new(),
             synth_count: 0,
+            uses_test_runner: false,
             standard_environment_calls: HashMap::new(),
             standard_network_calls: HashMap::new(),
             standard_http_calls: HashMap::new(),
@@ -4914,6 +4919,7 @@ impl<'a> Checker<'a> {
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
             testing_calls: self.testing_calls,
+            uses_test_runner: self.uses_test_runner,
             standard_environment_calls: self.standard_environment_calls,
             standard_network_calls: self.standard_network_calls,
             standard_http_calls: self.standard_http_calls,

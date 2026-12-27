@@ -10,8 +10,11 @@
 
 use super::*;
 use crate::synth::Synth;
-use crate::testing::{TestFileKind, is_testing_decorator, test_file_kind, test_options};
+use crate::testing::{
+    EVENT, INIT, NEXT, RETURNED, TestFileKind, is_testing_decorator, test_file_kind, test_options,
+};
 use zirk_ast::DecoratorApplication;
+use zirk_runtime_core::test_protocol as protocol;
 
 /// The declaration a testing decorator is written on.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -26,6 +29,7 @@ impl Checker<'_> {
     pub(super) fn check_testing_declarations(&mut self, program: &Program) {
         for function in &program.functions {
             self.check_testing_target(program, &function.decorators, Target::Function);
+            self.check_test_signature(program, function);
         }
         for class in &program.classes {
             self.check_testing_class(program, class);
@@ -46,6 +50,47 @@ impl Checker<'_> {
                     Some("move what both need into an ordinary file".into()),
                 );
             }
+        }
+    }
+
+    /// The appended test registry names the assertion failure in the test
+    /// file, whether or not that file imports it.
+    fn name_assertion_error_for_registry(&mut self, file: FileId) {
+        let Some(error) = self
+            .classes
+            .iter()
+            .find(|class| {
+                self.is_declared_by(&class.name, class.span, "std.testing", "AssertionError")
+            })
+            .map(|class| class.name.clone())
+        else {
+            return;
+        };
+        self.imported
+            .entry(file)
+            .or_default()
+            .insert(error.clone(), error);
+    }
+
+    fn check_test_signature(&mut self, program: &Program, function: &zirk_ast::FnDecl) {
+        let Some(application) = function.decorators.iter().find(|application| {
+            matches!(application.name.name.as_str(), "test" | "e2e")
+                && is_testing_decorator(program, application)
+        }) else {
+            return;
+        };
+        let returns_outcome = function
+            .return_type
+            .as_ref()
+            .is_none_or(|ty| matches!(ty.name.as_str(), "Void" | "Result"));
+        if !returns_outcome || !function.type_params.is_empty() {
+            self.error(
+                codes::TEST_DECORATOR,
+                application.span,
+                format!("`{}` cannot be a test", function.name.name),
+                "a test is not generic and returns `Void` or `Result<Void, E>`",
+                None,
+            );
         }
     }
 
@@ -268,6 +313,58 @@ fn returns_early(source: &str) -> bool {
 }
 
 impl Checker<'_> {
+    /// The calls the test registry makes into the runtime, which no source
+    /// can name.
+    fn check_test_intrinsic(&mut self, expr: &CallExpr, name: &str) -> Type {
+        self.uses_test_runner = true;
+        if name == INIT {
+            self.name_assertion_error_for_registry(expr.span.file);
+        }
+        if name == RETURNED {
+            self.rewrite_returned_error(expr);
+            return Type::VOID;
+        }
+        for arg in &expr.args {
+            self.check_expr(&arg.value);
+        }
+        match name {
+            NEXT => Type::INT32,
+            _ => Type::VOID,
+        }
+    }
+
+    /// `$test_returned(case, error)` reports the error's text, rendered as an
+    /// assertion renders a value.
+    fn rewrite_returned_error(&mut self, expr: &CallExpr) {
+        let mut rewrite = Rewrite {
+            call: expr.span,
+            title: String::new(),
+            location: String::new(),
+            error: String::new(),
+            synth: self.synth_at(expr.span.file),
+            statements: Vec::new(),
+        };
+        self.scopes.push();
+        let error = self.evaluate(&mut rewrite, &expr.args[1].value, None);
+        let shown = self.shown(&mut rewrite, &error);
+        let mut args = vec![
+            rewrite.int(protocol::RETURNED_ERROR.into()),
+            expr.args[0].value.clone(),
+            shown,
+        ];
+        for _ in 0..3 {
+            args.push(rewrite.text(""));
+        }
+        let callee = rewrite.path(EVENT);
+        let call = rewrite.call(callee, args);
+        let report = rewrite.statement(call);
+        self.check_rewritten(&mut rewrite, report);
+        self.scopes.pop();
+        let statements = std::mem::take(&mut rewrite.statements);
+        let block = rewrite.block(statements);
+        self.testing_calls.insert(expr.span, block);
+    }
+
     /// Constructors of synthesized nodes whose spans follow every earlier one,
     /// past the end of the file, so that nothing the checker records for them
     /// meets the record of another node.
@@ -1124,6 +1221,11 @@ impl Checker<'_> {
     /// Checks `assert.x(...)` and `expect(subject).to_x(...)`; `None` for any
     /// other call.
     pub(super) fn check_testing_call(&mut self, expr: &CallExpr) -> Option<Type> {
+        if let Expr::Path(callee) = &*expr.callee
+            && [INIT, NEXT, EVENT, RETURNED].contains(&callee.name.as_str())
+        {
+            return Some(self.check_test_intrinsic(expr, &callee.name));
+        }
         if self.is_testing_expect(&expr.callee) {
             self.error(
                 codes::ASSERTION,

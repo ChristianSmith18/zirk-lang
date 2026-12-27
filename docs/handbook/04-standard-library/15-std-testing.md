@@ -10,11 +10,12 @@ Tests use the same language, type system, visibility, resource, task, and
 permission rules as ordinary source files. Testing APIs improve observation and
 reporting; they do not weaken the program being tested.
 
-> **Implementation status:** `assert`, `expect`, `AssertionError`, and the
-> placement rules of the testing decorators are implemented. Sections marked as
-> planned describe the target 1.x contract. The dedicated
-> [Testing](../08-testing/README.md) unit owns runner isolation, CI,
-> deterministic facilities, and benchmark methodology in greater depth.
+> **Implementation status:** `assert`, `expect`, `AssertionError`, the placement
+> rules of the testing decorators, and `zirk test` for `@test` and `@e2e`
+> functions are implemented. Suites, hooks, fixtures, cases, snapshots and
+> benchmarks describe the planned 1.x contract. The dedicated
+> [Testing](../08-testing/README.md) unit owns runner behavior and benchmark
+> methodology in greater depth.
 
 ## Imports and discovery
 
@@ -353,15 +354,15 @@ and other explicitly deterministic test facilities. Every affected failure
 prints its reproduction seed. It does not control `SecureRandom` or
 cryptographic behavior.
 
-`--jobs` bounds concurrent test execution. `1` is serial; the default derives
-from `System.available_parallelism` and runner resource limits. Suite and test
-isolation constraints can reduce concurrency but never exceed the requested
-bound.
+`--jobs` bounds how many test files run at once. `1` is serial; the default is
+the available parallelism.
 
-The target `--report human` output is readable by default. `json` is intended as
-a stable structured format for Zirk tooling and CI; `junit` provides ecosystem
-interoperability. Report fields and secret/path redaction are requirements for
-the future reporter and are not implemented or verified today.
+`--report human` is the default, `json` is for tooling and CI, and `junit` for
+other ecosystems. Every format escapes text from the program under test. Secret
+values are redacted where the program renders them; what a test prints itself is
+reported as written.
+
+`--update-snapshots` is planned with snapshots.
 
 ## Benchmarks
 
@@ -389,17 +390,10 @@ failure remain separate report and exit categories.
 
 ## Failure diagnostics
 
-Failures show the original source location, evaluated actual and expected
-values, a type-appropriate diff, suite/case path, seed, and relevant bounded
-task/fixture context. Collection, text, JSON, and multiline values use structured
-diffs. Output is bounded and truncation is identified rather than silently
-hiding which side differed.
-
-When these testing diagnostics are implemented, they must not print
-`SecretString`, authorization fields, private environment values, or
-unapproved filesystem contents. Machine-readable reports must preserve the same
-redaction guarantees as terminal output. No `zirk test` diagnostic or reporter
-currently exists to validate this behavior.
+A failure shows the source location, the expected and actual values, the test's
+name, what it printed, the operations it was refused, and the seed when one was
+given. Output is bounded and truncation is marked. Suite paths, structured
+diffs and fixture context are planned.
 
 ---
 

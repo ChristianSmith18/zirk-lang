@@ -88,6 +88,8 @@ mod sync_mutex;
 mod task;
 #[path = "../src/temporal.rs"]
 mod temporal;
+#[path = "../src/test_channel.rs"]
+mod test_channel;
 #[path = "../src/timer.rs"]
 mod timer;
 

@@ -1,6 +1,11 @@
 //! The compile-time side of `std.testing` that tools share with the checker:
 //! which files hold tests and what the testing decorators declare.
 
+mod registry;
+
+pub(crate) use registry::{EVENT, INIT, NEXT, RETURNED};
+pub use registry::{TestCase, TestRegistry, append_test_registry};
+
 use std::path::Path;
 use zirk_ast::{CollectionElement, DecoratorApplication, Expr, Program};
 use zirk_diagnostics::{FileId, Span};

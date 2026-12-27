@@ -676,7 +676,18 @@ fn denial_text(attempted: &str, resource: &str, requester: &str) -> String {
     )
 }
 
+/// Every denial reaches a test runner, so that a case that failed after one is
+/// reported as that. The warning below is printed once.
+fn report_denial_to_test_runner(capability: &str, resource: &str) {
+    crate::test_channel::send(
+        zirk_runtime_core::test_protocol::DENIED,
+        0,
+        [capability, resource, "", ""],
+    );
+}
+
 fn warn_denied(capability: &str, resource: &str, requester: &str) {
+    report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mut warned = warned
@@ -694,6 +705,7 @@ fn warn_scoped_denial(
     extent: FilesystemScopeExtent,
     requester: &str,
 ) {
+    report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{operation}\0{extent:?}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mut warned = warned

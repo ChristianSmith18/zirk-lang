@@ -25,3 +25,9 @@ pub mod zpkg;
 
 #[cfg(feature = "backend")]
 pub mod driver;
+#[cfg(all(feature = "backend", unix))]
+mod test_child;
+#[cfg(all(feature = "backend", unix))]
+pub mod test_command;
+#[cfg(all(feature = "backend", unix))]
+mod test_report;

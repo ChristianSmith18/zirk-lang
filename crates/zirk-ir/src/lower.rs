@@ -767,6 +767,9 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     // function table).
     let nanos = IrType::Int(IntWidth::I64);
     let f64 = IrType::Float(FloatWidth::F64);
+    if checked.uses_test_runner {
+        module.externs.extend(testing::externs());
+    }
 
     module.externs.extend([
         ExternFn {
@@ -11510,9 +11513,7 @@ impl<'a> FunctionLowering<'a> {
                 self.emit_checked_binary(op, left, right, operand_type, span)
             }
 
-            ast::Expr::Call(e) if self.checked.testing_calls.contains_key(&e.span) => {
-                self.lower_testing_call(e.span)
-            }
+            ast::Expr::Call(e) if self.is_testing_call(e) => self.lower_testing_call(e),
 
             ast::Expr::Call(e)
                 if matches!(&*e.callee, ast::Expr::Field(field)
@@ -37958,6 +37959,9 @@ impl<'a> FunctionLowering<'a> {
     /// them would leave a value nobody reads.
     fn lower_expr_for_effect(&mut self, expr: &ast::Expr) {
         match expr {
+            ast::Expr::Call(e) if self.is_testing_call(e) => {
+                let _ = self.lower_testing_call(e);
+            }
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
                 let _ = self.lower_exception_intrinsic_call(e, expr.span());
             }

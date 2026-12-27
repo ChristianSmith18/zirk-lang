@@ -51,5 +51,6 @@ pub mod regex;
 pub mod scalar;
 pub mod stdin;
 pub mod temporal;
+pub mod test_protocol;
 pub mod text;
 pub mod zoned_temporal;

@@ -113,6 +113,11 @@ impl Synth {
         })
     }
 
+    pub(crate) fn call_named(&mut self, function: &str, args: Vec<Expr>) -> Expr {
+        let callee = self.path(function);
+        self.call(callee, args)
+    }
+
     pub(crate) fn method(&mut self, object: Expr, name: &str) -> Expr {
         let callee = self.field(object, name);
         self.call(callee, Vec::new())

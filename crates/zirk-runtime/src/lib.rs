@@ -120,6 +120,7 @@ mod sync_rwlock;
 #[allow(dead_code)]
 mod task;
 mod temporal;
+mod test_channel;
 #[allow(dead_code)]
 mod timer;
 

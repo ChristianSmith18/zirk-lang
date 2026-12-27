@@ -18,6 +18,7 @@ use std::io::{IsTerminal, Write};
 use std::sync::{Mutex, Once, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use zirk_runtime_core::stdin as stdin_core;
+use zirk_runtime_core::test_protocol;
 
 const BLOCK_BYTES: usize = 8 * 1024;
 
@@ -30,6 +31,9 @@ const EXIT_LOCK_LIMIT: Duration = Duration::from_secs(1);
 static PENDING: Mutex<Vec<u8>> = Mutex::new(Vec::new());
 
 fn write_stdout(parts: [&str; 2]) {
+    if crate::test_channel::output(test_protocol::OUTPUT, &parts) {
+        return;
+    }
     static TERMINAL: OnceLock<bool> = OnceLock::new();
     // A failed write is not turned into a panic: standard output can
     // legitimately be closed —a pipe that ended— and that is not a program
@@ -164,6 +168,9 @@ pub unsafe extern "C" fn zirk_io_eprintln(handle: *const c_void) {
         Some(string) => unsafe { string.as_str() },
         None => "",
     };
+    if crate::test_channel::output(test_protocol::ERROR_OUTPUT, &[text, LINE_BREAK]) {
+        return;
+    }
     // Keeps the two streams in program order when they share a destination.
     let _ = flush_stdout();
     let stderr = std::io::stderr();
@@ -183,6 +190,9 @@ pub unsafe extern "C" fn zirk_io_eprint(handle: *const c_void) {
         Some(string) => unsafe { string.as_str() },
         None => "",
     };
+    if crate::test_channel::output(test_protocol::ERROR_OUTPUT, &[text]) {
+        return;
+    }
     // Keeps the two streams in program order when they share a destination.
     let _ = flush_stdout();
     let stderr = std::io::stderr();
