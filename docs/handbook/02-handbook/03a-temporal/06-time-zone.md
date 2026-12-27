@@ -48,7 +48,8 @@ main();
 | `zone.is_dst_at(instant)` | `Boolean` | Implemented |
 | `zone.abbreviation_at(instant)` | `String` | Implemented |
 | `zone.local_datetime_at(instant)` | `DateTime` | Implemented |
-| `TimeZone.UTC`, `TimeZone.system()` | `TimeZone` | Target API; not currently exposed |
+| `TimeZone.UTC` | `TimeZone` | Implemented; always available |
+| `TimeZone.system()` | `Result<TimeZone, LocaleError>` | Implemented; `TZ`, then the host configuration. An unknown or missing zone is an error, never UTC. Without `TZ`, only Unix hosts are read |
 
 The runtime and browser interpreter share the pinned rules. Local native and
 interpreter parity covers aliases, invalid identifiers, fixed offsets,

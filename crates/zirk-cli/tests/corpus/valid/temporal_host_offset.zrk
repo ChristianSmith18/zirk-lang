@@ -1,0 +1,28 @@
+import { stdout } from std.io;
+import { Clock, Period } from std.time;
+
+// Local civil time comes from the host's zone at the clock's own instant.
+class Stopped extends Clock {
+    private inmut at: Instant;
+    construct(at: Instant) {
+        super();
+        this.at = at;
+    }
+    #override now(): Instant { return this.at; }
+}
+
+fn show(text: String): Void {
+    match Instant.parse(text) {
+        Ok(at) => { stdout.println(DateTime.now_local(Stopped(at))); }
+        Error(_) => { stdout.println("invalid instant"); }
+    };
+}
+
+fn main(): Void {
+    show("2026-01-15T23:30:00Z");
+    show("2026-07-15T23:30:00Z");
+    inmut period: Period = Period.months(14);
+    stdout.println(period);
+    stdout.println(period.to_string() + " {period}");
+}
+main();

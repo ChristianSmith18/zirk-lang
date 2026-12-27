@@ -1,0 +1,30 @@
+import { stdout } from std.io;
+import { Date, DateTime, Period, Time } from std.time;
+
+fn main(): Void {
+    // Month end clamps; a leap day clamps when subtracting a year.
+    stdout.println(Date(2028, 1, 31) + Period(0, 1, 0, 0));
+    stdout.println(Date(2028, 2, 29) - Period.years(1));
+    stdout.println(Date(2027, 1, 31) + Period.months(1));
+    stdout.println(Date(2028, 3, 31) - Period.months(1));
+    // Months apply before weeks and days.
+    stdout.println(Date(2028, 1, 31) + Period(0, 1, 0, 1));
+    stdout.println(DateTime(Date(2028, 1, 31), Time(13, 14, 15)) + Period(0, 1, 1, 2));
+    stdout.println(DateTime(Date(1969, 12, 31), Time(23, 59, 59)) - Period(1, 0, 0, -1));
+    mut date = Date(2026, 1, 1);
+    date += Period.days(3);
+    date -= Period.weeks(1);
+    stdout.println(date);
+    try {
+        stdout.println(Date(2026, 1, 1) + Period.years(2147483647));
+    } catch ArithmeticOverflowError(error) {
+        stdout.println("date out of range");
+    }
+    try {
+        stdout.println(DateTime(Date(2026, 1, 1), Time(0, 0)) - Period.years(2147483647));
+        stdout.println(DateTime(Date(2026, 1, 1), Time(0, 0)) - Period.years(2147483647) - Period.years(2147483647));
+    } catch ArithmeticOverflowError(error) {
+        stdout.println("datetime out of range");
+    }
+}
+main();

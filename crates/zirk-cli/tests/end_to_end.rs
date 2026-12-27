@@ -17600,6 +17600,77 @@ fn collections_conversions_reject_keys_that_are_not_admitted() {
     }
 }
 
+#[test]
+fn temporal_library_corpus_programs_run_natively() {
+    for name in [
+        "temporal_period_arithmetic",
+        "temporal_durations",
+        "temporal_clocks",
+        "temporal_monotonic_clock",
+        "generic_class_built_in_generic_code",
+        "duration_negation_as_argument",
+        "temporal_duration_period_members",
+        "temporal_pattern_parsing",
+        "temporal_zones",
+        "temporal_typed_values",
+    ] {
+        let source = corpus("valid").join(format!("{name}.zrk"));
+        let output = zirk_with_runtime_env("run", &source, name, &format!("{name}.zrk"), &[], &[]);
+        assert_eq!(
+            output.status, 0,
+            "{name}\nstdout:\n{}\nstderr:\n{}",
+            output.stdout, output.stderr
+        );
+        let expected = std::fs::read_to_string(corpus("valid").join(format!("{name}.out")))
+            .expect("the program has an expected output");
+        assert_eq!(normalize(&output.stdout), normalize(&expected), "{name}");
+    }
+}
+
+#[test]
+fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
+    let source = corpus("valid").join("temporal_system_zone.zrk");
+    for (tz, expected) in [
+        ("Europe/Madrid", "Europe/Madrid"),
+        ("Not/AZone", "no valid zone"),
+        ("", "no valid zone"),
+    ] {
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            "temporal_system_zone",
+            "temporal_system_zone.zrk",
+            &[],
+            &[("TZ", tz)],
+        );
+        assert_eq!(output.status, 0, "{tz}: {}", output.stderr);
+        assert_eq!(
+            normalize(&output.stdout),
+            format!("true\n0\n{expected}\n"),
+            "{tz}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clock_uses_the_host_offset_of_its_own_instant() {
+    let source = corpus("valid").join("temporal_host_offset.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "temporal_host_offset",
+        "temporal_host_offset.zrk",
+        &[],
+        &[("TZ", "Europe/Madrid")],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "2026-01-16T00:30:00\n2026-07-16T01:30:00\nP14M\nP14M P14M\n"
+    );
+}
+
 /// Consent given to the application's own code.
 fn application_scopes(
     resources: zirk_runtime_core::permission_grant::ResourceScopes,

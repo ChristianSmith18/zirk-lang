@@ -873,7 +873,7 @@ fn bundled_standard_sources(
             let package = package.split("::").next().unwrap_or(package);
             if matches!(
                 package,
-                "environment" | "fs" | "http" | "json" | "net" | "path"
+                "environment" | "fs" | "http" | "json" | "net" | "path" | "time"
             ) {
                 required_packages.insert(package.to_string());
             }
@@ -953,6 +953,11 @@ fn bundled_standard_sources(
             "path",
             include_str!("../../../stdlib/std/path/package.zrk"),
             vec![("path", include_str!("../../../stdlib/std/path/path.zrk"))],
+        ),
+        (
+            "time",
+            include_str!("../../../stdlib/std/time/package.zrk"),
+            Vec::new(),
         ),
     ];
 
@@ -3279,6 +3284,73 @@ fn main(): Void {
             "{response:?}"
         );
         assert!(response.output.is_empty(), "{response:?}");
+    }
+
+    fn run_std_time(source: &str) -> crate::contract::Response {
+        run(Request {
+            api_version: API_VERSION,
+            trace: None,
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "clock.zrk".into(),
+            limits: None,
+        })
+    }
+
+    #[test]
+    fn browser_run_accepts_a_manual_clock_without_reading_the_host() {
+        let response = run_std_time(
+            "import { stdout } from std.io;\n\
+             import { ManualClock } from std.time;\n\
+             fn main(): Void {\n\
+                 match Instant.parse(\"2026-12-31T23:30:00Z\") {\n\
+                     Ok(start) => {\n\
+                         inmut clock = ManualClock(start);\n\
+                         clock.advance(1h);\n\
+                         stdout.println(Instant.now(clock));\n\
+                         stdout.println(Date.today(clock));\n\
+                         stdout.println(Time.now_local(clock));\n\
+                     }\n\
+                     Error(_) => {}\n\
+                 };\n\
+             }",
+        );
+        assert!(response.failure.is_none(), "{response:?}");
+        assert_eq!(
+            response
+                .output
+                .iter()
+                .map(|event| event.text.as_str())
+                .collect::<String>(),
+            "2027-01-01T00:30:00+00:00\n2027-01-01\n00:30:00\n"
+        );
+    }
+
+    #[test]
+    fn browser_run_denies_ambient_clocks_through_clock_values() {
+        for read in [
+            "Clock.system.now()",
+            "Instant.now(Clock.system)",
+            "Date.today(Clock.system)",
+            "Clock.monotonic.now()",
+            "Date.today(TimeZone.UTC)",
+            "ZonedDateTime.now(TimeZone.UTC)",
+            "TimeZone.system()",
+        ] {
+            let response = run_std_time(&format!(
+                "import {{ Clock, TimeZone, ZonedDateTime }} from std.time;\nfn main(): Void {{ {read}; }}"
+            ));
+            assert!(
+                matches!(
+                    response.failure,
+                    Some(crate::contract::Failure {
+                        kind: FailureKind::Capability,
+                        ..
+                    })
+                ),
+                "{read}: {response:?}"
+            );
+        }
     }
 
     #[test]
