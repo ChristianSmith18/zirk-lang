@@ -7,8 +7,8 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
 - [x] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
 - [x] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
-- [ ] 1.6 Require the native capability and consent before a package's `unsafe` memory operations, and refuse them in precompiled packages; verify undeclared, denied, and approved cases.
-- [ ] 1.7 Verify requester attribution for decorator-generated code, trait defaults, and inherited field initializers that come from a dependency; correct any that run as the application.
+- [x] 1.6 Require the native capability and consent before a package's `unsafe` memory operations, and refuse them in precompiled packages; verify undeclared, denied, and approved cases.
+- [x] 1.7 Verify requester attribution for decorator-generated code, trait defaults, and inherited field initializers that come from a dependency; correct any that run as the application.
 
 ## 2. Source text safety
 
