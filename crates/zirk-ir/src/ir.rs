@@ -611,12 +611,32 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// The content-equality functions of a module while it is being lowered.
+#[derive(Debug, Clone, Default)]
+pub struct EqualityFunctions {
+    /// Symbols asked for so far, built or waiting.
+    pub(crate) requested: std::collections::BTreeSet<String>,
+    /// Those whose bodies are still to be built. A body asks for the types it
+    /// contains, so building them from a list keeps the native stack flat
+    /// however long that chain of types is.
+    pub(crate) pending: Vec<PendingEquality>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingEquality {
+    pub(crate) name: String,
+    pub(crate) ty: zirk_sema::Type,
+    pub(crate) ir: IrType,
+    pub(crate) substitution: std::collections::HashMap<u32, zirk_sema::Type>,
+    pub(crate) span: Span,
+}
+
 /// A compiled module: everything that came from one source file.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
-    /// Symbols of the content-equality functions already built.
+    /// Only lowering reads or fills this.
     #[serde(skip)]
-    pub equality_functions: std::collections::BTreeSet<String>,
+    pub equality_functions: EqualityFunctions,
     pub functions: Vec<Function>,
     /// The requester each source file's code runs as: the application or a
     /// package name. Standard-library files are absent and inherit their

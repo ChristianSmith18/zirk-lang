@@ -2951,6 +2951,19 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         module.functions.extend(lifted);
     }
 
+    while let Some(pending) = module.equality_functions.pending.pop() {
+        let lowering = FunctionLowering::new(
+            &mut module,
+            checked,
+            &declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let (function, lifted) = lowering.run_equality(pending);
+        module.functions.push(function);
+        module.functions.extend(lifted);
+    }
+
     // Types interned mid-lowering (an inferred sequence result's `List<T>`,
     // say, when no `List<T>` type ever appeared in checked source) missed the
     // `zirk_rt_array_from_list` registration above — declare the conversions
