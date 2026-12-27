@@ -11,7 +11,9 @@ use std::rc::Rc;
 
 use super::*;
 use crate::synth::Synth;
-use crate::testing::{BENCH_BATCH, EVENT, INIT, NEXT, RETURNED, SNAPSHOT, is_testing_decorator};
+use crate::testing::{
+    BENCH_BATCH, EVENT, INIT, KEEP, NEXT, RETURNED, SNAPSHOT, is_testing_decorator,
+};
 use zirk_ast::DecoratorApplication;
 
 impl Checker<'_> {
@@ -1137,6 +1139,7 @@ impl Checker<'_> {
         let stop = rewrite.break_when(done);
         let callee = rewrite.use_of(&measured);
         let call = rewrite.call(callee, Vec::new());
+        let call = rewrite.call_named(KEEP, vec![call]);
         let call = rewrite.statement(call);
         let current = rewrite.use_of(&index);
         let one = rewrite.int(1);
@@ -1175,7 +1178,8 @@ impl Checker<'_> {
     /// other call.
     pub(super) fn check_testing_call(&mut self, expr: &CallExpr) -> Option<Type> {
         if let Expr::Path(callee) = &*expr.callee
-            && [INIT, NEXT, EVENT, RETURNED, SNAPSHOT, BENCH_BATCH].contains(&callee.name.as_str())
+            && [INIT, NEXT, EVENT, RETURNED, SNAPSHOT, BENCH_BATCH, KEEP]
+                .contains(&callee.name.as_str())
         {
             return Some(self.check_test_intrinsic(expr, &callee.name));
         }

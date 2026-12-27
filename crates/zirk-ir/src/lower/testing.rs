@@ -43,6 +43,11 @@ fn intrinsic(callee: &ast::Expr) -> Option<ExternFn> {
     })
 }
 
+/// Keeps the value of its argument, whatever its type.
+fn is_keep(callee: &ast::Expr) -> bool {
+    matches!(callee, ast::Expr::Path(name) if name.name == "$test_keep")
+}
+
 /// The declarations a program that carries a test registry needs.
 pub(super) fn externs() -> impl Iterator<Item = ExternFn> {
     [
@@ -58,12 +63,19 @@ pub(super) fn externs() -> impl Iterator<Item = ExternFn> {
 
 impl FunctionLowering<'_> {
     pub(super) fn is_testing_call(&self, call: &ast::CallExpr) -> bool {
-        self.checked.testing_calls.contains_key(&call.span) || intrinsic(&call.callee).is_some()
+        self.checked.testing_calls.contains_key(&call.span)
+            || intrinsic(&call.callee).is_some()
+            || is_keep(&call.callee)
     }
 
     pub(super) fn lower_testing_call(&mut self, call: &ast::CallExpr) -> Operand {
         let span = call.span;
-        if let Some(function) = intrinsic(&call.callee) {
+        if is_keep(&call.callee) {
+            let value = self.lower_expr(&call.args[0].value);
+            if self.type_of_operand(value) != IrType::Void {
+                self.emit_effect(InstKind::Keep(value), span);
+            }
+        } else if let Some(function) = intrinsic(&call.callee) {
             let args = self.lower_held_args(&call.args, &function.params);
             let kind = InstKind::Call {
                 callee: function.name,
