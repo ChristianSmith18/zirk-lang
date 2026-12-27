@@ -5012,9 +5012,7 @@ mod tests {
             )
             .expect("standard module imports navigate to their module declaration");
         assert!(
-            module_definition
-                .path
-                .ends_with("stdlib/std/io/package.zrk"),
+            std::path::Path::new(&module_definition.path).ends_with("stdlib/std/io/package.zrk"),
             "{}",
             module_definition.path
         );
