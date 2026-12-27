@@ -6485,7 +6485,7 @@ async fn decode_request_content(request: &mut HttpRequestValues) -> Result<(), H
     Ok(())
 }
 
-fn simple_response(status: u16, body: &[u8]) -> HttpResponseValues {
+pub(crate) fn simple_response(status: u16, body: &[u8]) -> HttpResponseValues {
     HttpResponseValues {
         status: HttpStatusCode::new(status).expect("fixed response status is valid"),
         headers: Headers::new(),

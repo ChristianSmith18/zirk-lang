@@ -14,11 +14,16 @@ use std::time::{Duration, Instant};
 use zirk_runtime_core::http_values::HttpRequestValues;
 
 use crate::http_runtime::{HttpResponseValues, HttpRuntimeError, HttpServerIo};
-use crate::network_transport::{NetworkTransportError, PendingTlsStream, TcpListener, TlsListener};
+use crate::network_transport::{
+    AcceptError, NetworkTransportError, PendingTlsStream, TcpListener, TlsListener,
+    classify_accept_error,
+};
 use crate::task::TaskId;
 
 /// How often the owner looks again while it waits for one of its connections.
 const POLL: Duration = Duration::from_millis(2);
+/// Wait before accepting again when descriptors or buffers are exhausted.
+const ACCEPT_BACKOFF: Duration = Duration::from_millis(50);
 
 /// A listener the serving loop can admit connections from.
 pub(crate) enum Listener {
@@ -26,7 +31,7 @@ pub(crate) enum Listener {
     Tls(TlsListener),
 }
 
-enum Pending {
+pub(crate) enum Pending {
     Tcp(tokio::net::TcpStream),
     Tls(PendingTlsStream),
 }
@@ -45,27 +50,50 @@ pub(crate) struct Limits {
     pub drain_timeout: Duration,
 }
 
-impl Listener {
+/// Where the serving loop gets its connections.
+pub(crate) trait Acceptor {
     /// Waits for the next peer; `None` when shutdown was requested.
     fn accept(
         &self,
         shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<Pending>, NetworkTransportError> {
-        Ok(match self {
-            Self::Tcp(listener) => listener
-                .accept_until_shutdown(shutdown)?
-                .map(|(stream, _)| Pending::Tcp(stream.into_inner())),
-            Self::Tls(listener) => listener
-                .accept_pending_until_shutdown(shutdown)?
-                .map(Pending::Tls),
+    ) -> Result<Option<Pending>, AcceptError>;
+}
+
+impl Acceptor for Listener {
+    fn accept(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<Pending>, AcceptError> {
+        if *shutdown.borrow() {
+            return Ok(None);
+        }
+        let socket = match self {
+            Self::Tcp(listener) => listener.socket(),
+            Self::Tls(listener) => listener.socket(),
+        };
+        let accepted = crate::network_future::block_on_current(async {
+            tokio::select! {
+                accepted = socket.accept() => accepted.map(Some),
+                _ = shutdown.changed() => Ok(None),
+            }
         })
+        .map_err(|error| match error {
+            crate::network_future::NetworkFutureError::Cancelled => AcceptError::Cancelled,
+            crate::network_future::NetworkFutureError::CapacityExceeded => AcceptError::Backoff,
+        })?
+        .map_err(|error| classify_accept_error(&error))?;
+        Ok(accepted.map(|(stream, peer)| match self {
+            Self::Tcp(_) => Pending::Tcp(stream),
+            Self::Tls(listener) => Pending::Tls(listener.pending(stream, peer)),
+        }))
     }
 }
 
 /// Sleeps without unwinding, so a cancelled owner can still join its children.
 /// Returns `false` once the owner has been asked to cancel.
-fn pause() -> bool {
-    crate::network_future::block_on_current(async { tokio::time::sleep(POLL).await }).is_ok()
+fn pause(duration: Duration) -> bool {
+    crate::network_future::block_on_current(async move { tokio::time::sleep(duration).await })
+        .is_ok()
 }
 
 fn is_live(task: TaskId) -> bool {
@@ -103,10 +131,11 @@ impl Drop for HandlerSlot {
 }
 
 /// Admits and serves connections until the admission bound, a shutdown request
-/// or an accept failure, then waits for the admitted ones. Returns how many
-/// connections were served; a connection that fails still counts.
+/// or a listener that can no longer accept, then waits for the admitted ones.
+/// Returns how many connections were served; a connection that fails still
+/// counts.
 pub(crate) fn serve_listener<H>(
-    listener: &Listener,
+    listener: &impl Acceptor,
     limits: &Limits,
     shutdown: tokio::sync::watch::Receiver<bool>,
     handler: H,
@@ -122,7 +151,7 @@ where
     while accepted < limits.max_accepted && !*shutdown.borrow() {
         reap(&mut tasks);
         if tasks.len() >= limits.max_connections {
-            if !pause() {
+            if !pause(POLL) {
                 cancelled = true;
                 break;
             }
@@ -131,11 +160,23 @@ where
         let pending = match listener.accept(shutdown.clone()) {
             Ok(Some(pending)) => pending,
             Ok(None) => break,
-            Err(NetworkTransportError::Cancelled) => {
+            Err(AcceptError::Cancelled) => {
                 cancelled = true;
                 break;
             }
-            Err(error) => {
+            Err(retry @ (AcceptError::Retry | AcceptError::Backoff)) => {
+                let wait = if retry == AcceptError::Retry {
+                    POLL
+                } else {
+                    ACCEPT_BACKOFF
+                };
+                if !pause(wait) {
+                    cancelled = true;
+                    break;
+                }
+                continue;
+            }
+            Err(AcceptError::Fatal(error)) => {
                 failure = Some(match error {
                     NetworkTransportError::PermissionDenied => HttpRuntimeError::PermissionDenied,
                     NetworkTransportError::Timeout => HttpRuntimeError::Timeout,
@@ -174,7 +215,7 @@ where
                 crate::executor::cancel_current(task);
             }
             crate::executor::yield_now();
-        } else if !pause() {
+        } else if !pause(POLL) {
             cancelled = true;
         }
     }
@@ -206,4 +247,151 @@ fn serve_pending(
             ),
         };
     crate::http_runtime::serve_connection(stream, secure, header_timeout, handler)
+}
+
+/// Runs a test scenario on its own thread, so that a hang fails the test
+/// instead of stalling the run.
+#[cfg(test)]
+pub(crate) fn within<T: Send + 'static>(
+    limit: Duration,
+    scenario: impl FnOnce() -> T + Send + 'static,
+) -> T {
+    let (done, finished) = std::sync::mpsc::channel();
+    let thread = std::thread::spawn(move || {
+        let _ = done.send(scenario());
+    });
+    match finished.recv_timeout(limit) {
+        Ok(value) => value,
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            panic!("the scenario did not finish within {limit:?}")
+        }
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+            std::panic::resume_unwind(thread.join().unwrap_err())
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::executor::{Executor, await_task, spawn};
+    use std::cell::RefCell;
+    use std::collections::VecDeque;
+    use std::io::{Read, Write};
+
+    enum Step {
+        Fail(AcceptError),
+        Admit,
+    }
+
+    /// Fails as scripted and otherwise admits real loopback connections; a
+    /// finished script reads as a shutdown.
+    struct Scripted {
+        listener: tokio::net::TcpListener,
+        steps: RefCell<VecDeque<Step>>,
+    }
+
+    impl Acceptor for Scripted {
+        fn accept(
+            &self,
+            _shutdown: tokio::sync::watch::Receiver<bool>,
+        ) -> Result<Option<Pending>, AcceptError> {
+            match self.steps.borrow_mut().pop_front() {
+                None => Ok(None),
+                Some(Step::Fail(error)) => Err(error),
+                Some(Step::Admit) => {
+                    let (stream, _) =
+                        crate::network_future::block_on_current(self.listener.accept())
+                            .unwrap()
+                            .unwrap();
+                    Ok(Some(Pending::Tcp(stream)))
+                }
+            }
+        }
+    }
+
+    fn serve_scripted(peers: usize, steps: Vec<Step>) -> Result<u64, HttpRuntimeError> {
+        within(Duration::from_secs(30), move || {
+            let socket = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            socket.set_nonblocking(true).unwrap();
+            let address = socket.local_addr().unwrap();
+            let clients: Vec<_> = (0..peers)
+                .map(|_| {
+                    std::thread::spawn(move || {
+                        let mut stream = std::net::TcpStream::connect(address).unwrap();
+                        stream
+                            .set_read_timeout(Some(Duration::from_secs(10)))
+                            .unwrap();
+                        stream
+                            .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+                            .unwrap();
+                        let mut response = String::new();
+                        stream.read_to_string(&mut response).unwrap();
+                        assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+                    })
+                })
+                .collect();
+            let result = Arc::new(std::sync::Mutex::new(None));
+            let report = Arc::clone(&result);
+            Executor::new().run_with_root(move || {
+                let server = spawn(move || {
+                    let listener = crate::network_future::block_on_current(async move {
+                        tokio::net::TcpListener::from_std(socket).unwrap()
+                    })
+                    .unwrap();
+                    let scripted = Scripted {
+                        listener,
+                        steps: RefCell::new(steps.into()),
+                    };
+                    let limits = Limits {
+                        max_accepted: 100,
+                        max_connections: 4,
+                        max_handlers: 4,
+                        header_timeout: Duration::from_secs(5),
+                        drain_timeout: Duration::from_secs(5),
+                    };
+                    let (_keep, never) = tokio::sync::watch::channel(false);
+                    *report.lock().unwrap() =
+                        Some(serve_listener(&scripted, &limits, never, |_| {
+                            crate::http_runtime::simple_response(200, b"ok")
+                        }));
+                    0
+                });
+                await_task(server);
+                0
+            });
+            for client in clients {
+                client.join().unwrap();
+            }
+            result.lock().unwrap().take().unwrap()
+        })
+    }
+
+    #[test]
+    fn transient_accept_failures_do_not_end_serving() {
+        let served = serve_scripted(
+            2,
+            vec![
+                Step::Fail(AcceptError::Retry),
+                Step::Admit,
+                Step::Fail(AcceptError::Backoff),
+                Step::Fail(AcceptError::Retry),
+                Step::Admit,
+            ],
+        );
+        assert_eq!(served, Ok(2));
+    }
+
+    #[test]
+    fn an_unusable_listener_ends_serving_after_the_admitted_connections() {
+        let served = serve_scripted(
+            1,
+            vec![
+                Step::Admit,
+                Step::Fail(AcceptError::Fatal(NetworkTransportError::Io)),
+                Step::Admit,
+            ],
+        );
+        assert_eq!(served, Err(HttpRuntimeError::Transport));
+    }
 }

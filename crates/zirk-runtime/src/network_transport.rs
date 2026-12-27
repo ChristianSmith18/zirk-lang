@@ -221,6 +221,56 @@ impl From<NetworkPolicyError> for NetworkTransportError {
     }
 }
 
+/// Why an accept call of a serving loop produced no connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AcceptError {
+    /// One incoming connection failed; the listener is unaffected.
+    Retry,
+    /// The process or host is temporarily out of descriptors or buffers.
+    Backoff,
+    Cancelled,
+    /// The listener can no longer accept.
+    Fatal(NetworkTransportError),
+}
+
+pub(crate) fn classify_accept_error(error: &std::io::Error) -> AcceptError {
+    use std::io::ErrorKind;
+
+    if matches!(
+        error.kind(),
+        ErrorKind::ConnectionAborted | ErrorKind::ConnectionReset | ErrorKind::Interrupted
+    ) {
+        return AcceptError::Retry;
+    }
+    let code = error.raw_os_error();
+    #[cfg(unix)]
+    if let Some(code) = code {
+        if [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM].contains(&code) {
+            return AcceptError::Backoff;
+        }
+        // Errors of the incoming connection that accept reports on its behalf.
+        if [
+            libc::EPROTO,
+            libc::ENOPROTOOPT,
+            libc::ENETDOWN,
+            libc::ENETUNREACH,
+            libc::EHOSTDOWN,
+            libc::EHOSTUNREACH,
+            libc::EPERM,
+        ]
+        .contains(&code)
+        {
+            return AcceptError::Retry;
+        }
+    }
+    // WSAEMFILE and WSAENOBUFS.
+    #[cfg(windows)]
+    if matches!(code, Some(10024 | 10055)) {
+        return AcceptError::Backoff;
+    }
+    AcceptError::Fatal(NetworkTransportError::Io)
+}
+
 fn map_wait<T>(
     result: Result<T, crate::network_future::NetworkFutureError>,
 ) -> Result<T, NetworkTransportError> {
@@ -1650,9 +1700,8 @@ impl TlsListener {
             .map(|stream| (stream, peer)))
     }
 
-    /// Accepts the TCP connection of one peer and leaves its handshake to the
-    /// caller, so a slow handshake never holds up admission.
-    pub(crate) fn accept_pending_until_shutdown(
+    /// Accepts the TCP connection of one peer without running its handshake.
+    fn accept_pending_until_shutdown(
         &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<PendingTlsStream>, NetworkTransportError> {
@@ -1667,11 +1716,20 @@ impl TlsListener {
                 _ = shutdown.changed() => Ok(None),
             }
         }))??;
-        Ok(accepted.map(|(stream, peer)| PendingTlsStream {
+        Ok(accepted.map(|(stream, peer)| self.pending(stream, peer)))
+    }
+
+    /// An accepted connection of this listener, before its handshake.
+    pub(crate) fn pending(&self, stream: TokioTcpStream, peer: SocketAddr) -> PendingTlsStream {
+        PendingTlsStream {
             stream,
             peer,
             acceptor: tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config.0)),
-        }))
+        }
+    }
+
+    pub(crate) fn socket(&self) -> &TokioTcpListener {
+        &self.inner
     }
 }
 
@@ -1816,6 +1874,10 @@ pub struct TcpListener {
 }
 
 impl TcpListener {
+    pub(crate) fn socket(&self) -> &TokioTcpListener {
+        &self.inner
+    }
+
     pub fn bind(
         address: SocketAddr,
         grant: &EffectiveNetworkGrant,
@@ -1875,6 +1937,37 @@ mod tests {
     use super::*;
     use crate::executor::{Executor, await_task, cancel_current, spawn, yield_now};
     use crate::network_future::block_on_current;
+
+    #[test]
+    fn accept_failures_end_serving_only_when_the_listener_is_unusable() {
+        use std::io::{Error, ErrorKind};
+
+        for kind in [
+            ErrorKind::ConnectionAborted,
+            ErrorKind::ConnectionReset,
+            ErrorKind::Interrupted,
+        ] {
+            assert_eq!(
+                classify_accept_error(&Error::from(kind)),
+                AcceptError::Retry
+            );
+        }
+        #[cfg(unix)]
+        {
+            for code in [libc::EMFILE, libc::ENFILE, libc::ENOBUFS, libc::ENOMEM] {
+                assert_eq!(
+                    classify_accept_error(&Error::from_raw_os_error(code)),
+                    AcceptError::Backoff
+                );
+            }
+            for code in [libc::EBADF, libc::EINVAL, libc::ENOTSOCK] {
+                assert_eq!(
+                    classify_accept_error(&Error::from_raw_os_error(code)),
+                    AcceptError::Fatal(NetworkTransportError::Io)
+                );
+            }
+        }
+    }
 
     #[test]
     fn udp_connected_socket_preserves_datagrams_and_checks_destination_authority() {
