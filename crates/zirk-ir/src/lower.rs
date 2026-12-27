@@ -7206,6 +7206,38 @@ impl<'a> FunctionLowering<'a> {
         Held::Spilled(slot, ty)
     }
 
+    /// Fills the parameters a call omits with what `default` lowers for them,
+    /// in declaration order. A default may open blocks, so when one is needed
+    /// every argument is parked in a slot, the ones already computed too.
+    fn hold_omitted(
+        &mut self,
+        arguments: &mut [Option<Held>],
+        span: Span,
+        mut default: impl FnMut(&mut Self, usize) -> (Operand, IrType),
+    ) {
+        if arguments.iter().all(Option::is_some) {
+            return;
+        }
+        for held in arguments.iter_mut().flatten() {
+            if let Held::Value(value) = *held {
+                let ty = self.type_of_operand(value);
+                *held = self.park(value, ty, span);
+            }
+        }
+        for (index, argument) in arguments.iter_mut().enumerate() {
+            if argument.is_none() {
+                let (value, ty) = default(self, index);
+                *argument = Some(self.park(value, ty, span));
+            }
+        }
+    }
+
+    fn park(&mut self, value: Operand, ty: IrType, span: Span) -> Held {
+        let slot = self.declare_slot("<arg>", ty, span);
+        self.emit_effect(InstKind::Store(slot, value), span);
+        Held::Spilled(slot, ty)
+    }
+
     /// Recovers a held value in whatever block is current now.
     fn reload(&mut self, held: Held, span: Span) -> Operand {
         match held {
@@ -39690,14 +39722,14 @@ impl<'a> FunctionLowering<'a> {
         }
 
         let declaration = self.declarations.get(name.as_str()).copied();
+        self.hold_omitted(&mut fixed_slots, call.span, |this, index| {
+            let ty = this.ir_type(signature.params[index].ty);
+            (this.lower_default(declaration, index, ty, call.span), ty)
+        });
         let mut args: Vec<Operand> =
             Vec::with_capacity(fixed_count + variadic_info.is_some() as usize);
-        for (index, slot) in fixed_slots.into_iter().enumerate() {
-            let ty = self.ir_type(signature.params[index].ty);
-            args.push(match slot {
-                Some(held) => self.reload(held, call.span),
-                None => self.lower_default(declaration, index, ty, call.span),
-            });
+        for held in fixed_slots.into_iter().flatten() {
+            args.push(self.reload(held, call.span));
         }
         if let Some((list_id, _, _, list_slot)) = variadic_info {
             let list_ty = IrType::List(list_id);
@@ -39823,13 +39855,13 @@ impl<'a> FunctionLowering<'a> {
             }
         }
 
+        self.hold_omitted(&mut fixed_slots, call.span, |this, index| {
+            let ty = this.ir_type(params[index].ty);
+            (this.lower_param_default(&params[index], ty, call.span), ty)
+        });
         let mut args = Vec::with_capacity(fixed_count + variadic_info.is_some() as usize);
-        for (index, slot) in fixed_slots.into_iter().enumerate() {
-            let ty = self.ir_type(params[index].ty);
-            args.push(match slot {
-                Some(held) => self.reload(held, call.span),
-                None => self.lower_param_default(&params[index], ty, call.span),
-            });
+        for held in fixed_slots.into_iter().flatten() {
+            args.push(self.reload(held, call.span));
         }
         if let Some((list_id, _, _, list_slot)) = variadic_info {
             args.push(self.emit(InstKind::Load(list_slot), IrType::List(list_id), call.span));
