@@ -802,6 +802,19 @@ fn unicode_decimal_digit(ch: char) -> Option<u8> {
     Some(((original - first) % 10) as u8)
 }
 
+/// The standalone name of month `month` (1 through 12) in the locale.
+pub fn month_name(month: u8, locale_tag: &str) -> Result<String, LocaleError> {
+    let locale = require_locale_data(locale_tag)?;
+    let date =
+        Date::try_new_iso(2000, month, 1).map_err(|_| LocaleError::InvalidTemporalValue)?;
+    let formatter = DateTimeFormatter::try_new(
+        DateTimeFormatterPreferences::from(locale),
+        icu_datetime::fieldsets::M::long(),
+    )
+    .map_err(formatter_error)?;
+    Ok(formatter.format(&date).to_string())
+}
+
 /// Formats a local clock time using the hour-cycle preference of its locale.
 pub fn format_time(
     hour: u8,

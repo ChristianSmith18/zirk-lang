@@ -409,15 +409,15 @@ pub fn parse_time_text(text: &str) -> Option<i64> {
         return None;
     }
     let hour = digits(&text[0..2])? as i32;
-    let minute = digits(&text[3..5])? as i32;
+    let minute = digits(text.get(3..5)?)? as i32;
     let (second, nanos) = if b.len() == 5 {
         (0, 0)
     } else if b.len() >= 8 && b[5] == b':' {
-        let second = digits(&text[6..8])? as i32;
+        let second = digits(text.get(6..8)?)? as i32;
         let nanos = if b.len() == 8 {
             0
         } else if b[8] == b'.' && b.len() <= 18 {
-            let frac = &text[9..];
+            let frac = text.get(9..)?;
             let mut v = digits(frac)?;
             // Right-pad the fraction to nanosecond digits.
             for _ in frac.len()..9 {
@@ -440,8 +440,8 @@ pub fn parse_datetime_text(text: &str) -> Option<i128> {
     if b.len() < 16 || (b[10] != b'T' && b[10] != b' ') {
         return None;
     }
-    let days = parse_date_text(&text[..10])?;
-    let nanos = parse_time_text(&text[11..])?;
+    let days = parse_date_text(text.get(..10)?)?;
+    let nanos = parse_time_text(text.get(11..)?)?;
     Some(datetime_pack(days, nanos))
 }
 

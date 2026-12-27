@@ -734,7 +734,7 @@ fn datetime_unit_ok(unit: &str) -> bool {
 }
 
 /// Reads a `String` handle as `&str` (empty on a non-string or null).
-unsafe fn unit_str<'a>(handle: *const c_void) -> &'a str {
+pub(crate) unsafe fn unit_str<'a>(handle: *const c_void) -> &'a str {
     unsafe { crate::string::borrow(handle) }
         .map(|s| unsafe { s.as_str() })
         .unwrap_or("")

@@ -132,3 +132,39 @@ share class MonotonicClock {
         return Measurement<T>(value, elapsed);
     }
 }
+
+// Typed forms of the values the temporal members also accept as strings.
+
+share enum Weekday {
+    Monday,
+    Tuesday,
+    Wednesday,
+    Thursday,
+    Friday,
+    Saturday,
+    Sunday,
+}
+
+share enum CalendarUnit {
+    Year,
+    Month,
+    Week,
+    Day,
+    Hour,
+    Minute,
+    Second,
+}
+
+// Which instant a repeated local time names.
+share enum Overlap {
+    Reject,
+    Earlier,
+    Later,
+}
+
+// How a skipped local time moves.
+share enum Gap {
+    Reject,
+    Forward,
+    Backward,
+}

@@ -1405,6 +1405,8 @@ pub struct OwnershipProperties {
     pub share: bool,
 }
 
+mod temporal_library;
+
 impl CheckedProgram {
     /// Renders a checked type with this program's own symbol tables.
     ///
@@ -23788,7 +23790,7 @@ impl<'a> Checker<'a> {
                 let ok = !operand.nullable
                     && (matches!(operand.base, Base::Int(w) if w.signed())
                         || matches!(operand.base, Base::Float(_) | Base::Decimal)
-                        || operand.base == Base::Duration);
+                        || matches!(operand.base, Base::Duration | Base::Period));
                 if !ok && !operand.is_unknown() {
                     let found = self.name(operand);
                     self.error(
@@ -27522,6 +27524,16 @@ impl<'a> Checker<'a> {
             return self.check_path(&qualified);
         }
 
+        if let Expr::Path(base) = &*expr.object
+            && base.name == "TimeZone"
+            && expr.name.name == "UTC"
+            && !expr.safe
+            && self.scopes.lookup(&base.name).is_none()
+        {
+            self.scalar_static_accesses.insert(expr.span);
+            return Type::TIME_ZONE;
+        }
+
         if let Expr::Path(module) = &*expr.object
             && matches!(module.name.as_str(), "stdout" | "stderr")
             && matches!(expr.name.name.as_str(), "print" | "println" | "flush")
@@ -28132,6 +28144,9 @@ impl<'a> Checker<'a> {
                 ) =>
             {
                 return Type::INT32;
+            }
+            Base::Date | Base::DateTime if member.name == "weekday" => {
+                return self.check_weekday(member.span);
             }
             Base::DateTime if member.name == "is_leap_year" => {
                 return Type::BOOLEAN;
@@ -35535,11 +35550,11 @@ impl<'a> Checker<'a> {
                 }
                 return Type::UNKNOWN;
             }
+            self.check_name_argument(&expr.args[2].value, "Overlap", "the overlap policy");
+            self.check_name_argument(&expr.args[3].value, "Gap", "the gap policy");
             for (index, expected, label) in [
                 (0, Type::PERIOD, "the calendar period"),
                 (1, Type::DURATION, "the exact duration"),
-                (2, Type::STRING, "the overlap policy"),
-                (3, Type::STRING, "the gap policy"),
             ] {
                 let actual = self.check_expr(&expr.args[index].value);
                 if !actual.is_unknown() {
@@ -35686,6 +35701,16 @@ impl<'a> Checker<'a> {
                 self.scalar_static_accesses.insert(field.span);
                 return ty;
             }
+        }
+
+        if let Expr::Field(field) = &*expr.callee
+            && let Expr::Path(base) = &*field.object
+            && !field.safe
+            && self.scopes.lookup(&base.name).is_none()
+            && let Some(result) = self.check_temporal_static(expr, &base.name, &field.name.name)
+        {
+            self.scalar_static_accesses.insert(field.span);
+            return result;
         }
 
         if let Expr::Field(field) = &*expr.callee
@@ -36560,6 +36585,12 @@ impl<'a> Checker<'a> {
             // parsing-formatting. Recognized by receiver type and lowered
             // to runtime calls or pure comparisons — `d.is_before(x)`
             // names no declared method.
+            if !field.safe
+                && !object.nullable
+                && let Some(result) = self.check_temporal_member(expr, object, &field.name.name)
+            {
+                return result;
+            }
             if !field.safe && !object.nullable {
                 let zone_target = match (object.base, field.name.name.as_str()) {
                     (Base::Instant, "in_zone") => Some(Type::ZONED_DATE_TIME),
@@ -36610,11 +36641,9 @@ impl<'a> Checker<'a> {
                     }
                     return Type::UNKNOWN;
                 }
-                for (index, expected, label) in [
-                    (0, Type::TIME_ZONE, "the time zone"),
-                    (1, Type::STRING, "the overlap policy"),
-                    (2, Type::STRING, "the gap policy"),
-                ] {
+                self.check_name_argument(&expr.args[1].value, "Overlap", "the overlap policy");
+                self.check_name_argument(&expr.args[2].value, "Gap", "the gap policy");
+                for (index, expected, label) in [(0, Type::TIME_ZONE, "the time zone")] {
                     let actual = self.check_expr(&expr.args[index].value);
                     if !actual.is_unknown() {
                         self.expect_assignable(
@@ -36829,15 +36858,7 @@ impl<'a> Checker<'a> {
                         Some(Type::DATETIME)
                     }
                     "start_of" | "end_of" if expr.args.len() == 1 => {
-                        let arg = self.check_expr(&expr.args[0].value);
-                        if !arg.is_unknown() {
-                            self.expect_assignable(
-                                Type::STRING,
-                                arg,
-                                expr.args[0].value.span(),
-                                "the unit",
-                            );
-                        }
+                        self.check_name_argument(&expr.args[0].value, "CalendarUnit", "the unit");
                         let native = self
                             .native_exceptions
                             .expect("the exception hierarchy is registered");
@@ -36881,12 +36902,16 @@ impl<'a> Checker<'a> {
                     "format_locale_in_zone"
                         if expr.args.len() == 5 && object.base == Base::DateTime =>
                     {
+                        self.check_name_argument(
+                            &expr.args[3].value,
+                            "Overlap",
+                            "the overlap policy",
+                        );
+                        self.check_name_argument(&expr.args[4].value, "Gap", "the gap policy");
                         for (index, label) in [
                             (0, "the time-zone identifier"),
                             (1, "the locale"),
                             (2, "the style"),
-                            (3, "the overlap policy"),
-                            (4, "the gap policy"),
                         ] {
                             let arg = self.check_expr(&expr.args[index].value);
                             if !arg.is_unknown() {
@@ -37795,15 +37820,45 @@ impl<'a> Checker<'a> {
 
     /// `Instant.now(clock)` and the other current-value constructors given a
     /// `std.time` `Clock`.
-    fn check_clock_current_value(&mut self, target: Type, callee: Span, expr: &CallExpr) -> Type {
-        let clock = self.classes.iter().position(|class| {
+    /// The id of `std.time`'s `Clock`.
+    fn std_clock(&self) -> Option<usize> {
+        self.classes.iter().position(|class| {
             class.name == "Clock"
                 && self
                     .sources
                     .file(class.span.file)
                     .identity()
                     .is_some_and(|identity| identity.package == "std.time")
-        });
+        })
+    }
+
+    /// The clock of `ZonedDateTime.now(zone, clock)`, recorded for lowering
+    /// under the call's span.
+    fn check_clock_argument(&mut self, value: &Expr, call: Span) {
+        let actual = self.check_expr(value);
+        let Some(clock) = self.std_clock() else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                value.span(),
+                "the argument must be a `Clock`",
+                "`Clock` comes from `std.time`",
+                Some("write `import { Clock } from std.time;`".into()),
+            );
+            return;
+        };
+        if !actual.is_unknown() {
+            let expected = Type::of(Base::Class(clock as u32));
+            if actual.nullable
+                || !(expected.accepts(actual) || self.is_subclass_of(actual, expected))
+            {
+                self.expect_assignable(expected, actual, value.span(), "the clock");
+            }
+        }
+        self.clock_reads.insert(call, clock as u32);
+    }
+
+    fn check_clock_current_value(&mut self, target: Type, callee: Span, expr: &CallExpr) -> Type {
+        let clock = self.std_clock();
         let arity_ok = expr.args.len() == 1 && expr.args[0].name.is_none();
         let mut actual = Type::UNKNOWN;
         for arg in &expr.args {
@@ -37817,6 +37872,10 @@ impl<'a> Checker<'a> {
                 format!("received {} argument(s)", expr.args.len()),
                 None,
             );
+            return target;
+        }
+        if target == Type::DATE && actual == Type::TIME_ZONE {
+            self.scalar_static_accesses.insert(callee);
             return target;
         }
         let Some(clock) = clock else {
@@ -40243,6 +40302,9 @@ fn native_arithmetic(left: Type, right: Type, op: BinaryOp) -> Option<Type> {
         // `Duration` arithmetic.
         (Base::Duration, Base::Duration, Add | Sub) => Some(Type::DURATION),
         (Base::Duration, Base::Duration, Div) => Some(Type::FLOAT64),
+        (Base::Duration, Base::Duration, Rem) => Some(Type::DURATION),
+        (Base::Period, Base::Period, Add | Sub) => Some(Type::PERIOD),
+        (Base::Period, Base::Int(_), Mul) | (Base::Int(_), Base::Period, Mul) => Some(Type::PERIOD),
         (Base::Duration, Base::Int(_) | Base::Float(_) | Base::Decimal, Mul | Div)
         | (Base::Int(_) | Base::Float(_) | Base::Decimal, Base::Duration, Mul) => {
             Some(Type::DURATION)
