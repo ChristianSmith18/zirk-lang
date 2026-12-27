@@ -1,6 +1,10 @@
 package std.net.udp;
 
-import { SocketAddress } from std.net::address;
+// `Stringifiable` exists only when std.io is loaded, which `#override` needs.
+import { Stringifiable } from std.io;
+import { IPAddress, SocketAddress } from std.net::address;
+import { NetworkCause } from std.net::cause;
+import { UDPOptions } from std.net::options;
 
 share enum UDPError {
     InvalidAddress,
@@ -18,13 +22,26 @@ share enum UDPError {
     WrongOwner,
 }
 
-share class UDPResourceError implements Error {
+share class UDPResourceError implements Error, Stringifiable {
     private inmut reason: UDPError;
+    // The platform cause as it was when this error was made.
+    private inmut platform: NetworkCause?;
 
-    construct(reason: UDPError) { this.reason = reason; }
+    construct(reason: UDPError) {
+        this.reason = reason;
+        this.platform = NetworkCause.last();
+    }
+
+    // The captured cause is read through `cause`, not printed.
+    #override to_string(): String { return "UDPResourceError(reason: " + this.reason.to_string() + ")"; }
     message(): String { return this.reason.to_string(); }
     code(): String { return "UDP_RESOURCE"; }
-    cause(): Error? { return null; }
+    cause(): Error? {
+        match this.platform {
+            null => { return null; }
+            found => { return found; }
+        };
+    }
 }
 
 // One complete received packet. The peer is returned as a canonical numeric
@@ -71,6 +88,72 @@ share class UDPSocket implements Resource<UDPResourceError> {
         return UDPSocket.bind(address.as_udp_origin());
     }
 
+    static connect_with_options(
+        endpoint: String,
+        options: UDPOptions,
+    ): Result<UDPSocket, UDPError> {
+        return UDPSocket.open(60, options.encoded() + "\n" + endpoint);
+    }
+
+    static bind_with_options(
+        endpoint: String,
+        options: UDPOptions,
+    ): Result<UDPSocket, UDPError> {
+        return UDPSocket.open(61, options.encoded() + "\n" + endpoint);
+    }
+
+    // Changes the settings that `options` sets. Broadcast is off until a
+    // socket asks for it.
+    configure(options: UDPOptions): Result<Void, UDPError> {
+        return UDPSocket.discard(UDPSocket.run(62, this.handle, options.encoded()));
+    }
+
+    // Membership on one interface needs consent naming both:
+    // `udp-multicast://group%interface`.
+    join_multicast_on(group: IPAddress, interface_name: String): Result<Void, UDPError> {
+        return UDPSocket.discard(
+            UDPSocket.run(64, this.handle, group.as_string() + "\n" + interface_name));
+    }
+
+    leave_multicast_on(group: IPAddress, interface_name: String): Result<Void, UDPError> {
+        return UDPSocket.discard(
+            UDPSocket.run(65, this.handle, group.as_string() + "\n" + interface_name));
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, UDPError> {
+        return Error(UDPError.Closed);
+    }
+
+    private static run(op: Int32, handle: UInt64, text: String): Result<String, UDPError> {
+        mut data: Array<Byte> = Array(0);
+        return UDPSocket.operation_native(op, handle, text, data);
+    }
+
+    private static open(op: Int32, text: String): Result<UDPSocket, UDPError> {
+        return match UDPSocket.run(op, 0 as UInt64, text) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => UDPSocket.connect_ok(UDPSocket(handle));
+                Error(_) => UDPSocket.connect_error(UDPError.Io);
+            };
+            Error(error) => UDPSocket.connect_error(error);
+        };
+    }
+
+    private static discard(outcome: Result<String, UDPError>): Result<Void, UDPError> {
+        return match outcome {
+            Ok(_) => UDPSocket.done();
+            Error(error) => UDPSocket.failed(error);
+        };
+    }
+
+    private static done(): Result<Void, UDPError> { return Ok(UDPSocket.unit()); }
+    private static failed(error: UDPError): Result<Void, UDPError> { return Error(error); }
+
     send(bytes: Array<Byte>): Result<UInt64, UDPError> {
         return UDPSocket.send_native(this.handle, bytes);
     }
@@ -79,7 +162,8 @@ share class UDPSocket implements Resource<UDPResourceError> {
         return UDPSocket.send_to_native(this.handle, bytes, peer);
     }
 
-    // Limited IPv4 broadcast requires both a broadcast destination grant and
+    // The socket's `broadcast` option must be on. Limited IPv4 broadcast
+    // requires both a broadcast destination grant and
     // the corresponding UDP destination grant in the project permissions.
     send_broadcast(bytes: Array<Byte>, endpoint: String): Result<UInt64, UDPError> {
         return UDPSocket.send_broadcast_native(this.handle, bytes, endpoint);
@@ -109,9 +193,27 @@ share class UDPSocket implements Resource<UDPResourceError> {
         return UDPSocket.local_address_native(this.handle);
     }
 
+    // One whole datagram with its sender. A larger one is never cut short: it
+    // fails with `BufferLimitExceeded`, and `required_size` gives its size.
     receive(max_bytes: UInt64): Result<UDPDatagram, UDPError> {
         return UDPSocket.receive_native(this.handle, max_bytes);
     }
+
+    // The size of the last datagram that did not fit, or 0.
+    required_size(): UInt64 {
+        return match UDPSocket.run(63, this.handle, "") {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(required) => required;
+                Error(_) => 0 as UInt64;
+            };
+            Error(_) => 0 as UInt64;
+        };
+    }
+
+    receive_from(max_bytes: UInt64): Result<UDPDatagram, UDPError> {
+        return this.receive(max_bytes);
+    }
+
 
     close(): Result<Void, UDPResourceError> {
         return match UDPSocket.close_native(this.handle) {

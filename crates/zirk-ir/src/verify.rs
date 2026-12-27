@@ -368,6 +368,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpUrlNormalize { .. }
             | InstKind::HttpUrlResolve { .. }
             | InstKind::HttpValueOperation { .. }
+            | InstKind::NetworkOperation { .. }
             | InstKind::HttpResponseText { .. }
             | InstKind::HttpResponseHeaderValues { .. }
             | InstKind::HttpFormParse { .. }
@@ -376,6 +377,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpUploadClose { .. }
             | InstKind::HttpServerControlCreate
             | InstKind::HttpServerControlRequestShutdown { .. }
+            | InstKind::HttpServerApplyLimits { .. }
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpServerServeOnce { .. }
             | InstKind::HttpServerServeListener { .. }
@@ -6153,7 +6155,8 @@ fn verify_instruction(
             }
         }
 
-        InstKind::HttpValueOperation { text, enum_id, .. } => {
+        InstKind::HttpValueOperation { text, enum_id, .. }
+        | InstKind::NetworkOperation { text, enum_id, .. } => {
             expect(
                 inst.ty,
                 IrType::Enum(*enum_id),
@@ -6489,6 +6492,35 @@ fn verify_instruction(
                 report(format!(
                     "{position}: HttpServerControlRequestShutdown handle must be UInt64"
                 ));
+            }
+        }
+
+        InstKind::HttpServerApplyLimits {
+            header_bytes,
+            header_count,
+            body_bytes,
+            multipart_parts,
+            handler_timeout_ms,
+        } => {
+            expect(
+                inst.ty,
+                IrType::Boolean,
+                position,
+                "HttpServerApplyLimits",
+                report,
+            );
+            for value in [
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            ] {
+                if type_of(value) != Some(IrType::Int(IntWidth::U64)) {
+                    report(format!(
+                        "{position}: HttpServerApplyLimits limits must be UInt64"
+                    ));
+                }
             }
         }
 

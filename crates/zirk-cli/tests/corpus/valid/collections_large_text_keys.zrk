@@ -1,0 +1,52 @@
+// Snapshots of more text-bearing keys than the runtime has temporary roots,
+// with enough allocation for collections to run while they are read.
+import { stdout } from std.io;
+import { Map, Set } from std.collections;
+
+type Id = String | Int32;
+
+fn main(): Void {
+    mut pairs: Set<Tuple<Int32, String >> = Set();
+    mut mixed: Set<Id> = Set();
+    mut scores: Map<Tuple<String, Int32 >, Int32> = Map();
+    mut index: Int32 = 0;
+    while index < 4500 {
+        inmut label: String = "item " + index.to_string();
+        pairs.add((index, label));
+        inmut id: Id = label;
+        mixed.add(id);
+        scores.set((label, index), index);
+        index = index + 1;
+    }
+
+    mut matching: Int32 = 0;
+    for pair in pairs {
+        inmut noise: String = "noise " + pair[0].to_string() + pair[0].to_string();
+        if pair[1] == "item " + pair[0].to_string() {
+            matching = matching + 1;
+        }
+    }
+    stdout.println(matching.to_string());
+
+    mut texts: Int32 = 0;
+    for id in mixed {
+        inmut noise: String = "noise " + texts.to_string() + texts.to_string();
+        if id is String {
+            texts = texts + 1;
+        }
+    }
+    stdout.println(texts.to_string());
+
+    mut found: Int32 = 0;
+    for entry in scores {
+        inmut noise: String = "noise " + found.to_string() + found.to_string();
+        if scores.contains_key(entry[0]) {
+            found = found + 1;
+        }
+    }
+    stdout.println(found.to_string());
+    stdout.println((pairs.to_string().length > 4500).to_string());
+    stdout.println((scores.to_string().length > 4500).to_string());
+}
+
+main();

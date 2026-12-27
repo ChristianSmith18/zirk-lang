@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 use zirk_runtime_core::http_values::HttpRequestValues;
 
+use crate::http_limits::{ServerLimits, handler_expired};
 use crate::http_runtime::{HttpResponseValues, HttpRuntimeError, HttpServerIo};
 use crate::network_transport::{
     AcceptError, NetworkTransportError, PendingTlsStream, TcpListener, TlsListener,
@@ -48,6 +49,8 @@ pub(crate) struct Limits {
     pub header_timeout: Duration,
     /// Time admitted requests get after a shutdown request.
     pub drain_timeout: Duration,
+    /// What each request may carry and how long its handler may take.
+    pub server: ServerLimits,
 }
 
 /// Where the serving loop gets its connections.
@@ -115,12 +118,15 @@ struct HandlerSlot(Arc<AtomicUsize>);
 
 impl HandlerSlot {
     /// Waits cooperatively until fewer than `limit` handlers are running.
-    fn acquire(running: &Arc<AtomicUsize>, limit: usize) -> Self {
+    fn acquire(running: &Arc<AtomicUsize>, limit: usize) -> Option<Self> {
         while running.load(Ordering::Acquire) >= limit {
+            if crate::executor::current_task_cancel_requested() {
+                return None;
+            }
             crate::executor::sleep(POLL.as_nanos() as i64);
         }
         running.fetch_add(1, Ordering::AcqRel);
-        Self(Arc::clone(running))
+        Some(Self(Arc::clone(running)))
     }
 }
 
@@ -190,15 +196,16 @@ where
         let running = Arc::clone(&running);
         let max_handlers = limits.max_handlers;
         let header_timeout = limits.header_timeout;
+        let server = limits.server;
         // At executor task capacity the connection is dropped, which closes it.
         if let Ok(task) = crate::executor::try_spawn(move || {
-            let gated = move |request| {
-                let _slot = HandlerSlot::acquire(&running, max_handlers);
-                handler(request)
+            let gated = move |request| match HandlerSlot::acquire(&running, max_handlers) {
+                Some(_slot) => handler(request),
+                None => handler_expired(),
             };
             // A failure belongs to this connection: its peer has already been
             // answered or disconnected.
-            let _ = serve_pending(pending, header_timeout, gated);
+            let _ = serve_pending(pending, header_timeout, server, gated);
             0
         }) {
             tasks.push(task);
@@ -230,7 +237,8 @@ where
 fn serve_pending(
     pending: Pending,
     header_timeout: Duration,
-    handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
+    limits: ServerLimits,
+    handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
     let (stream, secure) =
         match pending {
@@ -246,7 +254,7 @@ fn serve_pending(
                 true,
             ),
         };
-    crate::http_runtime::serve_connection(stream, secure, header_timeout, handler)
+    crate::http_runtime::serve_connection(stream, secure, header_timeout, limits, handler)
 }
 
 /// Runs a test scenario on its own thread, so that a hang fails the test
@@ -349,6 +357,7 @@ mod tests {
                         max_handlers: 4,
                         header_timeout: Duration::from_secs(5),
                         drain_timeout: Duration::from_secs(5),
+                        server: ServerLimits::default(),
                     };
                     let (_keep, never) = tokio::sync::watch::channel(false);
                     *report.lock().unwrap() =
@@ -365,6 +374,30 @@ mod tests {
             }
             result.lock().unwrap().take().unwrap()
         })
+    }
+
+    #[test]
+    fn a_cancelled_wait_for_a_handler_slot_is_given_up() {
+        let _gc_guard = crate::collector::test_support::test_guard();
+        within(Duration::from_secs(30), || {
+            crate::executor::Executor::new().run_with_root(|| {
+                let refused = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let report = Arc::clone(&refused);
+                let waiter = crate::executor::spawn(move || {
+                    let running = Arc::new(AtomicUsize::new(1));
+                    let slot = HandlerSlot::acquire(&running, 1);
+                    report.store(slot.is_none(), Ordering::SeqCst);
+                    0
+                });
+                crate::executor::sleep(20_000_000);
+                crate::executor::cancel_current(waiter);
+                while !crate::executor::task_is_terminal(waiter) {
+                    crate::executor::sleep(1_000_000);
+                }
+                assert!(refused.load(Ordering::SeqCst));
+                0
+            });
+        });
     }
 
     #[test]

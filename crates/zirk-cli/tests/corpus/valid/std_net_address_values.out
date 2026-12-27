@@ -1,0 +1,24 @@
+10.0.0.0/8 10.2.3.4 true
+10.0.0.0/8 11.0.0.1 false
+::/0 10.0.0.1 false
+HostBitsSet
+InvalidPrefix
+xn--exmple-cua.com exämple.com
+InvalidHostName
+InvalidHostName
+0
+65535
+InvalidPort
+InvalidPort
+8.8.8.8
+IPv4
+Global
+2001:db8::1
+IPv6
+Documentation
+InvalidAddress
+InvalidAddress
+::1
+fe80::1%lo0 lo0
+InvalidAddress
+InvalidPort

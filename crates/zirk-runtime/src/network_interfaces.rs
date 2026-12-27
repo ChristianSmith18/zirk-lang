@@ -12,6 +12,22 @@ use zirk_runtime_core::network_policy::EffectiveNetworkGrant;
 pub const MAX_NETWORK_INTERFACE_RECORDS: usize = 256;
 pub const MAX_NETWORK_INTERFACE_NAME_BYTES: usize = 256;
 
+/// The host's index of a network interface, or 0 when it has none by that name.
+#[cfg(unix)]
+pub(crate) fn interface_index(name: &str) -> u32 {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return 0;
+    };
+    // SAFETY: `name` is a NUL-terminated string that outlives the call.
+    unsafe { libc::if_nametoindex(name.as_ptr()) }
+}
+
+/// Windows zone identifiers are the numeric interface index.
+#[cfg(not(unix))]
+pub(crate) fn interface_index(name: &str) -> u32 {
+    name.parse().unwrap_or(0)
+}
+
 /// One address assigned to an interface at snapshot time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInterfaceAddress {
@@ -51,6 +67,80 @@ impl NetworkInterfaceStatus {
             Self::LowerLayerDown => "lower_layer_down",
         }
     }
+}
+
+/// Whether `address` is the broadcast address of one of `networks`, each an
+/// interface address with its prefix length. `/31` and `/32` networks have no
+/// broadcast address.
+pub(crate) fn is_directed_broadcast(
+    address: std::net::Ipv4Addr,
+    networks: &[(std::net::Ipv4Addr, u8)],
+) -> bool {
+    networks.iter().any(|&(host, prefix)| {
+        (1..31).contains(&prefix) && u32::from(address) == u32::from(host) | (u32::MAX >> prefix)
+    })
+}
+
+/// Whether a datagram to `address` reaches more than one host: the limited
+/// broadcast address, or the broadcast address of a network this host is on.
+/// The interfaces are read for this decision only and never exposed.
+pub(crate) fn is_broadcast_destination(address: IpAddr) -> bool {
+    broadcast_destination(address, || Some(host_networks()?.into()))
+}
+
+/// Like [`is_broadcast_destination`], with a reading of the interfaces up to a
+/// second old. Only for a socket the operating system does not let broadcast,
+/// where the answer chooses the error and not what may be sent.
+pub(crate) fn is_broadcast_destination_recent(address: IpAddr) -> bool {
+    broadcast_destination(address, recent_host_networks)
+}
+
+type Networks = std::sync::Arc<[(std::net::Ipv4Addr, u8)]>;
+
+fn broadcast_destination(address: IpAddr, networks: impl FnOnce() -> Option<Networks>) -> bool {
+    let IpAddr::V4(address) = address else {
+        return false;
+    };
+    if address.is_broadcast() {
+        return true;
+    }
+    // A broadcast address has every host bit set, and a network that has one
+    // has at least two host bits.
+    if address.octets()[3] & 3 != 3 {
+        return false;
+    }
+    networks().is_some_and(|networks| is_directed_broadcast(address, &networks))
+}
+
+fn host_networks() -> Option<Vec<(std::net::Ipv4Addr, u8)>> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    Some(
+        interfaces
+            .into_iter()
+            .filter_map(|interface| match interface.addr {
+                if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
+                if_addrs::IfAddr::V6(_) => None,
+            })
+            .collect(),
+    )
+}
+
+/// A failed reading is not kept.
+fn recent_host_networks() -> Option<Networks> {
+    const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+    static RECENT: std::sync::Mutex<Option<(std::time::Instant, Networks)>> =
+        std::sync::Mutex::new(None);
+    let mut recent = RECENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((read, networks)) = &*recent
+        && read.elapsed() < FRESH_FOR
+    {
+        return Some(std::sync::Arc::clone(networks));
+    }
+    let networks: Networks = host_networks()?.into();
+    *recent = Some((std::time::Instant::now(), std::sync::Arc::clone(&networks)));
+    Some(networks)
 }
 
 /// Reads a stable, bounded snapshot. Any record that cannot be represented
@@ -128,6 +218,24 @@ fn snapshot_network_interfaces_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_networks_broadcast_address_is_told_apart_from_its_hosts() {
+        let networks = [
+            ("192.168.1.20".parse().unwrap(), 24),
+            ("10.4.0.9".parse().unwrap(), 14),
+            ("172.16.0.1".parse().unwrap(), 31),
+            ("203.0.113.7".parse().unwrap(), 32),
+        ];
+        let broadcast = |text: &str| is_directed_broadcast(text.parse().unwrap(), &networks);
+        assert!(broadcast("192.168.1.255"));
+        assert!(broadcast("10.7.255.255"));
+        assert!(!broadcast("192.168.1.254"));
+        assert!(!broadcast("192.168.2.255"));
+        assert!(!broadcast("10.4.255.255"));
+        assert!(!broadcast("172.16.0.1"));
+        assert!(!broadcast("203.0.113.7"));
+    }
 
     fn grant(inspect_interfaces: bool) -> EffectiveNetworkGrant {
         EffectiveNetworkGrant::from_verified_network_scopes(

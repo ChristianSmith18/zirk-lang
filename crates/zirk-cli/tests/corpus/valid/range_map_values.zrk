@@ -1,0 +1,13 @@
+// A range is a value a map can store.
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut values: Map<String, Range<Int32 >> = Map();
+    values.set("a", 1 .. 3);
+    values.set("b", 7 .. 8);
+    for n in values["a"] {
+        stdout.println(n.to_string());
+    }
+    stdout.println(values);
+}
+main();

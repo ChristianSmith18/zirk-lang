@@ -42,16 +42,17 @@ insertion order.
 > tuple snapshots, nullable `Decimal`, recursive enum payloads, direct union
 > alternatives (including nullable and tuple-contained unions), and mutable
 > reference identity, including enum payloads with `String`/`Char` fields.
-> Some recursive compositions remain rejected, including intersections and
-> aggregate combinations without a defined canonical Hash/Equal representation. Generated composition, GC-boundary and
+> Intersections of class and contract references are covered. A composition with
+> a part that has no canonical Hash/Equal, such as a callable or a record, is
+> rejected with a diagnostic that names that part. Generated composition, GC-boundary and
 > cross-target evidence is still incomplete. The 4096-byte inline union payload
 > limit is a defined representation boundary; oversized alternatives must be
 > rejected before backend emission.
 
 > **Sequence availability:** `Array<T>`, `List<T>` and `Range<T>` have eager
 > `map`, `filter`, `for_each`, `reduce`, `sum`, `count`, `collect`, `contains`,
-> `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, `zip`, and
-> nullable `first`/`last`; arrays and lists also have `reverse`, `sort`,
+> `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position` and `zip`;
+> arrays and lists also have nullable `first`/`last`, `reverse`, `sort`,
 > `sort_by` and `sort_with` (`List<T>` also has `pop`). `Array`, `List`, `Set`,
 > `Range`, `Deque`, `Queue` and `Stack` convert with `to_list`, `to_array` and
 > `to_set`, and with `to_map` when the elements are two-element tuples.
@@ -151,8 +152,15 @@ canonical stored equality representation. Text keys/elements use normalized
 content, and floating signed zero is normalized before hashing and comparison.
 Nested tuple and active enum-variant fields use normalized content snapshots
 for `String` and `Char`; nullable Decimal and the tested union key/element
-layouts use recursive capabilities. Intersections and other compositions
-without a canonical recursive descriptor are rejected before lowering. Set union, intersection,
+layouts use recursive capabilities. An intersection of class and contract
+references is matched by object identity, as each of its members is. A
+composition with a part that has no canonical Hash/Equal is rejected, and the
+diagnostic names that part. A record is never a key or element, alone or
+inside another type: it can be changed through another alias even when the
+declared type shows only immutable properties, so its content is not stable.
+Use a tuple of the values that identify it. This applies to `Map`, `Set`,
+`to_set`, `to_map` and `get_or_insert_with`. A key class that declares `_equals` with a
+signature `==` could not call is rejected. Set union, intersection,
 difference and symmetric difference preserve deterministic result order
 without mutating their inputs.
 Sets include union, intersection, difference, symmetric difference and subset,
@@ -291,7 +299,9 @@ order by code point; this does not make `<` available between them.
 A range is exact up to the last value of its element type, which may be any
 integer of up to 64 bits or `Duration`. A loop over a range that reaches that
 value ends there. 128-bit integers can be iterated from a range literal, but
-cannot be kept in a `Range<T>` value.
+cannot be kept in a `Range<T>` value. Creating a `Range<UInt64>` value with a
+written step of 2^63 or more raises `InvalidStepError`; a `for` over the range
+literal takes any step.
 
 ## Covariant iteration
 

@@ -10605,9 +10605,10 @@ fn nullable_scalar_collection_keys_are_accepted_when_the_layout_is_canonical() {
 fn invalid_map_values_fail_early_when_nullable_lookup_is_unsupported() {
     for (source, description) in [
         ("mut m: Map<String, Void> = Map();", "Void"),
-        ("mut m: Map<String, Fn(Int32) => Int32> = Map();", "Fn("),
-        ("mut m: Map<String, Range<Int32>> = Map();", "Range<Int32>"),
-        ("mut m: Map<String, Regex> = Map();", "Regex"),
+        (
+            "mut m: Map<String, Pointer<Int32>> = Map();",
+            "Pointer<Int32>",
+        ),
     ] {
         let output = rejected_body(source);
         assert!(
@@ -12881,6 +12882,191 @@ fn iteration_contracts_are_covariant_in_one_direction_only() {
 }
 
 #[test]
+fn collection_key_rejection_names_the_component() {
+    let rendered = rejected(&in_main(
+        "mut s: Set<Tuple<Int32, Fn() => Int32 >> = Set();",
+    ));
+    assert!(
+        rendered.contains("its component `() => Int32`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_intersection_of_references_is_admitted() {
+    accepted(
+        "contract Named { name(): String; }\n\
+         contract Aged { age(): Int32; }\n\
+         fn main(): Void {\n\
+             mut s: Set<Named & Aged> = Set();\n\
+             mut m: Map<Named & Aged, Int32> = Map();\n\
+         }",
+    );
+}
+
+#[test]
+fn collection_key_with_an_uncallable_equals_is_reported_once() {
+    let rendered = rejected(
+        "class Key {\n\
+             public construct() {}\n\
+             public _equals(): Boolean { return true; }\n\
+         }\n\
+         fn main(): Void {\n\
+             mut first: Set<Key> = Set();\n\
+             mut second: Set<Key> = Set();\n\
+         }",
+    );
+    assert_eq!(
+        rendered.matches("cannot call `_equals`").count(),
+        1,
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_of_a_self_referential_enum_ends() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(left: Tree, value: Int32) }\n\
+         fn main(): Void { mut s: Set<Tree> = Set(); }",
+    );
+    assert!(!rendered.is_empty());
+}
+
+#[test]
+fn collection_key_map_of_a_nullable_self_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { mut m: Map<Tree, Int32> = Map(); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_set_of_a_nullable_self_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { mut s: Set<Tree> = Set(); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_inferred_set_of_a_nullable_self_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { inmut s = Set(Tree.Leaf); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_inferred_map_of_a_nullable_self_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { inmut m = Map((Tree.Leaf, 1)); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_object_type_of_a_nullable_self_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { mut m: Map<{ tree: Tree }, Int32> = Map(); }",
+    );
+    assert!(!rendered.is_empty(), "{rendered}");
+}
+
+#[test]
+fn collection_key_map_of_a_mutual_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Other?) }\n\
+         enum Other { End, Back(tree: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { mut m: Map<Tree, Int32> = Map(); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_set_of_a_mutual_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Other?) }\n\
+         enum Other { End, Back(tree: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { mut s: Set<Tree> = Set(); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_inferred_set_of_a_mutual_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Other?) }\n\
+         enum Other { End, Back(tree: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { inmut s = Set(Tree.Leaf); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_inferred_map_of_a_mutual_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Other?) }\n\
+         enum Other { End, Back(tree: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { inmut m = Map((Tree.Leaf, 1)); }",
+    );
+    assert!(
+        rendered.contains("its component `() => Void`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_object_type_of_a_mutual_enum_names_the_function() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(child: Other?) }\n\
+         enum Other { End, Back(tree: Tree?, action: Fn() => Void) }\n\
+         fn main(): Void { mut m: Map<{ tree: Tree }, Int32> = Map(); }",
+    );
+    assert!(!rendered.is_empty(), "{rendered}");
+}
+
+#[test]
+fn opaque_and_container_map_values_are_admitted_but_have_no_nullable_form() {
+    accepted_body("mut m: Map<String, Fn(Int32) => Int32> = Map();");
+    accepted_body("mut m: Map<String, Range<Int32>> = Map();");
+    accepted_body("mut m: Map<String, Regex> = Map();");
+    let rendered = rejected(&in_main(
+        "mut m: Map<String, Regex> = Map();\n\
+         inmut found: Regex? = m.get(\"a\");",
+    ));
+    assert!(
+        rendered.contains("`Result<Regex, E>` cannot be projected"),
+        "{rendered}"
+    );
+}
+
+#[test]
 fn look_alike_names_in_one_scope_warn_and_point_at_both() {
     for source_text in [
         "fn main(): Void {\n mut pay = 1;\n mut p\u{0430}y = 2;\n}",
@@ -12914,6 +13100,78 @@ fn names_that_cannot_be_mistaken_do_not_warn() {
         let rendered = accepted_with_warnings(source_text);
         assert!(!rendered.contains("W0497"), "{source_text}\n{rendered}");
     }
+}
+
+/// A record can be changed through another alias, so no composition that holds
+/// one is a key; the diagnostic names the record and suggests a tuple.
+#[test]
+fn keys_that_hold_a_record_are_rejected_in_every_composition() {
+    let preamble = "type Row = { id: Int32 };\n\
+                    enum Wrapped { Value(row: Row), Empty }\n\
+                    enum Outer<T> { Some(value: T), Empty }\n\
+                    type Alias = Tuple<Int32, Row>;\n";
+    let keys = [
+        "Row",
+        "Row?",
+        "Tuple<Int32, Row>",
+        "Tuple<Boolean, Tuple<Row, String>>",
+        "Wrapped",
+        "Wrapped?",
+        "Outer<Row>",
+        "Outer<Tuple<Row, Int32>>",
+        "Row | String",
+        "Tuple<Int32, Row | String>",
+        "Alias",
+        "{ id: Int32 } & { name: String }",
+    ];
+    for key in keys {
+        for (family, declaration) in [
+            ("Set", format!("mut values: Set<{key}> = Set();")),
+            ("Map", format!("mut values: Map<{key}, Int32> = Map();")),
+        ] {
+            let output = rejected(&format!("{preamble}fn main(): Void {{ {declaration} }}"));
+            assert!(output.contains("unhashable"), "{family} {key}: {output}");
+            assert!(
+                output.contains("is a record") || output.contains("a record can"),
+                "{family} {key}: {output}"
+            );
+            assert!(output.contains("use a tuple"), "{family} {key}: {output}");
+        }
+    }
+}
+
+#[test]
+fn list_remove_by_position_has_the_element_type() {
+    accepted_body(
+        "mut wide: List<Int64> = List(1, 2);\n\
+         inmut at: Int64 = wide.remove(0);\n\
+         mut names: List<String> = List(\"a\", \"b\");\n\
+         inmut name: String = names.remove(0);\n\
+         inmut had: Boolean = names.remove(\"b\");\n\
+         mut numbers: List<Int32> = List(1, 2);\n\
+         inmut found: Boolean = numbers.remove(1);",
+    );
+    let output = rejected_body(
+        "mut names: List<String> = List(\"a\");\n\
+         inmut had: Boolean = names.remove(0);",
+    );
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+}
+
+#[test]
+fn array_and_list_constructors_infer_their_element_type() {
+    accepted_body(
+        "inmut names = List(\"a\", \"b\");\n\
+         inmut first: String = names[0];\n\
+         inmut numbers = Array(1, 2);\n\
+         inmut number: Int32 = numbers[0];\n\
+         inmut spread = List(0..3);\n\
+         inmut other: Int32 = spread[0];",
+    );
+    let output = rejected_body("inmut names = List(\"a\", 1);");
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    let output = rejected_body("inmut names = List();");
+    assert!(output.contains("needs a known element type"), "{output}");
 }
 
 #[test]
