@@ -30,7 +30,7 @@ fn request(codings: &str, body: Vec<u8>) -> (Result<(), HttpRuntimeError>, HttpR
         .unwrap();
     request.body = body;
     block_on_current(async move {
-        let result = decode_request_content(&mut request).await;
+        let result = decode_request_content(&mut request, MAX_HTTP_BUFFERED_BODY_BYTES).await;
         (result, request)
     })
     .unwrap()

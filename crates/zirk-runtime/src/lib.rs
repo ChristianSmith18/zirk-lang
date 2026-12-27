@@ -65,6 +65,7 @@ mod http3_transport;
 pub mod http_api;
 #[cfg(test)]
 mod http_identity_tests;
+mod http_limits;
 pub mod http_runtime;
 mod http_serve;
 mod http_value_api;
