@@ -110,9 +110,16 @@ assert.sequence_equal(collection, [1, 2]);
 
 Equality is the type's ordinary `==`, and identity is `is`. A type without
 equality is a compile error, as it is for `==`; `assert.sequence_equal` compares
-an `Array` with a `List`, or reports the first position that differs. A failure shows the expected and actual values; a literal is
-shown as written, a value without a text form as `<value>`, and a secret as
-`<redacted>`.
+an `Array` with a `List`, or reports the first position that differs. A failure
+shows the expected and actual values; a literal is shown as written, a value
+without a text form as `<value>`, and a secret as `<redacted>`.
+
+Values made of other values show their content: members, a variant with its
+data, and the elements of tuples and collections. The description stops three
+levels deep and after eight elements, marked `...`. When two arrays or lists
+differ, the failure also names the first position that does, or the two
+lengths. This text belongs to the failure message; it does not change how the
+value converts to `String`.
 
 Floating comparison requires explicit tolerance:
 

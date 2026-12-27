@@ -203,6 +203,25 @@ fn secrets_stay_redacted_in_assertion_failures() {
 }
 
 #[test]
+fn a_failed_equality_shows_what_the_values_hold() {
+    let report = run(&sample("assertions_content.zrk"));
+    for expected in [
+        "expected { label: two, x: 2 }, actual { label: <Null>, x: 1 }",
+        "expected Path(name: p, steps: 2), actual Dot(at: { label: <Null>, x: 1 })",
+        "actual Empty",
+        "actual { key: <redacted>, user: ana }",
+        "actual { a: { b: { c: ... } } }",
+        "[1, 2, 3, 4, 5, 6, 7, 8, ...]; first difference at position 9: expected 99, actual 10",
+        "; expected length 2, actual length 11",
+        "first difference at position 1: expected { label: <Null>, x: 1 }",
+        "done",
+    ] {
+        assert!(report.contains(expected), "no `{expected}` in\n{report}");
+    }
+    assert!(!report.contains("hunter2"), "{report}");
+}
+
+#[test]
 fn assertions_that_cannot_work_are_compile_errors() {
     let directory = fixture(
         "rejected",
@@ -219,6 +238,7 @@ assert.approx(1.0, 1.0);
 assert.approx(1.0, 1.0, tolerance: -1.0);
 expect(1);
 assert.throws<Int32>((): Void => { });
+assert.snapshot("x");
 "#,
         )],
     );
@@ -232,6 +252,7 @@ assert.throws<Int32>((): Void => { });
         "the tolerance is negative",
         "`expect` does nothing by itself",
         "`Int32` cannot be caught",
+        "`assert` has no assertion `snapshot`",
     ] {
         assert!(errors.contains(expected), "no `{expected}` in\n{errors}");
     }
