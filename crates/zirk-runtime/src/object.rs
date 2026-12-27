@@ -10,6 +10,7 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
+use zirk_runtime_core::display::{CONCEALED_FIELD_TAG, REDACTED};
 
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 const WORD: usize = std::mem::size_of::<usize>();
@@ -182,7 +183,8 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
             let tag = *words.add(entry + 4) as u32;
             let reference_count = *words.add(entry + 5);
             let references = words.add(entry + 6);
-            if name_len == key.len()
+            if tag != CONCEALED_FIELD_TAG
+                && name_len == key.len()
                 && (name_len == 0
                     || std::slice::from_raw_parts(name_ptr, name_len) == key.as_bytes())
             {
@@ -200,7 +202,20 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
     None
 }
 
+/// The declared fields a program may list, which leaves out secret payloads.
 fn descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)> {
+    let mut fields = all_descriptor_fields(object);
+    fields.retain(|(_, field)| field.tag != CONCEALED_FIELD_TAG);
+    fields
+}
+
+fn holds_secret(object: *mut c_void) -> bool {
+    all_descriptor_fields(object)
+        .iter()
+        .any(|(_, field)| field.tag == CONCEALED_FIELD_TAG)
+}
+
+fn all_descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)> {
     let Some(descriptor) = managed_descriptor(object) else {
         return Vec::new();
     };
@@ -1520,7 +1535,13 @@ unsafe fn object_json_value(
     budget: &mut usize,
     limits: Option<zirk_runtime_core::json::JsonLimits>,
 ) -> Result<serde_json::Value, ()> {
-    if object.is_null() || !active.insert(object as usize) {
+    if object.is_null() {
+        return Err(());
+    }
+    if holds_secret(object) {
+        return Ok(serde_json::Value::String(REDACTED.to_owned()));
+    }
+    if !active.insert(object as usize) {
         return Err(());
     }
     let length = zirk_rt_object_length(object);

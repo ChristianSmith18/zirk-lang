@@ -773,6 +773,11 @@ pub struct ObjectLayout {
 }
 
 impl ObjectLayout {
+    /// Whether instances hold a secret payload, declared here or inherited.
+    pub fn is_secret(&self) -> bool {
+        self.fields.iter().any(ObjectField::is_concealed)
+    }
+
     /// The position of a field in the object, header excluded.
     pub fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|f| f.name == name)
@@ -808,6 +813,14 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
+}
+
+impl ObjectField {
+    /// A secret payload: hidden from dynamic access, serialization, traces,
+    /// and debuggers.
+    pub fn is_concealed(&self) -> bool {
+        self.name == zirk_runtime_core::display::SECRET_PAYLOAD_FIELD
+    }
 }
 
 /// What one tuple holds: its inline elements in declaration order.

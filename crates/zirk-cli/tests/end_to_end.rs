@@ -14995,6 +14995,151 @@ fn main(): Void {{
 }
 
 #[test]
+fn writing_through_an_object_view_leaves_the_sent_secret_unchanged() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let byte_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy_listener.local_addr().unwrap();
+    let proxy = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = proxy_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert_eq!(request_line, "GET http://127.0.0.1:1/path HTTP/1.1\r\n");
+            let mut saw_auth = false;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    saw_auth = value.trim() == "Basic dXNlcjpzZWNyZXQ=";
+                }
+            }
+            assert!(saw_auth, "proxy authorization was not sent to the proxy");
+            reader
+                .into_inner()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nproxy!",
+                )
+                .unwrap();
+        }
+    });
+
+    let project = workspace("secret_object_write");
+    let home = workspace("secret_object_write_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"std.http.proxy.auth.fixture\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nconnect: {{ origins: [\"http://127.0.0.1:1\", \"http://127.0.0.1:{}\"]; during: runtime; }}\n}}\n}}\n",
+            proxy_address.port()
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"),
+        format!(
+            r#"import {{ SecretString }} from std.environment;
+import {{ HTTPClient, HTTPProxy, HTTPMethod, HTTPHeaders, URL }} from std.http;
+import {{ JSON }} from std.json;
+import {{ stdout }} from std.io;
+class Token extends SecretString {{ construct(value: String) {{ super(value); }} }}
+
+fn overwrite(secret: SecretString): Void {{
+    mut open: Object = secret;
+    try {{
+        open.__secret_payload = "written";
+        stdout.println("wrote");
+    }} catch RuntimeError(_) {{
+        stdout.println("rejected");
+    }}
+    try {{
+        inmut read: String = open.__secret_payload as String;
+        stdout.println(read);
+    }} catch RuntimeError(_) {{
+        stdout.println("absent");
+    }}
+    stdout.println(secret);
+    try {{
+        stdout.println(JSON.stringify(secret));
+    }} catch JsonConversionError(_) {{
+        stdout.println("unrepresentable");
+    }}
+}}
+fn send(secret: SecretString): Void {{
+    overwrite(secret);
+    match URL.parse("http://127.0.0.1:{}") {{
+        Error(_) => stdout.println("proxy URL invalid");
+        Ok(proxy_url) => match HTTPProxy.create_authenticated(proxy_url, secret) {{
+            Error(_) => stdout.println("proxy configuration rejected");
+            Ok(proxy) => {{
+                mut certificate: Array<Byte> = [{certificate}];
+                mut roots: Array<Array<Byte>> = [certificate];
+                match HTTPClient.create_with_proxy_and_trust_roots(proxy, roots, 2) {{
+                    Error(error) => stdout.println(error.to_string());
+                    Ok(client) => match URL.parse("http://127.0.0.1:1/path") {{
+                        Error(_) => stdout.println("destination URL invalid");
+                        Ok(url) => {{
+                            mut empty: Array<Byte> = [];
+                            match client.request(HTTPMethod.Get, url, empty, HTTPHeaders.create()) {{
+                                Error(error) => stdout.println(error.to_string());
+                                Ok(response) => stdout.println(response.status_code());
+                            }}
+                            _ = client.close();
+                            stdout.println("client closed");
+                        }}
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}
+fn main(): Void {{
+    send(SecretString("user:secret"));
+    send(Token("user:secret"));
+}}
+main();"#,
+            proxy_address.port(),
+            certificate = byte_literal(certificate)
+        ),
+    )
+    .unwrap();
+
+    seed_exact_test_consent(&project, &home);
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run the object write fixture");
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&run.stdout)),
+        "wrote\nwritten\n<redacted>\n\"<redacted>\"\n200\nclient closed\nwrote\nwritten\n<redacted>\n\"<redacted>\"\n200\nclient closed\n"
+    );
+    proxy.join().unwrap();
+}
+
+#[test]
 fn bundled_std_http_authenticated_https_proxy_uses_custom_trust_root() {
     use std::io::{BufRead, BufReader, Write};
 

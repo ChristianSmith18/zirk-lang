@@ -75,8 +75,8 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 8. Secrets (wave 2, `lib/secrets`)
 
-- [ ] 8.1 Inventory every sink that can render a value, with its code location, and add a redaction test for each; verify that removing the redaction makes each test fail.
-- [ ] 8.2 Correct every sink that fails, including debugger evaluation and JSON serialization; verify with nested, derived, captured, and thrown values.
+- [x] 8.1 Inventory every sink that can render a value, with its code location, and add a redaction test for each; verify that removing the redaction makes each test fail.
+- [x] 8.2 Correct every sink that fails, including debugger evaluation and JSON serialization; verify with nested, derived, captured, and thrown values.
 
 ## 9. Key and value compositions (wave 2, `lib/keys`)
 
