@@ -440,6 +440,7 @@ impl Executor {
     /// task or release roots while work can still access the heap.
     pub fn with_background_shutdown_grace(background_shutdown_grace: Duration) -> Self {
         Self::with_background_failure_handler(background_shutdown_grace, |failure| {
+            crate::io::flush_stdout_at_exit();
             eprintln!(
                 "background job {} failed: {}",
                 failure.job.0, failure.message
@@ -961,6 +962,7 @@ impl Executor {
                 };
                 self.background
                     .report_error_handler_failure(delivery.job, message.to_owned());
+                crate::io::flush_stdout_at_exit();
                 eprintln!(
                     "background error handler failed for job {:?}: {message}",
                     delivery.job
