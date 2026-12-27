@@ -2,11 +2,11 @@ Builds, tests, and compiled programs run through the shared turn script. Every i
 
 ## 1. Queries from the terminal (wave A)
 
-- [ ] 1.1 Convert between diagnostic positions and query positions in one place; verify accented letters, emoji, tabs, CRLF, end of line, and positions beyond the file.
-- [ ] 1.2 Deliver `zirk info` with readable and JSON output and `--references`; verify local, imported, member, and standard-library symbols, a file with errors, white space, and malformed positions.
-- [ ] 1.3 Verify that `zirk info` and the language server give the same type and definition for the same symbols.
-- [ ] 1.4 Deliver `zirk api` for files, projects, and standard-library packages with full signatures; verify order, private declarations, one named declaration, and an unknown target.
-- [ ] 1.5 Document both commands and their JSON fields in the CLI reference and help; verify that the documented examples match real output.
+- [x] 1.1 Convert between diagnostic positions and query positions in one place; verify accented letters, emoji, tabs, CRLF, end of line, and positions beyond the file.
+- [x] 1.2 Deliver `zirk info` with readable and JSON output and `--references`; verify local, imported, member, and standard-library symbols, a file with errors, white space, and malformed positions.
+- [x] 1.3 Verify that `zirk info` and the language server give the same type and definition for the same symbols.
+- [x] 1.4 Deliver `zirk api` for files, projects, and standard-library packages with full signatures; verify order, private declarations, one named declaration, and an unknown target.
+- [x] 1.5 Document both commands and their JSON fields in the CLI reference and help; verify that the documented examples match real output.
 
 ## 2. Guide for agents (wave A)
 
