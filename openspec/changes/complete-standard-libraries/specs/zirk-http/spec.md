@@ -51,3 +51,59 @@ A client SHALL accept a certificate chain and private key together with the exac
 #### Scenario: Redirect to another origin
 - **WHEN** a listed origin redirects to an unlisted one that requests a certificate
 - **THEN** no identity is presented
+
+### Requirement: TLS identity applies to WebSocket
+
+A WebSocket client SHALL accept the same origin-bound TLS identity as HTTP clients, over HTTP/1.1 and HTTP/2, under the same rules.
+
+#### Scenario: WebSocket server requires a certificate
+- **WHEN** a listed `wss` origin requests a client certificate
+- **THEN** the connection opens with the configured identity
+
+### Requirement: Stacked content codings share one budget
+
+Clients and servers SHALL decode a bounded number of supported stacked content codings in reverse order of application. The encoded size, decoded size, expansion ratio, and processing budget SHALL apply to the whole stack. An unsupported coding anywhere in the stack SHALL be a typed error before the body is exposed.
+
+#### Scenario: Two codings
+- **WHEN** a response declares `Content-Encoding: gzip, br` within the limits
+- **THEN** the body is decoded as `br` and then as `gzip`
+
+#### Scenario: Each layer is small but the total is not
+- **WHEN** no single layer exceeds the expansion limit but the whole stack does
+- **THEN** decoding stops with a typed limit error
+
+### Requirement: Responses expose their final URL and redirect hops
+
+A response SHALL expose its final URL and a bounded list of hop values with status, method, and destination. Rendered and serialized forms SHALL redact user information and query values and SHALL omit fragments.
+
+#### Scenario: Request with two redirects
+- **WHEN** a request follows two redirects
+- **THEN** the response reports two hops in order and the final URL
+
+### Requirement: Retry policy is configurable within safe bounds
+
+A client SHALL accept a retry policy with attempt count, initial and maximum delay, and the statuses that may be retried. Only replayable requests with safe methods SHALL be retried. `Retry-After` SHALL be honored up to the configured maximum. The wait SHALL be cancellable. Without a policy, statuses SHALL NOT be retried.
+
+#### Scenario: Temporary unavailability
+- **WHEN** a GET with a policy for status 503 receives 503 with `Retry-After: 1` and then 200
+- **THEN** the caller receives the 200 response after at least one second
+
+#### Scenario: Unsafe method
+- **WHEN** a retry policy is applied to a POST request
+- **THEN** a typed error is returned before the request is sent
+
+### Requirement: Server limits are configurable
+
+Every serving method SHALL accept validated limits for header size and count, body size, multipart parts, and handler time. Defaults SHALL equal the current fixed limits, and values above documented maximums SHALL be a typed error before the server listens. A request over a limit SHALL receive the matching 4xx status, and an expired handler SHALL be cancelled cooperatively.
+
+#### Scenario: Smaller body limit
+- **WHEN** a server limits bodies to 1 KiB and receives 2 KiB
+- **THEN** it responds with 413 and the handler does not receive the full body
+
+### Requirement: Responses decode typed JSON through an instance method
+
+`HTTPResponse.json<T>()` SHALL consume the body once and return the same results and errors as `decode_json<T>(response)`.
+
+#### Scenario: Typed body
+- **WHEN** a JSON response is read with `response.json<User>()`
+- **THEN** it returns the decoded value, and a second read returns `HTTPError.BodyConsumed`
