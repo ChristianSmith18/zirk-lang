@@ -866,24 +866,65 @@ fn refuse_native_functions(
                 .map(|function| format!("zk_{}", function.name))
         })
         .collect::<std::collections::BTreeSet<_>>();
-    let Some(native) = link.module.externs.iter().find(|external| {
+    let package = &link.package;
+    if let Some(native) = link.module.externs.iter().find(|external| {
         !zirk_ir::runtime_externs::is_runtime_extern(&external.name)
             && !linked.contains(&external.name)
-    }) else {
-        return Ok(());
-    };
-    let package = &link.package;
-    Err(if declares_native_call {
-        format!(
-            "package `{package}` cannot call native functions from a precompiled package yet (`{}`); depend on its sources instead",
-            native.name
-        )
-    } else {
-        format!(
-            "package `{package}` uses native functions without requiring `native.call` (`{}`)",
-            native.name
-        )
-    })
+    }) {
+        return Err(if declares_native_call {
+            format!(
+                "package `{package}` cannot call native functions from a precompiled package yet (`{}`); depend on its sources instead",
+                native.name
+            )
+        } else {
+            format!(
+                "package `{package}` uses native functions without requiring `native.call` (`{}`)",
+                native.name
+            )
+        });
+    }
+    if let Some(function) = link
+        .module
+        .functions
+        .iter()
+        .find(|function| accesses_native_memory(function))
+    {
+        return Err(if declares_native_call {
+            format!(
+                "package `{package}` cannot use unsafe memory operations from a precompiled package yet (`{}`); depend on its sources instead",
+                function.name
+            )
+        } else {
+            format!(
+                "package `{package}` uses unsafe memory operations without requiring `native.call` (`{}`)",
+                function.name
+            )
+        });
+    }
+    Ok(())
+}
+
+/// Whether `function` forms, moves, or follows a raw pointer.
+fn accesses_native_memory(function: &zirk_ir::Function) -> bool {
+    use zirk_ir::InstKind;
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(|instruction| {
+            matches!(
+                instruction.kind,
+                InstKind::PointerFromSlot(_)
+                    | InstKind::PointerFromField { .. }
+                    | InstKind::PointerRead(_)
+                    | InstKind::PointerWrite { .. }
+                    | InstKind::PointerOffset { .. }
+                    | InstKind::PointerOffsetBytes { .. }
+                    | InstKind::PointerCast(_)
+                    | InstKind::NativeSliceValidate { .. }
+                    | InstKind::NativeSliceValue { .. }
+            )
+        })
 }
 
 fn portable_api_generic_prefixes(api: &crate::zpkg::PortableApi) -> Vec<String> {

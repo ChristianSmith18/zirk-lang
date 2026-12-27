@@ -20329,3 +20329,157 @@ fn a_program_left_behind_by_an_interrupted_harness_is_ended() {
     watcher.wait().expect("the watcher ends with its harness");
     assert!(!survived, "the program outlived its harness");
 }
+
+/// Each way of reaching a dependency's raw memory operations. A write that
+/// runs without consent changes what the function returns.
+fn native_memory_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"share type Raw = Pointer<Int32>;
+share fn peek(): Int32 {
+    mut x = 41;
+    mut seen = 0;
+    unsafe { mut p: Raw = Pointer.from(x); seen = p.offset(0).read(); }
+    return seen;
+}
+share fn poke(value: Int32): Int32 {
+    mut x = 1;
+    unsafe { mut p = Pointer.from(x); p.write(value); }
+    return x;
+}
+share fn recast(): Int32 {
+    mut x = 3;
+    mut seen = 0;
+    unsafe {
+        mut p = Pointer.from(x);
+        seen = 100 + (p as Pointer<UInt32>).read() as Int32;
+    }
+    return seen;
+}
+share fn in_closure(): Fn() => Int32 { return (): Int32 => { return peek(); }; }
+share fn in_generic<T>(value: T): T {
+    mut x = 1;
+    unsafe { mut p = Pointer.from(x); p.write(2); }
+    return value;
+}
+share class Reader {
+    public inherited(): Int32 {
+        mut x = 5;
+        mut seen = 0;
+        unsafe { seen = Pointer.from(x).read(); }
+        return seen;
+    }
+}
+share fn dec Peeked() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        mut x = 9;
+                        unsafe { mut p = Pointer.from(x); p.write(10); }
+                        return next();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+"#;
+    let app = r#"import { peek, poke, recast, in_closure, in_generic, Reader, Peeked } from acme.alpha;
+import { stdout } from std.io;
+class App extends Reader {}
+@Peeked()
+fn decorated(): String { return "decorated ran"; }
+try { stdout.println(peek()); } catch PermissionDeniedError(_) { stdout.println("read denied"); }
+try { stdout.println(poke(7)); } catch PermissionDeniedError(_) { stdout.println("write denied"); }
+try { stdout.println(recast()); } catch PermissionDeniedError(_) { stdout.println("cast denied"); }
+mut closure = in_closure();
+try { stdout.println(closure()); } catch PermissionDeniedError(_) { stdout.println("closure denied"); }
+try { stdout.println(in_generic(6)); } catch PermissionDeniedError(_) { stdout.println("generic denied"); }
+try { stdout.println(App().inherited()); } catch PermissionDeniedError(_) { stdout.println("method denied"); }
+try { stdout.println(decorated()); } catch PermissionDeniedError(_) { stdout.println("decorator denied"); }
+fn own(): Void {
+    mut y = 12;
+    unsafe { stdout.println(Pointer.from(y).read()); }
+}
+own();
+"#;
+    let (project, home) = two_package_project(name, app, alpha, "");
+    let manifest = project.join("vendor/alpha/.zkinit");
+    let source = std::fs::read_to_string(&manifest).unwrap().replace(
+        "requires { environment.read; }",
+        "requires { native.call; }",
+    );
+    std::fs::write(&manifest, source).unwrap();
+    relock(&project, &home);
+    (project, home)
+}
+
+#[test]
+fn a_dependency_memory_operation_never_runs_without_consent() {
+    let (project, home) = native_memory_fixture("native_memory_denied");
+    // Consent given to the application is not the dependency's.
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?} {stderr}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "read denied\n\
+         write denied\n\
+         cast denied\n\
+         closure denied\n\
+         generic denied\n\
+         method denied\n\
+         decorator denied\n\
+         12\n"
+    );
+    assert!(
+        stderr.contains("denied native.call for native functions (requested by acme.alpha"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_approved_dependency_memory_operation_runs() {
+    let (project, home) = native_memory_fixture("native_memory_approved");
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("acme.alpha").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "41\n7\n103\n41\n6\n5\ndecorated ran\n12\n"
+    );
+}
+
+#[test]
+fn a_precompiled_package_cannot_bring_unsafe_memory_operations() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_memory",
+        "requires { native.call; }\n",
+        "share fn probe(): String { mut x = 1; unsafe { mut p = Pointer.from(x); p.write(2); } return \"ran\"; }\n",
+        PRECOMPILED_READER_APP,
+    );
+    let refused = |expected: &str| {
+        let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    refused("cannot use unsafe memory operations from a precompiled package yet");
+
+    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+        *manifest = manifest.replace("native.call;", "");
+    });
+    refused("uses unsafe memory operations without requiring `native.call`");
+}

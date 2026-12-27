@@ -15302,6 +15302,7 @@ impl<'a> FunctionLowering<'a> {
                     return self.lower_job_method_call(e, span);
                 }
                 if self.is_pointer_from_call(e) {
+                    self.lower_native_memory_consent(e.span);
                     return self.lower_pointer_from(&e.args[0].value, span);
                 }
                 if self.is_pointer_method_call(e) {
@@ -33782,6 +33783,13 @@ impl<'a> FunctionLowering<'a> {
             // argument must be spilled across the collection construction.
             ast::Expr::Collection(_) => true,
             ast::Expr::Call(_) => true,
+            // A block used as a value, and a cast that needs consent, may
+            // branch like any of the above.
+            ast::Expr::Unsafe(_) | ast::Expr::Commit(_) => true,
+            ast::Expr::Cast(e) => {
+                self.checked.native_consent_calls.contains_key(&e.span)
+                    || self.opens_blocks(&e.expr)
+            }
             ast::Expr::Println(e) => e.args.iter().any(|arg| self.to_string_opens_blocks(arg)),
             ast::Expr::Interpolated(e) => e.parts.iter().any(|p| match p {
                 ast::InterpolatedPart::Expr(inner) => self.to_string_opens_blocks(inner),
@@ -34385,6 +34393,14 @@ impl<'a> FunctionLowering<'a> {
         // `ptr as Pointer<U>` — `.cast<U>()`'s spelling (design D8, tasks.md
         // 6.2's decision note): an LLVM pointer bitcast, unchecked.
         if let (IrType::Pointer(_), IrType::Pointer(_)) = (actual_ty, target_ty) {
+            // The check opens blocks, so the operand has to survive them.
+            let value = if self.checked.native_consent_calls.contains_key(&expr.span) {
+                let slot = self.spill(value, actual_ty, span);
+                self.lower_native_memory_consent(expr.span);
+                self.emit(InstKind::Load(slot), actual_ty, span)
+            } else {
+                value
+            };
             return self.emit(InstKind::PointerCast(value), target_ty, span);
         }
 
@@ -37030,6 +37046,7 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*e.callee else {
             unreachable!("checked by `Self::is_pointer_method_call`")
         };
+        self.lower_native_memory_consent(e.span);
         let pointer = self.lower_expr(&field.object);
         let IrType::Pointer(id) = self.type_of_operand(pointer) else {
             unreachable!("checked by `Self::is_pointer_method_call`")
@@ -40525,7 +40542,7 @@ impl<'a> FunctionLowering<'a> {
     /// Asks the runtime whether `package` may call native code and throws
     /// `PermissionDeniedError` if not. It runs before the arguments, so no
     /// value has to survive the branch and control never reaches the call.
-    fn lower_native_consent_check(&mut self, package: &str, span: Span) {
+    fn lower_native_consent_check(&mut self, package: &str, message: &str, span: Span) {
         if !self
             .module
             .externs
@@ -40570,12 +40587,15 @@ impl<'a> FunctionLowering<'a> {
             .checked
             .native_exceptions
             .expect("permission errors are registered in the standard hierarchy");
-        self.throw_native_failure(
-            native.permission_denied,
-            "no consent to call native code",
-            span,
-        );
+        self.throw_native_failure(native.permission_denied, message, span);
         self.current = continuation;
+    }
+
+    /// The consent check a dependency's raw memory operation at `span` needs.
+    fn lower_native_memory_consent(&mut self, span: Span) {
+        if let Some(package) = self.checked.native_consent_calls.get(&span).cloned() {
+            self.lower_native_consent_check(&package, "no consent to access native memory", span);
+        }
     }
 
     /// Lowers the arguments of a call into the parameters they fill.
@@ -40593,7 +40613,11 @@ impl<'a> FunctionLowering<'a> {
         // held-argument reordering below.
         if let Some(signature) = self.checked.externs.get(&name).cloned() {
             if let Some(package) = self.checked.native_consent_calls.get(&call.span).cloned() {
-                self.lower_native_consent_check(&package, call.span);
+                self.lower_native_consent_check(
+                    &package,
+                    "no consent to call native code",
+                    call.span,
+                );
             }
             let expected: Vec<IrType> = signature
                 .params

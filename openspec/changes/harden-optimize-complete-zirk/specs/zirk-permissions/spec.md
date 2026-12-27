@@ -17,6 +17,22 @@ A package that declares or calls an `extern` function SHALL list `native.call` i
 - **THEN** the call runs without a prompt
 - **AND** permission inspection lists the application's native functions
 
+### Requirement: Raw memory operations of a package need native authority
+
+A package that forms, moves, casts, reads, writes, or slices a `Pointer<T>` SHALL list `native.call` in its `requires` block; otherwise compilation SHALL fail and identify the package and operation. Each such operation of a dependency SHALL be checked against consent for `native.call` bound to that package before it runs, and a denied operation SHALL raise a catchable `PermissionDeniedError`. A precompiled package that contains such an operation SHALL be refused. Reaching the operation through a type alias, a generic, a closure, a decorator, or an inherited method SHALL NOT avoid the check.
+
+#### Scenario: Package omits the declaration
+- **WHEN** a dependency uses `Pointer.from` and its manifest does not require `native.call`
+- **THEN** compilation fails naming the package, the operation, and the missing capability
+
+#### Scenario: Unapproved dependency accesses memory
+- **WHEN** a dependency that declares `native.call` reaches a pointer operation without saved consent in a non-interactive process
+- **THEN** the operation does not run and `PermissionDeniedError` is raised
+
+#### Scenario: Precompiled package contains a pointer operation
+- **WHEN** an application depends on a precompiled package that contains one
+- **THEN** the build refuses it, with or without `native.call`
+
 ### Requirement: Consent is bound to its requester
 
 Every saved scope SHALL record the identity of the requester it was approved for, and a protected operation SHALL match an approval only when capability, resource, and requester all match. Consent given to the application SHALL NOT authorize a dependency, and consent given to one dependency SHALL NOT authorize another. A saved approval that does not identify its requester SHALL grant nothing.

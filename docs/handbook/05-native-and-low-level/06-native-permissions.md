@@ -34,10 +34,21 @@ function declared elsewhere needs its own. The application's own native
 functions run without a prompt. Native code is not confined once allowed: it
 can do anything the process can.
 
+A package's raw memory operations need the same declaration and the same
+consent: `Pointer.from`, `read`, `write`, `offset`, `offset_bytes`, a cast
+between `Pointer<T>` types, `as_slice`, and `as_slice_mut`. This holds however
+the code is reached, including generics, closures, decorators, and inherited
+methods. `unsafe` marks the operation; it does not authorize it. Without consent
+the operation throws `PermissionDeniedError` before it reads, writes, or forms a
+pointer. Indexing a `NativeSlice<T>` that already exists is bounds-checked and
+needs nothing more. The application's own memory operations run without a
+prompt, and the standard library is part of the toolchain.
+
 A precompiled package (`.zpkg`) runs as the package that shipped it, whatever
 its compiled form says, and needs its own consent for every protected
-operation. It cannot call native functions yet: the build refuses it, with or
-without `native.call`. Depend on the package's sources to use native code.
+operation. It cannot call native functions or use raw memory operations yet: the
+build refuses it, with or without `native.call`. Depend on the package's sources
+to use either.
 
 `zirk prepare` audits the boundary; `zirk build` remains strict and noninteractive.
 

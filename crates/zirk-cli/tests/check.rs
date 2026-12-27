@@ -3004,3 +3004,20 @@ fn a_dependency_cannot_take_the_applications_requester_name() {
         );
     }
 }
+
+#[test]
+fn a_package_with_unsafe_memory_operations_must_require_native_call() {
+    let package = "share type Raw = Pointer<Byte>;\nshare fn magnitude(): Int32 { mut x = 7; unsafe { mut p: Raw = Pointer.from(x) as Raw; mut b = p.offset(0).read(); } return x; }\n";
+    let (success, stderr) = native_package_check("memory_undeclared", "", package);
+    assert!(!success);
+    for operation in ["`Pointer.from`", "`.cast<U>()`", "`.offset()`", "`.read()`"] {
+        let expected = format!(
+            "error[E0514]: package `acme.native` uses {operation} without requiring `native.call`"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+
+    let (success, stderr) =
+        native_package_check("memory_declared", "requires { native.call; }\n", package);
+    assert!(success, "{stderr}");
+}
