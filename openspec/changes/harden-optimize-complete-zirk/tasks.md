@@ -34,7 +34,7 @@ Every implementation task includes a regression test that fails without the chan
 
 - [x] 5.1 Recompute the collection threshold from live memory; verify with a collection-count test and the 40,000-object program.
 - [x] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
-- [ ] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
+- [x] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
 - [ ] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 
