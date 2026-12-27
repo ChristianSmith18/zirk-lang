@@ -67,11 +67,25 @@ impl Drop for TemporaryRoots {
 }
 
 impl TemporaryRoots {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
+    /// Keeps `handle` alive while the returned guard lives. Null needs no root.
+    #[must_use]
+    pub(crate) fn keeping(handle: *mut std::ffi::c_void) -> Self {
+        let mut roots = Self::new();
+        roots.keep(handle);
+        roots
+    }
+
+    pub(crate) fn keep(&mut self, handle: *mut std::ffi::c_void) {
+        if !handle.is_null() && self.push(handle).is_err() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+    }
+
+    pub(crate) fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
         // Reserve first: once the collector returns a root id, every error
         // path must still retain the id so Drop can release it.
         self.0.try_reserve(1).map_err(|_| ())?;
