@@ -2214,3 +2214,12 @@ fn collections_union_conversions_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_union_conversions.out"),
     );
 }
+
+#[test]
+fn collections_wide_elements_match_native_and_interpreter() {
+    assert_parity(
+        "collections_wide_elements",
+        include_str!("corpus/valid/collections_wide_elements.zrk"),
+        include_str!("corpus/valid/collections_wide_elements.out"),
+    );
+}

@@ -9307,7 +9307,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 // stay in exact sync with `declare_extern_fn`'s own
                 // `needs_pointer_abi` gate — a caller/callee mismatch there
                 // produces garbage values, not necessarily a crash.
-                if callee.starts_with("zirk_rt_decimal_")
+                if callee == "zirk_rt_array_from_list" {
+                    // The element's size and alignment are a property of its
+                    // LLVM layout, which only this backend knows.
+                    let ir::IrType::Array(id) = instruction.ty else {
+                        panic!("zirk_rt_array_from_list returns an Array");
+                    };
+                    let element = self.module.array_types[id as usize];
+                    let arguments = [
+                        self.operand(args[0]).into(),
+                        self.byte_size_of(element).into(),
+                        self.byte_align_of(element).into(),
+                        self.operand(args[3]).into(),
+                    ];
+                    self.builder
+                        .build_call(self.functions[callee], &arguments, "array_from_list")
+                        .expect("array from list")
+                        .try_as_basic_value()
+                        .basic()
+                } else if callee.starts_with("zirk_rt_decimal_")
                     || callee == "zirk_str_from_decimal"
                     || callee.starts_with("zirk_rt_datetime_")
                     || callee.starts_with("zirk_rt_instant_")

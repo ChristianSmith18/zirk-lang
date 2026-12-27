@@ -29359,16 +29359,10 @@ impl<'a> FunctionLowering<'a> {
         if let IrType::Array(array_id) = receiver_ty {
             let args = vec![
                 list,
-                self.const_int_at(
-                    ir_abi_size(self.module, element_ty) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-                self.const_int_at(
-                    ir_abi_align(self.module, element_ty) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
                 self.emit(
                     InstKind::ConstBool(element_ty.is_managed_reference(self.module)),
                     IrType::Boolean,
@@ -30199,16 +30193,10 @@ impl<'a> FunctionLowering<'a> {
             let element = self.module.list_types[result_id as usize];
             let args = vec![
                 list,
-                self.const_int_at(
-                    ir_abi_size(self.module, element) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-                self.const_int_at(
-                    ir_abi_align(self.module, element) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
                 self.emit(
                     InstKind::ConstBool(element.is_managed_reference(self.module)),
                     IrType::Boolean,
@@ -41362,48 +41350,6 @@ fn operator_method(op: ast::BinaryOp) -> Option<&'static str> {
         GtEq => "_greater_equal",
         _ => return None,
     })
-}
-
-fn ir_abi_align(module: &Module, ty: IrType) -> usize {
-    match ty {
-        IrType::Boolean => 1,
-        IrType::Int(width) => (width.bits() as usize / 8).clamp(1, 8),
-        IrType::Float(width) => (width.bits() as usize / 8).clamp(2, 16),
-        IrType::Decimal | IrType::Value(_) => 8,
-        _ => {
-            let _ = module;
-            8
-        }
-    }
-}
-
-fn ir_abi_size(module: &Module, ty: IrType) -> usize {
-    match ty {
-        IrType::Void | IrType::Never => 0,
-        IrType::Boolean => 1,
-        IrType::Int(width) => (width.bits() as usize / 8).max(1),
-        IrType::Float(width) => (width.bits() as usize / 8).max(2),
-        IrType::Decimal => 24,
-        IrType::String
-        | IrType::Char
-        | IrType::Regex
-        | IrType::Object(_)
-        | IrType::Callable(_)
-        | IrType::Closure(_)
-        | IrType::Array(_)
-        | IrType::List(_)
-        | IrType::Map(_)
-        | IrType::Set(_)
-        | IrType::Range
-        | IrType::Job => 8,
-        IrType::Value(id) => module.values[id as usize]
-            .fields
-            .iter()
-            .map(|field| ir_abi_size(module, field.ty))
-            .sum(),
-        IrType::Nullable(nullable) => 1 + ir_abi_size(module, nullable.inner()),
-        _ => 8,
-    }
 }
 
 /// Whether an operator on these operands is one of `String`'s.

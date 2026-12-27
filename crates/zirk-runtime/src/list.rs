@@ -677,7 +677,7 @@ pub unsafe extern "C" fn zirk_rt_array_from_list_with_layout(
 ) -> *mut c_void {
     // The stride the list was built with: a union or nullable element is
     // wider than the size a caller can derive from its type.
-    debug_assert!(elem_size <= unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) });
+    debug_assert_eq!(elem_size, unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) });
     let elem_size = unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) };
     let length = unsafe { zirk_rt_list_length(list) };
     let unions = unsafe { union_words(list) };
