@@ -80,7 +80,7 @@ pub struct FileRun<'a> {
     pub cases: &'a [TestCase],
     pub interrupted: &'a AtomicBool,
     pub suites: &'a [String],
-    pub snapshots: Option<&'a Snapshots>,
+    pub snapshots: Option<&'a Snapshots<'a>>,
 }
 
 pub struct FileOutcome {
@@ -162,7 +162,7 @@ struct Launch<'a> {
     /// Output written outside any case.
     between: Captured,
     suites: &'a [String],
-    snapshots: Option<&'a Snapshots>,
+    snapshots: Option<&'a Snapshots<'a>>,
     phase: Option<Phase>,
     /// What went wrong outside every case.
     errors: &'a mut Vec<String>,
@@ -384,7 +384,7 @@ fn thrown(message: &str, code: &str) -> String {
 }
 
 fn compare(
-    snapshots: &Snapshots,
+    snapshots: &Snapshots<'_>,
     name: &str,
     actual: String,
     location: String,

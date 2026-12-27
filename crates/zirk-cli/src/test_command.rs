@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use cap_std::fs::Dir;
 use zirk_codegen_llvm::CodegenOptimizationLevel;
 use zirk_diagnostics::RenderStyle;
 use zirk_sema::testing::{
@@ -16,7 +17,7 @@ use zirk_sema::testing::{
 
 use crate::test_child::{FileRun, run_file};
 use crate::test_report::{self, FileReport, Status, summarize};
-use crate::test_snapshot::Snapshots;
+use crate::test_snapshot::{Snapshots, open_base};
 
 pub const EXIT_PASSED: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
@@ -208,6 +209,7 @@ fn shuffle<T>(order: &mut [T], mut state: u64) {
 /// Runs one compiled file's selected cases.
 fn run_compiled(
     path: &Path,
+    base: Option<&Dir>,
     compiled: &Compiled,
     options: &Options,
     interrupted: &AtomicBool,
@@ -215,6 +217,7 @@ fn run_compiled(
     let cases = &compiled.registry.cases;
     let order = order_cases(cases, &options.tags, options.seed);
     let snapshots = Snapshots::new(
+        base,
         path,
         options.update_snapshots,
         cases.iter().map(|case| case.snapshot.as_str()),
@@ -333,6 +336,11 @@ fn execute(options: &Options) -> Result<i32, String> {
         })
         .collect::<Vec<_>>();
     let invalid = compiled.iter().any(Result::is_err);
+    // Held open from before any test runs, so none can redirect them.
+    let bases = paths
+        .iter()
+        .map(|path| open_base(path).ok())
+        .collect::<Vec<_>>();
 
     let next = AtomicUsize::new(0);
     let reports = Mutex::new(Vec::new());
@@ -347,11 +355,17 @@ fn execute(options: &Options) -> Result<i32, String> {
                     };
                     let report = match &compiled[index] {
                         Err(error) => failed_file(path, error.clone()),
-                        Ok(compiled) => run_compiled(path, compiled, options, &interrupted)
-                            .unwrap_or_else(|error| {
-                                infrastructure.store(true, Ordering::Relaxed);
-                                failed_file(path, error)
-                            }),
+                        Ok(compiled) => run_compiled(
+                            path,
+                            bases[index].as_ref(),
+                            compiled,
+                            options,
+                            &interrupted,
+                        )
+                        .unwrap_or_else(|error| {
+                            infrastructure.store(true, Ordering::Relaxed);
+                            failed_file(path, error)
+                        }),
                     };
                     if let Ok(mut reports) = reports.lock() {
                         reports.push((index, report));
