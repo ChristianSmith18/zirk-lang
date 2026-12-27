@@ -2661,3 +2661,39 @@ fn collections_mixed_union_keys_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_mixed_union_keys.out"),
     );
 }
+
+#[test]
+fn collections_range_steps_match_native_and_interpreter() {
+    assert_parity(
+        "collections_range_steps",
+        include_str!("corpus/valid/collections_range_steps.zrk"),
+        include_str!("corpus/valid/collections_range_steps.out"),
+    );
+}
+
+#[test]
+fn collections_composed_keys_match_native_and_interpreter() {
+    assert_parity(
+        "collections_composed_keys",
+        include_str!("corpus/valid/collections_composed_keys.zrk"),
+        include_str!("corpus/valid/collections_composed_keys.out"),
+    );
+}
+
+#[test]
+fn collections_map_value_layouts_match_native_and_interpreter() {
+    assert_parity(
+        "collections_map_value_layouts",
+        include_str!("corpus/valid/collections_map_value_layouts.zrk"),
+        include_str!("corpus/valid/collections_map_value_layouts.out"),
+    );
+}
+
+#[test]
+fn reduced_intersections_match_native_and_interpreter() {
+    assert_parity(
+        "reduced_intersections",
+        include_str!("corpus/valid/reduced_intersections.zrk"),
+        include_str!("corpus/valid/reduced_intersections.out"),
+    );
+}

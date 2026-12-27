@@ -6667,6 +6667,44 @@ impl<'a> FunctionLowering<'a> {
         ty
     }
 
+    /// The type the checker decided for a written `A & B`, looked up by its
+    /// members after generic substitution. An intersection that still names a
+    /// type parameter is not compilable, so it never gets here.
+    fn resolve_written_intersection(&self, reference: &ast::TypeRef) -> Type {
+        let mut first = reference.clone();
+        first.intersection_with.clear();
+        first.expression = None;
+        let members: Vec<Base> = std::iter::once(&first)
+            .chain(reference.intersection_with.iter())
+            .map(|member| self.resolve_written_type(member).base)
+            .collect();
+        let intersections = &self.checked.intersections;
+        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let same = |left: &[Base], right: &[Base]| {
+            left.len() == right.len() && left.iter().all(|base| right.contains(base))
+        };
+        let decided = self
+            .checked
+            .intersection_reductions
+            .iter()
+            .find(|(members, _)| same(members, &written))
+            .and_then(|(_, reduced)| match reduced.as_slice() {
+                [single] => Some(*single),
+                reduced => intersections
+                    .iter()
+                    .position(|candidate| {
+                        same(
+                            &zirk_sema::flatten_intersection(intersections, candidate),
+                            reduced,
+                        )
+                    })
+                    .map(|id| Base::Intersection(id as u32)),
+            });
+        Type::of(decided.unwrap_or_else(|| {
+            panic!("internal compiler error: the checker decided no type for {written:?}")
+        }))
+    }
+
     /// Resolves a written type reference the same way the checker's own
     /// `resolve_type` did, but against lowering's tables — needed because a
     /// generic class's annotation (`Box<Int32>`) names its arguments in the
@@ -6774,6 +6812,10 @@ impl<'a> FunctionLowering<'a> {
                 .position(|candidate| *candidate == shape)
                 .expect("the checker interned every structural type it type-checked");
             return Type::of(Base::Shape(id as u32));
+        }
+
+        if !reference.intersection_with.is_empty() {
+            return self.resolve_written_intersection(reference);
         }
 
         // Transparent aliases can target a source union. Resolve every member
@@ -10414,6 +10456,58 @@ impl<'a> FunctionLowering<'a> {
         }
         self.current = again;
         self.terminate(Terminator::Jump(header));
+    }
+
+    /// A range value keeps its step in a signed word, where a written
+    /// `UInt64` step of 2^63 or more would read as a descending one. Such a
+    /// value is refused when it is created; a `for` over the literal keeps no
+    /// value and takes any step.
+    fn reject_wide_range_step(
+        &mut self,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+        element: IrType,
+        span: Span,
+    ) -> (Operand, Operand, Operand) {
+        let start = self.spill(start, element, span);
+        let end = self.spill(end, element, span);
+        let step = self.spill(step, element, span);
+        let value = self.emit(InstKind::Load(step), element, span);
+        let limit = self.const_int_at(1 << 63, element, span);
+        let too_wide = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::GtEq,
+                left: value,
+                right: limit,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let fits = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: too_wide,
+            then_block: fail,
+            else_block: fits,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a range registered the native failures");
+        self.throw_native_failure(
+            native.invalid_step,
+            "a range value's step must be below 2^63",
+            span,
+        );
+        self.terminate(Terminator::Jump(fits));
+        self.current = fits;
+        (
+            self.emit(InstKind::Load(start), element, span),
+            self.emit(InstKind::Load(end), element, span),
+            self.emit(InstKind::Load(step), element, span),
+        )
     }
 
     /// The range words are `i64`; a `UInt64` bound is stored biased so that
@@ -15597,7 +15691,10 @@ impl<'a> FunctionLowering<'a> {
         let element = self.range_loop_element_type(range.span);
         let (start, end, step) = if element == unsigned_words {
             // Normalized as `UInt64`, then stored in the range's own words.
-            let (start, end, step) = self.lower_normalized_range(range, element, span);
+            let (mut start, mut end, mut step) = self.lower_normalized_range(range, element, span);
+            if range.step.is_some() {
+                (start, end, step) = self.reject_wide_range_step(start, end, step, element, span);
+            }
             let start = self.range_element_to_word(start, element, span);
             let end = self.range_element_to_word(end, element, span);
             (start, end, self.emit(InstKind::IntCast(step), i64_ty, span))

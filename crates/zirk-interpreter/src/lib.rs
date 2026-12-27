@@ -179,7 +179,9 @@ impl IntegerValue {
             }
             Ok(Self::from_bits(value as u128, width))
         } else {
-            if value < 0 {
+            // A `UInt128` above `Int128`'s maximum arrives as its bit pattern,
+            // which only lowering produces.
+            if value < 0 && width.bits() < 128 {
                 return Err(format!("integer literal {value} does not fit {width:?}"));
             }
             Ok(Self::from_bits(value as u128, width))

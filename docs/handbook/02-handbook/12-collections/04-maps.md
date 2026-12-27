@@ -29,15 +29,18 @@ directly yields `Tuple<K, V>` entries in that order. `keys()`, `values()` and
 Unique key/value associations; insertion-order iteration; `K` requires coherent
 `Hash` + `Equal`.
 
-> The runtime supports typed key and value storage for currently admitted
-> scalar key types (all integer widths, binary floats, Decimal, Boolean, text,
-> Duration, Date, Time, and DateTime), reference keys, and nullable keys with
-> a defined runtime layout, including nullable text. Heterogeneous tuples and
-> payload enums derive key equality from recursively eligible, byte-canonical
-> fields; embedded `String` and `Char` fields are not yet eligible because
-> their equality is content-based. Nullable Decimal, other structural aggregate keys,
-> and union keys remain unsupported. Layout-aware Map values and aggregate
-> snapshots are implemented; eager transformations are still pending.
+> The runtime supports typed key and value storage for all integer widths,
+> binary floats, Decimal, Boolean, text, Duration, Date, Time, DateTime,
+> reference keys, and nullable keys with a defined runtime layout.
+> Heterogeneous tuples, payload enums, unions, and intersections of class and
+> contract references are matched by the values they hold, including text. A
+> composition with a part that has no canonical equality and hashing, such as a
+> callable or a record, is rejected with a diagnostic that names that part.
+> Values may also be collections, ranges, callables, temporal values, `Regex`,
+> `Channel`, `Mutex`, and `Weak`. For collections other than `List`, `Set`, and
+> `Map`, and for the other kinds just listed, read an entry with `m[k]` or match
+> the `Result` of `get`: it has no nullable `V?` form yet. Eager transformations
+> are still pending.
 
 ### Properties
 

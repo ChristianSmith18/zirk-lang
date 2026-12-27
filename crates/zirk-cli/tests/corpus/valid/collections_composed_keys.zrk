@@ -1,0 +1,80 @@
+// Keys built from other types: intersections, tuples, nullable unions.
+import { stdout } from std.io;
+import { Set, Map } from std.collections;
+
+contract Named {
+    name(): String;
+}
+contract Aged {
+    age(): Int32;
+}
+class Person implements Named, Aged {
+    private inmut label: String;
+
+    public construct(label: String) {
+        this.label = label;
+    }
+
+    public name(): String {
+        return this.label;
+    }
+
+    public age(): Int32 {
+        return 1;
+    }
+}
+type Id = String | Int32;
+
+fn people(): Void {
+    inmut first: Named & Aged = Person("first");
+    inmut second: Named & Aged = Person("second");
+    mut members: Set<Named & Aged> = Set();
+    members.add(first);
+    members.add(first);
+    members.add(second);
+    stdout.println(members.length.to_string() + " " + members.contains(first).to_string());
+    mut scores: Map<Named & Aged, Int32> = Map();
+    scores.set(first, 1);
+    scores.set(second, 2);
+    scores.set(first, 3);
+    stdout.println(scores[first].to_string() + " " + scores.length.to_string());
+    scores.remove(first);
+    for entry in scores {
+        stdout.println(entry[0].name() + " " + entry[1].to_string());
+    }
+}
+
+fn nested(): Void {
+    mut seen: Set<Tuple<Int32, Id? >> = Set();
+    mut i: Int32 = 0;
+    while i < 20 {
+        inmut text: Id? = "k" + i.to_string();
+        inmut number: Id? = i;
+        inmut absent: Id? = null;
+        inmut with_text: Tuple<Int32, Id? > =(1, text);
+        inmut with_number: Tuple<Int32, Id? > =(1, number);
+        inmut with_none: Tuple<Int32, Id? > =(1, absent);
+        seen.add(with_text);
+        seen.add(with_number);
+        seen.add(with_none);
+        i = i + 1;
+    }
+    stdout.println(seen.length.to_string());
+    inmut same_text: Id? = "k" + "7";
+    inmut seven: Id? = 7;
+    inmut wanted_text: Tuple<Int32, Id? > =(1, same_text);
+    inmut wanted_number: Tuple<Int32, Id? > =(1, seven);
+    stdout.println(
+        seen.contains(wanted_text).to_string() + " " + seen.contains(wanted_number).to_string(),
+    );
+    seen.remove(wanted_text);
+    stdout.println(
+        seen.length.to_string() + " " + seen.contains(wanted_text).to_string() + " " + seen.contains(wanted_number).to_string(),
+    );
+}
+
+fn main(): Void {
+    people();
+    nested();
+}
+main();
