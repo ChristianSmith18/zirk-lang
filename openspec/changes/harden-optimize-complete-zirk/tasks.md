@@ -32,9 +32,9 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 5. Collector and generated code
 
-- [ ] 5.1 Recompute the collection threshold from live memory; verify with a collection-count test and the 40,000-object program.
-- [ ] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
-- [ ] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
+- [x] 5.1 Recompute the collection threshold from live memory; verify with a collection-count test and the 40,000-object program.
+- [x] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
+- [x] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
 - [ ] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 
@@ -55,14 +55,17 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
 - [x] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
 - [ ] 8.5 Reproduce and correct member access on a narrowed nullable scalar, returning a closure that captures variables, and block match arms that end in a discarded call; verify each in native and interpreted execution.
-- [ ] 8.6 Keep declarations a program did not import from colliding with its own: a program class named like an unimported library class must compile, and the library must keep using its own class; verify with `HTTPHeaders` beside `std.http` and `Clock` beside `std.time`, for classes, enums, contracts, aliases, and functions, in native and interpreted execution.
-- [ ] 8.7 Correct reading a nullable member after an early `return` narrows its object, which stores `String?` into a `String`; verify both `if x == null { return; }` and `if x != null { ... }`.
+- [x] 8.6 Keep declarations a program did not import from colliding with its own: a program class named like an unimported library class must compile, and the library must keep using its own class; verify with `HTTPHeaders` beside `std.http` and `Clock` beside `std.time`, for classes, enums, contracts, aliases, and functions, in native and interpreted execution.
+- [ ] 8.7 Correct reading a nullable member after an early `return` narrows its object, which stores `String?` into a `String`; verify both `if x == null { return; }` and `if x != null { ... }`, and the use of a variable narrowed by `if x != null` in returns, initializers, and arguments.
 - [ ] 8.8 Make the runtime-symbol list test cover every symbol lowering can emit, including names built with `format!` and submodules, by comparing the list with the functions the runtime exports; verify that removing an entry fails it.
 - [ ] 8.9 Replace the compiler crashes on calling a method on a `Job`, on `match` over a `Result` in a trait default or field initializer, and on a field initializer inherited from a dependency; verify each compiles or reports a source diagnostic.
 - [ ] 8.10 Honor `?` on built-in generic types such as `List<Int32>?` and `Tuple<..>?` instead of dropping it; verify assignment, narrowing, and rejection of unhandled null.
 - [ ] 8.11 Accept `Int64` literal patterns beyond the `Int32` range and bare literals inside variant payloads, reject adjacent string literals in an expression, and stop the cascading E0415 after a wrong-arity tuple pattern; verify each with a check test.
 - [ ] 8.12 Reconcile the `#override to_string` diagnostics for `Printable` classes and the printing of `Dynamic` values with the string-rendering specification.
 - [ ] 8.13 Verify the demo 60 consumer with a locally published, signed package.
+- [ ] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
+- [ ] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
+- [ ] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
 
 ## 9. Testing tools
 
