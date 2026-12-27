@@ -787,6 +787,7 @@ pub(crate) fn load_portable_package_links(
                     .join("; ")
             )
         })?;
+        crate::precompiled::recompute_roots(&mut module);
         crate::zpkg::validate_portable_ir_exports(&module, &envelope.exports)
             .map_err(|error| error.0)?;
         if crate::zpkg::build_portable_ir_exports(&api, &module).map_err(|error| error.0)?
@@ -1029,6 +1030,7 @@ fn wire_portable_package_dependencies(packages: &mut [PortablePackageLink]) -> R
             }
             dependencies.push(actual);
         }
+        crate::precompiled::check_links(&current.package, &current.module, &dependencies)?;
         wire_portable_package_imports(&mut current.module, &dependencies).map_err(|error| {
             format!(
                 "could not link package `{}` to its portable dependencies: {error}",

@@ -3957,11 +3957,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("close project-global subscription");
     }
 
-    /// The byte size `ty` occupies, as an LLVM `i64` constant expression
-    /// (roadmap Phase 4e, `fase-4e-unsafe-journal`, design D3) — `zirk_rt_journal_record`'s
-    /// own `len` argument, resolved from LLVM's own data layout the same way
-    /// `InstKind::Alloc`'s own size argument already is (`StructType::size_of`),
-    /// rather than a hand-written per-`IrType` table.
     /// Stops the program unless the runtime copied the boxed value.
     fn require_dynamic_unboxed(&mut self, status: IntValue<'ctx>) {
         let function = self
@@ -3997,6 +3992,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder.position_at_end(valid);
     }
 
+    /// The byte size `ty` occupies, as an LLVM `i64` constant expression
+    /// (roadmap Phase 4e, `fase-4e-unsafe-journal`, design D3) — `zirk_rt_journal_record`'s
+    /// own `len` argument, resolved from LLVM's own data layout the same way
+    /// `InstKind::Alloc`'s own size argument already is (`StructType::size_of`),
+    /// rather than a hand-written per-`IrType` table.
     fn byte_size_of(&self, ty: ir::IrType) -> inkwell::values::IntValue<'ctx> {
         self.llvm_type(ty)
             .expect("a journaled write's target is not Void")

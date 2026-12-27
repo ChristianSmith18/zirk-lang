@@ -5809,7 +5809,7 @@ fn ir_type_or_template(
 /// D4's synthetic ones, [`FunctionLowering::emit`] already spilled every
 /// managed-reference-typed instruction result to one — whose type is
 /// [`IrType::is_managed_reference`].
-fn gc_roots_of(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
+pub fn gc_roots(module: &Module, slots: &[Slot]) -> Vec<SlotId> {
     slots
         .iter()
         .enumerate()
@@ -8230,7 +8230,7 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.pop();
 
         let lifted = std::mem::take(&mut self.lifted);
-        let gc_roots = gc_roots_of(self.module, &self.slots);
+        let gc_roots = gc_roots(self.module, &self.slots);
         let lowered = Function {
             name: if function.name.name == ast::GENERATED_ENTRYPOINT {
                 function.name.name.clone()
@@ -8372,7 +8372,7 @@ impl<'a> FunctionLowering<'a> {
             name: constructor_symbol(&self.checked.classes[id as usize].name, index),
             params,
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8443,7 +8443,7 @@ impl<'a> FunctionLowering<'a> {
                 .unwrap_or_else(|| contract_method_symbol(&contract.name.name, &method.name.name)),
             params,
             return_type: self.return_type,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8665,7 +8665,7 @@ impl<'a> FunctionLowering<'a> {
             },
             params,
             return_type: self.return_type,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8705,7 +8705,7 @@ impl<'a> FunctionLowering<'a> {
             name: static_field_symbol(class_name, &field.name.name),
             params: Vec::new(),
             return_type,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8737,7 +8737,7 @@ impl<'a> FunctionLowering<'a> {
             name: method_symbol(&self.checked.classes[class_id as usize].name, "message"),
             params: vec![this],
             return_type: IrType::String,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8762,7 +8762,7 @@ impl<'a> FunctionLowering<'a> {
             name: method_symbol(&self.checked.classes[class_id as usize].name, "code"),
             params: vec![this],
             return_type: IrType::String,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8790,7 +8790,7 @@ impl<'a> FunctionLowering<'a> {
             name: method_symbol(&self.checked.classes[class_id as usize].name, "cause"),
             params: vec![this],
             return_type: IrType::Nullable(nullable),
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -8819,7 +8819,7 @@ impl<'a> FunctionLowering<'a> {
             name: method_symbol(&self.checked.classes[class_id as usize].name, "stack_trace"),
             params: vec![this],
             return_type: IrType::Object(stack_trace_id),
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
@@ -16230,7 +16230,7 @@ impl<'a> FunctionLowering<'a> {
                 name: target.clone(),
                 params: vec![callback_slot],
                 return_type: IrType::Void,
-                gc_roots: gc_roots_of(inner.module, &inner.slots),
+                gc_roots: gc_roots(inner.module, &inner.slots),
                 slots: inner.slots,
                 blocks: inner.blocks,
                 entry,
@@ -17837,7 +17837,7 @@ impl<'a> FunctionLowering<'a> {
             name: name.to_string(),
             params: slots,
             return_type: returns,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -18791,7 +18791,7 @@ impl<'a> FunctionLowering<'a> {
             name: target.clone(),
             params: vec![callback_slot, element_slot],
             return_type: result_ty,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -20880,7 +20880,7 @@ impl<'a> FunctionLowering<'a> {
             name: name.to_string(),
             params: slots,
             return_type: returns,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -25258,7 +25258,7 @@ impl<'a> FunctionLowering<'a> {
             name: name.to_string(),
             params: slots,
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -30358,7 +30358,7 @@ impl<'a> FunctionLowering<'a> {
             name: name.to_string(),
             params: vec![source_slot, callback_slot, result_slot, index_slot],
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -30565,7 +30565,7 @@ impl<'a> FunctionLowering<'a> {
             name: name.clone(),
             params: vec![source_slot, callback_slot, index_slot],
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -30768,7 +30768,7 @@ impl<'a> FunctionLowering<'a> {
                 index_slot,
             ],
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,
@@ -30901,7 +30901,7 @@ impl<'a> FunctionLowering<'a> {
             name: name.to_string(),
             params: vec![source_slot, result_slot, index_slot],
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
+            gc_roots: gc_roots(inner.module, &inner.slots),
             slots: inner.slots,
             blocks: inner.blocks,
             entry,

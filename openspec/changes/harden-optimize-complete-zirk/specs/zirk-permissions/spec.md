@@ -35,7 +35,7 @@ A package that forms, moves, casts, reads, writes, or slices a `Pointer<T>` SHAL
 
 ### Requirement: Precompiled IR is checked as untrusted input
 
-A precompiled module SHALL be refused if a function holds or operates on a raw pointer or native slice at any depth, if an extern does not have the signature of the compiler's runtime symbol or of the dependency function it links to, or if a call passes other types than its target declares. A change of an object's class in such a module SHALL be verified at run time, and a `Dynamic` value SHALL be read only as the type it holds.
+A precompiled module SHALL be refused if a function holds or operates on a raw pointer or native slice at any depth, if an extern does not have the signature of the compiler's runtime symbol or of the dependency function it links to, or if a call passes other types than its target declares. A change of an object's class in such a module SHALL be verified at run time, a `Dynamic` value SHALL be read only as the type it holds, and the collector roots of each function SHALL be derived when the module is loaded.
 
 #### Scenario: Runtime symbol with another signature
 - **WHEN** a precompiled module declares a runtime symbol with parameter types other than the compiler's

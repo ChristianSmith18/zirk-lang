@@ -3,8 +3,8 @@
 //! A sidecar module did not necessarily come from our lowering, so nothing is
 //! taken from how lowering would have written it: it holds no raw memory, it
 //! declares a runtime symbol only with the compiler's own signature, calls pass
-//! the types their target declares, and an object is not given another class
-//! without the run-time check.
+//! the types their target declares, an object is not given another class without
+//! the run-time check, and the collector's roots are derived again.
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::sync::OnceLock;
@@ -37,6 +37,16 @@ pub(crate) fn check_conversions(module: &mut Module) {
     }
 }
 
+/// Replaces the collector roots `module` lists with the ones its slot types
+/// call for, by the rule lowering follows. Runs on a verified module, whose
+/// layout ids are known to exist.
+pub(crate) fn recompute_roots(module: &mut Module) {
+    for index in 0..module.functions.len() {
+        let roots = zirk_ir::gc_roots(module, &module.functions[index].slots);
+        module.functions[index].gc_roots = roots;
+    }
+}
+
 /// Every extern of a precompiled module must be a runtime symbol the compiler
 /// declares or a link to a function of a package it depends on. Anything else
 /// is native code. A consent check cannot be added to compiled IR with the
@@ -48,18 +58,7 @@ pub(crate) fn refuse_native_code(
     dependencies: &[&PortablePackageLink],
     declares_native_call: bool,
 ) -> Result<(), String> {
-    let linked = dependencies
-        .iter()
-        .flat_map(|other| {
-            let prefix = crate::zpkg::portable_ir_function_name(&other.package, "");
-            other
-                .module
-                .functions
-                .iter()
-                .filter(move |function| function.name.starts_with(&prefix))
-                .map(move |function| (format!("zk_{}", function.name), (&other.module, function)))
-        })
-        .collect::<HashMap<_, _>>();
+    let linked = linked_functions(dependencies);
 
     if let Some(native) = module.externs.iter().find(|external| {
         !zirk_ir::runtime_externs::is_runtime_extern(&external.name)
@@ -94,30 +93,71 @@ pub(crate) fn refuse_native_code(
             )
         });
     }
-    for external in &module.externs {
+    // Links are compared once the dependencies' identities are known to match.
+    if let Some(external) = module.externs.iter().find(|external| {
         let parameters = external.params.iter().copied();
-        let declared = signature_key(module, parameters, external.return_type);
-        let matches = match linked.get(&external.name) {
-            Some((other, function)) => {
-                let parameters = function
-                    .params
-                    .iter()
-                    .filter_map(|&slot| function.slot(slot).map(|slot| slot.ty));
-                declared == signature_key(other, parameters, function.return_type)
-            }
-            None => is_compiler_signature(module, external, &declared),
-        };
-        if !matches {
-            return Err(format!(
-                "package `{package}` declares `{}` with a signature that is not its own",
-                external.name
-            ));
-        }
+        !linked.contains_key(&external.name)
+            && !is_compiler_signature(
+                module,
+                external,
+                &signature_key(module, parameters, external.return_type),
+            )
+    }) {
+        return Err(wrong_signature(package, &external.name));
     }
     for function in &module.functions {
         check_call_arguments(package, module, function)?;
     }
     Ok(())
+}
+
+/// The symbol of every function `dependencies` offer to a link.
+fn linked_functions<'a>(
+    dependencies: &[&'a PortablePackageLink],
+) -> HashMap<String, (&'a Module, &'a Function)> {
+    dependencies
+        .iter()
+        .flat_map(|&other| {
+            let prefix = crate::zpkg::portable_ir_function_name(&other.package, "");
+            other
+                .module
+                .functions
+                .iter()
+                .filter(move |function| function.name.starts_with(&prefix))
+                .map(move |function| (format!("zk_{}", function.name), (&other.module, function)))
+        })
+        .collect()
+}
+
+/// A link declares the signature of the dependency function it names.
+pub(crate) fn check_links(
+    package: &str,
+    module: &Module,
+    dependencies: &[&PortablePackageLink],
+) -> Result<(), String> {
+    let linked = linked_functions(dependencies);
+    for external in &module.externs {
+        let Some((other, function)) = linked.get(&external.name) else {
+            continue;
+        };
+        let parameters = function
+            .params
+            .iter()
+            .filter_map(|&slot| function.slot(slot).map(|slot| slot.ty));
+        if signature_key(
+            module,
+            external.params.iter().copied(),
+            external.return_type,
+        ) != signature_key(other, parameters, function.return_type)
+        {
+            return Err(wrong_signature(package, &external.name));
+        }
+    }
+    Ok(())
+}
+
+fn wrong_signature(package: &str, symbol: &str) -> String {
+    format!("package `{package}` declares `{symbol}` with a signature that is not its own")
 }
 
 fn value_types(function: &Function) -> HashMap<ValueId, IrType> {
@@ -174,12 +214,57 @@ fn passes(
             .iter()
             .zip(parameters)
             .all(|(argument, &expected)| {
-                types.get(&argument.0).is_some_and(|&actual| {
-                    // A `Char` is one grapheme held as a string.
-                    (actual, expected) == (IrType::Char, IrType::String)
-                        || type_key(module, actual) == type_key(module, expected)
-                })
+                types
+                    .get(&argument.0)
+                    .is_some_and(|&actual| widens(module, actual, expected, 0))
             })
+}
+
+/// Whether a value of `actual` is already a value of `expected`, as the class
+/// layouts and signatures of `module` say.
+fn widens(module: &Module, actual: IrType, expected: IrType, depth: u8) -> bool {
+    if type_key(module, actual) == type_key(module, expected) {
+        return true;
+    }
+    if depth > 16 {
+        return false;
+    }
+    let widens = |actual, expected| widens(module, actual, expected, depth + 1);
+    match (actual, expected) {
+        // A `Char` is one grapheme held as a string.
+        (IrType::Char, IrType::String) => true,
+        (IrType::Nullable(actual), IrType::Nullable(expected)) => {
+            widens(actual.inner(), expected.inner())
+        }
+        (actual, IrType::Nullable(expected)) => widens(actual, expected.inner()),
+        (IrType::Object(actual), IrType::Object(expected)) => module
+            .objects
+            .get(actual as usize)
+            .is_some_and(|layout| layout.ancestors.contains(&expected)),
+        // Dispatch through a contract stops at an object that lacks it.
+        (
+            IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny,
+            IrType::Contract(_) | IrType::ObjectAny,
+        ) => true,
+        (
+            IrType::Closure(actual) | IrType::Callable(actual),
+            IrType::Callable(expected) | IrType::Closure(expected),
+        ) => {
+            let layout = |id: u32| module.closures.get(id as usize);
+            layout(actual)
+                .zip(layout(expected))
+                .is_some_and(|(actual, expected)| {
+                    actual.params.len() == expected.params.len()
+                        && expected
+                            .params
+                            .iter()
+                            .zip(&actual.params)
+                            .all(|(&from, &to)| widens(from, to))
+                        && widens(actual.returns, expected.returns)
+                })
+        }
+        _ => false,
+    }
 }
 
 /// The declarations lowering gives every program, read from the module it
@@ -943,8 +1028,9 @@ mod tests {
         let link = PortablePackageLink::for_test("beta", dependency);
         let right = declaring(&symbol, vec![IrType::String], IrType::Void);
         refuse_native_code("acme", &right, &[&link], false).unwrap();
+        check_links("acme", &right, &[&link]).unwrap();
         let wrong = declaring(&symbol, vec![WORD], IrType::Void);
-        let refused = refuse_native_code("acme", &wrong, &[&link], false).unwrap_err();
+        let refused = check_links("acme", &wrong, &[&link]).unwrap_err();
         assert!(refused.contains("signature"), "{refused}");
     }
 
@@ -969,6 +1055,52 @@ mod tests {
         target.params = vec![SlotId(0)];
         caller.functions.push(target);
         assert!(refusal(&caller).contains("other types"));
+    }
+
+    #[test]
+    fn a_call_passes_a_subclass_where_its_base_is_declared() {
+        let layout = |name: &str, ancestors: Vec<u32>| ObjectLayout {
+            name: name.into(),
+            fields: Vec::new(),
+            contracts: Vec::new(),
+            methods: Vec::new(),
+            ancestors,
+        };
+        for (argument, parameter, accepted) in [(1, 0, true), (0, 1, false)] {
+            let mut caller = module(
+                &[],
+                vec![
+                    value(0, IrType::Object(argument), InstKind::ObjectNew),
+                    value(
+                        1,
+                        IrType::Void,
+                        InstKind::Call {
+                            callee: "acme$take".into(),
+                            args: vec![Operand(ValueId(0))],
+                        },
+                    ),
+                ],
+            );
+            let mut target = module(&[IrType::Object(parameter)], Vec::new())
+                .functions
+                .remove(0);
+            target.name = "acme$take".into();
+            target.params = vec![SlotId(0)];
+            caller.functions.push(target);
+            caller.objects = vec![layout("Base", vec![0]), layout("Child", vec![1, 0])];
+            assert_eq!(
+                refuse_native_code("acme", &caller, &[], false).is_ok(),
+                accepted
+            );
+        }
+    }
+
+    #[test]
+    fn every_managed_slot_is_a_collector_root() {
+        let mut module = module(&[IrType::String, WORD, IrType::List(0)], Vec::new());
+        module.list_types = vec![WORD];
+        recompute_roots(&mut module);
+        assert_eq!(module.functions[0].gc_roots, [SlotId(0), SlotId(2)]);
     }
 
     #[test]
