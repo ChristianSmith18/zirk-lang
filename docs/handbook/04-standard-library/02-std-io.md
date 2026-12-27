@@ -158,8 +158,9 @@ text as it is, without a line ending.
 concurrent {
     inmut reader: Job<String?> = spawn stdin.read_line_async();
     stdout.println_async("waiting for input");
-    stdout.println(reader.wait() ?? "no input");
+    inmut line: String? = reader.wait();
 }
+stdout.println(line ?? "no input");
 ```
 
 In the browser, the suspending output operations run like the synchronous ones,

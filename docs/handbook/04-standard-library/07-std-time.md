@@ -113,8 +113,8 @@ fn main(): Void {
 main();
 ```
 
-`DateTime.format_locale_in_zone(zone, locale, style, overlap, gap)` uses a
-versioned IANA zone or an explicit fixed offset, a BCP 47 locale, and one of
+`DateTime.format_locale_in_zone(zone, locale, style, overlap, gap)` takes the
+zone as text, a versioned IANA name or an explicit fixed offset, with a BCP 47 locale, and one of
 `short`, `medium`, `long`, or `full`. The overlap policy is `reject`, `earlier`,
 or `later`; the gap policy is `reject`, `forward`, or `backward`. Invalid,
 ambiguous, and nonexistent local times return a `LocaleError` result instead

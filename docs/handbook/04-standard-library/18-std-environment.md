@@ -148,7 +148,8 @@ rule, so it cannot be used as an existence side channel.
 `list_names()` returns only names visible under the effective grant, in
 lexicographic order for stable results across platforms. Discovering all
 environment names requires the separate `environment.list_names` capability and explicit
-consent for that operation. It never returns values; temporary process-local
+consent for that operation. The call currently needs that capability: without it
+it returns `PermissionDenied`, also under a grant for some names. It never returns values; temporary process-local
 copies used by `contains()` and `list_names()` are zeroized after inspection.
 This does not erase the operating system's environment storage.
 
@@ -161,6 +162,8 @@ repository edit alone cannot authorize a new environment name.
 `Env.get_secret` requires secret-specific authority and returns `SecretString`:
 
 ```zirk
+import { Env, SecretString } from std.environment;
+
 match Env.get_secret("DATABASE_PASSWORD") {
     Ok(password) => connect_database(password:);
     Error(error) => report_secret_error(error);
