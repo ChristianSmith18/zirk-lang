@@ -49,7 +49,7 @@ permissions.
 > snapshots. The `std.net::dns` module exposes
 > `DNS.resolve(origin)`, which requires an exact approved `tcp://`, `http://`,
 > or `https://` origin and returns a bounded `List<String>` of validated IP
-> literals. It uses the host resolver for address records only. The
+> literals. Typed records and encrypted resolvers go through `DNSResolver`. The
 > `std.net::tls` preview exposes authenticated `TLSStream` client connections
 > with system trust roots or explicit DER roots, TLS 1.3 defaults, and opt-in
 > TLS 1.2. `TLSListener` exposes a server listener with explicit DER identity
@@ -83,55 +83,175 @@ generic `TLSListener.bind` does not advertise an application protocol.
 
 ## Imports and naming
 
-The namespace and direct-import forms refer to the same symbols:
+The namespace and direct-import forms name the same symbols:
 
 ```zirk
-import { HostPortAddress, IPAddress, SocketAddress } from std.net::address;
-import { TCPStream } from std.net::tcp;
+import { Net } from std.net;
+import { IPAddress } from std.net::address;
 
-inmut outbound = HostPortAddress.parse("Exämple.com", 443);
-inmut literal = IPAddress.parse("127.0.0.1");
-```
-
-Use `IPv4` and `IPv6` with a lowercase `v`. Other networking acronyms remain
-uppercase: `DNS`, `TCP`, `UDP`, and `TLS`. Import TLS declarations directly
-from `std.net::tls`, for example `import { TLSStream } from std.net::tls;`.
-
-## Address values
-
-The current preview publishes these immutable address values:
-
-| Type | Meaning |
-| --- | --- |
-| `IPAddress` | A validated canonical IPv4 or IPv6 literal. |
-| `SocketAddress` | An IP literal paired with a non-zero port. |
-| `HostPortAddress` | A canonical outbound DNS name or IP literal paired with a non-zero port. |
-
-Parsing an `IPAddress` never performs DNS:
-
-```zirk
-match IPAddress.parse("2001:0db8::1") {
-    Ok(address) => stdout.println(address.as_string());
-    Error(error) => stderr.println(error);
+match Net.IPAddress.parse("127.0.0.1") {
+    Ok(address) => show(address); // `show` takes an `IPAddress`.
+    Error(error) => stdout.println(error);
 }
 ```
 
-Invalid syntax returns `AddressError`. The current `SocketAddress.parse(ip,
-port)` preview accepts only an IP literal and a non-zero `UInt16` port.
-`HostPortAddress.parse(host, port)`
-normalizes domain names with IDNA and IP literals without DNS; IPv6 formatting
-uses brackets when combined with a port. Resolution remains explicit at the
-connection boundary: `TCPStream.connect_to_host` checks authorization before
-the host resolver runs. Both address types expose `as_tcp_origin()` to return
-their canonical `tcp://` origin; ordinary callers can use the typed
-`connect_to`/`connect_to_host` methods and avoid handling that string directly.
+`Net.X` reaches every public declaration of the package, and `Net.TLS.X` also
+reaches the TLS ones. `Net` can be renamed with `import { Net -> Network }`.
+The namespace is resolved per file. A name reached through `Net` does not
+collide with a declaration of the same name in the program: `Net.Port` and a
+program's own `Port` are different types, and messages call each by its name.
+
+Use `IPv4` and `IPv6` with a lowercase `v`. Other networking acronyms remain
+uppercase: `DNS`, `TCP`, `UDP`, and `TLS`.
+
+## Address values
+
+These values are immutable. Every parser is fallible, returns `AddressError`,
+and performs no DNS lookup and opens no socket.
+
+| Type | Meaning | Operations |
+| --- | --- | --- |
+| `IPAddress` | A canonical IPv4 or IPv6 literal. | `parse`, `as_string`, `equals`, `family`, `is_ipv4`, `is_ipv6`, `classification`, `as_ipv4`, `as_ipv6` |
+| `IPv4Address`, `IPv6Address` | A literal of one family. | `parse`, `as_string`, `equals`, `classification`, `to_ip` |
+| `HostName` | A domain name in its IDNA2008 ASCII form. | `parse`, `as_string`, `to_unicode`, `equals` |
+| `Port` | 0 through 65535. | `Port(number)`, `create`, `parse`, `number`, `as_string`, `equals` |
+| `NetworkPrefix` | A CIDR network such as `10.0.0.0/8`. | `parse`, `contains`, `address`, `length`, `as_string`, `equals` |
+| `ScopedIPv6Address` | A link-local address and its interface, `fe80::1%en0`. | `parse`, `address`, `interface_name`, `as_string`, `equals` |
+| `SocketAddress` | An IP literal and a non-zero port. | `parse`, `of`, `ip`, `port`, `as_tcp_origin` |
+| `HostPortAddress` | An outbound DNS name or IP literal and a non-zero port. | `parse`, `host`, `port`, `as_tcp_origin` |
+
+`classification()` returns an `AddressClass`: `Global`, `Private`, `Shared`,
+`Loopback`, `LinkLocal`, `Multicast`, `Broadcast`, `Unspecified`,
+`Documentation`, `Benchmarking`, or `Reserved`. A class describes an address;
+it grants nothing.
+
+`Port` accepts 0, which only asks a listener for any free port. Operations that
+connect reject it with `AddressError.InvalidPort`.
+
+`NetworkPrefix.parse` rejects bits set beyond the length with `HostBitsSet`,
+and a prefix never contains an address of the other family:
+
+```zirk
+match NetworkPrefix.parse("10.0.0.0/8") {
+    Ok(network) => match IPAddress.parse("10.2.3.4") {
+        Ok(address) => stdout.println(network.contains(address)); // true
+        Error(error) => stdout.println(error);
+    };
+    Error(error) => stdout.println(error);
+}
+```
+
+`HostName.parse` and `HostPortAddress.parse` normalize domain names with IDNA.
+The validation is an approximation of IDNA2008, not the registry's full table:
+
+1. One trailing dot is removed, and input over 1024 bytes is refused.
+2. UTS 46 compatibility mapping (case folding, width) and its strict checks
+   apply, with STD3 rules and DNS length limits.
+3. Every character of the resulting labels must be a lowercase, other, or
+   modifier letter, a nonspacing or spacing mark, a decimal digit, the hyphen,
+   or one of U+00B7, U+0375, U+05F3, U+05F4, U+06FD, U+06FE, U+0F0B, U+200C,
+   U+200D, U+3007, U+30FB.
+4. The ASCII form is at most 253 bytes, and its last label is not numeric, so a
+   malformed IPv4 literal is never taken for a host name.
+
+The contextual rules of RFC 5892 are those UTS 46 checks; symbols that IDNA2008
+allows or forbids one by one are not looked up in its derived property table. `IPAddress` and `HostPortAddress` reject IPv6 zone
+identifiers: only `ScopedIPv6Address` expresses an interface.
 
 ## DNS
 
-The target DNS contract includes configurable record types and resolver
-security metadata. The current preview uses the operating system resolver for
-address records only; custom DNS-over-TLS, DNS-over-HTTPS, reverse lookup, and
-DNSSEC reporting are not exposed.
+`DNS.resolve(origin)` asks the operating system for the addresses a connection
+would use. Typed records, encrypted resolvers, and DNSSEC go through a
+`DNSResolver`.
+
+### Records
+
+```zirk
+import { DNS } from std.net::dns;
+import { stdout } from std.io;
+
+fn main(): Void {
+    match DNS.query_mx("example.com") {
+        Ok(answer) => {
+            for record in answer.records() {
+                stdout.println(record.exchange());
+            }
+        }
+        Error(error) => stdout.println(error);
+    };
+}
+```
+
+| Query | Answer | Record |
+| --- | --- | --- |
+| `query_a(name)`, `query_aaaa(name)` | `DNSAddressAnswer` | `IPAddress` |
+| `query_cname(name)`, `reverse(address)` | `DNSNameAnswer` | `String` |
+| `query_mx(name)` | `DNSMXAnswer` | `MXRecord`: `preference()`, `exchange()` |
+| `query_txt(name)` | `DNSTXTAnswer` | `TXTRecord`: `strings()` as bytes, `text()` |
+| `query_srv(name)` | `DNSSRVAnswer` | `SRVRecord`: `priority()`, `weight()`, `port()`, `target()` |
+
+Each is a method of a resolver, and a static method of `DNS` that uses the
+system resolver. An answer also gives `ttl()`, the seconds it may still be
+reused, and `dnssec()`. A name that does not exist is `NameNotFound`; a name
+that exists without the asked type gives an empty list. Aliases are followed for
+at most 8 steps (`AliasLimit`, also for a loop), and an answer is limited to 32
+records and 32 KiB (`AnswerLimit`). A query takes at most 10 seconds, and is
+cancelled with its task. Record queries through `DNS.query_*` send DNS messages
+to the servers configured on the host; they are not the host's own lookup call,
+so sources such as a hosts file are not consulted.
+
+### Encrypted resolvers
+
+`DNSResolver.over_tls(address, server_name)` and
+`DNSResolver.over_https(address, server_name, path)` name a server by IP address
+and by the name its certificate must cover, so reaching it needs no earlier
+lookup. `trusting(root_der)` replaces the platform's trust roots for that
+server. A failed query returns an error (`Unreachable`, `Certificate`,
+`Protocol`, `Timeout`); it is never retried another way. The messages of one
+question, including those DNSSEC validation needs, share one connection; if the
+server closes it, the program reconnects to the same server. The platform's
+trust roots are read once per process. A connection to a host name asks for its
+IPv6 and IPv4 addresses at the same time.
+
+A resolver is a value. It is passed to the code that uses it and changes nothing
+elsewhere in the program:
+
+- `resolver.query_*(...)` and `resolver.reverse(address)`;
+- `TCPStream.connect_with_resolver(endpoint, resolver, options)` and
+  `TLSStream.connect_with_resolver(endpoint, resolver, options)`, where
+  resolution failures are reported as `DnsFailure`;
+- `HTTPClient.use_resolver(resolver)`, for every request and WebSocket of that
+  client that has not started yet, including those waiting for their turn. The
+  client's idle connections are dropped, and connections in use are not kept.
+
+Consent is needed twice: `dns://<name>` for a query, or the endpoint's own
+origin for a connection, and the server's origin, `tls://<ip>:<port>` or
+`https://<ip>:<port>`, under `network.connect`. Addresses a chosen resolver
+returns to a connection obey the same address policy as the system's.
+
+### DNSSEC
+
+`resolver.with_dnssec(policy)` validates in the program, from the bundled root
+trust anchor. A resolver's own claim of validation is ignored.
+
+| `DNSSECPolicy` | Effect |
+| --- | --- |
+| `Off` (default) | No validation; `dnssec()` is `Unchecked`. |
+| `Report` | `dnssec()` is `Secure`, `Insecure`, or `Indeterminate`; a `Bogus` answer is an error. |
+| `Require` | Only `Secure` answers are returned; `Insecure` and `Indeterminate` are `NotSecure`. |
+
+`Insecure` means the chain proves that the zone is not signed; `Indeterminate`
+means no conclusion could be reached. Chain depth, signatures per record set,
+and NSEC3 iterations are bounded.
+
+### Cache
+
+Each resolver value keeps its own answers, separate by policy, for their TTL and
+at most one hour; absence is kept for the zone's negative lifetime and at most
+five minutes. The cache holds at most 256 entries and 1 MiB. Consent is checked
+before the cache is read, so revoking it stops a cached name too.
+
+### Addresses for connections
 
 ```zirk
 match DNS.resolve("https://example.com:443") {
@@ -206,6 +326,24 @@ fn main(): Void {
 }
 ```
 
+### Several addresses
+
+When a name resolves to several addresses, the connection alternates address
+families and starts another attempt 250 milliseconds after the previous one,
+or at once when it fails, with at most eight attempts. Every address is checked
+against consent immediately before its own attempt, and an address that is not
+allowed is never contacted. The first established connection wins and the
+others are closed. When all of them fail, `NetworkCause.attempts()` lists the
+category of each failure.
+
+### Scoped IPv6
+
+`TCPStream.connect_scoped(address, port)` connects to a link-local address
+through the interface it names, and through no other. Consent names both, as
+`tcp://[fe80::1%en0]:8080`. Consent without the interface does not cover a
+scoped address, and a string endpoint with a zone is rejected. Scoped
+connections are available for TCP.
+
 A `TCPStream` is an ordered byte stream:
 
 - `read(max_bytes)` returns `TCPReadResult<Array<Byte>>` with `Value`, `End`,
@@ -219,12 +357,46 @@ A `TCPStream` is an ordered byte stream:
 - `close()` is idempotent; task-owned resource cleanup also closes an
   abandoned stream when its owning task exits.
 
-The current source API does not expose socket options or configurable
-timeouts. The runtime uses a fixed 30-second connect/TLS-handshake timeout and
-caps each read or write buffer at 1 MiB. Operating-system keepalive and
-no-delay settings remain platform defaults. Cancellation never reports bytes
-as unwritten if the runtime has already committed them to the operating
-system.
+## Options and timeouts
+
+`std.net::options` holds validated, immutable option values. Each `create` call
+takes named arguments that default to "unchanged" and returns
+`NetworkOptionError` before any socket exists.
+
+| Value | Arguments | Applied by |
+| --- | --- | --- |
+| `TCPOptions` | `connect_timeout`, `read_timeout`, `write_timeout`, `no_delay`, `keepalive`, `send_buffer`, `receive_buffer` | `TCPStream.connect_with_options`, `configure` |
+| `TCPListenerOptions` | `backlog`, `reuse_address`, `send_buffer`, `receive_buffer` | `TCPListener.bind_with_options` |
+| `TLSOptions` | `connect_timeout`, `handshake_timeout`, `read_timeout`, `write_timeout` | `TLSStream.connect_with_socket_options`, `configure` |
+| `UDPOptions` | `read_timeout`, `write_timeout`, `send_buffer`, `receive_buffer`, `broadcast`, `multicast_hops` | `UDPSocket.connect_with_options`, `bind_with_options`, `configure` |
+| `LocalOptions` | `connect_timeout`, `read_timeout`, `write_timeout` | `LocalStream.connect_with_options`, `configure` |
+
+| Setting | Bounds | Error |
+| --- | --- | --- |
+| Timeouts | More than zero, at most 24 hours. | `InvalidTimeout` |
+| `keepalive` | At least one second, at most 24 hours. It is the idle time and the probe interval. | `InvalidKeepalive` |
+| Buffers | 1 byte to 16 MiB; the host may round them. | `InvalidBufferSize` |
+| `backlog` | 1 to 65535; the host may lower it. | `InvalidBacklog` |
+| `multicast_hops` | 1 to 255; 1, the local network, by default. | `InvalidHopLimit` |
+
+```zirk
+match TCPOptions.create(connect_timeout: 5s, read_timeout: 100ms) {
+    Ok(options) => match TCPStream.connect_with_options("tcp://127.0.0.1:8080", options) {
+        Ok(stream) => match stream.read(64 as UInt64) {
+            TCPReadResult.Value(bytes) => stdout.println(bytes.length);
+            TCPReadResult.End => stdout.println("closed");
+            TCPReadResult.Error(error) => stdout.println(error); // Timeout
+        };
+        Error(error) => stdout.println(error);
+    };
+    Error(error) => stdout.println(error);
+}
+```
+
+Without options the defaults stay: a 30-second connect and handshake timeout,
+no read or write timeout, and the host's socket settings. A read timeout leaves
+the stream usable. After a `write_all` returns `Timeout`, `accepted_bytes()`
+gives the number of bytes already handed to the operating system. Each read or write buffer is capped at 1 MiB.
 
 ## TCP servers
 
@@ -257,8 +429,7 @@ fn main(): Void {
 Canceling `accept` removes only that waiter unless its owning scope also closes
 the listener. `std.net` exposes one accept operation on the caller's task; it
 does not create an application-level accept queue or spawn handlers. The
-pending-connection backlog is controlled by Tokio/the operating system and is
-not configurable through this API. HTTP server request limits and HTTP/2 stream
+pending-connection backlog is set with `TCPListenerOptions`. HTTP server request limits and HTTP/2 stream
 concurrency are protocol-level policies documented in `std.http`. The runtime
 uses its reactor; it does not create one thread per listener or connection.
 
@@ -270,10 +441,10 @@ UDP listen permission. `receive(max_bytes)` returns one complete `UDPDatagram`
 with its canonical numeric peer address; oversized datagrams fail instead of
 being silently truncated.
 
-UDP preserves message boundaries. `receive_from` returns the payload and source
-address together; it never silently truncates a datagram. If a configured
-buffer cannot hold a packet, the result identifies the required size or returns
-a typed size-limit error according to the selected receive policy.
+UDP preserves message boundaries. `receive`, also spelled `receive_from`,
+returns the payload and source address together. A datagram larger than
+`max_bytes` returns `UDPError.BufferLimitExceeded` and is never cut short;
+`required_size()` then gives its size.
 
 An unconnected socket can reply only to destinations that the application
 approved:
@@ -303,10 +474,25 @@ fn main(): Void {
 ```
 
 An unconnected socket uses `send_to` and `receive_from`; a connected UDP socket
-uses `send` and `receive` while retaining datagram semantics. Broadcast and
-multicast participation require explicit options and matching permissions.
+uses `send` and `receive` while retaining datagram semantics.
 Datagram size, queue depth, and multicast membership are bounded resources.
-Broadcast and multicast require separate exact-resource consent. `UDPError`
+
+### Broadcast and multicast
+
+| Operation | Requires |
+| --- | --- |
+| `send_broadcast(bytes, "udp://255.255.255.255:port")`, or the broadcast address of one of the host's networks | A socket configured with `broadcast: true`, consent for that destination, and broadcast consent for it. |
+| `join_multicast(group)` / `leave_multicast(group)` | Consent `udp-multicast://group`; the host picks the interface. |
+| `join_multicast_on(group, interface)` / `leave_multicast_on` | Consent `udp-multicast://group%interface`. |
+
+This changes earlier behavior: `send_broadcast` now requires the `broadcast`
+option. A network's own broadcast address, such as `192.168.1.255` on a `/24`,
+is treated the same as the limited one by every send operation.
+
+Without the option, sending to a broadcast address returns
+`AddressNotAllowed` and sends nothing. Multicast datagrams stay on the local
+network unless `multicast_hops` is raised. Closing a socket ends its
+memberships. `UDPError`
 reports denied destinations, timeouts, cancellation, capacity, and transport
 failures; `UDPResourceError` is returned by close and membership operations.
 
@@ -369,7 +555,33 @@ validated peer leaf certificate through
 `TLSPeerCertificateFingerprint.Sha256(value)`, or reports
 `TLSPeerCertificateFingerprint.Unavailable` when no peer certificate is
 available for that TLS role. Both methods retain TLS failures in `Error`.
-Session resumption and TLS key logging are not part of the current preview.
+TLS key logging is not available.
+
+### `TLSConfiguration`
+
+`TLSConfiguration.create(...)` gathers the settings in one immutable value and
+validates them. Every parameter is optional:
+
+| Parameter | Meaning |
+| --- | --- |
+| `roots` | DER trust roots; the platform store when absent. A listener given roots requires a client certificate. |
+| `certificate_chain`, `private_key` | The identity, both or neither. A listener requires it. |
+| `protocols` | ALPN identifiers, in order. |
+| `server_name` | The name a client sends and verifies instead of the endpoint's host. |
+| `min_protocol`, `max_protocol` | `TLSVersion.Tls13` by default; `TLSVersion.Tls12` must be chosen. |
+| `resumption` | Off by default. |
+
+It is accepted by `TLSStream.connect_with_configuration`,
+`TLSListener.bind_with_configuration`, and
+`tcp.upgrade_tls_with_configuration`. The older methods are unchanged.
+
+With resumption, sessions are kept in memory, at most 32 for each value and for
+at most 64 values, and only the value that received a session can resume it, so
+two identities or two sets of trust roots never share one. No early data is
+sent. `stream.resumed()` tells whether a handshake resumed a session. A
+configuration prints as `TLSConfiguration(<redacted>)`.
+What a configuration holds, the private key included, cannot be read back from
+it: it runs the connection, the listener and the upgrade itself.
 
 The TLS stream preserves backpressure, cancellation, and resource ownership. A
 failed or canceled handshake closes resources it owns. When an existing TCP
@@ -484,9 +696,22 @@ TCP and local stream reads and writes are capped at 1 MiB per call. Interface
 snapshots are capped at 256 address records and 256 UTF-8 bytes per interface
 name; exceeding a bound returns an error rather than a partial list. The
 runtime also bounds DNS answers and resource-handle registries. These limits
-are runtime policy and are not publicly configurable. Exact operating-system
-error numbers and some transport capabilities remain platform-specific; the
-source API does not expose a general platform-cause field.
+are runtime policy and are not publicly configurable.
+
+### Platform cause
+
+`NetworkCause.last()` from `std.net::cause` returns the operating system's side
+of the calling task's last failed network operation, or `null`. The resource
+errors also return it from `cause()`.
+
+| Method | Value |
+| --- | --- |
+| `category()` | `connection_refused`, `connection_reset`, `connection_aborted`, `not_connected`, `address_in_use`, `address_not_available`, `network_unreachable`, `host_unreachable`, `network_down`, `broken_pipe`, `timed_out`, `permission_denied`, `not_found`, `unexpected_end`, or `other` |
+| `os_code()` | The host's error number, or 0 when it reported none. It differs between platforms. |
+| `attempts()` | The category of each failed attempt of one connection. |
+
+A cause never holds an address, a name, or a credential. Read it before the
+next network operation of the same task.
 
 ---
 

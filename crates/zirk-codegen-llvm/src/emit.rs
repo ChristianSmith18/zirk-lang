@@ -12624,7 +12624,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 text,
                 data,
                 enum_id,
+            }
+            | ir::InstKind::NetworkOperation {
+                entry: _,
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
             } => {
+                let function = match instruction.kind {
+                    ir::InstKind::NetworkOperation { entry, .. } => match entry {
+                        ir::NetworkEntry::General => self.runtime.network_operation,
+                        ir::NetworkEntry::Dns => self.runtime.network_dns_operation,
+                        ir::NetworkEntry::TlsConfiguration => {
+                            self.runtime.network_tls_configuration_operation
+                        }
+                    },
+                    _ => self.runtime.http_value_operation,
+                };
                 let op = self.operand(*op);
                 let handle = self.operand(*handle);
                 let text = self.operand(*text);
@@ -12640,7 +12658,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let out = self.entry_alloca(out_ty, "http.value.out");
                 self.builder
                     .build_call(
-                        self.runtime.http_value_operation,
+                        function,
                         &[
                             op.into(),
                             handle.into(),

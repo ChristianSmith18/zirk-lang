@@ -4480,7 +4480,10 @@ impl<'a> Checker<'a> {
             | "std.fs.Temporary.directory_async"
             | "std.fs.TemporaryPath.close_async"
             | "std.net.udp.connect"
-            | "std.net.udp.bind" => self.mark_may_suspend(),
+            | "std.net.udp.bind"
+            | "std.net.operation"
+            | "std.net.dns_operation"
+            | "std.net.tls_configuration_operation" => self.mark_may_suspend(),
             "std.net.udp.send"
             | "std.net.udp.send_to"
             | "std.net.udp.send_broadcast"

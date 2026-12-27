@@ -125,9 +125,11 @@ This index lists prominent entry types rather than every helper or enum.
 | `Mutex<T>` | [`std.sync`](10-std-sync.md) | Delivered compiler-known scoped `with` API; no importable `std.sync` package |
 | `RWLock<T>`, `Semaphore`, `Barrier`, `Once<T>`, `ConditionVariable` | [`std.sync`](10-std-sync.md) | Specified, not implemented |
 | `Atomic<T>` | [Atomics](../02-handbook/18-concurrency/13-atomics.md) | Native scalar source API; target-supported Boolean and signed/unsigned integers through 64 bits, GC-inline payload; no pointer atomics |
-| `IPAddress`, `SocketAddress`, `HostPortAddress` | [`std.net`](11-std-net.md) | current immutable address preview |
+| `IPAddress`, `IPv4Address`, `IPv6Address`, `HostName`, `Port`, `NetworkPrefix`, `ScopedIPv6Address`, `SocketAddress`, `HostPortAddress` | [`std.net`](11-std-net.md) | immutable address values |
+| `TCPOptions`, `TCPListenerOptions`, `TLSOptions`, `UDPOptions`, `LocalOptions`, `NetworkCause`, `Net` | [`std.net`](11-std-net.md) | socket options, platform causes, and the namespace form |
+| `DNSResolver`, `DNSSECPolicy`, `DNSSECStatus`, record and answer types | [`std.net`](11-std-net.md) | typed records, encrypted resolvers, local DNSSEC validation |
 | `DNS`, `TCPStream`, `TCPListener`, `TCPReadResult<T>` | [`std.net`](11-std-net.md) | current resolver and TCP transport preview, including numeric TCP peer addresses and typed stream reads |
-| `TLSStream`, `TLSListener`, `TLSReadResult<T>` | [`std.net`](11-std-net.md) | current authenticated TLS preview with typed stream reads; generic `TLSConfiguration` is not exposed |
+| `TLSStream`, `TLSListener`, `TLSReadResult<T>` | [`std.net`](11-std-net.md) | current authenticated TLS preview with typed stream reads; `TLSConfiguration` and `TLSVersion` gather its settings |
 | `UDPSocket`, local-socket and interface APIs | [`std.net`](11-std-net.md) | Delivered in the native preview; consult target evidence in the module chapter |
 | `URL`, `HTTPMethod`, `HTTPStatus`, `HTTPHeaders` | [`std.http`](12-std-http.md) | HTTP message identity and bounded metadata, including explicitly sensitive fields |
 | `HTTPBody`, `HTTPRedirectPolicy`, `HTTPClientOptions`, `HTTPJsonParsable<T>`, `HTTPJsonSerializable<T>`, `decode_json<T>` | [`std.http`](12-std-http.md) | closed request-body representations, opt-in redirect policy, bounded client policy, explicit JSON contracts, and typed JSON decoding |
@@ -160,7 +162,7 @@ error/resource rules are in [Common API Contracts](01-common-api-contracts.md).
 | Collections | bounds, mutation/iteration and capacity/limit errors | absence differs from invalid access |
 | Temporal | parse, range, zone, ambiguity and clock errors | calendar ambiguity differs from exact-duration failure |
 | Tasks/threads/sync | delivered scope/job/channel failures; future thread, lock and blocking error contracts | thread/synchronization error APIs are not currently exposed in Zirk |
-| Network | current preview: `AddressError`, `DNSError`, `TCPError`, `TCPResourceError`, `TLSError`, `TLSResourceError` | address, resolution, transport, TLS, resource-close and permission failures remain distinct |
+| Network | current preview: `AddressError`, `DNSError`, `DNSQueryError`, `TCPError`, `TCPResourceError`, `TLSError`, `TLSResourceError` | address, resolution, transport, TLS, resource-close and permission failures remain distinct |
 | HTTP | `HTTPError`, `HTTPHeaderError`, `HTTPRouteError`, `HTTPStreamProducerError` | argument, transport/protocol, body, redirect, cookie, timeout, permission and route failures use the delivered enums; status responses are not transport failures |
 | JSON | parse, encode/decode, number, limit, path and codec errors | syntax location and typed path are preserved |
 | Crypto | random, hash/KDF/MAC, AEAD, signature/KEM, key/provider/profile errors | authentication failure does not reveal why verification failed |

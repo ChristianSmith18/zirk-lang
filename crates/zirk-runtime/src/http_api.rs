@@ -35,7 +35,65 @@ struct OwnedHttpClient {
     request_slots: crate::sync_primitives::CooperativeSemaphore,
     close_gate: crate::sync_primitives::CooperativeSemaphore,
     pool: Mutex<crate::http_runtime::HttpClientPool>,
+    /// Chosen with `use_resolver`; the system's resolver otherwise.
+    resolver: Mutex<Option<Arc<crate::network_transport::ChosenResolver>>>,
     closed: AtomicBool,
+}
+
+impl OwnedHttpClient {
+    /// Resolves the client's host names through `resolver` from now on. Idle
+    /// connections are dropped so none predates the choice; a request reads it
+    /// under the same gate, so none started afterwards does either.
+    fn choose_resolver(
+        &self,
+        resolver: Arc<crate::network_transport::ChosenResolver>,
+    ) -> Result<(), i32> {
+        self.locked(|pool| {
+            *self
+                .resolver
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolver);
+            pool.drop_connections();
+        })
+    }
+
+    /// Runs `change` on the open client's pool, serialized with its requests.
+    fn locked<T>(
+        &self,
+        change: impl FnOnce(&mut crate::http_runtime::HttpClientPool) -> T,
+    ) -> Result<T, i32> {
+        let cancelled = |error| match error {
+            crate::sync_primitives::SemaphoreError::Cancelled => 7,
+            _ => 0,
+        };
+        let _request_slot = self.request_slots.acquire().map_err(cancelled)?;
+        let _permit = self.gate.acquire().map_err(cancelled)?;
+        if self.closed.load(Ordering::Acquire) {
+            return Err(0);
+        }
+        let mut pool = self
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        Ok(change(&mut pool))
+    }
+
+    /// `grant` with host names resolved as this client was told to. Called
+    /// with the gate held.
+    fn resolved(
+        &self,
+        grant: Arc<zirk_runtime_core::network_policy::EffectiveNetworkGrant>,
+    ) -> Result<Arc<zirk_runtime_core::network_policy::EffectiveNetworkGrant>, i32> {
+        let chosen = self
+            .resolver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match chosen {
+            Some(resolver) => resolver.apply(grant).map_err(|_| 1),
+            None => Ok(grant),
+        }
+    }
 }
 
 enum PreparedHttpClientRequest {
@@ -2730,6 +2788,7 @@ fn create_http_client_config_with_timeouts_and_protocol(
                 gate,
                 request_slots,
                 close_gate,
+                resolver: Mutex::new(None),
                 pool: Mutex::new(pool),
                 closed: AtomicBool::new(false),
             }),
@@ -2782,6 +2841,14 @@ unsafe fn copy_http_trust_roots(roots: *mut c_void) -> Option<Vec<Vec<u8>>> {
     Some(copied)
 }
 
+/// Chooses the client's resolver. Errors as [`with_client_pool`].
+pub(crate) fn set_client_resolver(
+    handle: u64,
+    resolver: Arc<crate::network_transport::ChosenResolver>,
+) -> Result<(), i32> {
+    open_client(handle)?.choose_resolver(resolver)
+}
+
 /// Runs `change` on an open client's pool, serialized with its requests.
 /// Errors are `0` closed or unknown, `1` owned by another project, `7`
 /// cancelled.
@@ -2789,24 +2856,15 @@ pub(crate) fn with_client_pool<T>(
     handle: u64,
     change: impl FnOnce(&mut crate::http_runtime::HttpClientPool) -> T,
 ) -> Result<T, i32> {
+    open_client(handle)?.locked(change)
+}
+
+fn open_client(handle: u64) -> Result<Arc<OwnedHttpClient>, i32> {
     let client = client_by_handle(handle).ok_or(0)?;
     if !client_identity_matches(&client) {
         return Err(1);
     }
-    let cancelled = |error| match error {
-        crate::sync_primitives::SemaphoreError::Cancelled => 7,
-        _ => 0,
-    };
-    let _request_slot = client.request_slots.acquire().map_err(cancelled)?;
-    let _permit = client.gate.acquire().map_err(cancelled)?;
-    if client.closed.load(Ordering::Acquire) {
-        return Err(0);
-    }
-    let mut pool = client
-        .pool
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    Ok(change(&mut pool))
+    Ok(client)
 }
 
 /// Enables the client's private, bounded memory-only cookie jar.
@@ -2952,39 +3010,65 @@ pub unsafe extern "C" fn zirk_http_client_request(
         request.set_body(body).map_err(|_| 4)?;
         validate_client_request(&request)?;
         let request_for_invalidation = request.clone();
-        let origin = request.url.origin();
-        let grant = crate::permissions::network_grant_for_http_request(
-            &origin,
-            client.proxy_origin.as_deref(),
+        let response = send_through_client(&client, request)?;
+        invalidate_cached_uris_after_write(
+            &request_for_invalidation,
+            response.status,
+            &response.headers,
+        );
+        successful_client_response(
+            response.status.as_u16(),
+            &response.headers,
+            &response.body,
+            response.protocol,
         )
-        .map_err(|_| 1)?;
+    })()
+    .unwrap_or_else(client_failure);
+    if !out.is_null() {
+        unsafe { out.write(outcome) };
+    }
+}
+
+/// The part of a buffered client request that runs under the client's gate:
+/// the grant, with the resolver chosen by then, the pooled connection and the
+/// exchange.
+fn send_through_client(
+    client: &OwnedHttpClient,
+    mut request: HttpRequestValues,
+) -> Result<HttpResponseValues, i32> {
+    let origin = request.url.origin();
+    let grant =
+        crate::permissions::network_grant_for_http_request(&origin, client.proxy_origin.as_deref())
+            .map_err(|_| 1)?;
+    if client.closed.load(Ordering::Acquire) {
+        return Err(0);
+    }
+    let _request_slot = client
+        .request_slots
+        .acquire()
+        .map_err(|error| match error {
+            crate::sync_primitives::SemaphoreError::Cancelled => 7,
+            _ => 0,
+        })?;
+    if client.closed.load(Ordering::Acquire) {
+        return Err(0);
+    }
+    let origin = request.url.origin();
+    let request_url = request.url.clone();
+    let (grant, prepared) = {
+        let _pool_permit = client.gate.acquire().map_err(|error| match error {
+            crate::sync_primitives::SemaphoreError::Cancelled => 7,
+            _ => 0,
+        })?;
         if client.closed.load(Ordering::Acquire) {
             return Err(0);
         }
-        let _request_slot = client
-            .request_slots
-            .acquire()
-            .map_err(|error| match error {
-                crate::sync_primitives::SemaphoreError::Cancelled => 7,
-                _ => 0,
-            })?;
-        if client.closed.load(Ordering::Acquire) {
-            return Err(0);
-        }
-        let origin = request.url.origin();
-        let request_url = request.url.clone();
+        let grant = client.resolved(grant)?;
+        let mut pool = client
+            .pool
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let prepared = {
-            let _pool_permit = client.gate.acquire().map_err(|error| match error {
-                crate::sync_primitives::SemaphoreError::Cancelled => 7,
-                _ => 0,
-            })?;
-            if client.closed.load(Ordering::Acquire) {
-                return Err(0);
-            }
-            let mut pool = client
-                .pool
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
             #[cfg(feature = "http3")]
             if let Some(session) = pool
                 .prepare_shared_http3(&mut request, &grant)
@@ -3021,85 +3105,73 @@ pub unsafe extern "C" fn zirk_http_client_request(
                 }
             }
         };
-        let response = match prepared {
-            PreparedHttpClientRequest::Complete(response) => response,
-            PreparedHttpClientRequest::Http2(sender, timeouts) => {
-                let response = sender.send(request, &grant, timeouts);
-                let _pool_permit = client.gate.acquire().map_err(|error| match error {
-                    crate::sync_primitives::SemaphoreError::Cancelled => 7,
-                    _ => 0,
-                })?;
-                let mut pool = client
-                    .pool
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match response {
-                    Ok(response) => {
-                        pool.finish_shared_http2(&origin, &request_url, &response);
-                        response
+        drop(pool);
+        (grant, prepared)
+    };
+    let response = match prepared {
+        PreparedHttpClientRequest::Complete(response) => response,
+        PreparedHttpClientRequest::Http2(sender, timeouts) => {
+            let response = sender.send(request, &grant, timeouts);
+            let _pool_permit = client.gate.acquire().map_err(|error| match error {
+                crate::sync_primitives::SemaphoreError::Cancelled => 7,
+                _ => 0,
+            })?;
+            let mut pool = client
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match response {
+                Ok(response) => {
+                    pool.finish_shared_http2(&origin, &request_url, &response);
+                    response
+                }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        crate::http_runtime::HttpRuntimeError::Transport
+                            | crate::http_runtime::HttpRuntimeError::Protocol
+                    ) {
+                        pool.discard_shared_http2(&origin);
                     }
-                    Err(error) => {
-                        if matches!(
-                            error,
-                            crate::http_runtime::HttpRuntimeError::Transport
-                                | crate::http_runtime::HttpRuntimeError::Protocol
-                        ) {
-                            pool.discard_shared_http2(&origin);
-                        }
-                        return Err(error_code(error));
-                    }
+                    return Err(error_code(error));
                 }
             }
-            #[cfg(feature = "http3")]
-            PreparedHttpClientRequest::Http3(session, timeouts, request) => {
-                let response = crate::http_runtime::HttpClientPool::request_http3_session(
-                    request,
-                    Arc::clone(&grant),
-                    session,
-                    timeouts,
-                );
-                let _pool_permit = client.gate.acquire().map_err(|error| match error {
-                    crate::sync_primitives::SemaphoreError::Cancelled => 7,
-                    _ => 0,
-                })?;
-                let mut pool = client
-                    .pool
-                    .lock()
-                    .unwrap_or_else(std::sync::PoisonError::into_inner);
-                match response {
-                    Ok(response) => {
-                        pool.finish_shared_http3(&request_url, &response);
-                        response
+        }
+        #[cfg(feature = "http3")]
+        PreparedHttpClientRequest::Http3(session, timeouts, request) => {
+            let response = crate::http_runtime::HttpClientPool::request_http3_session(
+                request,
+                Arc::clone(&grant),
+                session,
+                timeouts,
+            );
+            let _pool_permit = client.gate.acquire().map_err(|error| match error {
+                crate::sync_primitives::SemaphoreError::Cancelled => 7,
+                _ => 0,
+            })?;
+            let mut pool = client
+                .pool
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            match response {
+                Ok(response) => {
+                    pool.finish_shared_http3(&request_url, &response);
+                    response
+                }
+                Err(error) => {
+                    if matches!(
+                        error,
+                        crate::http_runtime::HttpRuntimeError::Transport
+                            | crate::http_runtime::HttpRuntimeError::Protocol
+                    ) {
+                        pool.discard_shared_http3(&origin);
                     }
-                    Err(error) => {
-                        if matches!(
-                            error,
-                            crate::http_runtime::HttpRuntimeError::Transport
-                                | crate::http_runtime::HttpRuntimeError::Protocol
-                        ) {
-                            pool.discard_shared_http3(&origin);
-                        }
-                        return Err(error_code(error));
-                    }
+                    return Err(error_code(error));
                 }
             }
-        };
-        invalidate_cached_uris_after_write(
-            &request_for_invalidation,
-            response.status,
-            &response.headers,
-        );
-        successful_client_response(
-            response.status.as_u16(),
-            &response.headers,
-            &response.body,
-            response.protocol,
-        )
-    })()
-    .unwrap_or_else(client_failure);
-    if !out.is_null() {
-        unsafe { out.write(outcome) };
-    }
+        }
+    };
+    Ok(response)
 }
 
 /// Sends a one-pass producer body through a reusable HTTP client.
@@ -3183,6 +3255,7 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
         if client.closed.load(Ordering::Acquire) {
             return Err(0);
         }
+        let grant = client.resolved(grant)?;
         let mut chunk_index = 0u64;
         let prepared = {
             let mut pool = client
@@ -3450,13 +3523,20 @@ pub(crate) fn connect_client_websocket(
             _ => 0,
         },
     )?;
+    let owned = client_by_handle(client).ok_or(2)?;
     // The pool is released before the handshake suspends this task.
-    let (tls, timeouts) = with_client_pool(client, |pool| pool.websocket_settings(&url.origin()))
-        .map_err(|error| match error {
-            0 => 2,
-            other => other,
-        })?
-        .map_err(error_code)?;
+    let (grant, settings) = with_client_pool(client, |pool| {
+        (
+            owned.resolved(grant),
+            pool.websocket_settings(&url.origin()),
+        )
+    })
+    .map_err(|error| match error {
+        0 => 2,
+        other => other,
+    })?;
+    let grant = grant?;
+    let (tls, timeouts) = settings.map_err(error_code)?;
     let socket = crate::http_runtime::HttpWebSocket::connect_with_options(
         &url,
         grant,
@@ -5159,6 +5239,7 @@ mod tests {
             gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
             request_slots: crate::sync_primitives::CooperativeSemaphore::new(8, 8).unwrap(),
             close_gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
+            resolver: Mutex::new(None),
             pool: Mutex::new(
                 crate::http_runtime::HttpClientPool::new_shared(
                     1,
@@ -5275,6 +5356,84 @@ mod tests {
         assert!(validate_json_document(b"true").is_ok());
         assert!(validate_json_document(br#"{"filter":}"#).is_err());
         assert!(validate_json_document(b"").is_err());
+    }
+
+    /// A request that was waiting when the resolver was chosen uses it: the
+    /// resolver is read under the gate, not before queueing for it.
+    #[test]
+    fn a_waiting_request_uses_the_resolver_chosen_before_it_ran() {
+        use super::{OwnedHttpClient, send_through_client};
+        use crate::network_transport::{ChosenResolver, NetworkTransportError};
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+        use zirk_runtime_core::http_values::{HttpMethod, HttpRequestValues, Url};
+        use zirk_runtime_core::permission_grant::{
+            APPLICATION_REQUESTER, PermissionScopes, ResourceScopes,
+        };
+
+        let counting = |asked: &Arc<AtomicUsize>| {
+            let asked = Arc::clone(asked);
+            ChosenResolver::new(None, move |_, _, _| {
+                asked.fetch_add(1, Ordering::Relaxed);
+                Box::pin(async { Err(NetworkTransportError::DnsFailure) })
+            })
+        };
+        let (old, new) = (Arc::<AtomicUsize>::default(), Arc::default());
+        let (first, second) = (counting(&old), counting(&new));
+        let mut approved = PermissionScopes::default();
+        approved.requesters.insert(
+            APPLICATION_REQUESTER.to_owned(),
+            ResourceScopes {
+                network_connect: ["http://host.example:80".to_owned()].into(),
+                ..Default::default()
+            },
+        );
+        let _serial = crate::environment::tests::GRANT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        crate::permissions::replace_current_scopes_for_test(approved);
+        crate::executor::Executor::new().run_with_root(move || {
+            let semaphore = |permits| {
+                crate::sync_primitives::CooperativeSemaphore::new(permits, permits).unwrap()
+            };
+            let client = Arc::new(OwnedHttpClient {
+                executor_id: 0,
+                project_id: String::new(),
+                manifest_digest: String::new(),
+                proxy_origin: None,
+                gate: semaphore(1),
+                request_slots: semaphore(8),
+                close_gate: semaphore(1),
+                pool: Mutex::new(
+                    crate::http_runtime::HttpClientPool::new_shared(
+                        1,
+                        crate::http_runtime::HttpTimeouts::default(),
+                    )
+                    .unwrap(),
+                ),
+                resolver: Mutex::new(Some(first)),
+                closed: AtomicBool::new(false),
+            });
+            let held = client.gate.acquire().unwrap();
+            let choosing = Arc::clone(&client);
+            crate::executor::spawn(move || {
+                choosing.choose_resolver(second).unwrap();
+                0
+            });
+            crate::executor::yield_now();
+            let requesting = Arc::clone(&client);
+            crate::executor::spawn(move || {
+                let url = Url::parse("http://host.example/").unwrap();
+                let request = HttpRequestValues::new(HttpMethod::Get, url);
+                assert!(send_through_client(&requesting, request).is_err());
+                0
+            });
+            crate::executor::yield_now();
+            drop(held);
+            0
+        });
+        assert_eq!(old.load(Ordering::Relaxed), 0);
+        assert_eq!(new.load(Ordering::Relaxed), 1);
     }
 
     #[test]

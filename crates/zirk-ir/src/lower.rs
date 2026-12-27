@@ -5367,7 +5367,7 @@ fn http_method_property_value(variant: &str, property: &str) -> bool {
 /// that suffix is a compiler detail that must never surface in rendered
 /// output (`universal-to-string-and-multiline-strings`).
 fn surface_name(interned: &str) -> &str {
-    interned.split("$local$").next().unwrap_or(interned)
+    ast::declared_name(interned.split("$local$").next().unwrap_or(interned))
 }
 
 /// Converts a frontend type into an IR type.
@@ -12878,6 +12878,37 @@ impl<'a> FunctionLowering<'a> {
                                 self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::U64));
                             self.emit(
                                 InstKind::NetworkTlsPeerCertificateSha256 { handle, enum_id },
+                                returns,
+                                span,
+                            )
+                        }
+                        binding @ ("std.net.operation"
+                        | "std.net.dns_operation"
+                        | "std.net.tls_configuration_operation") => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("network operations return a typed Result enum")
+                            };
+                            let op =
+                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+                            let handle =
+                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+                            let data = self.lower_expr(&e.args[3].value);
+                            self.emit(
+                                InstKind::NetworkOperation {
+                                    entry: match binding {
+                                        "std.net.dns_operation" => NetworkEntry::Dns,
+                                        "std.net.tls_configuration_operation" => {
+                                            NetworkEntry::TlsConfiguration
+                                        }
+                                        _ => NetworkEntry::General,
+                                    },
+                                    op,
+                                    handle,
+                                    text,
+                                    data,
+                                    enum_id,
+                                },
                                 returns,
                                 span,
                             )

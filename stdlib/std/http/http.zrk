@@ -3468,6 +3468,7 @@ share class HTTPMultipartBuilder {
     private static unit(): Void { return; }
 }
 
+import { DNSResolver } from std.net::dns;
 import { TCPError, TCPListener, TCPResourceError, TCPStream } from std.net::tcp;
 import { TLSError, TLSListener, TLSResourceError, TLSStream } from std.net::tls;
 import { SecretString } from std.environment;
@@ -6689,6 +6690,24 @@ share class HTTPClient {
         }
         return HTTPClient.apply_identity(created, certificate_chain_der, private_key_der, origins);
     }
+
+    // Resolves host names through `resolver` and no other way, from now on.
+    // Its server needs consent besides each origin's own.
+    use_resolver(resolver: DNSResolver): Result<Void, HTTPError> {
+        inmut text = resolver.settings();
+        inmut root = resolver.trust_root();
+        inmut handle = this.handle;
+        mut outcome: Result<String, HTTPError> =
+            HTTPValueNative.client_operation_native(24, handle, text, root);
+        return match outcome {
+            Ok(_) => HTTPClient.resolver_set();
+            Error(error) => HTTPClient.resolver_refused(error);
+        };
+    }
+
+    private static resolver_set(): Result<Void, HTTPError> { return Ok(HTTPClient.nothing()); }
+    private static nothing(): Void { return; }
+    private static resolver_refused(error: HTTPError): Result<Void, HTTPError> { return Error(error); }
 
     private static apply_identity(
         created: Result<HTTPClient, HTTPError>,

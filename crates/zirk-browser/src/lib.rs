@@ -13,7 +13,9 @@
 use wasm_bindgen::prelude::wasm_bindgen;
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, ModuleDecl};
 use zirk_diagnostics::{DiagnosticSink, SourceFile, SourceIdentity, SourceMap, Span};
-use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for};
+use zirk_sema::isolation::{
+    IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
+};
 
 pub mod contract;
 
@@ -236,14 +238,18 @@ fn parse_isolated(
     sink: &mut DiagnosticSink,
 ) -> zirk_ast::Program {
     let tokens = zirk_lexer::tokenize(sources.file(file), sink);
+    let tokens = zirk_parser::expand_std_net_namespace(tokens);
     let program = zirk_parser::parse(sources.file(file), &tokens, sink);
     let renames = renames_for(isolated, package, &program.imports);
-    if renames.is_empty() {
-        return program;
-    }
-    // The first parse already reported this file's diagnostics.
-    let mut silent = DiagnosticSink::new();
-    zirk_parser::parse_renaming(sources.file(file), &tokens, &mut silent, &renames)
+    let mut program = if renames.is_empty() {
+        program
+    } else {
+        // The first parse already reported this file's diagnostics.
+        let mut silent = DiagnosticSink::new();
+        zirk_parser::parse_renaming(sources.file(file), &tokens, &mut silent, &renames)
+    };
+    settle_private_imports(&mut program.imports);
+    program
 }
 
 fn check_isolated_source(
@@ -995,6 +1001,11 @@ fn bundled_standard_sources(
                 ("tls", include_str!("../../../stdlib/std/net/tls.zrk")),
                 ("udp", include_str!("../../../stdlib/std/net/udp.zrk")),
                 ("local", include_str!("../../../stdlib/std/net/local.zrk")),
+                (
+                    "options",
+                    include_str!("../../../stdlib/std/net/options.zrk"),
+                ),
+                ("cause", include_str!("../../../stdlib/std/net/cause.zrk")),
                 (
                     "interfaces",
                     include_str!("../../../stdlib/std/net/interfaces.zrk"),

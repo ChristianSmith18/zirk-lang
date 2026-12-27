@@ -367,6 +367,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpUrlNormalize { .. }
             | InstKind::HttpUrlResolve { .. }
             | InstKind::HttpValueOperation { .. }
+            | InstKind::NetworkOperation { .. }
             | InstKind::HttpResponseText { .. }
             | InstKind::HttpResponseHeaderValues { .. }
             | InstKind::HttpFormParse { .. }
@@ -6131,7 +6132,8 @@ fn verify_instruction(
             }
         }
 
-        InstKind::HttpValueOperation { text, enum_id, .. } => {
+        InstKind::HttpValueOperation { text, enum_id, .. }
+        | InstKind::NetworkOperation { text, enum_id, .. } => {
             expect(
                 inst.ty,
                 IrType::Enum(*enum_id),
@@ -10305,7 +10307,14 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::HttpUrlResolve {
             base, reference, ..
         } => vec![*base, *reference],
-        InstKind::HttpValueOperation {
+        InstKind::NetworkOperation {
+            op,
+            handle,
+            text,
+            data,
+            ..
+        }
+        | InstKind::HttpValueOperation {
             op,
             handle,
             text,

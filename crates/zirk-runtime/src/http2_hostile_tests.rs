@@ -49,7 +49,11 @@ fn open_connection(stream: &mut TcpStream, settings: &[u8]) {
 /// The frames the server sends until it closes the connection, or until it
 /// has been quiet for `quiet`.
 fn read_frames(stream: &mut TcpStream, quiet: Duration) -> (Vec<(u8, u32, Vec<u8>)>, bool) {
-    stream.set_read_timeout(Some(quiet)).unwrap();
+    // macOS refuses options on a connection the peer already closed; reading
+    // it then returns at once.
+    if let Err(error) = stream.set_read_timeout(Some(quiet)) {
+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidInput);
+    }
     let mut bytes = Vec::new();
     let mut chunk = [0; 16 * 1024];
     let started = Instant::now();
