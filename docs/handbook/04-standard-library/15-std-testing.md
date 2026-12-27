@@ -1,8 +1,8 @@
 # `std.testing`
 
-The planned `std.testing` module provides compile-time-discovered tests, typed
-fixtures, direct and fluent assertions, explicit snapshots, and benchmark
-declarations. The planned `zirk test` runner executes unit and end-to-end
+The `std.testing` module provides direct and fluent assertions. Compile-time
+discovered tests, typed fixtures, explicit snapshots, and benchmark
+declarations are planned. The planned `zirk test` runner executes unit and end-to-end
 workloads without adding private access, permissions, mutable global
 environment, or release-binary code.
 
@@ -10,13 +10,11 @@ Tests use the same language, type system, visibility, resource, task, and
 permission rules as ordinary source files. Testing APIs improve observation and
 reporting; they do not weaken the program being tested.
 
-> **Implementation status:** this page defines the target Zirk 1.x module and
-> discovery contract. The dedicated [Testing](../08-testing/README.md) unit owns
-> runner isolation, CI, deterministic facilities, and benchmark methodology in
-> greater depth. No bundled `std.testing` package or `zirk test` reporter exists
-> yet. When test reports are implemented, they must preserve `SecretString`
-> redaction; this future reporter behavior is not currently available or
-> verified.
+> **Implementation status:** `assert`, `expect`, `AssertionError`, and the
+> placement rules of the testing decorators are implemented. Sections marked as
+> planned describe the target 1.x contract. The dedicated
+> [Testing](../08-testing/README.md) unit owns runner isolation, CI,
+> deterministic facilities, and benchmark methodology in greater depth.
 
 ## Imports and discovery
 
@@ -64,9 +62,10 @@ Official examples prefer `assert` for small, direct checks. `expect` is useful
 when several readable expectations describe one subject. A test should use one
 vocabulary consistently unless mixing them materially improves clarity.
 
-All assertion methods use `lower_snake_case`. Helpers preserve the call-site
-source span so diagnostics identify the expression in the test, not only the
-implementation inside `std.testing`.
+All assertion methods use `lower_snake_case`. A failure reports the file, line
+and column of the assertion itself, so one inside a helper points at the helper.
+An assertion is written directly: `assert.equal` is not a value that can be
+stored or passed, and `expect(x)` must be followed by a matcher.
 
 ## Test outcomes
 
@@ -77,6 +76,10 @@ Void
 Result<Void, E>
 // Concurrent work is owned by the test scope.
 ```
+
+`AssertionError` implements `Throwable` and needs no `throws` clause. It is not a
+`RuntimeError`, so code under test that catches `RuntimeError` cannot hide a
+failed assertion.
 
 A returned `Error`, thrown `AssertionError`, unexpected throwable, timeout,
 cancellation, or leaked resource produces a failed test with its distinct
@@ -105,10 +108,13 @@ assert.length(collection, expected);
 assert.sequence_equal(actual, expected);
 ```
 
-Equality uses the type's ordinary equality contract. Identity uses observable
-identity and is rejected for types that do not support it. Collection failures
-show the relevant missing, unexpected, or differently ordered elements rather
-than only printing `false`.
+Equality is the type's ordinary `==`, and identity is `is`. A type without
+equality is a compile error, as it is for `==`. Equality of `Array`, `List`,
+`Map`, `Set`, type parameters and variants with data is also rejected: compare
+ordered collections with `assert.sequence_equal`, and match a variant before
+asserting its data. A failure shows the expected and actual values; a literal is
+shown as written, a value without a text form as `<value>`, and a secret as
+`<redacted>`.
 
 Floating comparison requires explicit tolerance:
 
@@ -127,19 +133,21 @@ is rejected.
 assert.is_ok(result);
 assert.is_error(result);
 expect(result).to_be_ok(expected);
-expect(result).to_be_error<NotFoundError>();
+expect(result).to_be_error();
 ```
 
 Expected throwable checks accept a closure so invocation remains explicit:
 
 ```zirk
-assert.throws<ValidationError>(fn() => validate(input));
-expect(fn() => validate(input)).to_throw<ValidationError>();
+assert.throws<ValidationError>((): Void => { validate(input); });
+assert.throws<ValidationError>((): Void => { validate(input); }, code: "INVALID");
+expect((): Void => { validate(input); }).to_throw<ValidationError>();
 ```
 
-Named options can constrain stable error code, message, cause, or another public
-error property. A type match alone does not silently swallow a different cause
-or infrastructure failure outside the closure's observed execution.
+The named options `code:` and `message:` constrain what was thrown. Anything
+thrown that is not of the expected type leaves the assertion unchanged. A lambda
+written at the call, without `return`, runs in place, so it may call functions
+that declare `throws`.
 
 ## Grouped assertions
 
@@ -148,8 +156,8 @@ independent checks and reports every captured assertion failure:
 
 ```zirk
 assert.all([
-    fn() => assert.equal(user.name, "Ada"),
-    fn() => assert.is_true(user.active),
+    (): Void => assert.equal(user.name, "Ada"),
+    (): Void => assert.is_true(user.active),
 ]);
 ```
 

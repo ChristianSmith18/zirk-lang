@@ -2612,6 +2612,8 @@ struct Checker<'a> {
     /// Provenance selected for each checked stream call.
     standard_stream_calls: HashMap<Span, String>,
     testing_calls: HashMap<Span, Block>,
+    /// How many ranges of spans `std.testing` rewrites have taken.
+    synth_count: u32,
     standard_environment_calls: HashMap<Span, String>,
     standard_network_calls: HashMap<Span, String>,
     standard_http_calls: HashMap<Span, String>,
@@ -3784,6 +3786,7 @@ impl<'a> Checker<'a> {
             native_stringifiable: None,
             standard_stream_calls: HashMap::new(),
             testing_calls: HashMap::new(),
+            synth_count: 0,
             standard_environment_calls: HashMap::new(),
             standard_network_calls: HashMap::new(),
             standard_http_calls: HashMap::new(),

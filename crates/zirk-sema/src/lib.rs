@@ -28,6 +28,7 @@ mod ide;
 pub mod isolation;
 mod scope;
 pub mod stdlib;
+mod synth;
 pub mod testing;
 pub mod type_budget;
 mod types;
