@@ -12,8 +12,8 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 2. Source text safety
 
-- [ ] 2.1 Reject bidirectional controls in source outside escapes, in the lexer and the formatter; verify with lexer tests for comments, strings, characters, and regular expressions.
-- [ ] 2.2 Warn on mixed-script identifiers and confusable names in one scope; verify with positive tests and a negative test for single-script identifiers.
+- [x] 2.1 Reject bidirectional controls in source outside escapes, in the lexer and the formatter; verify with lexer tests for comments, strings, characters, and regular expressions.
+- [x] 2.2 Warn on mixed-script identifiers and confusable names in one scope; verify with positive tests and a negative test for single-script identifiers.
 
 ## 3. Supply chain and editor
 
@@ -42,13 +42,13 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 6. Compiler scalability
 
-- [ ] 6.1 Restore flow state when leaving a function; verify with a scaling test over 1,000 and 2,000 functions.
-- [ ] 6.2 Replace complete dominator sets with immediate dominators in safepoint insertion; verify that safepoints are identical over the corpus and that 400 and 800 branches scale as specified.
+- [x] 6.1 Restore flow state when leaving a function; verify with a scaling test over 1,000 and 2,000 functions.
+- [x] 6.2 Replace complete dominator sets with immediate dominators in safepoint insertion; verify that safepoints are identical over the corpus and that 400 and 800 branches scale as specified.
 
 ## 7. Text and output
 
-- [ ] 7.1 Give ASCII strings constant-time `length` and indexing; verify equality with grapheme access over mixed text, including `\r\n`, and scaling.
-- [ ] 7.2 Block-buffer output that is not a terminal and flush at every specified point; verify order and delivery on exit, failure, and input.
+- [x] 7.1 Give ASCII strings constant-time `length` and indexing; verify equality with grapheme access over mixed text, including `\r\n`, and scaling.
+- [x] 7.2 Block-buffer output that is not a terminal and flush at every specified point; verify order and delivery on exit, failure, and input.
 
 ## 8. Compiler defects and examples
 

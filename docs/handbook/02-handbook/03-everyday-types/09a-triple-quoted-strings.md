@@ -18,7 +18,7 @@ opening delimiter's column; exactly that many leading characters are removed.
 Extra indentation is content and blank lines are preserved.
 
 `'` and `''` remain literal within the body; the first `'''` closes it.
-Escapes (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\{`, `\}`) and `{expression}`
+Escapes (`\n`, `\t`, `\r`, `\0`, `\\`, `\'`, `\{`, `\}`, `\u{…}`) and `{expression}`
 interpolation work exactly as in a double-quoted string. A content line or
 closing delimiter left of the edge, an inline closing delimiter, or an
 unclosed literal is a diagnostic.

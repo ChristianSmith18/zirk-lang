@@ -102,6 +102,8 @@ impl FlowState {
     }
 
     pub(crate) fn checkpoint(&self) -> Self {
+        #[cfg(test)]
+        COPIED_ENTRIES.with(|count| count.set(count.get() + self.declared.len()));
         self.clone()
     }
 
@@ -120,6 +122,13 @@ impl FlowState {
         paths.dedup();
         paths
     }
+}
+
+#[cfg(test)]
+thread_local! {
+    /// Work done by [`FlowState::checkpoint`], so scaling can be asserted
+    /// without timing anything.
+    static COPIED_ENTRIES: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(test)]
@@ -174,5 +183,42 @@ mod tests {
         assert_eq!(state.current(&stable), Some(Type::BOOLEAN));
         assert_eq!(state.current(&mutable), None);
         assert_eq!(state.current(&nested), None);
+    }
+
+    /// Checks `count` functions, methods and classes with constructors, and
+    /// returns how many declarations the checkpoints copied.
+    fn copied_entries(count: usize) -> usize {
+        let body = "mut x: Int = a; if x > 0 { x = x + 1; }";
+        let mut source = String::new();
+        let mut methods = String::new();
+        for i in 0..count {
+            source.push_str(&format!("fn f{i}(a: Int): Int {{ {body} return x; }}\n"));
+            methods.push_str(&format!("m{i}(a: Int): Int {{ {body} return x; }}\n"));
+            source.push_str(&format!(
+                "class C{i} {{ construct(a: Int) {{ {body} }} }}\n"
+            ));
+        }
+        source.push_str(&format!("class Holder {{ construct() {{ }} {methods} }}\n"));
+
+        let mut sources = zirk_diagnostics::SourceMap::new();
+        sources.add(zirk_diagnostics::SourceFile::new("test.zrk", source));
+        let mut sink = zirk_diagnostics::DiagnosticSink::new();
+        let tokens = zirk_lexer::tokenize(sources.entry(), &mut sink);
+        let program = zirk_parser::parse(sources.entry(), &tokens, &mut sink);
+        COPIED_ENTRIES.with(|copied| copied.set(0));
+        crate::check(&mut sources, &program, &mut sink);
+        assert!(!sink.has_errors());
+        COPIED_ENTRIES.with(std::cell::Cell::get)
+    }
+
+    #[test]
+    fn flow_state_does_not_accumulate_across_bodies() {
+        let small = copied_entries(100);
+        let large = copied_entries(200);
+        assert!(small > 0);
+        assert!(
+            large < small * 3,
+            "{small} entries for 100, {large} for 200"
+        );
     }
 }

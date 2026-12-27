@@ -211,6 +211,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     }
 
     let requester = requester_text(identity);
+    let _ = crate::io::flush_stdout();
     eprint!(
         "{}",
         prompt_text(
@@ -317,6 +318,7 @@ pub fn request_filesystem_operation(
         return false;
     }
 
+    let _ = crate::io::flush_stdout();
     eprint!(
         "{}",
         prompt_text(

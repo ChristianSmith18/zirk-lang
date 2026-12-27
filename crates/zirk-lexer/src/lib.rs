@@ -24,7 +24,8 @@ pub use token::{
     DurationUnit, FLOAT_WIDTHS, Keyword, NumberLit, OLD_FLOAT_WIDTHS, StrPart, Token, TokenKind,
 };
 
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, Span};
+use unicode_script::{Script, UnicodeScript};
+use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, Span, is_bidi_control};
 
 /// A comment retained by [`tokenize_with_trivia`]. Whitespace deliberately
 /// remains implicit, so the normal lexer hot path and token contract stay
@@ -65,11 +66,86 @@ pub mod codes {
     pub const STRING_CLOSING_LEFT_OF_EDGE: Code = Code::new("E0212");
     /// A closing `'''` that does not start its own line.
     pub const STRING_CLOSING_MID_LINE: Code = Code::new("E0213");
+    /// A bidirectional control character written directly in source.
+    pub const BIDI_CONTROL: Code = Code::new("E0214");
+    /// An identifier that mixes Latin, Greek and Cyrillic letters.
+    pub const MIXED_SCRIPT_IDENTIFIER: Code = Code::new("W0215");
 }
 
 /// Turns a source file into tokens, accumulating any errors found.
 pub fn tokenize(source: &SourceFile, sink: &mut DiagnosticSink) -> Vec<Token> {
+    reject_bidi_controls(source, sink);
+    let tokens = tokenize_fragment(source, sink);
+    warn_mixed_scripts(source, &tokens, sink);
+    tokens
+}
+
+/// Tokenizes a piece of a file that [`tokenize`] already read whole, such as
+/// the text of an interpolation, without repeating the whole-file checks.
+pub fn tokenize_fragment(source: &SourceFile, sink: &mut DiagnosticSink) -> Vec<Token> {
     Lexer::new(source, sink).run()
+}
+
+/// Looks at the raw text rather than at tokens, so that comments, literals and
+/// unterminated constructs are covered alike.
+fn reject_bidi_controls(source: &SourceFile, sink: &mut DiagnosticSink) {
+    let text = source.text();
+    if text.is_ascii() {
+        return;
+    }
+    for (offset, c) in text.char_indices().filter(|&(_, c)| is_bidi_control(c)) {
+        let span = source.span(offset as u32, (offset + c.len_utf8()) as u32);
+        let code_point = format!("U+{:04X}", u32::from(c));
+        sink.emit(
+            Diagnostic::error(
+                codes::BIDI_CONTROL,
+                format!("bidirectional control character {code_point} in source"),
+            )
+            .at(source.location(span))
+            .with_snippet(source.snippet(span))
+            .with_cause("it can make code display in a different order from the one it runs in")
+            .with_help(format!(
+                "remove it; a string or character that needs it can write `\\u{{{:04X}}}`",
+                u32::from(c)
+            )),
+        );
+    }
+}
+
+/// Warns, once per spelling, about an identifier whose letters come from more
+/// than one of the three scripts that have look-alike letters.
+fn warn_mixed_scripts(source: &SourceFile, tokens: &[Token], sink: &mut DiagnosticSink) {
+    let mut seen = std::collections::HashSet::new();
+    for token in tokens {
+        let TokenKind::Identifier(name) = &token.kind else {
+            continue;
+        };
+        if name.is_ascii() {
+            continue;
+        }
+        let mut scripts: Vec<Script> = name
+            .chars()
+            .map(|c| c.script())
+            .filter(|s| matches!(s, Script::Latin | Script::Greek | Script::Cyrillic))
+            .collect();
+        scripts.dedup();
+        if scripts.iter().all(|&s| s == scripts[0]) || !seen.insert(name) {
+            continue;
+        }
+        scripts.sort_unstable_by_key(|s| s.full_name());
+        scripts.dedup();
+        let scripts: Vec<&str> = scripts.iter().map(|s| s.full_name()).collect();
+        sink.emit(
+            Diagnostic::warning(
+                codes::MIXED_SCRIPT_IDENTIFIER,
+                format!("`{name}` mixes {} letters", scripts.join(" and ")),
+            )
+            .at(source.location(token.span))
+            .with_snippet(source.snippet(token.span))
+            .with_cause("letters of different scripts can look exactly alike")
+            .with_help("write the identifier in a single script"),
+        );
+    }
 }
 
 /// Tokenizes normally and additionally returns comments in source order.
@@ -890,6 +966,7 @@ impl<'a> Lexer<'a> {
             Some('{') => Some('{'),
             Some('}') => Some('}'),
             Some(c) if c == quote => Some(c),
+            Some('u') => self.unicode_escape(escape_start),
             Some(other) => {
                 let span = self.source.span(escape_start, self.offset());
                 let d = self.error(
@@ -900,7 +977,7 @@ impl<'a> Lexer<'a> {
                 self.emit(
                     d.with_cause("this is not an escape sequence of the language")
                         .with_help(format!(
-                            "the valid sequences are \\n, \\t, \\r, \\0, \\{{, \\}}, \\{quote} and \\\\"
+                            "the valid sequences are \\n, \\t, \\r, \\0, \\u{{...}}, \\{{, \\}}, \\{quote} and \\\\"
                         )),
                 );
                 // The character is kept so tokenizing can continue.
@@ -908,6 +985,34 @@ impl<'a> Lexer<'a> {
             }
             None => None,
         }
+    }
+
+    /// The `{XXXX}` of a `\u{XXXX}` escape: one to six hexadecimal digits
+    /// naming a Unicode scalar value.
+    fn unicode_escape(&mut self, escape_start: u32) -> Option<char> {
+        let mut digits = String::new();
+        let mut closed = false;
+        if self.eat('{') {
+            while let Some(c) = self.peek().filter(char::is_ascii_hexdigit) {
+                digits.push(c);
+                self.pos += 1;
+            }
+            closed = self.eat('}');
+        }
+        let value = (closed && digits.len() <= 6)
+            .then(|| u32::from_str_radix(&digits, 16).ok())
+            .flatten()
+            .and_then(char::from_u32);
+        if value.is_none() {
+            let span = self.source.span(escape_start, self.offset());
+            let d = self.error(codes::UNKNOWN_ESCAPE, span, "invalid Unicode escape");
+            self.emit(
+                d.with_cause("it does not name a Unicode scalar value")
+                    .with_help("write one to six hexadecimal digits, as in `\\u{1F600}`"),
+            );
+        }
+        // As with an unknown escape, tokenizing continues with a character.
+        Some(value.unwrap_or('\u{FFFD}'))
     }
 
     /// Character literal.
@@ -1108,6 +1213,8 @@ impl<'a> Lexer<'a> {
                 }
             }
             '.' => Dot,
+            // Reported by `reject_bidi_controls`.
+            other if is_bidi_control(other) => return None,
             other => {
                 let span = self.source.span(start, self.offset());
                 let d = self.error(
