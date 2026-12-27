@@ -12,6 +12,8 @@ const LAYOUT_COUNT_OFFSET: usize = HEADER_BYTES + 4 * WORD;
 const ELEMENT_SIZE_OFFSET: usize = HEADER_BYTES + 5 * WORD;
 const UNION_LAYOUT_PTR_OFFSET: usize = HEADER_BYTES + 6 * WORD;
 const UNION_LAYOUT_COUNT_OFFSET: usize = HEADER_BYTES + 7 * WORD;
+/// Changes when the length or element positions change.
+const VERSION_OFFSET: usize = HEADER_BYTES + 8 * WORD;
 
 struct CollectionUnionRoot {
     offset: usize,
@@ -49,6 +51,24 @@ unsafe fn set_ptr(object: *mut c_void, offset: usize, value: *mut c_void) {
 
 unsafe fn read_ptr(object: *mut c_void, offset: usize) -> *mut c_void {
     unsafe { *((object as *mut u8).add(offset) as *mut *mut c_void) }
+}
+
+unsafe fn bump_version(list: *mut c_void) {
+    let version = unsafe { read_usize(list, VERSION_OFFSET) };
+    unsafe { write_usize(list, VERSION_OFFSET, version.wrapping_add(1)) };
+}
+
+/// The structural version that live list iterators compare against.
+///
+/// # Safety
+///
+/// `list` must be null or a live list produced by this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_list_version(list: *mut c_void) -> u64 {
+    if list.is_null() {
+        return 0;
+    }
+    unsafe { read_usize(list, VERSION_OFFSET) as u64 }
 }
 
 /// `List<T>()` — allocates an empty list.
@@ -105,7 +125,7 @@ pub unsafe extern "C" fn zirk_rt_list_new_with_union_layout(
     union_words: *const usize,
     union_word_count: usize,
 ) -> *mut c_void {
-    let size = HEADER_BYTES + 8 * WORD;
+    let size = HEADER_BYTES + 9 * WORD;
     let object = unsafe { crate::memory::zirk_rt_alloc(size, 1) };
     let offsets = if reference_offset_count == 0 {
         Vec::new()
@@ -140,6 +160,7 @@ pub unsafe extern "C" fn zirk_rt_list_new_with_union_layout(
     unsafe {
         set_descriptor(object, &raw const zirk_rt_list_descriptor as *mut c_void);
         write_usize(object, LENGTH_OFFSET, 0);
+        write_usize(object, VERSION_OFFSET, 0);
         write_usize(object, CAPACITY_OFFSET, 0);
         set_ptr(object, DATA_PTR_OFFSET, std::ptr::null_mut());
         set_ptr(object, LAYOUT_PTR_OFFSET, offset_ptr.cast());
@@ -503,6 +524,7 @@ pub unsafe extern "C" fn zirk_rt_list_add(
     let slot = unsafe { element_pointer(data, length, elem_size) };
     unsafe { std::ptr::copy_nonoverlapping(value as *const u8, slot as *mut u8, elem_size) };
     unsafe { write_usize(list, LENGTH_OFFSET, length + 1) };
+    unsafe { bump_version(list) };
 }
 
 /// `list.insert(index, value)` — inserts a value at `index`.
@@ -534,6 +556,7 @@ pub unsafe extern "C" fn zirk_rt_list_insert(
     let slot = unsafe { element_pointer(data, index_u, elem_size) };
     unsafe { std::ptr::copy_nonoverlapping(value as *const u8, slot as *mut u8, elem_size) };
     unsafe { write_usize(list, LENGTH_OFFSET, length_u + 1) };
+    unsafe { bump_version(list) };
 }
 
 /// `list.clone()` — a new list holding the same elements
@@ -665,6 +688,7 @@ pub unsafe extern "C" fn zirk_rt_list_remove(
         unsafe { *(last as *mut *mut c_void) = std::ptr::null_mut() };
     }
     unsafe { write_usize(list, LENGTH_OFFSET, length_u - 1) };
+    unsafe { bump_version(list) };
     unsafe { shrink_buffer(list, elem_size, elem_align, is_ref) };
 }
 
@@ -731,6 +755,7 @@ pub unsafe extern "C" fn zirk_rt_list_remove_value(
                 unsafe { *(last as *mut *mut c_void) = std::ptr::null_mut() };
             }
             unsafe { write_usize(list, LENGTH_OFFSET, length - 1) };
+            unsafe { bump_version(list) };
             unsafe { shrink_buffer(list, elem_size, elem_align, is_ref) };
             return true;
         }

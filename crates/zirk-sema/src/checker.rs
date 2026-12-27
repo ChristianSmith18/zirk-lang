@@ -1151,6 +1151,9 @@ pub struct CheckedProgram {
     /// calls, keyed by call span. IR specialization consumes this metadata so
     /// generic dispatch stays compile-time and never needs runtime reflection.
     pub generic_call_substitutions: HashMap<Span, GenericCallInfo>,
+    /// Method calls served by the bundled collection pipeline, keyed by call
+    /// span, naming the function the receiver is passed to.
+    pub pipeline_calls: HashMap<Span, String>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
     ///
     /// Lowering compares against a discriminant for enums and against the value
@@ -1997,6 +2000,10 @@ pub struct NativeExceptions {
     pub empty_collection_error: u32,
     /// A collection changed structurally while an iterator was active.
     pub iterator_invalidated: u32,
+    /// `EmptyIterationError`: `reduce` over an empty iterator.
+    pub empty_iteration: u32,
+    /// `UnequalLengthError`: `zip_exact` over sources of different length.
+    pub unequal_length: u32,
     /// `InvalidDateError` (`date-and-time-types`): thrown when `Date(y, m,
     /// d)` receives a month outside `1-12` or a day that does not exist in
     /// that month — 2026-02-30 is a construction error, not a rollover.
@@ -2578,6 +2585,8 @@ struct Checker<'a> {
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
+    /// See [`CheckedProgram::pipeline_calls`].
+    pipeline_calls: HashMap<Span, String>,
     /// Generic template that owns each nested generic call. Retained through
     /// body checking so recursive type-growing specialization can be rejected
     /// after the full call graph is known.
@@ -3742,6 +3751,7 @@ impl<'a> Checker<'a> {
             protected_api_requesters: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
+            pipeline_calls: HashMap::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
             module_files: HashSet::new(),
@@ -4784,6 +4794,8 @@ impl<'a> Checker<'a> {
                     native.allocation_error,
                     native.empty_collection_error,
                     native.iterator_invalidated,
+                    native.empty_iteration,
+                    native.unequal_length,
                     native.invalid_date,
                     native.invalid_time,
                     native.locale_error,
@@ -4893,6 +4905,7 @@ impl<'a> Checker<'a> {
             standard_filesystem_calls: self.standard_filesystem_calls,
             standard_path_calls: self.standard_path_calls,
             generic_call_substitutions: self.generic_call_substitutions,
+            pipeline_calls: self.pipeline_calls,
             type_params: self.type_params,
             generic_instances: self.generic_instances,
             contract_instances: self.contract_instances,
@@ -8281,6 +8294,8 @@ impl<'a> Checker<'a> {
             register_native_failure(&mut self.classes, "EmptyCollectionError");
         let iterator_invalidated =
             register_native_failure(&mut self.classes, "IteratorInvalidatedError");
+        let empty_iteration = register_native_failure(&mut self.classes, "EmptyIterationError");
+        let unequal_length = register_native_failure(&mut self.classes, "UnequalLengthError");
         // `date-and-time-types`: the validation errors the `Date`/`Time`
         // constructors throw — `DateTime` reuses both (its `date`/`time`
         // components are already validated values).
@@ -8380,6 +8395,8 @@ impl<'a> Checker<'a> {
             allocation_error,
             empty_collection_error,
             iterator_invalidated,
+            empty_iteration,
+            unequal_length,
             invalid_date,
             invalid_time,
             locale_error,
@@ -10156,7 +10173,11 @@ impl<'a> Checker<'a> {
             let Some(id) = self.class_decl_id(decl) else {
                 continue;
             };
-            if self.generic_class_is_directly_specializable(id) {
+            if self.generic_class_is_directly_specializable(id)
+                // The bundled pipeline nests `T` (`Fn(T) => U`,
+                // `Iterator<T>`), which lowering substitutes recursively.
+                || self.is_pipeline_source(decl.name.span)
+            {
                 continue;
             }
             self.not_lowered(
@@ -11603,6 +11624,25 @@ impl<'a> Checker<'a> {
         }
 
         match (base, expected.base) {
+            (Base::List(actual_id), Base::List(expected_id)) => self.type_matches_with_subst(
+                self.list_types[actual_id as usize],
+                self.list_types[expected_id as usize],
+                subst,
+            ),
+            (Base::Array(actual_id), Base::Array(expected_id)) => self.type_matches_with_subst(
+                self.array_types[actual_id as usize],
+                self.array_types[expected_id as usize],
+                subst,
+            ),
+            (Base::Tuple(actual_id), Base::Tuple(expected_id)) => {
+                let actual_elements = &self.tuple_types[actual_id as usize].elements;
+                let expected_elements = &self.tuple_types[expected_id as usize].elements;
+                actual_elements.len() == expected_elements.len()
+                    && actual_elements
+                        .iter()
+                        .zip(expected_elements)
+                        .all(|(a, b)| self.type_matches_with_subst(*a, *b, subst))
+            }
             (Base::ContractInstance(actual_id), Base::ContractInstance(expected_id)) => {
                 let actual_inst = &self.contract_instances[actual_id as usize];
                 let expected_inst = &self.contract_instances[expected_id as usize];
@@ -15686,6 +15726,9 @@ impl<'a> Checker<'a> {
         } else {
             matches!(element.base, Base::Duration)
         };
+        // The bundled pipeline reads any range through its own `T`.
+        let ok = ok
+            || (matches!(element.base, Base::Param(_)) && self.is_pipeline_source(reference.span));
         if !element.is_unknown() && !ok {
             let found = self.name(element);
             self.error(
@@ -15894,7 +15937,10 @@ impl<'a> Checker<'a> {
         }
         let key = self.resolve_type(&reference.arguments[0]);
         let value = self.resolve_type(&reference.arguments[1]);
-        if !key.is_unknown() && self.collection_hash_eq(key).is_none() {
+        if !key.is_unknown()
+            && !self.is_pipeline_source(reference.span)
+            && self.collection_hash_eq(key).is_none()
+        {
             let found = self.name(key);
             let object_key = matches!(key.base, Base::Object);
             self.error(
@@ -15909,7 +15955,10 @@ impl<'a> Checker<'a> {
                 object_key.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
             );
         }
-        if !value.is_unknown() && !self.is_map_storage_value(value) {
+        if !value.is_unknown()
+            && !self.is_pipeline_source(reference.span)
+            && !self.is_map_storage_value(value)
+        {
             let found = self.name(value);
             self.error(
                 codes::TYPE_MISMATCH,
@@ -15936,7 +15985,10 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
         let element = self.resolve_type(&reference.arguments[0]);
-        if !element.is_unknown() && self.collection_hash_eq(element).is_none() {
+        if !element.is_unknown()
+            && !self.is_pipeline_source(reference.span)
+            && self.collection_hash_eq(element).is_none()
+        {
             let found = self.name(element);
             let object_element = matches!(element.base, Base::Object);
             self.error(
@@ -35912,6 +35964,10 @@ impl<'a> Checker<'a> {
             let object = self.check_expr(&field.object);
             let object = self.unpin_type(object);
 
+            if let Some(ty) = self.check_pipeline_call(expr, field, object) {
+                return ty;
+            }
+
             // `Array<T>` and `List<T>` built-in methods. These are recognized
             // by receiver type and lowered to runtime calls.
             if matches!(object.base, Base::Array(_) | Base::List(_))
@@ -38069,6 +38125,10 @@ impl<'a> Checker<'a> {
     ) {
         match declared.base {
             Base::Param(id) if self.deferred_indexed_accesses.contains_key(&id) => {}
+            // `T?` against `T?` solves `T`, not `T?`.
+            Base::Param(id) if declared.nullable && actual.nullable => {
+                substitution.entry(id).or_insert(actual.without_null());
+            }
             Base::Param(id) => match substitution.get(&id) {
                 Some(&solved) if solved != actual => {
                     let a = self.name(solved);
@@ -40178,6 +40238,9 @@ fn has_natural_order(ty: Type) -> bool {
                 | Base::Boolean
         )
 }
+
+#[path = "pipeline.rs"]
+mod pipeline;
 
 #[cfg(test)]
 mod borrowed_view_checker_tests {

@@ -14862,6 +14862,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("map length");
                 call.try_as_basic_value().basic()
             }
+            ir::InstKind::ListVersion(operand) | ir::InstKind::SetVersion(operand) => {
+                let receiver = self.operand(*operand).into_pointer_value();
+                let version = if matches!(instruction.kind, ir::InstKind::ListVersion(_)) {
+                    self.runtime.list_version
+                } else {
+                    self.runtime.set_version
+                };
+                self.builder
+                    .build_call(version, &[receiver.into()], "collection_version")
+                    .expect("collection version")
+                    .try_as_basic_value()
+                    .basic()
+            }
             ir::InstKind::MapVersion(operand) => {
                 let receiver = self.operand(*operand).into_pointer_value();
                 let call = self

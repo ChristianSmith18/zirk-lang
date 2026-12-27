@@ -14,6 +14,8 @@ struct SetBody {
     union_roots: Box<[CollectionUnionRoot]>,
     text_fields: Box<[CollectionTextField]>,
     element_size: usize,
+    /// Changes when membership changes, so live iterators can tell.
+    structural_version: u64,
 }
 
 struct CollectionUnionRoot {
@@ -157,7 +159,8 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_layout(
             union_roots: Box::new([]),
             text_fields: Box::new([]),
             element_size,
-        });
+                structural_version: 0,
+            });
     }
     object
 }
@@ -465,7 +468,7 @@ pub unsafe extern "C" fn zirk_rt_set_add_typed(
         }
         value_copy.extend_from_slice(value);
         let value = value_copy;
-        return match &mut body.elements {
+        let status = match &mut body.elements {
             SetElements::Words(elements) => match elements.insert(value, ()) {
                 Ok(previous) => previous.is_none() as i32,
                 Err(()) => 2,
@@ -487,8 +490,20 @@ pub unsafe extern "C" fn zirk_rt_set_add_typed(
                 }
             }
         };
+        if status == 1 {
+            body.structural_version = body.structural_version.wrapping_add(1);
+        }
+        return status;
     }
     0
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_set_version(set: *mut c_void) -> u64 {
+    if set.is_null() {
+        return 0;
+    }
+    unsafe { (*body(set)).structural_version }
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_set_contains(set: *mut c_void, value: i64) -> i32 {
@@ -544,20 +559,29 @@ pub unsafe extern "C" fn zirk_rt_set_remove_typed(
         unsafe { (*body(set)).element_size },
         "set element size differs from its declared layout"
     );
-    match &mut unsafe { &mut *body(set) }.elements {
-        SetElements::Words(elements) => elements.remove(&value.to_vec()).is_some() as i32,
-        SetElements::Text(elements) => elements.remove(&text_element(value)).is_some() as i32,
+    let removed = match &mut unsafe { &mut *body(set) }.elements {
+        SetElements::Words(elements) => elements.remove(&value.to_vec()).is_some(),
+        SetElements::Text(elements) => elements.remove(&text_element(value)).is_some(),
         SetElements::Composite(elements) => {
             CompositeKey::from_bytes(value, &unsafe { &*body(set) }.text_fields)
                 .ok()
-                .is_some_and(|value| elements.remove(&value).is_some()) as i32
+                .is_some_and(|value| elements.remove(&value).is_some())
         }
+    };
+    if removed {
+        let body = unsafe { &mut *body(set) };
+        body.structural_version = body.structural_version.wrapping_add(1);
     }
+    removed as i32
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_set_clear(set: *mut c_void) {
     if !set.is_null() {
+        if zirk_rt_set_length(set) != 0 {
+            let body = unsafe { &mut *body(set) };
+            body.structural_version = body.structural_version.wrapping_add(1);
+        }
         match &mut unsafe { &mut *body(set) }.elements {
             SetElements::Words(elements) => elements.clear(),
             SetElements::Text(elements) => elements.clear(),

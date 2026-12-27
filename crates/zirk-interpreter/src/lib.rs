@@ -1276,6 +1276,8 @@ pub struct Interpreter<'module> {
     compile_time_builder_operations: usize,
     compile_time_intrinsics: Vec<CompileTimeIntrinsicEvent>,
     deque_versions: HashMap<HeapId, u64>,
+    /// Structural versions of lists and sets that have been mutated.
+    collection_versions: HashMap<HeapId, u64>,
     priority_queue_orders: HashMap<HeapId, i32>,
     frames: Vec<Frame>,
     executed_steps: u64,
@@ -1358,6 +1360,7 @@ impl<'module> Interpreter<'module> {
             compile_time_builder_operations: 0,
             compile_time_intrinsics: Vec::new(),
             deque_versions: HashMap::new(),
+            collection_versions: HashMap::new(),
             priority_queue_orders: HashMap::new(),
             frames: Vec::new(),
             executed_steps: 0,
@@ -3918,6 +3921,12 @@ impl<'module> Interpreter<'module> {
                 };
                 Ok(Some(Value::Boolean(values.is_empty())))
             }
+            InstKind::ListVersion(receiver) | InstKind::SetVersion(receiver) => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let version = self.collection_versions.get(&id).copied().unwrap_or(0);
+                self.collection_length_value(version as usize, instruction.ty)
+                    .map(Some)
+            }
             InstKind::DequeVersion(receiver) => {
                 let id = self.heap_operand(frame_index, *receiver)?;
                 let version = self.deque_versions.get(&id).copied().unwrap_or(0);
@@ -4086,6 +4095,7 @@ impl<'module> Interpreter<'module> {
                     ));
                 };
                 values.push(value);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListInsert {
@@ -4104,6 +4114,7 @@ impl<'module> Interpreter<'module> {
                 let index = zirk_runtime_core::collections::insertion_index(values.len(), index)
                     .ok_or_else(Self::collection_bounds_error)?;
                 values.insert(index, value);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListRemove { receiver, index } => {
@@ -4117,6 +4128,7 @@ impl<'module> Interpreter<'module> {
                 let index = zirk_runtime_core::collections::element_index(values.len(), index)
                     .ok_or_else(Self::collection_bounds_error)?;
                 values.remove(index);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListRemoveValue { receiver, value } => {
@@ -4137,6 +4149,7 @@ impl<'module> Interpreter<'module> {
                         unreachable!("checked above");
                     };
                     values.remove(index);
+                    self.bump_collection_version(id);
                 }
                 Ok(Some(Value::Boolean(position.is_some())))
             }
@@ -4408,7 +4421,12 @@ impl<'module> Interpreter<'module> {
             InstKind::SetClear(receiver) => {
                 let id = self.heap_operand(frame_index, *receiver)?;
                 match self.heap.get_mut(id) {
-                    Some(HeapEntry::Set(values)) => values.clear(),
+                    Some(HeapEntry::Set(values)) => {
+                        if !values.is_empty() {
+                            values.clear();
+                            self.bump_collection_version(id);
+                        }
+                    }
                     _ => return Err(ExecutionFault::Internal("SetClear receiver is not a set".into())),
                 }
                 Ok(None)
@@ -4611,6 +4629,7 @@ impl<'module> Interpreter<'module> {
                             unreachable!("checked above");
                         };
                         values.push(value);
+                        self.bump_collection_version(id);
                         1
                     }
                 };
@@ -4653,6 +4672,7 @@ impl<'module> Interpreter<'module> {
                         unreachable!("checked above");
                     };
                     values.remove(index);
+                    self.bump_collection_version(id);
                 }
                 Ok(Some(Value::Boolean(position.is_some())))
             }
@@ -9291,6 +9311,10 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn bump_collection_version(&mut self, id: HeapId) {
+        *self.collection_versions.entry(id).or_default() += 1;
+    }
+
     fn collection_length_value(&self, length: usize, ty: IrType) -> Result<Value, ExecutionFault> {
         let IrType::Int(width) = ty else {
             return Err(ExecutionFault::Internal(
@@ -11100,6 +11124,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::DequeLength(_)
         | InstKind::DequeIsEmpty(_)
         | InstKind::DequeVersion(_)
+        | InstKind::ListVersion(_)
+        | InstKind::SetVersion(_)
         | InstKind::PriorityQueueLength(_)
         | InstKind::PriorityQueueIsEmpty(_)
         | InstKind::PriorityQueueVersion(_)

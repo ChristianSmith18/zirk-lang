@@ -563,6 +563,8 @@ pub mod symbols {
     pub const DEQUE_NEW_WITH_UNION_LAYOUT: &str = "zirk_rt_deque_new_with_union_layout";
     pub const DEQUE_LENGTH: &str = "zirk_rt_deque_length";
     pub const DEQUE_VERSION: &str = "zirk_rt_deque_version";
+    pub const LIST_VERSION: &str = "zirk_rt_list_version";
+    pub const SET_VERSION: &str = "zirk_rt_set_version";
     pub const DEQUE_PUSH_FRONT: &str = "zirk_rt_deque_push_front";
     pub const DEQUE_PUSH_BACK: &str = "zirk_rt_deque_push_back";
     pub const DEQUE_POP_FRONT: &str = "zirk_rt_deque_pop_front";
@@ -790,6 +792,8 @@ pub struct Runtime<'ctx> {
     pub deque_new_with_union_layout: FunctionValue<'ctx>,
     pub deque_length: FunctionValue<'ctx>,
     pub deque_version: FunctionValue<'ctx>,
+    pub list_version: FunctionValue<'ctx>,
+    pub set_version: FunctionValue<'ctx>,
     pub deque_push_front: FunctionValue<'ctx>,
     pub deque_push_back: FunctionValue<'ctx>,
     pub deque_pop_front: FunctionValue<'ctx>,
@@ -2963,6 +2967,16 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         i64.fn_type(&[ptr.into()], false),
         external,
     );
+    let list_version = module.add_function(
+        symbols::LIST_VERSION,
+        i64.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let set_version = module.add_function(
+        symbols::SET_VERSION,
+        i64.fn_type(&[ptr.into()], false),
+        external,
+    );
     let deque_push_front = module.add_function(
         symbols::DEQUE_PUSH_FRONT,
         context.i32_type().fn_type(&[ptr.into(), ptr.into()], false),
@@ -3931,6 +3945,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         deque_new_with_union_layout,
         deque_length,
         deque_version,
+        list_version,
+        set_version,
         deque_push_front,
         deque_push_back,
         deque_pop_front,

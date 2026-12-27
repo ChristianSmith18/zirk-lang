@@ -535,8 +535,11 @@ fn check_source_with_packages(
     if sink.has_errors() {
         return (None, sink);
     }
+    let uses_pipeline = sources
+        .files()
+        .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()));
     let (standard_packages, standard_modules) =
-        bundled_standard_sources(&mut sources, &mut sink, &program.imports);
+        bundled_standard_sources(&mut sources, &mut sink, &program.imports, uses_pipeline);
     // The browser has no filesystem-backed loader, so mirror the CLI's merge:
     // modules carry their published-member metadata and their declarations are
     // also part of the checked executable program.
@@ -860,6 +863,7 @@ fn bundled_standard_sources(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
     imports: &[zirk_ast::ImportDecl],
+    uses_pipeline: bool,
 ) -> (Vec<zirk_ast::Program>, Vec<ModuleDecl>) {
     let mut required_packages = std::collections::HashSet::from(["io".to_string()]);
     for import in imports {
@@ -882,7 +886,18 @@ fn bundled_standard_sources(
         required_packages.insert("net".into());
         required_packages.insert("json".into());
     }
+    if uses_pipeline {
+        required_packages.insert("collections".into());
+    }
     let packages = [
+        (
+            "collections",
+            include_str!("../../../stdlib/std/collections/package.zrk"),
+            vec![(
+                "pipeline",
+                include_str!("../../../stdlib/std/collections/pipeline.zrk"),
+            )],
+        ),
         (
             "io",
             include_str!("../../../stdlib/std/io/package.zrk"),

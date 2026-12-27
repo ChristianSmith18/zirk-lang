@@ -7600,6 +7600,30 @@ fn verify_instruction(
                 report(format!("{position}: DequeIsEmpty receiver is not a Deque"));
             }
         }
+        InstKind::ListVersion(operand) => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::U64),
+                position,
+                "ListVersion",
+                report,
+            );
+            if !matches!(type_of(operand), Some(IrType::List(_))) {
+                report(format!("{position}: ListVersion receiver is not a List"));
+            }
+        }
+        InstKind::SetVersion(operand) => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::U64),
+                position,
+                "SetVersion",
+                report,
+            );
+            if !matches!(type_of(operand), Some(IrType::Set(_))) {
+                report(format!("{position}: SetVersion receiver is not a Set"));
+            }
+        }
         InstKind::DequeVersion(operand) => {
             expect(
                 inst.ty,
@@ -10207,6 +10231,8 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::DequeLength(receiver)
         | InstKind::DequeIsEmpty(receiver)
         | InstKind::DequeVersion(receiver)
+        | InstKind::ListVersion(receiver)
+        | InstKind::SetVersion(receiver)
         | InstKind::DequeFront(receiver)
         | InstKind::DequeBack(receiver)
         | InstKind::DequePopFront(receiver)

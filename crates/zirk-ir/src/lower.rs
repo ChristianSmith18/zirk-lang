@@ -186,6 +186,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             materialize_specialized_type(&mut checked, Type::of(Base::Function(*id)), substitution);
         }
     }
+    materialize_generic_class_bodies(program, &mut checked);
     let specialized: Vec<ClassType> = checked
         .generic_instances
         .clone()
@@ -426,9 +427,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     for (id, tuple) in checked.tuple_types.iter().enumerate() {
         values.push(ValueLayout {
             name: format!("Tuple({})", id),
+            // A tuple over a generic body's own `T` is never built.
             fields: tuple
                 .elements
                 .iter()
+                .filter(|&&ty| !type_contains_param(checked, ty, &mut HashSet::new()))
                 .enumerate()
                 .map(|(index, &ty)| ObjectField {
                     name: format!("_{index}"),
@@ -2709,7 +2712,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         let original = *class_decls
             .get(&instance.class)
             .expect("a checked class is declared in the program");
-        lower_class_body(
+        // An instance over another template's `T` is never constructed.
+        if is_symbolic_instance(checked, instance) {
+            continue;
+        }
+        lower_class_body_with_substitution(
             &mut module,
             checked,
             &declarations,
@@ -2717,6 +2724,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             specialized_id,
             instance_base,
             enum_instance_base,
+            class_instance_substitution(checked, instance),
         );
     }
 
@@ -3097,6 +3105,8 @@ fn synthesize_native_failure_bodies<'a>(
         (native.allocation_error, "E_ALLOCATION"),
         (native.empty_collection_error, "E_EMPTY_COLLECTION"),
         (native.iterator_invalidated, "E_ITERATOR_INVALIDATED"),
+        (native.empty_iteration, "E_EMPTY_ITERATION"),
+        (native.unequal_length, "E_UNEQUAL_LENGTH"),
         // `date-and-time-types`: the validation errors the `Date`/`Time`
         // constructors throw.
         (native.invalid_date, "E_INVALID_DATE"),
@@ -3170,6 +3180,69 @@ fn synthesize_native_failure_bodies<'a>(
 /// Lowers every constructor and method of one class declaration under `id` —
 /// shared between an ordinary class and a generic one's specialized copy,
 /// which relowers the same AST under its own id (see callers).
+fn class_instance_substitution(
+    checked: &CheckedProgram,
+    instance: &zirk_sema::GenericInstance,
+) -> HashMap<u32, Type> {
+    checked.classes[instance.class as usize]
+        .type_params
+        .iter()
+        .copied()
+        .zip(instance.args.iter().copied())
+        .collect()
+}
+
+fn is_symbolic_instance(checked: &CheckedProgram, instance: &zirk_sema::GenericInstance) -> bool {
+    instance
+        .args
+        .iter()
+        .any(|arg| type_contains_param(checked, *arg, &mut HashSet::new()))
+}
+
+/// Interns the concrete compound types the body of every generic class
+/// instantiation needs, so that `T` may appear nested (`Fn() => Iteration<T>`).
+fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut CheckedProgram) {
+    if checked.generic_instances.is_empty() {
+        return;
+    }
+    let declarations = class_decls(program, checked);
+    // Materializing one body can intern further instances, so the length is
+    // read again on every pass.
+    let mut index = 0;
+    while index < checked.generic_instances.len() {
+        let instance = checked.generic_instances[index].clone();
+        index += 1;
+        if is_symbolic_instance(checked, &instance) {
+            continue;
+        }
+        let substitution = class_instance_substitution(checked, &instance);
+        let class = &checked.classes[instance.class as usize];
+        let mut types: Vec<Type> = class.fields.iter().map(|field| field.ty).collect();
+        for params in &class.constructors {
+            types.extend(params.iter().map(|parameter| parameter.ty));
+        }
+        for method in &class.methods {
+            types.extend(method.params.iter().map(|parameter| parameter.ty));
+            types.push(method.returns);
+        }
+        if let Some(declaration) = declarations.get(&instance.class) {
+            let span = declaration.span;
+            types.extend(
+                checked
+                    .expr_types
+                    .iter()
+                    .filter(|(at, _)| {
+                        at.file == span.file && at.start >= span.start && at.end <= span.end
+                    })
+                    .map(|(_, ty)| *ty),
+            );
+        }
+        for ty in types {
+            materialize_specialized_type(checked, ty, &substitution);
+        }
+    }
+}
+
 fn lower_class_body<'a>(
     module: &mut Module,
     checked: &'a CheckedProgram,
@@ -3178,6 +3251,28 @@ fn lower_class_body<'a>(
     id: u32,
     instance_base: u32,
     enum_instance_base: u32,
+) {
+    lower_class_body_with_substitution(
+        module,
+        checked,
+        declarations,
+        class,
+        id,
+        instance_base,
+        enum_instance_base,
+        HashMap::new(),
+    );
+}
+
+fn lower_class_body_with_substitution<'a>(
+    module: &mut Module,
+    checked: &'a CheckedProgram,
+    declarations: &HashMap<&'a str, &'a ast::FnDecl>,
+    class: &ast::ClassDecl,
+    id: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+    substitution: HashMap<u32, Type>,
 ) {
     // `static` fields lower to module-level getter functions, so they are
     // available without an instance.
@@ -3208,7 +3303,8 @@ fn lower_class_body<'a>(
             declarations,
             instance_base,
             enum_instance_base,
-        );
+        )
+        .with_type_substitution(substitution.clone());
         let (lowered, lifted) = lowering.run_constructor(class, constructor, id, index);
         module.functions.push(lowered);
         module.functions.extend(lifted);
@@ -3229,7 +3325,8 @@ fn lower_class_body<'a>(
             declarations,
             instance_base,
             enum_instance_base,
-        );
+        )
+        .with_type_substitution(substitution.clone());
         let (lowered, lifted) = lowering.run_method(class, method, body, id, None);
         module.functions.push(lowered);
         module.functions.extend(lifted);
@@ -4732,18 +4829,24 @@ fn specialize_class(
         .collect();
     let specialized_id = checked.classes.len() as u32 + index as u32;
 
-    let substitute = |ty: Type| -> Type {
-        if let Base::Param(id) = ty.base
-            && let Some(&(_, replacement)) = subst.iter().find(|(pid, _)| *pid == id)
-        {
-            return if ty.nullable {
-                replacement.as_nullable()
-            } else {
-                replacement
-            };
-        }
-        ty
-    };
+    let map: HashMap<u32, Type> = subst.iter().copied().collect();
+    let substitute = |ty: Type| -> Type { substitute_specialized_type(checked, ty, &map) };
+    // An instance over another template's `T` only holds its id slot: it has
+    // no layout or members, since nothing ever constructs it.
+    if is_symbolic_instance(checked, &instance) {
+        return ClassType {
+            name: format!("{}${}", original.name, index),
+            fields: Vec::new(),
+            constructors: Vec::new(),
+            methods: Vec::new(),
+            contracts: Vec::new(),
+            contract_instances: Vec::new(),
+            base: None,
+            abstract_bases: Vec::new(),
+            type_params: Vec::new(),
+            ..original.clone()
+        };
+    }
 
     ClassType {
         name: format!("{}${}", original.name, index),
@@ -6960,6 +7063,14 @@ impl<'a> FunctionLowering<'a> {
             let declared = self.declaration_of(&reference.name, reference.span);
             if let Some(ty) = Type::from_name(&reference.name) {
                 return ty;
+            }
+            // `T` inside a specialized generic body names its concrete argument.
+            if reference.arguments.is_empty()
+                && let Some((_, argument)) = self.type_substitution.iter().find(|(id, _)| {
+                    self.checked.type_params[**id as usize].name == reference.name
+                })
+            {
+                return *argument;
             }
             // A `type` alias is transparent (roadmap Phase 7): it expands to the
             // target it was declared with, resolved here the same way the
@@ -14685,6 +14796,12 @@ impl<'a> FunctionLowering<'a> {
                     let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
                     return self.lower_throws_check(result, returns, span);
                 }
+                if let Some(operand) = self.lower_pipeline_call(e, span) {
+                    return operand;
+                }
+                if let Some(operand) = self.lower_pipeline_intrinsic(e, span) {
+                    return operand;
+                }
                 // `Outer.Nested(...)` / `o.Inner(...)`: a construction whose
                 // callee is a field access. The method-call lowerers below
                 // would try `Outer`/`o` as a value first — `Outer` names a
@@ -21967,6 +22084,8 @@ impl<'a> FunctionLowering<'a> {
                 || id == n.allocation_error
                 || id == n.empty_collection_error
                 || id == n.iterator_invalidated
+                || id == n.empty_iteration
+                || id == n.unequal_length
                 || id == n.invalid_date
                 || id == n.invalid_time
                 || id == n.locale_error
@@ -31662,6 +31781,7 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let &ty = self.checked.expr_types.get(&call.span)?;
+        let ty = substitute_specialized_type(self.checked, ty, &self.type_substitution);
         match (callee.name.as_str(), ty.base) {
             ("Array", Base::Array(id)) if !call.args.is_empty() => {
                 if call.args.len() == 1
@@ -32745,6 +32865,15 @@ impl<'a> FunctionLowering<'a> {
         // A generic construction resolves to the specialized copy, not the
         // template `check_construction` recorded.
         if let Some(&instance) = self.checked.generic_constructions.get(&call.span) {
+            // `Box<T>(...)` inside a specialized body constructs `Box<Int32>`.
+            let ty = substitute_specialized_type(
+                self.checked,
+                Type::of(Base::Instance(instance)),
+                &self.type_substitution,
+            );
+            let Base::Instance(instance) = ty.base else {
+                unreachable!("substituting an instance yields an instance");
+            };
             return Some(self.instance_base + instance);
         }
         if let Some(&id) = self.checked.resolved_constructions.get(&call.span) {
@@ -35714,6 +35843,15 @@ impl<'a> FunctionLowering<'a> {
                         .map(|property| property.ty)
                 })
                 .expect("the checker resolves contract property types");
+            // A generic contract's property is written over its `T`.
+            let property_type = self
+                .type_substitution
+                .get(&match property_type.base {
+                    Base::Param(id) => id,
+                    _ => u32::MAX,
+                })
+                .copied()
+                .unwrap_or(property_type);
             return self.ir_type(property_type);
         }
         let field_ty = self.field_position(&expr.object, &expr.name.name).1;
@@ -39804,7 +39942,8 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn is_callable_call(&self, call: &ast::CallExpr) -> bool {
-        if self.checked.project_global_calls.contains_key(&call.span)
+        if self.checked.pipeline_calls.contains_key(&call.span)
+            || self.checked.project_global_calls.contains_key(&call.span)
             || self
                 .checked
                 .project_global_subscription_calls
@@ -39998,6 +40137,14 @@ impl<'a> FunctionLowering<'a> {
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        // A pipeline method is no member of its receiver, so no rule below
+        // may read it as one.
+        if let ast::Expr::Call(call) = expr
+            && self.checked.pipeline_calls.contains_key(&call.span)
+            && let Some(&ty) = self.checked.expr_types.get(&call.span)
+        {
+            return self.ir_type(ty);
+        }
         // Generated decorator validators use a fresh immutable local to
         // materialize an attribute before reading String metadata. Their AST
         // nodes retain the decorator application span for source provenance,
@@ -41331,3 +41478,6 @@ fn callee_ident(call: &ast::CallExpr) -> &ast::Ident {
         _ => unreachable!("a verified program calls a name or a closure value"),
     }
 }
+
+#[path = "lower_pipeline.rs"]
+mod pipeline;
