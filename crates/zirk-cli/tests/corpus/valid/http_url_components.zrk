@@ -20,7 +20,13 @@ fn show(url: URL): Void {
 }
 
 fn main(): Void {
-    match URL.builder().scheme("HTTPS").host("Example.com").port(443).path_segment("a/b c").path_segment("100%").query_parameter("q&x", "1=2 #").query_parameter("tag", "").fragment("top #1").build() {
+    match URL.builder().scheme("HTTPS").host("Example.com").port(443).path_segment("a/b c").path_segment("100%").query_parameter(
+        "q&x",
+        "1=2 #",
+    ).query_parameter(
+        "tag",
+        "",
+    ).fragment("top #1").build() {
         Ok(url) => {
             show(url);
             match url.path_segments() {
@@ -52,7 +58,15 @@ fn main(): Void {
         Ok(url) => show(url);
         Error(_) => stdout.println("ipv6 failed");
     };
-    for host in ["user@example.com", "a/b", "exa mple", "example.com:80@evil", "a%41", "", "[example]"] {
+    for host in [
+        "user@example.com",
+        "a/b",
+        "exa mple",
+        "example.com:80@evil",
+        "a%41",
+        "",
+        "[example]",
+    ] {
         match URL.builder().host(host).build() {
             Ok(url) => stdout.println("accepted {url.as_string()}");
             Error(_) => stdout.println("rejected host");

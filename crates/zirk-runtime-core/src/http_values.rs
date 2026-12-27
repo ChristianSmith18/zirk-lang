@@ -809,6 +809,22 @@ fn validate_query_media_range(range: &str) -> Result<(), HttpValueError> {
     Ok(())
 }
 
+/// The wait a `Retry-After` field asks for: delta seconds, or an HTTP date
+/// relative to `now`. A date in the past is no wait.
+pub fn retry_after_delay(value: &str, now: std::time::SystemTime) -> Option<std::time::Duration> {
+    let value = value.trim_matches([' ', '\t']);
+    if !value.is_empty() && value.bytes().all(|byte| byte.is_ascii_digit()) {
+        // More digits than fit is still a very long wait.
+        let seconds = value
+            .parse::<u64>()
+            .unwrap_or(u64::MAX)
+            .min(u64::from(u32::MAX));
+        return Some(std::time::Duration::from_secs(seconds));
+    }
+    let date = httpdate::parse_http_date(value).ok()?;
+    Some(date.duration_since(now).unwrap_or_default())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1303,5 +1319,26 @@ mod tests {
             HttpStatusCode::new(1000),
             Err(HttpValueError::InvalidStatusCode)
         );
+    }
+
+    #[test]
+    fn retry_after_accepts_seconds_and_dates() {
+        use std::time::{Duration, UNIX_EPOCH};
+        let now = UNIX_EPOCH + Duration::from_secs(784_111_777);
+        let delay = |value| super::retry_after_delay(value, now);
+        assert_eq!(delay("1"), Some(Duration::from_secs(1)));
+        assert_eq!(delay(" 120 "), Some(Duration::from_secs(120)));
+        assert_eq!(
+            delay("Sun, 06 Nov 1994 08:49:47 GMT"),
+            Some(Duration::from_secs(10))
+        );
+        assert_eq!(delay("Sun, 06 Nov 1994 08:49:00 GMT"), Some(Duration::ZERO));
+        assert_eq!(
+            delay("99999999999999999999999"),
+            Some(Duration::from_secs(u64::from(u32::MAX)))
+        );
+        for bad in ["", "-1", "1.5", "soon"] {
+            assert_eq!(delay(bad), None, "{bad}");
+        }
     }
 }

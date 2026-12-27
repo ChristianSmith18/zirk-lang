@@ -3313,25 +3313,64 @@ unsafe fn connect_http_websocket(
             }
         }
         .map_err(error_code)?;
-        let mut sockets = http_websockets()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sockets.len() >= MAX_HTTP_WEBSOCKETS {
-            return Err(2);
-        }
-        let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-        while sockets.contains_key(&handle) {
-            handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-        }
-        sockets.insert(
-            handle,
-            OwnedHttpWebSocket {
-                owner: crate::executor::current_task(),
-                socket,
-            },
-        );
-        Ok(handle)
+        register_websocket(socket)
     })()
+}
+
+/// Gives the current task ownership of `socket` and returns its handle.
+fn register_websocket(socket: crate::http_runtime::HttpWebSocket) -> Result<u64, i32> {
+    let mut sockets = http_websockets()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if sockets.len() >= MAX_HTTP_WEBSOCKETS {
+        return Err(2);
+    }
+    let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
+    while sockets.contains_key(&handle) {
+        handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
+    }
+    sockets.insert(
+        handle,
+        OwnedHttpWebSocket {
+            owner: crate::executor::current_task(),
+            socket,
+        },
+    );
+    Ok(handle)
+}
+
+/// Opens a WebSocket with a client's trust roots and, for a listed origin,
+/// its TLS identity.
+pub(crate) fn connect_client_websocket(
+    client: u64,
+    url: &str,
+    origin: &str,
+    protocols: &[String],
+) -> Result<u64, i32> {
+    let url = zirk_runtime_core::http_values::Url::parse(url).map_err(|_| 0)?;
+    let grant = crate::permissions::network_grant_for("network.connect", &url.origin()).map_err(
+        |error| match error {
+            zirk_runtime_core::network_policy::NetworkPolicyError::PermissionDenied => 1,
+            _ => 0,
+        },
+    )?;
+    // The pool is released before the handshake suspends this task.
+    let (tls, timeouts) = with_client_pool(client, |pool| pool.websocket_settings(&url.origin()))
+        .map_err(|error| match error {
+            0 => 2,
+            other => other,
+        })?
+        .map_err(error_code)?;
+    let socket = crate::http_runtime::HttpWebSocket::connect_with_options(
+        &url,
+        grant,
+        timeouts,
+        tls,
+        (!origin.is_empty()).then_some(origin),
+        protocols,
+    )
+    .map_err(error_code)?;
+    register_websocket(socket)
 }
 
 /// Sends one tagged, bounded WebSocket message record.

@@ -10,8 +10,8 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 #[cfg(feature = "http3")]
 use std::time::Instant;
@@ -1922,14 +1922,16 @@ impl HttpReusableConnection {
                 )?)),
             };
         }
-        Ok(Self::Http1(Http1ReusableConnection::connect_with_proxy_tls(
-            url,
-            grant,
-            timeouts,
-            tls_config,
-            proxy_tls_config,
-            proxy,
-        )?))
+        Ok(Self::Http1(
+            Http1ReusableConnection::connect_with_proxy_tls(
+                url,
+                grant,
+                timeouts,
+                tls_config,
+                proxy_tls_config,
+                proxy,
+            )?,
+        ))
     }
 }
 
@@ -2730,6 +2732,24 @@ impl HttpClientPool {
         Ok(())
     }
 
+    /// The TLS configuration and timeouts a WebSocket to `origin` shares with
+    /// this client. A proxy or forced HTTP/3 cannot carry it.
+    pub(crate) fn websocket_settings(
+        &self,
+        origin: &str,
+    ) -> Result<
+        (
+            Option<Arc<crate::network_transport::RustlsClientConfig>>,
+            HttpTimeouts,
+        ),
+        HttpRuntimeError,
+    > {
+        if self.proxy.is_some() || self.protocol == HttpProtocolPreference::Http3 {
+            return Err(HttpRuntimeError::Protocol);
+        }
+        Ok((self.tls_config_for(origin), self.timeouts))
+    }
+
     /// The TLS configuration for a connection to `origin`.
     fn tls_config_for(
         &self,
@@ -3403,7 +3423,9 @@ impl HttpClientPool {
         let Some(jar) = &self.cookies else {
             return;
         };
-        let mut jar = jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut jar = jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         for value in headers.get_all("set-cookie").into_iter().flatten() {
             let _ = jar.store_set_cookie(request_url, value.as_bytes(), now);
         }
@@ -5518,7 +5540,7 @@ fn is_http2_websocket_extended_connect<B>(request: &Request<B>, expected_path: &
             .is_some_and(|protocol| protocol.as_str() == "websocket")
 }
 
-fn serve_http2_websocket_once(
+pub(crate) fn serve_http2_websocket_once(
     stream: HttpServerIo,
     path: &str,
     policy: zirk_runtime_core::http_websocket::WebSocketAcceptPolicy,
@@ -6832,9 +6854,19 @@ mod tests {
             let mut client = HttpClientPool::new(1, timeouts).unwrap();
             assert!(client.cookies.is_none());
             client.enable_cookies();
-            assert!(client.cookies.as_ref().is_some_and(|jar| jar.lock().unwrap().is_empty()));
+            assert!(
+                client
+                    .cookies
+                    .as_ref()
+                    .is_some_and(|jar| jar.lock().unwrap().is_empty())
+            );
             client.clear_cookies();
-            assert!(client.cookies.as_ref().is_some_and(|jar| jar.lock().unwrap().is_empty()));
+            assert!(
+                client
+                    .cookies
+                    .as_ref()
+                    .is_some_and(|jar| jar.lock().unwrap().is_empty())
+            );
             client.close();
             0
         });
@@ -11982,3 +12014,6 @@ mod tests {
         assert!(response.ends_with("created"), "{response}");
     }
 }
+
+#[cfg(test)]
+mod coding_tests;

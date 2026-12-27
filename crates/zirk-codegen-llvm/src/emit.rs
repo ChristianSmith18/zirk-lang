@@ -17616,7 +17616,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let layout = &self.module.objects[response_class_id as usize];
         // HTTPResponse adds consumption, client stream, and server producer
         // state plus optional SSE heartbeat metadata after buffered values.
-        debug_assert_eq!(layout.fields.len(), 8);
+        // The final URL and redirect hops stay null in the zeroed allocation.
+        debug_assert_eq!(layout.fields.len(), 10);
         let object_type = object_struct(
             self.context,
             layout,

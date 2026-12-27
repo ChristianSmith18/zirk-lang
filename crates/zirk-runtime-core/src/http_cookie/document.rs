@@ -80,9 +80,7 @@ impl Drop for DocumentCookie {
 
 /// Renders a validated `Set-Cookie` field. No field can introduce another
 /// attribute or header line.
-pub fn serialize_set_cookie(
-    fields: &CookieFields<'_>,
-) -> Result<Zeroizing<String>, CookieError> {
+pub fn serialize_set_cookie(fields: &CookieFields<'_>) -> Result<Zeroizing<String>, CookieError> {
     if fields.name.is_empty()
         || http::header::HeaderName::from_bytes(fields.name.as_bytes()).is_err()
         || !valid_cookie_value(fields.value)
@@ -326,7 +324,10 @@ mod tests {
         jar.insert(&site, &fields("a", "1"), now()).unwrap();
         for (bad, error) in [
             (fields("a b", "1"), CookieError::InvalidSyntax),
-            (fields("a", "1; Domain=evil.test"), CookieError::InvalidSyntax),
+            (
+                fields("a", "1; Domain=evil.test"),
+                CookieError::InvalidSyntax,
+            ),
             (fields("a", "1\r\nX: y"), CookieError::InvalidSyntax),
             (
                 CookieFields {
@@ -560,7 +561,10 @@ mod tests {
                 CookieError::InvalidSyntax,
             ),
             (
-                document(1, &[good.replace("\"name\":\"b\"", "\"name\":\"__Host-b\"")]),
+                document(
+                    1,
+                    &[good.replace("\"name\":\"b\"", "\"name\":\"__Host-b\"")],
+                ),
                 CookieError::InvalidPrefix,
             ),
             (
@@ -584,10 +588,13 @@ mod tests {
                 CookieError::InvalidSyntax,
             ),
             (
-                document(1, &[good.replace(
-                    "\"path\":\"/\"",
-                    &format!("\"path\":\"/{}\"", "p".repeat(1024)),
-                )]),
+                document(
+                    1,
+                    &[good.replace(
+                        "\"path\":\"/\"",
+                        &format!("\"path\":\"/{}\"", "p".repeat(1024)),
+                    )],
+                ),
                 CookieError::InvalidSyntax,
             ),
             (

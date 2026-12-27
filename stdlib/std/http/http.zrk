@@ -1212,6 +1212,15 @@ class HTTPValueNative {
         return Error(HTTPError.Transport);
     }
 
+    static client_operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, HTTPError> {
+        return Error(HTTPError.Transport);
+    }
+
     static identity_operation_native(
         op: Int32,
         handle: UInt64,
@@ -1612,6 +1621,10 @@ share class HTTPResponse {
     // registry. Buffered responses keep their bytes in body_value instead.
     private inmut stream_handle: UInt64;
     private inmut protocol_value: Int32;
+    // Set for responses a client received. The runtime builds responses with
+    // zeroed fields, which read as null.
+    private mut final_url_value: URL?;
+    private mut hop_text: String?;
 
     private construct(status_code: Int32, body: Array<Byte>, headers: Array<Byte>) {
         this.status_code_value = status_code;
@@ -1622,6 +1635,80 @@ share class HTTPResponse {
         this.server_producer_handle = 0 as UInt64;
         this.server_sse_heartbeat_ms = 0;
         this.protocol_value = 0;
+        this.final_url_value = null;
+        this.hop_text = null;
+    }
+
+    // The URL that produced this response, after any followed redirects. It is
+    // null for a response a program built itself. Its `as_string()` keeps the
+    // query; use `trace_json()` to record it.
+    final_url(): URL? { return this.final_url_value; }
+
+    // The followed redirects in order, at most 20.
+    redirects(): List<HTTPRedirectHop> {
+        mut hops: List<HTTPRedirectHop> = List();
+        mut text: String = this.hop_text ?? "";
+        if text == "" { return hops; }
+        for line in text.split("\n") {
+            if line != "" && hops.length < 20 {
+                _ = HTTPRedirectHop.add_line(hops, line);
+            }
+        }
+        return hops;
+    }
+
+    // The final URL and the hops as JSON, with query values redacted and
+    // fragments omitted.
+    trace_json(): String {
+        mut address: URL? = this.final_url_value;
+        mut shown: String = "";
+        if address != null { shown = this.redacted_final_url(); }
+        mut output: String = "\{\"url\":\"{shown}\",\"redirects\":[";
+        mut between: String = "";
+        for hop in this.redirects() {
+            mut json: String = hop.to_json();
+            output = "{output}{between}{json}";
+            between = ",";
+        }
+        return "{output}]}";
+    }
+
+    private redacted_final_url(): String {
+        mut found: URL? = this.final_url_value;
+        mut fallback: Result<URL, HTTPError> = URL.parse("http://invalid/");
+        return match fallback {
+            Ok(other) => {
+                mut url: URL = found ?? other;
+                HTTPRedirectHop.redact(url.as_string());
+            }
+            Error(_) => "";
+        };
+    }
+
+    // Records where a client response came from; `hops` holds one redacted
+    // `METHOD status destination` line per followed redirect.
+    record_trace(url: URL, hops: String): HTTPResponse {
+        this.final_url_value = url;
+        this.hop_text = hops;
+        return this;
+    }
+
+    static traced(
+        result: Result<HTTPResponse, HTTPError>,
+        url: URL,
+    ): Result<HTTPResponse, HTTPError> {
+        return match result {
+            Ok(response) => HTTPResponse.traced_ok(response.record_trace(url, ""));
+            Error(error) => HTTPResponse.traced_error(error);
+        };
+    }
+
+    private static traced_ok(value: HTTPResponse): Result<HTTPResponse, HTTPError> {
+        return Ok(value);
+    }
+
+    private static traced_error(error: HTTPError): Result<HTTPResponse, HTTPError> {
+        return Error(error);
     }
 
     status_code(): Int32 { return this.status_code_value; }
@@ -5049,6 +5136,44 @@ share class HTTPWebSocket {
         };
     }
 
+    // Opens a WebSocket with the client's trust roots and, when the URL's
+    // `https://host[:port]` origin is listed, its certificate. The protocol is
+    // negotiated between HTTP/1.1 and HTTP/2. A client with a proxy or a
+    // forced HTTP/3 protocol returns `HTTPError.Protocol`.
+    static connect_with_client(
+        client: HTTPClient,
+        url: URL,
+        origin: String,
+        subprotocols: List<String>,
+    ): Result<HTTPWebSocket, HTTPError> {
+        if HTTPText.has_control(origin) {
+            return HTTPWebSocket.connect_error(HTTPError.InvalidArgument);
+        }
+        mut offered: String = "";
+        mut between: String = "";
+        for protocol in subprotocols {
+            if HTTPText.has_control(protocol) {
+                return HTTPWebSocket.connect_error(HTTPError.InvalidArgument);
+            }
+            offered = "{offered}{between}{protocol}";
+            between = "\n";
+        }
+        mut separator: String = HTTPValueNative.separator(30);
+        mut address: String = url.as_string();
+        mut text: String = "{address}{separator}{origin}{separator}{offered}";
+        mut data: Array<Byte> = Array(0);
+        mut client_id: UInt64 = client.id();
+        mut outcome: Result<String, HTTPError> =
+            HTTPValueNative.client_operation_native(22, client_id, text, data);
+        return match outcome {
+            Error(error) => HTTPWebSocket.connect_error(error);
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => HTTPWebSocket.connect_ok(HTTPWebSocket(handle));
+                Error(_) => HTTPWebSocket.connect_error(HTTPError.Transport);
+            };
+        };
+    }
+
     private static websocket_connect_with_trust_roots_native(
         url: String,
         origin: String,
@@ -5255,6 +5380,63 @@ share enum HTTPProtocolVersion {
 // Redirect-aware calls expose a separate immutable view so native response
 // allocation and streaming-body ownership do not need additional object ABI
 // fields. Destinations are normalized and query values are redacted at entry.
+// One followed redirect: the method that was sent, the status that answered
+// it, and the destination with user information removed, query values
+// redacted, and no fragment.
+share class HTTPRedirectHop {
+    private inmut method_value: String;
+    private inmut status_value: Int32;
+    private inmut destination_value: String;
+
+    private construct(method: String, status: Int32, destination: String) {
+        this.method_value = method;
+        this.status_value = status;
+        this.destination_value = destination;
+    }
+
+    method(): String { return this.method_value; }
+    status(): Int32 { return this.status_value; }
+    destination(): String { return this.destination_value; }
+
+    #override to_string(): String {
+        return "{this.method_value} {this.status_value} {this.destination_value}";
+    }
+
+    to_json(): String {
+        mut safe: String = this.destination_value.replace("\\", "\\\\");
+        safe = safe.replace("\"", "\\\"");
+        return "\{\"method\":\"{this.method_value}\",\"status\":{this.status_value},\"destination\":\"{safe}\"}";
+    }
+
+    static add_line(hops: List<HTTPRedirectHop>, line: String): Boolean {
+        mut parts = line.split(" ");
+        if parts.length != 3 { return false; }
+        match Int32.parse(parts[1]) {
+            Ok(status) => { hops.add(HTTPRedirectHop(parts[0], status, parts[2])); }
+            Error(_) => {}
+        };
+        return true;
+    }
+
+    // The rendering of a URL that is safe to log.
+    static redact(destination: String): String {
+        mut userinfo_pattern = re'://[^/@]*@';
+        mut without_userinfo = userinfo_pattern.replace(destination, "://");
+        mut without_fragment = without_userinfo.split("#")[0];
+        mut parts = without_fragment.split("?");
+        mut safe_destination = parts[0];
+        if parts.length > 1 {
+            safe_destination = "{safe_destination}?redacted";
+        }
+        // URL normalization produces printable ASCII. This keeps each stored
+        // hop below 8 KiB even when a server returns an unusually long target.
+        if safe_destination.bytes().length > 8192 {
+            return "{safe_destination.substring(0, 8192)}...";
+        }
+        return safe_destination;
+    }
+}
+
 share class HTTPRedirectResult {
     private inmut response_value: HTTPResponse;
     private inmut history_text_value: String;
@@ -5313,7 +5495,7 @@ share class HTTPRedirectResult {
                     if method_valid && status_valid {
                         match URL.parse(parts[2]) {
                             Ok(url) => {
-                                mut destination = HTTPRedirectResult.redacted_destination(
+                                mut destination = HTTPRedirectHop.redact(
                                     url.as_string(),
                                 );
                                 safe_history = "{safe_history}{method} {status} {destination}\n";
@@ -5329,7 +5511,7 @@ share class HTTPRedirectResult {
     }
 
     static format_hop(method: HTTPMethod, status: Int32, destination: String): String {
-        return "{HTTPRedirectResult.method_name(method)} {status} {HTTPRedirectResult.redacted_destination(destination)}";
+        return "{HTTPRedirectResult.method_name(method)} {status} {HTTPRedirectHop.redact(destination)}";
     }
 
     private static method_name(method: HTTPMethod): String {
@@ -5346,22 +5528,77 @@ share class HTTPRedirectResult {
             HTTPMethod.Query => "QUERY";
         };
     }
+}
 
-    private static redacted_destination(destination: String): String {
-        mut userinfo_pattern = re'://[^/@]*@';
-        mut without_userinfo = userinfo_pattern.replace(destination, "://");
-        mut without_fragment = without_userinfo.split("#")[0];
-        mut parts = without_fragment.split("?");
-        mut safe_destination = parts[0];
-        if parts.length > 1 {
-            safe_destination = "{safe_destination}?redacted";
+// Which responses a client sends again, how often, and how long it waits.
+// A client retries a status only when a request names a policy.
+share class HTTPRetryPolicy {
+    private inmut attempts_value: Int32;
+    private inmut initial_ms: UInt64;
+    private inmut maximum_ms: UInt64;
+    private inmut status_values: List<Int32>;
+
+    private construct(attempts: Int32, initial_delay_ms: UInt64, max_delay_ms: UInt64, statuses: List<Int32>) {
+        this.attempts_value = attempts;
+        this.initial_ms = initial_delay_ms;
+        this.maximum_ms = max_delay_ms;
+        this.status_values = statuses;
+    }
+
+    // `max_attempts` counts the first request and is at most 10. Delays are in
+    // milliseconds, at most 60000, and double up to the maximum. Each status
+    // is between 400 and 599.
+    static create(
+        statuses: List<Int32>,
+        max_attempts: Int32 = 3,
+        initial_delay_ms: UInt64 = 200,
+        max_delay_ms: UInt64 = 5000,
+    ): Result<HTTPRetryPolicy, HTTPError> {
+        if max_attempts < 1 || max_attempts > 10 || initial_delay_ms == 0
+        || initial_delay_ms > max_delay_ms || max_delay_ms > 60000 || statuses.length > 32 {
+            return HTTPRetryPolicy.invalid();
         }
-        // URL normalization produces printable ASCII. This keeps each stored
-        // hop below 8 KiB even when a server returns an unusually long target.
-        if safe_destination.bytes().length > 8192 {
-            return "{safe_destination.substring(0, 8192)}...";
+        mut copy: List<Int32> = List();
+        for status in statuses {
+            if status < 400 || status > 599 { return HTTPRetryPolicy.invalid(); }
+            copy.add(status);
         }
-        return safe_destination;
+        return Ok<HTTPRetryPolicy, HTTPError>(
+            HTTPRetryPolicy(max_attempts, initial_delay_ms, max_delay_ms, copy),
+        );
+    }
+
+    max_attempts(): Int32 { return this.attempts_value; }
+    initial_delay_ms(): UInt64 { return this.initial_ms; }
+    max_delay_ms(): UInt64 { return this.maximum_ms; }
+
+    retries_status(status: Int32): Boolean {
+        for candidate in this.status_values {
+            if candidate == status { return true; }
+        }
+        return false;
+    }
+
+    // The wait after attempt number `attempt`. A server's `Retry-After`, given
+    // as `retry_after_ms`, replaces the backoff up to the maximum delay.
+    delay_ms(attempt: Int32, retry_after_ms: UInt64? = null): UInt64 {
+        mut requested: UInt64 = retry_after_ms ?? 0;
+        if retry_after_ms != null {
+            if requested > this.maximum_ms { return this.maximum_ms; }
+            return requested;
+        }
+        mut delay: UInt64 = this.initial_ms;
+        mut step: Int32 = 1;
+        while step < attempt && delay < this.maximum_ms {
+            delay = delay * 2;
+            step += 1;
+        }
+        if delay > this.maximum_ms { return this.maximum_ms; }
+        return delay;
+    }
+
+    private static invalid(): Result<HTTPRetryPolicy, HTTPError> {
+        return Error(HTTPError.InvalidArgument);
     }
 }
 
@@ -5623,14 +5860,14 @@ share class HTTPClient {
         mut wire_method: String = HTTP.method_name(method);
         mut wire_url = url.as_string();
         mut encoded_headers = headers.encode_for_transport();
-        return HTTPClient.request_native(
+        return HTTPResponse.traced(HTTPClient.request_native(
             this.handle,
             wire_method,
             wire_url,
             body,
             encoded_headers,
             false,
-        );
+        ), url);
     }
 
     // Supports registered extension methods after runtime token validation.
@@ -5642,14 +5879,14 @@ share class HTTPClient {
     ): Result<HTTPResponse, HTTPError> {
         mut wire_url = url.as_string();
         mut encoded_headers = headers.encode_for_transport();
-        return HTTPClient.request_native(
+        return HTTPResponse.traced(HTTPClient.request_native(
             this.handle,
             method,
             wire_url,
             body,
             encoded_headers,
             false,
-        );
+        ), url);
     }
 
     // Follows bounded redirects for a standard method and replayable byte
@@ -5697,7 +5934,7 @@ share class HTTPClient {
         if policy == HTTPRedirectPolicy.Never {
             return match this.request(method, url, body, headers) {
                 Error(error) => Error<HTTPRedirectResult, HTTPError>(error);
-                Ok(response) => Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response, history_text));
+                Ok(response) => Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response.record_trace(url, history_text), history_text));
             };
         }
 
@@ -5718,7 +5955,7 @@ share class HTTPClient {
                 Ok(response) => {
                     mut status = response.status_code();
                     if ! HTTPClient.is_redirect_status(status) {
-                        result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response, history_text));
+                        result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response.record_trace(current_url, history_text), history_text));
                         finished = true;
                     } else if followed >= max_redirects {
                         _ = response.close();
@@ -5746,7 +5983,7 @@ share class HTTPClient {
                                         Ok(next) => {
                                             if policy == HTTPRedirectPolicy.SameOrigin
                                             && ! HTTPClient.same_origin(current_url, next) {
-                                                result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response, history_text));
+                                                result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response.record_trace(current_url, history_text), history_text));
                                                 finished = true;
                                             } else if HTTPClient.has_visited_url(
                                                 visited,
@@ -5840,7 +6077,7 @@ share class HTTPClient {
         if policy == HTTPRedirectPolicy.Never {
             return match this.request_body(method, url, body) {
                 Error(error) => Error<HTTPRedirectResult, HTTPError>(error);
-                Ok(response) => Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response, history_text));
+                Ok(response) => Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response.record_trace(url, history_text), history_text));
             };
         }
 
@@ -5869,7 +6106,7 @@ share class HTTPClient {
                 Ok(response) => {
                     mut status = response.status_code();
                     if ! HTTPClient.is_redirect_status(status) {
-                        result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response, history_text));
+                        result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response.record_trace(current_url, history_text), history_text));
                         finished = true;
                     } else if followed >= max_redirects {
                         _ = response.close();
@@ -5897,7 +6134,7 @@ share class HTTPClient {
                                         Ok(next) => {
                                             if policy == HTTPRedirectPolicy.SameOrigin
                                             && ! HTTPClient.same_origin(current_url, next) {
-                                                result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response, history_text));
+                                                result = Ok<HTTPRedirectResult, HTTPError>(HTTPRedirectResult.from_client(response.record_trace(current_url, history_text), history_text));
                                                 finished = true;
                                             } else if HTTPClient.has_visited_url(
                                                 visited, next.as_string(),
@@ -5955,10 +6192,10 @@ share class HTTPClient {
                     Error(_) => HTTPClient.response_error(HTTPError.Protocol);
                     Ok(_) => {
                         mut encoded_headers = headers.encode_for_transport();
-                        HTTPClient.request_native(
+                        HTTPResponse.traced(HTTPClient.request_native(
                             this.handle, method, wire_url, bytes,
                             encoded_headers, true,
-                        );
+                        ), url);
                     }
                 }
             };
@@ -5995,13 +6232,13 @@ share class HTTPClient {
     ): Result<HTTPResponse, HTTPError> {
         mut wire_url = url.as_string();
         mut encoded_headers = headers.encode_for_transport();
-        return HTTPClient.request_stream_native(
+        return HTTPResponse.traced(HTTPClient.request_stream_native(
             this.handle,
             method,
             wire_url,
             encoded_headers,
             producer,
-        );
+        ), url);
     }
 
     private request_typed_body(
@@ -6017,10 +6254,10 @@ share class HTTPClient {
             Error(_) => HTTPClient.response_error(HTTPError.Protocol);
             Ok(_) => {
                 mut encoded_headers = headers.encode_for_transport();
-                HTTPClient.request_native(
+                HTTPResponse.traced(HTTPClient.request_native(
                     this.handle, method, wire_url, body,
                     encoded_headers, validate_json,
-                );
+                ), url);
             }
         };
     }
@@ -6083,6 +6320,77 @@ share class HTTPClient {
             };
         }
         return result;
+    }
+
+    // Sends a safe method again under `policy`: after a listed status or a
+    // transport or timeout failure. When the attempts run out, the last
+    // response or error is returned. Other methods are rejected with
+    // `HTTPError.UnsupportedMethod` before anything is sent. The wait is
+    // cancellable.
+    request_with_retry_policy(
+        method: HTTPMethod,
+        url: URL,
+        body: Array<Byte>,
+        headers: HTTPHeaders,
+        policy: HTTPRetryPolicy,
+    ): Result<HTTPResponse, HTTPError> {
+        if ! HTTPClient.is_retry_safe(method) {
+            return HTTPClient.response_error(HTTPError.UnsupportedMethod);
+        }
+        mut attempt: Int32 = 1;
+        mut finished = false;
+        mut result: Result<HTTPResponse, HTTPError> = HTTPClient.response_error(HTTPError.Transport);
+        while ! finished {
+            match this.request(method, url, body, headers) {
+                Ok(response) => {
+                    if attempt < policy.max_attempts() && policy.retries_status(response.status_code()) {
+                        mut delay: UInt64 = policy.delay_ms(attempt, this.retry_after_ms(response));
+                        _ = response.close();
+                        Timer.sleep(delay * 1ms);
+                        attempt += 1;
+                    } else {
+                        result = HTTPClient.response_ok(response);
+                        finished = true;
+                    }
+                }
+                Error(error) => {
+                    if attempt < policy.max_attempts()
+                    &&(error == HTTPError.Transport || error == HTTPError.Timeout) {
+                        mut backoff: UInt64 = policy.delay_ms(attempt);
+                        Timer.sleep(backoff * 1ms);
+                        attempt += 1;
+                    } else {
+                        result = HTTPClient.response_error(error);
+                        finished = true;
+                    }
+                }
+            };
+        }
+        return result;
+    }
+
+    // The delay a response's `Retry-After` asks for, as seconds or a date.
+    private retry_after_ms(response: HTTPResponse): UInt64? {
+        mut text: String = "";
+        match response.header_values("retry-after") {
+            Ok(values) => {
+                if values.length == 1 { text = values[0]; }
+            }
+            Error(_) => {}
+        };
+        mut data: Array<Byte> = Array(0);
+        mut asked: Result<String, HTTPError> =
+            HTTPValueNative.client_operation_native(23, 0, text, data);
+        mut number: String = match asked {
+            Ok(value) => value;
+            Error(_) => "";
+        };
+        mut delay: UInt64? = null;
+        match UInt64.parse(number) {
+            Ok(value) => { delay = value; }
+            Error(_) => {}
+        };
+        return delay;
     }
 
     // Retries safe standard methods with any closed HTTPBody representation.
@@ -6183,6 +6491,7 @@ share class HTTPClient {
             return HTTPClient.response_error(HTTPError.RedirectLimit);
         }
         mut current_url = url;
+        mut trace: String = "";
         mut redirects_left = max_redirects;
         mut empty_body: Array<Byte> = Array(0);
         mut empty_headers = HTTPHeaders.create();
@@ -6198,7 +6507,7 @@ share class HTTPClient {
                     mut status = response.status_code();
                     if status != 301 && status != 302 && status != 303
                     && status != 307 && status != 308 {
-                        result = HTTPClient.response_ok(response);
+                        result = HTTPClient.response_ok(response.record_trace(current_url, trace));
                         finished = true;
                     } else if redirects_left <= 0 {
                         result = HTTPClient.response_error(HTTPError.RedirectLimit);
@@ -6220,6 +6529,9 @@ share class HTTPClient {
                                             finished = true;
                                         }
                                         Ok(next) => {
+                                            mut target: String = next.as_string();
+                                            mut hop: String = HTTPRedirectResult.format_hop(HTTPMethod.Get, status, target);
+                                            trace = "{trace}{hop}\n";
                                             current_url = next;
                                             redirects_left = redirects_left - 1;
                                         }
@@ -6238,6 +6550,9 @@ share class HTTPClient {
     enable_cookies(): Result<Void, HTTPError> {
         return HTTPClient.enable_cookies_native(this.handle);
     }
+
+    // The runtime's identifier of this client; it grants nothing by itself.
+    id(): UInt64 { return this.handle; }
 
     // Replaces the client's cookie store with a caller-owned jar: requests
     // send its matching cookies and responses update it.
@@ -6522,7 +6837,7 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_cached_native(HTTP.method_name(method), wire_url, body, encoded_headers);
+        return HTTPResponse.traced(HTTP.request_cached_native(HTTP.method_name(method), wire_url, body, encoded_headers), url);
     }
 
     // Sends an RFC token method, including registered methods not represented
@@ -6535,7 +6850,7 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_native(method, wire_url, body, encoded_headers, false);
+        return HTTPResponse.traced(HTTP.request_native(method, wire_url, body, encoded_headers, false), url);
     }
 
     // Selects exactly one body representation for any standard HTTP method.
@@ -6593,7 +6908,7 @@ share class HTTP {
             Error(_) => HTTP.response_error(HTTPError.Protocol);
             Ok(_) => {
                 mut encoded_headers = headers.encode_for_transport();
-                HTTP.request_native(method, wire_url, body, encoded_headers, validate_json);
+                HTTPResponse.traced(HTTP.request_native(method, wire_url, body, encoded_headers, validate_json), url);
             }
         };
     }
@@ -6622,23 +6937,23 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_secret_native(
+        return HTTPResponse.traced(HTTP.request_secret_native(
             HTTP.method_name(method),
             wire_url,
             body,
             encoded_headers,
             header_name,
             secret,
-        );
+        ), url);
     }
 
     static get(url: URL): Result<HTTPResponse, HTTPError> {
-        return HTTP.get_native(url.as_string());
+        return HTTPResponse.traced(HTTP.get_native(url.as_string()), url);
     }
 
     // Explicitly opts this request into the bounded process-local response cache.
     static get_cached(url: URL): Result<HTTPResponse, HTTPError> {
-        return HTTP.get_cached_native(url.as_string());
+        return HTTPResponse.traced(HTTP.get_cached_native(url.as_string()), url);
     }
 
     // Follows only standard GET redirects, with a caller-controlled bound
@@ -6649,6 +6964,7 @@ share class HTTP {
             return HTTP.response_error(HTTPError.RedirectLimit);
         }
         mut current_url = url;
+        mut trace: String = "";
         mut redirects_left = max_redirects;
         mut finished = false;
         mut result: Result<HTTPResponse, HTTPError> = HTTP.response_error(HTTPError.Transport);
@@ -6662,7 +6978,7 @@ share class HTTP {
                     mut status = response.status_code();
                     if status != 301 && status != 302 && status != 303
                     && status != 307 && status != 308 {
-                        result = HTTP.response_ok(response);
+                        result = HTTP.response_ok(response.record_trace(current_url, trace));
                         finished = true;
                     } else if redirects_left <= 0 {
                         result = HTTP.response_error(HTTPError.RedirectLimit);
@@ -6684,6 +7000,9 @@ share class HTTP {
                                             finished = true;
                                         }
                                         Ok(next) => {
+                                            mut target: String = next.as_string();
+                                            mut hop: String = HTTPRedirectResult.format_hop(HTTPMethod.Get, status, target);
+                                            trace = "{trace}{hop}\n";
                                             current_url = next;
                                             redirects_left = redirects_left - 1;
                                         }
@@ -6707,13 +7026,13 @@ share class HTTP {
     }
 
     static head(url: URL): Result<HTTPResponse, HTTPError> {
-        return HTTP.head_native(url.as_string());
+        return HTTPResponse.traced(HTTP.head_native(url.as_string()), url);
     }
 
     // QUERY follows the safe query method contract: non-empty JSON query
     // content is sent as application/json under the exact origin grant.
     static query(url: URL, query: String): Result<HTTPResponse, HTTPError> {
-        return HTTP.query_native(url.as_string(), query);
+        return HTTPResponse.traced(HTTP.query_native(url.as_string(), query), url);
     }
 
     // QUERY may use any valid query media type supported by the target; this
@@ -6723,7 +7042,7 @@ share class HTTP {
         query: String,
         content_type: String,
     ): Result<HTTPResponse, HTTPError> {
-        return HTTP.query_with_content_type_native(url.as_string(), query, content_type);
+        return HTTPResponse.traced(HTTP.query_with_content_type_native(url.as_string(), query, content_type), url);
     }
 
     // Explicitly follows RFC 10008 redirects for a QUERY. Permanent and
@@ -6753,6 +7072,7 @@ share class HTTP {
             return HTTP.response_error(HTTPError.RedirectLimit);
         }
         mut current_url = url;
+        mut trace: String = "";
         mut redirects_left = max_redirects;
         mut use_get = false;
         mut finished = false;
@@ -6771,7 +7091,7 @@ share class HTTP {
                     mut status = response.status_code();
                     if status != 301 && status != 302 && status != 303
                     && status != 307 && status != 308 {
-                        result = HTTP.response_ok(response);
+                        result = HTTP.response_ok(response.record_trace(current_url, trace));
                         finished = true;
                     } else if redirects_left <= 0 {
                         result = HTTP.response_error(HTTPError.RedirectLimit);
@@ -6793,6 +7113,11 @@ share class HTTP {
                                             finished = true;
                                         }
                                         Ok(next) => {
+                                            mut sent: HTTPMethod = HTTPMethod.Query;
+                                            if use_get { sent = HTTPMethod.Get; }
+                                            mut target: String = next.as_string();
+                                            mut hop: String = HTTPRedirectResult.format_hop(sent, status, target);
+                                            trace = "{trace}{hop}\n";
                                             current_url = next;
                                             if status == 303 { use_get = true; }
                                             redirects_left = redirects_left - 1;
@@ -6809,7 +7134,7 @@ share class HTTP {
     }
 
     static post(url: URL, body: String): Result<HTTPResponse, HTTPError> {
-        return HTTP.post_native(url.as_string(), body);
+        return HTTPResponse.traced(HTTP.post_native(url.as_string(), body), url);
     }
 
     // Selects exactly one POST body representation through HTTPBody's closed
@@ -6821,7 +7146,7 @@ share class HTTP {
     // Sends one bounded JSON document with an explicit application/json media
     // type. Invalid JSON is rejected before the request reaches the network.
     static post_json(url: URL, body: String): Result<HTTPResponse, HTTPError> {
-        return HTTP.post_json_native(url.as_string(), body);
+        return HTTPResponse.traced(HTTP.post_json_native(url.as_string(), body), url);
     }
 
     // Serializes an application value through its static contract, then uses
@@ -6838,7 +7163,7 @@ share class HTTP {
 
     // Sends an opaque bounded byte payload without UTF-8 conversion.
     static post_bytes(url: URL, body: Array<Byte>): Result<HTTPResponse, HTTPError> {
-        return HTTP.post_bytes_native(url.as_string(), body);
+        return HTTPResponse.traced(HTTP.post_bytes_native(url.as_string(), body), url);
     }
 
     // Produces one copied chunk per monotonically increasing index. An empty
@@ -6861,12 +7186,12 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_stream_native(
+        return HTTPResponse.traced(HTTP.request_stream_native(
             HTTP.method_name(method),
             wire_url,
             encoded_headers,
             producer,
-        );
+        ), url);
     }
 
     // Typed producer outcome variant for sources that need to cancel or fail
@@ -6880,12 +7205,12 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_stream_result_native(
+        return HTTPResponse.traced(HTTP.request_stream_result_native(
             HTTP.method_name(method),
             wire_url,
             encoded_headers,
             producer,
-        );
+        ), url);
     }
 
     // Streams a one-pass request body using an RFC method token, including
@@ -6898,7 +7223,7 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_stream_native(method, wire_url, encoded_headers, producer);
+        return HTTPResponse.traced(HTTP.request_stream_native(method, wire_url, encoded_headers, producer), url);
     }
 
     static request_stream_named_result(
@@ -6909,7 +7234,7 @@ share class HTTP {
     ): Result<HTTPResponse, HTTPError> {
         inmut wire_url: String = url.as_string();
         inmut encoded_headers: Array<Byte> = headers.encode_for_transport();
-        return HTTP.request_stream_result_native(method, wire_url, encoded_headers, producer);
+        return HTTPResponse.traced(HTTP.request_stream_result_native(method, wire_url, encoded_headers, producer), url);
     }
 
     // Encodes an immutable snapshot of a URL form and supplies its media type.
@@ -6951,7 +7276,7 @@ share class HTTP {
         mut headers = HTTPHeaders.create();
         mut url_string = url.as_string();
         mut encoded_headers = headers.encode_for_transport();
-        return HTTP.get_stream_native(url_string, encoded_headers);
+        return HTTPResponse.traced(HTTP.get_stream_native(url_string, encoded_headers), url);
     }
 
     // Opens a streaming GET with validated caller headers. This supports
@@ -6959,7 +7284,7 @@ share class HTTP {
     static get_stream_with_headers(url: URL, headers: HTTPHeaders): Result<HTTPResponse, HTTPError> {
         mut url_string = url.as_string();
         mut encoded_headers = headers.encode_for_transport();
-        return HTTP.get_stream_native(url_string, encoded_headers);
+        return HTTPResponse.traced(HTTP.get_stream_native(url_string, encoded_headers), url);
     }
 
     private static get_native(url: String): Result<HTTPResponse, HTTPError> {

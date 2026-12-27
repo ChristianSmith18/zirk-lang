@@ -17517,11 +17517,7 @@ fn main(): Void {
 }
 
 /// Runs a project that holds the given network permissions.
-fn run_network_fixture(
-    name: &str,
-    permissions: &str,
-    source: String,
-) -> (PathBuf, PathBuf) {
+fn run_network_fixture(name: &str, permissions: &str, source: String) -> (PathBuf, PathBuf) {
     let project = workspace(name);
     let home = workspace(&format!("{name}_home"));
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -17683,7 +17679,8 @@ fn main(): Void {{
     );
     for response in [first, second] {
         assert!(
-            response.contains("set-cookie: issued=server-secret; Path=/; HttpOnly; SameSite=Lax\r\n"),
+            response
+                .contains("set-cookie: issued=server-secret; Path=/; HttpOnly; SameSite=Lax\r\n"),
             "{response}"
         );
     }
@@ -17843,10 +17840,11 @@ fn optional_client_auth_server(
             include_bytes!("../../zirk-runtime/testdata/mtls-client-ca.der").to_vec(),
         ))
         .unwrap();
-    let verifier = tokio_rustls::rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
-        .allow_unauthenticated()
-        .build()
-        .unwrap();
+    let verifier =
+        tokio_rustls::rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
     let config = tokio_rustls::rustls::ServerConfig::builder()
         .with_client_cert_verifier(verifier)
         .with_single_cert(
@@ -17876,10 +17874,14 @@ fn optional_client_auth_server(
                 break;
             }
         }
-        let presented = reader.get_ref().conn.peer_certificates().is_some_and(|chain| {
-            chain[0].as_ref()
-                == include_bytes!("../../zirk-runtime/testdata/mtls-client.der").as_slice()
-        });
+        let presented = reader
+            .get_ref()
+            .conn
+            .peer_certificates()
+            .is_some_and(|chain| {
+                chain[0].as_ref()
+                    == include_bytes!("../../zirk-runtime/testdata/mtls-client.der").as_slice()
+            });
         reader.get_mut().write_all(response.as_bytes()).unwrap();
         reader.get_mut().conn.send_close_notify();
         let _ = reader.get_mut().flush();
@@ -17987,9 +17989,402 @@ fn main(): Void {{
         stdout,
         "KeyMismatch\nInvalidPrivateKey\nInvalidCertificate\nInvalidOrigin\nInvalidOrigin\nInvalidOrigin\n200\n"
     );
-    assert!(listed_server.join().unwrap(), "the listed origin saw no identity");
+    assert!(
+        listed_server.join().unwrap(),
+        "the listed origin saw no identity"
+    );
     assert!(
         !unlisted_server.join().unwrap(),
         "the redirect target received the identity"
     );
+}
+
+#[test]
+fn bundled_std_http_websocket_uses_the_client_identity() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(
+            include_bytes!("../../zirk-runtime/testdata/mtls-client-ca.der").to_vec(),
+        ))
+        .unwrap();
+    // This server refuses the handshake without a trusted certificate.
+    let verifier =
+        tokio_rustls::rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+            .build()
+            .unwrap();
+    let config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(
+                include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der").to_vec(),
+            )],
+            PrivateKeyDer::try_from(
+                include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der").to_vec(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (socket, _) = tokio::time::timeout(STARTUP_TIMEOUT, listener.accept())
+                    .await
+                    .expect("no client connected")
+                    .unwrap();
+                let tls = acceptor.accept(socket).await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(tls).await.unwrap();
+                let message = websocket.next().await.unwrap().unwrap();
+                websocket.send(message).await.unwrap();
+                while let Some(Ok(_)) = websocket.next().await {}
+            });
+    });
+    let der_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let root = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/tls-loopback-root.der"
+    ));
+    let certificate = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/mtls-client.der"
+    ));
+    let key = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/mtls-client-key.der"
+    ));
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPClientOptions, HTTPIdentityError, HTTPWebSocket, HTTPWebSocketMessage, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn echo(socket: HTTPWebSocket): Void {{
+    match socket.send(HTTPWebSocketMessage.Text("over mutual TLS")) {{
+        Ok(_) => stdout.println("sent");
+        Error(error) => stdout.println(error.to_string());
+    }};
+    match socket.receive() {{
+        Ok(message) => match message {{
+            HTTPWebSocketMessage.Text(value) => stdout.println(value);
+            _ => stdout.println("unexpected message");
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+    _ = socket.close();
+}}
+
+fn open(client: HTTPClient, url: URL): Void {{
+    mut protocols: List<String> = List();
+    match HTTPWebSocket.connect_with_client(client, url, "", protocols) {{
+        Ok(socket) => echo(socket);
+        Error(error) => stdout.println(error.to_string());
+    }};
+    _ = client.close();
+}}
+
+fn run(options: HTTPClientOptions, url: URL): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    mut chain: Array<Array<Byte>> = [[{certificate}]];
+    mut key: Array<Byte> = [{key}];
+    mut origins: List<String> = List();
+    origins.add("https://{address}");
+    match HTTPClient.create_with_identity(chain, key, origins, options, roots) {{
+        Ok(client) => open(client, url);
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn main(): Void {{
+    match HTTPClientOptions.create() {{
+        Ok(options) => match URL.parse("https://{address}/socket") {{
+            Ok(url) => run(options, url);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_websocket_client_identity",
+        &format!("connect: {{ origins: [\"https://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let output = run_command(&fixture).output().expect("websocket program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout, "sent\nover mutual TLS\n");
+    server.join().unwrap();
+}
+
+/// Answers one request per connection with what `reply` chooses for the path
+/// and the number of earlier requests for it. Returns each path with the time
+/// it arrived, once `requests` of them were served.
+fn scripted_http_server(
+    requests: usize,
+    reply: impl Fn(&str, usize) -> (u16, &'static str) + Send + 'static,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Vec<(String, std::time::Instant)>>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen: Vec<(String, std::time::Instant)> = Vec::new();
+        for _ in 0..requests {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let target = first.split(' ').nth(1).unwrap().to_owned();
+            let earlier = seen.iter().filter(|(path, _)| *path == target).count();
+            seen.push((target.clone(), std::time::Instant::now()));
+            let (status, fields) = reply(&target, earlier);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status} Status\r\n{fields}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+        seen
+    });
+    (address, server)
+}
+
+#[test]
+fn bundled_std_http_responses_report_their_final_url_and_redacted_hops() {
+    let (address, server) = scripted_http_server(4, |path, _| match path {
+        "/start" => (302, "Location: /middle?token=secret#fragment\r\n"),
+        "/middle?token=secret" => (307, "Location: /end?key=hidden\r\n"),
+        _ => (200, ""),
+    });
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPResponse, HTTPError, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn show(received: Result<HTTPResponse, HTTPError>): Void {{
+    match received {{
+        Ok(response) => {{
+            stdout.println(response.status_code());
+            mut last: URL? = response.final_url();
+            match URL.parse("http://unused.test/") {{
+                Ok(unused) => {{
+                    mut shown: URL = last ?? unused;
+                    mut text: String = shown.as_string();
+                    stdout.println(text);
+                }}
+                Error(error) => stdout.println(error.to_string());
+            }};
+            for hop in response.redirects() {{
+                stdout.println(hop.to_string());
+                mut status: Int32 = hop.status();
+                mut method: String = hop.method();
+                stdout.println("{{method}} {{status}}");
+            }}
+            stdout.println(response.trace_json());
+        }}
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn run(client: HTTPClient, url: URL): Void {{
+    show(client.get_following(url, 5));
+    show(client.get_following(url, 0));
+    _ = client.close();
+    mut built: HTTPResponse = HTTPResponse.from_text(200, "local");
+    stdout.println(built.trace_json());
+}}
+
+fn main(): Void {{
+    match URL.parse("http://{address}/start") {{
+        Ok(url) => match HTTPClient.create(1) {{
+            Ok(client) => run(client, url);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_response_final_url",
+        &format!("connect: {{ origins: [\"http://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let output = run_command(&fixture).output().expect("redirect program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let base = format!("http://{address}");
+    assert_eq!(
+        stdout,
+        format!(
+            "200\n{base}/end?key=hidden\n\
+             GET 302 {base}/middle?redacted\nGET 302\n\
+             GET 307 {base}/end?redacted\nGET 307\n\
+             {{\"url\":\"{base}/end?redacted\",\"redirects\":[\
+             {{\"method\":\"GET\",\"status\":302,\"destination\":\"{base}/middle?redacted\"}},\
+             {{\"method\":\"GET\",\"status\":307,\"destination\":\"{base}/end?redacted\"}}]}}\n\
+             RedirectLimit\n\
+             {{\"url\":\"\",\"redirects\":[]}}\n"
+        )
+    );
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[test]
+fn bundled_std_http_client_retries_only_under_a_policy() {
+    let (address, server) = scripted_http_server(6, |path, earlier| match path {
+        "/flaky" if earlier == 0 => (503, "Retry-After: 1\r\n"),
+        "/flaky" => (200, ""),
+        "/slow" => (503, "Retry-After: 30\r\n"),
+        _ => (503, ""),
+    });
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPError, HTTPHeaders, HTTPMethod, HTTPResponse, HTTPRetryPolicy, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn report(received: Result<HTTPResponse, HTTPError>): Void {{
+    match received {{
+        Ok(response) => stdout.println(response.status_code());
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn send(client: HTTPClient, method: HTTPMethod, path: String, policy: HTTPRetryPolicy): Void {{
+    mut body: Array<Byte> = Array(0);
+    match URL.parse("http://{address}{{path}}") {{
+        Ok(url) => report(client.request_with_retry_policy(method, url, body, HTTPHeaders.create(), policy));
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn plain(client: HTTPClient): Void {{
+    mut body: Array<Byte> = Array(0);
+    match URL.parse("http://{address}/busy") {{
+        Ok(url) => report(client.request(HTTPMethod.Get, url, body, HTTPHeaders.create()));
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn invalid(attempts: Int32, initial: UInt64, maximum: UInt64, status: Int32): Void {{
+    mut statuses: List<Int32> = List();
+    statuses.add(status);
+    match HTTPRetryPolicy.create(statuses, attempts, initial, maximum) {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn cancel_later(job: Job<Void>): Boolean {{
+    Timer.sleep(500ms);
+    job.cancel();
+    return true;
+}}
+
+// The job owns its client, so nothing crosses the task boundary.
+fn wait_long(): Void {{
+    mut statuses: List<Int32> = List();
+    statuses.add(503);
+    match HTTPRetryPolicy.create(statuses, 2, 10, 60000) {{
+        Ok(patient) => match HTTPClient.create(1) {{
+            Ok(own) => send(own, HTTPMethod.Get, "/slow", patient);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn run(client: HTTPClient, policy: HTTPRetryPolicy): Void {{
+    send(client, HTTPMethod.Post, "/flaky", policy);
+    send(client, HTTPMethod.Get, "/flaky", policy);
+    plain(client);
+    send(client, HTTPMethod.Get, "/busy", policy);
+    concurrent {{
+        inmut job = spawn {{
+            wait_long();
+        }};
+        inmut cancelled: Boolean = cancel_later(job);
+        _ = job;
+    }}
+    stdout.println("cancelled");
+}}
+
+fn main(): Void {{
+    invalid(0, 100, 200, 503);
+    invalid(11, 100, 200, 503);
+    invalid(2, 0, 200, 503);
+    invalid(2, 300, 200, 503);
+    invalid(2, 100, 60001, 503);
+    invalid(2, 100, 200, 200);
+    mut statuses: List<Int32> = List();
+    statuses.add(503);
+    match HTTPRetryPolicy.create(statuses, 2, 10, 2000) {{
+        Ok(policy) => match HTTPClient.create(1) {{
+            Ok(client) => run(client, policy);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_client_retry_policy",
+        &format!("connect: {{ origins: [\"http://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let started = std::time::Instant::now();
+    let output = run_command(&fixture).output().expect("retry program");
+    let elapsed = started.elapsed();
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        "InvalidArgument\nInvalidArgument\nInvalidArgument\nInvalidArgument\nInvalidArgument\nInvalidArgument\n\
+         UnsupportedMethod\n200\n503\n503\ncancelled\n"
+    );
+    let seen = server.join().unwrap();
+    let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["/flaky", "/flaky", "/busy", "/busy", "/busy", "/slow"]
+    );
+    assert!(
+        seen[1].1 - seen[0].1 >= std::time::Duration::from_secs(1),
+        "Retry-After was not honored"
+    );
+    // The cancelled wait was 30 seconds; compiling takes far less.
+    assert!(elapsed < std::time::Duration::from_secs(28), "{elapsed:?}");
 }

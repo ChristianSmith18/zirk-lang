@@ -56,7 +56,16 @@ fn use_jar(jar: CookieJar, site: URL): Void {
     };
     mut far: Int64 = 4000000000;
     match Instant.from_unix_seconds(far) {
-        Ok(expiry) => match Cookie.create("keep", "persistent-secret", domain: ".Example.com", path: "/", expires_at: expiry, secure: true, http_only: true, same_site: HTTPSameSite.Strict) {
+        Ok(expiry) => match Cookie.create(
+            "keep",
+            "persistent-secret",
+            domain: ".Example.com",
+            path: "/",
+            expires_at: expiry,
+            secure: true,
+            http_only: true,
+            same_site: HTTPSameSite.Strict,
+        ) {
             Ok(cookie) => add(jar, site, cookie);
             Error(error) => show_error(error);
         };

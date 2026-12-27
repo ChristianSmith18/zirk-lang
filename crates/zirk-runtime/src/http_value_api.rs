@@ -53,6 +53,7 @@ const IDENTITY_CANCELLED: i32 = 7;
 const IDENTITY_TRANSPORT: i32 = 8;
 
 // `HTTPError` discriminants.
+const HTTP_INVALID_URL: i32 = 0;
 const HTTP_PERMISSION_DENIED: i32 = 1;
 const HTTP_TRANSPORT: i32 = 2;
 const HTTP_CANCELLED: i32 = 7;
@@ -72,7 +73,9 @@ fn jar(handle: u64) -> Result<SharedCookieJar, i32> {
 
 fn with_jar<T>(handle: u64, use_jar: impl FnOnce(&mut CookieJar) -> T) -> Result<T, i32> {
     let jar = jar(handle)?;
-    let mut jar = jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    let mut jar = jar
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     Ok(use_jar(&mut jar))
 }
 
@@ -93,7 +96,17 @@ fn cookie_error(error: CookieError) -> i32 {
 /// HTTP-only, same-site. An empty domain, path, or expiry is absent.
 fn cookie_fields(text: &str) -> Result<CookieFields<'_>, i32> {
     let fields: Vec<&str> = text.split(FIELD).collect();
-    let [name, value, domain, path, expires, secure, http_only, same_site] = fields[..] else {
+    let [
+        name,
+        value,
+        domain,
+        path,
+        expires,
+        secure,
+        http_only,
+        same_site,
+    ] = fields[..]
+    else {
         return Err(INVALID_NAME_OR_VALUE);
     };
     Ok(CookieFields {
@@ -243,15 +256,13 @@ fn set_identity(handle: u64, origins: &str, data: &[u8]) -> Result<String, i32> 
             ClientIdentityError::TooLarge => IDENTITY_TOO_LARGE,
         },
     )?;
-    crate::http_api::with_client_pool(handle, |pool| {
-        pool.set_client_identity(origins, resolver)
-    })
-    .map_err(|error| match error {
-        1 => IDENTITY_PERMISSION_DENIED,
-        7 => IDENTITY_CANCELLED,
-        _ => IDENTITY_CLIENT_CLOSED,
-    })?
-    .map_err(|_| IDENTITY_TRANSPORT)?;
+    crate::http_api::with_client_pool(handle, |pool| pool.set_client_identity(origins, resolver))
+        .map_err(|error| match error {
+            1 => IDENTITY_PERMISSION_DENIED,
+            7 => IDENTITY_CANCELLED,
+            _ => IDENTITY_CLIENT_CLOSED,
+        })?
+        .map_err(|_| IDENTITY_TRANSPORT)?;
     Ok(String::new())
 }
 
@@ -270,9 +281,26 @@ fn attach_jar(client: u64, jar_handle: &str) -> Result<String, i32> {
     Ok(String::new())
 }
 
+fn open_websocket(client: u64, text: &str) -> Result<String, i32> {
+    let mut fields = text.split('\x1e');
+    let (Some(url), Some(origin), Some(protocols), None) =
+        (fields.next(), fields.next(), fields.next(), fields.next())
+    else {
+        return Err(HTTP_INVALID_URL);
+    };
+    let protocols: Vec<String> = if protocols.is_empty() {
+        Vec::new()
+    } else {
+        protocols.split('\n').map(str::to_owned).collect()
+    };
+    crate::http_api::connect_client_websocket(client, url, origin, &protocols)
+        .map(|handle| handle.to_string())
+}
+
 /// Runs one jar or client operation. Operations 1–9 use jars and report
-/// `HTTPCookieError`; 20 attaches a jar and reports `HTTPError`; 21 sets a
-/// client identity and reports `HTTPIdentityError`.
+/// `HTTPCookieError`; 20 attaches a jar and 22 opens a WebSocket, reporting
+/// `HTTPError`; 23 reads a `Retry-After` value; 21 sets a client identity and
+/// reports `HTTPIdentityError`.
 ///
 /// # Safety
 /// `text` must be a live Zirk `String`, `data` a live `Array<Byte>`, and `out`
@@ -303,6 +331,14 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                     .ok_or(IDENTITY_TOO_LARGE)?;
                 set_identity(handle, &text, &data)
             }
+            22 => open_websocket(handle, &text),
+            // Empty when the field is absent or unreadable.
+            23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
+                &text,
+                std::time::SystemTime::now(),
+            )
+            .map(|delay| delay.as_millis().to_string())
+            .unwrap_or_default()),
             _ => cookie_operation(op, handle, &text),
         }
     })();

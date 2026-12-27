@@ -63,9 +63,9 @@ mod filesystem;
 #[cfg(feature = "http3")]
 mod http3_transport;
 pub mod http_api;
-pub mod http_runtime;
 #[cfg(test)]
 mod http_identity_tests;
+pub mod http_runtime;
 mod http_value_api;
 pub mod local_transport;
 mod priority_queue;
