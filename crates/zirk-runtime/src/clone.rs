@@ -41,41 +41,14 @@
 //! # Collector safety (design D3, `zirk-object-memory`'s own "Deep-clone
 //! traversal state is collector-safe for its whole duration" requirement)
 //!
-//! Every destination object is pushed onto [`CLONE_ROOTS`] — a thread-local,
-//! flat extra-root list [`crate::collector::mark`] walks in addition to the
-//! ordinary shadow stack — the instant it is allocated and given a valid
-//! descriptor, before any of its own fields (which may themselves trigger
-//! further allocations, and therefore a collection) are populated. A
-//! collection triggered by any of this call's own later allocations
-//! therefore always finds every object this call has produced so far
-//! already reachable, exactly like an ordinary root.
+//! The destination of the source object is held in a shadow-stack frame of the
+//! calling thread or task for the whole call, so whichever thread collects
+//! finds it. Every later destination is stored into a field reachable from it
+//! before the next allocation, and a field not yet rewritten still refers to
+//! the source graph, which the caller roots.
 
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::ffi::c_void;
-
-thread_local! {
-    /// Every destination address a still-in-progress `clone()` call (at any
-    /// nesting depth currently active — see this module's own doc comment)
-    /// has produced so far. Flat rather than one list per call: each call
-    /// only ever appends while it runs, and truncates back to the length it
-    /// observed on entry when it finishes ([`zirk_rt_clone`]), which
-    /// correctly unwinds nesting (a manual `clone()` body calling
-    /// `.clone()` again on an unrelated value, re-entering this same entry
-    /// point) without needing to track which entries belong to which call.
-    static CLONE_ROOTS: RefCell<Vec<*mut c_void>> = const { RefCell::new(Vec::new()) };
-}
-
-/// [`crate::collector::mark`]'s own extra-root pass (design D3): every
-/// address currently in [`CLONE_ROOTS`], marked exactly like an ordinary
-/// shadow-stack root.
-pub(crate) fn mark_clone_roots(mut mark_object: impl FnMut(*mut c_void)) {
-    CLONE_ROOTS.with(|roots| {
-        for &addr in roots.borrow().iter() {
-            mark_object(addr);
-        }
-    });
-}
 
 /// The deep-clone-graph traversal (roadmap Phase 4e, `fase-4e-clone`,
 /// design D2): allocates a fresh, independent copy of the whole reference
@@ -97,50 +70,40 @@ pub(crate) fn mark_clone_roots(mut mark_object: impl FnMut(*mut c_void)) {
 /// object the traversal goes on to reach, not only `source` itself).
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
+    if source.is_null() {
+        return std::ptr::null_mut();
+    }
     let mut memo: HashMap<usize, *mut c_void> = HashMap::new();
-    let roots_start = CLONE_ROOTS.with(|roots| roots.borrow().len());
-    let result = if source.is_null() {
-        std::ptr::null_mut()
-    } else {
-        let result = unsafe { shallow_clone(source, &mut memo) };
-        let mut pending = vec![(source, result)];
-        while let Some((source_object, destination)) = pending.pop() {
-            let descriptor = unsafe { crate::collector::object_descriptor(source_object) };
-            let offsets =
-                unsafe { crate::collector::gc_field_offsets(descriptor as *const c_void) };
-            for &offset in offsets {
-                let destination_field = (destination as usize + offset) as *mut *mut c_void;
-                let child_source = unsafe { *destination_field };
-                if child_source.is_null() {
-                    continue;
+    let mut result = unsafe { shallow_clone(source, &mut memo) };
+    let mut roots = [(&raw mut result).cast::<c_void>()];
+    unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+
+    let mut pending = vec![(source, result)];
+    while let Some((source_object, destination)) = pending.pop() {
+        let descriptor = unsafe { crate::collector::object_descriptor(source_object) };
+        let offsets = unsafe { crate::collector::gc_field_offsets(descriptor as *const c_void) };
+        for &offset in offsets {
+            let destination_field = (destination as usize + offset) as *mut *mut c_void;
+            let child_source = unsafe { *destination_field };
+            if child_source.is_null() {
+                continue;
+            }
+            if let Some(&known) = memo.get(&(child_source as usize)) {
+                unsafe { *destination_field = known };
+                continue;
+            }
+            let child_destination = unsafe { shallow_clone(child_source, &mut memo) };
+            unsafe { *destination_field = child_destination };
+            if child_destination != child_source {
+                if pending.try_reserve(1).is_err() {
+                    crate::failure::zirk_rt_allocation_failed();
                 }
-                if let Some(&known) = memo.get(&(child_source as usize)) {
-                    unsafe { *destination_field = known };
-                    continue;
-                }
-                let child_destination = unsafe { shallow_clone(child_source, &mut memo) };
-                unsafe { *destination_field = child_destination };
-                if child_destination != child_source {
-                    if pending.try_reserve(1).is_err() {
-                        crate::failure::zirk_rt_allocation_failed();
-                    }
-                    pending.push((child_source, child_destination));
-                }
+                pending.push((child_source, child_destination));
             }
         }
-        result
-    };
+    }
 
-    // This call (and every nested one it made — see this module's own doc
-    // comment) is finished: the result is either about to be handed back to
-    // generated code, which spills it to an ordinary shadow-stack root
-    // itself (`fase-4e-colector-mark-sweep` design D4's unconditional
-    // synthetic-slot spill), or is being consumed by an *enclosing* still-
-    // active clone call, which already re-pushed it as one of its own
-    // sources' mappings before recursing further. Either way this call's
-    // own entries stop being needed the instant it returns.
-    CLONE_ROOTS.with(|roots| roots.borrow_mut().truncate(roots_start));
-
+    crate::collector::zirk_rt_pop_frame();
     result
 }
 
@@ -182,9 +145,8 @@ unsafe fn shallow_clone(
     // wider than that constant is equivalent here.
     let dest = unsafe { crate::memory::zirk_rt_alloc(size, std::mem::size_of::<usize>()) };
 
-    // The descriptor must be valid before `dest` is pushed onto
-    // `CLONE_ROOTS` below (design D3): `crate::collector::mark_object` reads
-    // it unconditionally the moment it visits a root.
+    // The descriptor must be valid before the next allocation:
+    // `crate::collector::mark_object` reads it for every object it reaches.
     unsafe { *(dest as *mut *mut c_void) = descriptor };
 
     if size > FIELD_REGION_START {
@@ -197,16 +159,9 @@ unsafe fn shallow_clone(
         }
     }
 
-    // Recorded before recursing into any field (design D2's own ordering
-    // requirement — see this module's own doc comment on cycle safety), and
-    // pushed as a collector root in the same breath (design D3): from this
-    // point on, a collection triggered by any allocation this call still
-    // has left to make finds `dest` reachable, fields byte-identical to
-    // `source`'s own (its reference fields still point at `source`'s own
-    // children until the loop below rewrites them — safe either way, since
-    // those are themselves live, already-reachable objects).
+    // Recorded before recursing into any field, which is what makes a cycle
+    // terminate.
     memo.insert(source as usize, dest);
-    CLONE_ROOTS.with(|roots| roots.borrow_mut().push(dest));
     dest
 }
 

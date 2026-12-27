@@ -408,14 +408,20 @@ pub unsafe extern "C" fn zirk_rt_chan_drain(
         }
     }
     // The caller has not stored the list yet, and both waiting for a value and
-    // growing the list can collect. The guard also covers a cancelled wait.
+    // growing the list can collect. A sender hands its value to a waiting drain
+    // by writing it into `slot`, so the references there are roots as well. The
+    // guard also covers a cancelled wait.
     let mut rooted_list = list;
-    let mut roots = [(&raw mut rooted_list).cast::<c_void>()];
-    unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+    let mut slot = vec![0_u64; elem_size.div_ceil(size_of::<u64>())];
+    let slot = slot.as_mut_ptr().cast::<u8>();
+    let mut roots = vec![(&raw mut rooted_list).cast::<c_void>()];
+    for &offset in unsafe { &(*body(channel)).reference_offsets } {
+        roots.push(unsafe { slot.add(offset) }.cast::<c_void>());
+    }
+    unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr().cast(), roots.len() as i64) };
     let _frame = PopFrame;
-    let mut slot = vec![0_u8; elem_size];
     loop {
-        let status = unsafe { zirk_rt_chan_recv(channel, slot.as_mut_ptr()) };
+        let status = unsafe { zirk_rt_chan_recv(channel, slot) };
         match status {
             CHAN_CLOSED => break,
             CHAN_CANCELLED => return,
@@ -423,7 +429,7 @@ pub unsafe extern "C" fn zirk_rt_chan_drain(
             other => panic!("channel drain received unexpected status {other}"),
         }
         unsafe {
-            crate::list::zirk_rt_list_add(list, slot.as_ptr().cast(), elem_size, elem_align, false);
+            crate::list::zirk_rt_list_add(list, slot.cast(), elem_size, elem_align, false);
         }
     }
 }
