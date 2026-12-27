@@ -49,6 +49,21 @@ echo
 
 # --- Verification ------------------------------------------------------------
 
+blue "== dependency advisories and licenses =="
+if ! command -v cargo-deny >/dev/null 2>&1; then
+    red "cargo-deny is not installed"
+    echo "  cargo install --locked --version 0.20.2 cargo-deny"
+    exit 1
+fi
+cargo deny check advisories licenses
+green "  ok"
+echo
+
+blue "== VS Code extension tests =="
+(cd editors/vscode && node --test)
+green "  ok"
+echo
+
 blue "== formatting =="
 cargo fmt --all --check
 green "  ok"
