@@ -24871,7 +24871,8 @@ impl<'a> FunctionLowering<'a> {
         let arg = self.lower_expr(&call.args[0].value);
         let arg_ty = self.type_of_operand(arg);
         let (callee, params) = if matches!(arg_ty, IrType::Int(_)) {
-            ("zirk_regex_match_group_pos", vec![receiver, arg])
+            let index = self.emit(InstKind::IntCast(arg), IrType::Int(IntWidth::I64), span);
+            ("zirk_regex_match_group_pos", vec![receiver, index])
         } else {
             ("zirk_regex_match_group_name", vec![receiver, arg])
         };

@@ -5892,7 +5892,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let mut context_value = self
                     .builder
                     .build_insert_value(
-                        context_ty.get_undef(),
+                        context_ty.const_zero(),
                         callable,
                         0,
                         "mutex.context.callable",
@@ -6692,15 +6692,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 &self.module.values,
                 &self.module.enums,
             )
-            .map(|ty| match ty {
-                BasicTypeEnum::IntType(t) => t.get_undef().into(),
-                BasicTypeEnum::FloatType(t) => t.get_undef().into(),
-                BasicTypeEnum::PointerType(t) => t.get_undef().into(),
-                BasicTypeEnum::StructType(t) => t.get_undef().into(),
-                BasicTypeEnum::ArrayType(t) => t.get_undef().into(),
-                BasicTypeEnum::VectorType(t) => t.get_undef().into(),
-                BasicTypeEnum::ScalableVectorType(t) => t.get_undef().into(),
-            }),
+            // Zero rather than `undef`: the optimizer treats a branch on an
+            // undefined value as unreachable.
+            .map(|ty| ty.const_zero()),
 
             ir::InstKind::CheckedCast {
                 object,
@@ -7445,7 +7439,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "dynamic_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "dynamic_present")
                     .expect("the nullable Dynamic object stores its presence flag");
                 Some(
                     self.builder
@@ -7659,7 +7653,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -7706,7 +7700,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_pretty_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_pretty_present")
                     .expect("the JSON pretty result stores its presence flag");
                 Some(
                     self.builder
@@ -7753,7 +7747,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -7815,7 +7809,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("limited JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -7872,7 +7866,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -8003,7 +7997,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_reader_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_reader_present")
                     .expect("the streamed JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -8150,7 +8144,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json5_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json5_present")
                     .expect("the JSON5 result stores its presence flag");
                 Some(
                     self.builder
@@ -8217,7 +8211,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the limited JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -8276,7 +8270,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_pointer_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_pointer_present")
                     .expect("the JSON Pointer result stores its presence flag");
                 Some(
                     self.builder
@@ -8349,7 +8343,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "jsonpath_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "jsonpath_present")
                     .expect("the JSONPath result stores its presence flag");
                 Some(
                     self.builder
@@ -8429,7 +8423,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let with_flag = self
                     .builder
                     .build_insert_value(
-                        nullable.get_undef(),
+                        nullable.const_zero(),
                         present,
                         0,
                         "json_schema_validate_present",
@@ -8555,7 +8549,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(ty.get_undef(), present, 0, "dynamic_present")
+                    .build_insert_value(ty.const_zero(), present, 0, "dynamic_present")
                     .expect("the nullable presence flag is inserted");
                 Some(
                     self.builder
@@ -9103,7 +9097,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(ty.get_undef(), present, 0, "present")
+                    .build_insert_value(ty.const_zero(), present, 0, "present")
                     .expect("present flag");
                 Some(
                     self.builder
@@ -13525,7 +13519,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let with_flag = self
                     .builder
                     .build_insert_value(
-                        ty.get_undef(),
+                        ty.const_zero(),
                         self.context.bool_type().const_int(1, false),
                         0,
                         "present",
@@ -13583,7 +13577,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let mut value = self
                     .builder
                     .build_insert_value(
-                        ty.get_undef(),
+                        ty.const_zero(),
                         target.as_global_value().as_pointer_value(),
                         0,
                         "fn",
@@ -13796,7 +13790,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // D2) — a plain struct build, no allocation.
             ir::InstKind::NativeSliceValue { pointer, length } => {
                 let struct_type = native_slice_struct(self.context);
-                let mut built = struct_type.get_undef();
+                let mut built = struct_type.const_zero();
                 built = self
                     .builder
                     .build_insert_value(
@@ -15253,7 +15247,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(ty.get_undef(), present, 0, "present")
+                    .build_insert_value(ty.const_zero(), present, 0, "present")
                     .expect("present flag");
                 Some(
                     self.builder
@@ -15327,7 +15321,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let mut cloned = self
                         .builder
                         .build_insert_value(
-                            struct_type.get_undef(),
+                            struct_type.const_zero(),
                             fn_ptr,
                             CALLABLE_FUNCTION_FIELD,
                             "fn",
@@ -15520,7 +15514,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let mut value = self
                     .builder
                     .build_insert_value(
-                        struct_type.get_undef(),
+                        struct_type.const_zero(),
                         fn_ptr,
                         CALLABLE_FUNCTION_FIELD,
                         "fn",
@@ -16722,7 +16716,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value = self
                     .builder
                     .build_insert_value(
-                        nullable_type.get_undef(),
+                        nullable_type.const_zero(),
                         present,
                         0,
                         "fs.nullable.presence",
@@ -17884,7 +17878,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("compare optional ALPN pointer");
         let nullable = self
             .builder
-            .build_insert_value(nullable_type.get_undef(), present, 0, "tls.alpn.presence")
+            .build_insert_value(nullable_type.const_zero(), present, 0, "tls.alpn.presence")
             .expect("insert nullable ALPN presence")
             .into_struct_value();
         let nullable = self

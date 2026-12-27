@@ -474,46 +474,66 @@ fn dynamic_object_properties_read_write_and_raise_catchable_missing_errors() {
 /// Every valid program compiles, runs with its declared status, and prints its `.out` file.
 #[test]
 fn the_valid_corpus_compiles_and_produces_the_expected_output() {
-    let dir = corpus("valid");
-    let mut checked = 0;
+    check_valid_corpus(&[], "valid", 1);
+}
 
-    for entry in std::fs::read_dir(&dir).expect("read the corpus") {
-        let path = entry.expect("corpus entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("zrk") {
-            continue;
-        }
+/// The optimized build of every valid program must match the same status and
+/// output as the default build above.
+#[test]
+fn the_valid_corpus_matches_in_release_builds() {
+    check_valid_corpus(&["--release"], "release", 4);
+}
 
-        let name = path
-            .file_stem()
-            .expect("stem")
-            .to_string_lossy()
-            .into_owned();
-        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
-            panic!("`{name}.out` is missing: every valid program declares its expected output")
-        });
-        let expected_status = std::fs::read_to_string(path.with_extension("exit"))
-            .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
-            .unwrap_or(0);
-
-        let output = zirk("run", &path, &format!("valid_{name}"), &[]);
-
-        assert_eq!(
-            output.status, expected_status,
-            "`{name}` exited with an unexpected status.\nstdout:\n{}\nstderr:\n{}",
-            output.stdout, output.stderr
-        );
-        assert_eq!(
-            normalize(&output.stdout),
-            normalize(&expected),
-            "`{name}` printed something different than expected"
-        );
-
-        checked += 1;
-    }
-
+fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
+    let programs = std::fs::read_dir(corpus("valid"))
+        .expect("read the corpus")
+        .map(|entry| entry.expect("corpus entry").path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("zrk"))
+        .collect::<Vec<_>>();
     assert!(
-        checked >= 10,
-        "the corpus shrank unexpectedly: {checked} programs"
+        programs.len() >= 10,
+        "the corpus shrank unexpectedly: {} programs",
+        programs.len()
+    );
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(path) =
+                    programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    check_valid_program(path, extra, prefix);
+                }
+            });
+        }
+    });
+}
+
+fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
+    let name = path
+        .file_stem()
+        .expect("stem")
+        .to_string_lossy()
+        .into_owned();
+    let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
+        panic!("`{name}.out` is missing: every valid program declares its expected output")
+    });
+    let expected_status = std::fs::read_to_string(path.with_extension("exit"))
+        .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
+        .unwrap_or(0);
+
+    let output = zirk("run", path, &format!("{prefix}_{name}"), extra);
+
+    assert_eq!(
+        output.status, expected_status,
+        "`{name}` {extra:?} exited with an unexpected status.\nstdout:\n{}\nstderr:\n{}",
+        output.stdout, output.stderr
+    );
+    assert_eq!(
+        normalize(&output.stdout),
+        normalize(&expected),
+        "`{name}` {extra:?} printed something different than expected"
     );
 }
 
