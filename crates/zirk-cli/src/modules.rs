@@ -248,6 +248,7 @@ fn load_standalone(
     };
 
     loader.load(&entry, None, &loader.local_root.clone())?;
+    loader.load_collection_pipeline()?;
 
     Some(Crate {
         sources: loader.sources,
@@ -328,6 +329,7 @@ fn load_with_project(
         sink,
     };
     loader.load(entry, None, &loader.local_root.clone())?;
+    loader.load_collection_pipeline()?;
     #[cfg(feature = "backend")]
     if !manifest.generators.is_empty() {
         let generated_sources = match crate::generator::generated_zirk_sources(root, manifest, lock)
@@ -443,6 +445,8 @@ fn standard_package_roots() -> HashMap<String, PathBuf> {
         "fs",
         "collections",
         "time",
+        "terminal",
+        "testing",
     ]
     .into_iter()
     .map(|package| {
@@ -495,6 +499,10 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "http/http.zrk" => Some(include_str!("../../../stdlib/std/http/http.zrk")),
         "json/package.zrk" => Some(include_str!("../../../stdlib/std/json/package.zrk")),
         "json/json.zrk" => Some(include_str!("../../../stdlib/std/json/json.zrk")),
+        "json/stream.zrk" => Some(include_str!("../../../stdlib/std/json/stream.zrk")),
+        "json/stream_package.zrk" => {
+            Some(include_str!("../../../stdlib/std/json/stream_package.zrk"))
+        }
         "net/package.zrk" => Some(include_str!("../../../stdlib/std/net/package.zrk")),
         "net/tcp.zrk" => Some(include_str!("../../../stdlib/std/net/tcp.zrk")),
         "net/dns.zrk" => Some(include_str!("../../../stdlib/std/net/dns.zrk")),
@@ -507,10 +515,16 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "path/path.zrk" => Some(include_str!("../../../stdlib/std/path/path.zrk")),
         "fs/package.zrk" => Some(include_str!("../../../stdlib/std/fs/package.zrk")),
         "fs/fs.zrk" => Some(include_str!("../../../stdlib/std/fs/fs.zrk")),
+        "terminal/package.zrk" => Some(include_str!("../../../stdlib/std/terminal/package.zrk")),
+        "terminal/terminal.zrk" => Some(include_str!("../../../stdlib/std/terminal/terminal.zrk")),
         "collections/package.zrk" => {
             Some(include_str!("../../../stdlib/std/collections/package.zrk"))
         }
+        "collections/pipeline.zrk" => {
+            Some(include_str!("../../../stdlib/std/collections/pipeline.zrk"))
+        }
         "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
+        "testing/package.zrk" => Some(include_str!("../../../stdlib/std/testing/package.zrk")),
         _ => None,
     }
 }
@@ -652,7 +666,7 @@ impl Loader<'_> {
             .with_extension("")
             .display()
             .to_string()
-            .replace('/', ".");
+            .replace(['/', '\\'], ".");
         let mut source = SourceFile::new(path.display().to_string(), text);
         source.set_identity(zirk_diagnostics::SourceIdentity {
             package: package.clone(),
@@ -733,6 +747,13 @@ impl Loader<'_> {
                         if let Some(root) = self.package_roots.get(&package).cloned() {
                             let package_root = root.parent().unwrap_or_else(|| Path::new("."));
                             self.load(&root, Some((file, *span)), package_root);
+                            if path == "std.json::stream" {
+                                self.load(
+                                    &package_root.join("stream_package.zrk"),
+                                    Some((file, *span)),
+                                    package_root,
+                                );
+                            }
                         }
                         continue;
                     }
@@ -784,6 +805,23 @@ impl Loader<'_> {
         self.units.push(Unit { program });
 
         Some(())
+    }
+
+    /// Adds the bundled collection pipeline when a loaded file may use it, so
+    /// other programs pay nothing for it.
+    fn load_collection_pipeline(&mut self) -> Option<()> {
+        if !self
+            .sources
+            .files()
+            .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()))
+        {
+            return Some(());
+        }
+        let Some(package) = self.package_roots.get("std.collections").cloned() else {
+            return Some(());
+        };
+        let root = package.parent()?.to_path_buf();
+        self.load(&root.join("pipeline.zrk"), None, &root)
     }
 
     /// Returns the normalized source path and canonical identity key only when
@@ -939,7 +977,7 @@ mod tests {
             .expect("bundled std.fs source");
         assert!(path_source.contains("share class Path"));
         assert!(fs_source.contains("share class File implements Resource<FileResourceError>"));
-        assert_eq!(standard_package_roots().len(), 9);
+        assert_eq!(standard_package_roots().len(), 11);
         assert!(zirk_sema::stdlib::standard_module("std.collections").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.path::path").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.fs::fs").is_some());
@@ -1552,7 +1590,7 @@ mod tests {
             frontend
                 .sources
                 .files()
-                .any(|(_, file)| file.name().ends_with("src/settings.zrk"))
+                .any(|(_, file)| Path::new(file.name()).ends_with("src/settings.zrk"))
         );
         assert!(!frontend.program.functions.iter().any(|function| {
             function.name.name.starts_with("$zirk.module.")

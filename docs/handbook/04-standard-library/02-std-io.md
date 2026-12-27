@@ -125,10 +125,46 @@ bounded injected input and records ordered output events labelled `stdout` or
 reachable stdin operation before execution; it never prompts, touches the DOM,
 storage, or network to emulate input.
 
-This delivery is synchronous. Async stream APIs, terminal styling, cursor
-control, prompts, raw mode, and progress regions are deferred to later
-standard-library work.
+Terminal styling, cursor control, raw input, and progress displays are in
+[`std.terminal`](02a-std-terminal.md). `std.io` never writes control sequences.
+
+## Suspending operations
+
+Each operation has a form that suspends only the calling task, with the same
+outcomes and bounds:
+
+| Operation | Result |
+| --- | --- |
+| `stdin.read_line_async()` | `String?` |
+| `stdin.read_line_result_async()` | `ReadResult<String>` |
+| `stdin.read_char_async()` | `ReadResult<Char>` |
+| `stdin.read_bytes_async(max)` | `ReadResult<Array<Byte>>` |
+| `stdin.read_exact_async(count)` | `Result<Array<Byte>, IoError>` |
+| `stdout.write_async(text)`, `stderr.write_async(text)` | `Result<Void, IoError>` |
+| `print_async(...args)`, `println_async(...args)` | `Void` |
+| `flush_async()` | `Result<Void, IoError>` |
+
+Synchronous and suspending reads share one buffer and are answered in the order
+they were requested. A cancelled read takes nothing: input that arrives later
+goes to the next read, including the first part of a line. A synchronous read
+made while suspending reads wait is answered after them.
+
+Output to one stream keeps its order: a synchronous write waits for the
+suspending writes queued before it. Cancelling a task that waits for a write
+ends the wait; the text is still written, in order. `write_async` writes the
+text as it is, without a line ending.
+
+```zirk
+concurrent {
+    inmut reader: Job<String?> = spawn stdin.read_line_async();
+    stdout.println_async("waiting for input");
+    stdout.println(reader.wait() ?? "no input");
+}
+```
+
+In the browser, the suspending output operations run like the synchronous ones,
+and a reachable read is rejected before execution.
 
 ---
 
-**Previous:** [← Common API Contracts](01-common-api-contracts.md) · **Next:** [std.fs →](03-std-fs.md)
+**Previous:** [← Common API Contracts](01-common-api-contracts.md) · **Next:** [std.terminal →](02a-std-terminal.md)

@@ -1,6 +1,7 @@
 # CLI
 
-The implemented CLI includes `init`, `run`, `build`, `check`, `migrate`,
+The implemented CLI includes `init`, `new`, `add`, `remove`, `lint`, `doc`, `run`, `build`,
+`check`, `test`, `bench`, `format`, `migrate`,
 `package create|verify`, `publish`, dependency resolution commands, and
 `permissions inspect|diff|approve|revoke|history`.
 Other documented Zirk 1.x commands remain subject to the feature status
@@ -53,6 +54,50 @@ accepts the default; optional metadata and target lists can be left blank.
 `-y` selects application type, a directory-derived name, version `0.1.0`,
 entry `src/main.zrk`, and source root `src`. It works without a terminal.
 Neither mode overwrites `.zkinit` or creates source files.
+
+## Create a project
+
+```bash
+zirk new <name>
+```
+
+Creates the directory `<name>` with an application manifest, `src/main.zrk`, a
+module it imports, one test and a `.gitignore`, so that `zirk run` and
+`zirk test` work inside it. The name is one directory name; a directory that
+exists and is not empty is refused. The project appears whole or not at all.
+
+## Lint sources
+
+```bash
+zirk lint [--json] [--fail-on=warning|error] [path]...
+```
+
+`lint` reads the `.zrk` files under each path, the current directory by
+default, without their dependencies and without running them. A file that does
+not parse gets its syntax errors. Findings are warnings in the same form as
+`check` diagnostics, and by default any of them gives a nonzero status.
+
+| Rule | Reports |
+| --- | --- |
+| `unused-binding` | a `mut` or `inmut` name that is never read; `_name` is exempt |
+| `unused-import` | an imported name the file never mentions |
+| `empty-catch` | a `catch` with no statements and no comment saying why |
+
+`// lint: allow(rule, rule)` allows those rules on its line, or on the next one
+when the comment stands alone. A suppression that hides nothing is reported as
+`unused-suppression`.
+
+## Document a project
+
+```bash
+zirk doc [--all] [--out <directory>] [project]
+```
+
+`doc` writes `build/doc/index.html`, one static page with the signature and
+documentation comment (`/** ... */` or `///`) of each shared declaration;
+`--all` includes the rest. Test files are left out. The sources are only
+parsed. The page has no scripts and loads nothing; source text is escaped, and
+`[label](address)` in a comment becomes a link only for `http` and `https`.
 
 ## Run declared framework generators
 

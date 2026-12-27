@@ -10,6 +10,9 @@ use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
+use zirk_runtime_core::display::{CONCEALED_FIELD_TAG, REDACTED};
+
+use crate::ordered::TemporaryRoots;
 
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 const WORD: usize = std::mem::size_of::<usize>();
@@ -182,7 +185,8 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
             let tag = *words.add(entry + 4) as u32;
             let reference_count = *words.add(entry + 5);
             let references = words.add(entry + 6);
-            if name_len == key.len()
+            if tag != CONCEALED_FIELD_TAG
+                && name_len == key.len()
                 && (name_len == 0
                     || std::slice::from_raw_parts(name_ptr, name_len) == key.as_bytes())
             {
@@ -200,7 +204,20 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
     None
 }
 
+/// The declared fields a program may list, which leaves out secret payloads.
 fn descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)> {
+    let mut fields = all_descriptor_fields(object);
+    fields.retain(|(_, field)| field.tag != CONCEALED_FIELD_TAG);
+    fields
+}
+
+fn holds_secret(object: *mut c_void) -> bool {
+    all_descriptor_fields(object)
+        .iter()
+        .any(|(_, field)| field.tag == CONCEALED_FIELD_TAG)
+}
+
+fn all_descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)> {
     let Some(descriptor) = managed_descriptor(object) else {
         return Vec::new();
     };
@@ -317,6 +334,12 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_new(
             .to_vec()
             .into_boxed_slice()
     };
+    // The box is allocated before it holds the references copied into it.
+    let mut references = TemporaryRoots::new();
+    for &offset in reference_offsets.iter() {
+        let word = payload[offset..].as_ptr().cast::<*mut c_void>();
+        references.keep(unsafe { word.read_unaligned() });
+    }
     let value = unsafe {
         crate::memory::zirk_rt_alloc(
             BODY_OFFSET + std::mem::size_of::<DynamicValueBody>(),
@@ -670,6 +693,7 @@ unsafe fn json5_value_to_dynamic(
             let list = unsafe {
                 crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), 1)
             };
+            let _list = TemporaryRoots::keeping(list);
             for value in values {
                 let item = unsafe {
                     json5_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
@@ -698,8 +722,10 @@ unsafe fn json5_value_to_dynamic(
         }
         zirk_runtime_core::json::Json5Value::Object(values) => {
             let object = zirk_rt_object_new();
+            let _object = TemporaryRoots::keeping(object);
             for (key_text, value) in values {
                 let key = crate::string::alloc_owned(&key_text);
+                let _key = TemporaryRoots::keeping(key);
                 let item = unsafe {
                     json5_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
                 }?;
@@ -1095,6 +1121,7 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_dynamic(
         if list.is_null() {
             return -1;
         }
+        let _list = TemporaryRoots::keeping(list);
         let mut conversion_budget = 100_000usize;
         for value in selected {
             let Ok(item) = (unsafe {
@@ -1211,6 +1238,7 @@ pub unsafe extern "C" fn zirk_rt_json_schema_validate_dynamic(
         if list.is_null() {
             return -1;
         }
+        let _list = TemporaryRoots::keeping(list);
         let mut conversion_budget = 100_000usize;
         for issue in issues {
             let value = serde_json::json!({
@@ -1336,6 +1364,7 @@ unsafe fn json_value_to_dynamic(
             let list = unsafe {
                 crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), 1)
             };
+            let _list = TemporaryRoots::keeping(list);
             for value in values {
                 let item = unsafe {
                     json_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
@@ -1364,8 +1393,10 @@ unsafe fn json_value_to_dynamic(
         }
         serde_json::Value::Object(values) => {
             let object = zirk_rt_object_new();
+            let _object = TemporaryRoots::keeping(object);
             for (key_text, value) in values {
                 let key = crate::string::alloc_owned(&key_text);
+                let _key = TemporaryRoots::keeping(key);
                 let item = unsafe {
                     json_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
                 }?;
@@ -1520,7 +1551,13 @@ unsafe fn object_json_value(
     budget: &mut usize,
     limits: Option<zirk_runtime_core::json::JsonLimits>,
 ) -> Result<serde_json::Value, ()> {
-    if object.is_null() || !active.insert(object as usize) {
+    if object.is_null() {
+        return Err(());
+    }
+    if holds_secret(object) {
+        return Ok(serde_json::Value::String(REDACTED.to_owned()));
+    }
+    if !active.insert(object as usize) {
         return Err(());
     }
     let length = zirk_rt_object_length(object);
@@ -1546,6 +1583,8 @@ unsafe fn object_json_value(
             active.remove(&(object as usize));
             return Err(());
         }
+        // Reading a nested object allocates its keys.
+        let _child = TemporaryRoots::keeping(child);
         let value = unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }?;
         map.insert(key_text, value);
     }

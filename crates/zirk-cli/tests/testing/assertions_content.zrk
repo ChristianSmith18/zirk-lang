@@ -1,0 +1,39 @@
+import { assert, AssertionError } from std.testing;
+import { stdout } from std.io;
+import { SecretString } from std.environment;
+
+// A failed equality shows what the two values hold.
+
+type Point = { x: Int32, label?: String };
+type Login = { user: String, key: SecretString };
+type Deep = { a: { b: { c: { d: Int32 } } } };
+enum Shape { Empty, Dot(at: Point), Path(name: String, steps: Int32) }
+
+inmut near: Point = { x: 1 };
+inmut far: Point = { x: 2, label: "two" };
+try { assert.equal(near, far); } catch AssertionError(e) { stdout.println(e.message()); }
+try { assert.equal(Shape.Dot(near), Shape.Path("p", 2)); } catch AssertionError(e) { stdout.println(e.message()); }
+try { assert.equal(Shape.Empty, Shape.Dot(near)); } catch AssertionError(e) { stdout.println(e.message()); }
+
+inmut key = SecretString("hunter2");
+inmut login: Login = { user: "ana", key };
+try { assert.is_null(login); } catch AssertionError(e) { stdout.println(e.message()); }
+
+inmut deep: Deep = { a: { b: { c: { d: 1 } } } };
+try { assert.is_null(deep); } catch AssertionError(e) { stdout.println(e.message()); }
+
+mut long: List<Int32> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11];
+mut other: List<Int32> = [1, 2, 3, 4, 5, 6, 7, 8, 9, 99, 11];
+mut shorter: List<Int32> = [1, 2];
+try { assert.equal(long, other); } catch AssertionError(e) { stdout.println(e.message()); }
+try { assert.equal(long, shorter); } catch AssertionError(e) { stdout.println(e.message()); }
+try { assert.sequence_equal(long, other); } catch AssertionError(e) { stdout.println(e.message()); }
+
+mut points: List<Point> = List(near, far);
+mut moved: List<Point> = List(near, near);
+try { assert.equal(points, moved); } catch AssertionError(e) { stdout.println(e.message()); }
+
+// Nothing is described when the assertion holds.
+assert.equal(long, long);
+assert.equal(Shape.Dot(near), Shape.Dot(near));
+stdout.println("done");

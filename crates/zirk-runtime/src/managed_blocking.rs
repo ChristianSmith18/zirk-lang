@@ -634,7 +634,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("managed_blocking_bench.rs");
 
     use super::*;
@@ -643,7 +643,7 @@ mod tests {
 
     static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_pool_tests() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_pool_tests() -> std::sync::MutexGuard<'static, ()> {
         POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner())
@@ -674,7 +674,10 @@ mod tests {
     #[test]
     fn owned_blocking_job_joins_running_work_before_reporting_cancellation() {
         let _serial = lock_pool_tests();
-        let outcome = crate::executor::Executor::new().run_with_root(|| {
+        let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let checked_state = Arc::clone(&checked);
+        let outcome = crate::executor::Executor::new().run_with_root(move || {
+            let (started_tx, started_rx) = mpsc::channel();
             let completed = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let worker_state = Arc::clone(&completed);
             let result_dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
@@ -687,10 +690,15 @@ mod tests {
             let dropped_state = Arc::clone(&result_dropped);
             let parent = crate::executor::current_task();
             crate::executor::spawn(move || {
+                // A job cancelled before a worker takes it is removed instead.
+                started_rx
+                    .recv_timeout(Duration::from_secs(30))
+                    .expect("the blocking job starts");
                 crate::executor::cancel_current(parent);
                 0
             });
             let result = run_owned_job(move || {
+                started_tx.send(()).unwrap();
                 thread::sleep(Duration::from_millis(25));
                 worker_state.store(true, Ordering::Release);
                 DropProbe(dropped_state)
@@ -698,6 +706,7 @@ mod tests {
             assert!(matches!(result, Err(OwnedJobError::Cancelled)));
             assert!(completed.load(Ordering::Acquire));
             assert!(result_dropped.load(Ordering::Acquire));
+            checked_state.store(true, Ordering::Release);
             0
         });
         assert!(matches!(
@@ -705,6 +714,8 @@ mod tests {
             crate::task::TaskOutcome::Panicked(payload)
                 if payload.is::<crate::executor::Cancelled>()
         ));
+        // The cancelled outcome replaces a failed assertion in the root task.
+        assert!(checked.load(Ordering::Acquire));
         shutdown_managed_pool();
     }
 

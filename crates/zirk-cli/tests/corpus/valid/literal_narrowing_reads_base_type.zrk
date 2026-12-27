@@ -1,0 +1,66 @@
+// A value narrowed to a literal is used as its base type.
+import { stdout } from std.io;
+
+type Holder = { value: Int32 };
+enum Color { Red, Green }
+
+fn identity<T>(value: T): T { return value; }
+fn both(x: Boolean): Boolean { return x || x; }
+fn give(n: Int32): Int32 { if n == 7 { return n; } return 0; }
+
+fn main(): Void {
+    inmut b: Boolean = true;
+    if b { stdout.println(b); }
+    stdout.println(both(true));
+
+    inmut s: String = "a";
+    if s == "a" {
+        stdout.println(s.contains("a"));
+        stdout.println(s + "b");
+        stdout.println("{s}{s}");
+        stdout.println(s.length);
+    }
+
+    inmut n: Int32 = 1;
+    if n == 1 {
+        // The literal type itself still counts where it matters.
+        inmut one: 1 | 2 = n;
+        match n {
+            1 => stdout.println("one"),
+        }
+    }
+    if n == 1 {
+        stdout.println(n);
+        stdout.println("n={n}");
+        stdout.println(n + 1);
+        stdout.println(n < 2);
+        stdout.println(Int64(n) + 1);
+        stdout.println(identity(n) + 2);
+        mut m = n;
+        m = m + 1;
+        stdout.println(m);
+        mut k: Int32 = 0;
+        k = n;
+        stdout.println(k);
+        mut list: List<Int32> = List(n);
+        list.add(n);
+        stdout.println(list.length);
+        inmut pair =(n, "p");
+        stdout.println(pair ==(1, "p"));
+    }
+    if n == 1 || n == 2 {
+        stdout.println(n * 3);
+    }
+
+    stdout.println(give(7));
+    mut holder: Holder = { value: 5 };
+    if holder.value == 5 {
+        stdout.println(holder.value + 1);
+    }
+    inmut color = Color.Green;
+    if color == Color.Green {
+        stdout.println(color == Color.Red);
+    }
+}
+
+main();

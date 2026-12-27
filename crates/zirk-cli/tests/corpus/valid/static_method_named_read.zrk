@@ -1,0 +1,17 @@
+// Static methods may share their names with the operations of a pointer.
+import { stdout } from std.io;
+
+class Store {
+    static read(key: String): String { return "read " + key; }
+    static write(key: String): String { return "write " + key; }
+}
+
+fn main(): Void {
+    stdout.println(Store.read("a"));
+    stdout.println(match 1 {
+        1 => Store.write("b");
+        _ => "none";
+    });
+}
+
+main();

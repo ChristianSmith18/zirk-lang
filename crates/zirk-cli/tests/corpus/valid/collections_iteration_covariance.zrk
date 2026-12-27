@@ -1,0 +1,48 @@
+// A source of dogs is a source of animals: `Iterable` and `Iterator` only
+// give elements out.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Animal {
+    public construct() { }
+    name(): String { return "animal"; }
+}
+
+class Dog extends Animal {
+    public construct() { super(); }
+    #override name(): String { return "dog"; }
+}
+
+class Kennel implements Iterable<Dog> {
+    public iterator(): Iterator<Dog> { return Walk(); }
+}
+
+class Walk implements Iterator<Dog> {
+    private mut left: Int32;
+    public construct() { this.left = 2; }
+    public next(): Iteration<Dog> {
+        if this.left == 0 { return Iteration.Done; }
+        this.left = this.left - 1;
+        return Iteration.Item(Dog());
+    }
+}
+
+fn all(animals: Iterable<Animal>): Void {
+    for animal in animals {
+        stdout.println(animal.name());
+    }
+}
+
+fn drain(animals: Iterator<Animal>): Void {
+    for animal in animals {
+        stdout.println(animal.name());
+    }
+}
+
+fn main(): Void {
+    all(Kennel());
+    drain(Walk());
+    inmut wide: Iterable<Animal> = Kennel();
+    all(wide);
+}
+main();

@@ -790,6 +790,7 @@ fn scan_expression<'a>(
                 AssignTarget::Name(name) => AssignTarget::Name(name.clone()),
                 AssignTarget::Field(field) => AssignTarget::Field(field.clone()),
                 AssignTarget::Index(index) => AssignTarget::Index(index.clone()),
+                AssignTarget::Slice(slice) => AssignTarget::Slice(slice.clone()),
             },
             file,
             functions,
@@ -1053,6 +1054,18 @@ fn scan_assignment_target<'a>(
                 state,
                 output,
             );
+        }
+        AssignTarget::Slice(slice) => {
+            issue(
+                path,
+                "mutation through an aliased or shared collection",
+                slice.span,
+                output,
+            );
+            let parts = [&slice.start, &slice.end, &slice.step];
+            for part in std::iter::once(&slice.receiver).chain(parts.into_iter().flatten()) {
+                scan_expression(part, file, functions, externs, program, path, state, output);
+            }
         }
         AssignTarget::Index(index) => {
             issue(

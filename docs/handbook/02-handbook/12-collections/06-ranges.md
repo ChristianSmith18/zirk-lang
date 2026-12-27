@@ -54,10 +54,10 @@ A lazy, finite arithmetic progression; value-like, implements `Iterable<T>`.
 
 | Member | Type | Description | Status |
 | --- | --- | --- | --- |
-| `start` | `T` | First bound | specified |
-| `end` | `T` | Last bound | specified |
-| `is_inclusive` | `Boolean` | `..=` vs `..` | specified |
-| `is_empty` | `Boolean` | No values to yield | specified |
+| `start` | `T` | First bound | implemented |
+| `end` | `T` | Last bound | implemented |
+| `is_inclusive` | `Boolean` | `..=` vs `..` | implemented |
+| `is_empty` | `Boolean` | No values to yield | implemented |
 
 ### Methods
 
@@ -66,9 +66,9 @@ A lazy, finite arithmetic progression; value-like, implements `Iterable<T>`.
 | `a..b` | `Range<T>` | Exclusive end; direction inferred when step is omitted | delivered |
 | `a..=b` | `Range<T>` | Inclusive end | delivered |
 | `a..b:step` | `Range<T>` | Explicit non-zero signed step | delivered |
-| `r.contains(value)` | `Boolean` | Bounds test | specified |
+| `r.contains(value)` | `Boolean` | Bounds test | implemented |
 | `r.iterator()` | `Iterator<T>` | Lazy iteration | implemented through `Iterable<T>` |
-| `r.to_string()` | `String` | Definition rendering | specified |
+| `r.to_string()` | `String` | Definition rendering | implemented |
 
 Direction follows the relative bounds (`10..0` descends). `Range` always has a
 finite end — there is no `Range.from(0)`. Equality compares the definition, not

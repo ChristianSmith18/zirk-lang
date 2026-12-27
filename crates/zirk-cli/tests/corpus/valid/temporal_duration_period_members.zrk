@@ -1,0 +1,78 @@
+import { stdout } from std.io;
+import { Period, TimeZone } from std.time;
+
+fn show(period: Period): Void {
+    stdout.println(period.to_iso_string());
+}
+
+fn exact(period: Period, start: DateTime, zone: TimeZone): Void {
+    match period.to_duration(start, zone, "reject", "reject") {
+        Ok(length) => { stdout.println(length); }
+        Error(_) => { stdout.println("unresolved"); }
+    };
+}
+
+fn main(): Void {
+    stdout.println(7m % 2m);
+    stdout.println(-(7m) % 2m);
+    stdout.println(7m % -(2m));
+    mut remaining = 10s;
+    remaining %= 3s;
+    stdout.println(remaining);
+    try {
+        stdout.println(1m % 0s);
+    } catch DivisionByZeroError(error) {
+        stdout.println("zero divisor");
+    }
+    stdout.println(1h.min(2h));
+    stdout.println(-(1h).max(-(2h)));
+    stdout.println(5s.min(5s));
+    stdout.println(90s.clamp(0s, 1m));
+    stdout.println((-(5s)).clamp(0s, 1m));
+    stdout.println(30s.clamp(0s, 1m));
+    try {
+        stdout.println(1s.clamp(1m, 0s));
+    } catch InvalidArgumentError(error) {
+        stdout.println("bounds out of order");
+    }
+
+    inmut base = Period(1, 2, 3, 4);
+    show(base + Period(0, 1, 0, 1));
+    show(base - Period(2, 0, 0, 0));
+    show(-base);
+    show(base * 3);
+    show(-2 * base);
+    show(base * 0);
+    mut total = Period.days(1);
+    total += Period.days(2);
+    total -= Period.weeks(1);
+    total *= 2;
+    show(total);
+    try {
+        show(Period.years(2147483647) + Period.years(1));
+    } catch ArithmeticOverflowError(error) {
+        stdout.println("sum overflow");
+    }
+    try {
+        show(Period.months(2) * 2147483647);
+    } catch ArithmeticOverflowError(error) {
+        stdout.println("scale overflow");
+    }
+    try {
+        show(-Period.days(-2147483647 - 1));
+    } catch ArithmeticOverflowError(error) {
+        stdout.println("negation overflow");
+    }
+
+    exact(Period.months(1), DateTime(Date(2028, 2, 1), Time(0, 0)), TimeZone.UTC);
+    exact(-Period.months(1), DateTime(Date(2028, 3, 1), Time(0, 0)), TimeZone.UTC);
+    match TimeZone.parse("America/New_York") {
+        Ok(zone) => {
+            exact(Period.days(1), DateTime(Date(2024, 3, 9), Time(12, 0)), zone);
+            exact(Period.days(1), DateTime(Date(2024, 11, 2), Time(12, 0)), zone);
+            exact(Period.days(1), DateTime(Date(2024, 3, 9), Time(2, 30)), zone);
+        }
+        Error(_) => { }
+    };
+}
+main();

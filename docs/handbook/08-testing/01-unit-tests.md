@@ -5,9 +5,15 @@
 ```zirk
 import { assert } from std.testing;
 
+class User {
+    inmut name: String;
+
+    construct(name: String) { this.name = name; }
+}
+
 @test
 fn creates_user(): Void {
-    mut user = User(name: "Ada");
+    mut user = User("Ada");
     assert.equal(user.name, "Ada");
 }
 ```
@@ -27,9 +33,8 @@ contract or expose a narrow internal testing contract deliberately.
 zirk test --file test/user.spec.zrk
 ```
 
-> **Implementation status:** the decorator and runner API is the normative 1.x
-> target; consult Feature Status before assuming the current compiler executes
-> every testing decorator.
+Suites, hooks, fixtures, parameterized cases and snapshots are described in
+[`std.testing`](../04-standard-library/15-std-testing.md).
 
 ---
 

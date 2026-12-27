@@ -127,23 +127,18 @@ pub unsafe extern "C" fn zirk_range_inclusive(handle: *const c_void) -> i64 {
 /// and `:step` only when the stored step differs from the one the
 /// constructor infers for an unwritten step (`1` ascending, `-1`
 /// descending), so `1..10` and `1..10:1` — the same sequence — render the
-/// same. `is_duration` marks a `Range<Duration>`: its parts are
-/// nanoseconds rendered as duration literals.
+/// same. `kind` says what the words hold, see `Range::format`.
 ///
 /// # Safety
 ///
 /// `handle` must come from `zirk_range_new`.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zirk_range_to_string(
-    handle: *mut c_void,
-    is_duration: i64,
-) -> *mut c_void {
+pub unsafe extern "C" fn zirk_range_to_string(handle: *mut c_void, kind: i64) -> *mut c_void {
     let Some(range) = (unsafe { borrow(handle) }) else {
         return std::ptr::null_mut();
     };
     crate::string::alloc_owned(
-        &Range::new(range.start, range.end, range.step, range.inclusive != 0)
-            .format(is_duration != 0),
+        &Range::new(range.start, range.end, range.step, range.inclusive != 0).format(kind),
     )
 }
 
@@ -178,6 +173,20 @@ pub unsafe extern "C" fn zirk_range_length(handle: *const c_void) -> i64 {
         return 0;
     };
     i64::try_from(element_count(range)).unwrap_or(-1)
+}
+
+/// Whether `value` is one of the range's elements: `0`/`1`.
+///
+/// # Safety
+///
+/// `handle` must come from `zirk_range_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_range_contains(handle: *const c_void, value: i64) -> i64 {
+    let Some(range) = (unsafe { borrow(handle) }) else {
+        return 0;
+    };
+    let range = Range::new(range.start, range.end, range.step, range.inclusive != 0);
+    i64::from(range.contains(value))
 }
 
 /// The element at the zero-based sequence position `index`.  Callers obtain

@@ -401,8 +401,8 @@ observed or where protocol semantics prove them safe.
 ## URLs
 
 `URL` is immutable, validated, and normalized without losing significant
-escaping. The current preview exposes `URL.parse`, `URL.resolve`, and
-`as_string()`. Parsing rejects malformed syntax and credentials where the
+escaping. `URL.parse`, `URL.resolve`, and `as_string()` handle whole URLs; the
+accessors and builders below handle their components. Parsing rejects malformed syntax and credentials where the
 selected policy forbids them; resolution follows URI reference rules.
 
 ```zirk
@@ -415,10 +415,30 @@ match URL.parse("https://api.example.com/users?page=2") {
 }
 ```
 
-Component accessors and builders such as `with_query`, `without_query`,
-`with_path`, and an `origin` property belong to the target API and are not in
-the current preview. The runtime derives the normalized origin internally for
-permissions, cookie policy, pooling, and redirect validation.
+`scheme()`, `host()`, `port()`, `explicit_port()`, `path()`,
+`path_segments()`, `query()`, `query_parameters()`, `fragment()`, and `origin()`
+read one component. A default port is not stored, so `explicit_port()` is null
+for it. `URL.builder()` and the `with_scheme`, `with_host`, `with_port`,
+`with_path`, `with_path_segments`, `with_query`, `with_query_parameter`, and
+`with_fragment` methods return new values. Each component is percent-encoded
+once; significant escapes that are already present are kept. A segment such as
+`a/b c` renders as `a%2Fb%20c` and reads back as one segment. Credentials,
+control characters, and `.` or `..` segments are rejected.
+
+```zirk
+mut built = URL.builder()
+.host("api.example.com")
+.path_segment("a/b c")
+.query_parameter("q", "x&y")
+.build();
+```
+
+`request.query_parameters()` and `url.query_parameters()` return decoded
+parameters with `get`, `get_all`, `contains`, and typed reads such as
+`get_int32`. Order and repetition are preserved, malformed encoding is a typed
+error, and a query is limited to 64 KiB and 1,024 parameters. A route handler
+reads `parameters.get("id")` or `parameters.get_int32("id")`; typed reads return
+`Value`, `Absent`, or `Invalid`.
 
 ## One-shot requests
 
@@ -696,8 +716,11 @@ caller headers while keeping those protocol-owned fields unavailable.
 ## Responses and body consumption
 
 `HTTPResponse.protocol()` reports the negotiated version for HTTP calls and
-`Unknown` for locally constructed responses. `HTTPResponse` does not change its
-native object layout to carry redirect metadata. Call one of the explicit
+`Unknown` for locally constructed responses. A received response also reports
+`final_url()` and `redirects()`, a list of at most 20 `HTTPRedirectHop` values
+with `method()`, `status()`, and `destination()`. `trace_json()` and the hop
+renderings remove user information, redact query values, and omit fragments;
+`final_url().as_string()` is the real URL. Call one of the explicit
 `HTTPClient` history methods to receive an `HTTPRedirectResult`; its
 `response()` returns the final response and `history()` returns up to 20
 `METHOD status destination` entries; each normalized destination is capped at
@@ -705,8 +728,7 @@ native object layout to carry redirect metadata. Call one of the explicit
 helper removes URL user information, redacts the entire query
 string, protecting unknown credential parameter names as well as known ones,
 and discards URL fragments.
-These entries contain no request headers or cookies. Final URL metadata and
-serialized structured hop objects are not yet exposed. A response body is
+These entries contain no request headers or cookies. A response body is
 consumed exactly once through one of:
 
 The current bundled API exposes typed JSON decoding as the top-level
@@ -805,17 +827,32 @@ configuration are not available.
 
 ## Cookies
 
-Cookies are stored in an internal, bounded, in-memory jar owned by a reusable
-client. The public API opts in with `enable_cookies()`:
+A client keeps cookies only when asked: `enable_cookies()` gives it a private
+in-memory jar, and `attach_cookie_jar(jar)` gives it one that the program owns.
+
+`Cookie.create(name, value, ...)` validates the name, value, domain, path,
+`__Host-` and `__Secure-` prefixes, and `SameSite=None`. A server reads
+`request.cookies()` and `request.cookie(name)` and sets one with
+`response.set_cookie(cookie)`.
+
+`CookieJar.create()` returns a jar with `add(origin, cookie)`, `cookies()`
+(metadata without values), `remove`, `clear`, `export_document`,
+`import_document`, and `close`. The library writes nothing to storage: the
+document is a string for the program to keep, and it contains cookie values.
+Session cookies are exported only with `include_session: true`. Importing
+applies the rules of received cookies, skips expired entries, never replaces or
+shadows a `Secure` cookie with an insecure one, and changes nothing when any
+entry is invalid or the document version is unknown. Renderings of cookies and
+jars show no values.
 
 ```zirk
-match HTTPClient.create() {
-    Ok(client) => {
-        _ = client.enable_cookies();
-        _ = client.close();
-    }
-    Error(_) => { }
-}
+match CookieJar.create() {
+    Ok(jar) => match jar.export_document() {
+        Ok(document) => stdout.println("save this document privately");
+        Error(error) => stdout.println(error.to_string());
+    };
+    Error(error) => stdout.println(error.to_string());
+};
 ```
 
 The jar implements domain, path, expiry, `Secure`, `HttpOnly`, `SameSite`,
@@ -832,8 +869,22 @@ request host, so a Unicode domain attribute matches its equivalent punycode
 host. Percent-escaped domain syntax is rejected rather than URL-decoded
 ([RFC 6265, Sections 5.1.2 and 5.2.3](https://www.rfc-editor.org/rfc/rfc6265)).
 Redirect helpers recalculate cookie eligibility for each destination.
-Custom jar construction, persistence, and encrypted storage are not part of the
-current API.
+
+## Client certificates
+
+`HTTPClient.create_with_identity(chain, key, origins, options, roots)` and
+`create_with_identity_and_proxy` create a client that presents a DER
+certificate chain to the listed exact `https://host[:port]` origins and to no
+other peer, including after redirects and through proxies, over HTTP/1.1,
+HTTP/2, and HTTP/3. An empty `roots` uses the platform trust store. Invalid
+material, a key that does not match, or an origin with a path or wildcard is an
+`HTTPIdentityError`. Clients with different identities share no connections or
+TLS sessions.
+
+`HTTPWebSocket.connect_with_client(client, url, origin, subprotocols)` applies
+the same identity and trust roots to a WebSocket over HTTP/1.1 or HTTP/2. A
+`wss` endpoint is written and listed as `https`. A client with a proxy or a
+forced HTTP/3 protocol returns `HTTPError.Protocol`.
 
 ## Query, route, and form parameters
 
@@ -1108,16 +1159,16 @@ registration order, and the continuation chain.
 ## Compression and representation limits
 
 The native client preview advertises `br`, `gzip`, and `deflate` when the
-caller does not provide `Accept-Encoding`. It incrementally decodes one
-supported `Content-Encoding` layer on a Tokio worker and removes the encoded
-representation's `Content-Encoding` and `Content-Length` fields before
-returning the response. A caller-supplied `Accept-Encoding` is validated, and a
-response using a coding with quality zero fails with `HTTPError.Protocol`.
-Compressed input and expanded output are each limited to 16 MiB; expansion is
-also limited to 1000:1. Decoded chunks pass through a two-item bounded queue,
-and each worker iteration yields after at most 64 KiB of output. Synchronous
-codec polling has a cumulative two-second CPU budget per body. Invalid,
-unsupported, or stacked codings fail closed.
+caller does not provide `Accept-Encoding`. It incrementally decodes up to four
+stacked `Content-Encoding` layers, in reverse order of application, on a Tokio
+worker and removes `Content-Encoding` and `Content-Length` before returning the
+response. A caller-supplied `Accept-Encoding` is validated, and a response
+using a coding with quality zero fails with `HTTPError.Protocol`. Compressed
+input and expanded output are each limited to 16 MiB; expansion of the whole
+stack is also limited to 1000:1. Decoded chunks pass through a two-item bounded
+queue, and each worker iteration yields after at most 64 KiB of output.
+Synchronous codec polling has a cumulative two-second CPU budget per body.
+Invalid and unsupported codings fail closed.
 
 The server negotiates `br`, `gzip`, and `deflate` for buffered responses up to
 16 MiB, compresses on a Tokio worker, adds `Vary: Accept-Encoding`, and drops
@@ -1128,11 +1179,10 @@ time. Generated producers continue to run on their owning Zirk task; the codec
 runs on Tokio workers. The codec applies a cumulative two-second CPU budget per
 body, excluding async waits. It returns an empty 406 response when identity
 is forbidden and no supported coding is acceptable. The server incrementally
-decodes one supported `Content-Encoding` layer on incoming requests before
+decodes stacked `Content-Encoding` layers on incoming requests before
 dispatching them, with the same compressed, expanded, ratio, and queue bounds.
 Invalid or truncated coding data fails with a typed protocol error; byte-limit
-and expansion-ratio violations fail with a typed body-limit error. Nested
-content codings are not implemented.
+and expansion-ratio violations fail with a typed body-limit error.
 
 ## Proxies, caches, and retries
 
@@ -1182,9 +1232,18 @@ Retries are opt-in, bounded to four attempts, and restricted to transport or
 timeout failures for safe, idempotent methods with replayable buffered bodies.
 The wait before each retry uses a client-handle phase over an exponentially
 growing window capped at 400 ms. `Timer.sleep` yields cooperatively, so task
-cancellation can interrupt the wait. HTTP response statuses, including
-`Retry-After`, are not retried by this policy. POST and other unsafe methods
-are rejected when a nonzero retry count is requested.
+cancellation can interrupt the wait. `request_with_retries` does not retry
+response statuses. POST and other unsafe methods are rejected when a nonzero
+retry count is requested.
+
+To retry statuses, create
+`HTTPRetryPolicy.create(statuses, max_attempts, initial_delay_ms, max_delay_ms)`
+and call `client.request_with_retry_policy(method, url, body, headers, policy)`.
+Only safe methods are accepted; others return `HTTPError.UnsupportedMethod`
+before anything is sent. The delay doubles from the initial value up to the
+maximum. A `Retry-After` in seconds or as a date replaces it, up to the maximum.
+The wait is cancellable. When the attempts run out, the last response is
+returned.
 
 ## SSE
 

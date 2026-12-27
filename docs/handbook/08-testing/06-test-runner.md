@@ -1,29 +1,53 @@
 # Test Runner
 
-`zirk test` supports unit/E2E selection, file, tag, seed, job count, and JSON reports. Exit status reflects success, test failure, invalid configuration, or infrastructure failure distinctly.
-
-Filtering must not change test semantics, and machine-readable output remains deterministic.
+`zirk test` finds `*.spec.zrk` and `test/*.e2e.zrk` under the project of the
+current directory, compiles each file, and runs it as its own process. It is
+available on Unix hosts. Nothing it compiles is written into the project or
+into `zirk build` output.
 
 ```bash
-zirk test
+zirk test                       # unit and end-to-end files (`--all`)
+zirk test --unit                # or --e2e
 zirk test --file test/users.spec.zrk
 zirk test --tag database --seed 481516 --jobs 4
-zirk test --report json
+zirk test --report json         # human (default), json, junit
+zirk test --update-snapshots    # write missing and changed snapshots
 ```
 
-`--file` selects source files, `--tag` selects declared metadata, `--seed`
-replays randomized ordering/data, and `--jobs` bounds runner parallelism. The
-report records discovered, selected, passed, failed, skipped, canceled, and
-infrastructure-error cases in stable order even if execution was concurrent.
+`--file` selects one file and `--tag`, which may repeat, the cases that declare
+one of the tags. `--seed` shuffles the order cases run in within each file, the
+same way for the same seed, keeping the cases of a suite together; without it
+they run in declaration order. Reports
+list files by path and cases in declaration order. `--jobs` bounds how many
+files run at once and defaults to the available parallelism. Selecting no test
+is reported as such and exits with status 0.
 
-The runner distinguishes compile/configuration failure, test assertion/error,
-timeout/cancellation, teardown/leak failure, and runner infrastructure failure.
-Human output may stream progress; JSON emits final structured events without
-terminal control sequences or secrets.
+Each case ends as `passed`, `failed` (an assertion, an uncaught throwable or a
+returned `Error`), `permission_denied`, `crashed` or `timed_out`.
+`permission_denied` means the runtime refused an operation and the case ended by
+throwing or returning that permission error. A failed assertion is always
+`failed`. Every status lists the operations the case was refused, up to the
+first 100, and counts the rest.
 
-Filtering never skips required setup for a selected test and does not alter its
-seed. A zero-test selection is explicit and configurable as success or policy
-failure; it is never silently mistaken for a passing suite.
+A case may run for 60 seconds unless it
+declares `timeout:`, and so may `@before_all` and `@after_all`. After a crash or a timeout the file is started again for
+the cases that have not run, so `@before_all` of their suite runs again; no
+case runs twice, and the processes a test
+started are ended with it. Standard output and error are reported with the case
+that wrote them.
+
+| Exit status | Meaning |
+|---|---|
+| 0 | every selected case passed |
+| 1 | a case or a test file failed |
+| 2 | invalid arguments, or a test file that does not compile |
+| 3 | the runner could not do its work |
+
+Tests get the permissions the project has been granted and nothing more.
+Standard input is closed, so a missing permission is refused without asking.
+
+Suites, hooks, fixtures, parameterized cases and snapshots are described in
+[`std.testing`](../04-standard-library/15-std-testing.md).
 
 ---
 

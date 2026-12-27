@@ -19,3 +19,22 @@ share fn read_char(): ReadResult<Char> { return ReadResult.End; }
 share fn read_bytes(max: UInt64): ReadResult<Array<Byte>> { return ReadResult.End; }
 
 share fn read_exact(count: UInt64): Result<Array<Byte>, IoError> { return Error(IoError.EndOfStream); }
+
+// The suspending forms wait without blocking other tasks. They share one
+// buffer with the forms above and are answered in request order. Input that
+// arrives after a cancelled read goes to the next read.
+share fn read_line_async(): String? {
+    return match read_line_result_async() {
+        ReadResult.Value(text) => text;
+        ReadResult.End => null;
+        ReadResult.Error(_) => null;
+    };
+}
+
+share fn read_line_result_async(): ReadResult<String> { return ReadResult.End; }
+
+share fn read_char_async(): ReadResult<Char> { return ReadResult.End; }
+
+share fn read_bytes_async(max: UInt64): ReadResult<Array<Byte>> { return ReadResult.End; }
+
+share fn read_exact_async(count: UInt64): Result<Array<Byte>, IoError> { return Error(IoError.EndOfStream); }

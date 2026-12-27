@@ -1,0 +1,55 @@
+package std.testing;
+
+// A failed assertion. It is thrown without being declared and is deliberately
+// not a `RuntimeError`, so code under test that recovers from runtime failures
+// cannot hide it.
+share class AssertionError implements Throwable {
+    private inmut _message: String;
+    private inmut _location: String;
+    private inmut _actual: String;
+    private inmut _expected: String;
+
+    construct(message: String, location: String, actual: String, expected: String) {
+        this._message = message;
+        this._location = location;
+        this._actual = actual;
+        this._expected = expected;
+    }
+
+    message(): String { return this._message; }
+    code(): String { return "ASSERTION_FAILED"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+
+    // `file:line:column` of the assertion that failed.
+    location(): String { return this._location; }
+    actual(): String { return this._actual; }
+    expected(): String { return this._expected; }
+}
+
+// The members of `assert` and the matchers that follow `expect(...)` are
+// compiler-known: each call is checked and lowered for the concrete types at
+// the call site, so no generic declaration here would describe them.
+//
+// assert.equal(actual, expected)        assert.not_equal(actual, unexpected)
+// assert.identical(first, second)       assert.not_identical(first, second)
+// assert.is_true(condition)             assert.is_false(condition)
+// assert.is_null(value)                 assert.is_not_null(value)
+// assert.contains(collection, value)    assert.empty(collection)
+// assert.length(collection, expected)   assert.sequence_equal(actual, expected)
+// assert.approx(actual, expected, tolerance: t)
+// assert.is_ok(result)                  assert.is_error(result)
+// assert.throws<E>(body, code: c, message: m)
+// assert.all([body, ...])
+share class assert { }
+
+// What a `@bench` function receives. `bench.measure(body)` is compiler-known,
+// like the members of `assert`: it times repeated calls of `body`, whose
+// result is computed even though nothing reads it.
+share class Bench { }
+
+// expect(subject).to_equal(value), .to_not_equal(value), .to_be_true(),
+// .to_be_false(), .to_be_null(), .to_not_be_null(), .to_contain(value),
+// .to_be_empty(), .to_have_length(count), .to_be_ok(value?),
+// .to_be_error(), .to_throw<E>(), .to_match_snapshot()
+share fn expect<T>(subject: T): Void { }

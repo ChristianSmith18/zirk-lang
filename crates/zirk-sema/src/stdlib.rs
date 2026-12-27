@@ -26,6 +26,70 @@ pub struct StandardModule {
     pub module: &'static str,
 }
 
+/// The type and method names that reach the bundled collection pipeline
+/// (`std/collections/pipeline.zrk`). Every adapter not listed as a member is
+/// only reachable through an iterator, whose type or constructor names it.
+const PIPELINE_TYPES: &[&str] = &["Iterator", "iterator"];
+const PIPELINE_MEMBERS: &[&str] = &[
+    "flat_map",
+    "take",
+    "skip",
+    "any",
+    "all",
+    "find",
+    "position",
+    "zip",
+    "sort_with",
+    "to_list",
+    "to_array",
+    "to_set",
+    "to_map",
+    "fill",
+    "remove_at",
+    "splice",
+    "clear",
+    "filter",
+    "map",
+    "map_values",
+    "get_or_insert_with",
+    "clone",
+    "view",
+    "windows_view",
+];
+
+/// Whether `source` may use the collection pipeline. A coarse textual test: a
+/// false positive only costs the check of an unused file.
+pub fn uses_collection_pipeline(source: &str) -> bool {
+    let is_word = |character: char| character.is_alphanumeric() || character == '_';
+    if source
+        .split(|character| !is_word(character))
+        .any(|word| PIPELINE_TYPES.contains(&word))
+    {
+        return true;
+    }
+    source.split('.').skip(1).any(|after| {
+        let after = after.trim_start();
+        let end = after.find(|c| !is_word(c)).unwrap_or(after.len());
+        PIPELINE_MEMBERS.contains(&&after[..end])
+    })
+}
+
+#[cfg(test)]
+mod collection_pipeline_tests {
+    use super::uses_collection_pipeline;
+
+    #[test]
+    fn only_members_and_iterator_names_load_the_pipeline() {
+        assert!(uses_collection_pipeline("inmut a = list.take(1);"));
+        assert!(uses_collection_pipeline(
+            "class C implements Iterator<Int32> {}"
+        ));
+        assert!(!uses_collection_pipeline(
+            "inmut take = 1; fn all(): Void {}"
+        ));
+    }
+}
+
 pub fn standard_module(path: &str) -> Option<StandardModule> {
     match path {
         "std.io" => Some(StandardModule {
@@ -60,9 +124,17 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.http",
             module: "http",
         }),
+        "std.terminal" | "std.terminal::terminal" => Some(StandardModule {
+            package: "std.terminal",
+            module: "terminal",
+        }),
         "std.json" => Some(StandardModule {
             package: "std.json",
             module: "json",
+        }),
+        "std.json::stream" => Some(StandardModule {
+            package: "std.json",
+            module: "stream",
         }),
         "std.json::json" => Some(StandardModule {
             package: "std.json",
@@ -71,6 +143,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
         "std.collections" => Some(StandardModule {
             package: "std.collections",
             module: "collections",
+        }),
+        "std.testing" => Some(StandardModule {
+            package: "std.testing",
+            module: "testing",
         }),
         "std.time" => Some(StandardModule {
             package: "std.time",
@@ -161,6 +237,67 @@ pub fn registry() -> Vec<StandardLibraryEntry> {
             "read_exact",
             "fn read_exact(count: UInt64): Result<Array<Byte>, IoError>",
         ),
+        ("stdin", "read_line_async", "fn read_line_async(): String?"),
+        (
+            "stdin",
+            "read_line_result_async",
+            "fn read_line_result_async(): ReadResult<String>",
+        ),
+        (
+            "stdin",
+            "read_char_async",
+            "fn read_char_async(): ReadResult<Char>",
+        ),
+        (
+            "stdin",
+            "read_bytes_async",
+            "fn read_bytes_async(max: UInt64): ReadResult<Array<Byte>>",
+        ),
+        (
+            "stdin",
+            "read_exact_async",
+            "fn read_exact_async(count: UInt64): Result<Array<Byte>, IoError>",
+        ),
+        (
+            "stdout",
+            "write_async",
+            "fn write_async(text: String): Result<Void, IoError>",
+        ),
+        (
+            "stdout",
+            "print_async",
+            "fn print_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stdout",
+            "println_async",
+            "fn println_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stdout",
+            "flush_async",
+            "fn flush_async(): Result<Void, IoError>",
+        ),
+        (
+            "stderr",
+            "write_async",
+            "fn write_async(text: String): Result<Void, IoError>",
+        ),
+        (
+            "stderr",
+            "print_async",
+            "fn print_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stderr",
+            "println_async",
+            "fn println_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stderr",
+            "flush_async",
+            "fn flush_async(): Result<Void, IoError>",
+        ),
     ]
     .into_iter()
     .map(|(module, name, signature)| StandardLibraryEntry {
@@ -182,6 +319,19 @@ pub fn registry() -> Vec<StandardLibraryEntry> {
             ("stdin", "read_char") => "std.io.stdin.read_char",
             ("stdin", "read_bytes") => "std.io.stdin.read_bytes",
             ("stdin", "read_exact") => "std.io.stdin.read_exact",
+            ("stdin", "read_line_async") => "std.io.stdin.read_line_async",
+            ("stdin", "read_line_result_async") => "std.io.stdin.read_line_result_async",
+            ("stdin", "read_char_async") => "std.io.stdin.read_char_async",
+            ("stdin", "read_bytes_async") => "std.io.stdin.read_bytes_async",
+            ("stdin", "read_exact_async") => "std.io.stdin.read_exact_async",
+            ("stdout", "write_async") => "std.io.stdout.write_async",
+            ("stdout", "print_async") => "std.io.stdout.print_async",
+            ("stdout", "println_async") => "std.io.stdout.println_async",
+            ("stdout", "flush_async") => "std.io.stdout.flush_async",
+            ("stderr", "write_async") => "std.io.stderr.write_async",
+            ("stderr", "print_async") => "std.io.stderr.print_async",
+            ("stderr", "println_async") => "std.io.stderr.println_async",
+            ("stderr", "flush_async") => "std.io.stderr.flush_async",
             _ => unreachable!("the registry table is closed"),
         },
     })
@@ -235,6 +385,12 @@ pub fn compiler_binding_for_member(module: &str, name: &str) -> Option<&'static 
     // These are private implementation leaves, callable only while checking
     // the compiler-bundled source file. They are intentionally absent from
     // `registry()`, which describes the public package surface.
+    if let ("stdout", "write_line_async") = (module, name) {
+        return Some("std.io.stdout.write_line_async");
+    }
+    if let ("stderr", "write_line_async") = (module, name) {
+        return Some("std.io.stderr.write_line_async");
+    }
     if let ("stdout", "write_line") = (module, name) {
         return Some("std.io.stdout.write_line");
     }
@@ -409,6 +565,10 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "close_native" => Some("std.http.response_stream_close"),
         "parse_native" => Some("std.http.url_normalize"),
         "resolve_native" => Some("std.http.url_resolve"),
+        "cookie_operation_native"
+        | "attach_operation_native"
+        | "identity_operation_native"
+        | "client_operation_native" => Some("std.http.value_operation"),
         "text_native" => Some("std.http.response_text"),
         "header_values_native" => Some("std.http.response_header_values"),
         "request_header_values_native" => Some("std.http.request_header_values"),
@@ -557,6 +717,56 @@ pub fn compiler_binding_for_filesystem_member(
         "path_native" => Some("std.fs.TemporaryPath.path"),
         "cleanup_native" => Some("std.fs.TemporaryPath.close"),
         "release_native" => Some("std.fs.TemporaryPath.release"),
+        "copy_file_native" => Some("std.fs.File.copy"),
+        "move_file_native" => Some("std.fs.File.move"),
+        "remove_file_native" => Some("std.fs.File.remove"),
+        "copy_file_async_native" => Some("std.fs.File.copy_async"),
+        "move_file_async_native" => Some("std.fs.File.move_async"),
+        "remove_file_async_native" => Some("std.fs.File.remove_async"),
+        "exists_async_native" => Some("std.fs.File.exists_async"),
+        "metadata_for_async_native" => Some("std.fs.File.metadata_for_async"),
+        "set_readonly_async_native" => Some("std.fs.File.set_readonly_async"),
+        "write_bytes_atomic_async_native" => Some("std.fs.File.write_bytes_atomic_async"),
+        "write_text_atomic_async_native" => Some("std.fs.File.write_text_atomic_async"),
+        "metadata_async_native" => Some("std.fs.File.metadata_async"),
+        "read_line_async_native" => Some("std.fs.File.read_line_async"),
+        "create_async_native" => Some("std.fs.Directory.create_async"),
+        "create_all_async_native" => Some("std.fs.Directory.create_all_async"),
+        "is_empty_async_native" => Some("std.fs.Directory.is_empty_async"),
+        "size_async_native" => Some("std.fs.Directory.size_async"),
+        "copy_async_native" => Some("std.fs.Directory.copy_async"),
+        "move_async_native" => Some("std.fs.Directory.move_async"),
+        "remove_async_native" => Some("std.fs.Directory.remove_async"),
+        "remove_all_async_native" => Some("std.fs.Directory.remove_all_async"),
+        "watch_async_native" => Some("std.fs.Directory.watch_async"),
+        "is_link_async_native" => Some("std.fs.Link.is_link_async"),
+        "read_target_async_native" => Some("std.fs.Link.read_target_async"),
+        "create_link_async_native" => Some("std.fs.Link.create_async"),
+        "create_file_async_native" => Some("std.fs.Temporary.file_async"),
+        "create_directory_async_native" => Some("std.fs.Temporary.directory_async"),
+        "cleanup_async_native" => Some("std.fs.TemporaryPath.close_async"),
+        _ => None,
+    }
+}
+
+/// Private terminal implementation leaves of the bundled `std.terminal`.
+pub fn compiler_binding_for_terminal_member(package: &str, name: &str) -> Option<&'static str> {
+    if package != "std.terminal" {
+        return None;
+    }
+    match name {
+        "is_terminal_native" => Some("std.terminal.is_terminal"),
+        "color_level_native" => Some("std.terminal.color_level"),
+        "size_native" => Some("std.terminal.size"),
+        "render_native" => Some("std.terminal.render"),
+        "control_native" => Some("std.terminal.control"),
+        "enter_native" => Some("std.terminal.raw_enter"),
+        "leave_native" => Some("std.terminal.raw_leave"),
+        "read_key_native" => Some("std.terminal.read_key"),
+        "read_key_async_native" => Some("std.terminal.read_key_async"),
+        "new_native" => Some("std.terminal.progress_new"),
+        "update_native" => Some("std.terminal.progress_update"),
+        "println_native" => Some("std.terminal.progress_println"),
         _ => None,
     }
 }
@@ -580,6 +790,19 @@ pub fn compiler_binding_for_path_member(
         "normalize_native" => Some("std.path.Path.normalize"),
         "absolute_native" => Some("std.path.Path.absolute"),
         "canonicalize_native" => Some("std.path.Path.canonicalize"),
+        "display_native" => Some("std.path.Path.display"),
+        "to_text_native" => Some("std.path.Path.to_text"),
+        "native_bytes_native" => Some("std.path.Path.native_bytes"),
+        "from_native_bytes_native" => Some("std.path.Path.from_native_bytes"),
+        "stem_native" => Some("std.path.Path.stem"),
+        "extension_native" => Some("std.path.Path.extension"),
+        "with_name_native" => Some("std.path.Path.with_name"),
+        "with_stem_native" => Some("std.path.Path.with_stem"),
+        "with_extension_native" => Some("std.path.Path.with_extension"),
+        "same_file_native" => Some("std.path.Path.same_file"),
+        "absolute_async_native" => Some("std.path.Path.absolute_async"),
+        "canonicalize_async_native" => Some("std.path.Path.canonicalize_async"),
+        "same_file_async_native" => Some("std.path.Path.same_file_async"),
         _ => None,
     }
 }

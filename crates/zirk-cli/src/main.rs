@@ -11,14 +11,14 @@
 //!
 //! Phase 1 implements `build` and `run` over a single file. `check` is now
 //! available as a frontend-only validation pass. The rest of the subcommands of
-//! `ZIRK_COMPILER_SPEC.md` section 9 — `test`, `bench`, `format`, `lint` —
-//! arrive in later phases, and each says so when invoked.
+//! `ZIRK_COMPILER_SPEC.md` section 9 — `format`, `lint` — arrive in later
+//! phases, and each says so when invoked.
 
 use std::io::IsTerminal;
 #[cfg(feature = "backend")]
 use std::path::PathBuf;
 use zirk_cli::{codes, frontend};
-use zirk_diagnostics::Phase;
+use zirk_runtime_core::display::escape_display;
 
 #[cfg(feature = "backend")]
 use zirk_cli::driver::{self, Action};
@@ -86,28 +86,164 @@ fn dispatch(args: &[String]) -> i32 {
             0
         }
 
-        // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
-        Some(later @ ("test" | "bench" | "lint" | "new" | "doc")) => {
-            let phase = match later {
-                "test" | "new" => Phase::SIX,
-                "lint" => Phase::NINE,
-                _ => Phase::SEVEN,
-            };
-            fail(
-                codes::NOT_IMPLEMENTED,
-                &format!("`zirk {later}` is not implemented yet"),
-                "the subcommand exists in the specification but arrives later",
-                Some(&format!(
-                    "it arrives in Phase {phase}; see docs/init/ZIRK_ROADMAP.md"
-                )),
-            )
-        }
+        Some("new") => new_project(&args[1..]),
+        Some("lint") => lint(&args[1..]),
+        Some("add") => add(&args[1..]),
+        Some("remove") => remove(&args[1..]),
+        Some("test") => test(&args[1..]),
+        Some("bench") => bench(&args[1..]),
+
+        Some("doc") => doc(&args[1..]),
 
         Some(other) => fail(
             codes::INVALID_USAGE,
             &format!("unknown subcommand: `{other}`"),
             "the subcommand is not part of the language CLI",
             Some("run `zirk --help` to see what is available"),
+        ),
+    }
+}
+
+fn new_project(args: &[String]) -> i32 {
+    let [name] = args else {
+        return fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk new` arguments",
+            "it takes the name of the project",
+            Some("write `zirk new <name>`"),
+        );
+    };
+    match zirk_cli::scaffold::create(std::path::Path::new("."), name) {
+        Ok(_) => {
+            println!("Created {}", escape_display(name));
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            "could not create the project",
+            &escape_display(&error),
+            None,
+        ),
+    }
+}
+
+const ADD_USAGE: &str = "write `zirk add <package>[@REQ] [--dev] [--version REQ] [--path DIR | --git URL --rev REV | --registry NAME | --vendored PATH]`";
+
+fn add(args: &[String]) -> i32 {
+    use zirk_cli::dependencies::{Added, Change, Source};
+    let usage = |why: &str| {
+        fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk add` arguments",
+            &escape_display(why),
+            Some(ADD_USAGE),
+        )
+    };
+    let mut name = None;
+    let mut source = None;
+    let (mut version, mut revision, mut development) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(argument) = args.next() {
+        if argument == "--dev" {
+            development = true;
+            continue;
+        }
+        if !argument.starts_with('-') {
+            if name.replace(argument.clone()).is_some() {
+                return usage("it adds one package at a time");
+            }
+            continue;
+        }
+        let Some(value) = args.next().cloned() else {
+            return usage(&format!("`{argument}` needs a value"));
+        };
+        let repeated = match argument.as_str() {
+            "--version" => version.replace(value).is_some(),
+            "--rev" => revision.replace(value).is_some(),
+            "--registry" => source.replace(Source::Registry(value)).is_some(),
+            "--path" => source.replace(Source::Path(value)).is_some(),
+            "--git" => source.replace(Source::Git(value)).is_some(),
+            "--vendored" => source.replace(Source::Vendored(value)).is_some(),
+            _ => return usage(&format!("unknown argument `{argument}`")),
+        };
+        if repeated {
+            return usage(&format!("`{argument}` or another source is already given"));
+        }
+    }
+    let Some(mut name) = name else {
+        return usage("it needs the name of a package");
+    };
+    if let Some((package, requirement)) = name.split_once('@') {
+        if version.replace(requirement.to_string()).is_some() {
+            return usage("the version is given twice");
+        }
+        name = package.to_string();
+    }
+    change(&Change::Add(Added {
+        name,
+        version,
+        revision,
+        source: source.unwrap_or_else(|| Source::Registry("default".into())),
+        development,
+    }))
+}
+
+fn remove(args: &[String]) -> i32 {
+    use zirk_cli::dependencies::Change;
+    let development = args.iter().any(|argument| argument == "--dev");
+    let names = args
+        .iter()
+        .filter(|argument| *argument != "--dev")
+        .collect::<Vec<_>>();
+    match names[..] {
+        [name] if !name.starts_with('-') => change(&Change::Remove {
+            name: name.clone(),
+            development,
+        }),
+        _ => fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk remove` arguments",
+            "it takes the name of one package",
+            Some("write `zirk remove <package> [--dev]`"),
+        ),
+    }
+}
+
+/// Carries out `zirk add` or `zirk remove` on the project of the current
+/// directory and says what it brought.
+fn change(change: &zirk_cli::dependencies::Change) -> i32 {
+    use zirk_cli::dependencies::Change;
+    match zirk_cli::dependencies::apply(std::path::Path::new("."), change) {
+        Ok(applied) => {
+            let (done, name) = match change {
+                Change::Add(added) => ("Added", &added.name),
+                Change::Remove { name, .. } => ("Removed", name),
+            };
+            println!(
+                "{done} {}; {} locked dependencies.",
+                escape_display(name),
+                applied.locked
+            );
+            for warning in &applied.warnings {
+                eprintln!("warning: {warning}");
+            }
+            if !applied.introduced.is_empty() {
+                println!("The dependencies now require new capabilities:");
+                for (capability, packages) in &applied.introduced {
+                    let packages = packages.iter().cloned().collect::<Vec<_>>().join(", ");
+                    println!("  {capability} ({})", escape_display(&packages));
+                }
+                println!(
+                    "Nothing was granted: access is still asked for where it is used. See `zirk permissions diff .`."
+                );
+            }
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            "could not change the dependencies",
+            &escape_display(&error),
+            Some("`.zkinit` and `zirk.lock` are unchanged"),
         ),
     }
 }
@@ -591,6 +727,140 @@ fn collect_format_targets(path: &std::path::Path, output: &mut Vec<std::path::Pa
             output.push(child);
         }
     }
+}
+
+fn doc(args: &[String]) -> i32 {
+    let usage = "write `zirk doc [--all] [--out <directory>] [project]`";
+    let mut all = false;
+    let mut out = None;
+    let mut project = None;
+    let mut args_left = args.iter();
+    while let Some(arg) = args_left.next() {
+        match arg.as_str() {
+            "--all" => all = true,
+            "--out" => match args_left.next() {
+                Some(directory) => out = Some(std::path::PathBuf::from(directory)),
+                None => {
+                    return fail(
+                        codes::INVALID_USAGE,
+                        "`--out` needs a directory",
+                        "no directory follows it",
+                        Some(usage),
+                    );
+                }
+            },
+            other if !other.starts_with('-') && project.is_none() => {
+                project = Some(std::path::PathBuf::from(other));
+            }
+            other => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "unexpected argument",
+                    &format!("`zirk doc` does not take `{}`", escape_display(other)),
+                    Some(usage),
+                );
+            }
+        }
+    }
+    let root = project.unwrap_or_else(|| {
+        zirk_cli::project::discover(std::path::Path::new("."))
+            .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf))
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| ".".into())
+    });
+    let out = out.unwrap_or_else(|| root.join("build").join("doc"));
+    let failed = |cause: String| {
+        fail(
+            codes::UNREADABLE_FILE,
+            "could not generate the documentation",
+            &escape_display(&cause),
+            None,
+        )
+    };
+    let html = match zirk_cli::doc::render(&zirk_cli::doc::Options { root, all }) {
+        Ok(html) => html,
+        Err(zirk_cli::doc::Failure::Syntax(sink)) => {
+            let color = frontend::resolve_color(color_choice(args).as_deref());
+            eprint!("{}", frontend::render(&sink, false, color));
+            return 1;
+        }
+        Err(zirk_cli::doc::Failure::Message(cause)) => return failed(cause),
+    };
+    let page = out.join("index.html");
+    // Renamed into place, so a link already at that name is not written
+    // through and a page is never left half written.
+    let aside = out.join(format!(".index.html.{}", std::process::id()));
+    let written = std::fs::create_dir_all(&out)
+        .and_then(|()| std::fs::write(&aside, html))
+        .and_then(|()| std::fs::rename(&aside, &page));
+    if let Err(error) = written {
+        return failed(format!("{}: {error}", page.display()));
+    }
+    println!("Wrote {}", escape_display(&page.display().to_string()));
+    0
+}
+
+fn lint(args: &[String]) -> i32 {
+    let mut json = false;
+    let mut fail_on_warning = true;
+    let mut targets = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--fail-on=warning" => fail_on_warning = true,
+            "--fail-on=error" => fail_on_warning = false,
+            other if other.starts_with("--color=") => {}
+            other if other.starts_with('-') => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "unknown option",
+                    &format!("`zirk lint` has no option `{}`", escape_display(other)),
+                    Some("write `zirk lint [--json] [--fail-on=warning|error] [path]...`"),
+                );
+            }
+            other => targets.push(std::path::PathBuf::from(other)),
+        }
+    }
+    if targets.is_empty() {
+        targets.push(".".into());
+    }
+    let color = frontend::resolve_color(color_choice(args).as_deref());
+    let mut paths = Vec::new();
+    for target in &targets {
+        if let Err(error) = zirk_cli::lint::sources_of(target, &mut paths) {
+            return fail(
+                codes::UNREADABLE_FILE,
+                "could not list the sources",
+                &escape_display(&format!("{}: {error}", target.display())),
+                None,
+            );
+        }
+    }
+    let mut sources = zirk_diagnostics::SourceMap::new();
+    let mut sink = zirk_diagnostics::DiagnosticSink::new();
+    for path in paths {
+        let name = path
+            .strip_prefix(".")
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let name = escape_display(&name).into_owned();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => zirk_cli::lint::lint(&mut sources, name, text, &mut sink),
+            Err(error) => {
+                return fail(
+                    codes::UNREADABLE_FILE,
+                    "could not read a source file",
+                    &format!("{name}: {error}"),
+                    None,
+                );
+            }
+        }
+    }
+    if !sink.is_empty() {
+        eprint!("{}", frontend::render(&sink, json, color));
+    }
+    i32::from(sink.has_errors() || (fail_on_warning && sink.has_warnings()))
 }
 
 fn check(args: &[String]) -> i32 {
@@ -1092,6 +1362,37 @@ fn color_choice(args: &[String]) -> Option<String> {
         .find_map(|a| a.strip_prefix("--color=").map(|c| c.to_string()))
 }
 
+#[cfg(all(feature = "backend", unix))]
+fn bench(args: &[String]) -> i32 {
+    zirk_cli::bench_command::run(args)
+}
+
+#[cfg(not(all(feature = "backend", unix)))]
+fn bench(_args: &[String]) -> i32 {
+    fail(
+        codes::NOT_IMPLEMENTED,
+        "`zirk bench` is not available in this build",
+        "benchmarks need the compiler backend and a Unix host",
+        None,
+    )
+}
+
+#[cfg(all(feature = "backend", unix))]
+fn test(args: &[String]) -> i32 {
+    zirk_cli::test_command::run(args)
+}
+
+/// The runner isolates tests with Unix process groups and descriptors.
+#[cfg(not(all(feature = "backend", unix)))]
+fn test(_args: &[String]) -> i32 {
+    fail(
+        codes::NOT_IMPLEMENTED,
+        "`zirk test` is not available in this build",
+        "the test runner needs the compiler backend and a Unix host",
+        None,
+    )
+}
+
 /// Emits a diagnostic of the CLI itself and returns the exit code.
 fn fail(code: zirk_diagnostics::Code, message: &str, cause: &str, help: Option<&str>) -> i32 {
     let mut diagnostic = zirk_diagnostics::Diagnostic::error(code, message).with_cause(cause);
@@ -1304,6 +1605,8 @@ fn help() {
     println!("  check <file>       validate the frontend only");
     println!("  info FILE:LINE:COLUMN [--references]  describe the symbol at a source position");
     println!("  api <target> [name]  list the public API of a file, project, or std package");
+    println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
+    println!("  doc [project]      write the API page to build/doc (--all, --out)");
     println!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
     #[cfg(feature = "backend")]
     println!("  generate [project] [--check]  run locked project generators explicitly");
@@ -1338,6 +1641,13 @@ fn help() {
         println!("  run <file>         compile and run");
         println!("      --release      optimize the generated code");
     }
+    println!("  new <name>         create an application with a test");
+    println!("  add <package>      add a dependency and lock it (--dev)");
+    println!("  remove <package>   remove a dependency and lock the rest (--dev)");
+    #[cfg(all(feature = "backend", unix))]
+    println!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
+    #[cfg(all(feature = "backend", unix))]
+    println!("  bench              measure the project's `.bench.zrk` files, optimized");
     println!();
     println!("Options:");
     println!("      --json         emit diagnostics in structured form");

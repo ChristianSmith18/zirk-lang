@@ -1570,3 +1570,57 @@ fn tokenize(source: &str) -> Result<Vec<Token>, ProjectError> {
     }
     Ok(tokens)
 }
+
+/// Where a dependency section and its members are in the manifest text, for
+/// edits that leave the rest of the file as it was.
+pub(crate) struct SectionLayout {
+    /// Byte position of the closing brace.
+    pub close: usize,
+    /// Name and byte range, key to the end of its separator, of each member.
+    pub members: Vec<(String, std::ops::Range<usize>)>,
+}
+
+/// The layout of the top-level `section { ... }`, if the manifest has one.
+pub(crate) fn section_layout(
+    source: &str,
+    section: &str,
+) -> Result<Option<SectionLayout>, ProjectError> {
+    let mut parser = Parser {
+        source,
+        tokens: tokenize(source)?,
+        cursor: 0,
+    };
+    let mut depth = 0usize;
+    while !parser.is_eof() {
+        let token = &parser.tokens[parser.cursor];
+        match &token.kind {
+            TokenKind::Symbol('{') => depth += 1,
+            TokenKind::Symbol('}') => depth = depth.saturating_sub(1),
+            TokenKind::Atom(name) if depth == 0 && name == section => {
+                parser.cursor += 1;
+                parser.expect_symbol('{')?;
+                let mut members = Vec::new();
+                while !parser.next_is_symbol('}') {
+                    let Some(key) = parser.tokens.get(parser.cursor).cloned() else {
+                        return Err(ProjectError("unclosed `.zkinit` object".into()));
+                    };
+                    let (TokenKind::Atom(name) | TokenKind::String(name)) = key.kind else {
+                        return Err(ProjectError("expected an object field name".into()));
+                    };
+                    parser.cursor += 1;
+                    parser.expect_symbol(':')?;
+                    parser.value()?;
+                    parser.optional_symbol(';');
+                    parser.optional_symbol(',');
+                    let end = parser.tokens[parser.cursor - 1].end;
+                    members.push((name, key.start..end));
+                }
+                let close = parser.tokens[parser.cursor].start;
+                return Ok(Some(SectionLayout { close, members }));
+            }
+            _ => {}
+        }
+        parser.cursor += 1;
+    }
+    Ok(None)
+}

@@ -1,0 +1,184 @@
+package std.json;
+
+import { JSONLimits, JSONStreamChunk, JSONStreamError, JSONStreamReader, JSONStreamWriter } from std.json;
+import { File, OpenOptions } from std.fs::fs;
+import { Path } from std.path::path;
+
+// Where a document is read from. An implementation may suspend.
+share contract JSONSource {
+    // At most `max_bytes`; an empty array is the end of the input.
+    read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError>;
+}
+
+// Where a document is written to. An implementation may suspend.
+share contract JSONSink {
+    // Takes all of `bytes` or fails.
+    write(bytes: Array<Byte>): Result<Void, JSONStreamError>;
+}
+
+// Reads from a file the caller opened and closes.
+share class JSONFileSource implements JSONSource {
+    private inmut file: File;
+
+    construct(file: File) { this.file = file; }
+
+    read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError> {
+        return match this.file.read_async(max_bytes) {
+            Ok(bytes) => Ok(bytes);
+            Error(_) => Error(JSONStreamError.Io);
+        };
+    }
+}
+
+// Writes at the current position of a file the caller opened for writing and
+// closes.
+share class JSONFileSink implements JSONSink {
+    private inmut file: File;
+
+    construct(file: File) { this.file = file; }
+
+    write(bytes: Array<Byte>): Result<Void, JSONStreamError> {
+        mut rest: Array<Byte> = bytes;
+        mut failed = false;
+        while rest.length > 0 && !failed {
+            match this.file.write_async(rest) {
+                Ok(count) => {
+                    if count == 0 {
+                        failed = true;
+                    } else {
+                        rest = JSONFileSink.after(rest, count);
+                    }
+                }
+                Error(_) => { failed = true; }
+            };
+        }
+        if failed { return Error(JSONStreamError.Io); }
+        return Ok(JSONFileSink.unit());
+    }
+
+    private static after(bytes: Array<Byte>, count: UInt64): Array<Byte> {
+        mut rest: Array<Byte> = Array(bytes.length - count);
+        mut index: UInt64 = 0;
+        while index < rest.length {
+            rest[index] = bytes[count + index];
+            index += 1;
+        }
+        return rest;
+    }
+
+    private static unit(): Void { return; }
+}
+
+share class JSONStream {
+    // Reads one document to the end of the source, with the limits and syntax
+    // of `JSON.parse`. A failure publishes no value.
+    static read(source: JSONSource, limits: JSONLimits): Result<Dynamic, JSONStreamError> {
+        inmut reader = JSONStreamReader.create(limits);
+        mut failure: JSONStreamError? = null;
+        mut complete = false;
+        try {
+            mut more = true;
+            while more {
+                match source.read(65536 as UInt64) {
+                    Ok(bytes) => {
+                        if bytes.length == 0 {
+                            more = false;
+                        } else {
+                            match reader.push_bytes(bytes) {
+                                Ok(_) => { }
+                                Error(error) => {
+                                    failure = error;
+                                    more = false;
+                                }
+                            };
+                        }
+                    }
+                    Error(error) => {
+                        failure = error;
+                        more = false;
+                    }
+                };
+            }
+            complete = failure == null;
+        } finally {
+            if !complete { reader.cancel(); }
+        }
+        return match failure {
+            null => reader.finish();
+            error => Error(error);
+        };
+    }
+
+    // Writes the bytes of `JSON.stringify` in chunks of at most 64 KiB. After a
+    // failure the sink holds part of the document.
+    static write(sink: JSONSink, value: Dynamic, limits: JSONLimits): Result<Void, JSONStreamError> {
+        return match JSONStreamWriter.create(value, 65536 as UInt64, limits) {
+            Ok(writer) => JSONStream.drain(writer, sink);
+            Error(error) => Error(error);
+        };
+    }
+
+    private static drain(writer: JSONStreamWriter, sink: JSONSink): Result<Void, JSONStreamError> {
+        mut failure: JSONStreamError? = null;
+        try {
+            mut more = true;
+            while more {
+                match writer.next_chunk() {
+                    JSONStreamChunk.Data(text) => {
+                        match sink.write(JSONStream.bytes_of(text)) {
+                            Ok(_) => { }
+                            Error(error) => {
+                                failure = error;
+                                more = false;
+                            }
+                        };
+                    }
+                    JSONStreamChunk.End => { more = false; }
+                    JSONStreamChunk.Error(error) => {
+                        failure = error;
+                        more = false;
+                    }
+                };
+            }
+        } finally {
+            writer.cancel();
+        }
+        return match failure {
+            null => Ok(JSONStream.unit());
+            error => Error(error);
+        };
+    }
+
+    static read_file(path: Path, limits: JSONLimits): Result<Dynamic, JSONStreamError> {
+        mut outcome: Result<Dynamic, JSONStreamError> = Error(JSONStreamError.Io);
+        match File.open_async(path, OpenOptions.read_only()) with file {
+            Ok(file) => { outcome = JSONStream.read(JSONFileSource(file), limits); }
+            Error(_) => { }
+        };
+        return outcome;
+    }
+
+    // Creates or replaces the file at `path`.
+    static write_file(path: Path, value: Dynamic, limits: JSONLimits): Result<Void, JSONStreamError> {
+        inmut options = OpenOptions.write_only().with_create(true).with_truncate(true);
+        mut outcome: Result<Void, JSONStreamError> = Error(JSONStreamError.Io);
+        match File.open_async(path, options) with file {
+            Ok(file) => { outcome = JSONStream.write(JSONFileSink(file), value, limits); }
+            Error(_) => { }
+        };
+        return outcome;
+    }
+
+    private static bytes_of(text: String): Array<Byte> {
+        mut source = text.bytes();
+        mut bytes: Array<Byte> = Array(source.length);
+        mut index: UInt64 = 0;
+        while index < source.length {
+            bytes[index] = source[index];
+            index += 1;
+        }
+        return bytes;
+    }
+
+    private static unit(): Void { return; }
+}

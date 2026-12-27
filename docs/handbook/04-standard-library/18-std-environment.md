@@ -23,8 +23,7 @@ secret values remain redacted.
 > remain available as explicit convenience methods. The implemented
 > environment subset passes full-workspace native CI on macOS ARM64, Linux
 > x86_64, Linux ARM64, and Windows x86_64 (run 39359107965, compiler revision
-> b28daa7); debugger, snapshot, test-report, and additional reveal sinks remain
-> staged.
+> b28daa7); additional reveal sinks remain staged.
 
 ## Import and basic access
 
@@ -186,15 +185,22 @@ the proxy TLS identity before sending credentials, and never forwards proxy
 authorization through the destination tunnel. The client separately checks
 the proxy and destination grants. Formatting the proxy redacts its credentials.
 
-The current formatter, collection rendering, interpreter execution trace, and
-fatal runtime diagnostics redact secret payloads. Runtime end-to-end coverage
-checks direct formatting, nested list and map values, interpolation,
-secret-bearing throwables, and the JSON diagnostic output. The dedicated
-[maintainer checklist](../../development/SECRET_REDACTION_CHECKLIST.md) is a
-review gate for any new output sink. Debugger views, heap snapshots, test
-reports, and structured tool-output serializers are not implemented or remain
-unverified; none should be described as redaction-safe until it has
-sink-specific executable coverage.
+Every place that renders a runtime value redacts a secret, including one held
+in a class, tuple, enum, or collection, derived with `with_prefix`, captured by
+a closure, or carried by a thrown value:
+
+- formatting, `to_string()`, interpolation, and error messages show
+  `<redacted>`;
+- `JSON.stringify` and the other JSON writers, streaming included, write the
+  string `"<redacted>"` where the secret is;
+- reading the payload through an `Object` view or a JSON pointer finds no
+  property;
+- the debugger and the interpreter's execution trace show `<redacted>`;
+- a generated JSON codec cannot be declared for a `SecretString` field.
+
+The [rendering inventory](../../development/SECRET_REDACTION_CHECKLIST.md) lists
+each place with its code location and test, and is a review gate for any new
+one. The toolchain has no heap snapshot, test runner, or logging library yet.
 
 `SecretString` prevents accidental disclosure through ordinary language sinks; it is not a locked or zeroizing heap allocation. The runtime zeroizes the temporary native copy after transferring the value into the managed heap, but the managed value follows ordinary garbage-collector lifetime and is not promised to be erased when collected.
 

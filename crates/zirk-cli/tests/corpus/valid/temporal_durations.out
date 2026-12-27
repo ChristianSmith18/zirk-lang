@@ -1,0 +1,38 @@
+P9DT3H4M5.006007008S
+30m
+0s
+components overflow
+1h30m = PT1H30M0S
+-1h 30m = -PT1H30M0S
++1.5s = PT0H0M1.5S
+2w3d = P17DT0H0M0S
+P1DT2H = P1DT2H0M0S
+-PT0.5S = -PT0H0M0.5S
+PT1,5M = PT0H1M30S
+P1M rejected
+P1Y rejected
+1mo rejected
+30m1h rejected
+PT rejected
+ rejected
+- rejected
+9999999999999w rejected
+1.0000000001s rejected
+true
+true
+true
+true
+1h 2m
+1h
+1 hora y 2 minutos
+en: 1 hour, 2 minutes
+es: 1 hora y 2 minutos
+fr: 1 heure et 2 minutes
+ru: 1 час 2 минуты
+ar: ساعة ودقيقتان
+ru: 5 часов 5 минут
+en: -2 days, 1 millisecond
+es-CL: 0 segundos
+qqq: unsupported
+not a tag: unsupported
+LocaleError

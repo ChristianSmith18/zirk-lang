@@ -5,6 +5,17 @@ use std::borrow::Cow;
 
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+/// What a secret value renders as.
+pub const REDACTED: &str = "<redacted>";
+
+/// The field of `std.environment.SecretString` that holds its payload. A class
+/// with this field, its own or inherited, is a secret class.
+pub const SECRET_PAYLOAD_FIELD: &str = "__secret_payload";
+
+/// The type tag a class descriptor gives a payload field, so the runtime never
+/// lists, reads, or serializes it.
+pub const CONCEALED_FIELD_TAG: u32 = u32::MAX;
+
 /// Characters that would let a value leave its own line, drive the terminal,
 /// reorder the text around it, or be there without being seen: every control,
 /// format, separator, private-use, and unassigned character but the ASCII

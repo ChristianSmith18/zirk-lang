@@ -34,6 +34,8 @@ mod executor;
 mod failure;
 #[path = "../src/host_signal.rs"]
 mod host_signal;
+#[path = "../src/input.rs"]
+mod input;
 #[path = "../src/io.rs"]
 mod io;
 #[path = "../src/journal.rs"]
@@ -88,6 +90,12 @@ mod sync_mutex;
 mod task;
 #[path = "../src/temporal.rs"]
 mod temporal;
+mod terminal {
+    // The measured paths never change the terminal.
+    pub(crate) fn restore_terminal() {}
+}
+#[path = "../src/test_channel.rs"]
+mod test_channel;
 #[path = "../src/timer.rs"]
 mod timer;
 

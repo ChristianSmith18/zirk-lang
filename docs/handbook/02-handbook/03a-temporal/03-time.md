@@ -55,7 +55,7 @@ A local clock reading without date or zone, validated at construction.
 | --- | --- | --- | --- |
 | `Time(hour, minute, second?, nanosecond?)` | `Time` | Validated construction; `Time(25, 0)` throws `InvalidTimeError` | implemented |
 | `Time.parse(text)` | `Result<Time, ParseError>` | Strict ISO `HH:MM[:SS[.frac]]` parsing | implemented |
-| `Time.parse(text, format?)` | `Result<Time, ParseError>` | Explicit-pattern parsing | not implemented; strict ISO parsing is available |
+| `Time.parse(text, format)` | `Result<Time, ParseError>` | Explicit-pattern parsing; hours and minutes are required | implemented |
 | `t.with_hour(h)` / `with_minute` / `with_second` / `with_nanosecond` | `Time` | Component replacement; an invalid result throws `InvalidTimeError` | implemented |
 | `t + duration` / `t - duration` | `TimeShift` | Clock form preserves wrapped time, signed duration, and signed day carry | implemented |
 | `t - other` | `Duration` | Signed same-day difference | implemented |

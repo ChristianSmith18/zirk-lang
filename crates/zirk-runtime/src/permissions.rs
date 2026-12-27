@@ -18,6 +18,8 @@ use zirk_runtime_core::permission_grant::{
     SignedPermissionHistoryEvent, VerifiedPermissionGrant,
 };
 
+use crate::filesystem::paths;
+
 const RUNTIME_GRANT_ENV: &str = "ZIRK_RUNTIME_PERMISSION_GRANT";
 static VERIFIED_GRANT: OnceLock<Option<VerifiedPermissionGrant>> = OnceLock::new();
 static LIVE_SCOPES: OnceLock<RwLock<PermissionScopes>> = OnceLock::new();
@@ -211,7 +213,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     }
 
     let requester = requester_text(identity);
-    let _ = crate::io::flush_stdout();
+    let _terminal = crate::terminal::prompt_guard();
     eprint!(
         "{}",
         prompt_text(
@@ -318,7 +320,7 @@ pub fn request_filesystem_operation(
         return false;
     }
 
-    let _ = crate::io::flush_stdout();
+    let _terminal = crate::terminal::prompt_guard();
     eprint!(
         "{}",
         prompt_text(
@@ -423,7 +425,11 @@ fn filesystem_resource_starts_with(resource: &str, root: &str) -> bool {
     }
     #[cfg(not(windows))]
     {
-        Path::new(resource).starts_with(Path::new(root))
+        // Whole native components, whichever spelling either path uses.
+        match (paths::host_path(resource), paths::host_path(root)) {
+            (Ok(resource), Ok(root)) => resource.starts_with(root),
+            _ => false,
+        }
     }
 }
 
@@ -528,17 +534,18 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
         "environment.read" | "secrets.read" => validate_name(resource).is_ok(),
         "environment.list_names" => resource == "all environment names",
         "filesystem.read" | "filesystem.write" | "filesystem.metadata" => {
-            let path = Path::new(resource);
+            // The codec rejects NUL and any spelling it would not produce.
+            let Ok(path) = paths::host_path(resource) else {
+                return false;
+            };
             path.is_absolute()
-                && !resource.is_empty()
-                && !resource.contains('\0')
                 && path.components().all(|component| {
                     !matches!(
                         component,
                         std::path::Component::CurDir | std::path::Component::ParentDir
                     )
                 })
-                && path.to_str() == Some(resource)
+                && paths::spelled(&path).as_deref() == Ok(resource)
         }
         "process.execute" | "process.shell" => false,
         "native.call" => resource == NATIVE_RESOURCE,
@@ -676,7 +683,18 @@ fn denial_text(attempted: &str, resource: &str, requester: &str) -> String {
     )
 }
 
+/// Every denial reaches a test runner, so that a case that failed after one is
+/// reported as that. The warning below is printed once.
+fn report_denial_to_test_runner(capability: &str, resource: &str) {
+    crate::test_channel::send(
+        zirk_runtime_core::test_protocol::DENIED,
+        0,
+        [capability, resource, "", ""],
+    );
+}
+
 fn warn_denied(capability: &str, resource: &str, requester: &str) {
+    report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mut warned = warned
@@ -694,6 +712,7 @@ fn warn_scoped_denial(
     extent: FilesystemScopeExtent,
     requester: &str,
 ) {
+    report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{operation}\0{extent:?}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mut warned = warned
@@ -1300,15 +1319,56 @@ mod tests {
         ));
         assert!(is_canonical_resource("environment.read", "APP_MODE"));
         assert!(!is_canonical_resource("environment.read", "BAD=NAME"));
-        assert!(is_canonical_resource(
-            "filesystem.metadata",
+        let absolute = if cfg!(windows) {
+            r"C:\tmp\zirk-metadata-scope.txt"
+        } else {
             "/tmp/zirk-metadata-scope.txt"
-        ));
+        };
+        assert!(is_canonical_resource("filesystem.metadata", absolute));
         assert!(!is_canonical_resource(
             "filesystem.metadata",
             "../secret.txt"
         ));
         assert!(!is_canonical_resource("process.execute", "/usr/bin/tool"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_native_path_is_its_own_resource_and_is_shown_with_its_bytes() {
+        let canonical = |path| is_canonical_resource("filesystem.read", path);
+        assert!(canonical("\0/tmp/bad-\\xFF"));
+        for forged in [
+            "\0/tmp/plain",
+            "\0/tmp/bad-\\xff",
+            "\0/tmp/bad-\\xFF/../x",
+            "\0/tmp/\\x00\\xFF",
+            "\0tmp/bad-\\xFF",
+            "/tmp/a\0b",
+            "",
+        ] {
+            assert!(!canonical(forged), "{forged:?}");
+        }
+
+        let inside = filesystem_resource_starts_with;
+        assert!(inside("\0/data/bad-\\xFF", "/data"));
+        assert!(inside("\0/bad-\\xFF/file", "\0/bad-\\xFF"));
+        assert!(!inside("\0/bad-\\xFF\\xFE", "\0/bad-\\xFF"));
+        assert!(!inside("\0/data-\\xFF", "/data"));
+        assert!(!inside("/bad-\u{fffd}/file", "\0/bad-\\xFF"));
+
+        let shown = |path| {
+            prompt_text("app", "read a file", "filesystem.read", path, None, "app")
+                .lines()
+                .find(|line| line.contains("Resource:"))
+                .unwrap()
+                .to_owned()
+        };
+        assert_eq!(
+            shown("\0/tmp/bad-\\xFF"),
+            r"  Resource: \u{0}/tmp/bad-\\xFF"
+        );
+        // A Unicode name that spells the escape stays distinct.
+        assert_ne!(shown("\0/tmp/bad-\\xFF"), shown("/tmp/bad-\\xFF"));
     }
 
     #[test]

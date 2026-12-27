@@ -9,6 +9,9 @@
 //! with its expected output; the invalid ones have their diagnostics captured
 //! as snapshots so a change in wording is visible in review.
 
+#[path = "common/orphans.rs"]
+mod orphans;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -17,11 +20,12 @@ use zirk_runtime_core::display::escape_display;
 type TestCommand = Command;
 
 // Native project startup can compile substantial standard-library code before
-// binding the test server. Keep loopback clients alive for up to one minute.
-const LOOPBACK_CONNECT_ATTEMPTS: usize = 1_200;
+// binding the test server. Keep loopback clients alive for up to ten minutes.
+const LOOPBACK_CONNECT_ATTEMPTS: usize = 12_000;
 
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
+    orphans::end_programs_if_interrupted();
     // The test binary lives in `<target>/<profile>/deps/`; the CLI is one level
     // up, next to the runtime static library it needs to link.
     let exe = std::env::current_exe().expect("the test executable");
@@ -49,6 +53,7 @@ fn corpus(kind: &str) -> PathBuf {
 /// A private working directory per test, so parallel runs do not collide over
 /// the `build/` directory.
 fn workspace(name: &str) -> PathBuf {
+    watch_current_test();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("working directory");
@@ -56,9 +61,75 @@ fn workspace(name: &str) -> PathBuf {
 }
 
 /// Limit for a spawned `zirk run` to reach its first network or filesystem
-/// step. It covers compiling and linking the fixture, which can take over ten
-/// seconds on a busy Intel runner; it does not bound the behavior under test.
-const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// step. It covers compiling and linking the fixture, which can take over three
+/// minutes for a framework demo on a busy Intel runner; it does not bound the
+/// behavior under test.
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether a failed connection only means that the fixture is still compiling.
+/// Windows retries a refused loopback connection, so it reports a timeout.
+fn listener_is_not_ready(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Longest time a single test may take. The slowest one, the valid corpus,
+/// needs fifteen minutes on the Windows runner.
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Ends the test binary, naming the test, when one waits forever for a peer
+/// that already gave up. Without it the whole CI job hangs with no evidence.
+fn watch_current_test() {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, Once};
+    use std::thread::ThreadId;
+    use std::time::Instant;
+
+    static RUNNING: Mutex<Option<HashMap<ThreadId, (String, Instant)>>> = Mutex::new(None);
+    static WATCHDOG: Once = Once::new();
+
+    struct Finished(ThreadId);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            if let Ok(mut running) = RUNNING.lock()
+                && let Some(running) = running.as_mut()
+            {
+                running.remove(&self.0);
+            }
+        }
+    }
+    thread_local! {
+        static GUARD: Finished = {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed").to_owned();
+            RUNNING
+                .lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(thread.id(), (name, Instant::now()));
+            Finished(thread.id())
+        };
+    }
+
+    GUARD.with(|_| {});
+    WATCHDOG.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let running = RUNNING.lock().unwrap();
+                let stuck = running.iter().flatten().find_map(|(_, (name, started))| {
+                    (started.elapsed() > TEST_LIMIT).then(|| name.clone())
+                });
+                if let Some(name) = stuck {
+                    eprintln!("test {name} did not finish within {TEST_LIMIT:?}; stopping");
+                    std::process::exit(101);
+                }
+            }
+        });
+    });
+}
 
 /// Waits for a spawned server fixture, failing instead of hanging when its peer
 /// gave up first and the server keeps waiting for a connection.
@@ -77,7 +148,7 @@ fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::pro
 
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let limit = STARTUP_TIMEOUT * 3;
+    let limit = STARTUP_TIMEOUT * 2;
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -1869,29 +1940,6 @@ fn several_files_state_the_phase_they_arrive_in() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("Phase 6"), "{stderr}");
-}
-
-#[test]
-fn later_subcommands_name_their_phase() {
-    for (subcommand, phase) in [
-        // The CLI surface belongs to Phase 6, except for `check` which is now
-        // implemented and no longer reports a future phase.
-        ("test", "Phase 6"),
-        ("new", "Phase 6"),
-        ("doc", "Phase 7"),
-    ] {
-        let output = TestCommand::new(compiler())
-            .arg(subcommand)
-            .output()
-            .expect("run the compiler");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
-        assert!(
-            stderr.contains(phase),
-            "`zirk {subcommand}` must say it arrives in {phase}:\n{stderr}"
-        );
-    }
 }
 
 #[test]
@@ -8172,7 +8220,7 @@ fn main(): Void {{
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let mut stream = loop {
                 match std::net::TcpStream::connect(address) {
                     Ok(stream) => break stream,
@@ -8244,7 +8292,7 @@ fn main(): Void {{
         bodies[1]
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "request-closed\nrequest-closed\nrequest-closed\napplication-closed\nserved"
     );
 }
@@ -8288,7 +8336,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         .expect("start the FastAPI-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for (path, body) in [("/items/2", "3"), ("/items/0", "3"), ("/items/9", "3")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8305,14 +8353,14 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8407,7 +8455,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .expect("start the NestJS-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for authorization in [None, Some("Bearer demo")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8424,14 +8472,14 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8646,7 +8694,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "closed-first\nstartup failure retained\ncleanup failure retained"
     );
 }
@@ -9975,7 +10023,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -10079,7 +10127,7 @@ fn main(): Void {{
     }
     let response = result.unwrap();
     assert_eq!(response, (200, "h2 2".to_owned()));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -10699,7 +10747,7 @@ fn bundled_std_net_udp_bound_socket_uses_separate_listen_and_send_grants() {
 
     let mut remaining = String::new();
     output.read_to_string(&mut remaining).unwrap();
-    let status = run.wait_with_output().unwrap();
+    let status = wait_within_limit(run).unwrap();
     assert!(
         status.status.success(),
         "stdout: {remaining}\nstderr: {}",
@@ -11061,7 +11109,7 @@ fn main(): Void {{
         "omitting heartbeat_ms must disable heartbeats: {quiet_response:?}"
     );
 
-    let output = server.wait_with_output().unwrap();
+    let output = wait_within_limit(server).unwrap();
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",
@@ -11381,15 +11429,12 @@ fn main(): Void {{
         let mut responses = Vec::new();
         for body in requests {
             let mut stream = None;
-            // First run compiles the server in this workspace; allow slower
-            // native Linux CI hosts enough time before treating startup as a
-            // bind failure.
-            for _ in 0..500 {
+            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
                 if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                     stream = Some(connected);
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(50));
             }
             let mut stream = stream.expect("multipart server should accept a connection");
             write!(stream, "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=\"zirk-boundary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -11400,7 +11445,7 @@ fn main(): Void {{
         }
         responses
     });
-    let output = run.wait_with_output().expect("wait for multipart server");
+    let output = wait_within_limit(run).expect("wait for multipart server");
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -13816,7 +13861,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "stream write complete\n"
     );
     assert_eq!(
@@ -14990,6 +15035,151 @@ fn main(): Void {{
     assert_eq!(
         normalize(&String::from_utf8_lossy(&run.stdout)),
         "200\nclient closed\n"
+    );
+    proxy.join().unwrap();
+}
+
+#[test]
+fn writing_through_an_object_view_leaves_the_sent_secret_unchanged() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let byte_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+
+    let proxy_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let proxy_address = proxy_listener.local_addr().unwrap();
+    let proxy = std::thread::spawn(move || {
+        for _ in 0..2 {
+            let (stream, _) = proxy_listener.accept().unwrap();
+            let mut reader = BufReader::new(stream);
+            let mut request_line = String::new();
+            reader.read_line(&mut request_line).unwrap();
+            assert_eq!(request_line, "GET http://127.0.0.1:1/path HTTP/1.1\r\n");
+            let mut saw_auth = false;
+            loop {
+                let mut header = String::new();
+                reader.read_line(&mut header).unwrap();
+                if header == "\r\n" || header.is_empty() {
+                    break;
+                }
+                if let Some((name, value)) = header.split_once(':')
+                    && name.eq_ignore_ascii_case("proxy-authorization")
+                {
+                    saw_auth = value.trim() == "Basic dXNlcjpzZWNyZXQ=";
+                }
+            }
+            assert!(saw_auth, "proxy authorization was not sent to the proxy");
+            reader
+                .into_inner()
+                .write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Length: 6\r\nConnection: close\r\n\r\nproxy!",
+                )
+                .unwrap();
+        }
+    });
+
+    let project = workspace("secret_object_write");
+    let home = workspace("secret_object_write_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"std.http.proxy.auth.fixture\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nconnect: {{ origins: [\"http://127.0.0.1:1\", \"http://127.0.0.1:{}\"]; during: runtime; }}\n}}\n}}\n",
+            proxy_address.port()
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"),
+        format!(
+            r#"import {{ SecretString }} from std.environment;
+import {{ HTTPClient, HTTPProxy, HTTPMethod, HTTPHeaders, URL }} from std.http;
+import {{ JSON }} from std.json;
+import {{ stdout }} from std.io;
+class Token extends SecretString {{ construct(value: String) {{ super(value); }} }}
+
+fn overwrite(secret: SecretString): Void {{
+    mut open: Object = secret;
+    try {{
+        open.__secret_payload = "written";
+        stdout.println("wrote");
+    }} catch RuntimeError(_) {{
+        stdout.println("rejected");
+    }}
+    try {{
+        inmut read: String = open.__secret_payload as String;
+        stdout.println(read);
+    }} catch RuntimeError(_) {{
+        stdout.println("absent");
+    }}
+    stdout.println(secret);
+    try {{
+        stdout.println(JSON.stringify(secret));
+    }} catch JsonConversionError(_) {{
+        stdout.println("unrepresentable");
+    }}
+}}
+fn send(secret: SecretString): Void {{
+    overwrite(secret);
+    match URL.parse("http://127.0.0.1:{}") {{
+        Error(_) => stdout.println("proxy URL invalid");
+        Ok(proxy_url) => match HTTPProxy.create_authenticated(proxy_url, secret) {{
+            Error(_) => stdout.println("proxy configuration rejected");
+            Ok(proxy) => {{
+                mut certificate: Array<Byte> = [{certificate}];
+                mut roots: Array<Array<Byte>> = [certificate];
+                match HTTPClient.create_with_proxy_and_trust_roots(proxy, roots, 2) {{
+                    Error(error) => stdout.println(error.to_string());
+                    Ok(client) => match URL.parse("http://127.0.0.1:1/path") {{
+                        Error(_) => stdout.println("destination URL invalid");
+                        Ok(url) => {{
+                            mut empty: Array<Byte> = [];
+                            match client.request(HTTPMethod.Get, url, empty, HTTPHeaders.create()) {{
+                                Error(error) => stdout.println(error.to_string());
+                                Ok(response) => stdout.println(response.status_code());
+                            }}
+                            _ = client.close();
+                            stdout.println("client closed");
+                        }}
+                    }}
+                }}
+            }}
+        }}
+    }}
+}}
+fn main(): Void {{
+    send(SecretString("user:secret"));
+    send(Token("user:secret"));
+}}
+main();"#,
+            proxy_address.port(),
+            certificate = byte_literal(certificate)
+        ),
+    )
+    .unwrap();
+
+    seed_exact_test_consent(&project, &home);
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run the object write fixture");
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stderr)
+    );
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&run.stdout)),
+        "wrote\nwritten\n<redacted>\n\"<redacted>\"\n200\nclient closed\nwrote\nwritten\n<redacted>\n\"<redacted>\"\n200\nclient closed\n"
     );
     proxy.join().unwrap();
 }
@@ -17376,7 +17566,7 @@ fn main(): Void {
     assert_eq!(unlock_result, 0, "release the external contention lock");
     drop(host_lock);
 
-    let output = child.wait_with_output().expect("collect async lock output");
+    let output = wait_within_limit(child).expect("collect async lock output");
     assert!(
         sibling_progressed_while_locked,
         "the sibling async write should finish while the host still holds the lock; stdout: {}; stderr: {}",
@@ -18251,6 +18441,129 @@ fn main(): Void {
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
 }
 
+#[test]
+fn collections_prefixed_names_are_reserved_only_beside_the_bundled_pipeline() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         import { List } from std.collections;\n\
+         fn __zirk_iter_map(value: Int32): Int32 { return value; }\n\
+         fn main(): Void {\n\
+             mut list: List<Int32> = [1];\n\
+             for value in list.take(1) { stdout.println(value.to_string()); }\n\
+         }\n\
+         main();\n",
+        "collections_reserved_prefix",
+        &[],
+    );
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`__zirk_iter_map` uses a reserved name"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn collections_conversions_reject_keys_that_are_not_admitted() {
+    let output = zirk_with_env(
+        "import { List } from std.collections;\n\
+         fn main(): Void {\n\
+             mut inner: List<Int32> = [1];\n\
+             mut outer: List<List<Int32>> = [inner];\n\
+             mut pairs: List<Tuple<List<Int32>, Int32>> = [(inner, 1)];\n\
+             inmut set: Set<List<Int32>> = outer.to_set();\n\
+             inmut map: Map<List<Int32>, Int32> = pairs.to_map();\n\
+         }\n\
+         main();\n",
+        "collections_unadmitted_keys",
+        &[],
+    );
+    assert_ne!(output.status, 0);
+    for expected in [
+        "`Set` cannot use `List<Int32>` as its element type",
+        "`Map` cannot use `List<Int32>` as its key type",
+    ] {
+        assert!(
+            output.stderr.contains(expected),
+            "stderr:\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn temporal_library_corpus_programs_run_natively() {
+    for name in [
+        "temporal_period_arithmetic",
+        "temporal_durations",
+        "temporal_clocks",
+        "temporal_monotonic_clock",
+        "generic_class_built_in_generic_code",
+        "duration_negation_as_argument",
+        "temporal_duration_period_members",
+        "temporal_pattern_parsing",
+        "temporal_zones",
+        "temporal_typed_values",
+    ] {
+        let source = corpus("valid").join(format!("{name}.zrk"));
+        let output = zirk_with_runtime_env("run", &source, name, &format!("{name}.zrk"), &[], &[]);
+        assert_eq!(
+            output.status, 0,
+            "{name}\nstdout:\n{}\nstderr:\n{}",
+            output.stdout, output.stderr
+        );
+        let expected = std::fs::read_to_string(corpus("valid").join(format!("{name}.out")))
+            .expect("the program has an expected output");
+        assert_eq!(normalize(&output.stdout), normalize(&expected), "{name}");
+    }
+}
+
+#[test]
+fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
+    let source = corpus("host").join("temporal_system_zone.zrk");
+    for (tz, expected) in [
+        ("Europe/Madrid", "Europe/Madrid"),
+        ("Not/AZone", "no valid zone"),
+        ("", "no valid zone"),
+    ] {
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            "temporal_system_zone",
+            "temporal_system_zone.zrk",
+            &[],
+            &[("TZ", tz)],
+        );
+        assert_eq!(output.status, 0, "{tz}: {}", output.stderr);
+        assert_eq!(
+            normalize(&output.stdout),
+            format!("true\n0\n{expected}\n"),
+            "{tz}"
+        );
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn a_clock_uses_the_host_offset_of_its_own_instant() {
+    let source = corpus("host").join("temporal_host_offset.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "temporal_host_offset",
+        "temporal_host_offset.zrk",
+        &[],
+        &[("TZ", "Europe/Madrid")],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "2026-01-16T00:30:00\n2026-07-16T01:30:00\nP14M\nP14M P14M\n"
+    );
+}
+
 /// Consent given to the application's own code.
 fn application_scopes(
     resources: zirk_runtime_core::permission_grant::ResourceScopes,
@@ -18829,6 +19142,903 @@ fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
     assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
 }
 
+/// An invalid `splice` or `remove_at` position stops like any invalid index,
+/// before the list changes.
+#[test]
+fn collections_structural_positions_are_checked() {
+    for (name, call) in [
+        ("splice_start", "list.splice(3, 0, [9]);"),
+        ("splice_count", "list.splice(1, 2, [9]);"),
+        ("remove_at", "list.remove_at(2);"),
+    ] {
+        let source = format!(
+            "import {{ stdout }} from std.io;\nimport {{ List }} from std.collections;\n\
+             fn main(): Void {{ mut list: List<Int32> = [1, 2]; {call} stdout.println(\"changed\"); }}\nmain();\n"
+        );
+        let output = zirk_with_env(&source, name, &[]);
+        assert_ne!(output.status, 0, "{name}: {}", output.stdout);
+        assert!(!output.stdout.contains("changed"), "{name}");
+        assert!(
+            output.stderr.contains("index out of bounds"),
+            "{name}: {}",
+            output.stderr
+        );
+    }
+}
+
+/// Runs a project that holds the given network permissions.
+fn run_network_fixture(name: &str, permissions: &str, source: String) -> (PathBuf, PathBuf) {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"std.http.values.fixture\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\n{permissions}\n}}\n}}\n"
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    seed_exact_test_consent(&project, &home);
+    (project, home)
+}
+
+fn run_command((project, home): &(PathBuf, PathBuf)) -> TestCommand {
+    let mut command = TestCommand::new(compiler());
+    command
+        .args(["run", "."])
+        .current_dir(project)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"));
+    command
+}
+
+fn free_loopback_address() -> std::net::SocketAddr {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+}
+
+#[test]
+fn bundled_std_http_server_reads_parameters_and_cookies_by_name() {
+    use std::io::{Read, Write};
+
+    let address = free_loopback_address();
+    let source = format!(
+        r#"import {{ Cookie, HTTPParameter, HTTPRequest, HTTPResponse, HTTPRouteError, HTTPMethod, HTTPRouteParameters, HTTPRouter, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+
+fn show(value: HTTPParameter<Int32>): String {{
+    return match value {{
+        HTTPParameter.Value(number) => "int {{number}}";
+        HTTPParameter.Absent => "absent";
+        HTTPParameter.Invalid => "invalid";
+    }};
+}}
+
+fn user(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse {{
+    mut id: String = parameters.get("id") ?? "none";
+    stdout.println(id);
+    mut typed: String = show(parameters.get_int32("id"));
+    stdout.println(typed);
+    mut missing: String = show(parameters.get_int32("other"));
+    stdout.println(missing);
+    match request.query_parameters() {{
+        Ok(query) => {{
+            for tag in query.get_all("tag") {{ stdout.println(tag); }}
+            mut present: Boolean = query.contains("empty");
+            mut empty: String = query.get("empty") ?? "none";
+            stdout.println("{{present}} [{{empty}}]");
+            mut page: String = show(query.get_int32("page"));
+            stdout.println(page);
+        }}
+        Error(_) => stdout.println("malformed query");
+    }};
+    for cookie in request.cookies() {{
+        mut name: String = cookie.name();
+        mut value: String = cookie.value();
+        stdout.println("{{name}}={{value}}");
+        stdout.println(cookie.to_string());
+    }}
+    mut session: String = request.cookie("session") ?? "none";
+    stdout.println(session);
+    mut response: HTTPResponse = HTTPResponse.from_text(200, "ok");
+    match Cookie.create("issued", "server-secret", path: "/", http_only: true) {{
+        Ok(cookie) => match response.set_cookie(cookie) {{
+            Ok(_) => stdout.println("cookie set");
+            Error(_) => stdout.println("cookie refused");
+        }};
+        Error(_) => stdout.println("invalid cookie");
+    }};
+    return response;
+}}
+
+fn add(router: HTTPRouter, pattern: String): Void {{
+    match router.route(HTTPMethod.Get, pattern, user) {{
+        Ok(_) => stdout.println("routed");
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn main(): Void {{
+    match HTTPServer.bind("tcp://{address}") {{
+        Error(error) => stdout.println(error.to_string());
+        Ok(listener) => {{
+            mut router: HTTPRouter = HTTPRouter();
+            add(router, "/users/:id");
+            add(router, "/users/:name");
+            add(router, "/:kind/new");
+            match router.serve_and_close(listener, 2) {{
+                Error(error) => stdout.println(error.to_string());
+                Ok(_) => stdout.println("served");
+            }}
+        }}
+    }}
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_server_named_parameters",
+        &format!("listen: {{ addresses: [\"{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let child = run_command(&fixture)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the server program");
+    let exchange = |request: &str| {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut socket = loop {
+            match std::net::TcpStream::connect(address) {
+                Ok(socket) => break socket,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => panic!("could not reach the server: {error}"),
+            }
+        };
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+            .unwrap();
+        socket.write_all(request.as_bytes()).unwrap();
+        let mut response = String::new();
+        socket.read_to_string(&mut response).unwrap();
+        response
+    };
+    let first = exchange(&format!(
+        "GET /users/42?tag=a&tag=b&empty=&page=x HTTP/1.1\r\nHost: {address}\r\nCookie: session=abc; theme=dark; broken\r\nConnection: close\r\n\r\n"
+    ));
+    let second = exchange(&format!(
+        "GET /users/a%20b?q=%zz HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n"
+    ));
+    let output = child.wait_with_output().expect("server program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        "routed\nDuplicateRoute\nAmbiguousRoute\n\
+         42\nint 42\nabsent\na\nb\ntrue []\ninvalid\n\
+         session=abc\nCookie(session=<redacted>)\ntheme=dark\nCookie(theme=<redacted>)\nabc\ncookie set\n\
+         a b\ninvalid\nabsent\nmalformed query\nnone\ncookie set\n\
+         served\n"
+    );
+    for response in [first, second] {
+        assert!(
+            response
+                .contains("set-cookie: issued=server-secret; Path=/; HttpOnly; SameSite=Lax\r\n"),
+            "{response}"
+        );
+    }
+}
+
+#[test]
+fn bundled_std_http_client_persists_a_caller_owned_cookie_jar() {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen = Vec::new();
+        for request in 0..3 {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut cookie = String::from("-");
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if line.to_ascii_lowercase().starts_with("cookie:") {
+                    cookie = line[7..].trim().to_owned();
+                }
+            }
+            seen.push(cookie);
+            let cookies = if request == 0 {
+                "Set-Cookie: kept=yes; Max-Age=3600\r\nSet-Cookie: brief=yes\r\n"
+            } else {
+                ""
+            };
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 200 OK\r\n{cookies}Content-Length: 2\r\nConnection: close\r\n\r\nok"
+            )
+            .unwrap();
+        }
+        seen
+    });
+    let source = format!(
+        r#"import {{ Cookie, CookieJar, HTTPClient, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn get(client: HTTPClient, url: URL): Void {{
+    match client.get_following(url, 1) {{
+        Ok(response) => stdout.println(response.status_code());
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn with_jar(jar: CookieJar, url: URL, requests: Int32): Void {{
+    match HTTPClient.create(2) {{
+        Ok(client) => {{
+            match client.attach_cookie_jar(jar) {{
+                Ok(_) => stdout.println("attached");
+                Error(error) => stdout.println(error.to_string());
+            }};
+            mut sent: Int32 = 0;
+            while sent < requests {{
+                get(client, url);
+                sent += 1;
+            }}
+            _ = client.close();
+        }}
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn supply(jar: CookieJar, origin: URL, name: String): Void {{
+    match Cookie.create(name, "1") {{
+        Ok(cookie) => match jar.add(origin, cookie) {{
+            Ok(_) => stdout.println("added");
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn restore(document: String, url: URL): Void {{
+    match CookieJar.create() {{
+        Ok(jar) => {{
+            match jar.import_document(document) {{
+                Ok(count) => stdout.println("restored {{count}}");
+                Error(error) => stdout.println(error.to_string());
+            }};
+            with_jar(jar, url, 1);
+        }}
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn run(jar: CookieJar, url: URL, other: URL): Void {{
+    supply(jar, other, "elsewhere");
+    supply(jar, url, "mine");
+    with_jar(jar, url, 2);
+    match jar.export_document() {{
+        Ok(document) => restore(document, url);
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn main(): Void {{
+    match URL.parse("http://{address}/") {{
+        Ok(url) => match URL.parse("https://other.example/") {{
+            Ok(other) => match CookieJar.create() {{
+                Ok(jar) => run(jar, url, other);
+                Error(error) => stdout.println(error.to_string());
+            }};
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_client_caller_cookie_jar",
+        &format!("connect: {{ origins: [\"http://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let output = run_command(&fixture).output().expect("client program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        "added\nadded\nattached\n200\n200\nrestored 1\nattached\n200\n"
+    );
+    // The supplied session cookie, then both received ones, then only the
+    // persistent one that the document carried.
+    assert_eq!(
+        server.join().unwrap(),
+        ["mine=1", "mine=1; kept=yes; brief=yes", "kept=yes"]
+    );
+}
+
+/// Serves one HTTPS request, asking for a client certificate without requiring
+/// one, and reports whether the peer presented the expected one.
+fn optional_client_auth_server(
+    response: String,
+) -> (std::net::SocketAddr, std::thread::JoinHandle<bool>) {
+    use std::io::{BufRead, BufReader, Write};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(
+            include_bytes!("../../zirk-runtime/testdata/mtls-client-ca.der").to_vec(),
+        ))
+        .unwrap();
+    let verifier =
+        tokio_rustls::rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+            .allow_unauthenticated()
+            .build()
+            .unwrap();
+    let config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(
+                include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der").to_vec(),
+            )],
+            PrivateKeyDer::try_from(
+                include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der").to_vec(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let server = std::thread::spawn(move || {
+        let (socket, _) = listener.accept().unwrap();
+        socket
+            .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+            .unwrap();
+        let tls = tokio_rustls::rustls::StreamOwned::new(
+            tokio_rustls::rustls::ServerConnection::new(std::sync::Arc::new(config)).unwrap(),
+            socket,
+        );
+        let mut reader = BufReader::new(tls);
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let presented = reader
+            .get_ref()
+            .conn
+            .peer_certificates()
+            .is_some_and(|chain| {
+                chain[0].as_ref()
+                    == include_bytes!("../../zirk-runtime/testdata/mtls-client.der").as_slice()
+            });
+        reader.get_mut().write_all(response.as_bytes()).unwrap();
+        reader.get_mut().conn.send_close_notify();
+        let _ = reader.get_mut().flush();
+        presented
+    });
+    (address, server)
+}
+
+#[test]
+fn bundled_std_http_client_identity_stays_on_its_listed_origin_across_a_redirect() {
+    let (unlisted, unlisted_server) = optional_client_auth_server(
+        "HTTP/1.1 200 OK\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok".to_owned(),
+    );
+    let (listed, listed_server) = optional_client_auth_server(format!(
+        "HTTP/1.1 302 Found\r\nLocation: https://{unlisted}/\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ));
+    let der_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let root = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/tls-loopback-root.der"
+    ));
+    let certificate = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/mtls-client.der"
+    ));
+    let key = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/mtls-client-key.der"
+    ));
+    let other_key = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/tls-loopback-key.der"
+    ));
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPClientOptions, HTTPIdentityError, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn create(chain: Array<Array<Byte>>, key: Array<Byte>, origin: String, roots: Array<Array<Byte>>, options: HTTPClientOptions): Result<HTTPClient, HTTPIdentityError> {{
+    mut origins: List<String> = List();
+    origins.add(origin);
+    return HTTPClient.create_with_identity(chain, key, origins, options, roots);
+}}
+
+fn report(created: Result<HTTPClient, HTTPIdentityError>): Void {{
+    match created {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn follow(client: HTTPClient, url: URL): Void {{
+    match client.get_following(url, 2) {{
+        Ok(response) => stdout.println(response.status_code());
+        Error(error) => stdout.println(error.to_string());
+    }};
+    _ = client.close();
+}}
+
+fn run(options: HTTPClientOptions, url: URL): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    mut chain: Array<Array<Byte>> = [[{certificate}]];
+    mut key: Array<Byte> = [{key}];
+    mut other: Array<Byte> = [{other_key}];
+    mut garbage: Array<Byte> = [1 as Byte, 2 as Byte];
+    mut bad_chain: Array<Array<Byte>> = [[1 as Byte, 2 as Byte]];
+    report(create(chain, other, "https://{listed}", roots, options));
+    report(create(chain, garbage, "https://{listed}", roots, options));
+    report(create(bad_chain, key, "https://{listed}", roots, options));
+    report(create(chain, key, "http://{listed}", roots, options));
+    report(create(chain, key, "https://{listed}/path", roots, options));
+    report(create(chain, key, "https://*.example.com", roots, options));
+    match create(chain, key, "https://{listed}", roots, options) {{
+        Ok(client) => follow(client, url);
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn main(): Void {{
+    match HTTPClientOptions.create() {{
+        Ok(options) => match URL.parse("https://{listed}/") {{
+            Ok(url) => run(options, url);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_client_identity_redirect",
+        &format!(
+            "connect: {{ origins: [\"https://{listed}\", \"https://{unlisted}\"]; during: runtime; }}"
+        ),
+        source,
+    );
+    let output = run_command(&fixture).output().expect("identity program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        "KeyMismatch\nInvalidPrivateKey\nInvalidCertificate\nInvalidOrigin\nInvalidOrigin\nInvalidOrigin\n200\n"
+    );
+    assert!(
+        listed_server.join().unwrap(),
+        "the listed origin saw no identity"
+    );
+    assert!(
+        !unlisted_server.join().unwrap(),
+        "the redirect target received the identity"
+    );
+}
+
+#[test]
+fn bundled_std_http_websocket_uses_the_client_identity() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(CertificateDer::from(
+            include_bytes!("../../zirk-runtime/testdata/mtls-client-ca.der").to_vec(),
+        ))
+        .unwrap();
+    // This server refuses the handshake without a trusted certificate.
+    let verifier =
+        tokio_rustls::rustls::server::WebPkiClientVerifier::builder(std::sync::Arc::new(roots))
+            .build()
+            .unwrap();
+    let config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_client_cert_verifier(verifier)
+        .with_single_cert(
+            vec![CertificateDer::from(
+                include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der").to_vec(),
+            )],
+            PrivateKeyDer::try_from(
+                include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der").to_vec(),
+            )
+            .unwrap(),
+        )
+        .unwrap();
+    let acceptor = tokio_rustls::TlsAcceptor::from(std::sync::Arc::new(config));
+    let server = std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (socket, _) = tokio::time::timeout(STARTUP_TIMEOUT, listener.accept())
+                    .await
+                    .expect("no client connected")
+                    .unwrap();
+                let tls = acceptor.accept(socket).await.unwrap();
+                let mut websocket = tokio_tungstenite::accept_async(tls).await.unwrap();
+                let message = websocket.next().await.unwrap().unwrap();
+                websocket.send(message).await.unwrap();
+                while let Some(Ok(_)) = websocket.next().await {}
+            });
+    });
+    let der_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let root = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/tls-loopback-root.der"
+    ));
+    let certificate = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/mtls-client.der"
+    ));
+    let key = der_literal(include_bytes!(
+        "../../zirk-runtime/testdata/mtls-client-key.der"
+    ));
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPClientOptions, HTTPIdentityError, HTTPWebSocket, HTTPWebSocketMessage, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn echo(socket: HTTPWebSocket): Void {{
+    match socket.send(HTTPWebSocketMessage.Text("over mutual TLS")) {{
+        Ok(_) => stdout.println("sent");
+        Error(error) => stdout.println(error.to_string());
+    }};
+    match socket.receive() {{
+        Ok(message) => match message {{
+            HTTPWebSocketMessage.Text(value) => stdout.println(value);
+            _ => stdout.println("unexpected message");
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+    _ = socket.close();
+}}
+
+fn open(client: HTTPClient, url: URL): Void {{
+    mut protocols: List<String> = List();
+    match HTTPWebSocket.connect_with_client(client, url, "", protocols) {{
+        Ok(socket) => echo(socket);
+        Error(error) => stdout.println(error.to_string());
+    }};
+    _ = client.close();
+}}
+
+fn run(options: HTTPClientOptions, url: URL): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    mut chain: Array<Array<Byte>> = [[{certificate}]];
+    mut key: Array<Byte> = [{key}];
+    mut origins: List<String> = List();
+    origins.add("https://{address}");
+    match HTTPClient.create_with_identity(chain, key, origins, options, roots) {{
+        Ok(client) => open(client, url);
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn main(): Void {{
+    match HTTPClientOptions.create() {{
+        Ok(options) => match URL.parse("https://{address}/socket") {{
+            Ok(url) => run(options, url);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_websocket_client_identity",
+        &format!("connect: {{ origins: [\"https://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let output = run_command(&fixture).output().expect("websocket program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(stdout, "sent\nover mutual TLS\n");
+    server.join().unwrap();
+}
+
+/// Answers one request per connection with what `reply` chooses for the path
+/// and the number of earlier requests for it. Returns each path with the time
+/// it arrived, once `requests` of them were served.
+fn scripted_http_server(
+    requests: usize,
+    reply: impl Fn(&str, usize) -> (u16, &'static str) + Send + 'static,
+) -> (
+    std::net::SocketAddr,
+    std::thread::JoinHandle<Vec<(String, std::time::Instant)>>,
+) {
+    use std::io::{BufRead, BufReader, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let mut seen: Vec<(String, std::time::Instant)> = Vec::new();
+        for _ in 0..requests {
+            let (socket, _) = listener.accept().unwrap();
+            socket
+                .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+                .unwrap();
+            let mut reader = BufReader::new(socket);
+            let mut first = String::new();
+            reader.read_line(&mut first).unwrap();
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+            }
+            let target = first.split(' ').nth(1).unwrap().to_owned();
+            let earlier = seen.iter().filter(|(path, _)| *path == target).count();
+            seen.push((target.clone(), std::time::Instant::now()));
+            let (status, fields) = reply(&target, earlier);
+            write!(
+                reader.get_mut(),
+                "HTTP/1.1 {status} Status\r\n{fields}Content-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        }
+        seen
+    });
+    (address, server)
+}
+
+#[test]
+fn bundled_std_http_responses_report_their_final_url_and_redacted_hops() {
+    let (address, server) = scripted_http_server(4, |path, _| match path {
+        "/start" => (302, "Location: /middle?token=secret#fragment\r\n"),
+        "/middle?token=secret" => (307, "Location: /end?key=hidden\r\n"),
+        _ => (200, ""),
+    });
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPResponse, HTTPError, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn show(received: Result<HTTPResponse, HTTPError>): Void {{
+    match received {{
+        Ok(response) => {{
+            stdout.println(response.status_code());
+            mut last: URL? = response.final_url();
+            match URL.parse("http://unused.test/") {{
+                Ok(unused) => {{
+                    mut shown: URL = last ?? unused;
+                    mut text: String = shown.as_string();
+                    stdout.println(text);
+                }}
+                Error(error) => stdout.println(error.to_string());
+            }};
+            for hop in response.redirects() {{
+                stdout.println(hop.to_string());
+                mut status: Int32 = hop.status();
+                mut method: String = hop.method();
+                stdout.println("{{method}} {{status}}");
+            }}
+            stdout.println(response.trace_json());
+        }}
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn run(client: HTTPClient, url: URL): Void {{
+    show(client.get_following(url, 5));
+    show(client.get_following(url, 0));
+    _ = client.close();
+    mut built: HTTPResponse = HTTPResponse.from_text(200, "local");
+    stdout.println(built.trace_json());
+}}
+
+fn main(): Void {{
+    match URL.parse("http://{address}/start") {{
+        Ok(url) => match HTTPClient.create(1) {{
+            Ok(client) => run(client, url);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_response_final_url",
+        &format!("connect: {{ origins: [\"http://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let output = run_command(&fixture).output().expect("redirect program");
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let base = format!("http://{address}");
+    assert_eq!(
+        stdout,
+        format!(
+            "200\n{base}/end?key=hidden\n\
+             GET 302 {base}/middle?redacted\nGET 302\n\
+             GET 307 {base}/end?redacted\nGET 307\n\
+             {{\"url\":\"{base}/end?redacted\",\"redirects\":[\
+             {{\"method\":\"GET\",\"status\":302,\"destination\":\"{base}/middle?redacted\"}},\
+             {{\"method\":\"GET\",\"status\":307,\"destination\":\"{base}/end?redacted\"}}]}}\n\
+             RedirectLimit\n\
+             {{\"url\":\"\",\"redirects\":[]}}\n"
+        )
+    );
+    assert_eq!(server.join().unwrap().len(), 4);
+}
+
+#[test]
+fn bundled_std_http_client_retries_only_under_a_policy() {
+    let (address, server) = scripted_http_server(6, |path, earlier| match path {
+        "/flaky" if earlier == 0 => (503, "Retry-After: 1\r\n"),
+        "/flaky" => (200, ""),
+        "/slow" => (503, "Retry-After: 30\r\n"),
+        _ => (503, ""),
+    });
+    let source = format!(
+        r#"import {{ HTTPClient, HTTPError, HTTPHeaders, HTTPMethod, HTTPResponse, HTTPRetryPolicy, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn report(received: Result<HTTPResponse, HTTPError>): Void {{
+    match received {{
+        Ok(response) => stdout.println(response.status_code());
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn send(client: HTTPClient, method: HTTPMethod, path: String, policy: HTTPRetryPolicy): Void {{
+    mut body: Array<Byte> = Array(0);
+    match URL.parse("http://{address}{{path}}") {{
+        Ok(url) => report(client.request_with_retry_policy(method, url, body, HTTPHeaders.create(), policy));
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn plain(client: HTTPClient): Void {{
+    mut body: Array<Byte> = Array(0);
+    match URL.parse("http://{address}/busy") {{
+        Ok(url) => report(client.request(HTTPMethod.Get, url, body, HTTPHeaders.create()));
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn invalid(attempts: Int32, initial: UInt64, maximum: UInt64, status: Int32): Void {{
+    mut statuses: List<Int32> = List();
+    statuses.add(status);
+    match HTTPRetryPolicy.create(statuses, attempts, initial, maximum) {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn cancel_later(job: Job<Void>): Boolean {{
+    Timer.sleep(500ms);
+    job.cancel();
+    return true;
+}}
+
+// The job owns its client, so nothing crosses the task boundary.
+fn wait_long(): Void {{
+    mut statuses: List<Int32> = List();
+    statuses.add(503);
+    match HTTPRetryPolicy.create(statuses, 2, 10, 60000) {{
+        Ok(patient) => match HTTPClient.create(1) {{
+            Ok(own) => send(own, HTTPMethod.Get, "/slow", patient);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}
+
+fn run(client: HTTPClient, policy: HTTPRetryPolicy): Void {{
+    send(client, HTTPMethod.Post, "/flaky", policy);
+    send(client, HTTPMethod.Get, "/flaky", policy);
+    plain(client);
+    send(client, HTTPMethod.Get, "/busy", policy);
+    concurrent {{
+        inmut job = spawn {{
+            wait_long();
+        }};
+        inmut cancelled: Boolean = cancel_later(job);
+        _ = job;
+    }}
+    stdout.println("cancelled");
+}}
+
+fn main(): Void {{
+    invalid(0, 100, 200, 503);
+    invalid(11, 100, 200, 503);
+    invalid(2, 0, 200, 503);
+    invalid(2, 300, 200, 503);
+    invalid(2, 100, 60001, 503);
+    invalid(2, 100, 200, 200);
+    mut statuses: List<Int32> = List();
+    statuses.add(503);
+    match HTTPRetryPolicy.create(statuses, 2, 10, 2000) {{
+        Ok(policy) => match HTTPClient.create(1) {{
+            Ok(client) => run(client, policy);
+            Error(error) => stdout.println(error.to_string());
+        }};
+        Error(error) => stdout.println(error.to_string());
+    }};
+}}"#
+    );
+    let fixture = run_network_fixture(
+        "http_client_retry_policy",
+        &format!("connect: {{ origins: [\"http://{address}\"]; during: runtime; }}"),
+        source,
+    );
+    let started = std::time::Instant::now();
+    let output = run_command(&fixture).output().expect("retry program");
+    let elapsed = started.elapsed();
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    assert!(
+        output.status.success(),
+        "{stdout}{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        stdout,
+        "InvalidArgument\nInvalidArgument\nInvalidArgument\nInvalidArgument\nInvalidArgument\nInvalidArgument\n\
+         UnsupportedMethod\n200\n503\n503\ncancelled\n"
+    );
+    let seen = server.join().unwrap();
+    let paths: Vec<&str> = seen.iter().map(|(path, _)| path.as_str()).collect();
+    assert_eq!(
+        paths,
+        ["/flaky", "/flaky", "/busy", "/busy", "/busy", "/slow"]
+    );
+    assert!(
+        seen[1].1 - seen[0].1 >= std::time::Duration::from_secs(1),
+        "Retry-After was not honored"
+    );
+    // The cancelled wait was 30 seconds; compiling takes far less.
+    assert!(elapsed < std::time::Duration::from_secs(28), "{elapsed:?}");
+}
+
 #[test]
 fn collection_count_follows_allocated_memory_with_a_large_live_set() {
     let source = "import { stdout } from std.io;\n\
@@ -19026,6 +20236,27 @@ fn a_precompiled_package_keeps_its_names_apart_from_the_programs() {
 }
 
 #[test]
+fn a_precompiled_package_and_the_program_compare_their_own_records() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_equality",
+        "",
+        "type Label = { text: String };\n\
+         share fn alike(): Boolean { inmut a: Label = { text: \"a\" }; inmut b: Label = { text: \"a\" }; return a == b; }\n",
+        "import { alike } from acme.pre;\n\
+         import { stdout } from std.io;\n\
+         type Size = { width: Int32 };\n\
+         fn differ(): Boolean { inmut a: Size = { width: 1 }; inmut b: Size = { width: 2 }; return a != b; }\n\
+         stdout.println(alike());\n\
+         stdout.println(differ());\n",
+    );
+
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\ntrue\n");
+}
+
+#[test]
 fn a_program_contract_named_like_a_library_contract_is_the_programs_own() {
     let output = zirk_with_env(
         "import { stdout } from std.io;\n\
@@ -19116,4 +20347,49 @@ fn a_programs_enum_named_like_a_library_enum_has_none_of_its_members() {
 
     assert_ne!(output.status, 0, "{}", output.stdout);
     assert!(output.stderr.contains("error[E"), "{}", output.stderr);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_left_behind_by_an_interrupted_harness_is_ended() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // Stands in for the test process: it starts a program and never returns.
+    let mut harness = Command::new("/bin/sh")
+        .args(["-c", "sleep 600 >/dev/null & echo $!; wait"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the stand-in harness");
+    let mut line = String::new();
+    BufReader::new(harness.stdout.take().expect("piped stdout"))
+        .read_line(&mut line)
+        .expect("the program's process id");
+    let program = line.trim().to_owned();
+    let running = || {
+        Command::new("/bin/kill")
+            .args(["-0", &program])
+            .stderr(Stdio::null())
+            .status()
+            .expect("probe the program")
+            .success()
+    };
+
+    let mut watcher = orphans::watch(harness.id()).expect("start the watcher");
+    // Long enough for the watcher to have seen the program once.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(running(), "the program must run while its harness does");
+    harness.kill().expect("interrupt the harness");
+    harness.wait().expect("reap the harness");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let survived = running();
+    if survived {
+        let _ = Command::new("/bin/kill").args(["-9", &program]).status();
+    }
+    watcher.wait().expect("the watcher ends with its harness");
+    assert!(!survived, "the program outlived its harness");
 }

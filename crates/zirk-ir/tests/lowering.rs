@@ -295,7 +295,7 @@ fn stack_overflow_blocks(function: &Function) -> std::collections::HashSet<Block
 /// `synthesize_native_failure_bodies` lowers their bodies — every module's
 /// string table starts with these, whether or not the program itself ever
 /// names one of the classes or triggers a native check.
-const NATIVE_FAILURE_CODES: [&str; 49] = [
+const NATIVE_FAILURE_CODES: [&str; 52] = [
     "E_DIVISION_BY_ZERO",
     "E_INVALID_SHIFT",
     "E_INVALID_REPEAT",
@@ -329,6 +329,10 @@ const NATIVE_FAILURE_CODES: [&str; 49] = [
     "E_ALLOCATION",
     "E_EMPTY_COLLECTION",
     "E_ITERATOR_INVALIDATED",
+    // `complete-standard-libraries`: read-only views and lazy sequences.
+    "E_VIEW_INVALIDATED",
+    "E_EMPTY_ITERATION",
+    "E_UNEQUAL_LENGTH",
     // `date-and-time-types`: the errors the `Date`/`Time` constructors
     // throw.
     "E_INVALID_DATE",
@@ -5345,4 +5349,31 @@ fn spawn_inside_a_loop_threads_the_scope_id_through_a_slot() {
             ..
         }
     )));
+}
+
+/// Each type's comparison asks for the next one's: the test thread's stack is
+/// far too small to build them one inside another.
+#[test]
+fn comparing_a_long_chain_of_enums_builds_one_function_per_type() {
+    let types = 1000;
+    let mut source: String = (0..types - 1)
+        .map(|index| {
+            format!(
+                "enum E{index} {{ Go{index}(next: E{}), Stop{index}(value: Int32) }}\n",
+                index + 1
+            )
+        })
+        .collect();
+    source.push_str(&format!("enum E{} {{ Last(value: Int32) }}\n", types - 1));
+    source.push_str(
+        "fn same(a: E0, b: E0): Boolean { return a == b; }\n\
+         fn main(): Void { }",
+    );
+    let module = compile(&source);
+    let built = module
+        .functions
+        .iter()
+        .filter(|function| function.name.starts_with("equals$"))
+        .count();
+    assert_eq!(built, types);
 }

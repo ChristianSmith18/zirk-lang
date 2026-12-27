@@ -4,7 +4,9 @@ import { Instant, Duration, Date, Time, DateTime, Period, TimeZone } from std.ti
 enum Color { Red, Green }
 
 fn instant(at: Instant?): Void {
-    stdout.println("{at?.unix_seconds ?? -1} {at?.unix_milliseconds ?? -1} {at?.unix_nanoseconds ?? -1}");
+    stdout.println(
+        "{at?.unix_seconds ?? -1} {at?.unix_milliseconds ?? -1} {at?.unix_nanoseconds ?? -1}",
+    );
 }
 
 fn date(value: Date?): Void {
@@ -36,7 +38,7 @@ fn color(value: Color?): Void { stdout.println(value?.name ?? "-"); }
 fn main(): Void {
     match Instant.from_unix_seconds(7) {
         Ok(at) => { instant(at); }
-        Error(_) => {}
+        Error(_) => { }
     };
     instant(null);
     date(Date(2026, 12, 27));
@@ -49,7 +51,7 @@ fn main(): Void {
     duration(null);
     match TimeZone.parse("UTC") {
         Ok(utc) => { zone(utc); }
-        Error(_) => {}
+        Error(_) => { }
     };
     zone(null);
     text("ab");

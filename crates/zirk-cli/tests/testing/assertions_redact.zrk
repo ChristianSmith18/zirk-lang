@@ -1,0 +1,17 @@
+import { assert, expect, AssertionError } from std.testing;
+import { stdout } from std.io;
+import { SecretString } from std.environment;
+class Config { construct(key: SecretString) { this.key = key; } key: SecretString; }
+inmut left = SecretString("hunter2-left");
+inmut right = SecretString("hunter2-right");
+try {
+    assert.all([
+        (): Void => assert.is_null((left, 1)),
+        (): Void => assert.identical(Config(left), Config(right)),
+        (): Void => assert.is_null(left),
+    ]);
+} catch AssertionError(e) {
+    stdout.println(e.message());
+    stdout.println(e.actual());
+    stdout.println(e.expected());
+}

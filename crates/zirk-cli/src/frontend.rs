@@ -31,6 +31,18 @@ pub struct FrontendResult {
 /// On failure it returns `None` and `sink` contains the diagnostics that
 /// explain why. On success it returns the merged program and the checked tree.
 pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendResult> {
+    run_frontend_editing(path, &|_, _| {}, sink)
+}
+
+/// A change to the loaded program made before it is checked.
+pub type ProgramEdit<'a> = &'a dyn Fn(&mut zirk_ast::Program, &SourceMap);
+
+/// [`run_frontend`] with `edit` applied to the merged program.
+pub fn run_frontend_editing(
+    path: &Path,
+    edit: ProgramEdit<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<FrontendResult> {
     let mut loaded = load_target(path, sink)?;
     if sink.has_errors() {
         // Loading recovered enough to continue, but the errors already make the
@@ -56,6 +68,7 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
         );
         return None;
     }
+    edit(&mut program, &loaded.sources);
     if !install_framework_route_factory_placeholder(&mut loaded.sources, &mut program, sink) {
         return None;
     }
@@ -289,14 +302,16 @@ pub fn run_frontend_ide_with_overlay_cancellable(
     {
         return None;
     }
-    let only_unresolved_imports = sink
-        .diagnostics()
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
-        .all(|diagnostic| {
-            diagnostic.code == crate::codes::UNREADABLE_FILE
-                || diagnostic.code == crate::codes::PACKAGE_RESOLUTION
-        });
+    // A dropped error may be of any kind.
+    let only_unresolved_imports = sink.suppressed() == 0
+        && sink
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
+            .all(|diagnostic| {
+                diagnostic.code == crate::codes::UNREADABLE_FILE
+                    || diagnostic.code == crate::codes::PACKAGE_RESOLUTION
+            });
     if sink.has_errors() && !only_unresolved_imports {
         return None;
     }
@@ -1050,6 +1065,7 @@ fn check_generated_component_templates(
             zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
         }
     };
+    sink.carry_dropped(&generated_diagnostics);
     for diagnostic in generated_diagnostics.diagnostics() {
         let mut diagnostic = diagnostic.clone();
         if let Some(line) = diagnostic
@@ -1671,6 +1687,7 @@ fn check_generated_persistence_mappings(
             zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
         }
     };
+    sink.carry_dropped(&generated_diagnostics);
     for diagnostic in generated_diagnostics.diagnostics() {
         let mut diagnostic = diagnostic.clone();
         if let Some(line) = diagnostic
@@ -2066,6 +2083,7 @@ fn check_generated_provider_factories(
             zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
         }
     };
+    sink.carry_dropped(&generated_diagnostics);
     for diagnostic in generated_diagnostics.diagnostics() {
         let mut diagnostic = diagnostic.clone();
         let generated_location = diagnostic

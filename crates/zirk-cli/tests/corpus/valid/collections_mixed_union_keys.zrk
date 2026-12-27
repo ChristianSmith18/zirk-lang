@@ -1,0 +1,49 @@
+// Numbers stay distinct in a key type that also holds text.
+import { stdout } from std.io;
+import { Set, Map } from std.collections;
+
+fn main(): Void {
+    mut members: Set<String | Int32> = Set();
+    mut table: Map<String | Int32, Int32> = Map();
+    mut i: Int32 = 0;
+    while i < 40 {
+        members.add("k" + i.to_string());
+        members.add(i);
+        table.set("k" + i.to_string(), i);
+        table.set(i, i + 100);
+        i = i + 1;
+    }
+    stdout.println(members.length.to_string() + " " + table.length.to_string());
+    mut found: Int32 = 0;
+    i = 0;
+    while i < 40 {
+        if members.contains(i) && members.contains("k" + i.to_string()) {
+            found = found + 1;
+        }
+        if table.contains_key(i) && table.contains_key("k" + i.to_string()) {
+            found = found + 1;
+        }
+        i = i + 1;
+    }
+    stdout.println(found.to_string());
+    inmut seven: String | Int32 = 7;
+    stdout.println(table[seven].to_string());
+    members.remove(7);
+    table.remove(7);
+    stdout.println(
+        members.contains(7).to_string() + " " + members.contains(8).to_string() + " " + members.contains("k7").to_string(),
+    );
+    stdout.println(members.length.to_string() + " " + table.length.to_string());
+    mut texts: Int32 = 0;
+    mut total: Int32 = 0;
+    for member in members {
+        if member is String {
+            texts = texts + 1;
+        }
+        if member is Int32 {
+            total = total + member;
+        }
+    }
+    stdout.println(texts.to_string() + " " + total.to_string());
+}
+main();

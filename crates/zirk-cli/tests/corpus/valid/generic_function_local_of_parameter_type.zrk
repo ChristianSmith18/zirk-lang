@@ -1,0 +1,13 @@
+// A generic function may declare a local of its own type parameter.
+import { stdout } from std.io;
+
+fn first<T>(x: T): T {
+    inmut y: T = x;
+    return y;
+}
+
+fn main(): Void {
+    stdout.println(first<Int32>(3).to_string());
+    stdout.println(first<String>("three"));
+}
+main();

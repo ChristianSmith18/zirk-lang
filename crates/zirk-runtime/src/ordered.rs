@@ -56,6 +56,9 @@ pub(crate) struct CollectionTextField {
     pub(crate) tag_guards: Box<[(usize, u32)]>,
 }
 
+/// Managed values that only native code holds, such as a result still being
+/// built. The collector does not see Rust locals, so anything that must survive
+/// a later allocation is kept here until it is stored or returned.
 pub(crate) struct TemporaryRoots(Vec<u64>);
 
 impl Drop for TemporaryRoots {
@@ -67,11 +70,25 @@ impl Drop for TemporaryRoots {
 }
 
 impl TemporaryRoots {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
+    /// Keeps `handle` alive while the returned guard lives. Null needs no root.
+    #[must_use]
+    pub(crate) fn keeping(handle: *mut std::ffi::c_void) -> Self {
+        let mut roots = Self::new();
+        roots.keep(handle);
+        roots
+    }
+
+    pub(crate) fn keep(&mut self, handle: *mut std::ffi::c_void) {
+        if !handle.is_null() && self.push(handle).is_err() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+    }
+
+    pub(crate) fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
         // Reserve first: once the collector returns a root id, every error
         // path must still retain the id so Drop can release it.
         self.0.try_reserve(1).map_err(|_| ())?;
@@ -194,11 +211,12 @@ impl CompositeKey {
             } else {
                 None
             };
-            text.push(snapshot);
-            canonical[field.offset..field.offset + std::mem::size_of::<usize>()].fill(0);
-            if !active {
-                raw[field.offset..field.offset + std::mem::size_of::<usize>()].fill(0);
+            // A union's alternatives share one payload: a field that is not
+            // the live one must leave those bytes, another value, alone.
+            if active {
+                canonical[field.offset..field.offset + std::mem::size_of::<usize>()].fill(0);
             }
+            text.push(snapshot);
         }
         Ok(Self {
             raw,
@@ -215,10 +233,10 @@ impl CompositeKey {
     ) -> Result<TemporaryRoots, ()> {
         let mut roots = TemporaryRoots::new();
         for (field, snapshot) in fields.iter().zip(&self.text) {
-            let handle = snapshot
-                .as_deref()
-                .map(crate::string::alloc_owned)
-                .unwrap_or(std::ptr::null_mut());
+            let Some(snapshot) = snapshot.as_deref() else {
+                continue;
+            };
+            let handle = crate::string::alloc_owned(snapshot);
             if !handle.is_null() {
                 roots.push(handle)?;
             }
@@ -241,10 +259,10 @@ impl CompositeKey {
         bytes.extend_from_slice(&self.canonical);
         let mut roots = TemporaryRoots::new();
         for (field, snapshot) in fields.iter().zip(&self.text) {
-            let handle = snapshot
-                .as_deref()
-                .map(crate::string::alloc_owned)
-                .unwrap_or(std::ptr::null_mut());
+            let Some(snapshot) = snapshot.as_deref() else {
+                continue;
+            };
+            let handle = crate::string::alloc_owned(snapshot);
             if !handle.is_null() {
                 roots.push(handle)?;
             }

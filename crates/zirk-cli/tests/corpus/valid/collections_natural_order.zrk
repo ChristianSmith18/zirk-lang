@@ -1,0 +1,29 @@
+// Char, String and Boolean order by the same rule everywhere.
+import { stdout } from std.io;
+import { List, PriorityQueue } from std.collections;
+
+fn main(): Void {
+    mut chars: List<Char> = ['c', 'a', 'ñ', 'b'];
+    stdout.println(chars.iterator().min().to_string());
+    stdout.println(chars.iterator().max().to_string());
+    chars.sort();
+    stdout.println(chars.to_string());
+    mut strings: List<String> = ["b", "ab", "ñ", "a"];
+    stdout.println(strings.iterator().min().to_string());
+    stdout.println(strings.iterator().max().to_string());
+    strings.sort();
+    stdout.println(strings.to_string());
+    mut booleans: List<Boolean> = [true, false, true];
+    stdout.println(booleans.iterator().min().to_string());
+    stdout.println(booleans.iterator().max().to_string());
+    booleans.sort();
+    stdout.println(booleans.to_string());
+    mut letters: PriorityQueue<Char> = PriorityQueue();
+    letters.enqueue('c');
+    letters.enqueue('a');
+    letters.enqueue('b');
+    while ! letters.is_empty {
+        stdout.println(letters.dequeue().to_string());
+    }
+}
+main();

@@ -12,6 +12,10 @@ use std::path::PathBuf;
 
 use zirk_browser::contract::{Completion, FailureKind, Request};
 
+/// Programs that fill the heap to make the native collector run, past what the
+/// browser allows.
+const OVER_THE_HEAP_LIMIT: &[&str] = &["native_results_survive_collection"];
+
 /// Programs the browser deliberately cannot run, with the feature label the
 /// capability diagnostic must name.
 const EXCLUDED: &[(&str, &str)] = &[
@@ -82,6 +86,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("concurrent_task_capacity_ceiling", "structured concurrency"),
     ("dependent_local_only", "type Dependent"),
     ("extern_call", "`unsafe` journal blocks"),
+    ("http_cookie_jar", "native HTTP transport"),
+    ("http_response_set_cookie", "native HTTP transport"),
     ("instant_now", "extern `zirk_rt_instant_now`"),
     ("native_slice_basic", "`unsafe` journal blocks"),
     (
@@ -108,6 +114,11 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("pointer_offset_cast", "`unsafe` journal blocks"),
     ("pointer_read_write", "`unsafe` journal blocks"),
     ("slice_extent_ok", "`unsafe` journal blocks"),
+    ("json_stream_source_sink", "timers"),
+    (
+        "temporal_monotonic_clock",
+        "extern `zirk_rt_datetime_now_local`",
+    ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
     ("thread_run_managed_result", "managed native threads"),
@@ -156,6 +167,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "unsafe_rollback_after_calls_and_exits",
         "`unsafe` journal blocks",
     ),
+    ("values_survive_a_channel_send", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {
@@ -207,6 +219,10 @@ fn native_corpus_runs_in_the_browser_or_is_explicitly_excluded() {
                     passed += 1;
                 }
             }
+            (None, Some(failure))
+                if OVER_THE_HEAP_LIMIT.contains(&name.as_str())
+                    && failure.kind == FailureKind::Limit
+                    && failure.message.ends_with("Heap") => {}
             (None, Some(failure)) => problems.push(format!(
                 "{name}: unlisted browser failure {:?} {}: {}",
                 failure.kind, failure.code, failure.message

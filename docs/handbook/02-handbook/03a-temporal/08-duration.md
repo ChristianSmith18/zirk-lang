@@ -27,9 +27,35 @@ main();
 
 Supported suffixes are `ns`, `us`, `ms`, `s`, `m`, `h`, `d` and `w`. Days are
 exactly 24 hours and weeks exactly 7 days. Months/years belong to `Period`
-because their elapsed length depends on calendar context. Named-component
-construction and text parsing are specified but not currently implemented;
-use duration literals and arithmetic.
+because their elapsed length depends on calendar context.
+
+`Duration(...)` also takes any of the named components `weeks`, `days`,
+`hours`, `minutes`, `seconds`, `milliseconds`, `microseconds`, and
+`nanoseconds`, each at most once and each an integer. Signs may be mixed, and
+`Duration()` is zero. A total outside the range throws
+`ArithmeticOverflowError`.
+
+`Duration.parse(text)` reads the compact form (`1h30m`, `-1h 30m`, `1.5s`, with
+units in descending order) and the ISO 8601 time form (`PT1H30M`, `-P1DT2H`,
+`P2W`). Both accept a leading sign, and only the last component may have a
+fraction, which must be a whole number of nanoseconds. Calendar units (years
+and months), repeated or unordered units, and totals outside the range return a
+`ParseError`. The output of `to_string()` and `to_iso_string()` parses back to
+the same value.
+
+```zirk
+import { stdout } from std.io;
+import { Duration } from std.time;
+
+fn main(): Void {
+    stdout.println(Duration(hours: 1, minutes: -30));
+    match Duration.parse("PT1H30M") {
+        Ok(value) => { stdout.println(value); }
+        Error(_) => { stdout.println("invalid duration"); }
+    };
+}
+main();
+```
 
 ## Signed differences
 
@@ -68,7 +94,8 @@ whole-unit methods truncate toward zero and return integers.
 Duration supports unary sign; Duration addition/subtraction; multiplication by
 an integer or Float scalar in either appropriate order; division by scalar;
 Duration/Duration ratio returning Float; equality/order; and compound
-assignments. Remainder is not available.
+assignments. `Duration % Duration` is the remainder, with the sign of the left
+operand; a zero divisor throws `DivisionByZeroError`.
 
 ```zirk
 import { stdout } from std.io;
@@ -107,17 +134,19 @@ years belong to `Period`.
 
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
-| `Duration(hours:, minutes:, seconds:, …)` | `Duration` | Named-component construction | not implemented |
-| `Duration.parse(text)` | `Result<Duration, ParseError>` | Compact or ISO 8601 input | not implemented |
+| `Duration(hours:, minutes:, seconds:, …)` | `Duration` | Named-component construction | implemented |
+| `Duration.parse(text)` | `Result<Duration, ParseError>` | Compact or ISO 8601 input | implemented |
 | `d.abs()` | `Duration` | Magnitude | implemented |
 | `d.sign()` | `Int32` | `-1`, `0`, `1` | implemented |
 | `d.is_zero()` / `is_positive()` / `is_negative()` | `Boolean` | Sign tests | implemented |
-| `d.min(other)` / `d.max(other)` / `d.clamp(lo, hi)` | `Duration` | Bounds | specified |
+| `d.min(other)` / `d.max(other)` / `d.clamp(lo, hi)` | `Duration` | Bounds; `clamp` throws `InvalidArgumentError` when `lo > hi` | implemented |
 | `d.total_weeks()` … `d.total_nanoseconds()` | `Float` | Complete quantity; may be fractional | implemented |
 | `d.whole_weeks()` … `d.whole_nanoseconds()` | integer | Truncated-toward-zero whole units | implemented |
 | `d.round(unit)` / `floor(unit)` / `ceil(unit)` / `truncate(unit)` | `Duration` | Unit rounding | implemented |
 | `d.format(template)` | `String` | Typed-template presentation | implemented |
-| `d.humanize(locale:, max_units:)` | `String` | Readable form with English unit abbreviations; `locale` is accepted but currently ignored | implemented, English only |
+| `d.humanize()` / `d.humanize(max_units)` | `String` | Readable form with English unit abbreviations | implemented |
+| `d.humanize(locale, max_units)` | `String` | Localized unit names and plural forms; an unsupported locale throws `LocaleError` | implemented |
+| `d.humanize_locale(locale, max_units)` | `Result<String, LocaleError>` | The same text, with the locale failure as a value | implemented |
 | `d.to_iso_string()` | `String` | ISO 8601 duration | implemented |
 | `d.to_string()` | `String` | Human-readable default used by `stdout.println` | implemented |
 
@@ -128,8 +157,7 @@ non-finite scalar, precision/range loss, and overflow are controlled errors.
 
 > **Status note:** literals, the operator set, sign tests, `abs()`, `sign()`,
 > component properties, `total_*`/`whole_*`, rounding and printing are delivered.
-> All `Duration` formatting members are delivered. `humanize(locale:, ...)`
-> currently uses English abbreviations; localized unit names remain pending.
+> All `Duration` construction, parsing, and formatting members are delivered.
 
 ### Examples
 
@@ -162,11 +190,27 @@ main();
 ```
 
 `format()` accepts a typed template. `humanize()` produces a readable string
-with English unit abbreviations; its `locale` argument is reserved and ignored
-because Duration unit-name localization is not part of the delivered temporal
-formatter yet. Civil temporal locale data is available separately.
-`to_iso_string()` returns the ISO
-8601 duration form.
+with English unit abbreviations. With a locale, it uses that locale's unit
+names, plural rules, and number formatting from the bundled CLDR 49 data, for
+the locales that civil formatting supports:
+
+```zirk
+import { stdout } from std.io;
+
+fn main(): Void {
+    inmut wait = 1h + 2m;
+    stdout.println(wait.humanize()); // 1h 2m
+    stdout.println(wait.humanize("es", 0)); // 1 hora y 2 minutos
+    match wait.humanize_locale("ru", 0) {
+        Ok(text) => { stdout.println(text); } // 1 час 2 минуты
+        Error(_) => { stdout.println("unsupported locale"); }
+    };
+}
+main();
+```
+
+`max_units` keeps that many of the largest units; `0` keeps all of them.
+`to_iso_string()` returns the ISO 8601 duration form.
 
 ---
 

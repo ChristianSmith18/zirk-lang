@@ -660,13 +660,24 @@ impl UdpDatagramSocket {
             tokio::time::timeout(timeout, self.inner.recv_from(&mut buffer))
                 .await
                 .map_err(|_| NetworkTransportError::Timeout)?
-                .map_err(|_| NetworkTransportError::Io)
+                .map_err(|error| datagram_receive_error(&error))
         }))??;
         if length > max_bytes {
             return Err(NetworkTransportError::BufferLimitExceeded);
         }
         buffer.truncate(length);
         Ok((buffer, peer))
+    }
+}
+
+/// Unix truncates a datagram that does not fit in the buffer, so its length
+/// reveals the excess. Windows reports `WSAEMSGSIZE` instead.
+fn datagram_receive_error(error: &std::io::Error) -> NetworkTransportError {
+    const WSAEMSGSIZE: i32 = 10040;
+    if cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE) {
+        NetworkTransportError::BufferLimitExceeded
+    } else {
+        NetworkTransportError::Io
     }
 }
 
@@ -900,6 +911,61 @@ pub(crate) fn client_tls_config_with_identity(
         .with_client_auth_cert(certificate_chain, private_key)
         .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
     Ok(Arc::new(config))
+}
+
+/// Why caller-supplied client identity material was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientIdentityError {
+    InvalidCertificate,
+    InvalidPrivateKey,
+    KeyMismatch,
+    TooLarge,
+}
+
+/// Validates a certificate chain and private key and returns the object that
+/// presents them. It carries no trust roots: each client keeps its own server
+/// verification and only takes this resolver for its listed origins.
+pub(crate) fn client_identity_resolver(
+    certificate_chain_der: Vec<Vec<u8>>,
+    private_key_der: &[u8],
+) -> Result<Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>, ClientIdentityError> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::server::ParsedCertificate;
+    use tokio_rustls::rustls::{Error, InconsistentKeys, RootCertStore, client::ClientConfig};
+
+    const MAX_IDENTITY_CERTIFICATES: usize = 64;
+    const MAX_IDENTITY_BYTES: usize = 1024 * 1024;
+    if certificate_chain_der.is_empty() {
+        return Err(ClientIdentityError::InvalidCertificate);
+    }
+    let total = certificate_chain_der.iter().map(Vec::len).sum::<usize>();
+    if certificate_chain_der.len() > MAX_IDENTITY_CERTIFICATES
+        || total.saturating_add(private_key_der.len()) > MAX_IDENTITY_BYTES
+    {
+        return Err(ClientIdentityError::TooLarge);
+    }
+    let chain: Vec<_> = certificate_chain_der
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    for certificate in &chain {
+        ParsedCertificate::try_from(certificate)
+            .map_err(|_| ClientIdentityError::InvalidCertificate)?;
+    }
+    let private_key = PrivateKeyDer::try_from(private_key_der)
+        .map_err(|_| ClientIdentityError::InvalidPrivateKey)?
+        .clone_key();
+    let config = ClientConfig::builder()
+        .with_root_certificates(RootCertStore::empty())
+        .with_client_auth_cert(chain, private_key)
+        .map_err(|error| match error {
+            Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
+                ClientIdentityError::KeyMismatch
+            }
+            Error::InvalidCertificate(_) => ClientIdentityError::InvalidCertificate,
+            _ => ClientIdentityError::InvalidPrivateKey,
+        })?;
+    Ok(config.client_auth_cert_resolver)
 }
 
 #[cfg(test)]
@@ -1990,7 +2056,7 @@ mod tests {
             .unwrap(),
         );
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::connect(peer, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(socket.send(b"hello", Duration::from_secs(1)), Ok(5));
             let mut buffer = [0; 32];
@@ -2004,6 +2070,7 @@ mod tests {
             );
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2067,7 +2134,7 @@ mod tests {
             )
             .unwrap(),
         );
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::connect(peer, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(socket.send(b"request", Duration::from_secs(1)), Ok(7));
             let mut request = [0; 32];
@@ -2080,6 +2147,7 @@ mod tests {
             );
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2107,7 +2175,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
             sender_socket.send_to(b"query", local).unwrap();
             let (message, peer) = socket.receive(32, Duration::from_secs(1)).unwrap();
@@ -2123,6 +2191,7 @@ mod tests {
             assert_eq!(peer, local);
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2145,7 +2214,7 @@ mod tests {
             )
             .unwrap(),
         );
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let mut socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(
                 socket.join_multicast(destination.ip()),
@@ -2158,6 +2227,7 @@ mod tests {
             assert!(socket.multicast_memberships.is_empty());
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]

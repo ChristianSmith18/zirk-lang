@@ -1379,6 +1379,8 @@ pub enum AssignTarget {
     /// `view[0] = value` (roadmap Phase 4e, `fase-4e-native-slice`, design
     /// D5) — the same "place" classification `Field` already receives.
     Index(IndexExpr),
+    /// `values[1:4] = replacement`: an equal-length replacement of a slice.
+    Slice(SliceExpr),
 }
 
 impl AssignTarget {
@@ -1387,6 +1389,7 @@ impl AssignTarget {
             AssignTarget::Name(i) => i.span,
             AssignTarget::Field(f) => f.span,
             AssignTarget::Index(i) => i.span,
+            AssignTarget::Slice(s) => s.span,
         }
     }
 
@@ -1401,6 +1404,7 @@ impl AssignTarget {
             AssignTarget::Name(i) => &i.name,
             AssignTarget::Field(f) => &f.name.name,
             AssignTarget::Index(_) => "<index>",
+            AssignTarget::Slice(_) => "<slice>",
         }
     }
 }

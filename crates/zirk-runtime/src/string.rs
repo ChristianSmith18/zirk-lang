@@ -455,6 +455,19 @@ pub unsafe extern "C" fn zirk_str_eq(left: *const c_void, right: *const c_void) 
     }
 }
 
+/// The natural order of `String` and `Char`: by code point, which for the
+/// canonical text every handle holds agrees with `zirk_str_eq`. Negative,
+/// zero or positive.
+///
+/// # Safety
+///
+/// Both handles must come from this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_compare(left: *const c_void, right: *const c_void) -> i32 {
+    let text = |handle| unsafe { borrow(handle) }.map_or("", |value| unsafe { value.as_str() });
+    text(left).cmp(text(right)) as i32
+}
+
 /// Whether a string's contents are pure ASCII.
 ///
 /// Exposed so the phases that add grapheme indexing and canonical comparison
@@ -763,6 +776,7 @@ pub unsafe extern "C" fn zirk_str_split(handle: *const c_void, sep: *const c_voi
     let elem_size = std::mem::size_of::<*mut c_void>();
     let elem_align = std::mem::align_of::<*mut c_void>();
     let list = unsafe { crate::list::zirk_rt_list_new(elem_size, elem_align, true) };
+    let _list = crate::ordered::TemporaryRoots::keeping(list);
 
     let push = |part: &str| {
         let part_handle = alloc_owned(part);
@@ -966,6 +980,7 @@ unsafe fn handle_list<'a>(parts: impl Iterator<Item = &'a str>) -> *mut c_void {
     let elem_size = std::mem::size_of::<*mut c_void>();
     let elem_align = std::mem::align_of::<*mut c_void>();
     let list = unsafe { crate::list::zirk_rt_list_new(elem_size, elem_align, true) };
+    let _list = crate::ordered::TemporaryRoots::keeping(list);
     for part in parts {
         let part_handle = alloc_owned(part);
         unsafe {
@@ -1071,6 +1086,7 @@ pub unsafe extern "C" fn zirk_str_codepoints(handle: *const c_void) -> *mut c_vo
     let elem_size = std::mem::size_of::<u32>();
     let elem_align = std::mem::align_of::<u32>();
     let list = unsafe { crate::list::zirk_rt_list_new(elem_size, elem_align, false) };
+    let _list = crate::ordered::TemporaryRoots::keeping(list);
     for point in text.chars() {
         let value = point as u32;
         unsafe {

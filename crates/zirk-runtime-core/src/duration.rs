@@ -272,9 +272,175 @@ pub fn format_template(nanos: i64, template: &str) -> String {
     format!("{sign}{out}")
 }
 
-/// `d.humanize(locale, max_units)` — readable, multi-unit description.
-/// The `locale` is currently ignored and English-style labels are used.
-pub fn humanize(nanos: i64, _locale: &str, max_units: i32) -> String {
+/// Nanoseconds of each named component, in the order [`from_components`]
+/// takes them: weeks, days, hours, minutes, seconds, milliseconds,
+/// microseconds, nanoseconds.
+const COMPONENT_NANOS: [i128; 8] = [
+    7 * NANOS_PER_DAY,
+    NANOS_PER_DAY,
+    NANOS_PER_HOUR,
+    NANOS_PER_MINUTE,
+    NANOS_PER_SECOND,
+    NANOS_PER_MILLI,
+    NANOS_PER_MICRO,
+    1,
+];
+
+/// Sums named components exactly; `None` when the total is not a `Duration`.
+pub fn from_components(components: [i64; 8]) -> Option<i64> {
+    // Every product fits `i128` with room for all eight terms.
+    let total = components
+        .iter()
+        .zip(COMPONENT_NANOS)
+        .try_fold(0_i128, |total, (&count, unit)| {
+            total.checked_add(i128::from(count).checked_mul(unit)?)
+        })?;
+    i64::try_from(total).ok()
+}
+
+/// Why a duration text was rejected.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ParseDurationError {
+    /// The text is not a compact or ISO 8601 time-form duration. This
+    /// includes calendar units (years and months).
+    Syntax,
+    /// The quantity does not fit a `Duration` or is finer than a nanosecond.
+    Range,
+}
+
+/// Parses the compact form (`1h30m`, `1.5s`, `-2w 3d`) or the ISO 8601 time
+/// form (`P1DT2H`, `-PT0.5S`), each with an optional leading sign.
+pub fn parse(text: &str) -> Result<i64, ParseDurationError> {
+    let (negative, body) = match text.as_bytes().first() {
+        Some(b'-') => (true, &text[1..]),
+        Some(b'+') => (false, &text[1..]),
+        _ => (false, text),
+    };
+    let magnitude = match body.strip_prefix('P') {
+        Some(rest) => parse_iso_magnitude(rest)?,
+        None => parse_compact_magnitude(body)?,
+    };
+    let value = if negative { -magnitude } else { magnitude };
+    i64::try_from(value).map_err(|_| ParseDurationError::Range)
+}
+
+/// Splits one leading `digits[(.|,)digits]` number off `text`.
+fn split_number(text: &str, comma: bool) -> Result<(&str, &str, &str), ParseDurationError> {
+    let digits = |text: &str| {
+        text.find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(text.len())
+    };
+    let end = digits(text);
+    if end == 0 {
+        return Err(ParseDurationError::Syntax);
+    }
+    let (whole, rest) = text.split_at(end);
+    let Some(after) = rest
+        .strip_prefix('.')
+        .or_else(|| rest.strip_prefix(',').filter(|_| comma))
+    else {
+        return Ok((whole, "", rest));
+    };
+    let end = digits(after);
+    if end == 0 {
+        return Err(ParseDurationError::Syntax);
+    }
+    Ok((whole, &after[..end], &after[end..]))
+}
+
+/// `whole.fraction` of `unit`, exactly, added to `total`.
+fn add_quantity(
+    total: i128,
+    whole: &str,
+    fraction: &str,
+    unit: i128,
+) -> Result<i128, ParseDurationError> {
+    let range = ParseDurationError::Range;
+    let whole: i128 = whole.parse().map_err(|_| range)?;
+    let mut value = whole.checked_mul(unit).ok_or(range)?;
+    let fraction = fraction.trim_end_matches('0');
+    if !fraction.is_empty() {
+        let scale = u32::try_from(fraction.len())
+            .ok()
+            .and_then(|length| 10_i128.checked_pow(length))
+            .ok_or(range)?;
+        let numerator: i128 = fraction.parse().map_err(|_| range)?;
+        let scaled = numerator.checked_mul(unit).ok_or(range)?;
+        if scaled % scale != 0 {
+            return Err(range);
+        }
+        value = value.checked_add(scaled / scale).ok_or(range)?;
+    }
+    total.checked_add(value).ok_or(range)
+}
+
+fn parse_compact_magnitude(mut text: &str) -> Result<i128, ParseDurationError> {
+    let mut total = 0;
+    // Units appear at most once, from the largest to the smallest.
+    let mut next = 0;
+    loop {
+        let (whole, fraction, rest) = split_number(text, false)?;
+        let end = rest
+            .find(|c: char| !c.is_ascii_alphabetic())
+            .unwrap_or(rest.len());
+        let (suffix, rest) = rest.split_at(end);
+        let position = UNITS[next..]
+            .iter()
+            .position(|(name, _)| *name == suffix)
+            .ok_or(ParseDurationError::Syntax)?;
+        total = add_quantity(total, whole, fraction, UNITS[next + position].1)?;
+        next += position + 1;
+        if rest.is_empty() {
+            return Ok(total);
+        }
+        text = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+}
+
+fn parse_iso_magnitude(mut text: &str) -> Result<i128, ParseDurationError> {
+    const DATE: [(u8, i128); 2] = [(b'W', 7 * NANOS_PER_DAY), (b'D', NANOS_PER_DAY)];
+    const TIME: [(u8, i128); 3] = [
+        (b'H', NANOS_PER_HOUR),
+        (b'M', NANOS_PER_MINUTE),
+        (b'S', NANOS_PER_SECOND),
+    ];
+    let mut total = 0;
+    let mut units: &[(u8, i128)] = &DATE;
+    let mut in_time = false;
+    let mut components = 0;
+    let mut time_components = 0;
+    while !text.is_empty() {
+        if !in_time && let Some(rest) = text.strip_prefix('T') {
+            text = rest;
+            in_time = true;
+            units = &TIME;
+            continue;
+        }
+        let (whole, fraction, rest) = split_number(text, true)?;
+        let designator = *rest.as_bytes().first().ok_or(ParseDurationError::Syntax)?;
+        let position = units
+            .iter()
+            .position(|(name, _)| *name == designator)
+            .ok_or(ParseDurationError::Syntax)?;
+        total = add_quantity(total, whole, fraction, units[position].1)?;
+        units = &units[position + 1..];
+        text = &rest[1..];
+        components += 1;
+        time_components += usize::from(in_time);
+        // ISO 8601 allows a fraction on the last component only.
+        if !fraction.is_empty() && !text.is_empty() {
+            return Err(ParseDurationError::Syntax);
+        }
+    }
+    if components == 0 || (in_time && time_components == 0) {
+        return Err(ParseDurationError::Syntax);
+    }
+    Ok(total)
+}
+
+/// `d.humanize(max_units)` — readable, multi-unit description with the
+/// default English abbreviations. [`humanize_locale`] is the localized form.
+pub fn humanize(nanos: i64, max_units: i32) -> String {
     if nanos == 0 {
         return "0s".to_string();
     }
@@ -302,6 +468,72 @@ pub fn humanize(nanos: i64, _locale: &str, max_units: i32) -> String {
     }
 }
 
+/// `d.humanize(locale, max_units)` — unit names, plural rules, number
+/// formatting and list joining of `locale`, from ICU4X 2.4 compiled data
+/// (CLDR 49). Accepts the locales civil formatting supports.
+pub fn humanize_locale(
+    nanos: i64,
+    locale: &str,
+    max_units: i32,
+) -> Result<String, crate::locale::LocaleError> {
+    use icu_experimental::duration::options::{DurationFormatterOptions, FieldDisplay};
+    use icu_experimental::duration::{
+        Duration, DurationFormatter, DurationSign, ValidatedDurationFormatterOptions,
+        options::BaseStyle,
+    };
+
+    let locale = crate::locale::require_locale_data(locale)?;
+    let unavailable = crate::locale::LocaleError::DataUnavailable;
+
+    let mut remaining = (nanos as i128).wrapping_abs();
+    let mut counts = [0_u64; 8];
+    let mut taken = 0;
+    for (count, unit) in counts.iter_mut().zip(COMPONENT_NANOS) {
+        let whole = remaining / unit;
+        if whole == 0 {
+            continue;
+        }
+        remaining %= unit;
+        *count = whole as u64;
+        taken += 1;
+        if max_units > 0 && taken == max_units {
+            break;
+        }
+    }
+    let [
+        weeks,
+        days,
+        hours,
+        minutes,
+        seconds,
+        milliseconds,
+        microseconds,
+        nanoseconds,
+    ] = counts;
+    let mut duration = Duration::new();
+    if nanos < 0 {
+        duration.sign = DurationSign::Negative;
+    }
+    duration.weeks = weeks;
+    duration.days = days;
+    duration.hours = hours;
+    duration.minutes = minutes;
+    duration.seconds = seconds;
+    duration.milliseconds = milliseconds;
+    duration.microseconds = microseconds;
+    duration.nanoseconds = nanoseconds;
+
+    let mut options = DurationFormatterOptions::default();
+    options.base = BaseStyle::Long;
+    if nanos == 0 {
+        options.second_visibility = Some(FieldDisplay::Always);
+    }
+    let options = ValidatedDurationFormatterOptions::validate(options).map_err(|_| unavailable)?;
+    let formatter =
+        DurationFormatter::try_new((&locale).into(), options).map_err(|_| unavailable)?;
+    Ok(formatter.format(&duration).to_string())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -327,5 +559,80 @@ mod tests {
         assert_eq!(format(3_660_000_000_000), "61m");
         assert_eq!(format(-1_500), "-1.5us");
         assert_eq!(format(i64::MIN), "-9223372036.854775808s");
+    }
+}
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    const HOUR: i64 = 3_600_000_000_000;
+    const MINUTE: i64 = 60_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
+
+    #[test]
+    fn components_sum_and_overflow() {
+        assert_eq!(
+            from_components([0, 0, 1, -30, 0, 0, 0, 0]),
+            Some(30 * MINUTE)
+        );
+        assert_eq!(from_components([i64::MAX, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(
+            from_components([0, 0, 0, 0, 0, 0, 0, i64::MIN]),
+            Some(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn parses_compact_and_iso_forms_and_rejects_calendar_units() {
+        assert_eq!(parse("1h30m"), Ok(HOUR + 30 * MINUTE));
+        assert_eq!(parse("-1h 30m"), Ok(-(HOUR + 30 * MINUTE)));
+        assert_eq!(parse("+1.5s"), Ok(SECOND + SECOND / 2));
+        assert_eq!(parse("PT1,5M"), Ok(90 * SECOND));
+        assert_eq!(parse("-PT0.5S"), Ok(-SECOND / 2));
+        for text in [
+            "P1M", "P1Y", "1mo", "1y", "30m1h", "1h1h", "PT", "P", "", "-",
+        ] {
+            assert_eq!(parse(text), Err(ParseDurationError::Syntax), "{text}");
+        }
+        assert_eq!(parse("9999999999999w"), Err(ParseDurationError::Range));
+    }
+
+    #[test]
+    fn rendered_forms_round_trip_at_the_limits() {
+        for value in [0, 1, -1, 90 * SECOND, i64::MAX, i64::MIN] {
+            assert_eq!(parse(&format(value)), Ok(value), "{}", format(value));
+        }
+    }
+
+    #[test]
+    fn localized_text_follows_each_locales_plural_rules() {
+        let value = HOUR + 2 * MINUTE;
+        for (locale, expected) in [
+            ("en", "1 hour, 2 minutes"),
+            ("es", "1 hora y 2 minutos"),
+            ("fr", "1\u{a0}heure et 2 minutes"),
+            ("ru", "1 час 2 минуты"),
+            ("ar", "ساعة ودقيقتان"),
+        ] {
+            assert_eq!(
+                humanize_locale(value, locale, 0).as_deref(),
+                Ok(expected),
+                "{locale}"
+            );
+        }
+        assert_eq!(
+            humanize_locale(5 * HOUR + 5 * MINUTE, "ru", 0).as_deref(),
+            Ok("5 часов 5 минут")
+        );
+        assert_eq!(
+            humanize_locale(value, "es", 1).as_deref(),
+            Ok("1 hora"),
+            "max_units limits the parts"
+        );
+        for locale in ["qqq", "not a tag", ""] {
+            assert!(humanize_locale(value, locale, 0).is_err(), "{locale}");
+        }
+        assert_eq!(humanize(value, 0), "1h 2m");
     }
 }

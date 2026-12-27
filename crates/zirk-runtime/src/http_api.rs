@@ -1863,6 +1863,24 @@ pub struct HttpUrlOut {
     pub normalized: *mut c_void,
 }
 
+impl HttpUrlOut {
+    pub(crate) fn ok(value: *mut c_void) -> Self {
+        Self {
+            kind: 0,
+            error: 0,
+            normalized: value,
+        }
+    }
+
+    pub(crate) fn error(error: i32) -> Self {
+        Self {
+            kind: 1,
+            error,
+            normalized: std::ptr::null_mut(),
+        }
+    }
+}
+
 #[repr(C)]
 pub struct HttpTextOut {
     pub kind: i32,
@@ -2019,7 +2037,7 @@ pub(crate) fn serve_once_with_callback(
     })
 }
 
-fn invoke_http_server_callback(
+pub(crate) fn invoke_http_server_callback(
     request: zirk_runtime_core::http_values::HttpRequestValues,
     callback: HttpServerCallback,
     context: *mut c_void,
@@ -2034,10 +2052,13 @@ fn invoke_http_server_callback(
         Err(_) => return server_error_response(),
     };
 
-    let mut rooted_method = crate::string::alloc_owned(request.method.as_str());
-    let mut rooted_target = crate::string::alloc_owned(&target);
-    let mut rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
-    let mut rooted_body = crate::array::alloc_byte_array(&request.body);
+    // Rooted before the first allocation: each of these can collect.
+    let (mut rooted_method, mut rooted_target, mut rooted_headers, mut rooted_body) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
     let mut roots = [
         (&mut rooted_method as *mut *mut c_void).cast(),
         (&mut rooted_target as *mut *mut c_void).cast(),
@@ -2045,6 +2066,10 @@ fn invoke_http_server_callback(
         (&mut rooted_body as *mut *mut c_void).cast(),
     ];
     unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+    rooted_method = crate::string::alloc_owned(request.method.as_str());
+    rooted_target = crate::string::alloc_owned(&target);
+    rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
+    rooted_body = crate::array::alloc_byte_array(&request.body);
     let borrowed = HttpServerRequest {
         method: rooted_method,
         target: rooted_target,
@@ -2230,6 +2255,8 @@ fn decode_header_values(encoded: &[u8], requested_name: &str) -> Result<Vec<Stri
     for _ in 0..count {
         let header = encoded.get(cursor..cursor + 6).ok_or(3)?;
         let name_len = u16::from_le_bytes(header[..2].try_into().map_err(|_| 3)?) as usize;
+        // Bit 15 marks a sensitive field and is not part of the length.
+        let name_len = name_len & 0x7fff;
         let value_len = u32::from_le_bytes(header[2..6].try_into().map_err(|_| 3)?) as usize;
         cursor += 6;
         let end_name = cursor.checked_add(name_len).ok_or(3)?;
@@ -2724,6 +2751,33 @@ unsafe fn copy_http_trust_roots(roots: *mut c_void) -> Option<Vec<Vec<u8>>> {
         copied.push(certificate);
     }
     Some(copied)
+}
+
+/// Runs `change` on an open client's pool, serialized with its requests.
+/// Errors are `0` closed or unknown, `1` owned by another project, `7`
+/// cancelled.
+pub(crate) fn with_client_pool<T>(
+    handle: u64,
+    change: impl FnOnce(&mut crate::http_runtime::HttpClientPool) -> T,
+) -> Result<T, i32> {
+    let client = client_by_handle(handle).ok_or(0)?;
+    if !client_identity_matches(&client) {
+        return Err(1);
+    }
+    let cancelled = |error| match error {
+        crate::sync_primitives::SemaphoreError::Cancelled => 7,
+        _ => 0,
+    };
+    let _request_slot = client.request_slots.acquire().map_err(cancelled)?;
+    let _permit = client.gate.acquire().map_err(cancelled)?;
+    if client.closed.load(Ordering::Acquire) {
+        return Err(0);
+    }
+    let mut pool = client
+        .pool
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(change(&mut pool))
 }
 
 /// Enables the client's private, bounded memory-only cookie jar.
@@ -3326,25 +3380,64 @@ unsafe fn connect_http_websocket(
             }
         }
         .map_err(error_code)?;
-        let mut sockets = http_websockets()
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
-        if sockets.len() >= MAX_HTTP_WEBSOCKETS {
-            return Err(2);
-        }
-        let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-        while sockets.contains_key(&handle) {
-            handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
-        }
-        sockets.insert(
-            handle,
-            OwnedHttpWebSocket {
-                owner: crate::executor::current_task(),
-                socket,
-            },
-        );
-        Ok(handle)
+        register_websocket(socket)
     })()
+}
+
+/// Gives the current task ownership of `socket` and returns its handle.
+fn register_websocket(socket: crate::http_runtime::HttpWebSocket) -> Result<u64, i32> {
+    let mut sockets = http_websockets()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if sockets.len() >= MAX_HTTP_WEBSOCKETS {
+        return Err(2);
+    }
+    let mut handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
+    while sockets.contains_key(&handle) {
+        handle = NEXT_CLIENT_HANDLE.fetch_add(1, Ordering::Relaxed).max(1);
+    }
+    sockets.insert(
+        handle,
+        OwnedHttpWebSocket {
+            owner: crate::executor::current_task(),
+            socket,
+        },
+    );
+    Ok(handle)
+}
+
+/// Opens a WebSocket with a client's trust roots and, for a listed origin,
+/// its TLS identity.
+pub(crate) fn connect_client_websocket(
+    client: u64,
+    url: &str,
+    origin: &str,
+    protocols: &[String],
+) -> Result<u64, i32> {
+    let url = zirk_runtime_core::http_values::Url::parse(url).map_err(|_| 0)?;
+    let grant = crate::permissions::network_grant_for("network.connect", &url.origin()).map_err(
+        |error| match error {
+            zirk_runtime_core::network_policy::NetworkPolicyError::PermissionDenied => 1,
+            _ => 0,
+        },
+    )?;
+    // The pool is released before the handshake suspends this task.
+    let (tls, timeouts) = with_client_pool(client, |pool| pool.websocket_settings(&url.origin()))
+        .map_err(|error| match error {
+            0 => 2,
+            other => other,
+        })?
+        .map_err(error_code)?;
+    let socket = crate::http_runtime::HttpWebSocket::connect_with_options(
+        &url,
+        grant,
+        timeouts,
+        tls,
+        (!origin.is_empty()).then_some(origin),
+        protocols,
+    )
+    .map_err(error_code)?;
+    register_websocket(socket)
 }
 
 /// Sends one tagged, bounded WebSocket message record.

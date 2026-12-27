@@ -1,0 +1,62 @@
+import { stdout } from std.io;
+import { Date, DateTime, Period, Time, Weekday } from std.time;
+
+fn date(text: String, pattern: String): Void {
+    match Date.parse(text, pattern) {
+        Ok(value) => { stdout.println(value); }
+        Error(_) => { stdout.println("no date from '{text}'"); }
+    };
+}
+
+fn time(text: String, pattern: String): Void {
+    match Time.parse(text, pattern) {
+        Ok(value) => { stdout.println(value.format("HH:mm:ss.SSS")); }
+        Error(_) => { stdout.println("no time from '{text}'"); }
+    };
+}
+
+fn main(): Void {
+    date("15/08/2026", "DD/MM/YYYY");
+    date("20260815", "YYYYMMDD");
+    date("15/08", "DD/MM");
+    date("15/08/2026x", "DD/MM/YYYY");
+    date("15/08/2026 16", "DD/MM/YYYY DD");
+    date("31/02/2026", "DD/MM/YYYY");
+    time("07:05", "HH:mm");
+    time("07h05m09.250", "HHhmmmss.SSS");
+    time("07", "HH");
+    time("12:3é", "HH:mm");
+    time("24:00", "HH:mm");
+
+    inmut moment = DateTime(Date(2026, 8, 15), Time(23, 59, 58, 7000000));
+    match DateTime.parse(moment.format("YYYY-MM-DD HH:mm:ss.SSS"), "YYYY-MM-DD HH:mm:ss.SSS") {
+        Ok(value) => { stdout.println(value == moment); }
+        Error(_) => { stdout.println("no round trip"); }
+    };
+    match Time.parse("12:3é") {
+        Ok(_) => { stdout.println("unexpected"); }
+        Error(_) => { stdout.println("rejected"); }
+    };
+
+    inmut day = Date(2028, 1, 31);
+    stdout.println(day.month_name());
+    stdout.println(day.month_name("es"));
+    stdout.println(day.month_name("fr"));
+    try {
+        stdout.println(day.month_name("qqq"));
+    } catch LocaleError(error) {
+        stdout.println("unsupported locale");
+    }
+    stdout.println(day.add(Period.months(1)));
+    match day.add_strict(Period.months(1)) {
+        Ok(value) => { stdout.println(value); }
+        Error(_) => { stdout.println("strict rejects the clamped day"); }
+    };
+    match day.add_strict(Period.months(2)) {
+        Ok(value) => { stdout.println(value); }
+        Error(_) => { stdout.println("unexpected"); }
+    };
+    stdout.println(day.at(Time(9, 30)));
+    stdout.println(day.to_datetime(Time(9, 30)));
+}
+main();

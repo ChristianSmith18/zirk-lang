@@ -1,0 +1,85 @@
+// Ranges answer membership from their definition, and `==` compares what a
+// collection holds rather than which instance it is.
+import { stdout } from std.io;
+import { Array, List, Map, Set, Deque, Queue, Stack } from std.collections;
+
+class Point {
+    public inmut x: Int32;
+    public construct(x: Int32) {
+        this.x = x;
+    }
+    _equals(other: Point): Boolean {
+        return this.x == other.x;
+    }
+}
+
+fn main(): Void {
+    mut r: Range<Int32> = 0 .. 10:3;
+    stdout.println(
+        r.to_string() + " " + r.start.to_string() + " " + r.end.to_string() + " " + r.is_inclusive.to_string() + " " + r.is_empty.to_string(),
+    );
+    stdout.println(
+        r.contains(6).to_string() + " " + r.contains(7).to_string() + " " + r.contains(9).to_string() + " " + r.contains(10).to_string() + " " + r.contains(-3).to_string(),
+    );
+    inmut down: Range<Int32> = 5 ..= 1: -2;
+    stdout.println(
+        down.contains(1).to_string() + " " + down.contains(3).to_string() + " " + down.contains(-1).to_string() + " " + down.is_inclusive.to_string(),
+    );
+    inmut none: Range<Int32> = 3 .. 3;
+    stdout.println(none.is_empty.to_string() + " " + none.contains(3).to_string());
+    inmut low: Int64 = -9223372036854775807;
+    inmut high: Int64 = 9223372036854775807;
+    inmut wide: Range<Int64> = { low } ..= { high };
+    stdout.println(
+        wide.contains(9223372036854775807).to_string() + " " + wide.contains(0).to_string() + " " + wide.is_empty.to_string(),
+    );
+    inmut times: Range<Duration> = 0s .. 10s: 5s;
+    stdout.println(times.contains(5s).to_string() + " " + times.contains(6s).to_string());
+
+    mut a: List<Int32> = [1, 2];
+    mut b: List<Int32> = [1, 2];
+    stdout.println((a == b).to_string() +(a != b).to_string());
+    mut x: Array<String> = ["p"];
+    mut y: Array<String> = ["p"];
+    stdout.println((x == y).to_string());
+    stdout.println((Set(1, 2) == Set(2, 1)).to_string() +(Set(1) == Set(2)).to_string());
+    mut m: Map<String, Int32> = Map(("a", 1),("b", 2));
+    mut n: Map<String, Int32> = Map(("b", 2),("a", 1));
+    stdout.println((m == n).to_string());
+    inmut same: Range<Int32> = 0 .. 10:3;
+    inmut shorter: Range<Int32> = 0 .. 9:3;
+    stdout.println((r == same).to_string() +(r == shorter).to_string());
+    mut nested: List<List<Int32 >> = [[1], [2]];
+    mut other: List<List<Int32 >> = [[1], [2]];
+    stdout.println((nested == other).to_string());
+    mut q: Queue<Int32> = Queue();
+    mut p: Queue<Int32> = Queue();
+    q.enqueue(1);
+    p.enqueue(1);
+    stdout.println((q == p).to_string());
+    mut s: Stack<Int32> = Stack();
+    mut t: Stack<Int32> = Stack();
+    s.push(1);
+    stdout.println((s == t).to_string());
+    mut d: Deque<Int32> = Deque();
+    mut e: Deque<Int32> = Deque();
+    d.push_front(2);
+    d.push_front(1);
+    e.push_back(1);
+    e.push_back(2);
+    stdout.println((d == e).to_string());
+    mut gaps: List<Int32?> = [1, null];
+    mut same_gaps: List<Int32?> = [1, null];
+    mut filled: List<Int32?> = [1, 2];
+    stdout.println((gaps == same_gaps).to_string() +(gaps == filled).to_string());
+    mut empty: List<Int32> = [];
+    stdout.println((empty == a).to_string() +(a == a).to_string());
+    mut deep: Map<String, List<String >> = Map(("a", ["x"]));
+    mut twin: Map<String, List<String >> = Map(("a", ["x"]));
+    mut off: Map<String, List<String >> = Map(("a", ["y"]));
+    stdout.println((deep == twin).to_string() +(deep == off).to_string());
+    mut points: List<Point> = [Point(1)];
+    mut others: List<Point> = [Point(1)];
+    stdout.println((points == others).to_string());
+}
+main();

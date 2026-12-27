@@ -48,6 +48,17 @@ pub fn compile(path: &Path, output_dir: &Path) -> Compilation {
     compile_with_optimization(path, output_dir, CodegenOptimizationLevel::None)
 }
 
+/// [`compile`] with `edit` applied to the loaded program before it is checked:
+/// how `zirk test` appends its registry without rewriting the file.
+pub fn compile_editing(
+    path: &Path,
+    output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
+    edit: crate::frontend::ProgramEdit<'_>,
+) -> Compilation {
+    compile_internal(path, output_dir, optimization, false, edit)
+}
+
 /// Compiles a source file at an explicit optimization level. `--release`
 /// selects [`CodegenOptimizationLevel::Default`].
 pub fn compile_with_optimization(
@@ -55,7 +66,7 @@ pub fn compile_with_optimization(
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
 ) -> Compilation {
-    compile_internal(path, output_dir, optimization, false)
+    compile_internal(path, output_dir, optimization, false, &|_, _| {})
 }
 
 /// Compiles a native executable with source-level DWARF for native debugging.
@@ -64,7 +75,7 @@ pub fn compile_with_debug_info(
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
 ) -> Compilation {
-    compile_internal(path, output_dir, optimization, true)
+    compile_internal(path, output_dir, optimization, true, &|_, _| {})
 }
 
 fn compile_internal(
@@ -72,6 +83,7 @@ fn compile_internal(
     output_dir: &Path,
     optimization: CodegenOptimizationLevel,
     debug_info: bool,
+    edit: crate::frontend::ProgramEdit<'_>,
 ) -> Compilation {
     let mut sink = DiagnosticSink::new();
 
@@ -82,7 +94,7 @@ fn compile_internal(
         module_roots,
         project,
         ..
-    }) = crate::frontend::run_frontend(path, &mut sink)
+    }) = crate::frontend::run_frontend_editing(path, edit, &mut sink)
     else {
         return Compilation::failed(sink);
     };
@@ -1265,6 +1277,20 @@ pub fn run_with_runtime_permissions(
     json_diagnostics: bool,
     runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
 ) -> Result<i32, Box<Diagnostic>> {
+    let mut command = runtime_command(executable, token, runtime_environment);
+    if json_diagnostics {
+        command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
+    }
+    run_command(&mut command, executable)
+}
+
+/// A command for a compiled program that carries the permissions the launcher
+/// issued and no runtime metadata it inherited.
+pub fn runtime_command(
+    executable: &Path,
+    token: Option<&str>,
+    runtime_environment: Option<&std::collections::BTreeMap<String, String>>,
+) -> Command {
     let mut command = Command::new(executable);
     for (key, _) in std::env::vars_os() {
         if key.to_string_lossy().starts_with("ZIRK_RUNTIME_") {
@@ -1277,10 +1303,7 @@ pub fn run_with_runtime_permissions(
     if let Some(runtime_environment) = runtime_environment {
         command.envs(runtime_environment);
     }
-    if json_diagnostics {
-        command.env("ZIRK_RUNTIME_DIAGNOSTIC_JSON", "1");
-    }
-    run_command(&mut command, executable)
+    command
 }
 
 fn run_command(command: &mut Command, executable: &Path) -> Result<i32, Box<Diagnostic>> {
