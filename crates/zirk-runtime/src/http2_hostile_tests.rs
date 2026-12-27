@@ -407,3 +407,56 @@ fn a_trickled_http1_body_is_cut_off_at_the_total_deadline() {
         assert!(elapsed < 3 * TRANSFER, "{elapsed:?}");
     })
 }
+
+unsafe extern "C" fn failing_producer(
+    _context: *mut std::ffi::c_void,
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    if chunk_index > 0 {
+        return 1;
+    }
+    unsafe { out.write(crate::array::alloc_byte_array(b"first")) };
+    0
+}
+
+#[test]
+fn a_producer_that_fails_while_the_peer_is_not_reading_does_not_block_its_owner() {
+    let _gc_guard = crate::collector::test_support::test_guard();
+    crate::http_serve::within(BOUND, || {
+        Executor::new().run_with_root(|| {
+            let server = spawn(|| {
+                let capture = crate::string::alloc_owned("failing response producer");
+                let context = crate::http_api::HttpServerProducerContext {
+                    function: 0,
+                    captures: capture as usize,
+                    dispatch: 0,
+                };
+                let handle = unsafe {
+                    crate::http_api::zirk_http_server_producer_register(
+                        Some(failing_producer),
+                        &context,
+                        capture,
+                    )
+                };
+                let producer = crate::http_api::take_http_server_producer(handle).unwrap();
+                // Room for the first chunk only, and nobody takes it.
+                let (sender, mut receiver) = tokio::sync::mpsc::channel(1);
+                let outcome =
+                    pump_http_response_producer(producer, sender, Duration::from_millis(500));
+                assert_eq!(outcome, Err(HttpRuntimeError::Transport));
+                // The failure still reaches a peer that resumes reading.
+                let failed = block_on_current(async move {
+                    let first = receiver.recv().await;
+                    let second = receiver.recv().await;
+                    matches!(first, Some(Ok(_))) && matches!(second, Some(Err(_)))
+                })
+                .unwrap();
+                assert!(failed, "the body would have ended as complete");
+                1
+            });
+            assert_eq!(await_task(server), 1);
+            0
+        });
+    });
+}

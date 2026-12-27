@@ -27,7 +27,8 @@ fn request(headers: &[(&str, String)]) -> http::Request<()> {
     builder.body(()).unwrap()
 }
 
-async fn connect(address: std::net::SocketAddr) -> (Endpoint, Requests) {
+/// Connects, granting each stream `window` bytes of credit if one is given.
+async fn connect(address: std::net::SocketAddr, window: Option<u32>) -> (Endpoint, Requests) {
     let tls = prepare_http3_tls(Some(
         crate::network_transport::client_tls_config_with_trust_roots(
             vec![include_bytes!("../testdata/tls-loopback-root.der").to_vec()],
@@ -38,7 +39,13 @@ async fn connect(address: std::net::SocketAddr) -> (Endpoint, Requests) {
     .unwrap();
     let crypto = QuicClientConfig::try_from((*tls).clone()).unwrap();
     let mut endpoint = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
-    endpoint.set_default_client_config(ClientConfig::new(Arc::new(crypto)));
+    let mut config = ClientConfig::new(Arc::new(crypto));
+    if let Some(window) = window {
+        let mut transport = TransportConfig::default();
+        transport.stream_receive_window(VarInt::from_u32(window));
+        config.transport_config(Arc::new(transport));
+    }
+    endpoint.set_default_client_config(config);
     let connection = endpoint
         .connect(address, "127.0.0.1")
         .unwrap()
@@ -55,6 +62,21 @@ async fn connect(address: std::net::SocketAddr) -> (Endpoint, Requests) {
 /// long the connection was served and what the peer saw.
 fn serve<T, F>(
     body_bytes: usize,
+    peer: impl FnOnce(Requests) -> F + Send + 'static,
+) -> (usize, Duration, T)
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T>,
+{
+    serve_with(body_bytes, 0, None, peer)
+}
+
+/// [`serve`] with a response header of `header_bytes` bytes and a peer that
+/// grants each stream only `window` bytes.
+fn serve_with<T, F>(
+    body_bytes: usize,
+    header_bytes: usize,
+    window: Option<u32>,
     peer: impl FnOnce(Requests) -> F + Send + 'static,
 ) -> (usize, Duration, T)
 where
@@ -80,7 +102,7 @@ where
         let client = std::thread::spawn(move || {
             let address = address_rx.recv().unwrap();
             runtime.block_on(async move {
-                let (endpoint, requests) = connect(address).await;
+                let (endpoint, requests) = connect(address, window).await;
                 let seen = tokio::time::timeout(BOUND, peer(requests)).await.unwrap();
                 endpoint.close(VarInt::from_u32(0), b"done");
                 // Lets the close reach the server before this runtime stops.
@@ -113,11 +135,18 @@ where
                     4,
                     move |_| {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        Http3ServerResponse {
-                            response: http::Response::new(Http3ResponseBody::Buffered(vec![
+                        let mut response = http::Response::new(Http3ResponseBody::Buffered(vec![
                                 b'x';
                                 body_bytes
-                            ])),
+                            ]));
+                        if header_bytes > 0 {
+                            response.headers_mut().insert(
+                                "x-large",
+                                http::HeaderValue::from_bytes(&vec![b'v'; header_bytes]).unwrap(),
+                            );
+                        }
+                        Http3ServerResponse {
+                            response,
                             producer: None,
                         }
                     },
@@ -233,7 +262,7 @@ fn the_connection_limit_does_not_bound_the_connections_of_a_whole_call() {
             let address = address_rx.recv().unwrap();
             let peers = async move {
                 for _ in 0..3 {
-                    let (endpoint, mut requests) = connect(address).await;
+                    let (endpoint, mut requests) = connect(address, None).await;
                     let mut stream = requests.send_request(request(&[])).await.unwrap();
                     stream.finish().await.unwrap();
                     assert!(stream.recv_response().await.unwrap().status().is_success());
@@ -270,4 +299,20 @@ fn the_connection_limit_does_not_bound_the_connections_of_a_whole_call() {
         client.join().unwrap().unwrap();
         assert_eq!(handled.load(Ordering::SeqCst), 3);
     })
+}
+
+#[test]
+fn a_peer_with_a_tiny_receive_window_does_not_hold_the_response_headers() {
+    let (handled, _, delivered) = serve_with(2, 16 * 1024, Some(1024), |mut requests| async move {
+        let mut stream = requests.send_request(request(&[])).await.unwrap();
+        stream.finish().await.unwrap();
+        // Nothing is read until the server has given up.
+        tokio::time::sleep(2 * TRANSFER).await;
+        stream.recv_response().await.is_ok()
+    });
+    assert_eq!(handled, 1);
+    assert!(
+        !delivered,
+        "the response head was still waiting for the peer"
+    );
 }

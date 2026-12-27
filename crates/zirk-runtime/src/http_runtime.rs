@@ -6726,8 +6726,11 @@ pub(crate) fn pump_http_response_producer(
                 let sent = crate::network_future::block_on_current(async {
                     tokio::time::timeout(stall_timeout, sender.send(Ok(Bytes::from(chunk)))).await
                 })
-                .map_err(map_network_future)?
-                .map_err(|_| HttpRuntimeError::Timeout)?;
+                .map_err(map_network_future)?;
+                let Ok(sent) = sent else {
+                    fail_response_body_later(sender);
+                    return Err(HttpRuntimeError::Timeout);
+                };
                 if sent.is_err() {
                     return Ok(());
                 }
@@ -6737,14 +6740,35 @@ pub(crate) fn pump_http_response_producer(
             }
             Ok(None) => return Ok(()),
             Err(_) => {
-                let _ = crate::network_future::block_on_current(sender.send(Err(io::Error::new(
-                    io::ErrorKind::ConnectionAborted,
-                    "Zirk HTTP response producer failed",
-                ))));
+                let failed = crate::network_future::block_on_current(async {
+                    tokio::time::timeout(stall_timeout, sender.send(Err(producer_failure()))).await
+                })
+                .map_err(map_network_future)?;
+                if failed.is_err() {
+                    fail_response_body_later(sender);
+                }
                 return Err(HttpRuntimeError::Transport);
             }
         }
     }
+}
+
+fn producer_failure() -> io::Error {
+    io::Error::new(
+        io::ErrorKind::ConnectionAborted,
+        "Zirk HTTP response producer failed",
+    )
+}
+
+/// Ends the body of a peer that is not reading with an error, so that it never
+/// reads as complete. The error waits on the reactor, not on the owner, until
+/// the peer makes room or the connection goes away.
+fn fail_response_body_later(sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>) {
+    drop(crate::network_future::spawn_detached_on_reactor(
+        async move {
+            let _ = sender.send(Err(producer_failure())).await;
+        },
+    ));
 }
 
 fn request_target(url: &zirk_runtime_core::http_values::Url) -> String {
