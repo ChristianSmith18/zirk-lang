@@ -10,6 +10,9 @@ use std::time::{Duration, SystemTime};
 use crate::http_values::Url;
 use zeroize::{Zeroize, Zeroizing};
 
+mod document;
+pub use document::{CookieFields, CookieMetadata, serialize_set_cookie};
+
 const MAX_COOKIES: usize = 3000;
 const MAX_COOKIES_PER_DOMAIN: usize = 50;
 const MAX_SET_COOKIE_BYTES: usize = 8192;
@@ -29,10 +32,12 @@ pub enum CookieError {
     SecureOverlay,
     InvalidPrefix,
     TooLarge,
+    InvalidDocument,
+    UnsupportedVersion,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SameSite {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum SameSite {
     Strict,
     Lax,
     None,
@@ -46,6 +51,7 @@ struct Cookie {
     path: String,
     host_only: bool,
     secure: bool,
+    http_only: bool,
     same_site: SameSite,
     expires: Option<SystemTime>,
     creation: u64,
@@ -90,7 +96,7 @@ impl Cookie {
 
 /// A memory-only, bounded cookie jar. Persistence and filesystem access are
 /// deliberately owned by a higher-level client policy.
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub struct CookieJar {
     cookies: Vec<Cookie>,
     bytes: usize,
@@ -209,6 +215,7 @@ impl CookieJar {
         let mut domain_attribute = None;
         let mut path = default_cookie_path(request_url.path());
         let mut secure = false;
+        let mut http_only = false;
         let mut host_prefix_path = false;
         let mut same_site = SameSite::Lax;
         let mut expires = None;
@@ -250,7 +257,7 @@ impl CookieJar {
                     host_prefix_path = candidate == Some("/");
                 }
                 "secure" => secure = true,
-                "httponly" => {}
+                "httponly" => http_only = true,
                 "samesite" => {
                     same_site = match attribute_value.map(str::to_ascii_lowercase).as_deref() {
                         Some("strict") => SameSite::Strict,
@@ -362,6 +369,7 @@ impl CookieJar {
             path,
             host_only,
             secure,
+            http_only,
             same_site,
             expires,
             creation,

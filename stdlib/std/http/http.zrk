@@ -496,6 +496,252 @@ share class URL {
 
     as_string(): String { return this.value; }
 
+    // Component access. Every accessor reads the canonical form held by this
+    // value; path, query, and fragment text stay percent-encoded.
+    scheme(): String { return this.value.split("://")[0]; }
+
+    // IPv6 hosts are returned without brackets.
+    host(): String {
+        mut authority = this.authority();
+        mut bytes = HTTPText.bytes_of(authority);
+        if bytes.length > 0 && bytes[0] == 91 as Byte {
+            return HTTPText.slice(bytes, 1, HTTPText.find(bytes, 93, 1));
+        }
+        return HTTPText.slice(bytes, 0, HTTPText.find(bytes, 58, 0));
+    }
+
+    // The port written in the canonical URL. A scheme's default port is not
+    // written, so it reads as null.
+    explicit_port(): Int32? {
+        mut bytes = HTTPText.bytes_of(this.authority());
+        mut start: UInt64 = 0;
+        if bytes.length > 0 && bytes[0] == 91 as Byte {
+            start = HTTPText.find(bytes, 93, 1);
+        }
+        mut colon = HTTPText.find(bytes, 58, start);
+        if colon >= bytes.length { return null; }
+        return match Int32.parse(HTTPText.slice(bytes, colon + 1, bytes.length)) {
+            Ok(port) => URL.some_port(port);
+            Error(_) => URL.no_port();
+        };
+    }
+
+    // The port a connection uses.
+    port(): Int32 {
+        mut explicit: Int32? = this.explicit_port();
+        mut implied: Int32 = 80;
+        if this.scheme() == "https" { implied = 443; }
+        return explicit ?? implied;
+    }
+
+    path(): String {
+        mut bytes = HTTPText.bytes_of(this.value);
+        mut start = this.path_start(bytes);
+        return HTTPText.slice(bytes, start, URL.path_end(bytes, start));
+    }
+
+    // Decoded path segments. "/" has none, and a trailing slash adds an empty
+    // last segment.
+    path_segments(): Result<List<String>, HTTPParameterError> {
+        mut segments: List<String> = List();
+        mut path = this.path();
+        if path == "/" || path == "" { return Ok<List<String>, HTTPParameterError>(segments); }
+        mut bytes = HTTPText.bytes_of(path);
+        mut start: UInt64 = 1;
+        mut failed = false;
+        while start <= bytes.length && ! failed {
+            mut end = HTTPText.find(bytes, 47, start);
+            match HTTPText.percent_decode(bytes, start, end, false) {
+                Ok(segment) => { segments.add(segment); }
+                Error(_) => { failed = true; }
+            };
+            start = end + 1;
+        }
+        if failed {
+            return Error<List<String>, HTTPParameterError>(HTTPParameterError.MalformedEncoding);
+        }
+        return Ok<List<String>, HTTPParameterError>(segments);
+    }
+
+    // The encoded query without "?", or null when the URL has none.
+    query(): String? {
+        mut bytes = HTTPText.bytes_of(this.value);
+        mut start = URL.path_end(bytes, this.path_start(bytes));
+        if start >= bytes.length || bytes[start] != 63 as Byte { return null; }
+        return HTTPText.slice(bytes, start + 1, HTTPText.find(bytes, 35, start + 1));
+    }
+
+    query_parameters(): Result<HTTPQueryParameters, HTTPParameterError> {
+        mut query: String? = this.query();
+        return HTTPQueryParameters.parse(query ?? "");
+    }
+
+    // The encoded fragment without "#", or null when the URL has none.
+    fragment(): String? {
+        mut bytes = HTTPText.bytes_of(this.value);
+        mut start = HTTPText.find(bytes, 35, 0);
+        if start >= bytes.length { return null; }
+        return HTTPText.slice(bytes, start + 1, bytes.length);
+    }
+
+    // Scheme, host, and non-default port: the identity used by network grants,
+    // connection pools, and client identities.
+    origin(): String { return "{this.scheme()}://{this.authority()}"; }
+
+    static builder(): URLBuilder { return URLBuilder.create(); }
+
+    with_scheme(scheme: String): Result<URL, HTTPError> {
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(scheme, this.host(), port, this.path(), this.query(), this.fragment());
+    }
+
+    with_host(host: String): Result<URL, HTTPError> {
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(this.scheme(), host, port, this.path(), this.query(), this.fragment());
+    }
+
+    // A null port selects the scheme default.
+    with_port(port: Int32?): Result<URL, HTTPError> {
+        return URL.assemble(this.scheme(), this.host(), port, this.path(), this.query(), this.fragment());
+    }
+
+    // Takes an already written path. Valid escapes are kept; characters that
+    // would start a query or fragment are encoded.
+    with_path(path: String): Result<URL, HTTPError> {
+        if HTTPText.has_control(path) { return URL.parse_error(HTTPError.InvalidUrl); }
+        mut encoded = HTTPText.percent_encode(path, 2, true);
+        if ! encoded.starts_with("/") { encoded = "/{encoded}"; }
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(this.scheme(), this.host(), port, encoded, this.query(), this.fragment());
+    }
+
+    // Takes decoded segments; each one stays exactly one segment.
+    with_path_segments(segments: List<String>): Result<URL, HTTPError> {
+        mut path = "";
+        for segment in segments {
+            if ! URL.valid_segment(segment) { return URL.parse_error(HTTPError.InvalidUrl); }
+            path = "{path}/{HTTPText.percent_encode(segment, 0, false)}";
+        }
+        if path == "" { path = "/"; }
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(this.scheme(), this.host(), port, path, this.query(), this.fragment());
+    }
+
+    // Takes an already written query without "?"; null removes it.
+    with_query(query: String?): Result<URL, HTTPError> {
+        mut written: String = query ?? "";
+        if HTTPText.has_control(written) { return URL.parse_error(HTTPError.InvalidUrl); }
+        mut encoded: String? = null;
+        if query != null { encoded = HTTPText.percent_encode(written, 3, true); }
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(this.scheme(), this.host(), port, this.path(), encoded, this.fragment());
+    }
+
+    // Appends one decoded name and value to the query.
+    with_query_parameter(name: String, value: String): Result<URL, HTTPError> {
+        if HTTPText.has_control(name) || HTTPText.has_control(value) {
+            return URL.parse_error(HTTPError.InvalidUrl);
+        }
+        mut pair = "{HTTPText.percent_encode(name, 1, false)}={HTTPText.percent_encode(value, 1, false)}";
+        mut existing: String? = this.query();
+        mut query: String? = pair;
+        mut before: String = existing ?? "";
+        if before != "" { query = "{before}&{pair}"; }
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(this.scheme(), this.host(), port, this.path(), query, this.fragment());
+    }
+
+    // Takes an already written fragment without "#"; null removes it.
+    with_fragment(fragment: String?): Result<URL, HTTPError> {
+        mut written: String = fragment ?? "";
+        if HTTPText.has_control(written) { return URL.parse_error(HTTPError.InvalidUrl); }
+        mut encoded: String? = null;
+        if fragment != null { encoded = HTTPText.percent_encode(written, 3, true); }
+        mut port: Int32? = this.explicit_port();
+        return URL.assemble(this.scheme(), this.host(), port, this.path(), this.query(), encoded);
+    }
+
+    static valid_segment(segment: String): Boolean {
+        return segment != "." && segment != ".." && ! HTTPText.has_control(segment);
+    }
+
+    // Joins already encoded components and validates the result with the
+    // same parser used by `parse`.
+    static assemble(
+        scheme: String,
+        host: String,
+        port: Int32?,
+        path: String,
+        query: String?,
+        fragment: String?,
+    ): Result<URL, HTTPError> {
+        mut requested: String = scheme.to_lowercase();
+        mut prefix: String = "https://";
+        if requested == "http" { prefix = "http://"; }
+        else if requested != "https" { return URL.parse_error(HTTPError.InvalidUrl); }
+        mut bytes = HTTPText.bytes_of(host);
+        if bytes.length == 0 || HTTPText.has_control(host) {
+            return URL.parse_error(HTTPError.InvalidUrl);
+        }
+        mut start: UInt64 = 0;
+        mut end = bytes.length;
+        if end >= 2 && bytes[0] == 91 as Byte && bytes[end - 1] == 93 as Byte {
+            start = 1;
+            end = end - 1;
+        }
+        mut colon = false;
+        mut index = start;
+        while index < end {
+            mut byte = bytes[index];
+            // space # % / ? @ [ \ ]
+            if byte == 32 as Byte || byte == 35 as Byte || byte == 37 as Byte
+            || byte == 47 as Byte || byte == 63 as Byte || byte == 64 as Byte
+            || byte == 91 as Byte || byte == 92 as Byte || byte == 93 as Byte {
+                return URL.parse_error(HTTPError.InvalidUrl);
+            }
+            if byte == 58 as Byte { colon = true; }
+            index += 1;
+        }
+        mut authority = HTTPText.slice(bytes, start, end);
+        if colon { authority = "[{authority}]"; }
+        else if start == 1 { return URL.parse_error(HTTPError.InvalidUrl); }
+        mut number: Int32 = port ?? 1;
+        if number < 1 || number > 65535 { return URL.parse_error(HTTPError.InvalidUrl); }
+        if port != null { authority = "{authority}:{number}"; }
+        mut text = "{prefix}{authority}{path}";
+        mut written_query: String = query ?? "";
+        mut written_fragment: String = fragment ?? "";
+        if query != null { text = "{text}?{written_query}"; }
+        if fragment != null { text = "{text}#{written_fragment}"; }
+        return URL.parse(text);
+    }
+
+    private authority(): String {
+        mut bytes = HTTPText.bytes_of(this.value);
+        mut start = HTTPText.find(bytes, 58, 0) + 3;
+        return HTTPText.slice(bytes, start, this.path_start(bytes));
+    }
+
+    private path_start(bytes: Array<Byte>): UInt64 {
+        mut index = HTTPText.find(bytes, 58, 0) + 3;
+        while index < bytes.length && bytes[index] != 47 as Byte
+        && bytes[index] != 63 as Byte && bytes[index] != 35 as Byte {
+            index += 1;
+        }
+        return index;
+    }
+
+    private static path_end(bytes: Array<Byte>, start: UInt64): UInt64 {
+        mut index = start;
+        while index < bytes.length && bytes[index] != 63 as Byte && bytes[index] != 35 as Byte {
+            index += 1;
+        }
+        return index;
+    }
+
+    private static some_port(port: Int32): Int32? { return port; }
+    private static no_port(): Int32? { return null; }
+
     private static parse_native(value: String): Result<String, HTTPError> {
         return Error(HTTPError.InvalidUrl);
     }
@@ -507,6 +753,407 @@ share class URL {
     private static parse_ok(value: URL): Result<URL, HTTPError> { return Ok(value); }
 
     private static parse_error(error: HTTPError): Result<URL, HTTPError> { return Error(error); }
+}
+
+// Errors of decoded query, path, and segment access.
+share enum HTTPParameterError {
+    MalformedEncoding,
+    TooManyParameters,
+    TooLarge,
+}
+
+// A typed parameter read keeps absence apart from text that does not convert.
+share enum HTTPParameter<T> {
+    Absent,
+    Value(value: T),
+    Invalid,
+}
+
+// Byte-level helpers shared by the URL, query, and cookie code.
+class HTTPText {
+    static bytes_of(value: String): Array<Byte> {
+        mut source = value.bytes();
+        mut bytes: Array<Byte> = Array(source.length);
+        mut index: UInt64 = 0;
+        while index < source.length {
+            bytes[index] = source[index];
+            index += 1;
+        }
+        return bytes;
+    }
+
+    // Index of the first `target` at or after `from`, or the length.
+    static find(bytes: Array<Byte>, target: Int32, begin: UInt64): UInt64 {
+        mut index = begin;
+        while index < bytes.length && bytes[index] as Int32 != target { index += 1; }
+        return index;
+    }
+
+    static slice(bytes: Array<Byte>, start: UInt64, end: UInt64): String {
+        if end <= start { return ""; }
+        mut part: Array<Byte> = Array(end - start);
+        mut index = start;
+        while index < end {
+            part[index - start] = bytes[index];
+            index += 1;
+        }
+        return match HTTPText.decode(part) {
+            Ok(text) => text;
+            Error(_) => "";
+        };
+    }
+
+    static decode(bytes: Array<Byte>): Result<String, HTTPError> {
+        return HTTPText.decode_text_native(bytes);
+    }
+
+    private static decode_text_native(bytes: Array<Byte>): Result<String, HTTPError> {
+        return Error(HTTPError.InvalidText);
+    }
+
+    static has_control(value: String): Boolean {
+        mut bytes = value.bytes();
+        mut index: UInt64 = 0;
+        while index < bytes.length {
+            mut code = bytes[index] as Int32;
+            if code < 32 || code == 127 { return true; }
+            if code == 194 && index + 1 < bytes.length && bytes[index + 1] as Int32 <= 159 {
+                return true;
+            }
+            index += 1;
+        }
+        return false;
+    }
+
+    static hex_value(byte: Byte): Int32 {
+        mut code = byte as Int32;
+        if code >= 48 && code <= 57 { return code - 48; }
+        if code >= 65 && code <= 70 { return code - 55; }
+        if code >= 97 && code <= 102 { return code - 87; }
+        return -1;
+    }
+
+    // Modes: 0 one path segment, 1 one query name or value, 2 written path,
+    // 3 written query or fragment.
+    private static is_plain(code: Int32, mode: Int32): Boolean {
+        if (code >= 65 && code <= 90) || (code >= 97 && code <= 122) || (code >= 48 && code <= 57) {
+            return true;
+        }
+        // - . _ ~ ! $ ( ) * , ; : @
+        if code == 45 || code == 46 || code == 95 || code == 126 || code == 33 || code == 36
+        || code == 40 || code == 41 || code == 42 || code == 44 || code == 59 || code == 58
+        || code == 64 {
+            return true;
+        }
+        // ' & + =
+        if code == 39 || code == 38 || code == 43 || code == 61 { return mode != 1; }
+        if code == 47 { return mode != 0; }
+        if code == 63 { return mode == 1 || mode == 3; }
+        return false;
+    }
+
+    // Encodes every byte outside the mode's set. With `keep_escapes`, an
+    // existing `%XX` stays as written; otherwise "%" is data and is encoded.
+    static percent_encode(value: String, mode: Int32, keep_escapes: Boolean): String {
+        mut bytes = HTTPText.bytes_of(value);
+        mut length: UInt64 = 0;
+        mut index: UInt64 = 0;
+        while index < bytes.length {
+            mut code = bytes[index] as Int32;
+            if HTTPText.is_plain(code, mode) || (keep_escapes && HTTPText.is_escape(bytes, index)) {
+                length += 1;
+            } else {
+                length += 3;
+            }
+            index += 1;
+        }
+        mut digits = HTTPText.bytes_of("0123456789ABCDEF");
+        mut encoded: Array<Byte> = Array(length);
+        mut cursor: UInt64 = 0;
+        index = 0;
+        while index < bytes.length {
+            mut code = bytes[index] as Int32;
+            if HTTPText.is_plain(code, mode) || (keep_escapes && HTTPText.is_escape(bytes, index)) {
+                encoded[cursor] = bytes[index];
+                cursor += 1;
+            } else {
+                encoded[cursor] = 37 as Byte;
+                encoded[cursor + 1] = digits[(code / 16) as UInt64];
+                encoded[cursor + 2] = digits[(code % 16) as UInt64];
+                cursor += 3;
+            }
+            index += 1;
+        }
+        return match HTTPText.decode(encoded) {
+            Ok(text) => text;
+            Error(_) => "";
+        };
+    }
+
+    private static is_escape(bytes: Array<Byte>, index: UInt64): Boolean {
+        return bytes[index] == 37 as Byte && index + 2 < bytes.length
+        && HTTPText.hex_value(bytes[index + 1]) >= 0 && HTTPText.hex_value(bytes[index + 2]) >= 0;
+    }
+
+    // Strict decoding of `bytes[start..end]`: a broken escape or invalid
+    // UTF-8 is an error.
+    static percent_decode(
+        bytes: Array<Byte>,
+        start: UInt64,
+        end: UInt64,
+        plus_is_space: Boolean,
+    ): Result<String, HTTPError> {
+        mut length: UInt64 = 0;
+        mut index = start;
+        while index < end {
+            if bytes[index] == 37 as Byte {
+                if index + 2 >= end || HTTPText.hex_value(bytes[index + 1]) < 0
+                || HTTPText.hex_value(bytes[index + 2]) < 0 {
+                    return Error<String, HTTPError>(HTTPError.InvalidText);
+                }
+                index += 3;
+            } else {
+                index += 1;
+            }
+            length += 1;
+        }
+        mut decoded: Array<Byte> = Array(length);
+        mut cursor: UInt64 = 0;
+        index = start;
+        while index < end {
+            if bytes[index] == 37 as Byte {
+                decoded[cursor] = (HTTPText.hex_value(bytes[index + 1]) * 16
+                    + HTTPText.hex_value(bytes[index + 2])) as Byte;
+                index += 3;
+            } else {
+                decoded[cursor] = bytes[index];
+                if plus_is_space && bytes[index] == 43 as Byte { decoded[cursor] = 32 as Byte; }
+                index += 1;
+            }
+            cursor += 1;
+        }
+        return HTTPText.decode(decoded);
+    }
+
+    static int32_parameter(text: String?): HTTPParameter<Int32> {
+        mut written: String = text ?? "";
+        if text == null { return HTTPParameter.Absent; }
+        return match Int32.parse(written) {
+            Ok(value) => HTTPParameter.Value(value);
+            Error(_) => HTTPParameter.Invalid;
+        };
+    }
+
+    static int64_parameter(text: String?): HTTPParameter<Int64> {
+        mut written: String = text ?? "";
+        if text == null { return HTTPParameter.Absent; }
+        return match Int64.parse(written) {
+            Ok(value) => HTTPParameter.Value(value);
+            Error(_) => HTTPParameter.Invalid;
+        };
+    }
+
+    static uint64_parameter(text: String?): HTTPParameter<UInt64> {
+        mut written: String = text ?? "";
+        if text == null { return HTTPParameter.Absent; }
+        return match UInt64.parse(written) {
+            Ok(value) => HTTPParameter.Value(value);
+            Error(_) => HTTPParameter.Invalid;
+        };
+    }
+
+    static float64_parameter(text: String?): HTTPParameter<Float64> {
+        mut written: String = text ?? "";
+        if text == null { return HTTPParameter.Absent; }
+        return match Float64.parse(written) {
+            Ok(value) => HTTPParameter.Value(value);
+            Error(_) => HTTPParameter.Invalid;
+        };
+    }
+
+    static boolean_parameter(text: String?): HTTPParameter<Boolean> {
+        mut written: String = text ?? "";
+        if text == null { return HTTPParameter.Absent; }
+        if written == "true" { return HTTPParameter.Value(true); }
+        if written == "false" { return HTTPParameter.Value(false); }
+        return HTTPParameter.Invalid;
+    }
+}
+
+// Decoded query parameters in wire order, repetitions included. "+" reads as
+// a space. A query is at most 65536 bytes and 1024 parameters.
+share class HTTPQueryParameters {
+    private inmut names: List<String>;
+    private inmut values: List<String>;
+
+    private construct(names: List<String>, values: List<String>) {
+        this.names = names;
+        this.values = values;
+    }
+
+    static parse(query: String): Result<HTTPQueryParameters, HTTPParameterError> {
+        mut bytes = HTTPText.bytes_of(query);
+        if bytes.length > 65536 {
+            return HTTPQueryParameters.parse_error(HTTPParameterError.TooLarge);
+        }
+        mut names: List<String> = List();
+        mut values: List<String> = List();
+        mut start: UInt64 = 0;
+        while start < bytes.length {
+            mut end = HTTPText.find(bytes, 38, start);
+            if end > start {
+                if names.length >= 1024 {
+                    return HTTPQueryParameters.parse_error(HTTPParameterError.TooManyParameters);
+                }
+                mut equals = start;
+                while equals < end && bytes[equals] != 61 as Byte { equals += 1; }
+                mut value_start = equals;
+                if equals < end { value_start = equals + 1; }
+                mut failed = false;
+                match HTTPText.percent_decode(bytes, start, equals, true) {
+                    Ok(name) => { names.add(name); }
+                    Error(_) => { failed = true; }
+                };
+                match HTTPText.percent_decode(bytes, value_start, end, true) {
+                    Ok(value) => { values.add(value); }
+                    Error(_) => { failed = true; }
+                };
+                if failed {
+                    return HTTPQueryParameters.parse_error(HTTPParameterError.MalformedEncoding);
+                }
+            }
+            start = end + 1;
+        }
+        return Ok<HTTPQueryParameters, HTTPParameterError>(HTTPQueryParameters(names, values));
+    }
+
+    private static parse_error(error: HTTPParameterError): Result<HTTPQueryParameters, HTTPParameterError> {
+        return Error(error);
+    }
+
+    length(): UInt64 { return this.names.length; }
+    name(index: UInt64): String { return this.names[index]; }
+    value(index: UInt64): String { return this.values[index]; }
+
+    contains(name: String): Boolean {
+        mut first: String? = this.get(name);
+        return first != null;
+    }
+
+    // The first value of `name`.
+    get(name: String): String? {
+        mut index: UInt64 = 0;
+        while index < this.names.length {
+            if this.names[index] == name { return this.values[index]; }
+            index += 1;
+        }
+        return null;
+    }
+
+    get_all(name: String): List<String> {
+        mut matches: List<String> = List();
+        mut index: UInt64 = 0;
+        while index < this.names.length {
+            if this.names[index] == name { matches.add(this.values[index]); }
+            index += 1;
+        }
+        return matches;
+    }
+
+    get_int32(name: String): HTTPParameter<Int32> { return HTTPText.int32_parameter(this.get(name)); }
+    get_int64(name: String): HTTPParameter<Int64> { return HTTPText.int64_parameter(this.get(name)); }
+    get_uint64(name: String): HTTPParameter<UInt64> { return HTTPText.uint64_parameter(this.get(name)); }
+    get_float64(name: String): HTTPParameter<Float64> { return HTTPText.float64_parameter(this.get(name)); }
+    get_boolean(name: String): HTTPParameter<Boolean> { return HTTPText.boolean_parameter(this.get(name)); }
+}
+
+// Collects decoded components and builds a validated URL. Each method changes
+// this builder and returns it.
+share class URLBuilder {
+    private mut scheme_value: String;
+    private mut host_value: String;
+    private mut port_value: Int32?;
+    private mut segments: List<String>;
+    private mut query_text: String?;
+    private mut fragment_value: String?;
+    private mut rejected: Boolean;
+
+    private construct() {
+        mut empty: List<String> = List();
+        this.scheme_value = "https";
+        this.host_value = "";
+        this.port_value = null;
+        this.segments = empty;
+        this.query_text = null;
+        this.fragment_value = null;
+        this.rejected = false;
+    }
+
+    static create(): URLBuilder { return URLBuilder(); }
+
+    scheme(scheme: String): URLBuilder {
+        this.scheme_value = scheme;
+        return this;
+    }
+
+    host(host: String): URLBuilder {
+        this.host_value = host;
+        return this;
+    }
+
+    port(port: Int32): URLBuilder {
+        this.port_value = port;
+        return this;
+    }
+
+    // Adds one decoded segment. "/" inside it is encoded.
+    path_segment(segment: String): URLBuilder {
+        if URL.valid_segment(segment) {
+            this.segments.add(HTTPText.percent_encode(segment, 0, false));
+        } else {
+            this.rejected = true;
+        }
+        return this;
+    }
+
+    query_parameter(name: String, value: String): URLBuilder {
+        if HTTPText.has_control(name) || HTTPText.has_control(value) {
+            this.rejected = true;
+            return this;
+        }
+        mut pair = "{HTTPText.percent_encode(name, 1, false)}={HTTPText.percent_encode(value, 1, false)}";
+        mut existing: String? = this.query_text;
+        mut before: String = existing ?? "";
+        if before == "" {
+            this.query_text = pair;
+        } else {
+            this.query_text = "{before}&{pair}";
+        }
+        return this;
+    }
+
+    // Takes a decoded fragment.
+    fragment(fragment: String): URLBuilder {
+        if HTTPText.has_control(fragment) {
+            this.rejected = true;
+        } else {
+            this.fragment_value = HTTPText.percent_encode(fragment, 3, false);
+        }
+        return this;
+    }
+
+    build(): Result<URL, HTTPError> {
+        if this.rejected { return URLBuilder.build_error(); }
+        mut path = "";
+        for segment in this.segments { path = "{path}/{segment}"; }
+        if path == "" { path = "/"; }
+        return URL.assemble(
+            this.scheme_value, this.host_value, this.port_value,
+            path, this.query_text, this.fragment_value,
+        );
+    }
+
+    private static build_error(): Result<URL, HTTPError> { return Error(HTTPError.InvalidUrl); }
 }
 
 // A deliberately small first public response surface. The opaque response
@@ -1419,6 +2066,14 @@ share class HTTPRequest {
         mut parts = this.target_value.split("?");
         if parts.length < 2 { return null; }
         return parts[1];
+    }
+
+    // Decoded query parameters of the request target.
+    query_parameters(): Result<HTTPQueryParameters, HTTPParameterError> {
+        mut bytes = HTTPText.bytes_of(this.target_value);
+        mut start = HTTPText.find(bytes, 63, 0);
+        if start >= bytes.length { return HTTPQueryParameters.parse(""); }
+        return HTTPQueryParameters.parse(HTTPText.slice(bytes, start + 1, bytes.length));
     }
 
     header_values(name: String): Result<List<String>, HTTPError> {
@@ -2885,6 +3540,13 @@ share class HTTPRouteParameters {
         }
         return null;
     }
+
+    // Typed reads by the name written in the route pattern.
+    get_int32(name: String): HTTPParameter<Int32> { return HTTPText.int32_parameter(this.get(name)); }
+    get_int64(name: String): HTTPParameter<Int64> { return HTTPText.int64_parameter(this.get(name)); }
+    get_uint64(name: String): HTTPParameter<UInt64> { return HTTPText.uint64_parameter(this.get(name)); }
+    get_float64(name: String): HTTPParameter<Float64> { return HTTPText.float64_parameter(this.get(name)); }
+    get_boolean(name: String): HTTPParameter<Boolean> { return HTTPText.boolean_parameter(this.get(name)); }
 
     static create(values: List<String>): HTTPRouteParameters {
         return HTTPRouteParameters(values);
