@@ -26,6 +26,7 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
+use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for};
 
 /// The parsed files of one crate.
 pub struct Crate {
@@ -187,15 +188,18 @@ fn load_project_graph(
     let entry = entry_override
         .map(absolute_normalize)
         .unwrap_or_else(|| root.join(&manifest.entry));
-    load_with_project(
-        &entry,
-        &manifest,
-        lock.as_ref().unwrap_or(&empty_lock),
-        root,
-        &overlay,
-        include_dev_dependencies,
-        sink,
-    )
+    isolating_library_names(sink, |isolated, sink| {
+        load_with_project(
+            &entry,
+            &manifest,
+            lock.as_ref().unwrap_or(&empty_lock),
+            root,
+            &overlay,
+            include_dev_dependencies,
+            isolated,
+            sink,
+        )
+    })
 }
 
 /// Like [`load`], but files present in `overlay` are read from the map's text
@@ -208,6 +212,17 @@ fn load_project_graph(
 pub fn load_with_overlay(
     entry: &Path,
     overlay: &HashMap<PathBuf, String>,
+    sink: &mut DiagnosticSink,
+) -> Option<Crate> {
+    isolating_library_names(sink, |isolated, sink| {
+        load_standalone(entry, overlay, isolated, sink)
+    })
+}
+
+fn load_standalone(
+    entry: &Path,
+    overlay: &HashMap<PathBuf, String>,
+    isolated: &IsolatedNames,
     sink: &mut DiagnosticSink,
 ) -> Option<Crate> {
     // Keys are normalized once so callers may pass paths in any shape while
@@ -228,6 +243,7 @@ pub fn load_with_overlay(
         overlay: &overlay,
         package_roots: package_roots.clone(),
         local_root: local_root.clone(),
+        isolated,
         sink,
     };
 
@@ -252,6 +268,7 @@ fn normalize_overlay(overlay: &HashMap<PathBuf, String>) -> HashMap<PathBuf, Str
         .collect()
 }
 
+#[allow(clippy::too_many_arguments)]
 fn load_with_project(
     entry: &Path,
     manifest: &ProjectManifest,
@@ -259,6 +276,7 @@ fn load_with_project(
     root: &Path,
     overlay: &HashMap<PathBuf, String>,
     include_dev_dependencies: bool,
+    isolated: &IsolatedNames,
     sink: &mut DiagnosticSink,
 ) -> Option<Crate> {
     let resolved_package_roots: HashMap<String, PathBuf> =
@@ -306,6 +324,7 @@ fn load_with_project(
         overlay,
         package_roots: package_roots.clone(),
         local_root: local_root.clone(),
+        isolated,
         sink,
     };
     loader.load(entry, None, &loader.local_root.clone())?;
@@ -391,6 +410,22 @@ fn package_directories(entries: &HashMap<String, PathBuf>) -> HashMap<String, Pa
         .iter()
         .filter_map(|(name, entry)| Some((name.clone(), entry.parent()?.to_path_buf())))
         .collect()
+}
+
+/// Loads a graph, and loads it again with declarations renamed when two packages
+/// declare the same name without one importing it from the other. Both loads
+/// read the same files in the same order.
+fn isolating_library_names(
+    sink: &mut DiagnosticSink,
+    load: impl Fn(&IsolatedNames, &mut DiagnosticSink) -> Option<Crate>,
+) -> Option<Crate> {
+    let loaded = load(&IsolatedNames::new(), sink)?;
+    let programs = loaded.units.iter().map(|unit| &unit.program);
+    let isolated = colliding_library_names(&loaded.sources, &programs.collect::<Vec<_>>());
+    if isolated.is_empty() {
+        return Some(loaded);
+    }
+    load(&isolated, &mut DiagnosticSink::new())
 }
 
 /// Compiler-owned package roots are ordinary Zirk source trees bundled with
@@ -495,6 +530,8 @@ struct Loader<'a> {
     package_roots: HashMap<String, PathBuf>,
     /// Filesystem boundary for the local project (canonicalized for each check).
     local_root: PathBuf,
+    /// Library declarations that are read under a package-qualified name.
+    isolated: &'a IsolatedNames,
     sink: &'a mut DiagnosticSink,
 }
 
@@ -618,7 +655,7 @@ impl Loader<'_> {
             .replace('/', ".");
         let mut source = SourceFile::new(path.display().to_string(), text);
         source.set_identity(zirk_diagnostics::SourceIdentity {
-            package,
+            package: package.clone(),
             canonical_module_path,
             written_path: path.display().to_string(),
             package_root: package_root.display().to_string(),
@@ -628,6 +665,16 @@ impl Loader<'_> {
 
         let tokens = zirk_lexer::tokenize(self.sources.file(file), self.sink);
         let mut program = zirk_parser::parse(self.sources.file(file), &tokens, self.sink);
+        let renames = renames_for(self.isolated, &package, &program.imports);
+        if !renames.is_empty() {
+            // The first parse already reported this file's diagnostics.
+            program = zirk_parser::parse_renaming(
+                self.sources.file(file),
+                &tokens,
+                &mut DiagnosticSink::new(),
+                &renames,
+            );
+        }
         let derives_json_codec = program.classes.iter().any(|class| {
             class.implements.iter().any(|implemented| {
                 implemented.name == "JSONCodec"

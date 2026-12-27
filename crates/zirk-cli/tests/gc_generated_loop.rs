@@ -48,6 +48,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .output()
         .expect("compile and run Zirk fixture");
 
@@ -81,6 +82,7 @@ fn generic_outcome_with_nested_managed_payload_survives_gc() {
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .output()
         .expect("compile and run generic Outcome fixture");
 
@@ -137,6 +139,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("run tagged payload under forced GC");
@@ -200,6 +203,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("run source union under forced GC");
@@ -266,6 +270,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("run nested enum union under forced GC");
@@ -328,6 +333,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("run object-field union under forced GC");
@@ -380,6 +386,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .output()
         .expect("compile and run Atomic GC fixture");
 
@@ -413,6 +420,7 @@ fn settled_outcome_preserves_nested_payloads_across_real_gc() {
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .output()
         .expect("compile and run settled payload fixture");
 
@@ -491,6 +499,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .output()
         .expect("compile and run first nested-payload fixture");
 
@@ -539,6 +548,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("run captured union under forced GC");
@@ -590,6 +600,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("run list-stored union under forced GC");
@@ -646,6 +657,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("compile and run Zirk fixture");
@@ -708,6 +720,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("compile and run suspended-task fixture");
@@ -772,6 +785,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .output()
         .expect("compile and run exception fixture");

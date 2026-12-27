@@ -305,7 +305,7 @@ fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
         "managed_background_error_roots",
         "background_error_handler_receives_throwable.zrk",
         &[],
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
     assert_eq!(
         output.status, 0,
@@ -495,46 +495,66 @@ fn dynamic_object_properties_read_write_and_raise_catchable_missing_errors() {
 /// Every valid program compiles, runs with its declared status, and prints its `.out` file.
 #[test]
 fn the_valid_corpus_compiles_and_produces_the_expected_output() {
-    let dir = corpus("valid");
-    let mut checked = 0;
+    check_valid_corpus(&[], "valid", 1);
+}
 
-    for entry in std::fs::read_dir(&dir).expect("read the corpus") {
-        let path = entry.expect("corpus entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("zrk") {
-            continue;
-        }
+/// The optimized build of every valid program must match the same status and
+/// output as the default build above.
+#[test]
+fn the_valid_corpus_matches_in_release_builds() {
+    check_valid_corpus(&["--release"], "release", 4);
+}
 
-        let name = path
-            .file_stem()
-            .expect("stem")
-            .to_string_lossy()
-            .into_owned();
-        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
-            panic!("`{name}.out` is missing: every valid program declares its expected output")
-        });
-        let expected_status = std::fs::read_to_string(path.with_extension("exit"))
-            .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
-            .unwrap_or(0);
-
-        let output = zirk("run", &path, &format!("valid_{name}"), &[]);
-
-        assert_eq!(
-            output.status, expected_status,
-            "`{name}` exited with an unexpected status.\nstdout:\n{}\nstderr:\n{}",
-            output.stdout, output.stderr
-        );
-        assert_eq!(
-            normalize(&output.stdout),
-            normalize(&expected),
-            "`{name}` printed something different than expected"
-        );
-
-        checked += 1;
-    }
-
+fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
+    let programs = std::fs::read_dir(corpus("valid"))
+        .expect("read the corpus")
+        .map(|entry| entry.expect("corpus entry").path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("zrk"))
+        .collect::<Vec<_>>();
     assert!(
-        checked >= 10,
-        "the corpus shrank unexpectedly: {checked} programs"
+        programs.len() >= 10,
+        "the corpus shrank unexpectedly: {} programs",
+        programs.len()
+    );
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(path) =
+                    programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    check_valid_program(path, extra, prefix);
+                }
+            });
+        }
+    });
+}
+
+fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
+    let name = path
+        .file_stem()
+        .expect("stem")
+        .to_string_lossy()
+        .into_owned();
+    let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
+        panic!("`{name}.out` is missing: every valid program declares its expected output")
+    });
+    let expected_status = std::fs::read_to_string(path.with_extension("exit"))
+        .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
+        .unwrap_or(0);
+
+    let output = zirk("run", path, &format!("{prefix}_{name}"), extra);
+
+    assert_eq!(
+        output.status, expected_status,
+        "`{name}` {extra:?} exited with an unexpected status.\nstdout:\n{}\nstderr:\n{}",
+        output.stdout, output.stderr
+    );
+    assert_eq!(
+        normalize(&output.stdout),
+        normalize(&expected),
+        "`{name}` {extra:?} printed something different than expected"
     );
 }
 
@@ -733,6 +753,7 @@ fn concurrent_join_round_trips_nested_managed_record_results() {
         .arg("run")
         .arg(input_name)
         .env("ZIRK_GC_THRESHOLD", "8192")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .current_dir(&dir)
         .output()
@@ -11654,7 +11675,8 @@ fn a_private_enum_is_not_reachable_from_another_file() {
 // collector — not the runtime's own synthetic-object unit tests
 // (`crates/zirk-runtime/src/collector.rs`), which prove the same properties
 // at the mark/sweep level directly but never touch codegen's own shadow-stack
-// instrumentation (design D2/D4/D5). `ZIRK_GC_THRESHOLD` (bytes) forces
+// instrumentation (design D2/D4/D5). `ZIRK_GC_THRESHOLD` (bytes, a minimum that
+// `ZIRK_GC_STRESS` pins so it does not grow with the live set) forces
 // collections to happen deterministically at a specific point, rather than
 // hoping the default 1 MiB threshold happens to be crossed.
 
@@ -11710,7 +11732,11 @@ fn d4_hazard_the_first_constructor_argument_survives_a_collection_triggered_by_t
         show(Marker(111), Marker(222));\n\
     }";
 
-    let output = zirk_with_env(source, "gc_d4_hazard", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "gc_d4_hazard",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -11763,7 +11789,11 @@ fn captured_structural_union_payload_survives_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_captured_structural_union",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "structural payload survives\n");
@@ -11800,7 +11830,11 @@ fn union_narrowing_payload_survives_error_cleanup_and_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_union_narrowing_error_cleanup",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -11930,7 +11964,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "managed_union_sequence_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12002,7 +12036,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "union_sequence_edges_released",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12037,7 +12071,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "deque_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "deque_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "96\n");
@@ -12069,7 +12107,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "queue_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "queue_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "0\n");
@@ -12101,7 +12143,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "stack_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "stack_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "95\n");
@@ -12130,7 +12176,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "map_iteration_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "map_iteration_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "4560\n");
@@ -12177,7 +12227,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "map_iteration_error_cleanup_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "0\n4560\n");
@@ -12206,7 +12256,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "set_iteration_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "set_iteration_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "4560\n");
@@ -12257,7 +12311,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "array_list_managed_values_forced_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12342,7 +12396,11 @@ fn map_stored_union_payload_survives_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_map_stored_union_payload",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -12390,7 +12448,11 @@ main();"#;
     let output = zirk_with_env(
         source,
         "gc_nested_union_enum_tuple_collection_keys",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -12443,7 +12505,11 @@ fn main(): Void {
     let output = zirk_with_env(
         source,
         "gc_enum_text_collection_keys",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "65\n65\n2116\n");
@@ -12701,7 +12767,7 @@ fn weak_upgrade_and_is_alive_see_a_collected_referent_as_gone() {
     let output = zirk_with_env(
         source,
         "weak_upgrade_collected",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12742,7 +12808,7 @@ fn a_reachable_weak_handle_does_not_keep_its_referent_alive() {
     let output = zirk_with_env(
         source,
         "weak_handle_does_not_root_its_referent",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -13006,7 +13072,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "completed_clone_releases_temporary_roots",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -18237,4 +18303,118 @@ fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
+}
+
+#[test]
+fn collection_count_follows_allocated_memory_with_a_large_live_set() {
+    let source = "import { stdout } from std.io;\n\
+        class Node { next: Node?; value: Int32; construct(next: Node?, value: Int32) { this.next = next; this.value = value; } }\n\
+        class Churn { value: Int32; construct(value: Int32) { this.value = value; } }\n\
+        fn main(): Void {\n\
+            mut head: Node = Node(null, -1);\n\
+            mut i = 0;\n\
+            while i < 30000 { head = Node(head, i); i = i + 1; }\n\
+            i = 0;\n\
+            while i < 3000 { mut discarded = Churn(i); i = i + 1; }\n\
+            stdout.println(head.value);\n\
+        }";
+
+    let output = zirk_with_env(source, "gc_collection_count", &[("ZIRK_GC_TRACE", "1")]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "29999\n");
+    let collections = output.stderr.matches("[zirk-gc] collection").count();
+    assert!(
+        (1..50).contains(&collections),
+        "expected a number of collections proportional to allocated memory, got {collections}"
+    );
+}
+
+#[test]
+fn map_operations_in_a_long_loop_use_bounded_stack_in_the_root_and_in_a_task() {
+    let source = r#"import { stdout } from std.io;
+fn churn(): Int32 {
+    mut values: Map<Int32, Int32> = Map();
+    mut total = 0;
+    mut i = 0;
+    while i < 1000000 {
+        values.set(i % 64, i);
+        total = total + (values.get(i % 64) ?? 0) - i + 1;
+        i = i + 1;
+    }
+    return total;
+}
+fn main(): Void {
+    stdout.println(churn());
+    concurrent {
+        inmut in_task: Int32 = churn();
+    }
+    stdout.println(in_task);
+}
+"#;
+    let output = zirk_with_env(source, "map_loop_bounded_stack", &[]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "1000000\n1000000\n");
+}
+
+#[test]
+fn program_declarations_may_share_a_name_with_unimported_library_declarations() {
+    let source = r#"import { stdout } from std.io;
+import { HTTPResponse } from std.http;
+import { TimeZone } from std.time;
+class Clock {
+    construct() { }
+}
+class HTTPHeaders {
+    construct() { }
+    hour(): Int32 { return 8; }
+}
+enum HTTPStatus { Ready, Done }
+contract HTTPJsonParsable { label(): String; }
+class Tag implements HTTPJsonParsable {
+    construct() { }
+    label(): String { return "tag"; }
+}
+type HTTPStreamResponse = Int32;
+fn decode_json(value: HTTPStreamResponse): String {
+    return "decoded {value}";
+}
+fn status_text(status: HTTPStatus): String {
+    return match status { HTTPStatus.Ready => "ready"; HTTPStatus.Done => "done"; };
+}
+fn main(): Void {
+    stdout.println(HTTPHeaders().hour().to_string());
+    stdout.println(status_text(HTTPStatus.Done));
+    stdout.println(Tag().label());
+    stdout.println("{decode_json(7)}");
+    inmut bytes: Array<Byte> = [1, 2, 3];
+    match HTTPResponse.try_from_bytes(200, bytes) {
+        Ok(response) => match response.bytes() {
+            Ok(body) => stdout.println(body.length.to_string());
+            Error(_) => stdout.println("no body");
+        };
+        Error(_) => stdout.println("no response");
+    };
+}
+main();
+"#;
+    let output = zirk_with_env(source, "isolated_library_names", &[]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "8\ndone\ntag\ndecoded 7\n3\n");
+}
+
+#[test]
+fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() {
+    let source = "import { HTTPHeaders } from std.http;\n\
+        class HTTPHeaders { construct() { } }\n";
+    let output = zirk_with_env(source, "imported_library_name_conflict", &[]);
+
+    assert_ne!(output.status, 0);
+    assert!(
+        output.stderr.contains("E0421"),
+        "stderr:\n{}",
+        output.stderr
+    );
 }

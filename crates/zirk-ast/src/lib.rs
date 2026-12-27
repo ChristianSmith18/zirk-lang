@@ -2450,3 +2450,10 @@ mod tests {
         }
     }
 }
+
+/// The name a declaration was written with, without the package qualifier the
+/// loader adds to keep a library's declaration apart from another package's
+/// (`std_http$HTTPStatus`).
+pub fn declared_name(name: &str) -> &str {
+    name.rsplit_once('$').map_or(name, |(_, written)| written)
+}
