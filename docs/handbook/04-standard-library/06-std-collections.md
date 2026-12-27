@@ -254,3 +254,11 @@ Executable evidence: [native/interpreter collection parity](../../../crates/zirk
 ---
 
 **Previous:** [← std.text](05a-std-text.md) · **Next:** [ std.time](07-std-time.md)
+
+## Equality
+
+`==` and `!=` compare what two collections hold: arrays, lists, deques, queues
+and stacks element by element in order, sets by membership, maps by key and
+value, and ranges by start, end, step and inclusivity. Both sides have the same
+type, and the elements need equality: a class element declares `_equals`. A
+priority queue is not comparable.

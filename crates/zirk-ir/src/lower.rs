@@ -11,6 +11,8 @@
 
 use crate::ir::*;
 
+#[path = "lower_equality.rs"]
+mod equality;
 mod temporal_library;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -1801,6 +1803,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         },
         ExternFn {
             name: "zirk_range_element_at".to_string(),
+            params: vec![IrType::Range, IrType::Int(IntWidth::I64)],
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_range_contains".to_string(),
             params: vec![IrType::Range, IrType::Int(IntWidth::I64)],
             return_type: IrType::Int(IntWidth::I64),
         },
@@ -11605,6 +11612,30 @@ impl<'a> FunctionLowering<'a> {
             }
 
             ast::Expr::Binary(e)
+                if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
+                    && !matches!(&*e.right, ast::Expr::Null(_))
+                    && !matches!(&*e.left, ast::Expr::Null(_))
+                    && Self::has_content_equality(self.type_of(&e.left, e.left.span())) =>
+            {
+                let ty = self.type_of(&e.left, e.left.span());
+                let held = self.lower_and_hold(&e.left, self.opens_blocks(&e.right));
+                let right = self.lower_expr_as(&e.right, ty);
+                let left = self.reload(held, e.left.span());
+                let result = self.lower_content_equality(ty, left, right, span);
+                if e.op == ast::BinaryOp::NotEq {
+                    return self.emit(
+                        InstKind::Unary {
+                            op: UnaryOp::Not,
+                            operand: result,
+                        },
+                        IrType::Boolean,
+                        span,
+                    );
+                }
+                result
+            }
+
+            ast::Expr::Binary(e)
                 if !(matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
                     && (matches!(&*e.left, ast::Expr::Null(_))
                         || matches!(&*e.right, ast::Expr::Null(_))))
@@ -15394,6 +15425,10 @@ impl<'a> FunctionLowering<'a> {
     ) -> Operand {
         match field_ty {
             IrType::Value(id) => self.lower_tuple_field_conjunction(id, left, right, span),
+            ty if Self::has_content_equality(ty) => {
+                self.lower_content_equality(ty, left, right, span)
+            }
+            IrType::Nullable(_) => self.lower_nullable_equality(field_ty, left, right, span),
             IrType::Object(id) => {
                 if let Some(method) = self.checked.classes[id as usize].method("_equals") {
                     let symbol = class_body_symbol(self.checked, id, method);
@@ -30316,6 +30351,9 @@ impl<'a> FunctionLowering<'a> {
         if receiver_ty != IrType::Range {
             return None;
         }
+        if field.name.name == "contains" {
+            return self.lower_range_contains(call, span);
+        }
         let parallel = self.parallel_depth > 0 || self.sequence_receiver_is_parallel(&field.object);
         let element_ty = self.range_loop_element_type(field.object.span());
         let range = self.lower_expr(&field.object);
@@ -34602,6 +34640,19 @@ impl<'a> FunctionLowering<'a> {
             } else {
                 self.emit(InstKind::IntCast(value), element, span)
             };
+        }
+
+        // `r.is_inclusive`/`r.is_empty`: both read as a non-zero test.
+        if matches!(expr.name.name.as_str(), "is_inclusive" | "is_empty")
+            && self.type_of(&expr.object, expr.object.span()) == IrType::Range
+        {
+            let receiver = self.lower_expr(&expr.object);
+            let (callee, op) = if expr.name.name == "is_empty" {
+                ("zirk_range_length", BinaryOp::Eq)
+            } else {
+                ("zirk_range_inclusive", BinaryOp::NotEq)
+            };
+            return self.lower_range_test(callee, vec![receiver], op, span);
         }
 
         // `.length`/`.is_empty` on `Array<T>`/`List<T>`.
@@ -40549,6 +40600,59 @@ impl<'a> FunctionLowering<'a> {
             self.type_of(&field.object, field.object.span()),
             IrType::Range
         )
+    }
+
+    /// A range runtime query compared against zero.
+    fn lower_range_test(
+        &mut self,
+        callee: &str,
+        args: Vec<Operand>,
+        op: BinaryOp,
+        span: Span,
+    ) -> Operand {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let answer = self.emit(
+            InstKind::Call {
+                callee: callee.to_string(),
+                args,
+            },
+            i64_ty,
+            span,
+        );
+        let zero = self.const_int_at(0, i64_ty, span);
+        self.emit(
+            InstKind::Binary {
+                op,
+                left: answer,
+                right: zero,
+            },
+            IrType::Boolean,
+            span,
+        )
+    }
+
+    /// `range.contains(value)`; the runtime holds every bound as `i64`.
+    fn lower_range_contains(&mut self, call: &ast::CallExpr, span: Span) -> Option<Operand> {
+        let ast::Expr::Field(field) = &*call.callee else {
+            return None;
+        };
+        if field.name.name != "contains" || call.args.len() != 1 {
+            return None;
+        }
+        let receiver = self.lower_expr(&field.object);
+        let slot = self.spill(receiver, IrType::Range, span);
+        let mut value = self.lower_expr(&call.args[0].value);
+        let i64_ty = IrType::Int(IntWidth::I64);
+        if self.type_of_operand(value) != i64_ty {
+            value = self.emit(InstKind::IntCast(value), i64_ty, span);
+        }
+        let receiver = self.emit(InstKind::Load(slot), IrType::Range, span);
+        Some(self.lower_range_test(
+            "zirk_range_contains",
+            vec![receiver, value],
+            BinaryOp::NotEq,
+            span,
+        ))
     }
 
     fn is_tuple_method_call(&self, call: &ast::CallExpr) -> bool {

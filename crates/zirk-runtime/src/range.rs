@@ -180,6 +180,20 @@ pub unsafe extern "C" fn zirk_range_length(handle: *const c_void) -> i64 {
     i64::try_from(element_count(range)).unwrap_or(-1)
 }
 
+/// Whether `value` is one of the range's elements: `0`/`1`.
+///
+/// # Safety
+///
+/// `handle` must come from `zirk_range_new`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_range_contains(handle: *const c_void, value: i64) -> i64 {
+    let Some(range) = (unsafe { borrow(handle) }) else {
+        return 0;
+    };
+    let range = Range::new(range.start, range.end, range.step, range.inclusive != 0);
+    i64::from(range.contains(value))
+}
+
 /// The element at the zero-based sequence position `index`.  Callers obtain
 /// `index` from `zirk_range_length`, so an out-of-range value is never used
 /// by generated code; direct callers receive `0` for a null handle.

@@ -7004,6 +7004,16 @@ impl<'module> Interpreter<'module> {
                 };
                 int(range(receiver, &self.heap)?.element_at(self.integer_from_value(Some(index))?))
             }
+            "zirk_range_contains" => {
+                let [receiver, value] = arguments else {
+                    return Err(ExecutionFault::Internal(
+                        "zirk_range_contains has invalid arity".into(),
+                    ));
+                };
+                int(i64::from(
+                    range(receiver, &self.heap)?.contains(self.integer_from_value(Some(value))?),
+                ))
+            }
             "zirk_range_slice" => {
                 let [receiver, start, end, step] = arguments else {
                     return Err(ExecutionFault::Internal(

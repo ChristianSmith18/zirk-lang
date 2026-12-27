@@ -47,6 +47,22 @@ impl Range {
         self.len() == Some(0)
     }
 
+    /// Whether `value` is one of the sequence's elements, in constant time.
+    pub fn contains(self, value: i64) -> bool {
+        let step = self.step as i128;
+        let offset = value as i128 - self.start as i128;
+        let distance = self.end as i128 - self.start as i128;
+        if step == 0 || (offset != 0 && offset.signum() != step.signum()) {
+            return false;
+        }
+        let before_end = if step > 0 {
+            offset < distance || (self.inclusive && offset == distance)
+        } else {
+            offset > distance || (self.inclusive && offset == distance)
+        };
+        before_end && offset % step == 0
+    }
+
     pub fn element_at(self, index: i64) -> i64 {
         (self.start as i128 + index as i128 * self.step as i128)
             .clamp(i64::MIN as i128, i64::MAX as i128) as i64

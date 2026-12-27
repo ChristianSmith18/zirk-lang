@@ -12783,3 +12783,20 @@ fn collections_map_and_set_members_check_keys_and_values() {
         assert!(diagnostics.contains(code.as_str()), "{body}: {diagnostics}");
     }
 }
+
+#[test]
+fn collections_without_element_equality_cannot_be_compared() {
+    for body in [
+        "mut a: List<Opaque> = [Opaque()]; mut b: List<Opaque> = [Opaque()]; inmut same: Boolean = a == b;",
+        "mut a: PriorityQueue<Int32> = PriorityQueue(); inmut same: Boolean = a != a;",
+        "inmut r: Range<Int32> = 0..3; inmut found: Boolean = r.contains(\"a\");",
+    ] {
+        let diagnostics = rejected(&format!(
+            "import {{ List, PriorityQueue }} from std.collections; class Opaque {{}} fn main(): Void {{ {body} }}"
+        ));
+        assert!(
+            diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+            "{body}: {diagnostics}"
+        );
+    }
+}

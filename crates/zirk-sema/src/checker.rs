@@ -24271,6 +24271,7 @@ impl<'a> Checker<'a> {
                     self.reject_nullable_comparison(left, right, expr);
                     self.reject_closure_comparison(left, right, expr);
                     self.reject_unstructured_comparison(left, expr);
+                    self.reject_incomparable_contents(left, expr);
                 }
                 Type::BOOLEAN
             }
@@ -24486,6 +24487,79 @@ impl<'a> Checker<'a> {
             "`==` compares content, and this type has not said what its content comparison is",
             Some(help),
         );
+    }
+
+    /// `==` on a collection compares what it holds, so that needs equality
+    /// too. A priority queue has no ordered content to compare.
+    fn reject_incomparable_contents(&mut self, left: Type, expr: &BinaryExpr) {
+        let collection = matches!(
+            left.base,
+            Base::Array(_)
+                | Base::List(_)
+                | Base::Deque(_)
+                | Base::Queue(_)
+                | Base::Stack(_)
+                | Base::PriorityQueue(_)
+                | Base::Set(_)
+                | Base::Map(_)
+        );
+        if !collection || self.has_value_equality(left) {
+            return;
+        }
+        let name = self.name(left);
+        self.error(
+            codes::TYPE_MISMATCH,
+            expr.op_span,
+            format!("`{name}` does not define equality"),
+            "`==` compares content, and its elements have no equality",
+            Some("compare identity with `is`, or give the element type `_equals`".into()),
+        );
+    }
+
+    fn has_value_equality(&mut self, ty: Type) -> bool {
+        let ty = Type::of(ty.base);
+        match ty.base {
+            Base::Int(_)
+            | Base::Float(_)
+            | Base::Decimal
+            | Base::Boolean
+            | Base::Char
+            | Base::String
+            | Base::Duration
+            | Base::Date
+            | Base::Time
+            | Base::DateTime
+            | Base::Instant
+            | Base::Range(_)
+            | Base::Param(_) => true,
+            Base::Array(id) => self.has_value_equality(self.array_types[id as usize]),
+            Base::List(id) | Base::Deque(id) => {
+                self.has_value_equality(self.list_types[id as usize])
+            }
+            Base::Queue(id) | Base::Stack(id) => {
+                self.has_value_equality(self.list_types[id as usize])
+            }
+            Base::Set(id) => self.has_value_equality(self.set_types[id as usize]),
+            Base::Map(id) => {
+                let map = self.map_types[id as usize].clone();
+                self.has_value_equality(map.value)
+            }
+            Base::Tuple(id) => {
+                let elements = self.tuple_types[id as usize].elements.clone();
+                elements
+                    .into_iter()
+                    .all(|e| matches!(e.base, Base::Class(_)) || self.has_value_equality(e))
+            }
+            Base::Class(id) => {
+                let class = &self.classes[id as usize];
+                class.kind != ClassKind::Class || class.method("_equals").is_some()
+            }
+            Base::Enum(id) => self.enums[id as usize]
+                .variants
+                .iter()
+                .all(|variant| variant.associated.is_empty()),
+            _ => false,
+        }
     }
 
     /// An arithmetic operator, resolved by what its operands support.
@@ -28354,12 +28428,15 @@ impl<'a> Checker<'a> {
             if matches!(member.name.as_str(), "start" | "end" | "step") {
                 return element;
             }
+            if matches!(member.name.as_str(), "is_inclusive" | "is_empty") {
+                return Type::BOOLEAN;
+            }
             let name = self.name(object);
             self.error(
                 codes::UNKNOWN_MEMBER,
                 member.span,
                 format!("`{name}` has no member `{}`", member.name),
-                "a range exposes the read-only members `start`, `end`, and `step`",
+                "a range exposes `start`, `end`, `step`, `is_inclusive`, and `is_empty`",
                 None,
             );
             return Type::UNKNOWN;
@@ -33866,6 +33943,21 @@ impl<'a> Checker<'a> {
             .copied()
             .unwrap_or(Type::UNKNOWN);
         match field.name.name.as_str() {
+            "contains" => {
+                if expr.args.len() != 1 {
+                    self.sequence_wrong_arity(expr, "contains", 1);
+                    for argument in &expr.args {
+                        self.check_expr(&argument.value);
+                    }
+                    return Some(Type::UNKNOWN);
+                }
+                self.expected_type = Some(element);
+                let value = self.check_expr(&expr.args[0].value);
+                if !value.is_unknown() {
+                    self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
+                }
+                Some(Type::BOOLEAN)
+            }
             "map" => {
                 if expr.args.len() != 1 {
                     self.sequence_wrong_arity(expr, "map", 1);

@@ -2379,3 +2379,12 @@ fn collections_map_set_members_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_map_set_members.out"),
     );
 }
+
+#[test]
+fn collections_content_equality_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_content_equality",
+        include_str!("corpus/valid/collections_content_equality.zrk"),
+        include_str!("corpus/valid/collections_content_equality.out"),
+    );
+}
