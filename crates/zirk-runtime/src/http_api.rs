@@ -4984,9 +4984,11 @@ pub unsafe extern "C" fn zirk_http_response_header_values(
 }
 
 fn validate_json_document(body: &[u8]) -> Result<(), crate::http_runtime::HttpRuntimeError> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .map(|_| ())
-        .map_err(|_| crate::http_runtime::HttpRuntimeError::InvalidJson)
+    crate::stack_limit::on_deep_stack(|| {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .map(|_| ())
+            .map_err(|_| crate::http_runtime::HttpRuntimeError::InvalidJson)
+    })
 }
 
 #[cfg(test)]

@@ -802,6 +802,8 @@ pub fn parse_reader_with_limits<R: std::io::Read>(
     };
     let parsed = {
         let mut deserializer = serde_json::Deserializer::from_reader(&mut limited);
+        // `ValueSeed` enforces the configured depth.
+        deserializer.disable_recursion_limit();
         let result = ValueSeed { depth: 0, limits }.deserialize(&mut deserializer);
         match result {
             Ok(value) => match deserializer.end() {
@@ -1899,6 +1901,17 @@ pub fn validate_document_with_limits(
     }
 
     struct Scanner<'a> {
+/// Parses a document that [`validate_document_with_limits`] accepted. That
+/// validation bounds the nesting depth, so the parser's own fixed bound, which
+/// is below the documented one, is off.
+pub fn parse_validated_document(document: &str) -> Result<serde_json::Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(document);
+    deserializer.disable_recursion_limit();
+    let value = serde_json::Value::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
+}
+
         bytes: &'a [u8],
         cursor: usize,
     }

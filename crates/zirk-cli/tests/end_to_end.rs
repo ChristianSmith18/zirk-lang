@@ -8749,6 +8749,59 @@ fn main(): Void {{
     );
 }
 
+#[test]
+fn json_accepts_its_full_nesting_depth_inside_a_task() {
+    let output = run_stack_program(
+        "json_depth_in_task",
+        r#"
+import { JSON, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+fn work(depth: Int32): Void {
+    try {
+        inmut value: Dynamic = JSON.parse("[" * depth + "1" + "]" * depth);
+        stdout.println(JSON.stringify(value).length);
+        stdout.println(JSON.canonicalize(value).length);
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+// The deepest limits a caller may select.
+fn work_at_hard_limit(depth: Int32): Void {
+    inmut limits = JSONLimits(16777216, 512, 16777216, 1000000, 4096);
+    try {
+        inmut text = "[" * depth + "1" + "]" * depth;
+        inmut value: Dynamic = JSON.parse_with_limits(text, limits);
+        stdout.println(JSON.stringify_with_limits(value, limits).length);
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+fn branch(): Void {
+    work(128);
+    work(129);
+    work_at_hard_limit(512);
+    work_at_hard_limit(513);
+}
+
+fn main(): Void {
+    concurrent {
+        inmut job = spawn branch();
+        _ = job;
+    }
+}
+main();
+"#,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "257\n257\nE_JSON_CONVERSION\n1025\nE_JSON_CONVERSION\n"
+    );
+}
+
 /// Runs `source` as a project allowed to listen on one loopback port.
 fn spawn_listening_fixture(name: &str, port: u16, source: &str) -> std::process::Child {
     let project = workspace(name);

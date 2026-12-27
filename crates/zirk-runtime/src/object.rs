@@ -388,24 +388,26 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic(
     value: *mut c_void,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || output.is_null() {
-        return -1;
-    }
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(value) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-    else {
-        return 1;
-    };
-    let Ok(document) = serde_json::to_string(&value) else {
-        return 1;
-    };
-    let string = crate::string::alloc_owned(&document);
-    if string.is_null() {
-        return -1;
-    }
-    unsafe { output.write(string) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || output.is_null() {
+            return -1;
+        }
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(value) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
+        else {
+            return 1;
+        };
+        let Ok(document) = serde_json::to_string(&value) else {
+            return 1;
+        };
+        let string = crate::string::alloc_owned(&document);
+        if string.is_null() {
+            return -1;
+        }
+        unsafe { output.write(string) };
+        0
+    })
 }
 
 /// Pretty-serializes a tagged Dynamic JSON tree using the shared bounded JSON
@@ -419,27 +421,30 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic_pretty(
     value: *mut c_void,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || output.is_null() {
-        return -1;
-    }
-    let limits = zirk_runtime_core::json::JsonLimits::default();
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(value) =
-        (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-    else {
-        return 1;
-    };
-    let Ok(document) = zirk_runtime_core::json::serialize_pretty_value_with_limits(&value, limits)
-    else {
-        return 1;
-    };
-    let string = crate::string::alloc_owned(&document);
-    if string.is_null() {
-        return -1;
-    }
-    unsafe { output.write(string) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || output.is_null() {
+            return -1;
+        }
+        let limits = zirk_runtime_core::json::JsonLimits::default();
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(value) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
+        else {
+            return 1;
+        };
+        let Ok(document) =
+            zirk_runtime_core::json::serialize_pretty_value_with_limits(&value, limits)
+        else {
+            return 1;
+        };
+        let string = crate::string::alloc_owned(&document);
+        if string.is_null() {
+            return -1;
+        }
+        unsafe { output.write(string) };
+        0
+    })
 }
 
 /// Canonicalizes a tagged Dynamic JSON tree using RFC 8785 JCS and the shared
@@ -453,27 +458,29 @@ pub unsafe extern "C" fn zirk_rt_json_canonicalize_dynamic(
     value: *mut c_void,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || output.is_null() {
-        return -1;
-    }
-    let limits = zirk_runtime_core::json::JsonLimits::default();
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(value) =
-        (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-    else {
-        return 1;
-    };
-    let Ok(document) = zirk_runtime_core::json::canonicalize_value_with_limits(&value, limits)
-    else {
-        return 1;
-    };
-    let string = crate::string::alloc_owned(&document);
-    if string.is_null() {
-        return -1;
-    }
-    unsafe { output.write(string) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || output.is_null() {
+            return -1;
+        }
+        let limits = zirk_runtime_core::json::JsonLimits::default();
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(value) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
+        else {
+            return 1;
+        };
+        let Ok(document) = zirk_runtime_core::json::canonicalize_value_with_limits(&value, limits)
+        else {
+            return 1;
+        };
+        let string = crate::string::alloc_owned(&document);
+        if string.is_null() {
+            return -1;
+        }
+        unsafe { output.write(string) };
+        0
+    })
 }
 
 /// Serializes a tagged Dynamic JSON tree under caller-selected hard-bounded
@@ -491,39 +498,42 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic_with_limits(
     max_number_bytes: u64,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || output.is_null() {
-        return -1;
-    }
-    let Ok(limits) = (|| {
-        Ok::<_, ()>(zirk_runtime_core::json::JsonLimits {
-            max_document_bytes: usize::try_from(max_document_bytes).map_err(|_| ())?,
-            max_nesting_depth: usize::try_from(max_nesting_depth).map_err(|_| ())?,
-            max_string_bytes: usize::try_from(max_string_bytes).map_err(|_| ())?,
-            max_container_items: usize::try_from(max_container_items).map_err(|_| ())?,
-            max_number_bytes: usize::try_from(max_number_bytes).map_err(|_| ())?,
-        })
-    })() else {
-        return 1;
-    };
-    if zirk_runtime_core::json::validate_limits(limits).is_err() {
-        return 1;
-    }
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(value) =
-        (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-    else {
-        return 1;
-    };
-    let Ok(document) = zirk_runtime_core::json::serialize_value_with_limits(&value, limits) else {
-        return 1;
-    };
-    let string = crate::string::alloc_owned(&document);
-    if string.is_null() {
-        return -1;
-    }
-    unsafe { output.write(string) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || output.is_null() {
+            return -1;
+        }
+        let Ok(limits) = (|| {
+            Ok::<_, ()>(zirk_runtime_core::json::JsonLimits {
+                max_document_bytes: usize::try_from(max_document_bytes).map_err(|_| ())?,
+                max_nesting_depth: usize::try_from(max_nesting_depth).map_err(|_| ())?,
+                max_string_bytes: usize::try_from(max_string_bytes).map_err(|_| ())?,
+                max_container_items: usize::try_from(max_container_items).map_err(|_| ())?,
+                max_number_bytes: usize::try_from(max_number_bytes).map_err(|_| ())?,
+            })
+        })() else {
+            return 1;
+        };
+        if zirk_runtime_core::json::validate_limits(limits).is_err() {
+            return 1;
+        }
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(value) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
+        else {
+            return 1;
+        };
+        let Ok(document) = zirk_runtime_core::json::serialize_value_with_limits(&value, limits)
+        else {
+            return 1;
+        };
+        let string = crate::string::alloc_owned(&document);
+        if string.is_null() {
+            return -1;
+        }
+        unsafe { output.write(string) };
+        0
+    })
 }
 
 /// Parses a JSON document into managed `Object` values and `List<Dynamic>`
@@ -538,33 +548,35 @@ pub unsafe extern "C" fn zirk_rt_json_parse_dynamic(
     list_dynamic_id: u32,
     output: *mut *mut c_void,
 ) -> i32 {
-    if document.is_null() || output.is_null() {
-        return -1;
-    }
-    let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
-    if zirk_runtime_core::json::validate_document(text).is_err() {
-        return 1;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return 1;
-    };
-    let mut budget = 100_000usize;
-    let Ok(value) = (unsafe {
-        json_value_to_dynamic(
-            value,
-            list_dynamic_id,
-            zirk_runtime_core::json::MAX_NESTING_DEPTH,
-            0,
-            &mut budget,
-        )
-    }) else {
-        return 1;
-    };
-    if value.is_null() {
-        return -1;
-    }
-    unsafe { output.write(value) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if document.is_null() || output.is_null() {
+            return -1;
+        }
+        let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
+        if zirk_runtime_core::json::validate_document(text).is_err() {
+            return 1;
+        }
+        let Ok(value) = zirk_runtime_core::json::parse_validated_document(text) else {
+            return 1;
+        };
+        let mut budget = 100_000usize;
+        let Ok(value) = (unsafe {
+            json_value_to_dynamic(
+                value,
+                list_dynamic_id,
+                zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                0,
+                &mut budget,
+            )
+        }) else {
+            return 1;
+        };
+        if value.is_null() {
+            return -1;
+        }
+        unsafe { output.write(value) };
+        0
+    })
 }
 
 /// Parses a JSON5 document into ordinary managed Dynamic/Object/List values.
@@ -579,30 +591,32 @@ pub unsafe extern "C" fn zirk_rt_json5_parse_dynamic(
     list_dynamic_id: u32,
     output: *mut *mut c_void,
 ) -> i32 {
-    if document.is_null() || output.is_null() {
-        return -1;
-    }
-    let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
-    let Ok(value) = zirk_runtime_core::json::parse_json5(text) else {
-        return 1;
-    };
-    let mut budget = 100_000usize;
-    let Ok(value) = (unsafe {
-        json5_value_to_dynamic(
-            value,
-            list_dynamic_id,
-            zirk_runtime_core::json::MAX_NESTING_DEPTH,
-            0,
-            &mut budget,
-        )
-    }) else {
-        return 1;
-    };
-    if value.is_null() {
-        return -1;
-    }
-    unsafe { output.write(value) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if document.is_null() || output.is_null() {
+            return -1;
+        }
+        let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
+        let Ok(value) = zirk_runtime_core::json::parse_json5(text) else {
+            return 1;
+        };
+        let mut budget = 100_000usize;
+        let Ok(value) = (unsafe {
+            json5_value_to_dynamic(
+                value,
+                list_dynamic_id,
+                zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                0,
+                &mut budget,
+            )
+        }) else {
+            return 1;
+        };
+        if value.is_null() {
+            return -1;
+        }
+        unsafe { output.write(value) };
+        0
+    })
 }
 
 unsafe fn json5_value_to_dynamic(
@@ -722,44 +736,46 @@ pub unsafe extern "C" fn zirk_rt_json_parse_dynamic_with_limits(
     max_number_bytes: u64,
     output: *mut *mut c_void,
 ) -> i32 {
-    if document.is_null() || output.is_null() {
-        return -1;
-    }
-    let Ok(limits) = (|| {
-        Ok::<_, ()>(zirk_runtime_core::json::JsonLimits {
-            max_document_bytes: usize::try_from(max_document_bytes).map_err(|_| ())?,
-            max_nesting_depth: usize::try_from(max_nesting_depth).map_err(|_| ())?,
-            max_string_bytes: usize::try_from(max_string_bytes).map_err(|_| ())?,
-            max_container_items: usize::try_from(max_container_items).map_err(|_| ())?,
-            max_number_bytes: usize::try_from(max_number_bytes).map_err(|_| ())?,
-        })
-    })() else {
-        return 1;
-    };
-    let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
-    if zirk_runtime_core::json::validate_document_with_limits(text, limits).is_err() {
-        return 1;
-    }
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return 1;
-    };
-    let mut budget = text.len().saturating_add(1);
-    let Ok(value) = (unsafe {
-        json_value_to_dynamic(
-            value,
-            list_dynamic_id,
-            limits.max_nesting_depth,
-            0,
-            &mut budget,
-        )
-    }) else {
-        return 1;
-    };
-    if value.is_null() {
-        return -1;
-    }
-    unsafe { output.write(value) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if document.is_null() || output.is_null() {
+            return -1;
+        }
+        let Ok(limits) = (|| {
+            Ok::<_, ()>(zirk_runtime_core::json::JsonLimits {
+                max_document_bytes: usize::try_from(max_document_bytes).map_err(|_| ())?,
+                max_nesting_depth: usize::try_from(max_nesting_depth).map_err(|_| ())?,
+                max_string_bytes: usize::try_from(max_string_bytes).map_err(|_| ())?,
+                max_container_items: usize::try_from(max_container_items).map_err(|_| ())?,
+                max_number_bytes: usize::try_from(max_number_bytes).map_err(|_| ())?,
+            })
+        })() else {
+            return 1;
+        };
+        let text = unsafe { (*crate::string::payload_ptr(document)).as_str() };
+        if zirk_runtime_core::json::validate_document_with_limits(text, limits).is_err() {
+            return 1;
+        }
+        let Ok(value) = zirk_runtime_core::json::parse_validated_document(text) else {
+            return 1;
+        };
+        let mut budget = text.len().saturating_add(1);
+        let Ok(value) = (unsafe {
+            json_value_to_dynamic(
+                value,
+                list_dynamic_id,
+                limits.max_nesting_depth,
+                0,
+                &mut budget,
+            )
+        }) else {
+            return 1;
+        };
+        if value.is_null() {
+            return -1;
+        }
+        unsafe { output.write(value) };
+        0
+    })
 }
 
 /// Creates a bounded incremental JSON reader and returns its opaque handle;
@@ -831,26 +847,28 @@ pub unsafe extern "C" fn zirk_rt_json_stream_reader_finish(
     list_dynamic_id: u32,
     output: *mut *mut c_void,
 ) -> i32 {
-    if output.is_null() {
-        return 1;
-    }
-    let Ok(value) = zirk_runtime_core::json::stream_reader_finish(handle) else {
-        return 1;
-    };
-    let mut budget = 100_000usize;
-    let Ok(value) = (unsafe {
-        json_value_to_dynamic(
-            value,
-            list_dynamic_id,
-            zirk_runtime_core::json::MAX_NESTING_DEPTH,
-            0,
-            &mut budget,
-        )
-    }) else {
-        return 1;
-    };
-    unsafe { output.write(value) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if output.is_null() {
+            return 1;
+        }
+        let Ok(value) = zirk_runtime_core::json::stream_reader_finish(handle) else {
+            return 1;
+        };
+        let mut budget = 100_000usize;
+        let Ok(value) = (unsafe {
+            json_value_to_dynamic(
+                value,
+                list_dynamic_id,
+                zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                0,
+                &mut budget,
+            )
+        }) else {
+            return 1;
+        };
+        unsafe { output.write(value) };
+        0
+    })
 }
 
 /// Cancels and releases a streaming reader handle.
@@ -875,48 +893,52 @@ pub unsafe extern "C" fn zirk_rt_json_stream_writer_create(
     max_number_bytes: u64,
     _list_dynamic_id: u32,
 ) -> u64 {
-    if value.is_null() {
-        return 0;
-    }
-    let Ok(max_chunk_bytes) = usize::try_from(max_chunk_bytes) else {
-        return 0;
-    };
-    let Ok(limits) = (|| {
-        Ok::<_, ()>(zirk_runtime_core::json::JsonLimits {
-            max_document_bytes: usize::try_from(max_document_bytes).map_err(|_| ())?,
-            max_nesting_depth: usize::try_from(max_nesting_depth).map_err(|_| ())?,
-            max_string_bytes: usize::try_from(max_string_bytes).map_err(|_| ())?,
-            max_container_items: usize::try_from(max_container_items).map_err(|_| ())?,
-            max_number_bytes: usize::try_from(max_number_bytes).map_err(|_| ())?,
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() {
+            return 0;
+        }
+        let Ok(max_chunk_bytes) = usize::try_from(max_chunk_bytes) else {
+            return 0;
+        };
+        let Ok(limits) = (|| {
+            Ok::<_, ()>(zirk_runtime_core::json::JsonLimits {
+                max_document_bytes: usize::try_from(max_document_bytes).map_err(|_| ())?,
+                max_nesting_depth: usize::try_from(max_nesting_depth).map_err(|_| ())?,
+                max_string_bytes: usize::try_from(max_string_bytes).map_err(|_| ())?,
+                max_container_items: usize::try_from(max_container_items).map_err(|_| ())?,
+                max_number_bytes: usize::try_from(max_number_bytes).map_err(|_| ())?,
+            })
+        })() else {
+            return 0;
+        };
+        if zirk_runtime_core::json::validate_limits(limits).is_err() {
+            return 0;
+        }
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(value) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
+        else {
+            return u64::MAX;
+        };
+        if max_chunk_bytes == 0
+            || max_chunk_bytes > zirk_runtime_core::json::JSON_STREAM_CHUNK_BYTES
+        {
+            return 0;
+        }
+        zirk_runtime_core::json::stream_writer_create(
+            value,
+            limits,
+            zirk_runtime_core::json::JsonStreamFormat::Compact,
+        )
+        .unwrap_or_else(|error| match error {
+            zirk_runtime_core::json::JsonStreamError::Validation(
+                zirk_runtime_core::json::JsonValidationError::InvalidLimits,
+            ) => 0,
+            zirk_runtime_core::json::JsonStreamError::Io
+            | zirk_runtime_core::json::JsonStreamError::Allocation => u64::MAX - 1,
+            _ => u64::MAX,
         })
-    })() else {
-        return 0;
-    };
-    if zirk_runtime_core::json::validate_limits(limits).is_err() {
-        return 0;
-    }
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(value) =
-        (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-    else {
-        return u64::MAX;
-    };
-    if max_chunk_bytes == 0 || max_chunk_bytes > zirk_runtime_core::json::JSON_STREAM_CHUNK_BYTES {
-        return 0;
-    }
-    zirk_runtime_core::json::stream_writer_create(
-        value,
-        limits,
-        zirk_runtime_core::json::JsonStreamFormat::Compact,
-    )
-    .unwrap_or_else(|error| match error {
-        zirk_runtime_core::json::JsonStreamError::Validation(
-            zirk_runtime_core::json::JsonValidationError::InvalidLimits,
-        ) => 0,
-        zirk_runtime_core::json::JsonStreamError::Io
-        | zirk_runtime_core::json::JsonStreamError::Allocation => u64::MAX - 1,
-        _ => u64::MAX,
     })
 }
 
@@ -970,36 +992,39 @@ pub unsafe extern "C" fn zirk_rt_json_pointer_dynamic(
     list_dynamic_id: u32,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || pointer.is_null() || output.is_null() {
-        return -1;
-    }
-    let pointer = unsafe { (*crate::string::payload_ptr(pointer)).as_str() };
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(document) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-    else {
-        return 1;
-    };
-    let Ok(selected) = zirk_runtime_core::json::lookup_pointer(&document, pointer) else {
-        return 1;
-    };
-    let mut budget = 100_000usize;
-    let Ok(selected) = (unsafe {
-        json_value_to_dynamic(
-            selected.clone(),
-            list_dynamic_id,
-            zirk_runtime_core::json::MAX_NESTING_DEPTH,
-            0,
-            &mut budget,
-        )
-    }) else {
-        return 1;
-    };
-    if selected.is_null() {
-        return -1;
-    }
-    unsafe { output.write(selected) };
-    0
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || pointer.is_null() || output.is_null() {
+            return -1;
+        }
+        let pointer = unsafe { (*crate::string::payload_ptr(pointer)).as_str() };
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(document) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
+        else {
+            return 1;
+        };
+        let Ok(selected) = zirk_runtime_core::json::lookup_pointer(&document, pointer) else {
+            return 1;
+        };
+        let mut budget = 100_000usize;
+        let Ok(selected) = (unsafe {
+            json_value_to_dynamic(
+                selected.clone(),
+                list_dynamic_id,
+                zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                0,
+                &mut budget,
+            )
+        }) else {
+            return 1;
+        };
+        if selected.is_null() {
+            return -1;
+        }
+        unsafe { output.write(selected) };
+        0
+    })
 }
 
 /// Classifies an RFC 6901 lookup failure for the compiler's typed exceptions.
@@ -1013,23 +1038,26 @@ pub unsafe extern "C" fn zirk_rt_json_pointer_error_kind_dynamic(
     value: *mut c_void,
     pointer: *mut c_void,
 ) -> i32 {
-    if value.is_null() || pointer.is_null() {
-        return 5;
-    }
-    let pointer = unsafe { (*crate::string::payload_ptr(pointer)).as_str() };
-    let mut active = HashSet::new();
-    let mut budget = 100_000usize;
-    let Ok(document) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-    else {
-        return 5;
-    };
-    match zirk_runtime_core::json::lookup_pointer(&document, pointer) {
-        Ok(_) => 0,
-        Err(zirk_runtime_core::json::JsonPointerError::Syntax) => 1,
-        Err(zirk_runtime_core::json::JsonPointerError::Index) => 2,
-        Err(zirk_runtime_core::json::JsonPointerError::NotFound) => 3,
-        Err(zirk_runtime_core::json::JsonPointerError::WrongContainer) => 4,
-    }
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || pointer.is_null() {
+            return 5;
+        }
+        let pointer = unsafe { (*crate::string::payload_ptr(pointer)).as_str() };
+        let mut active = HashSet::new();
+        let mut budget = 100_000usize;
+        let Ok(document) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
+        else {
+            return 5;
+        };
+        match zirk_runtime_core::json::lookup_pointer(&document, pointer) {
+            Ok(_) => 0,
+            Err(zirk_runtime_core::json::JsonPointerError::Syntax) => 1,
+            Err(zirk_runtime_core::json::JsonPointerError::Index) => 2,
+            Err(zirk_runtime_core::json::JsonPointerError::NotFound) => 3,
+            Err(zirk_runtime_core::json::JsonPointerError::WrongContainer) => 4,
+        }
+    })
 }
 
 /// Evaluates RFC 9535 JSONPath over a Dynamic JSON value and returns a managed
@@ -1044,55 +1072,58 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_dynamic(
     list_dynamic_id: u32,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || query.is_null() || output.is_null() {
-        return -1;
-    }
-    let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
-    let mut active = HashSet::new();
-    let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-    let Ok(document) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-    else {
-        return 4;
-    };
-    let selected = match zirk_runtime_core::json::query_jsonpath(&document, query) {
-        Ok(selected) => selected,
-        Err(error) => return jsonpath_error_code(error),
-    };
-    let offsets = [0usize];
-    let list = unsafe {
-        crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), offsets.len())
-    };
-    if list.is_null() {
-        return -1;
-    }
-    let mut conversion_budget = 100_000usize;
-    for value in selected {
-        let Ok(item) = (unsafe {
-            json_value_to_dynamic(
-                value,
-                list_dynamic_id,
-                zirk_runtime_core::json::MAX_NESTING_DEPTH,
-                0,
-                &mut conversion_budget,
-            )
-        }) else {
-            return 4;
-        };
-        if item.is_null() {
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || query.is_null() || output.is_null() {
             return -1;
         }
-        unsafe {
-            crate::list::zirk_rt_list_add(
-                list,
-                (&item as *const *mut c_void).cast(),
-                WORD,
-                WORD,
-                true,
-            )
+        let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
+        let mut active = HashSet::new();
+        let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let Ok(document) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
+        else {
+            return 4;
         };
-    }
-    unsafe { output.write(list) };
-    0
+        let selected = match zirk_runtime_core::json::query_jsonpath(&document, query) {
+            Ok(selected) => selected,
+            Err(error) => return jsonpath_error_code(error),
+        };
+        let offsets = [0usize];
+        let list = unsafe {
+            crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), offsets.len())
+        };
+        if list.is_null() {
+            return -1;
+        }
+        let mut conversion_budget = 100_000usize;
+        for value in selected {
+            let Ok(item) = (unsafe {
+                json_value_to_dynamic(
+                    value,
+                    list_dynamic_id,
+                    zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                    0,
+                    &mut conversion_budget,
+                )
+            }) else {
+                return 4;
+            };
+            if item.is_null() {
+                return -1;
+            }
+            unsafe {
+                crate::list::zirk_rt_list_add(
+                    list,
+                    (&item as *const *mut c_void).cast(),
+                    WORD,
+                    WORD,
+                    true,
+                )
+            };
+        }
+        unsafe { output.write(list) };
+        0
+    })
 }
 
 /// Validates a Dynamic JSON value against a Draft 2020-12 schema and returns
@@ -1109,108 +1140,110 @@ pub unsafe extern "C" fn zirk_rt_json_schema_validate_dynamic(
     resolver: *mut c_void,
     output: *mut *mut c_void,
 ) -> i32 {
-    if value.is_null() || schema.is_null() || output.is_null() {
-        return -1;
-    }
-    let schema = unsafe { (*crate::string::payload_ptr(schema)).as_str() };
-    let mut active = HashSet::new();
-    let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-    let Ok(instance) = (unsafe {
-        dynamic_json_value(
-            value,
-            &mut active,
-            0,
-            &mut budget,
-            Some(zirk_runtime_core::json::JsonLimits::default()),
-        )
-    }) else {
-        return 1;
-    };
-    let Ok(instance_document) = zirk_runtime_core::json::serialize_value_with_limits(
-        &instance,
-        zirk_runtime_core::json::JsonLimits::default(),
-    ) else {
-        return 1;
-    };
-    let limits = zirk_runtime_core::json::JsonLimits::default();
-    let issues = match if resolver.is_null() {
-        zirk_runtime_core::json::validate_json_schema(schema, &instance_document, limits)
-    } else {
-        let mut resolver_active = HashSet::new();
-        let mut resolver_budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-        let Ok(resolver_value) = (unsafe {
-            dynamic_json_value(
-                resolver,
-                &mut resolver_active,
-                0,
-                &mut resolver_budget,
-                Some(limits),
-            )
-        }) else {
-            return 1;
-        };
-        let serde_json::Value::Object(resources) = resolver_value else {
-            return 1;
-        };
-        let mut documents = Vec::with_capacity(resources.len());
-        for (uri, resource) in resources {
-            let Ok(document) =
-                zirk_runtime_core::json::serialize_value_with_limits(&resource, limits)
-            else {
-                return 1;
-            };
-            documents.push((uri, document));
-        }
-        zirk_runtime_core::json::validate_json_schema_with_resolver(
-            schema,
-            &instance_document,
-            limits,
-            &documents,
-        )
-    } {
-        Ok(issues) => issues,
-        Err(_) => return 1,
-    };
-
-    let offsets = [0usize];
-    let list = unsafe {
-        crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), offsets.len())
-    };
-    if list.is_null() {
-        return -1;
-    }
-    let mut conversion_budget = 100_000usize;
-    for issue in issues {
-        let value = serde_json::json!({
-            "instance_pointer": issue.instance_pointer,
-            "message": issue.message,
-        });
-        let Ok(item) = (unsafe {
-            json_value_to_dynamic(
-                value,
-                list_dynamic_id,
-                zirk_runtime_core::json::MAX_NESTING_DEPTH,
-                0,
-                &mut conversion_budget,
-            )
-        }) else {
-            return 1;
-        };
-        if item.is_null() {
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || schema.is_null() || output.is_null() {
             return -1;
         }
-        unsafe {
-            crate::list::zirk_rt_list_add(
-                list,
-                (&item as *const *mut c_void).cast(),
-                WORD,
-                WORD,
-                true,
+        let schema = unsafe { (*crate::string::payload_ptr(schema)).as_str() };
+        let mut active = HashSet::new();
+        let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let Ok(instance) = (unsafe {
+            dynamic_json_value(
+                value,
+                &mut active,
+                0,
+                &mut budget,
+                Some(zirk_runtime_core::json::JsonLimits::default()),
             )
+        }) else {
+            return 1;
         };
-    }
-    unsafe { output.write(list) };
-    0
+        let Ok(instance_document) = zirk_runtime_core::json::serialize_value_with_limits(
+            &instance,
+            zirk_runtime_core::json::JsonLimits::default(),
+        ) else {
+            return 1;
+        };
+        let limits = zirk_runtime_core::json::JsonLimits::default();
+        let issues = match if resolver.is_null() {
+            zirk_runtime_core::json::validate_json_schema(schema, &instance_document, limits)
+        } else {
+            let mut resolver_active = HashSet::new();
+            let mut resolver_budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+            let Ok(resolver_value) = (unsafe {
+                dynamic_json_value(
+                    resolver,
+                    &mut resolver_active,
+                    0,
+                    &mut resolver_budget,
+                    Some(limits),
+                )
+            }) else {
+                return 1;
+            };
+            let serde_json::Value::Object(resources) = resolver_value else {
+                return 1;
+            };
+            let mut documents = Vec::with_capacity(resources.len());
+            for (uri, resource) in resources {
+                let Ok(document) =
+                    zirk_runtime_core::json::serialize_value_with_limits(&resource, limits)
+                else {
+                    return 1;
+                };
+                documents.push((uri, document));
+            }
+            zirk_runtime_core::json::validate_json_schema_with_resolver(
+                schema,
+                &instance_document,
+                limits,
+                &documents,
+            )
+        } {
+            Ok(issues) => issues,
+            Err(_) => return 1,
+        };
+
+        let offsets = [0usize];
+        let list = unsafe {
+            crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), offsets.len())
+        };
+        if list.is_null() {
+            return -1;
+        }
+        let mut conversion_budget = 100_000usize;
+        for issue in issues {
+            let value = serde_json::json!({
+                "instance_pointer": issue.instance_pointer,
+                "message": issue.message,
+            });
+            let Ok(item) = (unsafe {
+                json_value_to_dynamic(
+                    value,
+                    list_dynamic_id,
+                    zirk_runtime_core::json::MAX_NESTING_DEPTH,
+                    0,
+                    &mut conversion_budget,
+                )
+            }) else {
+                return 1;
+            };
+            if item.is_null() {
+                return -1;
+            }
+            unsafe {
+                crate::list::zirk_rt_list_add(
+                    list,
+                    (&item as *const *mut c_void).cast(),
+                    WORD,
+                    WORD,
+                    true,
+                )
+            };
+        }
+        unsafe { output.write(list) };
+        0
+    })
 }
 
 /// Classifies JSONPath failure codes: syntax, function, limit, then an
@@ -1223,20 +1256,23 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_error_kind_dynamic(
     value: *mut c_void,
     query: *mut c_void,
 ) -> i32 {
-    if value.is_null() || query.is_null() {
-        return 4;
-    }
-    let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
-    let mut active = HashSet::new();
-    let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-    let Ok(document) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-    else {
-        return 4;
-    };
-    match zirk_runtime_core::json::query_jsonpath(&document, query) {
-        Ok(_) => 0,
-        Err(error) => jsonpath_error_code(error),
-    }
+    crate::stack_limit::on_deep_stack(|| {
+        if value.is_null() || query.is_null() {
+            return 4;
+        }
+        let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
+        let mut active = HashSet::new();
+        let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let Ok(document) =
+            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
+        else {
+            return 4;
+        };
+        match zirk_runtime_core::json::query_jsonpath(&document, query) {
+            Ok(_) => 0,
+            Err(error) => jsonpath_error_code(error),
+        }
+    })
 }
 
 fn jsonpath_error_code(error: zirk_runtime_core::json::JsonPathError) -> i32 {

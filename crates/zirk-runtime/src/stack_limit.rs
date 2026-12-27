@@ -14,6 +14,8 @@
 use std::cell::Cell;
 use std::ffi::c_void;
 
+use corosensei::stack::DefaultStack;
+
 /// Not yet computed: every stack address is below it, so the first check takes
 /// the slow path.
 const UNKNOWN: usize = usize::MAX;
@@ -83,6 +85,37 @@ pub(crate) fn is_stack_overflow(exception: *const c_void) -> bool {
     !exception.is_null() && RAISED.get() == exception
 }
 
+/// Room the native code that recurses over input needs: the deepest accepted
+/// document, with the frames of an unoptimized build.
+const DEEP_STACK_BYTES: usize = 4 * 1024 * 1024;
+
+thread_local! {
+    /// The spare stack of this thread, kept between calls.
+    static DEEP_STACK: Cell<Option<DefaultStack>> = const { Cell::new(None) };
+}
+
+/// Runs `recurse` where its recursion fits, so the depth limits of operations
+/// over input do not depend on the stack of the calling task or on the build
+/// profile. `recurse` must not run Zirk code or suspend.
+pub(crate) fn on_deep_stack<T>(recurse: impl FnOnce() -> T) -> T {
+    let probe = 0u8;
+    let address = std::hint::black_box(&probe) as *const u8 as usize;
+    let mut limit = LIMIT.get();
+    if limit == UNKNOWN {
+        limit = thread_stack_bounds().map_or(0, |(low, size)| floor(low, size));
+        LIMIT.set(limit);
+    }
+    if limit != 0 && address.saturating_sub(limit) >= DEEP_STACK_BYTES {
+        return recurse();
+    }
+    let mut stack = DEEP_STACK.take().unwrap_or_else(|| {
+        DefaultStack::new(DEEP_STACK_BYTES).expect("allocate a stack for input recursion")
+    });
+    let result = corosensei::on_stack(&mut stack, recurse);
+    DEEP_STACK.set(Some(stack));
+    result
+}
+
 /// Lowest usable address and size of the calling operating-system thread.
 #[cfg(target_os = "macos")]
 fn thread_stack_bounds() -> Option<(usize, usize)> {
@@ -141,6 +174,23 @@ mod tests {
             return depth;
         }
         descend(depth + 1) + usize::from(std::hint::black_box(frame)[0])
+    }
+
+    #[test]
+    fn input_recursion_fits_when_the_calling_stack_is_small() {
+        #[inline(never)]
+        fn frames(depth: usize) -> usize {
+            let frame = std::hint::black_box([0u8; 4096]);
+            if depth == 0 {
+                return usize::from(frame[0]);
+            }
+            frames(depth - 1) + 1
+        }
+        let mut context = crate::context::spawn_default(|_| on_deep_stack(|| frames(256)));
+        assert!(matches!(
+            context.resume(),
+            crate::context::Run::Finished(256)
+        ));
     }
 
     #[test]
