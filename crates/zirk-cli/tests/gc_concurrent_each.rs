@@ -69,6 +69,7 @@ main();
         .arg("main.zrk")
         .current_dir(&dir)
         .env("ZIRK_GC_THRESHOLD", "1")
+        .env("ZIRK_GC_STRESS", "1")
         .output()
         .expect("compile and run collection-combinator GC fixture");
 

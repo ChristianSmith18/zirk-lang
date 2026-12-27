@@ -284,7 +284,7 @@ fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
         "managed_background_error_roots",
         "background_error_handler_receives_throwable.zrk",
         &[],
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
     assert_eq!(
         output.status, 0,
@@ -712,6 +712,7 @@ fn concurrent_join_round_trips_nested_managed_record_results() {
         .arg("run")
         .arg(input_name)
         .env("ZIRK_GC_THRESHOLD", "8192")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .current_dir(&dir)
         .output()
@@ -11520,7 +11521,8 @@ fn a_private_enum_is_not_reachable_from_another_file() {
 // collector — not the runtime's own synthetic-object unit tests
 // (`crates/zirk-runtime/src/collector.rs`), which prove the same properties
 // at the mark/sweep level directly but never touch codegen's own shadow-stack
-// instrumentation (design D2/D4/D5). `ZIRK_GC_THRESHOLD` (bytes) forces
+// instrumentation (design D2/D4/D5). `ZIRK_GC_THRESHOLD` (bytes, a minimum that
+// `ZIRK_GC_STRESS` pins so it does not grow with the live set) forces
 // collections to happen deterministically at a specific point, rather than
 // hoping the default 1 MiB threshold happens to be crossed.
 
@@ -11576,7 +11578,11 @@ fn d4_hazard_the_first_constructor_argument_survives_a_collection_triggered_by_t
         show(Marker(111), Marker(222));\n\
     }";
 
-    let output = zirk_with_env(source, "gc_d4_hazard", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "gc_d4_hazard",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -11629,7 +11635,11 @@ fn captured_structural_union_payload_survives_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_captured_structural_union",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "structural payload survives\n");
@@ -11666,7 +11676,11 @@ fn union_narrowing_payload_survives_error_cleanup_and_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_union_narrowing_error_cleanup",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -11796,7 +11810,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "managed_union_sequence_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -11868,7 +11882,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "union_sequence_edges_released",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -11903,7 +11917,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "deque_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "deque_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "96\n");
@@ -11935,7 +11953,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "queue_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "queue_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "0\n");
@@ -11967,7 +11989,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "stack_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "stack_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "95\n");
@@ -11996,7 +12022,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "map_iteration_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "map_iteration_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "4560\n");
@@ -12043,7 +12073,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "map_iteration_error_cleanup_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "0\n4560\n");
@@ -12072,7 +12102,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "set_iteration_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "set_iteration_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "4560\n");
@@ -12123,7 +12157,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "array_list_managed_values_forced_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12208,7 +12242,11 @@ fn map_stored_union_payload_survives_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_map_stored_union_payload",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -12256,7 +12294,11 @@ main();"#;
     let output = zirk_with_env(
         source,
         "gc_nested_union_enum_tuple_collection_keys",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -12309,7 +12351,11 @@ fn main(): Void {
     let output = zirk_with_env(
         source,
         "gc_enum_text_collection_keys",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "65\n65\n2116\n");
@@ -12567,7 +12613,7 @@ fn weak_upgrade_and_is_alive_see_a_collected_referent_as_gone() {
     let output = zirk_with_env(
         source,
         "weak_upgrade_collected",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12608,7 +12654,7 @@ fn a_reachable_weak_handle_does_not_keep_its_referent_alive() {
     let output = zirk_with_env(
         source,
         "weak_handle_does_not_root_its_referent",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12872,7 +12918,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "completed_clone_releases_temporary_roots",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -17514,4 +17560,29 @@ fn main(): Void {
         "true\nreadonly-set\ntrue\nreadonly-cleared\n"
     );
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
+}
+
+#[test]
+fn collection_count_follows_allocated_memory_with_a_large_live_set() {
+    let source = "import { stdout } from std.io;\n\
+        class Node { next: Node?; value: Int32; construct(next: Node?, value: Int32) { this.next = next; this.value = value; } }\n\
+        class Churn { value: Int32; construct(value: Int32) { this.value = value; } }\n\
+        fn main(): Void {\n\
+            mut head: Node = Node(null, -1);\n\
+            mut i = 0;\n\
+            while i < 30000 { head = Node(head, i); i = i + 1; }\n\
+            i = 0;\n\
+            while i < 3000 { mut discarded = Churn(i); i = i + 1; }\n\
+            stdout.println(head.value);\n\
+        }";
+
+    let output = zirk_with_env(source, "gc_collection_count", &[("ZIRK_GC_TRACE", "1")]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "29999\n");
+    let collections = output.stderr.matches("[zirk-gc] collection").count();
+    assert!(
+        (1..50).contains(&collections),
+        "expected a number of collections proportional to allocated memory, got {collections}"
+    );
 }
