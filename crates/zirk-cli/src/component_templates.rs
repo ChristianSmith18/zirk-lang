@@ -78,7 +78,7 @@ pub fn compile_component_template(
         .map(|member| (member.name.as_str(), member))
         .collect::<BTreeMap<_, _>>();
     let render_name = format!("_zirk_render_{component_type}");
-    let mut render_body = String::new();
+    let mut render_parts = Vec::new();
     let mut callbacks = BTreeMap::<String, (String, Vec<String>, usize, usize)>::new();
     let mut source_map = Vec::new();
     let mut cursor = 0usize;
@@ -88,11 +88,11 @@ pub fn compile_component_template(
         let interpolation = template[cursor..].find("{{").map(|offset| cursor + offset);
         let event = template[cursor..].find("on:").map(|offset| cursor + offset);
         let Some(next) = [interpolation, event].into_iter().flatten().min() else {
-            render_body.push_str(&zirk_string_literal(&template[literal_start..]));
+            render_parts.push(zirk_string_literal(&template[literal_start..]));
             break;
         };
         if next > literal_start {
-            render_body.push_str(&zirk_string_literal(&template[literal_start..next]));
+            render_parts.push(zirk_string_literal(&template[literal_start..next]));
         }
         if Some(next) == interpolation {
             let close = template[next + 2..]
@@ -161,7 +161,7 @@ pub fn compile_component_template(
                     "v1 template interpolation requires a String component attribute",
                 ));
             }
-            render_body.push_str(&format!("_zirk_escape_html(component.{member_name})"));
+            render_parts.push(format!("_zirk_escape_html(component.{member_name})"));
             source_map.push(ComponentTemplateSourceMapEntry {
                 generated_line: 1,
                 template_start: next,
@@ -302,9 +302,10 @@ pub fn compile_component_template(
         }
     }
 
-    if template.is_empty() {
-        render_body.push_str("\"\"");
+    if render_parts.is_empty() {
+        render_parts.push("\"\"".to_owned());
     }
+    let render_body = render_parts.join(" + ");
     let mut source = format!(
         "share fn {render_name}(component: {component_type}): String {{ return {render_body}; }}\n"
     );
@@ -421,7 +422,9 @@ mod tests {
             &members(),
         )
         .unwrap();
-        assert!(result.source.contains("_zirk_escape_html(component.title)"));
+        assert!(result.source.contains(
+            "return \"<button \" + \">\" + _zirk_escape_html(component.title) + \"</button>\";"
+        ));
         assert!(result.source.contains("_zirk_event_Card_click"));
         assert!(!result.source.contains("on:click"));
         assert_eq!(result.source_map.len(), 2);
