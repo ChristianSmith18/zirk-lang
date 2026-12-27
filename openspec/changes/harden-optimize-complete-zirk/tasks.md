@@ -40,6 +40,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
 - [x] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 - [ ] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
+- [ ] 5.7 Measure what function calls, array reads, integer and text maps, and object allocation spend in the runtime, and generate direct code for the paths that dominate; verify each with a before-and-after measurement in release mode and with the whole corpus in both modes.
 
 ## 6. Compiler scalability
 
