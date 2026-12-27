@@ -366,6 +366,15 @@ fn format_time(nanos: i64) -> String {
 /// to the UTC civil time — the same value `now_utc` reports.
 #[cfg(unix)]
 fn local_civil_now() -> (i64, i64) {
+    unsafe extern "C" {
+        fn time(t: *mut i64) -> i64;
+    }
+    local_civil_at(unsafe { time(std::ptr::null_mut()) }).unwrap_or_else(utc_civil_now)
+}
+
+/// The host's local civil time at a Unix time in seconds.
+#[cfg(unix)]
+fn local_civil_at(seconds: i64) -> Option<(i64, i64)> {
     // `struct tm`: the first nine POSIX fields are `c_int` on every Unix
     // target; the trailing `tm_gmtoff`/`tm_zone` are never read.
     #[repr(C)]
@@ -383,10 +392,8 @@ fn local_civil_now() -> (i64, i64) {
         tm_zone: *const c_void,
     }
     unsafe extern "C" {
-        fn time(t: *mut i64) -> i64;
         fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
     }
-    let now = unsafe { time(std::ptr::null_mut()) };
     let mut tm = Tm {
         tm_sec: 0,
         tm_min: 0,
@@ -400,14 +407,28 @@ fn local_civil_now() -> (i64, i64) {
         tm_gmtoff: 0,
         tm_zone: std::ptr::null(),
     };
-    if unsafe { localtime_r(&now, &mut tm) }.is_null() {
-        return utc_civil_now();
+    if unsafe { localtime_r(&seconds, &mut tm) }.is_null() {
+        return None;
     }
     let days = days_from_civil(tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday);
     let nanos = tm.tm_hour as i64 * NANOS_PER_HOUR
         + tm.tm_min as i64 * NANOS_PER_MINUTE
         + tm.tm_sec as i64 * NANOS_PER_SECOND;
-    (days, nanos)
+    Some((days, nanos))
+}
+
+#[cfg(not(unix))]
+fn local_civil_at(_seconds: i64) -> Option<(i64, i64)> {
+    None
+}
+
+/// Seconds the host's local civil time is ahead of UTC at a Unix time in
+/// seconds, for `Clock.system`. Zero where local time falls back to UTC.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_local_offset_seconds(seconds: i64) -> i64 {
+    local_civil_at(seconds).map_or(0, |(days, nanos)| {
+        days * 86_400 + nanos / NANOS_PER_SECOND - seconds
+    })
 }
 
 /// The current UTC civil time from `SystemTime::now()`.

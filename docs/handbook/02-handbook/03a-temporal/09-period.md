@@ -67,7 +67,7 @@ until applied to a calendar/zone context.
 | `Period(years:, months:, weeks:, days:)` | `Period` | Component construction | implemented |
 | `Period.years(n)` / `.months(n)` / `.weeks(n)` / `.days(n)` | `Period` | Single-component constructors | implemented |
 | `Period.parse(text)` | `Result<Period, ParseError>` | ISO 8601 period input | implemented |
-| `p.to_iso_string()` | `String` | ISO rendering; `p.to_string()` and direct printing are not available | implemented |
+| `p.to_iso_string()` / `p.to_string()` | `String` | ISO/default rendering | implemented |
 | `p + q` / `p - q` / `-p` / `p * n` | `Period` | Component-wise composition and scaling | implemented |
 | `p.to_duration(start, zone, overlap, gap)` | `Result<Duration, LocaleError>` | Exact length from a local start in a zone | implemented |
 

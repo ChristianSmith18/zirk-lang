@@ -2493,6 +2493,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             return_type: IrType::Int(IntWidth::I64),
         },
         ExternFn {
+            name: "zirk_rt_local_offset_seconds".to_string(),
+            params: vec![IrType::Int(IntWidth::I64)],
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
             name: "zirk_rt_duration_mul_f64".to_string(),
             params: vec![nanos, f64],
             return_type: nanos,
@@ -11923,11 +11928,13 @@ impl<'a> FunctionLowering<'a> {
                         span,
                     );
                 }
-                if self.checked.monotonic_reads.contains(&e.span) {
+                if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
+                    let args = self.lower_held_args(&e.args, &args);
                     return self.emit(
                         InstKind::Call {
-                            callee: "zirk_rt_monotonic_nanos".to_string(),
-                            args: Vec::new(),
+                            callee: callee.to_string(),
+                            args,
                         },
                         IrType::Int(IntWidth::I64),
                         span,

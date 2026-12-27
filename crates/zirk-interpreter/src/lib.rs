@@ -1125,6 +1125,7 @@ fn is_host_clock_extern(name: &str) -> bool {
             | "zirk_rt_datetime_now_local"
             | "zirk_rt_instant_now"
             | "zirk_rt_monotonic_nanos"
+            | "zirk_rt_local_offset_seconds"
             | "zirk_rt_timezone_system_ok"
             | "zirk_rt_timezone_system_value"
     )
@@ -11376,6 +11377,7 @@ mod tests {
             "zirk_rt_datetime_now_local",
             "zirk_rt_instant_now",
             "zirk_rt_monotonic_nanos",
+            "zirk_rt_local_offset_seconds",
         ] {
             assert!(is_host_clock_extern(name), "{name}");
             assert!(!is_browser_intrinsic(name), "{name}");

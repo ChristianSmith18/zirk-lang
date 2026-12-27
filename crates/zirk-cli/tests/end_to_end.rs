@@ -17567,3 +17567,22 @@ fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
         );
     }
 }
+
+#[cfg(unix)]
+#[test]
+fn a_clock_uses_the_host_offset_of_its_own_instant() {
+    let source = corpus("valid").join("temporal_host_offset.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "temporal_host_offset",
+        "temporal_host_offset.zrk",
+        &[],
+        &[("TZ", "Europe/Madrid")],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "2026-01-16T00:30:00\n2026-07-16T01:30:00\nP14M\nP14M P14M\n"
+    );
+}

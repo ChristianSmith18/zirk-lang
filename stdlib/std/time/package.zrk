@@ -29,7 +29,11 @@ share class Clock {
 
     // How far local civil time is ahead of UTC at `at`.
     utc_offset(at: Instant): Duration {
-        return (DateTime.now_local() - DateTime.now_utc()).round(1s);
+        return Duration(seconds: Clock.utc_offset_native(at.unix_seconds));
+    }
+
+    private static utc_offset_native(seconds: Int64): Int64 {
+        return 0;
     }
 }
 

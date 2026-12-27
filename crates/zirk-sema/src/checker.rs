@@ -1204,8 +1204,9 @@ pub struct CheckedProgram {
     /// Current-value constructors given a clock, such as `Instant.now(clock)`,
     /// with the class id of `std.time`'s `Clock`.
     pub clock_reads: HashMap<Span, u32>,
-    /// Calls to the bundled `std.time` monotonic-clock host leaf.
-    pub monotonic_reads: std::collections::HashSet<Span>,
+    /// Calls to the bundled `std.time` host leaves, with the runtime function
+    /// each one reads the host clock or zone through.
+    pub host_clock_reads: HashMap<Span, &'static str>,
     /// `.parallel` adapter accesses (`collection.parallel`, design D2/D3 of
     /// `parallel-cpu-regions`), by the field expression's span. Typed
     /// identically to `collection` itself (spec `zirk-type-system`, "adapter
@@ -2553,8 +2554,8 @@ struct Checker<'a> {
     temporal_constructions: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::clock_reads`].
     clock_reads: HashMap<Span, u32>,
-    /// See [`CheckedProgram::monotonic_reads`].
-    monotonic_reads: std::collections::HashSet<Span>,
+    /// See [`CheckedProgram::host_clock_reads`].
+    host_clock_reads: HashMap<Span, &'static str>,
     /// See [`CheckedProgram::parallel_adapter_accesses`].
     parallel_adapter_accesses: std::collections::HashSet<Span>,
     /// Per file, the names it imported: bound name to original name.
@@ -3737,7 +3738,7 @@ impl<'a> Checker<'a> {
             enum_static_accesses: std::collections::HashSet::new(),
             temporal_constructions: std::collections::HashSet::new(),
             clock_reads: HashMap::new(),
-            monotonic_reads: std::collections::HashSet::new(),
+            host_clock_reads: HashMap::new(),
             parallel_adapter_accesses: std::collections::HashSet::new(),
             imported: HashMap::new(),
             standard_output_imports: HashMap::new(),
@@ -4894,7 +4895,7 @@ impl<'a> Checker<'a> {
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
             clock_reads: self.clock_reads,
-            monotonic_reads: self.monotonic_reads,
+            host_clock_reads: self.host_clock_reads,
             parallel_adapter_accesses: self.parallel_adapter_accesses,
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
@@ -7276,7 +7277,8 @@ impl<'a> Checker<'a> {
             | Base::Date
             | Base::Time
             | Base::DateTime
-            | Base::Instant => true,
+            | Base::Instant
+            | Base::Period => true,
             // The unified tagged clock/calendar value has a canonical runtime
             // token representation shared by the native and interpreter paths.
             Base::TimeShift => true,
@@ -35888,12 +35890,17 @@ impl<'a> Checker<'a> {
                         self.standard_json_calls.insert(expr.span, binding.into());
                     }
                     let standard_identity = self.sources.file(class.span.file).identity().cloned();
-                    if method.name == "now_native"
+                    let host_clock_read = match method.name.as_str() {
+                        "now_native" => Some("zirk_rt_monotonic_nanos"),
+                        "utc_offset_native" => Some("zirk_rt_local_offset_seconds"),
+                        _ => None,
+                    };
+                    if let Some(callee) = host_clock_read
                         && standard_identity
                             .as_ref()
                             .is_some_and(|identity| identity.package == "std.time")
                     {
-                        self.monotonic_reads.insert(expr.span);
+                        self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity
                         .as_ref()
