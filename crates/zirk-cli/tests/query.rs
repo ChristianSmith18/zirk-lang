@@ -173,14 +173,83 @@ fn info_invents_nothing_where_there_is_no_symbol() {
         "main.zrk:400:1",
         "main.zrk:1:400",
     ] {
-        assert_eq!(info(&dir, position)["symbol"], Value::Null, "{position}");
+        let value = info(&dir, position);
+        assert_eq!(value["symbol"], Value::Null, "{position}");
+        assert_eq!(value["unindexedName"], Value::Null, "{position}");
     }
     let output = run(&dir, &["info", "main.zrk:5:1"]);
     assert!(output.status.success());
     assert_eq!(
         text(&output.stdout),
-        format!("no symbol at {}:5:1\n", dir.join("main.zrk").display())
+        format!("no name at {}:5:1\n", dir.join("main.zrk").display())
     );
+}
+
+#[test]
+fn info_says_when_a_name_is_not_indexed() {
+    let dir = workspace("query-unindexed");
+    let source = "class P {\n    construct() { }\n    static make(): P { return P(); }\n}\n\
+                  enum Tone { Dark(level: Int32) }\n\
+                  inmut a = P();\n\
+                  inmut b = P.make();\n\
+                  inmut c = Tone.Dark(3);\n\
+                  inmut d = \"é {P.make()}\";\n\
+                  inmut e = true;\n";
+    std::fs::write(dir.join("names.zrk"), source).unwrap();
+    for (position, name) in [
+        ("names.zrk:6:11", "P"),
+        ("names.zrk:7:13", "make"),
+        ("names.zrk:8:16", "Dark"),
+        ("names.zrk:9:18", "make"),
+    ] {
+        let value = info(&dir, position);
+        assert_eq!(value["version"], 1);
+        assert_eq!(value["symbol"], Value::Null, "{position}");
+        assert_eq!(value["unindexedName"], name, "{position}");
+    }
+    let output = run(&dir, &["info", "names.zrk:8:16", "--references"]);
+    assert_eq!(
+        text(&output.stdout),
+        format!(
+            "`Dark` at {}:8:16 is a name the compiler does not index here, \
+             so there is no symbol information\n",
+            dir.join("names.zrk").display()
+        )
+    );
+    // A keyword, a literal of each kind, and punctuation are not names.
+    for position in [
+        "names.zrk:1:1",
+        "names.zrk:8:21",
+        "names.zrk:9:12",
+        "names.zrk:10:11",
+        "names.zrk:6:12",
+    ] {
+        let value = info(&dir, position);
+        assert_eq!(value["unindexedName"], Value::Null, "{position}");
+    }
+    // An indexed name has a symbol and nothing else.
+    let value = info(&dir, "names.zrk:6:7");
+    assert_eq!(value["symbol"]["name"], "a");
+    assert_eq!(value["unindexedName"], Value::Null);
+}
+
+#[test]
+fn api_marks_types_built_into_the_compiler() {
+    let outside = std::env::temp_dir();
+    let value = answer(&outside, &["api", "std.collections", "List", "--json"]);
+    assert_eq!(value["declarations"][0]["compilerProvided"], true);
+    assert_eq!(value["declarations"][0]["members"], json!([]));
+    let output = run(&outside, &["api", "std.collections", "List"]);
+    assert!(
+        text(&output.stdout).starts_with(
+            "share type List<T> = List<T>  (built into the compiler; members not listed)"
+        ),
+        "{}",
+        text(&output.stdout)
+    );
+    // An alias to another declared type is an ordinary alias.
+    let value = answer(&outside, &["api", "std.environment", "Env", "--json"]);
+    assert_eq!(value["declarations"][0]["compilerProvided"], false);
 }
 
 #[test]
@@ -290,6 +359,7 @@ fn api_lists_only_public_declarations_in_a_stable_order() {
             "signature": "share fn double(n: Int32): Int32",
             "documentation": "Doubles a number.",
             "location": location(&dir, "lib.zrk", 2, 10),
+            "compilerProvided": false,
             "members": [],
         }])
     );

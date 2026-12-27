@@ -21,6 +21,7 @@ use zirk_diagnostics::{
     Code, Diagnostic, DiagnosticSink, FileId, Severity, SourceFile, SourceMap, Span,
 };
 use zirk_ide::{IdeSnapshot, Position};
+use zirk_lexer::{StrPart, TokenKind};
 use zirk_runtime_core::display::escape_display;
 use zirk_sema::{SemanticIndex, SemanticSymbol, SemanticSymbolKind, TypeMapKind};
 
@@ -74,6 +75,10 @@ pub struct InfoAnswer {
     pub version: u32,
     pub position: SourcePosition,
     pub symbol: Option<SymbolAnswer>,
+    /// The name at the position when there is one and the compiler's index does
+    /// not record it, so there is no `symbol`.
+    #[serde(rename = "unindexedName")]
+    pub unindexed_name: Option<String>,
     /// Present only when references were requested.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub references: Option<Vec<ReferenceAnswer>>,
@@ -89,6 +94,10 @@ pub struct Declaration {
     pub signature: String,
     pub documentation: Option<String>,
     pub location: SourcePosition,
+    /// A standard-library name for a type built into the compiler. No source
+    /// declares its members, so `members` is empty whatever the type offers.
+    #[serde(rename = "compilerProvided")]
+    pub compiler_provided: bool,
     pub members: Vec<Declaration>,
 }
 
@@ -228,6 +237,13 @@ pub fn info_answer(
         }
     }
 
+    let unindexed_name = query_position(source, line, column)
+        .filter(|_| symbol.is_none())
+        .and_then(|position| {
+            let offset = source.offset_at_utf16(position.line, position.character);
+            identifier_at(source.text(), offset)
+        });
+
     Ok(InfoAnswer {
         version: VERSION,
         position: SourcePosition {
@@ -236,6 +252,7 @@ pub fn info_answer(
             column,
         },
         symbol,
+        unindexed_name,
         references,
         diagnostics: summaries(&sink),
     })
@@ -498,6 +515,13 @@ impl Lister<'_> {
             let span = alias.name.span;
             let mut declaration = self.declare(&text, span, &alias.name.name, "type alias");
             declaration.signature = text.signature(text.signature_start(span.start), &[";"]);
+            // `share type List<T> = List<T>;` names the built-in type itself.
+            declaration.compiler_provided = alias.target.name == alias.name.name
+                && self
+                    .sources
+                    .file(span.file)
+                    .identity()
+                    .is_some_and(|identity| identity.package.starts_with("std."));
             output.push(declaration);
         }
         for decorator in program
@@ -559,6 +583,7 @@ impl Lister<'_> {
             signature: String::new(),
             documentation: text.documentation(text.signature_start(name_span.start)),
             location: source_position(self.sources, name_span),
+            compiler_provided: false,
             members: Vec::new(),
         }
     }
@@ -827,6 +852,30 @@ fn word_at(source: &SourceFile, position: Position) -> Option<Span> {
         .find(|c| !word(c))
         .map_or(text.len(), |length| offset + length);
     Some(Span::new(start as u32, end as u32))
+}
+
+/// The name written at `offset`, also inside a string interpolation. Keywords
+/// and literals are not names.
+fn identifier_at(text: &str, offset: u32) -> Option<String> {
+    let source = SourceFile::new("<query>", text);
+    let token = zirk_lexer::tokenize(&source, &mut DiagnosticSink::new())
+        .into_iter()
+        .find(|token| token.span.start <= offset && offset < token.span.end)?;
+    match token.kind {
+        // Words the parser reads as type operators.
+        TokenKind::Identifier(name)
+            if !matches!(name.as_str(), "const" | "infer" | "keyof" | "satisfies") =>
+        {
+            Some(name)
+        }
+        TokenKind::InterpolatedStr(parts) => parts.into_iter().find_map(|part| match part {
+            StrPart::Expr { text, span } if span.start <= offset && offset < span.end => {
+                identifier_at(&text, offset - span.start)
+            }
+            _ => None,
+        }),
+        _ => None,
+    }
 }
 
 /// `path`, or `path` with the `.zrk` extension it was written without.
@@ -1115,10 +1164,17 @@ fn push_diagnostics(output: &mut String, diagnostics: &[DiagnosticSummary]) {
 fn readable_info(answer: &InfoAnswer) -> String {
     let mut output = String::new();
     match &answer.symbol {
-        None => output.push_str(&format!(
-            "no symbol at {}\n",
-            readable_position(&answer.position)
-        )),
+        None => {
+            let at = readable_position(&answer.position);
+            output.push_str(&match &answer.unindexed_name {
+                Some(name) => format!(
+                    "`{}` at {at} is a name the compiler does not index here, \
+                     so there is no symbol information\n",
+                    shown(name)
+                ),
+                None => format!("no name at {at}\n"),
+            });
+        }
         Some(symbol) => {
             let origin = if symbol.standard_library {
                 " (standard library)"
@@ -1143,7 +1199,9 @@ fn readable_info(answer: &InfoAnswer) -> String {
             push_documentation(&mut output, symbol.documentation.as_deref(), "  ");
         }
     }
-    if let Some(references) = &answer.references {
+    if let Some(references) = &answer.references
+        && answer.symbol.is_some()
+    {
         output.push_str(&format!("references: {}\n", references.len()));
         for reference in references {
             output.push_str(&format!(
@@ -1162,6 +1220,9 @@ fn readable_api(answer: &ApiAnswer) -> String {
         let indent = "  ".repeat(depth);
         push_documentation(output, declaration.documentation.as_deref(), &indent);
         output.push_str(&format!("{indent}{}", shown(&declaration.signature)));
+        if declaration.compiler_provided {
+            output.push_str("  (built into the compiler; members not listed)");
+        }
         if depth == 0
             && let Some(module) = &declaration.module
         {

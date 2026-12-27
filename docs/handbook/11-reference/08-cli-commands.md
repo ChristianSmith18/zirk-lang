@@ -37,12 +37,22 @@ analyzable file do not make either command fail. A missing file, a malformed
 position, an unknown target or name, or sources that cannot be analyzed exit
 with status 1.
 
-`info` reports no symbol on white space, comments, and positions past the end of
-a line or file. The compiler does not yet index constructor calls
-(`Point(1)`), calls of static methods (`Point.origin()`), or enum variant
-constructions (`Shade.Dark(1)`), so those report no symbol too. `api` quotes
-declarations as written, so members that only a decorator generates are not
-listed.
+`info` answers `no name at ...` on white space, comments, keywords, literals,
+punctuation, and positions past the end of a line or file. The compiler does not
+yet index every name: constructor calls (`Point(1)`), calls of static methods
+(`Point.origin()`), and enum variant constructions (`Shade.Dark(1)`) are among
+those it omits. For such a name `info` says that it is not indexed there, and
+JSON gives it as `unindexedName` with a `null` symbol. That does not mean the
+name is unknown to `zirk check`.
+
+`api` quotes declarations as written, so members that only a decorator generates
+are not listed. A type built into the compiler, such as `List` in
+`std.collections`, is marked as such; no source declares its members, so none
+are listed although the type has them.
+
+Both readable forms print control, separator, and invisible characters taken
+from sources as visible escapes such as `\u{1b}`, and a backslash as `\\`. JSON
+keeps the real values.
 
 ### Example
 
@@ -92,6 +102,7 @@ defined at /project/geometry.zrk:2:10
       "column": 10
     }
   },
+  "unindexedName": null,
   "diagnostics": []
 }
 ```
@@ -120,6 +131,7 @@ share fn square(side: Int32): Int32
         "line": 2,
         "column": 10
       },
+      "compilerProvided": false,
       "members": []
     }
   ],
@@ -137,6 +149,7 @@ and `column`. An unknown value is `null`.
 | --- | --- |
 | `position` | The position that was asked about |
 | `symbol` | `null`, or the object below |
+| `unindexedName` | A name at the position that the compiler does not index, or `null` |
 | `references` | Only with `--references`: positions, each with a `role` (`read`, `write`, `call`, `member read`, `member call`, `import`, `pattern binding`, `type use`) |
 | `diagnostics` | Objects with `severity`, `code`, `message`, and `location` (a position or `null`) |
 
@@ -152,8 +165,8 @@ and `column`. An unknown value is `null`.
 
 `api` answers have `target`, `diagnostics`, and `declarations`, sorted by name.
 Each declaration has `name`, `kind`, `signature`, `documentation`, `location`,
-`members` (in source order), and `module`: the import path inside a
-standard-library package, or `null`. A method that omits its return type shows
+`members` (in source order), `compilerProvided`, and `module`: the import path
+inside a standard-library package, or `null`. A method that omits its return type shows
 the inferred one, or `<unknown>` if the compiler could not infer it.
 
 ---
