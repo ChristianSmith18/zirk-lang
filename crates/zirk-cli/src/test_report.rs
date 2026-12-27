@@ -263,10 +263,17 @@ pub fn json(files: &[FileReport], seed: Option<u64>) -> String {
         },
         "files": files,
     });
-    // JSON escapes the ASCII controls; the rest can only be inside a string,
-    // where `\u` escapes keep the same value.
-    let mut out = String::new();
-    for character in report.to_string().chars() {
+    let mut out = terminal_safe_json(&report.to_string());
+    out.push('\n');
+    out
+}
+
+/// Serialized JSON with everything a terminal would act on written as `\u`
+/// escapes, which keep the same values.
+pub(crate) fn terminal_safe_json(json: &str) -> String {
+    // JSON escapes the ASCII controls; the rest can only be inside a string.
+    let mut out = String::with_capacity(json.len());
+    for character in json.chars() {
         let mut buffer = [0; 4];
         let text: &str = character.encode_utf8(&mut buffer);
         if (character == '\u{7f}' || !character.is_ascii()) && escape_display(text) != text {
@@ -277,7 +284,6 @@ pub fn json(files: &[FileReport], seed: Option<u64>) -> String {
             out.push(character);
         }
     }
-    out.push('\n');
     out
 }
 

@@ -17,7 +17,7 @@ use crate::test_child::{FileRun, run_file};
 use crate::test_command::{
     EXIT_FAILED, EXIT_INFRASTRUCTURE, EXIT_INVALID, EXIT_PASSED, Scratch, compile, discover, root,
 };
-use crate::test_report::Status;
+use crate::test_report::{Status, terminal_safe_json};
 use zirk_runtime_core::display::escape_display;
 
 struct Options {
@@ -363,6 +363,11 @@ fn human(report: &Report) -> String {
     lines.join("\n") + "\n"
 }
 
+fn json(report: &Report) -> Result<String, String> {
+    let text = serde_json::to_string_pretty(report).map_err(|error| error.to_string())?;
+    Ok(terminal_safe_json(&text))
+}
+
 /// Runs `zirk bench` with `args` and returns the process exit status.
 pub fn run(args: &[String]) -> i32 {
     let options = match parse(args) {
@@ -465,8 +470,7 @@ fn execute(options: &Options) -> Result<i32, String> {
         .as_ref()
         .map(|baseline| compare(&report, baseline, options.max_regression));
     if options.json {
-        let text = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
-        println!("{text}");
+        println!("{}", json(&report)?);
     } else {
         print!("{}", human(&report));
     }
@@ -542,6 +546,34 @@ mod tests {
         baseline.environment.cpu = "other".into();
         let lines = compare(&report(100.0), &baseline, None).lines;
         assert!(lines[0].contains("different build or machine"), "{lines:?}");
+    }
+
+    #[test]
+    fn json_text_cannot_steer_a_terminal_and_reads_back() {
+        let hostile = "a\u{1b}[2J\u{7f}\u{9b}\u{202e}\u{200b}\u{e0041}é\"\\\nz";
+        let mut written = report(1.0);
+        written.environment.cpu = hostile.into();
+        written.benchmarks[0].file = hostile.into();
+        written.benchmarks[0].name = hostile.into();
+        written.benchmarks[0].failure = Some(hostile.into());
+        written.errors.push(hostile.into());
+
+        let text = json(&written).expect("serialize");
+        for character in [
+            '\u{1b}',
+            '\u{7f}',
+            '\u{9b}',
+            '\u{202e}',
+            '\u{200b}',
+            '\u{e0041}',
+        ] {
+            assert!(!text.contains(character), "{character:?} in {text}");
+        }
+        let read: Report = serde_json::from_str(&text).expect("a baseline");
+        assert_eq!(read.environment, written.environment);
+        assert_eq!(read.benchmarks[0].name, hostile);
+        assert_eq!(read.errors, written.errors);
+        assert!(!compare(&written, &read, Some(0.0)).regressed);
     }
 
     #[test]
