@@ -21,9 +21,17 @@ use cap_std::fs::{Dir, OpenOptions, ReadDir};
 use notify::Watcher as _;
 use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
+#[cfg(any(windows, test))]
+mod notify_records;
 mod ops;
 pub(crate) mod paths;
 mod single;
+#[cfg(windows)]
+mod win32;
+
+#[cfg(all(test, windows))]
+#[path = "filesystem/windows_tests.rs"]
+mod windows_tests;
 
 #[cfg(all(test, target_os = "linux"))]
 #[path = "filesystem/native_path_tests.rs"]
@@ -37,9 +45,9 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_OPEN_FILES: usize = 256;
 pub const MAX_OPEN_DIRECTORIES: usize = 128;
 pub const MAX_TEMPORARY_RESOURCES: usize = 128;
-// Advisory locks and watchers are Unix-only: other hosts report a typed
-// `Unsupported` error, so their supporting items are unused there.
-#[cfg_attr(not(unix), allow(dead_code))]
+// Advisory locks and watchers exist on Unix and Windows. Other hosts report a
+// typed `Unsupported` error, so their supporting items are unused there.
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 pub const MAX_OPEN_LOCKS: usize = 128;
 #[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_OPEN_WATCHERS: usize = 32;
@@ -301,7 +309,7 @@ static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FILE_LOCKS: OnceLock<Mutex<HashMap<u64, FileLockResource>>> = OnceLock::new();
 static LOCKED_FILE_HANDLES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 struct FileLockResource {
     file: cap_std::fs::File,
     file_handle: u64,
@@ -311,10 +319,15 @@ struct FileLockResource {
 struct FileWatcherResource {
     root: PathBuf,
     recursive: bool,
+    #[cfg(not(windows))]
     watcher: Arc<Mutex<notify::RecommendedWatcher>>,
+    /// Dropping it stops the pending read and joins its thread.
+    #[cfg(windows)]
+    _watch: win32::DirectoryWatch,
     receiver: Arc<Mutex<Receiver<WatcherRecord>>>,
     overflow: Arc<AtomicBool>,
     async_waiters: Arc<Mutex<HashSet<(u64, crate::task::TaskId)>>>,
+    #[cfg(not(windows))]
     watched_paths: HashSet<PathBuf>,
     closed_reported: bool,
 }
@@ -350,6 +363,10 @@ struct WatcherReservation {
     committed: bool,
 }
 
+#[cfg(windows)]
+type TemporaryIdentity = win32::Identity;
+
+#[cfg(not(windows))]
 #[derive(Clone, Copy)]
 struct TemporaryIdentity {
     #[cfg(unix)]
@@ -358,6 +375,8 @@ struct TemporaryIdentity {
     inode: u64,
 }
 
+// Windows only holds these handles; the other hosts also use them.
+#[cfg_attr(windows, allow(dead_code))]
 enum TemporaryObject {
     File(cap_std::fs::File),
     Directory(Dir),
@@ -1016,6 +1035,124 @@ fn directory_watch(parent_path: &str, recursive: bool, capacity: u32) -> Result<
             overflow.store(true, Ordering::Release);
         }
     }
+    let handle = register_watcher_resource(FileWatcherResource {
+        root,
+        recursive,
+        watcher: Arc::new(Mutex::new(watcher)),
+        receiver: Arc::new(Mutex::new(receiver)),
+        overflow,
+        async_waiters,
+        watched_paths,
+        closed_reported: false,
+    });
+    reservation.commit();
+    Ok(handle)
+}
+
+/// The watch thread's side of a watcher's queue. When the thread ends, the
+/// queue is disconnected first and waiters are woken after it, so they see the
+/// closure even if there was no room to queue it.
+#[cfg(windows)]
+struct WatcherFeed {
+    sender: mpsc::SyncSender<WatcherRecord>,
+    overflow: Arc<AtomicBool>,
+    waiters: WakeWaitersOnDrop,
+}
+
+#[cfg(windows)]
+struct WakeWaitersOnDrop(Arc<Mutex<HashSet<(u64, crate::task::TaskId)>>>);
+
+#[cfg(windows)]
+impl Drop for WakeWaitersOnDrop {
+    fn drop(&mut self) {
+        notify_watcher_waiters(&self.0);
+    }
+}
+
+#[cfg(windows)]
+impl WatcherFeed {
+    /// Queues a record, or marks the overflow when there is none.
+    fn publish(&self, record: Option<WatcherRecord>) {
+        match record {
+            Some(record) => {
+                let _ = enqueue_watcher_record(&self.sender, &self.overflow, record);
+            }
+            None => self.overflow.store(true, Ordering::Release),
+        }
+        notify_watcher_waiters(&self.waiters.0);
+    }
+}
+
+/// One watch on the authorized directory handle. The system reports the whole
+/// subtree for a recursive watch and never looks through a junction or a
+/// symbolic link, so no per-directory registration is needed.
+#[cfg(windows)]
+fn directory_watch(parent_path: &str, recursive: bool, capacity: u32) -> Result<u64, FsError> {
+    if capacity == 0 || capacity > MAX_WATCHER_QUEUE_CAPACITY {
+        return Err(FsError::Limit);
+    }
+    let extent = watcher_request_extent(recursive);
+    let reservation = WatcherReservation::reserve()?;
+    let (root_text, root_directory) = open_authorized_directory(
+        parent_path,
+        "filesystem.metadata",
+        "directory.watch",
+        extent,
+    )?;
+    let root = host_path(&root_text)?;
+    let (sender, receiver) = mpsc::sync_channel::<WatcherRecord>(capacity as usize);
+    let overflow = Arc::new(AtomicBool::new(false));
+    let callback_root = root.clone();
+    let async_waiters = Arc::new(Mutex::new(HashSet::new()));
+    let feed = WatcherFeed {
+        sender,
+        overflow: Arc::clone(&overflow),
+        waiters: WakeWaitersOnDrop(Arc::clone(&async_waiters)),
+    };
+    authorize_operation("filesystem.metadata", &root_text, "directory.watch", extent)?;
+    let watched_root = root.clone();
+    // A renamed directory takes its handle with it, out of the approval.
+    let in_place = move |directory: &std::os::windows::io::OwnedHandle| {
+        windows_handle_matches_path(directory, &watched_root).unwrap_or(false)
+    };
+    let watch =
+        win32::DirectoryWatch::start(&root_directory, recursive, in_place, move |notice| {
+            let record = match notice {
+                win32::Notice::Change(marker, name) => {
+                    let path = callback_root.join(name);
+                    let Some(path) = watcher_event_path(&callback_root, &path, marker) else {
+                        return;
+                    };
+                    Some(watcher_record_from_kind(marker, path))
+                }
+                win32::Notice::Overflow => None,
+                win32::Notice::Gone => Some(WatcherRecord::Closed),
+                win32::Notice::Failed(error) => Some(WatcherRecord::Error(error)),
+            };
+            feed.publish(record);
+        })?;
+    // The pinned handle denies deletion; the watch keeps its own, which
+    // does not, so removing the directory is reported as closure.
+    drop(root_directory);
+    let handle = register_watcher_resource(FileWatcherResource {
+        root,
+        recursive,
+        _watch: watch,
+        receiver: Arc::new(Mutex::new(receiver)),
+        overflow,
+        async_waiters,
+        closed_reported: false,
+    });
+    reservation.commit();
+    Ok(handle)
+}
+
+#[cfg(not(any(unix, windows)))]
+fn directory_watch(_path: &str, _recursive: bool, _capacity: u32) -> Result<u64, FsError> {
+    Err(FsError::Unsupported)
+}
+
+fn register_watcher_resource(resource: FileWatcherResource) -> u64 {
     let mut watchers = file_watchers()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -1025,27 +1162,8 @@ fn directory_watch(parent_path: &str, recursive: bool, capacity: u32) -> Result<
             break candidate;
         }
     };
-    watchers.insert(
-        handle,
-        FileWatcherResource {
-            root,
-            recursive,
-            watcher: Arc::new(Mutex::new(watcher)),
-            receiver: Arc::new(Mutex::new(receiver)),
-            overflow,
-            async_waiters,
-            watched_paths,
-            closed_reported: false,
-        },
-    );
-    drop(watchers);
-    reservation.commit();
-    Ok(handle)
-}
-
-#[cfg(any(windows, not(any(unix, windows))))]
-fn directory_watch(_path: &str, _recursive: bool, _capacity: u32) -> Result<u64, FsError> {
-    Err(FsError::Unsupported)
+    watchers.insert(handle, resource);
+    handle
 }
 
 #[cfg(unix)]
@@ -1230,18 +1348,19 @@ fn invalidate_recursive_watch_subtree(
     first_error.map_or(Ok(()), Err)
 }
 
-#[cfg(any(windows, not(any(unix, windows))))]
+// Only the Unix backend registers one watch per directory.
+#[cfg(not(unix))]
 fn register_created_watch_subtree(_handle: u64, _relative: &str) -> Result<bool, FsError> {
-    Err(FsError::Unsupported)
+    Ok(false)
 }
 
-#[cfg(any(windows, not(any(unix, windows))))]
+#[cfg(not(unix))]
 fn invalidate_recursive_watch_subtree(
     _handle: u64,
     _relative: &str,
     _force_rescan: bool,
 ) -> Result<(), FsError> {
-    Err(FsError::Unsupported)
+    Ok(())
 }
 
 fn watcher_next(args: &[i64]) -> Result<FilesystemOut, FsError> {
@@ -1779,7 +1898,7 @@ fn remove_tree_entry_with_operation(
         FilesystemScopeExtent::Descendants,
     )?;
     if metadata.file_type().is_symlink() || !metadata.is_dir() {
-        parent.remove_file(name).map_err(map_io)?;
+        parent.remove_file_or_symlink(name).map_err(map_io)?;
         return Ok(());
     }
     let directory = parent.open_dir_nofollow(name).map_err(map_io)?;
@@ -1929,7 +2048,16 @@ fn rename_without_replacement(
             Err(map_io(io::Error::last_os_error()))
         }
     }
-    #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+    #[cfg(windows)]
+    {
+        win32::rename_no_replace(
+            source_parent,
+            source_name,
+            destination_parent,
+            destination_name,
+        )
+    }
+    #[cfg(not(any(windows, target_os = "linux", target_os = "macos")))]
     {
         let _ = (
             source_parent,
@@ -2050,7 +2178,7 @@ fn remove_tree_entry(
             "directory.remove_all",
             FilesystemScopeExtent::Descendants,
         )?;
-        parent.remove_file(name).map_err(map_io)?;
+        parent.remove_file_or_symlink(name).map_err(map_io)?;
         return Ok(());
     }
 
@@ -2109,7 +2237,10 @@ fn remove_one(path: &str) -> Result<(), FsError> {
     if metadata.is_dir() && !metadata.file_type().is_symlink() {
         resolved.parent.remove_dir(&resolved.name).map_err(map_io)
     } else {
-        resolved.parent.remove_file(&resolved.name).map_err(map_io)
+        resolved
+            .parent
+            .remove_file_or_symlink(&resolved.name)
+            .map_err(map_io)
     }
 }
 
@@ -2207,7 +2338,7 @@ fn locked_file_handles() -> &'static Mutex<HashSet<u64>> {
     LOCKED_FILE_HANDLES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
-#[cfg_attr(not(unix), allow(dead_code))]
+#[cfg_attr(not(any(unix, windows)), allow(dead_code))]
 impl LockReservation {
     fn reserve() -> Result<Self, FsError> {
         LOCK_COUNT
@@ -2246,14 +2377,11 @@ fn acquire_file_lock(
 
 impl Drop for AcquiredFileLock {
     fn drop(&mut self) {
-        #[cfg(unix)]
+        #[cfg(any(unix, windows))]
         if self.native_locked
             && let Some(file) = &self.file
         {
-            use std::os::fd::AsRawFd;
-            unsafe {
-                libc::flock(file.as_raw_fd(), libc::LOCK_UN);
-            }
+            let _ = native_unlock(file);
         }
         if self.registered_handle {
             locked_file_handles()
@@ -2265,22 +2393,99 @@ impl Drop for AcquiredFileLock {
     }
 }
 
+#[cfg(unix)]
+fn lock_object(file: &cap_std::fs::File, _exclusive: bool) -> Result<cap_std::fs::File, FsError> {
+    file.try_clone().map_err(map_io)
+}
+
+#[cfg(windows)]
+fn lock_object(file: &cap_std::fs::File, exclusive: bool) -> Result<cap_std::fs::File, FsError> {
+    win32::lock_file(file, exclusive)
+}
+
+/// One attempt that never waits; `false` means the lock is held elsewhere.
+#[cfg(unix)]
+fn native_try_lock(file: &cap_std::fs::File, exclusive: bool) -> Result<bool, FsError> {
+    use std::os::fd::AsRawFd;
+    let flags = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    // SAFETY: the descriptor is owned by `file` for this call.
+    if unsafe { libc::flock(file.as_raw_fd(), flags | libc::LOCK_NB) } == 0 {
+        return Ok(true);
+    }
+    let error = io::Error::last_os_error();
+    if error.kind() == io::ErrorKind::WouldBlock {
+        Ok(false)
+    } else {
+        Err(map_io(error))
+    }
+}
+
+#[cfg(windows)]
+fn native_try_lock(file: &cap_std::fs::File, exclusive: bool) -> Result<bool, FsError> {
+    win32::try_lock(file, exclusive)
+}
+
+/// Waits for the lock on the calling thread.
+#[cfg(unix)]
+fn native_wait_lock(file: &cap_std::fs::File, exclusive: bool) -> Result<(), FsError> {
+    use std::os::fd::AsRawFd;
+    let flags = if exclusive {
+        libc::LOCK_EX
+    } else {
+        libc::LOCK_SH
+    };
+    // SAFETY: the descriptor is owned by `file` for this call.
+    if unsafe { libc::flock(file.as_raw_fd(), flags) } != 0 {
+        return Err(map_io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn native_wait_lock(file: &cap_std::fs::File, exclusive: bool) -> Result<(), FsError> {
+    // A blocking `LockFileEx` cannot be interrupted, so poll.
+    while !win32::try_lock(file, exclusive)? {
+        std::thread::sleep(LOCK_RETRY);
+    }
+    Ok(())
+}
+
+#[cfg(unix)]
+fn native_unlock(file: &cap_std::fs::File) -> Result<(), FsError> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is owned by `file` for this call.
+    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_UN) } != 0 {
+        return Err(map_io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn native_unlock(file: &cap_std::fs::File) -> Result<(), FsError> {
+    win32::unlock(file)
+}
+
+#[cfg(any(unix, windows))]
+const LOCK_RETRY: std::time::Duration = std::time::Duration::from_millis(10);
+
 fn acquire_file_lock_resource(
     file_handle: u64,
     exclusive: bool,
     nonblocking: bool,
     cancellation: Option<crate::managed_blocking::OwnedJobCancellation>,
 ) -> Result<AcquiredFileLock, FsError> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (file_handle, exclusive, nonblocking, cancellation);
         Err(FsError::Unsupported)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::fd::AsRawFd;
-
         let reservation = LockReservation::reserve()?;
         let (path, file) = {
             let files = files()
@@ -2293,7 +2498,7 @@ fn acquire_file_lock_resource(
             if !exclusive && !open.read {
                 return Err(FsError::InvalidOptions);
             }
-            (open.path.clone(), open.file.try_clone().map_err(map_io)?)
+            (open.path.clone(), lock_object(&open.file, exclusive)?)
         };
         {
             let mut locked = locked_file_handles()
@@ -2325,57 +2530,32 @@ fn acquire_file_lock_resource(
             operation,
             FilesystemScopeExtent::Exact,
         )?;
-        let mut flags = if exclusive {
-            libc::LOCK_EX
+        let capability = if exclusive {
+            "filesystem.write"
         } else {
-            libc::LOCK_SH
+            "filesystem.read"
         };
+        let file = acquired
+            .file
+            .as_ref()
+            .expect("an acquiring lock owns its file");
         if let Some(cancellation) = cancellation {
             loop {
                 if cancellation.is_cancelled() {
                     return Err(FsError::Cancelled);
                 }
-                authorize_operation(
-                    if exclusive {
-                        "filesystem.write"
-                    } else {
-                        "filesystem.read"
-                    },
-                    &path,
-                    operation,
-                    FilesystemScopeExtent::Exact,
-                )?;
-                let result = unsafe {
-                    libc::flock(
-                        acquired.file.as_ref().unwrap().as_raw_fd(),
-                        flags | libc::LOCK_NB,
-                    )
-                };
-                if result == 0 {
+                authorize_operation(capability, &path, operation, FilesystemScopeExtent::Exact)?;
+                if native_try_lock(file, exclusive)? {
                     break;
                 }
-                let error = io::Error::last_os_error();
-                if error.kind() != io::ErrorKind::WouldBlock {
-                    return Err(map_io(error));
-                }
-                std::thread::sleep(std::time::Duration::from_millis(10));
+                std::thread::sleep(LOCK_RETRY);
             }
         } else {
-            authorize_operation(
-                if exclusive {
-                    "filesystem.write"
-                } else {
-                    "filesystem.read"
-                },
-                &path,
-                operation,
-                FilesystemScopeExtent::Exact,
-            )?;
-            if nonblocking {
-                flags |= libc::LOCK_NB;
-            }
-            if unsafe { libc::flock(acquired.file.as_ref().unwrap().as_raw_fd(), flags) } != 0 {
-                return Err(map_io(io::Error::last_os_error()));
+            authorize_operation(capability, &path, operation, FilesystemScopeExtent::Exact)?;
+            if !nonblocking {
+                native_wait_lock(file, exclusive)?;
+            } else if !native_try_lock(file, exclusive)? {
+                return Err(FsError::WouldBlock);
             }
         }
         acquired.native_locked = true;
@@ -2412,23 +2592,20 @@ fn register_acquired_file_lock(mut acquired: AcquiredFileLock) -> u64 {
 }
 
 fn release_file_lock(handle: u64) -> Result<(), FsError> {
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = handle;
         Err(FsError::Unsupported)
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
-        use std::os::fd::AsRawFd;
-
         let resource = file_locks()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .remove(&handle)
             .ok_or(FsError::Closed)?;
-        if unsafe { libc::flock(resource.file.as_raw_fd(), libc::LOCK_UN) } != 0 {
-            let error = map_io(io::Error::last_os_error());
+        if let Err(error) = native_unlock(&resource.file) {
             file_locks()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -2445,6 +2622,7 @@ fn release_file_lock(handle: u64) -> Result<(), FsError> {
     }
 }
 
+#[cfg(not(windows))]
 fn temporary_identity(metadata: &cap_std::fs::Metadata) -> Result<TemporaryIdentity, FsError> {
     #[cfg(unix)]
     {
@@ -2454,11 +2632,6 @@ fn temporary_identity(metadata: &cap_std::fs::Metadata) -> Result<TemporaryIdent
             inode: metadata.ino(),
         })
     }
-    #[cfg(windows)]
-    {
-        let _ = metadata;
-        Err(FsError::Unsupported)
-    }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = metadata;
@@ -2466,6 +2639,7 @@ fn temporary_identity(metadata: &cap_std::fs::Metadata) -> Result<TemporaryIdent
     }
 }
 
+#[cfg(not(windows))]
 fn temporary_identity_matches(
     identity: TemporaryIdentity,
     metadata: &cap_std::fs::Metadata,
@@ -2475,11 +2649,6 @@ fn temporary_identity_matches(
         use cap_std::fs::MetadataExt;
         Ok(identity.device == metadata.dev() && identity.inode == metadata.ino())
     }
-    #[cfg(windows)]
-    {
-        let _ = (identity, metadata);
-        Err(FsError::Unsupported)
-    }
     #[cfg(not(any(unix, windows)))]
     {
         let _ = (identity, metadata);
@@ -2487,6 +2656,7 @@ fn temporary_identity_matches(
     }
 }
 
+#[cfg(not(windows))]
 fn remove_temporary_file_if_owned(
     parent: &Dir,
     name: &std::ffi::OsStr,
@@ -2501,6 +2671,7 @@ fn remove_temporary_file_if_owned(
     parent.remove_file(name).map_err(map_io)
 }
 
+#[cfg(not(windows))]
 fn remove_owned_temporary_contents(
     directory: &Dir,
     parent_scope: &str,
@@ -2532,7 +2703,7 @@ fn remove_owned_temporary_contents(
                 operation,
                 FilesystemScopeExtent::Directory,
             )?;
-            directory.remove_file(&name).map_err(map_io)?;
+            directory.remove_file_or_symlink(&name).map_err(map_io)?;
         } else {
             let child = directory.open_dir_nofollow(&name).map_err(map_io)?;
             remove_owned_temporary_contents(
@@ -2554,6 +2725,27 @@ fn remove_owned_temporary_contents(
     Ok(())
 }
 
+#[cfg(windows)]
+fn cleanup_temporary_resource(resource: &TemporaryResource) -> Result<(), FsError> {
+    let authorize = || {
+        authorize_operation(
+            "filesystem.write",
+            &resource.parent_scope,
+            resource.operation,
+            FilesystemScopeExtent::Directory,
+        )
+    };
+    authorize()?;
+    win32::remove_owned(
+        &resource.parent,
+        &resource.name,
+        resource.identity,
+        matches!(resource._object, TemporaryObject::Directory(_)),
+        &authorize,
+    )
+}
+
+#[cfg(not(windows))]
 fn cleanup_temporary_resource(resource: &TemporaryResource) -> Result<(), FsError> {
     authorize_operation(
         "filesystem.write",
@@ -2625,11 +2817,38 @@ fn cleanup_temporary_resource(resource: &TemporaryResource) -> Result<(), FsErro
     }
 }
 
-fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsError> {
-    if cfg!(windows) {
-        return Err(FsError::Unsupported);
+/// Creates `name` below `parent`, failing when it exists. On Unix only the
+/// current user can use it.
+#[cfg(not(windows))]
+fn create_temporary_object(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    is_directory: bool,
+) -> io::Result<TemporaryObject> {
+    if is_directory {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = cap_std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use cap_std::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        parent.create_dir_with(name, &builder)?;
+        return parent
+            .open_dir_nofollow(name)
+            .map(TemporaryObject::Directory);
     }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    parent.open_with(name, &options).map(TemporaryObject::File)
+}
 
+fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsError> {
     let operation = if is_directory {
         "temporary.directory"
     } else {
@@ -2642,6 +2861,11 @@ fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsErro
         operation,
         FilesystemScopeExtent::Directory,
     )?;
+    #[cfg(windows)]
+    let security = {
+        win32::require_access_control(&parent)?;
+        win32::OwnerOnly::for_current_user()?
+    };
     for _ in 0..32 {
         let mut entropy = [0u8; 16];
         getrandom::getrandom(&mut entropy).map_err(|_| FsError::Io)?;
@@ -2656,33 +2880,37 @@ fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsErro
             operation,
             FilesystemScopeExtent::Directory,
         )?;
-        let object = if is_directory {
-            match parent.create_dir(&name) {
-                Ok(()) => {
-                    TemporaryObject::Directory(parent.open_dir_nofollow(&name).map_err(map_io)?)
+        #[cfg(windows)]
+        let (object, identity) =
+            match win32::create_private(&parent, &name, is_directory, &security) {
+                Ok(created) => {
+                    let identity = win32::identity(&created)?;
+                    let object = if is_directory {
+                        TemporaryObject::Directory(Dir::from_std_file(created))
+                    } else {
+                        TemporaryObject::File(cap_std::fs::File::from_std(created))
+                    };
+                    (object, identity)
                 }
+                Err(FsError::AlreadyExists) => continue,
+                Err(error) => return Err(error),
+            };
+        #[cfg(not(windows))]
+        let (object, identity) = {
+            let object = match create_temporary_object(&parent, &name, is_directory) {
+                Ok(object) => object,
                 Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
                 Err(error) => return Err(map_io(error)),
-            }
-        } else {
-            let mut options = OpenOptions::new();
-            options.read(true).write(true).create_new(true);
-            #[cfg(unix)]
-            {
-                use cap_std::fs::OpenOptionsExt;
-                options.custom_flags(libc::O_NOFOLLOW);
-            }
-            match parent.open_with(&name, &options) {
-                Ok(file) => TemporaryObject::File(file),
-                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                Err(error) => return Err(map_io(error)),
-            }
+            };
+            let metadata = match &object {
+                TemporaryObject::File(file) => file.metadata().map_err(map_io)?,
+                TemporaryObject::Directory(directory) => {
+                    directory.dir_metadata().map_err(map_io)?
+                }
+            };
+            let identity = temporary_identity(&metadata)?;
+            (object, identity)
         };
-        let metadata = match &object {
-            TemporaryObject::File(file) => file.metadata().map_err(map_io)?,
-            TemporaryObject::Directory(directory) => directory.dir_metadata().map_err(map_io)?,
-        };
-        let identity = temporary_identity(&metadata)?;
         let path = spelled(&host_path(&parent_scope)?.join(&name))?;
         let mut resources = temporaries()
             .lock()
@@ -2776,7 +3004,39 @@ fn lexical_absolute(path: &HostPath) -> Result<PathBuf, FsError> {
     } else {
         std::env::current_dir().map_err(map_io)?.join(path)
     };
-    Ok(normalize_host_path(&absolute))
+    let normalized = normalize_host_path(&absolute);
+    #[cfg(windows)]
+    check_windows_path(&normalized)?;
+    Ok(normalized)
+}
+
+/// Rejects spellings that Windows would resolve to another object than the one
+/// a permission check sees, including device namespaces.
+#[cfg(windows)]
+fn check_windows_path(path: &HostPath) -> Result<(), FsError> {
+    use std::path::Prefix;
+    if !path.is_absolute() {
+        return Err(FsError::InvalidPath);
+    }
+    for component in path.components() {
+        let plain = match component {
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+                // `//?/` and `//./` parse as a share of a server so named.
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => server
+                    .to_str()
+                    .zip(share.to_str())
+                    .is_some_and(|(server, share)| paths::windows_share_is_plain(server, share)),
+                _ => false,
+            },
+            Component::Normal(name) => name.to_str().is_some_and(paths::windows_component_is_plain),
+            _ => true,
+        };
+        if !plain {
+            return Err(FsError::InvalidPath);
+        }
+    }
+    Ok(())
 }
 
 fn normalize_host_path(path: &HostPath) -> PathBuf {
@@ -2803,8 +3063,26 @@ fn normalize_host_path(path: &HostPath) -> PathBuf {
     }
 }
 
-fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError> {
+/// The absolute spelling of a path that is about to be looked up. Looking up
+/// a network path already contacts its server, so a share that is neither the
+/// current directory's nor covered by an approval needs consent first.
+fn requested_path(path: &str) -> Result<PathBuf, FsError> {
     let requested = lexical_absolute(&host_path(path)?)?;
+    #[cfg(windows)]
+    if let Some(share) = requested.to_str().and_then(paths::windows_network_share) {
+        let on_share = |path: &str| paths::windows_network_share(path).as_ref() == Some(&share);
+        let current = std::env::current_dir()
+            .ok()
+            .is_some_and(|current| current.to_str().is_some_and(on_share));
+        if !current && !crate::permissions::any_filesystem_approval(on_share) {
+            authorize("filesystem.metadata", &path_scope(&requested)?)?;
+        }
+    }
+    Ok(requested)
+}
+
+fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError> {
+    let requested = requested_path(path)?;
     let (canonical, metadata) = match std::fs::canonicalize(&requested) {
         Ok(canonical) => {
             let metadata = std::fs::metadata(&canonical).map_err(map_io)?;
@@ -3026,7 +3304,7 @@ fn authorize_operation(
 /// directory entry itself. This lets directory and link operations reject a
 /// final symlink instead of silently authorizing its target.
 fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
-    let requested = lexical_absolute(&host_path(path)?)?;
+    let requested = requested_path(path)?;
     let name = requested
         .file_name()
         .ok_or(FsError::InvalidPath)?
@@ -3045,7 +3323,7 @@ fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
 }
 
 fn create_directories(path: &str) -> Result<(), FsError> {
-    let requested = lexical_absolute(&host_path(path)?)?;
+    let requested = requested_path(path)?;
     let mut existing = requested.clone();
     let metadata = loop {
         match std::fs::symlink_metadata(&existing) {
@@ -3120,7 +3398,7 @@ fn open_authorized_directory(
     operation: &'static str,
     extent: FilesystemScopeExtent,
 ) -> Result<(String, Dir), FsError> {
-    let requested = lexical_absolute(&host_path(path)?)?;
+    let requested = requested_path(path)?;
     if requested.parent().is_none() {
         let canonical = std::fs::canonicalize(&requested).map_err(map_io)?;
         let scope = path_scope(&canonical)?;
@@ -3190,7 +3468,7 @@ fn resolve_authorized(
             // An absent path has no physical identity yet. Authorize its
             // normalized absolute spelling before returning absence so an
             // unapproved caller cannot use NotFound as an existence oracle.
-            let requested = lexical_absolute(&host_path(path)?)?;
+            let requested = requested_path(path)?;
             let scope = path_scope(&requested)?;
             authorize(capability, &scope)?;
             Err(FsError::NotFound)
@@ -3712,7 +3990,7 @@ fn file_exists(path: &str) -> Result<bool, FsError> {
             resolved
         }
         Err(FsError::NotFound) => {
-            let requested = lexical_absolute(&host_path(path)?)?;
+            let requested = requested_path(path)?;
             let scope = path_scope(&requested)?;
             authorize("filesystem.metadata", &scope)?;
             return Ok(false);
@@ -4337,6 +4615,23 @@ mod tests {
 
     #[cfg(unix)]
     #[test]
+    fn a_temporary_is_created_for_the_current_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = scratch("temporary-mode");
+        let parent = Dir::open_ambient_dir(&directory, ambient_authority()).unwrap();
+        for (name, is_directory, expected) in [("file", false, 0o600), ("folder", true, 0o700)] {
+            create_temporary_object(&parent, name.as_ref(), is_directory).unwrap();
+            let mode = fs::metadata(directory.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, expected, "{name}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
     fn temporary_cleanup_refuses_to_delete_a_replacement_entry() {
         let directory = scratch("temporary-replacement");
         let parent = Dir::open_ambient_dir(&directory, ambient_authority()).unwrap();
@@ -4534,19 +4829,6 @@ mod tests {
         let _ = fs::remove_dir_all(outside);
     }
 
-    #[cfg(windows)]
-    #[test]
-    fn windows_watchers_and_sync_locks_are_typed_unsupported() {
-        assert!(matches!(
-            directory_watch("C:\\", false, 8),
-            Err(FsError::Unsupported)
-        ));
-        assert!(matches!(
-            acquire_file_lock(0, false, true),
-            Err(FsError::Unsupported)
-        ));
-    }
-
     #[test]
     fn directory_walk_rejects_unbounded_limits() {
         let directory = fs::canonicalize(scratch("directory-walk-bounds")).unwrap();
@@ -4721,27 +5003,6 @@ mod tests {
             path_scope(extended).unwrap(),
             r"\\?\C:\zirk\project\data.txt"
         );
-    }
-
-    #[cfg(windows)]
-    #[test]
-    fn windows_no_replace_rename_is_typed_unsupported() {
-        let directory = scratch("windows-no-replace-rename");
-        let source = directory.join("source.txt");
-        fs::write(&source, b"preserve source").unwrap();
-        let parent = Dir::open_ambient_dir(&directory, ambient_authority()).unwrap();
-
-        assert!(matches!(
-            rename_without_replacement(
-                &parent,
-                std::ffi::OsStr::new("source.txt"),
-                &parent,
-                std::ffi::OsStr::new("destination.txt"),
-            ),
-            Err(FsError::Unsupported)
-        ));
-        assert_eq!(fs::read(source).unwrap(), b"preserve source");
-        assert!(!directory.join("destination.txt").exists());
     }
 
     #[cfg(windows)]

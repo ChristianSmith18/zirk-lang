@@ -1,0 +1,11 @@
+// A mutex is a value a map can store. The interpreter has no `Mutex`.
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut values: Map<String, Mutex<Int32 >> = Map();
+    mut counter: Mutex<Int32> = Mutex(1);
+    values.set("a", counter);
+    mut again: Mutex<Int32> = values["a"];
+    stdout.println(values.length.to_string());
+}
+main();

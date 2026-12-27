@@ -662,6 +662,8 @@ pub unsafe extern "C" fn zirk_rt_list_slice(
     elem_align: usize,
     is_ref: bool,
 ) -> *mut c_void {
+    // The source and its layout tables are read after the new list is allocated.
+    let _source = crate::ordered::TemporaryRoots::keeping(list);
     let length = unsafe { zirk_rt_list_length(list) };
     let indices = match zirk_runtime_core::collections::slice_indices(length, start, end, step) {
         Ok(indices) => indices,

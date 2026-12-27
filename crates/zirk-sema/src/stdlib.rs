@@ -180,6 +180,14 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.net",
             module: "local",
         }),
+        "std.net::options" => Some(StandardModule {
+            package: "std.net",
+            module: "options",
+        }),
+        "std.net::cause" => Some(StandardModule {
+            package: "std.net",
+            module: "cause",
+        }),
         "std.net::interfaces" => Some(StandardModule {
             package: "std.net",
             module: "interfaces",
@@ -437,6 +445,14 @@ pub fn compiler_binding_for_environment_member(module: &str, name: &str) -> Opti
 /// while checking their compiler-bundled `std.net` source module, by full
 /// package provenance rather than by short name alone.
 pub fn compiler_binding_for_network_member(module: &str, name: &str) -> Option<&'static str> {
+    // Each name is its own runtime entry point, so that a program links only
+    // the ones it calls.
+    match name {
+        "operation_native" => return Some("std.net.operation"),
+        "dns_native" => return Some("std.net.dns_operation"),
+        "tls_configuration_native" => return Some("std.net.tls_configuration_operation"),
+        _ => {}
+    }
     if module == "interfaces" {
         return match name {
             "snapshot_native" => Some("std.net.interfaces.snapshot"),
@@ -582,6 +598,7 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "server_control_request_shutdown_native" => {
             Some("std.http.server.control_request_shutdown")
         }
+        "server_apply_limits_native" => Some("std.http.server.apply_limits"),
         "server_control_serve_http3_native" => Some("std.http.server.serve_http3"),
         "serve_once_native" => Some("std.http.server.serve_once"),
         "serve_http3_native" => Some("std.http.server.serve_http3"),

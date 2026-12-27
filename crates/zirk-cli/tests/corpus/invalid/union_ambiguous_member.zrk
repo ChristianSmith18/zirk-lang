@@ -1,0 +1,9 @@
+// Neither contract holds the class more closely than the other.
+contract A { a(): String; }
+contract B { b(): String; }
+class Both implements A, B {
+    a(): String { return "Both.a"; }
+    b(): String { return "Both.b"; }
+}
+fn main(): Void { inmut value: A | B = Both(); }
+main();

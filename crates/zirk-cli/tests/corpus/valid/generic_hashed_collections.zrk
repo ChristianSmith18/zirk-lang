@@ -1,0 +1,21 @@
+// Sets and maps built by generic functions.
+import { stdout } from std.io;
+
+fn make<T>(v: T): Set<T> { mut s: Set<T> = Set(); s.add(v); return s; }
+fn table<K, V>(k: K, v: V): Map<K, V> { mut m: Map<K, V> = Map(); m.set(k, v); return m; }
+fn single<T>(v: T): Set<T> { return Set(v, v); }
+fn forwarded<T>(v: T): Set<T> { return make(v); }
+type Key = Int32 | String;
+
+fn main(): Void {
+    stdout.println(make(1).contains(1));
+    stdout.println(make("a").contains("b"));
+    stdout.println(single(2).length);
+    stdout.println(forwarded("x").contains("x"));
+    stdout.println(table("k", 7).contains_key("k"));
+    stdout.println(make((1, "a")).contains((1, "a")));
+    inmut key: Key = "a";
+    stdout.println(make(key).contains("a"));
+}
+
+main();

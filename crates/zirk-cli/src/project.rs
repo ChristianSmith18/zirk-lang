@@ -1334,9 +1334,7 @@ fn parse_network_permission(
                             "UDP broadcast destination `{value}` must be udp://IP:port"
                         ))
                     })?;
-                if address.port() == 0
-                    || !matches!(address.ip(), std::net::IpAddr::V4(ip) if ip.is_broadcast())
-                    || value != format!("udp://{address}")
+                if address.port() == 0 || !address.is_ipv4() || value != format!("udp://{address}")
                 {
                     return Err(ProjectError(format!(
                         "UDP broadcast destination `{value}` is not canonical limited broadcast"

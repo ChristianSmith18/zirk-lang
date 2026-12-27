@@ -1,0 +1,65 @@
+package std.net.cause;
+
+import { NetworkOptionError } from std.net::options;
+
+// The operating system's side of a failed network operation: a stable category
+// such as `connection_refused` and the host's error number. It never holds an
+// address, a name, or a credential.
+share class NetworkCause implements Error {
+    private inmut category_value: String;
+    private inmut code_value: Int32;
+    private inmut attempt_values: List<String>;
+
+    private construct(category: String, code: Int32, attempts: List<String>) {
+        this.category_value = category;
+        this.code_value = code;
+        this.attempt_values = attempts;
+    }
+
+    // The cause of the calling task's last network operation, when that
+    // operation failed in the operating system.
+    static last(): NetworkCause? {
+        mut data: Array<Byte> = Array(0);
+        return match NetworkCause.operation_native(80, 0 as UInt64, "", data) {
+            Ok(lines) => NetworkCause.decode(lines);
+            Error(_) => null;
+        };
+    }
+
+    category(): String { return this.category_value; }
+    os_code(): Int32 { return this.code_value; }
+
+    // The category of each failed attempt, in order, when a connection tried
+    // several addresses.
+    attempts(): List<String> { return this.attempt_values; }
+
+    message(): String { return this.category_value; }
+    code(): String { return "NETWORK_PLATFORM"; }
+    cause(): Error? { return null; }
+
+    private static decode(lines: String): NetworkCause? {
+        if lines == "" { return null; }
+        mut attempts: List<String> = [];
+        mut category: String = "";
+        mut number: Int32 = 0;
+        for line in lines.split("\n") {
+            mut fields = line.split(" ");
+            category = fields[0];
+            attempts.add(category);
+            match Int32.parse(fields[1]) {
+                Ok(value) => { number = value; }
+                Error(_) => { number = 0; }
+            }
+        }
+        return NetworkCause(category, number, attempts);
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, NetworkOptionError> {
+        return Error(NetworkOptionError.InvalidTimeout);
+    }
+}

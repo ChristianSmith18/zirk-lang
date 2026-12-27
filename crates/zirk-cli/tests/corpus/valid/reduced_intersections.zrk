@@ -1,0 +1,89 @@
+// A written intersection lowers as the type the checker reduced it to, whatever
+// the order of its members.
+import { stdout } from std.io;
+
+contract Named { label(): String; }
+contract Aged { age(): Int32; }
+
+class Pet implements Named {
+    public construct() { }
+    public label(): String { return "pet"; }
+}
+
+class Dog extends Pet implements Aged {
+    public construct() { super(); }
+    public age(): Int32 { return 3; }
+    public bark(): String { return "woof"; }
+}
+
+type ClassFirst = Pet & Dog;
+type ClassLast = Dog & Pet;
+type PetNamed = Pet & Named;
+type NamedPet = Named & Pet;
+type Implied = Object & Named & Aged;
+type Base = Named & Pet;
+type Outer = Base & Dog;
+type Both = Named & Aged;
+type WithName<T> = T & Named;
+
+class Box<T> {
+    public value: T;
+    public construct(value: T) { this.value = value; }
+}
+
+fn name(value: Named): String { return value.label(); }
+fn years(value: Aged): String { return value.age().to_string(); }
+
+fn casts(pet: Pet): Void {
+    try {
+        stdout.println((pet as (Pet & Dog)).bark());
+    } catch InvalidCastError(_) {
+        stdout.println("refused");
+    }
+    try {
+        stdout.println((pet as (Dog & Pet)).bark());
+    } catch InvalidCastError(_) {
+        stdout.println("refused");
+    }
+    try {
+        stdout.println((pet as Outer).bark());
+    } catch InvalidCastError(_) {
+        stdout.println("refused");
+    }
+    try {
+        stdout.println((pet as WithName<Dog>).bark());
+    } catch InvalidCastError(_) {
+        stdout.println("refused");
+    }
+    stdout.println((pet is ClassFirst).to_string());
+    stdout.println((pet is ClassLast).to_string());
+    stdout.println((pet is Outer).to_string());
+}
+
+fn contracts(named: Named): Void {
+    stdout.println(name(named as (Pet & Named)));
+    stdout.println(name(named as (Named & Pet)));
+    stdout.println((named is PetNamed).to_string());
+    stdout.println((named is NamedPet).to_string());
+}
+
+fn main(): Void {
+    casts(Dog());
+    casts(Pet());
+    contracts(Dog());
+    contracts(Pet());
+
+    mut first: ClassFirst = Dog();
+    mut last: ClassLast = Dog();
+    mut outer: Outer = Dog();
+    stdout.println(first.bark() + last.bark() + outer.bark());
+
+    mut both: Both = Dog();
+    mut reduced: Implied = Dog();
+    stdout.println(name(both) + years(reduced));
+
+    mut boxed: Box<Pet & Dog> = Box<Pet & Dog>(Dog());
+    stdout.println(boxed.value.bark());
+}
+
+main();

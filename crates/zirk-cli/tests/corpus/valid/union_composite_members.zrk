@@ -1,0 +1,28 @@
+// Unions of tuples and generic enums, alone and in a list.
+import { stdout } from std.io;
+
+type Pair = Tuple<Int32, String>;
+class Box<T> { public inmut held: T; public construct(held: T) { this.held = held; } }
+enum Shape<T> { Empty, Full(value: T) }
+
+fn show(v: Pair | Boolean): Void { stdout.println(v); }
+fn shape(v: Shape<Int32> | String): Void { stdout.println(v); }
+
+fn main(): Void {
+    mut v: Pair | Boolean = true;
+    show(v);
+    v = (1, "a");
+    show(v);
+    stdout.println(v == (1, "a"));
+    stdout.println(v == true);
+    mut many: List<Pair | Boolean> = List(v, false);
+    stdout.println(many.contains((1, "a")));
+    stdout.println(many.contains((2, "a")));
+    stdout.println(many);
+    shape(Shape.Full(2));
+    shape("none");
+    mut s: Shape<Int32> | String = Shape.Full(3);
+    stdout.println(s == Shape.Full(3));
+}
+
+main();

@@ -65,6 +65,7 @@ mod http3_transport;
 pub mod http_api;
 #[cfg(test)]
 mod http_identity_tests;
+mod http_limits;
 pub mod http_runtime;
 mod http_serve;
 mod http_value_api;
@@ -88,19 +89,25 @@ mod memory;
 mod terminal;
 // Bounded native-work pool foundation; it accepts Rust-owned jobs only and is
 // not yet the launcher for managed Zirk `Thread.run` closures.
+mod dns;
 #[allow(dead_code)]
 mod managed_blocking;
 #[cfg(test)]
 mod native_result_tests;
 mod native_slice;
 pub mod network_api;
+mod network_cause;
 #[allow(dead_code)] // Runtime spike; public transport bindings are delivered in later tasks.
 mod network_future;
 pub(crate) mod network_interfaces;
+mod network_options;
+mod network_race;
 pub mod network_transport;
+mod network_values;
 mod object;
 mod ordered;
 pub mod permissions;
+mod tls_configuration;
 // The `parallel` CPU-region worker pool (`ADR-019`, `parallel-cpu-regions`).
 // Staged at pool size 1 until the stop-the-world safepoint collector lands;
 // the C-ABI surface (`zirk_rt_pool_submit` / `_join` / `zirk_rt_safepoint_poll`)
@@ -960,6 +967,35 @@ pub unsafe extern "C" fn zirk_rt_cancel_with_cleanup_failure(job: u64) {
 #[unsafe(no_mangle)]
 pub unsafe extern "C-unwind" fn zirk_rt_sleep_checked(delay_nanos: i64) -> u32 {
     match executor::try_sleep(delay_nanos) {
+        Ok(()) => 0,
+        Err(crate::timer::TimerError::CapacityExceeded) => 2,
+        Err(crate::timer::TimerError::NegativeDuration) => 3,
+    }
+}
+
+/// The count of timer signals sent so far. A timer resource reads it before it
+/// looks at its closed flag and passes it to [`zirk_rt_timer_park`].
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_timer_epoch() -> i64 {
+    executor::timer_signal_epoch()
+}
+
+/// Wakes the waits of timer resources after one of them closed.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_timer_wake() -> i64 {
+    executor::wake_timer_signals();
+    0
+}
+
+/// [`zirk_rt_sleep_checked`] that a timer signal also ends. Returns at once if a
+/// signal was sent since `epoch`. Same statuses and cancellation behavior.
+///
+/// # Safety
+///
+/// Must be called from inside a running task.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zirk_rt_timer_park(epoch: i64, delay_nanos: i64) -> u32 {
+    match executor::try_park_timer(epoch, delay_nanos) {
         Ok(()) => 0,
         Err(crate::timer::TimerError::CapacityExceeded) => 2,
         Err(crate::timer::TimerError::NegativeDuration) => 3,

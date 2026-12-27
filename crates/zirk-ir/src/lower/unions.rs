@@ -79,51 +79,37 @@ impl FunctionLowering<'_> {
         self.current = join;
     }
 
-    /// The member of `members` that holds a value of type `source`.
-    fn member_holding(&self, members: &[Base], source: Base) -> Option<Base> {
+    /// The member of the union `union_id` that holds a value of type
+    /// `source`: the one the checker chose when it accepted the assignment.
+    /// Code specialized for a type argument was checked over the parameter,
+    /// so its member is the type itself or its nearest base class.
+    pub(super) fn member_holding(
+        &self,
+        union_id: u32,
+        members: &[Base],
+        source: Base,
+    ) -> Option<Base> {
+        if members.contains(&source) {
+            return Some(source);
+        }
         let storage = union_member_storage_base(source, self.checked);
-        let numeric = |base| matches!(base, Base::Int(_) | Base::Float(_) | Base::Decimal);
-        members
-            .iter()
-            .find(|&&member| member == source)
-            .or_else(|| members.iter().find(|&&member| member == storage))
-            .or_else(|| {
-                members.iter().find(|&&member| {
-                    numeric(member)
-                        && numeric(storage)
-                        && Type::of(member).accepts(Type::of(storage))
-                })
-            })
-            // A variant written on its own has the enum's declared type.
-            .or_else(|| {
-                members.iter().find(|&&member| match (member, source) {
-                    (Base::EnumInstance(instance), Base::Enum(item)) => {
-                        self.checked.enum_instances[instance as usize].enum_id == item
-                    }
-                    _ => false,
-                })
-            })
-            // A subclass or an implementation: the checker proved that some
-            // reference member accepts it.
-            .or_else(|| {
-                let mut class = match source {
-                    Base::Class(id) => Some(id),
-                    _ => None,
-                };
-                while let Some(id) = class {
-                    if let Some(member) = members.iter().find(|&&m| m == Base::Class(id)) {
-                        return Some(member);
-                    }
-                    class = self.checked.classes[id as usize].base;
-                }
-                members.iter().find(|&&member| {
-                    matches!(
-                        member,
-                        Base::Contract(_) | Base::ContractInstance(_) | Base::Intersection(_)
-                    )
-                })
-            })
-            .copied()
+        if let Some(&member) = self.checked.union_choices.get(&(union_id, source)) {
+            return Some(member);
+        }
+        if members.contains(&storage) {
+            return Some(storage);
+        }
+        let mut class = match source {
+            Base::Class(id) => Some(id),
+            _ => None,
+        };
+        while let Some(id) = class {
+            if members.contains(&Base::Class(id)) {
+                return Some(Base::Class(id));
+            }
+            class = self.checked.classes[id as usize].base;
+        }
+        None
     }
 
     /// `value` as the alternative of `target` that holds `source`.
@@ -136,7 +122,8 @@ impl FunctionLowering<'_> {
     ) -> Option<Operand> {
         let (union_id, alternatives) = self.union_alternatives(target);
         let members: Vec<_> = alternatives.iter().map(|a| a.member).collect();
-        let member = self.member_holding(&members, source)?;
+        let first = self.checked.enums.len() - self.checked.unions.len();
+        let member = self.member_holding(target - first as u32, &members, source)?;
         let alternative = members.iter().position(|&m| m == member)?;
         let expected = alternatives[alternative].payload;
         let actual = self.type_of_operand(value);

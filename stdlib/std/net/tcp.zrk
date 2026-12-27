@@ -1,5 +1,10 @@
-import { HostPortAddress, SocketAddress } from std.net::address;
-import { TLSError, TLSStream } from std.net::tls;
+// `Stringifiable` exists only when std.io is loaded, which `#override` needs.
+import { Stringifiable } from std.io;
+import { HostPortAddress, Port, ScopedIPv6Address, SocketAddress } from std.net::address;
+import { NetworkCause } from std.net::cause;
+import { DNSResolver } from std.net::dns;
+import { TCPListenerOptions, TCPOptions } from std.net::options;
+import { TLSConfiguration, TLSError, TLSStream } from std.net::tls;
 
 share enum TCPError {
     InvalidAddress,
@@ -25,16 +30,29 @@ share enum TCPReadResult<T> {
 
 // The endpoint is a canonical `tcp://host:port` origin. Its exact scope must
 // be present in the application's approved `network.connect.origins` grant.
-share class TCPResourceError implements Error {
+share class TCPResourceError implements Error, Stringifiable {
     private inmut reason: TCPError;
+    // The platform cause as it was when this error was made.
+    private inmut platform: NetworkCause?;
 
-    construct(reason: TCPError) { this.reason = reason; }
+    construct(reason: TCPError) {
+        this.reason = reason;
+        this.platform = NetworkCause.last();
+    }
+
+    // The captured cause is read through `cause`, not printed.
+    #override to_string(): String { return "TCPResourceError(reason: " + this.reason.to_string() + ")"; }
 
     message(): String { return this.reason.to_string(); }
 
     code(): String { return "TCP_RESOURCE"; }
 
-    cause(): Error? { return null; }
+    cause(): Error? {
+        match this.platform {
+            null => { return null; }
+            found => { return found; }
+        };
+    }
 }
 
 share class TCPStream implements Resource<TCPResourceError> {
@@ -59,6 +77,57 @@ share class TCPStream implements Resource<TCPResourceError> {
         return TCPStream.connect(address.as_tcp_origin());
     }
 
+    // Like `connect`, with timeouts and socket settings.
+    // Resolves the host name through `resolver` and no other way. Its server
+    // needs consent besides the endpoint's own. `connect` of `options` sets
+    // the time limit.
+    static connect_with_resolver(
+        endpoint: String,
+        resolver: DNSResolver,
+        options: TCPOptions? = null,
+    ): Result<TCPStream, TCPError> {
+        inmut settings = resolver.settings();
+        mut encoded: String = "";
+        match options {
+            null => {}
+            found => { encoded = found.encoded(); }
+        };
+        inmut text = settings + "\n" + encoded + "\n" + endpoint;
+        inmut root = resolver.trust_root();
+        return match TCPStream.dns_native(94, 0 as UInt64, text, root) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TCPStream.stream_ok(TCPStream(handle));
+                Error(_) => TCPStream.stream_error(TCPError.Io);
+            };
+            Error(error) => TCPStream.stream_error(error);
+        };
+    }
+
+    static connect_with_options(
+        endpoint: String,
+        options: TCPOptions,
+    ): Result<TCPStream, TCPError> {
+        return TCPStream.open(40, options.encoded() + "\n" + endpoint);
+    }
+
+    // Connects through the interface the address names. The consent resource
+    // is `tcp://[address%interface]:port`.
+    static connect_scoped(
+        address: ScopedIPv6Address,
+        port: Port,
+    ): Result<TCPStream, TCPError> {
+        return TCPStream.open(41,
+            "\ntcp://[" + address.as_string() + "]:" + port.as_string());
+    }
+
+    // Changes the timeouts and socket settings that `options` sets.
+    configure(options: TCPOptions): Result<Void, TCPError> {
+        return match TCPStream.run(42, this.handle, options.encoded()) {
+            Ok(_) => TCPStream.done();
+            Error(error) => TCPStream.failed(error);
+        };
+    }
+
     // Transfers this connected socket into an authenticated TLS stream. The
     // HTTPS origin requires its own exact network grant and must authorize the
     // existing peer address; no second TCP connection is opened.
@@ -77,12 +146,55 @@ share class TCPStream implements Resource<TCPResourceError> {
         );
     }
 
+    // The same upgrade under a `TLSConfiguration`.
+    upgrade_tls_with_configuration(
+        endpoint: String,
+        configuration: TLSConfiguration,
+    ): Result<TLSStream, TLSError> {
+        inmut handle = this.handle;
+        return match configuration.prepare_upgrade(handle) {
+            Ok(_) => this.upgrade_prepared(endpoint);
+            Error(error) => TCPStream.upgrade_refused(error);
+        };
+    }
+
+    private upgrade_prepared(endpoint: String): Result<TLSStream, TLSError> {
+        mut roots: Array<Array<Byte>> = Array(0);
+        mut protocols: Array<String> = Array(0);
+        return this.upgrade_tls(endpoint, roots, false, protocols);
+    }
+
+    private static upgrade_refused(error: TLSError): Result<TLSStream, TLSError> {
+        return Error(error);
+    }
+
+    private static dns_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TCPError> {
+        return Error(TCPError.Closed);
+    }
+
     read(max_bytes: UInt64): TCPReadResult<Array<Byte>> {
         return TCPStream.read_native(this.handle, max_bytes);
     }
 
     write(bytes: Array<Byte>): Result<UInt64, TCPError> {
         return TCPStream.write_native(this.handle, bytes);
+    }
+
+    // How many bytes the last `write_all` handed to the operating system
+    // before it ran out of time.
+    accepted_bytes(): UInt64 {
+        return match TCPStream.run(43, this.handle, "") {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(accepted) => accepted;
+                Error(_) => 0 as UInt64;
+            };
+            Error(_) => 0 as UInt64;
+        };
     }
 
     write_all(bytes: Array<Byte>): Result<Void, TCPError> {
@@ -107,6 +219,34 @@ share class TCPStream implements Resource<TCPResourceError> {
     is_closed(): Boolean {
         return TCPStream.is_closed_native(this.handle);
     }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TCPError> {
+        return Error(TCPError.Closed);
+    }
+
+    private static run(op: Int32, handle: UInt64, text: String): Result<String, TCPError> {
+        mut data: Array<Byte> = Array(0);
+        return TCPStream.operation_native(op, handle, text, data);
+    }
+
+    private static open(op: Int32, text: String): Result<TCPStream, TCPError> {
+        return match TCPStream.run(op, 0 as UInt64, text) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TCPStream.stream_ok(TCPStream(handle));
+                Error(_) => TCPStream.stream_error(TCPError.Io);
+            };
+            Error(error) => TCPStream.stream_error(error);
+        };
+    }
+
+    private static done(): Result<Void, TCPError> { return Ok(TCPStream.unit()); }
+
+    private static failed(error: TCPError): Result<Void, TCPError> { return Error(error); }
 
     private static connect_native(endpoint: String): Result<UInt64, TCPError> {
         return Error(TCPError.PermissionDenied);
@@ -188,6 +328,31 @@ share class TCPListener implements Resource<TCPResourceError> {
 
     static bind_to(address: SocketAddress): Result<TCPListener, TCPError> {
         return TCPListener.bind(address.as_tcp_origin());
+    }
+
+    // Like `bind`, with a backlog, address reuse, and buffer sizes.
+    static bind_with_options(
+        endpoint: String,
+        options: TCPListenerOptions,
+    ): Result<TCPListener, TCPError> {
+        mut data: Array<Byte> = Array(0);
+        inmut text = options.encoded() + "\n" + endpoint;
+        return match TCPListener.operation_native(44, 0 as UInt64, text, data) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TCPListener.listener_ok(TCPListener(handle));
+                Error(_) => TCPListener.listener_error(TCPError.Io);
+            };
+            Error(error) => TCPListener.listener_error(error);
+        };
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TCPError> {
+        return Error(TCPError.Closed);
     }
 
     accept(): Result<TCPStream, TCPError> {

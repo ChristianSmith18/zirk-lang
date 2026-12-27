@@ -151,8 +151,7 @@ impl Checker<'_> {
                     continue;
                 }
                 if need == Need::Hash {
-                    if self.collection_hash_eq(solved).is_none()
-                        && reported.insert((*span, solved))
+                    if self.collection_hash_eq(solved).is_none() && reported.insert((*span, solved))
                     {
                         let name = self.name(solved);
                         self.error(

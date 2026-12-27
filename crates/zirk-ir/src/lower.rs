@@ -2514,6 +2514,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             return_type: IrType::Int(IntWidth::I64),
         },
         ExternFn {
+            name: "zirk_rt_timer_epoch".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_wake".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_park".to_string(),
+            params: vec![IrType::Int(IntWidth::I64), nanos],
+            return_type: IrType::Int(IntWidth::U32),
+        },
+        ExternFn {
             name: "zirk_rt_local_offset_seconds".to_string(),
             params: vec![IrType::Int(IntWidth::I64)],
             return_type: IrType::Int(IntWidth::I64),
@@ -5373,7 +5388,7 @@ fn http_method_property_value(variant: &str, property: &str) -> bool {
 /// that suffix is a compiler detail that must never surface in rendered
 /// output (`universal-to-string-and-multiline-strings`).
 fn surface_name(interned: &str) -> &str {
-    interned.split("$local$").next().unwrap_or(interned)
+    ast::declared_name(interned.split("$local$").next().unwrap_or(interned))
 }
 
 /// Converts a frontend type into an IR type.
@@ -5541,7 +5556,7 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
             key.extend_from_slice(&id.to_be_bytes());
             return key;
         }
-        Base::Tuple(_) | Base::Intersection(_) | Base::EnumInstance(_) => {
+        Base::Tuple(_) | Base::Intersection(_) | Base::EnumInstance(_) | Base::Contract(_) => {
             let mut key = vec![60];
             key.extend_from_slice(
                 describe(Type::of(member), &TypeNamesResolver(checked)).as_bytes(),
@@ -6240,6 +6255,30 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
     }
 }
 
+/// The first member of a written union or intersection, on its own. It is
+/// held by the reference itself, except an object shape, which only the
+/// reference's type expression keeps.
+fn first_written_member(reference: &ast::TypeRef) -> ast::TypeRef {
+    let mut first = reference.clone();
+    // `&` binds closer than `|`, so a union's first member keeps its `&`.
+    if first.union_with.is_empty() {
+        first.intersection_with.clear();
+    } else {
+        first.union_with.clear();
+    }
+    let mut expression = reference.expression.as_deref();
+    while let Some(
+        ast::TypeExpr::Union { members, .. } | ast::TypeExpr::Intersection { members, .. },
+    ) = expression
+    {
+        expression = members.first();
+    }
+    first.expression = expression
+        .filter(|expression| matches!(expression, ast::TypeExpr::Object { .. }))
+        .map(|expression| Box::new(expression.clone()));
+    first
+}
+
 impl<'a> FunctionLowering<'a> {
     /// Returns a direct `Concurrent.of` call and its optional timeout duration
     /// from a checked terminal. Lowering reads the original AST so duration
@@ -6700,6 +6739,42 @@ impl<'a> FunctionLowering<'a> {
         ty
     }
 
+    /// The type the checker decided for a written `A & B`, looked up by its
+    /// members after generic substitution. An intersection that still names a
+    /// type parameter is not compilable, so it never gets here.
+    fn resolve_written_intersection(&self, reference: &ast::TypeRef) -> Type {
+        let first = first_written_member(reference);
+        let members: Vec<Base> = std::iter::once(&first)
+            .chain(reference.intersection_with.iter())
+            .map(|member| self.resolve_written_type(member).base)
+            .collect();
+        let intersections = &self.checked.intersections;
+        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let same = |left: &[Base], right: &[Base]| {
+            left.len() == right.len() && left.iter().all(|base| right.contains(base))
+        };
+        let decided = self
+            .checked
+            .intersection_reductions
+            .iter()
+            .find(|(members, _)| same(members, &written))
+            .and_then(|(_, reduced)| match reduced.as_slice() {
+                [single] => Some(*single),
+                reduced => intersections
+                    .iter()
+                    .position(|candidate| {
+                        same(
+                            &zirk_sema::flatten_intersection(intersections, candidate),
+                            reduced,
+                        )
+                    })
+                    .map(|id| Base::Intersection(id as u32)),
+            });
+        Type::of(decided.unwrap_or_else(|| {
+            panic!("internal compiler error: the checker decided no type for {written:?}")
+        }))
+    }
+
     /// Resolves a written type reference the same way the checker's own
     /// `resolve_type` did, but against lowering's tables — needed because a
     /// generic class's annotation (`Box<Int32>`) names its arguments in the
@@ -6825,13 +6900,15 @@ impl<'a> FunctionLowering<'a> {
             return Type::of(Base::Shape(id as u32));
         }
 
+        if !reference.intersection_with.is_empty() && reference.union_with.is_empty() {
+            return self.resolve_written_intersection(reference);
+        }
+
         // Transparent aliases can target a source union. Resolve every member
         // against the checker's already-normalized table so layout ids stay
         // identical across signatures, fields, collections, and captures.
         if !reference.union_with.is_empty() {
-            let mut first = reference.clone();
-            first.union_with.clear();
-            first.expression = None;
+            let first = first_written_member(reference);
             let members = std::iter::once(first)
                 .chain(reference.union_with.iter().cloned())
                 .map(|member| self.resolve_written_type(&member))
@@ -7226,8 +7303,8 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let target = zirk_sema::substitute_alias_type_ref(&target, &substitutions);
                 let mut resolved = self.resolve_written_type(&target);
-                // The alias may itself stand for a nullable type.
-                resolved.nullable |= reference.nullable;
+                // The target may be nullable on its own, as in `T? | String`.
+                resolved.nullable |= reference.nullable || target.nullable;
                 return resolved;
             }
             if let Some(id) = self.checked.enums.iter().position(|e| e.name == declared) {
@@ -7484,21 +7561,8 @@ impl<'a> FunctionLowering<'a> {
             } else {
                 let members = &self.checked.unions[union_id as usize];
                 let actual_member = actual.without_null().base;
-                let exact_member = members.iter().find(|member| **member == actual_member);
-                // Union normalization may soundly absorb a numeric source
-                // type into a wider alternative (for example Int128 into
-                // Decimal). Materialize that widening before injecting the
-                // payload; matching only identical bases leaves an invalid
-                // scalar in the union's physical slot.
-                let numeric_member = members.iter().find(|member| {
-                    let numeric =
-                        |base| matches!(base, Base::Int(_) | Base::Float(_) | Base::Decimal);
-                    numeric(**member)
-                        && numeric(actual_member)
-                        && Type::of(**member).accepts(actual.without_null())
-                });
-                if let Some(member) = exact_member.or(numeric_member) {
-                    let canonical = union_member_canonical_key(*member, self.checked);
+                if let Some(member) = self.member_holding(union_id, members, actual_member) {
+                    let canonical = union_member_canonical_key(member, self.checked);
                     let layout = &self.module.union_types[union_id as usize];
                     let Some(variant) = layout
                         .canonical_alternatives
@@ -10394,6 +10458,58 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
     }
 
+    /// A range value keeps its step in a signed word, where a written
+    /// `UInt64` step of 2^63 or more would read as a descending one. Such a
+    /// value is refused when it is created; a `for` over the literal keeps no
+    /// value and takes any step.
+    fn reject_wide_range_step(
+        &mut self,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+        element: IrType,
+        span: Span,
+    ) -> (Operand, Operand, Operand) {
+        let start = self.spill(start, element, span);
+        let end = self.spill(end, element, span);
+        let step = self.spill(step, element, span);
+        let value = self.emit(InstKind::Load(step), element, span);
+        let limit = self.const_int_at(1 << 63, element, span);
+        let too_wide = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::GtEq,
+                left: value,
+                right: limit,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let fits = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: too_wide,
+            then_block: fail,
+            else_block: fits,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a range registered the native failures");
+        self.throw_native_failure(
+            native.invalid_step,
+            "a range value's step must be below 2^63",
+            span,
+        );
+        self.terminate(Terminator::Jump(fits));
+        self.current = fits;
+        (
+            self.emit(InstKind::Load(start), element, span),
+            self.emit(InstKind::Load(end), element, span),
+            self.emit(InstKind::Load(step), element, span),
+        )
+    }
+
     /// The range words are `i64`; a `UInt64` bound is stored biased so that
     /// signed comparisons order it.
     fn range_element_to_word(&mut self, value: Operand, element: IrType, span: Span) -> Operand {
@@ -12321,8 +12437,21 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    // A `Duration` argument is its nanoseconds.
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_typed_args(&e.args, &args);
+                    if callee == "zirk_rt_timer_park" {
+                        let status = self.emit(
+                            InstKind::Call {
+                                callee: callee.to_string(),
+                                args,
+                            },
+                            IrType::Int(IntWidth::U32),
+                            span,
+                        );
+                        self.lower_sleep_status(status, span);
+                        return self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+                    }
                     return self.emit(
                         InstKind::Call {
                             callee: callee.to_string(),
@@ -12690,6 +12819,37 @@ impl<'a> FunctionLowering<'a> {
                                 self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::U64));
                             self.emit(
                                 InstKind::NetworkTlsPeerCertificateSha256 { handle, enum_id },
+                                returns,
+                                span,
+                            )
+                        }
+                        binding @ ("std.net.operation"
+                        | "std.net.dns_operation"
+                        | "std.net.tls_configuration_operation") => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("network operations return a typed Result enum")
+                            };
+                            let op =
+                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+                            let handle =
+                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+                            let data = self.lower_expr(&e.args[3].value);
+                            self.emit(
+                                InstKind::NetworkOperation {
+                                    entry: match binding {
+                                        "std.net.dns_operation" => NetworkEntry::Dns,
+                                        "std.net.tls_configuration_operation" => {
+                                            NetworkEntry::TlsConfiguration
+                                        }
+                                        _ => NetworkEntry::General,
+                                    },
+                                    op,
+                                    handle,
+                                    text,
+                                    data,
+                                    enum_id,
+                                },
                                 returns,
                                 span,
                             )
@@ -14850,6 +15010,25 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.server.apply_limits" => {
+                            let mut values = e
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    self.lower_expr_as(&arg.value, IrType::Int(IntWidth::U64))
+                                })
+                                .collect::<Vec<_>>()
+                                .into_iter();
+                            let mut next = || values.next().expect("five server limits");
+                            let inst = InstKind::HttpServerApplyLimits {
+                                header_bytes: next(),
+                                header_count: next(),
+                                body_bytes: next(),
+                                multipart_parts: next(),
+                                handler_timeout_ms: next(),
+                            };
+                            self.emit(inst, returns, span)
+                        }
                         "std.http.server.serve_http3" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("HTTP/3 server dispatch returns a typed Result enum")
@@ -15525,7 +15704,10 @@ impl<'a> FunctionLowering<'a> {
         let element = self.range_loop_element_type(range.span);
         let (start, end, step) = if element == unsigned_words {
             // Normalized as `UInt64`, then stored in the range's own words.
-            let (start, end, step) = self.lower_normalized_range(range, element, span);
+            let (mut start, mut end, mut step) = self.lower_normalized_range(range, element, span);
+            if range.step.is_some() {
+                (start, end, step) = self.reject_wide_range_step(start, end, step, element, span);
+            }
             let start = self.range_element_to_word(start, element, span);
             let end = self.range_element_to_word(end, element, span);
             (start, end, self.emit(InstKind::IntCast(step), i64_ty, span))
@@ -20222,6 +20404,76 @@ impl<'a> FunctionLowering<'a> {
         self.lower_throws_check(result, IrType::Void, span)
     }
 
+    /// Turns a sleep status into its error, then reaches the cancellation
+    /// checkpoint.
+    fn lower_sleep_status(&mut self, status: Operand, span: Span) -> Operand {
+        let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
+        let timer_full = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: timer_full_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let timer_error = self.new_block();
+        let check_duration = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: timer_full,
+            then_block: timer_error,
+            else_block: check_duration,
+        });
+        self.current = timer_error;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("native errors are registered");
+        self.throw_native_failure(
+            native.timer_capacity_error,
+            "executor timer capacity reached",
+            span,
+        );
+
+        self.current = check_duration;
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
+        let invalid_duration = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: invalid_duration_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let duration_error = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: invalid_duration,
+            then_block: duration_error,
+            else_block: cont,
+        });
+        self.current = duration_error;
+        self.throw_native_failure(native.native_error, "duration must not be negative", span);
+        self.current = cont;
+        let result = self.emit(InstKind::Undefined, IrType::Void, span);
+        // Unlike timer registration, sleep suspends and can deliver
+        // cancellation. Route it through the ordinary post-call
+        // checkpoint so lexical finally blocks run before Cancel.
+        self.lower_throws_check(result, IrType::Void, span)
+    }
+
     fn is_timer_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if matches!(&*field.object, ast::Expr::Path(base)
@@ -20296,75 +20548,7 @@ impl<'a> FunctionLowering<'a> {
                     IrType::Int(IntWidth::U32),
                     span,
                 );
-                let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
-                let timer_full = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: timer_full_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let timer_error = self.new_block();
-                let check_duration = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: timer_full,
-                    then_block: timer_error,
-                    else_block: check_duration,
-                });
-                self.current = timer_error;
-                let native = self
-                    .checked
-                    .native_exceptions
-                    .expect("native errors are registered");
-                self.throw_native_failure(
-                    native.timer_capacity_error,
-                    "executor timer capacity reached",
-                    span,
-                );
-
-                self.current = check_duration;
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
-                let invalid_duration = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: invalid_duration_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let duration_error = self.new_block();
-                let cont = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: invalid_duration,
-                    then_block: duration_error,
-                    else_block: cont,
-                });
-                self.current = duration_error;
-                self.throw_native_failure(
-                    native.native_error,
-                    "duration must not be negative",
-                    span,
-                );
-                self.current = cont;
-                let result = self.emit(InstKind::Undefined, IrType::Void, span);
-                // Unlike timer registration, sleep suspends and can deliver
-                // cancellation. Route it through the ordinary post-call
-                // checkpoint so lexical finally blocks run before Cancel.
-                self.lower_throws_check(result, IrType::Void, span)
+                self.lower_sleep_status(status, span)
             }
             "after" | "every" => {
                 let kind = if field.name.name == "after" {
@@ -29826,6 +30010,27 @@ impl<'a> FunctionLowering<'a> {
             ("sum", 0, IrType::Array(_) | IrType::List(_)) => {
                 Some(self.lower_sequence_sum(receiver, receiver_ty, element_ty, span))
             }
+            ("is_empty", 0, IrType::Array(_) | IrType::List(_)) => {
+                let length = self.emit(
+                    if matches!(receiver_ty, IrType::Array(_)) {
+                        InstKind::ArrayLength(receiver)
+                    } else {
+                        InstKind::ListLength(receiver)
+                    },
+                    IrType::Int(IntWidth::U64),
+                    span,
+                );
+                let zero = self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::U64), span);
+                Some(self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: length,
+                        right: zero,
+                    },
+                    IrType::Boolean,
+                    span,
+                ))
+            }
             ("count", 0, IrType::Array(_) | IrType::List(_)) => {
                 let length = self.emit(
                     if matches!(receiver_ty, IrType::Array(_)) {
@@ -29914,41 +30119,41 @@ impl<'a> FunctionLowering<'a> {
             ("remove", 1, IrType::List(_)) => {
                 let receiver_ty = self.value_types[&receiver.0];
                 let element_ty = self.array_list_element_type(receiver_ty);
-                let arg_ty = self.type_of(&call.args[0].value, call.args[0].value.span());
+                // An integer of another type than the elements is a position,
+                // also when a nullable or union element could hold it. The
+                // types are the checked ones, before any specialization, so
+                // the choice matches the result type the checker gave.
+                let is_index = {
+                    let checked_type =
+                        |expr: &ast::Expr| self.checked.expr_types.get(&expr.span()).copied();
+                    let element = match &*call.callee {
+                        ast::Expr::Field(field) => checked_type(&field.object),
+                        _ => None,
+                    }
+                    .and_then(|ty| match ty.base {
+                        Base::List(id) => self.checked.list_types.get(id as usize).copied(),
+                        _ => None,
+                    });
+                    checked_type(&call.args[0].value).is_some_and(|ty| {
+                        matches!(ty.base, Base::Int(_)) && !ty.nullable && Some(ty) != element
+                    })
+                };
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
-                // A union element is compared by its member and content; an
-                // integer is a position unless the elements are integers.
-                if matches!(
-                    element_ty,
-                    IrType::Union(_) | IrType::Nullable(Nullable::Union(_))
-                ) && !matches!(arg_ty, IrType::Int(_))
-                {
+                if is_index {
+                    Some(self.lower_sequence_remove_at(
+                        receiver_slot,
+                        receiver_ty,
+                        element_ty,
+                        &call.args[0].value,
+                        span,
+                    ))
+                } else {
                     let needle = self.lower_expr_as(&call.args[0].value, element_ty);
                     Some(self.lower_sequence_remove_value(
                         receiver_slot,
                         receiver_ty,
                         (element_ty, element_sema),
                         needle,
-                        span,
-                    ))
-                } else if arg_ty == element_ty {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
-                        span,
-                    ))
-                } else if matches!(arg_ty, IrType::Int(_)) {
-                    let index = self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::I64));
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(InstKind::ListRemove { receiver, index }, IrType::Void, span))
-                } else {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
                         span,
                     ))
                 }
@@ -31806,6 +32011,30 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), IrType::Boolean, span)
+    }
+
+    /// `list.remove(index)`: removes the element at `index` and returns it.
+    fn lower_sequence_remove_at(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        element_ty: IrType,
+        index_expr: &ast::Expr,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::I64);
+        let index = self.lower_expr_as(index_expr, index_ty);
+        let index_slot = self.spill(index, index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+        let element = self.sequence_load(receiver, index, element_ty, span);
+        // The slot keeps a reference element rooted while the list lets go of
+        // it, which may move its buffer.
+        let removed = self.spill(element, element_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+        self.emit_effect(InstKind::ListRemove { receiver, index }, span);
+        self.emit(InstKind::Load(removed), element_ty, span)
     }
 
     /// `list.remove(value)`: removes the first element that is `==` to

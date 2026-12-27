@@ -1,0 +1,50 @@
+// Steps of `UInt64` ranges kept as values, and a descending 128-bit loop.
+import { stdout } from std.io;
+
+fn main(): Void {
+    inmut low: UInt64 = 0;
+    inmut high: UInt64 = 18446744073709551615;
+    inmut below: UInt64 = 9223372036854775807;
+    inmut half: UInt64 = 9223372036854775808;
+
+    inmut widest: Range<UInt64> = { low } ..= { high }: { below };
+    stdout.println(widest.to_string());
+    stdout.println(widest.contains(below).to_string() + " " + widest.contains(half).to_string());
+    for x in widest {
+        stdout.println(x.to_string());
+    }
+
+    // The literal keeps no value, so any step is exact.
+    for x in { low } ..= { high }: { half } {
+        stdout.println(x.to_string());
+    }
+    try {
+        inmut refused: Range<UInt64> = { low } ..= { high }: { half };
+        stdout.println(refused.to_string());
+    } catch InvalidStepError(error) {
+        stdout.println("refused");
+    }
+
+    // A `UInt64` step cannot be written negative: a slice makes one.
+    inmut ten: UInt64 = 10;
+    inmut two: UInt64 = 2;
+    inmut down: Range<UInt64> = { ten } ..= { two };
+    inmut every_other: Range<UInt64> = down[0:5:2];
+    stdout.println(every_other.to_string());
+    stdout.println(every_other.contains(6).to_string() + " " + every_other.contains(7).to_string());
+    for x in every_other {
+        stdout.println(x.to_string());
+    }
+
+    inmut top: UInt128 = 170141183460469231731687303715884105727;
+    inmut nearly: UInt128 = 170141183460469231731687303715884105725;
+    for x in { top } ..= { nearly } {
+        stdout.println(x.to_string());
+    }
+    inmut three: UInt128 = 3;
+    inmut none: UInt128 = 0;
+    for x in { three } ..= { none } {
+        stdout.println(x.to_string());
+    }
+}
+main();
