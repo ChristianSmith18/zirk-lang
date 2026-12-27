@@ -128,6 +128,7 @@ mod sync_rwlock;
 mod task;
 mod temporal;
 mod temporal_library;
+mod test_channel;
 #[allow(dead_code)]
 mod timer;
 

@@ -7,7 +7,7 @@ Record target, toolchain, profile, hardware, variance, and input. A benchmark is
 ```zirk
 @bench
 fn parse_manifest(bench: Bench): Void {
-    bench.measure(fn() => parse_manifest(source));
+    bench.measure((): Void => { parse_manifest(source); });
 }
 ```
 
