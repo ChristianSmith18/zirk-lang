@@ -13134,6 +13134,45 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .expect("select HTTP route match list"),
                 )
             }
+            ir::InstKind::HttpServerApplyLimits {
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            } => {
+                let limits = [
+                    header_bytes,
+                    header_count,
+                    body_bytes,
+                    multipart_parts,
+                    handler_timeout_ms,
+                ]
+                .map(|value| self.operand(*value).into());
+                let result = self
+                    .builder
+                    .build_call(
+                        self.runtime.http_server_apply_limits,
+                        &limits,
+                        "http.server.limits",
+                    )
+                    .expect("set HTTP server request limits")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("HTTP server limit call returns i32")
+                    .into_int_value();
+                Some(
+                    self.builder
+                        .build_int_compare(
+                            IntPredicate::NE,
+                            result,
+                            self.context.i32_type().const_zero(),
+                            "http.server.limits.accepted",
+                        )
+                        .expect("compare HTTP server limit result")
+                        .into(),
+                )
+            }
             ir::InstKind::HttpServerServeOnce {
                 stream_handle,
                 secure,

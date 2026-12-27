@@ -127,9 +127,16 @@ fn serve<T: Send + 'static>(
                 let started = Instant::now();
                 let io = HttpServerIo::from(accepted);
                 let outcome = if max_requests == 1 {
-                    serve_http2_offloaded(io, false, header_timeout, TRANSFER, handler)
+                    serve_http2_offloaded(
+                        io,
+                        false,
+                        header_timeout,
+                        TRANSFER,
+                        Default::default(),
+                        handler,
+                    )
                 } else {
-                    serve_http2_many_offloaded(io, false, max_requests, handler)
+                    serve_http2_many_offloaded(io, false, max_requests, Default::default(), handler)
                 };
                 *report.lock().unwrap() = Some((outcome, started.elapsed()));
                 0

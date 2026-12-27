@@ -2594,6 +2594,15 @@ pub enum InstKind {
     HttpServerControlRequestShutdown {
         handle: Operand,
     },
+    /// Sets the request limits of the serving call that follows it on the
+    /// same task.
+    HttpServerApplyLimits {
+        header_bytes: Operand,
+        header_count: Operand,
+        body_bytes: Operand,
+        multipart_parts: Operand,
+        handler_timeout_ms: Operand,
+    },
     /// Parses one request from an accepted TCP stream, invokes a generated
     /// Zirk handler on the owning task stack, and serializes its response.
     HttpServerServeOnce {

@@ -1,0 +1,10 @@
+import { stdout } from std.io;
+
+fn run(handler: Fn(Int32) => Int32, extra: Int32): Int32 { return handler(extra); }
+
+fn serve(base: Int32, extra: Int32): Int32 {
+    return run((value: Int32): Int32 => base + value, extra);
+}
+
+fn main(): Void { stdout.println(serve(2, 4)); }
+main();
