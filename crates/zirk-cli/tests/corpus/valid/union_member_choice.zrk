@@ -20,7 +20,7 @@ fn contracts(value: A | B): Void {
     if value is A { stdout.println("A " + value.a()); }
     else if value is B { stdout.println("B " + value.b()); }
 }
-fn inter(value: (A & B) | Int32): Void {
+fn inter(value:(A & B) | Int32): Void {
     if value is Int32 { stdout.println("number"); } else { stdout.println("both"); }
 }
 fn base(value: Animal | Int32): Void {

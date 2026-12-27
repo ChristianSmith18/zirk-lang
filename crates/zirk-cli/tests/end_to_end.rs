@@ -21955,20 +21955,6 @@ fn main(): Void {{
     client.join().unwrap().unwrap();
 }
 
-#[test]
-fn printing_a_value_that_holds_a_record_is_reported() {
-    let source = corpus("invalid").join("record_text_in_containers.zrk");
-    let output = zirk("check", &source, "record_text_in_containers", &[]);
-    assert_ne!(output.status, 0);
-    assert_eq!(
-        output.stderr.matches("cannot be printed").count(),
-        4,
-        "{}",
-        output.stderr
-    );
-    assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
-}
-
 // The transport operations of the `std.net` chapter that no other test calls,
 // against loopback peers. The program prints only the checks that fail.
 #[cfg(unix)]
@@ -22824,6 +22810,20 @@ fn main(): Void {{
         ),
     );
     assert_eq!(stdout, "client checked\n", "{stderr}");
+}
+
+#[test]
+fn printing_a_value_that_holds_a_record_is_reported() {
+    let source = corpus("invalid").join("record_text_in_containers.zrk");
+    let output = zirk("check", &source, "record_text_in_containers", &[]);
+    assert_ne!(output.status, 0);
+    assert_eq!(
+        output.stderr.matches("cannot be printed").count(),
+        4,
+        "{}",
+        output.stderr
+    );
+    assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
 }
 
 #[test]

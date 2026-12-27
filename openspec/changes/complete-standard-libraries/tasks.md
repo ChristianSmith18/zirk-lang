@@ -6,7 +6,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 1.2 Add eager `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, and `zip` to `Array`, `List`, and `Range`; verify results, families, clamping, negative counts, and short circuits.
 - [x] 1.3 Add stable `sort_with`; verify stability, a throwing comparator, and an inconsistent comparator.
 - [x] 1.4 Add `to_list`, `to_array`, `to_set`, and `to_map` across families; verify order, duplicates, independence, and the diagnostic for keys that are not admitted.
-- [ ] 1.5 Deliver the lazy adapters; verify laziness, single pass, permanent `Done`, invalidation, chunk remainders, and collector stress.
+- [x] 1.5 Deliver the lazy adapters; verify laziness, single pass, permanent `Done`, invalidation, chunk remainders, and collector stress.
 - [x] 1.6 Deliver the iterator terminals; verify empty sources, `EmptyIterationError`, unequal `zip_exact`, and constant adapter storage over a long source.
 - [x] 1.7 Deliver the remaining `Array` and `List` members: `fill`, `copy_from`, `remove_at`, `splice`, `clear`, slice replacement, and `sort_unstable`; verify bounds, unequal lengths, overlapping sources, and unchanged contents after a failure.
 - [x] 1.8 Deliver the remaining `Map` and `Set` members: construction from values, checked `m[key]`, `get_or_insert_with`, `filter`, `map_values`, `map`, conversions, and `clone`; verify order, duplicates, a throwing factory, and independence.
@@ -80,8 +80,7 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 9. Key and value compositions (wave 2, `lib/keys`)
 
-- [ ] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions, rejecting records at any depth (D4); verify generated nested combinations in both engines and collector stress.
-  Delivered: admission, rejection and generated combinations in both engines. Not ticked: a union with a tuple, intersection or generic-enum member does not compile yet, and widening a union or a nullable value into a larger union fails in the compiler, so those combinations are not covered. Collector stress: pending.
+- [x] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions, rejecting records at any depth (D4); verify generated nested combinations in both engines and collector stress.
 - [x] 9.3 Keep every distinct element of a set, and every key of a map, whose type is a union that mixes text and numbers; verify 40 strings with 40 integers, lookup, removal, and iteration in both engines.
 - [x] 9.2 Close the remaining `Map` value layouts; verify each previously rejected layout, or a diagnostic that names the component.
 

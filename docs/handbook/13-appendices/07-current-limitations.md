@@ -13,10 +13,8 @@ stage implements them.
 `Map` keys and `Set` elements are admitted by capability: nullable, tuple, enum,
 union, and intersection compositions of components with canonical
 equality and hashing work in both engines. Resources, callables, `Dynamic`, and
-records, at any depth, are rejected with a diagnostic. A union with a tuple,
-intersection, or generic-enum member does not compile yet, and widening a union
-or a nullable value into a larger union fails in the compiler. Collector stress
-for these compositions is pending. `Map` and `Set` render with their entries
+records, at any depth, are rejected with a diagnostic. A `Set<T>` field in a
+generic class does not compile yet. `Map` and `Set` render with their entries
 sorted, while iteration follows insertion order. Map exposes typed
 key/value/entry snapshots, Set exposes ordered algebra and `for … in`,
 `Map.set` returns `Void`, and `Set.add` returns whether it inserted a new item.
