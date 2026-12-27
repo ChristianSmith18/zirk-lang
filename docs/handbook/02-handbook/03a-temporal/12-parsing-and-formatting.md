@@ -39,7 +39,8 @@ main();
 
 Parsing validates complete input, ranges, leap days, offsets and zone/offset
 consistency. It never repairs invalid values or uses locale heuristics without
-an explicit locale. Localized input accepts the numbering system selected by
+an explicit locale. Where a locale separates fields with a no-break space, a
+plain space is accepted too. Localized input accepts the numbering system selected by
 the BCP 47 tag, including Unicode decimal digits. A two-digit year returns
 `AmbiguousLocalizedInputError`; malformed text returns
 `InvalidLocalizedInputError`; malformed/unsupported locale tags and styles

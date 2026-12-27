@@ -1,0 +1,8 @@
+// `std.terminal` compiles without another import that brings `Stringifiable`.
+import { Style } from std.terminal;
+
+fn main(): Void {
+    inmut ready = Style().bold().apply("ready").plain();
+}
+
+main();

@@ -1,0 +1,170 @@
+// std.io and std.terminal, written from 02-std-io.md and 02a-std-terminal.md.
+// The bare `print` and `println` are in corpus/valid/handbook_io_bare.zrk.
+import { stdin, stdout, stderr, IoError, ReadResult } from std.io;
+import { Color, Cursor, Key, Progress, RawMode, Screen, StandardStream, Style, StyledText, Terminal, TerminalSize, ColorLevel, TerminalError } from std.terminal;
+
+class Label {
+    text: String;
+    construct(text: String) { this.text = text; }
+    #override to_string(): String { return this.text; }
+}
+
+class Silent { }
+
+fn line(value: ReadResult<String>): String {
+    return match value {
+        ReadResult.Value(text) => "[{text}]";
+        ReadResult.End => "end";
+        ReadResult.Error(error) => "error {error}";
+    };
+}
+
+fn outcome(value: Result<Void, IoError>): String {
+    return match value { Ok(_) => "ok"; Error(error) => "error {error}"; };
+}
+
+fn done(value: Result<Void, TerminalError>): String {
+    return match value { Ok(_) => "ok"; Error(error) => error.to_string(); };
+}
+
+fn bytes(value: ReadResult<Array<Byte >>): String {
+    return match value {
+        ReadResult.Value(found) => "{found.length}";
+        ReadResult.End => "end";
+        ReadResult.Error(error) => "error {error}";
+    };
+}
+
+fn exact(value: Result<Array<Byte>, IoError>): String {
+    return match value { Ok(found) => "{found.length}"; Error(error) => "error {error}"; };
+}
+
+fn character(value: ReadResult<Char>): String {
+    return match value {
+        ReadResult.Value(found) => "[{found}]";
+        ReadResult.End => "end";
+        ReadResult.Error(error) => "error {error}";
+    };
+}
+
+fn output(): Void {
+    stdout.println("ready");
+    stdout.println("explicit");
+    stderr.println("warning");
+    stdout.print("count", 2);
+    stdout.println();
+    stdout.print();
+    stderr.print("e", 1);
+    stderr.println();
+    stdout.print("a", "b");
+    stdout.println();
+    stdout.println(Label("labelled"), Silent(), true);
+    stdout.println(outcome(stdout.flush()));
+    stdout.println(outcome(stderr.flush()));
+}
+
+fn input(): Void {
+    stdout.println(stdin.read_line() ?? "none");
+    stdout.println(line(stdin.read_line_result()));
+    stdout.println(stdin.read_line() ?? "none");
+    stdout.println(character(stdin.read_char()));
+    stdout.println(bytes(stdin.read_bytes(3)));
+    stdout.println(exact(stdin.read_exact(4)));
+    stdout.println(bytes(stdin.read_bytes(18446744073709551615)));
+    stdout.println(line(stdin.read_line_result()));
+    stdout.println(line(stdin.read_line_result()));
+}
+
+fn suspending(): Void {
+    stdout.println(stdin.read_line_async() ?? "none");
+    stdout.println(line(stdin.read_line_result_async()));
+    stdout.println(character(stdin.read_char_async()));
+    stdout.println(bytes(stdin.read_bytes_async(2)));
+    stdout.println(exact(stdin.read_exact_async(2)));
+    stdout.println(outcome(stdout.write_async("written ")));
+    stdout.println(outcome(stderr.write_async("err\n")));
+    stdout.print_async("p", 1);
+    stdout.println_async();
+    stdout.println_async("line", 2);
+    stdout.println(outcome(stdout.flush_async()));
+    concurrent {
+        inmut reader: Job<String?> = spawn stdin.read_line_async();
+        stdout.println_async("waiting for input");
+        inmut answer: String? = reader.wait();
+    }
+    stdout.println(answer ?? "no input");
+    stdout.println(stdin.read_line_async() ?? "none");
+    stdout.println(exact(stdin.read_exact_async(1)));
+    stdout.println(line(stdin.read_line_result()));
+}
+
+fn terminal(): Void {
+    stdout.println(Style().bold().fg(Color.Green).apply("ready").render(StandardStream.Stdout));
+    stdout.println(Terminal.is_terminal(StandardStream.Stdin));
+    stdout.println(Terminal.is_terminal(StandardStream.Stdout));
+    stdout.println(Terminal.is_terminal(StandardStream.Stderr));
+    stdout.println(Terminal.color_level(StandardStream.Stdout) == ColorLevel.Plain);
+    inmut size: TerminalSize? = Terminal.size(StandardStream.Stdout);
+    stdout.println(size == null);
+    inmut styled: StyledText = Style().dim().italic().underline().reverse().strikethrough().bg(Color.BrightRed).fg(Color.Indexed(200)).apply(
+        "a\u{1b}[31m\tb\n\rc",
+    );
+    stdout.println(styled.render());
+    stdout.println(styled.plain());
+    stdout.println(styled);
+    stdout.println(styled.to_string() == styled.plain());
+    stdout.println(
+        Style().fg(Color.Rgb(1, 2, 3)).bg(Color.Default).apply("rgb").render(StandardStream.Stderr),
+    );
+    stdout.println(done(Cursor.move_to(0, 0)));
+    stdout.println(done(Cursor.up(1)));
+    stdout.println(done(Cursor.down(1)));
+    stdout.println(done(Cursor.right(1)));
+    stdout.println(done(Cursor.left(1)));
+    stdout.println(done(Cursor.hide()));
+    stdout.println(done(Cursor.show()));
+    stdout.println(done(Cursor.save()));
+    stdout.println(done(Cursor.restore()));
+    stdout.println(done(Screen.clear_line()));
+    stdout.println(done(Screen.clear(StandardStream.Stderr)));
+    stdout.println(done(Screen.enter_alternate()));
+    stdout.println(done(Screen.leave_alternate()));
+    match RawMode.enter() with mode {
+        Ok(mode) => { stdout.println("raw"); }
+        Error(error) => { stdout.println(error.to_string()); }
+    }
+    match Progress.start(total: 3, label: "files") with progress {
+        Ok(progress) => {
+            _ = progress.advance();
+            _ = progress.println("note");
+            _ = progress.set(2);
+            _ = progress.advance(1);
+            stdout.println(done(progress.finish()));
+            _ = progress.advance();
+            _ = progress.finish();
+        }
+        Error(error) => { stdout.println(error.to_string()); }
+    }
+    match Progress.start(label: "unknown", stream: StandardStream.Stdout) {
+        Ok(progress) => {
+            _ = progress.advance(7);
+            _ = progress.finish();
+            _ = progress.close();
+        }
+        Error(error) => { stdout.println(error.to_string()); }
+    };
+    match Progress.start(total: 9) {
+        Ok(progress) => {
+            _ = progress.advance(2);
+            _ = progress.close();
+            stdout.println("closed unfinished");
+        }
+        Error(error) => { stdout.println(error.to_string()); }
+    };
+}
+
+fn main(): Void {
+    output(); input(); suspending(); terminal();
+}
+
+main();

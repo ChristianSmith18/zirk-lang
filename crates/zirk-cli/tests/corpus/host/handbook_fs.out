@@ -1,0 +1,145 @@
+ok
+[one
+two
+
+four]
+error Limit
+[one
+two
+
+four]
+14 bytes
+error NotFound
+ok
+error Decoding
+ok
+ok
+[hi]
+ok
+[hi]
+ok
+ok
+ok
+ok
+13 bytes
+true
+false
+14 true false false false true
+ok
+ok
+error PermissionDenied
+error PermissionDenied
+written
+[1,"two"]
+written
+[1,"two"]
+[[1,"two"]]
+0 bytes
+error EndOfStream
+error EndOfStream
+9
+false
+true
+error Closed
+line [[1,"two"]]
+chunk 8
+chunk 1
+ok
+error InvalidOptions
+error AlreadyExists
+error InvalidOptions
+error InvalidOptions
+error InvalidOptions
+ok
+ok
+ok
+error AlreadyExists
+ok
+error WouldBlock
+error WouldBlock
+ok
+error AlreadyExists
+ok
+ok
+false
+5
+x Directory
+x Directory
+y Directory
+z.txt File
+x Directory
+end
+ok
+ok
+error NotEmpty
+ok
+false
+ok
+6
+error AlreadyExists
+error InvalidPath
+error WrongType
+ok
+ok
+error NotFound
+ok
+true
+false
+a.txt
+ok
+ok
+true
+error PermissionDenied
+closed
+true
+released
+true
+closed
+a.txt
+a.txt
+error NotFound
+true
+error PermissionDenied
+ok
+ok
+1 bytes
+[async
+]
+ok
+ok
+ok
+ok
+true
+ok
+ok
+12
+ok
+ok
+[atomic]
+1 bytes
+1 bytes
+ok
+error InvalidOptions
+ok
+ok
+ok
+ok
+false
+0
+ok
+ok
+ok
+ok
+ok
+ok
+ok
+true
+ok
+closed
+closed
+a.txt
+a.txt
+true
+ok
+another
+event

@@ -1,0 +1,72 @@
+10ns
+10us
+500ms
+5s
+5m
+2h
+1d
+2w
+wait 1.5m
+0s
+694861.001001001s
+30m
+0s
+overflow
+PT1H30M0S
+-PT1H30M0S
+PT0H0M1.5S
+PT1H30M0S
+-P1DT2H0M0S
+P14DT0H0M0S
+PT0H0M5S
+error
+error
+error
+error
+error
+error
+error
+1 2 15 7 8 9 10
+true
+true
+1.5h -1 false false true
+1.5h
+1h 2h 2h
+invalid bounds
+1.5 90 true 0.0625 5400 5400000 5400000000 5400000000000
+0 0 1 90 5400 5400000 5400000000 5400000000000
+-1
+2h 1h 2h -1h
+1:30:0 %
+1h 30m
+1d 2h
+1 hora y 2 minutos
+unsupported locale
+1 час 2 минуты
+PT1H30M0S
+1.5h
+2.5h
+1.5h
+6h
+3h
+3h
+1.5h
+2h
+6
+10m
+-10m
+zero
+zero
+true true false true
+30m
+InvalidDelay
+1970-01-01T00:00:05+00:00 1970-01-01T00:00:06+00:00 0
+Expired
+false
+true
+Closed
+InvalidInterval
+1970-01-01T00:00:03+00:00 1970-01-01T00:00:03.500+00:00 2
+Closed
+timeout
+done

@@ -20,7 +20,8 @@ and `nanosecond`.
 
 Time supports equality and local ordering, `with_*` component replacements,
 explicit parsing, formatting and ISO output. Subtracting two Time values yields
-a signed Duration under their same-day interpretation.
+the Duration from the right one forward to the left one, wrapping at midnight, so
+`Time(1, 0) - Time(23, 0)` is `2h` and the result is never negative.
 
 ## Crossing midnight
 
@@ -58,7 +59,7 @@ A local clock reading without date or zone, validated at construction.
 | `Time.parse(text, format)` | `Result<Time, ParseError>` | Explicit-pattern parsing; hours and minutes are required | implemented |
 | `t.with_hour(h)` / `with_minute` / `with_second` / `with_nanosecond` | `Time` | Component replacement; an invalid result throws `InvalidTimeError` | implemented |
 | `t + duration` / `t - duration` | `TimeShift` | Clock form preserves wrapped time, signed duration, and signed day carry | implemented |
-| `t - other` | `Duration` | Signed same-day difference | implemented |
+| `t - other` | `Duration` | Forward from `other` to `t`, wrapping at midnight | implemented |
 | `t.is_before(other)` / `is_after` / `is_same` | `Boolean` | Local ordering | implemented |
 | `t.is_same_or_before` / `is_same_or_after` / `is_between` | `Boolean` | Inclusive ordering and range | implemented |
 | `t.start_of(unit)` / `t.end_of(unit)` | `Result<Time, ParseError>` | Boundary of `unit` — `"day"`, `"hour"`, `"minute"`, `"second"` | implemented |

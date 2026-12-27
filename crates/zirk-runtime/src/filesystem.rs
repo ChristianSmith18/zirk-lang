@@ -104,6 +104,7 @@ pub const FILE_READ_LINE: i32 = 109;
 pub const FILE_APPEND_BYTES: i32 = 110;
 pub const FILE_APPEND_TEXT: i32 = 111;
 pub const FILE_APPEND_HANDLE: i32 = 112;
+pub const FILE_WRITE_HANDLE: i32 = 130;
 pub const FILE_METADATA_HANDLE: i32 = 113;
 pub const FILE_EXISTS: i32 = 114;
 pub const FILE_WRITE_BYTES_ATOMIC: i32 = 115;
@@ -4492,6 +4493,14 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             authorize("filesystem.write", &open.path)?;
             open.file.write_all(&bytes).map_err(map_io)?;
             Ok(FilesystemOut::value())
+        }
+        FILE_WRITE_HANDLE => {
+            let handle = argument_u64(args, 0)?;
+            let bytes = unsafe { argument_bytes(args, 1)? };
+            Ok(FilesystemOut {
+                scalar: async_write_open_file(handle, &bytes)?,
+                ..FilesystemOut::value()
+            })
         }
         _ => Err(FsError::Unsupported),
     }

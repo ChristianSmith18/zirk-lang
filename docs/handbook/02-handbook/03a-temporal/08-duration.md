@@ -134,6 +134,7 @@ years belong to `Period`.
 
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
+| `Duration.ZERO` | `Duration` | The zero duration | implemented |
 | `Duration(hours:, minutes:, seconds:, …)` | `Duration` | Named-component construction | implemented |
 | `Duration.parse(text)` | `Result<Duration, ParseError>` | Compact or ISO 8601 input | implemented |
 | `d.abs()` | `Duration` | Magnitude | implemented |
@@ -142,7 +143,7 @@ years belong to `Period`.
 | `d.min(other)` / `d.max(other)` / `d.clamp(lo, hi)` | `Duration` | Bounds; `clamp` throws `InvalidArgumentError` when `lo > hi` | implemented |
 | `d.total_weeks()` … `d.total_nanoseconds()` | `Float` | Complete quantity; may be fractional | implemented |
 | `d.whole_weeks()` … `d.whole_nanoseconds()` | integer | Truncated-toward-zero whole units | implemented |
-| `d.round(unit)` / `floor(unit)` / `ceil(unit)` / `truncate(unit)` | `Duration` | Unit rounding | implemented |
+| `d.round(unit)` / `floor(unit)` / `ceil(unit)` / `truncate(unit)` | `Duration` | Rounding to a multiple of `unit`, itself a `Duration` such as `1h` | implemented |
 | `d.format(template)` | `String` | Typed-template presentation | implemented |
 | `d.humanize()` / `d.humanize(max_units)` | `String` | Readable form with English unit abbreviations | implemented |
 | `d.humanize(locale, max_units)` | `String` | Localized unit names and plural forms; an unsupported locale throws `LocaleError` | implemented |
@@ -183,13 +184,15 @@ import { stdout } from std.io;
 
 fn main(): Void {
     inmut timeout = 90s;
-    stdout.println(timeout); // "1m 30s" or an ISO-style rendering
+    stdout.println(timeout); // 1.5m
     stdout.println("wait {timeout}");
 }
 main();
 ```
 
-`format()` accepts a typed template. `humanize()` produces a readable string
+`format(template)` replaces `%w`, `%d`, `%h`, `%m`, `%s`, `%ms`, `%us`, and `%ns`
+with the components of the magnitude and `%%` with a percent sign; a negative
+value gets a leading `-`, and other text is kept. `humanize()` produces a readable string
 with English unit abbreviations. With a locale, it uses that locale's unit
 names, plural rules, and number formatting from the bundled CLDR 49 data, for
 the locales that civil formatting supports:

@@ -333,16 +333,9 @@ pub unsafe extern "C" fn zirk_environment_list_names(out: *mut EnvironmentReadOu
     if out.is_null() {
         return;
     }
-    if !crate::permissions::request_resource("environment.list_names", "all environment names") {
-        unsafe {
-            *out = EnvironmentReadOut {
-                kind: 1,
-                error: error_discriminant(EnvironmentValueError::PermissionDenied),
-                payload: std::ptr::null_mut(),
-            }
-        };
-        return;
-    }
+    // Without consent to see every name, the ones already approved for reading
+    // are still listed; with none, the grant itself refuses.
+    crate::permissions::request_resource("environment.list_names", "all environment names");
     let result = with_effective_grant(list_names);
     let outcome = match result {
         Ok(names) => {
@@ -619,6 +612,44 @@ pub(crate) mod tests {
             false,
         );
         assert_eq!(list_names(&grant), Ok(vec![name]));
+    }
+
+    #[test]
+    fn list_names_ffi_lists_approved_names_without_the_broad_consent() {
+        let _guard = GRANT_TEST_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let (name, _) = std::env::vars_os()
+            .find_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
+            .expect("the test runner supplies a UTF-8 environment entry");
+        let list = || {
+            let mut out = EnvironmentReadOut {
+                kind: -1,
+                error: -1,
+                payload: std::ptr::null_mut(),
+            };
+            unsafe { zirk_environment_list_names(&mut out) };
+            out
+        };
+        install_runtime_permission_scope("environment.read", &name);
+        let outcome = crate::executor::Executor::new().run_with_root(move || {
+            let out = list();
+            assert_eq!(out.kind, 0);
+            assert_eq!(
+                unsafe { crate::list::zirk_rt_list_length(out.payload) },
+                1,
+                "{name}"
+            );
+            crate::permissions::replace_current_scopes_for_test(PermissionScopes::default());
+            let out = list();
+            assert_eq!(out.kind, 1);
+            assert_eq!(
+                out.error,
+                error_discriminant(EnvironmentValueError::PermissionDenied)
+            );
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
