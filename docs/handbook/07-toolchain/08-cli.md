@@ -1,6 +1,6 @@
 # CLI
 
-The implemented CLI includes `init`, `new`, `add`, `remove`, `lint`, `run`, `build`,
+The implemented CLI includes `init`, `new`, `add`, `remove`, `lint`, `doc`, `run`, `build`,
 `check`, `test`, `bench`, `format`, `migrate`,
 `package create|verify`, `publish`, dependency resolution commands, and
 `permissions inspect|diff|approve|revoke|history`.
@@ -86,6 +86,18 @@ not parse gets its syntax errors. Findings are warnings in the same form as
 `// lint: allow(rule, rule)` allows those rules on its line, or on the next one
 when the comment stands alone. A suppression that hides nothing is reported as
 `unused-suppression`.
+
+## Document a project
+
+```bash
+zirk doc [--all] [--out <directory>] [project]
+```
+
+`doc` writes `build/doc/index.html`, one static page with the signature and
+documentation comment (`/** ... */` or `///`) of each shared declaration;
+`--all` includes the rest. Test files are left out. The sources are only
+parsed. The page has no scripts and loads nothing; source text is escaped, and
+`[label](address)` in a comment becomes a link only for `http` and `https`.
 
 ## Run declared framework generators
 

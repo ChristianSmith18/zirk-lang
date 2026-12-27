@@ -91,13 +91,7 @@ fn dispatch(args: &[String]) -> i32 {
         Some("test") => test(&args[1..]),
         Some("bench") => bench(&args[1..]),
 
-        // In the specification and not delivered yet.
-        Some("doc") => fail(
-            codes::NOT_IMPLEMENTED,
-            "`zirk doc` is not implemented yet",
-            "the subcommand exists in the specification but arrives later",
-            None,
-        ),
+        Some("doc") => doc(&args[1..]),
 
         Some(other) => fail(
             codes::INVALID_USAGE,
@@ -731,6 +725,77 @@ fn collect_format_targets(path: &std::path::Path, output: &mut Vec<std::path::Pa
             output.push(child);
         }
     }
+}
+
+fn doc(args: &[String]) -> i32 {
+    let usage = "write `zirk doc [--all] [--out <directory>] [project]`";
+    let mut all = false;
+    let mut out = None;
+    let mut project = None;
+    let mut args_left = args.iter();
+    while let Some(arg) = args_left.next() {
+        match arg.as_str() {
+            "--all" => all = true,
+            "--out" => match args_left.next() {
+                Some(directory) => out = Some(std::path::PathBuf::from(directory)),
+                None => {
+                    return fail(
+                        codes::INVALID_USAGE,
+                        "`--out` needs a directory",
+                        "no directory follows it",
+                        Some(usage),
+                    );
+                }
+            },
+            other if !other.starts_with('-') && project.is_none() => {
+                project = Some(std::path::PathBuf::from(other));
+            }
+            other => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "unexpected argument",
+                    &format!("`zirk doc` does not take `{}`", escape_display(other)),
+                    Some(usage),
+                );
+            }
+        }
+    }
+    let root = project.unwrap_or_else(|| {
+        zirk_cli::project::discover(std::path::Path::new("."))
+            .and_then(|manifest| manifest.parent().map(std::path::Path::to_path_buf))
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| ".".into())
+    });
+    let out = out.unwrap_or_else(|| root.join("build").join("doc"));
+    let failed = |cause: String| {
+        fail(
+            codes::UNREADABLE_FILE,
+            "could not generate the documentation",
+            &escape_display(&cause),
+            None,
+        )
+    };
+    let html = match zirk_cli::doc::render(&zirk_cli::doc::Options { root, all }) {
+        Ok(html) => html,
+        Err(zirk_cli::doc::Failure::Syntax(sink)) => {
+            let color = frontend::resolve_color(color_choice(args).as_deref());
+            eprint!("{}", frontend::render(&sink, false, color));
+            return 1;
+        }
+        Err(zirk_cli::doc::Failure::Message(cause)) => return failed(cause),
+    };
+    let page = out.join("index.html");
+    // Renamed into place, so a link already at that name is not written
+    // through and a page is never left half written.
+    let aside = out.join(format!(".index.html.{}", std::process::id()));
+    let written = std::fs::create_dir_all(&out)
+        .and_then(|()| std::fs::write(&aside, html))
+        .and_then(|()| std::fs::rename(&aside, &page));
+    if let Err(error) = written {
+        return failed(format!("{}: {error}", page.display()));
+    }
+    println!("Wrote {}", escape_display(&page.display().to_string()));
+    0
 }
 
 fn lint(args: &[String]) -> i32 {
@@ -1537,6 +1602,7 @@ fn help() {
     println!("Subcommands:");
     println!("  check <file>       validate the frontend only");
     println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
+    println!("  doc [project]      write the API page to build/doc (--all, --out)");
     println!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
     #[cfg(feature = "backend")]
     println!("  generate [project] [--check]  run locked project generators explicitly");

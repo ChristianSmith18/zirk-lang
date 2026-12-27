@@ -10,6 +10,7 @@ pub mod approvals;
 pub mod codes;
 pub mod component_templates;
 pub mod dependencies;
+pub mod doc;
 pub mod format;
 pub mod framework_openapi;
 pub mod frontend;

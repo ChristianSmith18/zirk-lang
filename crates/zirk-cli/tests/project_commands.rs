@@ -238,3 +238,25 @@ fn lint_reports_findings_in_both_forms_and_chooses_what_fails() {
     assert_eq!(status, 1, "{output}");
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[test]
+fn doc_writes_the_page_of_a_project_inside_its_build_folder() {
+    let parent = directory("doc");
+    let (status, output) = zirk(&parent, &["new", "hello"]);
+    assert_eq!(status, 0, "{output}");
+    let project = parent.join("hello");
+    let (status, output) = zirk(&project, &["doc"]);
+    assert_eq!(status, 0, "{output}");
+    let page = std::fs::read_to_string(project.join("build/doc/index.html")).expect("a page");
+    assert!(page.contains("share fn greeting(): String"), "{page}");
+    assert!(page.contains("<title>hello</title>"), "{page}");
+    assert!(!page.contains("greets"), "tests are not the API:\n{page}");
+    assert_eq!(entries(&project.join("build/doc")), ["index.html"]);
+    let (status, output) = zirk(&project, &["doc", "--out", "site", "."]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(
+        std::fs::read_to_string(project.join("site/index.html")).expect("a page"),
+        page
+    );
+    let _ = std::fs::remove_dir_all(parent);
+}
