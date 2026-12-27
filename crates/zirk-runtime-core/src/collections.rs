@@ -76,21 +76,26 @@ pub fn slice_indices(
     if step == 0 {
         return Err("a range's step cannot be zero");
     }
+    // A written bound is never clamped. A backward walk starts and stops at a
+    // position, so the length itself is out of range there.
+    let limit = if step > 0 { length } else { length - 1 };
+    let written = |bound: i64| bound == MISSING || (bound >= -length && bound <= limit);
+    if !written(start) || !written(end) {
+        return Err("slice bounds out of range");
+    }
     if length == 0 {
         return Ok(Vec::new());
     }
 
-    let forward = |bound: i64| {
-        if bound < 0 {
-            (length + bound).max(0)
-        } else {
-            bound.min(length)
-        }
-    };
+    let from_end = |bound: i64| if bound < 0 { length + bound } else { bound };
     let mut indexes = Vec::new();
     if step > 0 {
-        let mut index = if start == MISSING { 0 } else { forward(start) };
-        let end = if end == MISSING { length } else { forward(end) };
+        let mut index = if start == MISSING { 0 } else { from_end(start) };
+        let end = if end == MISSING {
+            length
+        } else {
+            from_end(end)
+        };
         while index < end {
             indexes.push(index as usize);
             index = index.saturating_add(step);
@@ -99,13 +104,9 @@ pub fn slice_indices(
         let mut index = if start == MISSING {
             length - 1
         } else {
-            (if start < 0 { length + start } else { start }).clamp(-1, length - 1)
+            from_end(start)
         };
-        let end = if end == MISSING {
-            -1
-        } else {
-            (if end < 0 { length + end } else { end }).clamp(-1, length - 1)
-        };
+        let end = if end == MISSING { -1 } else { from_end(end) };
         while index > end {
             indexes.push(index as usize);
             index = index.saturating_add(step);
@@ -150,6 +151,15 @@ mod tests {
         );
         assert_eq!(slice_indices(5, 1, -1, 2).unwrap(), [1, 3]);
         assert!(slice_indices(5, 0, 5, 0).is_err());
+        let missing = i64::MIN;
+        for (start, end, step) in [(0, 6, 1), (6, 6, 1), (-6, 2, 1), (5, 0, -1), (4, -6, -1)] {
+            assert!(slice_indices(5, start, end, step).is_err());
+        }
+        assert!(slice_indices(5, 5, 5, 1).unwrap().is_empty());
+        assert_eq!(slice_indices(5, -5, missing, 2).unwrap(), [0, 2, 4]);
+        assert_eq!(slice_indices(5, 4, -5, -2).unwrap(), [4, 2]);
+        assert!(slice_indices(0, missing, missing, -1).unwrap().is_empty());
+        assert!(slice_indices(0, 0, 1, 1).is_err());
     }
 
     #[test]

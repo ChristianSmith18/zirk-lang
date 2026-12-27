@@ -1,24 +1,17 @@
 # Temporal Reference
 
-This page describes the target temporal API contract. The delivered language
-surface is narrower: `Date`, `Time`, `DateTime`, and `Duration` are available;
-`Instant` has a partial language API, including checked Unix-unit factories,
-`now()`, UTC rendering, ordering, and `Duration` arithmetic. Locale-aware civil
-formatting is available, and `DateTime.format_locale_in_zone` provides a
-named-zone formatting path with explicit daylight-saving resolution policies.
-`TimeZone` supports parsing/canonicalization, database version reporting,
-instant-specific offset/DST/abbreviation queries, and local projection.
-`ZonedDateTime` supports checked zoned parsing, conversion to/from `Instant`,
-instant-preserving zone changes, local projection, and instant comparison.
-`DateTime.in_zone` resolves local values only with explicit overlap/gap
-policies. `Period` provides construction, component access, ISO parsing, and
-formatting; direct `Date`/`DateTime ± Period` arithmetic remains unavailable.
-`TimeShift` is a unified tagged language type with clock and calendar forms;
-calendar shifts apply to `ZonedDateTime` with explicit overlap/gap policies.
-Localized parsing remains pending. See [Current
-Limitations](../13-appendices/07-current-limitations.md) and the [feature
-status catalog](../../init/ZIRK_FEATURE_STATUS.md) for implementation and
-verification details.
+This page summarizes the temporal family. The temporal chapters list each
+member and its behavior.
+
+`Date`, `Time`, `DateTime`, `Instant`, `ZonedDateTime`, `TimeZone`, `Duration`,
+`Period`, and `TimeShift` are available. `Date` and `DateTime` add and subtract
+a `Period` directly. `TimeShift` has clock and calendar forms; calendar shifts
+apply to `ZonedDateTime` with explicit overlap and gap policies. `Date`, `Time`,
+and `DateTime` parse ISO text, a pattern, or a locale style. Clocks and timer
+resources are part of [`std.time`](../04-standard-library/07-std-time.md). The
+browser interpreter denies ambient clocks and does not run timers. See [Current
+Limitations](../13-appendices/07-current-limitations.md) and the [feature status
+catalog](../../init/ZIRK_FEATURE_STATUS.md).
 
 ## Constructors and parsing
 

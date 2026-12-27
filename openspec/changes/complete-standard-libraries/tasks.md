@@ -24,7 +24,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 2.6 Add pattern parsing to `Date`, `Time`, and `DateTime`, and `month_name`, `add`, `add_strict`, `at`, `to_datetime`, and `today(zone)` to `Date`; verify round trips with `format`, trailing input, repeated fields, and a clamped day.
 - [x] 2.7 Add `TimeZone.UTC`, fallible `TimeZone.system()`, `Instant.utc()`, and the `ZonedDateTime` members for current time, component replacement, `Period` arithmetic, and formatting; verify overlaps, gaps, and a host without a valid zone.
 - [x] 2.8 Add typed weekday, unit, overlap, and gap values accepted beside the current strings; verify equal results for both forms.
-- [ ] 2.9 (wave 2) Add timer and ticker resources; verify both policies, missed counts, cancellation, close while waiting, and a manual clock.
+- [x] 2.9 (wave 2) Add timer and ticker resources; verify both policies, missed counts, cancellation, close while waiting, and a manual clock.
 
 ## 3. Paths and files (wave 1, `lib/files`)
 
@@ -44,22 +44,22 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 4.6 Decode stacked content codings in both directions; verify order, depth, total expansion, truncation, and an unknown coding.
 - [x] 4.7 Expose the final URL and structured redirect hops; verify redaction in rendering, JSON, and errors.
 - [x] 4.8 Add a retry policy with backoff and status selection; verify `Retry-After`, bounds, rejected methods, cancellation while waiting, and unchanged defaults.
-- [ ] 4.9 (wave 2) Add server limits for headers, body, parts, and handler time; verify each limit, invalid values, and unchanged defaults in every serving method.
-- [ ] 4.10 (wave 2) Add `response.json<T>()`; verify equal results and errors to `decode_json<T>(response)`.
+- [x] 4.9 (wave 2) Add server limits for headers, body, parts, and handler time; verify each limit, invalid values, and unchanged defaults in every serving method.
+- [x] 4.10 (wave 2) Add `response.json<T>()`; verify equal results and errors to `decode_json<T>(response)`.
 
 ## 5. Networking (wave 2, `lib/net`)
 
-- [ ] 5.1 Add the typed address values and `NetworkPrefix`; verify canonical text, IDNA, port bounds, host bits, and family separation.
-- [ ] 5.2 Add typed DNS records and reverse lookup; verify every record type, absence, alias loops, oversized answers, cancellation, and denial against a local fixture resolver.
-- [ ] 5.3 Add socket options and timeouts; verify each option on loopback, invalid values before any effect, and stream use after a read timeout.
-- [ ] 5.4 Add scoped IPv6 connections; verify consent that names the interface, and rejection of an unapproved scope.
-- [ ] 5.5 Add `DNSResolver` with DNS over TLS and over HTTPS, and accept it in queries, connections, and HTTP clients; verify against local servers a wrong certificate, a lost server, no unencrypted fallback, and both consents.
-- [ ] 5.6 Validate DNSSEC locally with the three policies; verify with signed fixture zones a valid chain, a tampered record, an expired signature, an unsigned zone, denial of existence, and a resolver that falsely claims validation.
-- [ ] 5.7 Add the bounded positive and negative cache; verify expiry, bounds, separation by policy, and a revoked consent on a cached name.
-- [ ] 5.8 Race addresses for host-name connections; verify an unreachable first address, cancellation of losers, and that no unapproved address is contacted.
-- [ ] 5.9 Add `TLSConfiguration` with session resumption; verify resumption, isolation between identities and trust settings, an overridden server name that is still checked, and unchanged results of the existing overloads.
-- [ ] 5.10 Add broadcast, multicast, and the required size of a truncated datagram; verify group membership, scope limits, and separate consent.
-- [ ] 5.11 Add the `Net.*` namespace and the platform cause in network errors; verify equal symbols from both import forms and no sensitive data in causes.
+- [x] 5.1 Add the typed address values and `NetworkPrefix`; verify canonical text, IDNA, port bounds, host bits, and family separation.
+- [x] 5.2 Add typed DNS records and reverse lookup; verify every record type, absence, alias loops, oversized answers, cancellation, and denial against a local fixture resolver.
+- [x] 5.3 Add socket options and timeouts; verify each option on loopback, invalid values before any effect, and stream use after a read timeout.
+- [x] 5.4 Add scoped IPv6 connections; verify consent that names the interface, and rejection of an unapproved scope.
+- [x] 5.5 Add `DNSResolver` with DNS over TLS and over HTTPS, and accept it in queries, connections, and HTTP clients; verify against local servers a wrong certificate, a lost server, no unencrypted fallback, and both consents.
+- [x] 5.6 Validate DNSSEC locally with the three policies; verify with signed fixture zones a valid chain, a tampered record, an expired signature, an unsigned zone, denial of existence, and a resolver that falsely claims validation.
+- [x] 5.7 Add the bounded positive and negative cache; verify expiry, bounds, separation by policy, and a revoked consent on a cached name.
+- [x] 5.8 Race addresses for host-name connections; verify an unreachable first address, cancellation of losers, and that no unapproved address is contacted.
+- [x] 5.9 Add `TLSConfiguration` with session resumption; verify resumption, isolation between identities and trust settings, an overridden server name that is still checked, and unchanged results of the existing overloads.
+- [x] 5.10 Add broadcast, multicast, and the required size of a truncated datagram; verify group membership, scope limits, and separate consent.
+- [x] 5.11 Add the `Net.*` namespace and the platform cause in network errors; verify equal symbols from both import forms and no sensitive data in causes.
 
 ## 6. JSON (wave 2, `lib/json`)
 
@@ -80,20 +80,21 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 9. Key and value compositions (wave 2, `lib/keys`)
 
-- [ ] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions; verify generated nested combinations in both engines and collector stress.
-- [ ] 9.3 Keep every distinct element of a set, and every key of a map, whose type is a union that mixes text and numbers; verify 40 strings with 40 integers, lookup, removal, and iteration in both engines.
-- [ ] 9.2 Close the remaining `Map` value layouts; verify each previously rejected layout, or a diagnostic that names the component.
+- [ ] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions, rejecting records at any depth (D4); verify generated nested combinations in both engines and collector stress.
+  Delivered: admission, rejection and generated combinations in both engines. Not ticked: a union with a tuple, intersection or generic-enum member does not compile yet, and widening a union or a nullable value into a larger union fails in the compiler, so those combinations are not covered. Collector stress: pending.
+- [x] 9.3 Keep every distinct element of a set, and every key of a map, whose type is a union that mixes text and numbers; verify 40 strings with 40 integers, lookup, removal, and iteration in both engines.
+- [x] 9.2 Close the remaining `Map` value layouts; verify each previously rejected layout, or a diagnostic that names the component.
 
 ## 10. Windows (wave 3, `lib/windows`)
 
-- [ ] 10.1 Implement locks, watchers, temporary resources, and no-replace moves on Windows; verify that the runtime and its tests type-check for `x86_64-pc-windows-msvc`.
+- [x] 10.1 Implement locks, watchers, temporary resources, and no-replace moves on Windows; verify that the runtime and its tests type-check for `x86_64-pc-windows-msvc`.
 - [ ] 10.2 Run the filesystem, path, and terminal suites on Windows; verify a passing run, once the owner authorizes one.
 
 ## 11. Consolidation and publication
 
-- [ ] 11.0 Check every reference table of the nine libraries; verify by script that no row is still marked `specified`, `target API`, or `not implemented`.
-- [ ] 11.1 Exercise every library from a program written only against its handbook chapter; verify that each documented operation exists and behaves as described.
-- [ ] 11.2 Reconcile the standard-library specification, handbook, index, feature catalog, limitations, and roadmap with delivered behavior; verify that each changed row names a passing test.
+- [x] 11.0 Check every reference table of the nine libraries; verify by script that no row is still marked `specified`, `target API`, or `not implemented`.
+- [x] 11.1 Exercise every library from a program written only against its handbook chapter; verify that each documented operation exists and behaves as described.
+- [x] 11.2 Reconcile the standard-library specification, handbook, index, feature catalog, limitations, and roadmap with delivered behavior; verify that each changed row names a passing test.
 - [ ] 11.3 Run the full local verification with CI's environment and the filesystem suite in a Linux container; verify that all pass.
 - [ ] 11.4 Commit the documentation, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`, review the `zirk-lang-site` diff, and validate both repositories; verify that both revisions are recorded.
 - [ ] 11.5 Remove the worktrees, branches, and build artifacts of this change; verify with `git worktree list` and `./scripts/artifacts.py status`.

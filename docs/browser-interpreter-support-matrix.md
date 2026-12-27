@@ -58,6 +58,21 @@ cooperative cancellation checks. Filesystem, storage, network, environment,
 process, shell, native libraries, clocks, randomness, DOM access, timers,
 parallel execution, channels and input are excluded.
 
+## Standard libraries
+
+| Library | In the browser |
+| --- | --- |
+| `std.collections` | Runs. A program that fills more than the heap limit stops at the limit. |
+| `std.json` | Parsing, the incremental reader and writer, and `std.json::stream` with a source or sink written in Zirk run. File adapters are not available. |
+| `std.time` | Values and `ManualClock` run. Ambient clocks and timers are rejected. |
+| `std.io` | Output runs, `_async` output included. A reachable read is rejected. |
+| `std.terminal` | Styled text renders plain, capability queries report no terminal, and progress writes its lines. Size, cursor, screen, and raw input are rejected. |
+| `std.path` | Lexical operations run. Filesystem queries are rejected. |
+| `std.fs` | Rejected before execution. |
+| `std.net` | Rejected before execution, address values included. |
+| `std.http` | URL operations run. Buffered requests need the host's Fetch path; native transport, servers, and `CookieJar` are rejected. |
+| `std.environment` | A reachable environment read is rejected. |
+
 ## Limits
 
 | Resource | Default | Hard maximum |

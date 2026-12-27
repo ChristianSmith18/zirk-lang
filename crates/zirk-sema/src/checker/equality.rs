@@ -33,6 +33,19 @@ pub(super) enum Lack {
     Expansion,
 }
 
+/// What generic code needs of a type that mentions its type parameters.
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+pub(super) enum Need {
+    /// `==` compares two values of it.
+    Equality,
+    /// It is a `Set` element or a `Map` key.
+    Hash,
+    /// It is a `Map` value.
+    MapValue,
+    /// Its text is printed.
+    Text,
+}
+
 /// Where a value being compared sits.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Compared {
@@ -52,7 +65,7 @@ impl Checker<'_> {
             return;
         }
         if self.mentions_type_param(ty, &mut HashSet::new()) {
-            self.equality_obligations.push((span, ty));
+            self.obligations.push((span, ty, Need::Equality));
             return;
         }
         if let Some(lack) = self.lacks_equality(ty, Compared::Operand) {
@@ -73,12 +86,38 @@ impl Checker<'_> {
         }
     }
 
-    /// Re-checks the comparisons over type parameters with the type arguments
-    /// of every generic call and construction, following calls that forward
-    /// their own parameters.
-    pub(super) fn check_generic_equality(&mut self) {
-        let mut pending = std::mem::take(&mut self.equality_obligations);
-        let mut seen: HashSet<(Span, Type)> = pending.iter().copied().collect();
+    /// Whether `ty` can be hashed, deciding it where the program uses the
+    /// generic code when `ty` mentions a type parameter.
+    pub(super) fn require_hashable(&mut self, ty: Type, span: Span) -> bool {
+        if self.collection_hash_eq(ty).is_some() {
+            return true;
+        }
+        let generic = self.mentions_type_param(ty, &mut HashSet::new());
+        if generic {
+            self.obligations.push((span, ty, Need::Hash));
+        }
+        generic
+    }
+
+    /// Whether `ty` can be a `Map` value, deciding it where the program uses
+    /// the generic code when `ty` mentions a type parameter.
+    pub(super) fn require_map_value(&mut self, ty: Type, span: Span) -> bool {
+        if self.is_map_storage_value(ty) {
+            return true;
+        }
+        let generic = self.mentions_type_param(ty, &mut HashSet::new());
+        if generic {
+            self.obligations.push((span, ty, Need::MapValue));
+        }
+        generic
+    }
+
+    /// Re-checks what generic code needs of its type parameters with the type
+    /// arguments of every generic call and construction, following calls that
+    /// forward their own parameters.
+    pub(super) fn check_generic_obligations(&mut self) {
+        let mut pending = std::mem::take(&mut self.obligations);
+        let mut seen: HashSet<(Span, Type, Need)> = pending.iter().copied().collect();
         let mut uses: Vec<(Span, HashMap<u32, Type>)> = self
             .generic_call_substitutions
             .iter()
@@ -95,21 +134,63 @@ impl Checker<'_> {
         uses.sort_by_key(|(span, _)| (span.file.0, span.start, span.end));
 
         let mut reported = HashSet::new();
-        while let Some((origin, ty)) = pending.pop() {
+        while let Some((origin, ty, need)) = pending.pop() {
             for (span, substitution) in &uses {
                 let solved = self.substitute(ty, substitution);
                 if solved == ty {
                     continue;
                 }
                 if self.mentions_type_param(solved, &mut HashSet::new()) {
-                    if seen.insert((*span, solved)) {
+                    if seen.insert((*span, solved, need)) {
                         // A generic that calls itself with a larger type
                         // would otherwise add obligations for ever.
                         if self.expands_too_far(solved) || seen.len() > OBLIGATION_LIMIT {
                             self.equality_too_large(*span);
                             return;
                         }
-                        pending.push((*span, solved));
+                        pending.push((*span, solved, need));
+                    }
+                    continue;
+                }
+                if need == Need::Hash {
+                    if self.collection_hash_eq(solved).is_none() && reported.insert((*span, solved))
+                    {
+                        let name = self.name(solved);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            *span,
+                            format!("`{name}` cannot be hashed"),
+                            format!(
+                                "the generic code used here builds a `Set` or `Map` keyed by `{name}`"
+                            ),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+                if need == Need::Text {
+                    if !self.is_printable(solved) && reported.insert((*span, solved)) {
+                        let name = self.name(solved);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            *span,
+                            format!("`{name}` cannot be printed"),
+                            format!("the generic code used here prints a `{name}`"),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+                if need == Need::MapValue {
+                    if !self.is_map_storage_value(solved) && reported.insert((*span, solved)) {
+                        let name = self.name(solved);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            *span,
+                            format!("`{name}` cannot be a `Map` value"),
+                            format!("the generic code used here stores `{name}` in a `Map`"),
+                            None,
+                        );
                     }
                     continue;
                 }
@@ -279,15 +360,13 @@ impl Checker<'_> {
                 | Base::Atomic(_)
                 | Base::Mutex(_)
                 | Base::PriorityQueue(_) => return Some(Lack::Equality(ty)),
-                Base::Union(id) => {
-                    let literal = self.unions[id as usize]
+                Base::Union(id) => (
+                    self.unions[id as usize]
                         .iter()
-                        .all(|member| matches!(member, Base::Singleton(_)));
-                    if !literal {
-                        return Some(Lack::Equality(ty));
-                    }
-                    continue;
-                }
+                        .map(|&base| Type::of(base))
+                        .collect(),
+                    Compared::Element,
+                ),
                 Base::Array(id) => (vec![self.array_types[id as usize]], Compared::Element),
                 Base::List(id) | Base::Deque(id) | Base::Queue(id) | Base::Stack(id) => {
                     (vec![self.list_types[id as usize]], Compared::Element)

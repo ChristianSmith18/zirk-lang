@@ -2,7 +2,10 @@
 
 use std::ffi::c_void;
 
-use crate::ordered::{CollectionTextField, CompositeKey, OrderedMap, TemporaryRoots, TryKeyClone};
+use crate::ordered::{
+    CollectionTextField, CompositeKey, IncomingRoots, OrderedMap, TemporaryRoots, TryKeyClone,
+    UnionField,
+};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
@@ -18,6 +21,7 @@ struct SetBody {
     structural_version: u64,
 }
 
+#[derive(Clone)]
 struct CollectionUnionRoot {
     offset: usize,
     descriptor: *const usize,
@@ -240,6 +244,42 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_text_fields_and_union_roots(
     set
 }
 
+impl CollectionUnionRoot {
+    fn field(&self) -> UnionField<'_> {
+        UnionField {
+            offset: self.offset,
+            descriptor: self.descriptor,
+            present_offset: self.present_offset,
+            enum_guards: &self.enum_guards,
+        }
+    }
+}
+
+/// A snapshot array whose elements the collector traces as the set's own,
+/// tagged unions included.
+unsafe fn snapshot_array(
+    body: &SetBody,
+    length: usize,
+    element_align: usize,
+    reference_offsets: &[usize],
+) -> *mut c_void {
+    let mut unions = Vec::new();
+    for root in &body.union_roots {
+        root.field().encode(0, &mut unions);
+    }
+    unsafe {
+        crate::array::zirk_rt_array_new_with_union_layout(
+            length,
+            body.element_size,
+            element_align,
+            reference_offsets.as_ptr(),
+            reference_offsets.len(),
+            unions.as_ptr(),
+            unions.len(),
+        )
+    }
+}
+
 unsafe fn collection_union_roots(
     pointer: *const usize,
     word_count: usize,
@@ -398,15 +438,14 @@ pub unsafe extern "C" fn zirk_rt_set_values(
         "Set.values layout differs from the stored element layout"
     );
     let elements = &set_body.elements;
-    let result = unsafe {
-        crate::array::zirk_rt_array_new_with_layout(
-            elements.len(),
-            element_size,
-            element_align,
-            reference_offsets,
-            reference_offset_count,
-        )
+    // Materializing text allocates while only this function holds the array.
+    let _set = TemporaryRoots::keeping(set);
+    let offsets = if reference_offset_count == 0 {
+        &[][..]
+    } else {
+        unsafe { std::slice::from_raw_parts(reference_offsets, reference_offset_count) }
     };
+    let result = unsafe { snapshot_array(set_body, elements.len(), element_align, offsets) };
     let _result = TemporaryRoots::keeping(result);
     match elements {
         SetElements::Words(elements) => {
@@ -432,10 +471,7 @@ pub unsafe extern "C" fn zirk_rt_set_values(
         }
         SetElements::Composite(elements) => {
             for (index, (value, _)) in elements.iter().enumerate() {
-                let (bytes, _roots) = value
-                    .materialize(&set_body.text_fields)
-                    .expect("materialize composite set element");
-                unsafe { crate::array::write_bytes(result, index, element_size, &bytes) };
+                unsafe { value.write_into(&set_body.text_fields, result, index, element_size, 0) };
             }
         }
     }
@@ -481,6 +517,16 @@ pub unsafe extern "C" fn zirk_rt_set_add_typed(
                 let Ok(mut composite) = CompositeKey::from_bytes(&value, &body.text_fields) else {
                     return 2;
                 };
+                // Snapshotting allocates, and the element is not in the set yet.
+                let mut incoming = IncomingRoots::new();
+                unsafe {
+                    incoming.add(
+                        value.as_ptr(),
+                        &body.reference_offsets,
+                        body.union_roots.iter().map(CollectionUnionRoot::field),
+                    )
+                };
+                let _incoming = incoming.enter();
                 let Ok(_roots) = composite.snapshot_handles(&body.text_fields) else {
                     return 2;
                 };
@@ -591,6 +637,15 @@ pub extern "C" fn zirk_rt_set_clear(set: *mut c_void) {
 }
 
 fn new_like(set: *mut c_void) -> *mut c_void {
+    let result = new_like_without_unions(set);
+    if !set.is_null() {
+        let unions = unsafe { &*body(set) }.union_roots.clone();
+        unsafe { &mut *body(result) }.union_roots = unions;
+    }
+    result
+}
+
+fn new_like_without_unions(set: *mut c_void) -> *mut c_void {
     if set.is_null() {
         return zirk_rt_set_new();
     }
@@ -826,51 +881,46 @@ unsafe fn set_elements_snapshot(
         }
         return crate::map::snapshots_array(&elements);
     }
-    let mut snapshot_roots = Vec::new();
-    let (element_size, reference_offsets, mut elements): (usize, Vec<usize>, Vec<Vec<u8>>) =
-        if set.is_null() {
-            (WORD, Vec::new(), Vec::new())
-        } else {
-            let set_body = unsafe { &*body(set) };
-            let elements = match &set_body.elements {
-                SetElements::Words(elements) => {
-                    elements.iter().map(|(value, _)| value.clone()).collect()
-                }
-                SetElements::Text(elements) => elements
-                    .iter()
-                    .map(|_| vec![0; set_body.element_size])
-                    .collect(),
-                SetElements::Composite(elements) => elements
-                    .iter()
-                    .map(|(value, _)| {
-                        let (bytes, roots) = value
-                            .materialize(&set_body.text_fields)
-                            .expect("materialize composite set snapshot element");
-                        snapshot_roots.push(roots);
-                        bytes
-                    })
-                    .collect(),
-            };
-            (
-                set_body.element_size,
-                set_body.reference_offsets.to_vec(),
-                elements,
-            )
+    if set.is_null() {
+        return unsafe {
+            crate::array::zirk_rt_array_new_with_layout(0, WORD, WORD, std::ptr::null(), 0)
         };
-    if sorted {
-        elements.sort_unstable();
     }
+    let _set = TemporaryRoots::keeping(set);
+    let set_body = unsafe { &*body(set) };
+    let size = set_body.element_size;
+    let align = size.max(1).next_power_of_two();
     let array = unsafe {
-        crate::array::zirk_rt_array_new_with_layout(
-            elements.len(),
-            element_size,
-            element_size.max(1).next_power_of_two(),
-            reference_offsets.as_ptr(),
-            reference_offsets.len(),
+        snapshot_array(
+            set_body,
+            set_body.elements.len(),
+            align,
+            &set_body.reference_offsets,
         )
     };
-    for (index, value) in elements.iter().enumerate() {
-        unsafe { crate::array::write_bytes(array, index, element_size, value) };
+    let _array = TemporaryRoots::keeping(array);
+    match &set_body.elements {
+        SetElements::Words(elements) => {
+            let mut values: Vec<&Vec<u8>> = elements.iter().map(|(value, _)| value).collect();
+            if sorted {
+                values.sort_unstable();
+            }
+            for (index, value) in values.into_iter().enumerate() {
+                unsafe { crate::array::write_bytes(array, index, size, value) };
+            }
+        }
+        // Text content is asked for with `string_content`; without it the
+        // elements are left empty.
+        SetElements::Text(_) => {}
+        SetElements::Composite(elements) => {
+            let mut values: Vec<&CompositeKey> = elements.iter().map(|(value, _)| value).collect();
+            if sorted {
+                values.sort_by(|left, right| left.order_bytes().cmp(right.order_bytes()));
+            }
+            for (index, value) in values.into_iter().enumerate() {
+                unsafe { value.write_into(&set_body.text_fields, array, index, size, 0) };
+            }
+        }
     }
     array
 }

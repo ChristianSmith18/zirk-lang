@@ -1,7 +1,74 @@
 package std.net.address;
 
+// Every value here is immutable and built by a fallible parser that performs no
+// DNS lookup and opens no socket.
 share enum AddressError {
     InvalidAddress,
+    InvalidPort,
+    InvalidHostName,
+    InvalidPrefix,
+    HostBitsSet,
+}
+
+share enum IPAddressFamily {
+    IPv4,
+    IPv6,
+}
+
+// The special purpose an address is reserved for, or `Global`.
+share enum AddressClass {
+    Global,
+    Private,
+    Shared,
+    Loopback,
+    LinkLocal,
+    Multicast,
+    Broadcast,
+    Unspecified,
+    Documentation,
+    Benchmarking,
+    Reserved,
+}
+
+// Private bridge to the runtime's address parsers.
+class AddressNative {
+    static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, AddressError> {
+        return Error(AddressError.InvalidAddress);
+    }
+
+    static run(op: Int32, text: String): Result<String, AddressError> {
+        mut data: Array<Byte> = Array(0);
+        return AddressNative.operation_native(op, 0 as UInt64, text, data);
+    }
+
+    // For operations on values that were already validated.
+    static text(op: Int32, text: String): String {
+        return match AddressNative.run(op, text) {
+            Ok(value) => value;
+            Error(_) => "";
+        };
+    }
+
+    static classify(text: String): AddressClass {
+        return match AddressNative.text(10, text) {
+            "0" => AddressClass.Global;
+            "1" => AddressClass.Private;
+            "2" => AddressClass.Shared;
+            "3" => AddressClass.Loopback;
+            "4" => AddressClass.LinkLocal;
+            "5" => AddressClass.Multicast;
+            "6" => AddressClass.Broadcast;
+            "7" => AddressClass.Unspecified;
+            "8" => AddressClass.Documentation;
+            "9" => AddressClass.Benchmarking;
+            _ => AddressClass.Reserved;
+        };
+    }
 }
 
 // Immutable canonical IP literal. Parsing never performs DNS resolution and
@@ -19,6 +86,31 @@ share class IPAddress {
     }
 
     as_string(): String { return this.value; }
+    equals(other: IPAddress): Boolean { return this.value == other.as_string(); }
+
+    is_ipv4(): Boolean { return !this.value.contains(":"); }
+    is_ipv6(): Boolean { return this.value.contains(":"); }
+
+    family(): IPAddressFamily {
+        if this.is_ipv4() { return IPAddressFamily.IPv4; }
+        return IPAddressFamily.IPv6;
+    }
+
+    classification(): AddressClass { return AddressNative.classify(this.value); }
+
+    as_ipv4(): IPv4Address? {
+        return match IPv4Address.parse(this.value) {
+            Ok(address) => address;
+            Error(_) => null;
+        };
+    }
+
+    as_ipv6(): IPv6Address? {
+        return match IPv6Address.parse(this.value) {
+            Ok(address) => address;
+            Error(_) => null;
+        };
+    }
 
     private static parse_native(value: String): Result<String, AddressError> {
         return Error(AddressError.InvalidAddress);
@@ -29,6 +121,195 @@ share class IPAddress {
     }
 
     private static parse_error(error: AddressError): Result<IPAddress, AddressError> {
+        return Error(error);
+    }
+}
+
+share class IPv4Address {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static parse(value: String): Result<IPv4Address, AddressError> {
+        return match AddressNative.run(19, value) {
+            Ok(canonical) => IPv4Address.parse_ok(IPv4Address(canonical));
+            Error(error) => IPv4Address.parse_error(error);
+        };
+    }
+
+    as_string(): String { return this.value; }
+    equals(other: IPv4Address): Boolean { return this.value == other.as_string(); }
+    classification(): AddressClass { return AddressNative.classify(this.value); }
+
+    to_ip(): Result<IPAddress, AddressError> { return IPAddress.parse(this.value); }
+
+    private static parse_ok(value: IPv4Address): Result<IPv4Address, AddressError> {
+        return Ok(value);
+    }
+
+    private static parse_error(error: AddressError): Result<IPv4Address, AddressError> {
+        return Error(error);
+    }
+}
+
+share class IPv6Address {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static parse(value: String): Result<IPv6Address, AddressError> {
+        return match AddressNative.run(20, value) {
+            Ok(canonical) => IPv6Address.parse_ok(IPv6Address(canonical));
+            Error(error) => IPv6Address.parse_error(error);
+        };
+    }
+
+    as_string(): String { return this.value; }
+    equals(other: IPv6Address): Boolean { return this.value == other.as_string(); }
+    classification(): AddressClass { return AddressNative.classify(this.value); }
+
+    to_ip(): Result<IPAddress, AddressError> { return IPAddress.parse(this.value); }
+
+    private static parse_ok(value: IPv6Address): Result<IPv6Address, AddressError> {
+        return Ok(value);
+    }
+
+    private static parse_error(error: AddressError): Result<IPv6Address, AddressError> {
+        return Error(error);
+    }
+}
+
+// A link-local IPv6 address together with the interface it belongs to, written
+// `fe80::1%en0`. Connecting to it needs consent that names the interface.
+share class ScopedIPv6Address {
+    private inmut address_value: String;
+    private inmut interface_value: String;
+
+    private construct(address: String, interface_name: String) {
+        this.address_value = address;
+        this.interface_value = interface_name;
+    }
+
+    static parse(value: String): Result<ScopedIPv6Address, AddressError> {
+        return match AddressNative.run(17, value) {
+            Ok(address) => ScopedIPv6Address.parse_ok(
+                ScopedIPv6Address(address, AddressNative.text(18, value)));
+            Error(error) => ScopedIPv6Address.parse_error(error);
+        };
+    }
+
+    address(): String { return this.address_value; }
+    interface_name(): String { return this.interface_value; }
+    as_string(): String { return this.address_value + "%" + this.interface_value; }
+
+    equals(other: ScopedIPv6Address): Boolean { return this.as_string() == other.as_string(); }
+
+    private static parse_ok(value: ScopedIPv6Address): Result<ScopedIPv6Address, AddressError> {
+        return Ok(value);
+    }
+
+    private static parse_error(error: AddressError): Result<ScopedIPv6Address, AddressError> {
+        return Error(error);
+    }
+}
+
+// A host name in its IDNA2008 ASCII form.
+share class HostName {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static parse(value: String): Result<HostName, AddressError> {
+        return match AddressNative.run(11, value) {
+            Ok(ascii) => HostName.parse_ok(HostName(ascii));
+            Error(error) => HostName.parse_error(error);
+        };
+    }
+
+    as_string(): String { return this.value; }
+    to_unicode(): String { return AddressNative.text(12, this.value); }
+    equals(other: HostName): Boolean { return this.value == other.as_string(); }
+
+    private static parse_ok(value: HostName): Result<HostName, AddressError> {
+        return Ok(value);
+    }
+
+    private static parse_error(error: AddressError): Result<HostName, AddressError> {
+        return Error(error);
+    }
+}
+
+// A transport port, 0 through 65535. Connecting operations reject 0, which
+// only asks a listener for any free port.
+share class Port {
+    private inmut value: UInt16;
+
+    construct(value: UInt16) { this.value = value; }
+
+    static create(number: Int64): Result<Port, AddressError> {
+        if number < 0 || number > 65535 {
+            return Port.create_error(AddressError.InvalidPort);
+        }
+        return Port.create_ok(Port(number as UInt16));
+    }
+
+    static parse(text: String): Result<Port, AddressError> {
+        return match UInt16.parse(text) {
+            Ok(number) => Port.create_ok(Port(number));
+            Error(_) => Port.create_error(AddressError.InvalidPort);
+        };
+    }
+
+    number(): UInt16 { return this.value; }
+    as_string(): String { return this.value.to_string(); }
+    equals(other: Port): Boolean { return this.value == other.number(); }
+
+    private static create_ok(value: Port): Result<Port, AddressError> {
+        return Ok(value);
+    }
+
+    private static create_error(error: AddressError): Result<Port, AddressError> {
+        return Error(error);
+    }
+}
+
+// A network in CIDR notation, such as `10.0.0.0/8`. It never matches an
+// address of the other family.
+share class NetworkPrefix {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static parse(value: String): Result<NetworkPrefix, AddressError> {
+        return match AddressNative.run(13, value) {
+            Ok(canonical) => NetworkPrefix.parse_ok(NetworkPrefix(canonical));
+            Error(error) => NetworkPrefix.parse_error(error);
+        };
+    }
+
+    address(): Result<IPAddress, AddressError> {
+        return IPAddress.parse(AddressNative.text(14, this.value));
+    }
+
+    length(): UInt8 {
+        return match UInt8.parse(AddressNative.text(15, this.value)) {
+            Ok(length) => length;
+            Error(_) => 0 as UInt8;
+        };
+    }
+
+    contains(candidate: IPAddress): Boolean {
+        return AddressNative.text(16, this.value + "\n" + candidate.as_string()) == "true";
+    }
+
+    as_string(): String { return this.value; }
+    equals(other: NetworkPrefix): Boolean { return this.value == other.as_string(); }
+
+    private static parse_ok(value: NetworkPrefix): Result<NetworkPrefix, AddressError> {
+        return Ok(value);
+    }
+
+    private static parse_error(error: AddressError): Result<NetworkPrefix, AddressError> {
         return Error(error);
     }
 }
@@ -46,11 +327,16 @@ share class SocketAddress {
     }
 
     static parse(ip: String, port: UInt16): Result<SocketAddress, AddressError> {
-        if port == 0 { return SocketAddress.parse_error(AddressError.InvalidAddress); }
+        if port == 0 { return SocketAddress.parse_error(AddressError.InvalidPort); }
         return match IPAddress.parse(ip) {
             Ok(address) => SocketAddress.parse_ok(SocketAddress(address, port));
             Error(error) => SocketAddress.parse_error(error);
         };
+    }
+
+    static of(ip: IPAddress, port: Port): Result<SocketAddress, AddressError> {
+        if port.number() == 0 { return SocketAddress.parse_error(AddressError.InvalidPort); }
+        return SocketAddress.parse_ok(SocketAddress(ip, port.number()));
     }
 
     ip(): IPAddress { return this.ip_value; }
@@ -96,11 +382,21 @@ share class HostPortAddress {
     }
 
     static parse(host: String, port: UInt16): Result<HostPortAddress, AddressError> {
-        if port == 0 { return HostPortAddress.parse_error(AddressError.InvalidAddress); }
+        if port == 0 { return HostPortAddress.parse_error(AddressError.InvalidPort); }
         return match HostPortAddress.origin_parse_native(host, port) {
             Ok(origin) => HostPortAddress.parse_ok(HostPortAddress(origin, port));
             Error(error) => HostPortAddress.parse_error(error);
         };
+    }
+
+    // The normalized name or IP literal, without the brackets of the origin.
+    host(): String {
+        inmut length = this.origin_value.length as Int32;
+        inmut tail = this.port_value.to_string().length as Int32 + 1;
+        if this.origin_value.contains("[") {
+            return this.origin_value[7 : length - tail - 1];
+        }
+        return this.origin_value[6 : length - tail];
     }
 
     as_tcp_origin(): String { return this.origin_value; }

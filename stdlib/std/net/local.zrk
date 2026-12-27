@@ -1,5 +1,10 @@
 package std.net.local;
 
+// `Stringifiable` exists only when std.io is loaded, which `#override` needs.
+import { Stringifiable } from std.io;
+import { NetworkCause } from std.net::cause;
+import { LocalOptions } from std.net::options;
+
 share enum LocalError {
     InvalidAddress,
     PermissionDenied,
@@ -28,13 +33,26 @@ share enum LocalStaleEndpointPolicy {
     RemoveStaleSocket,
 }
 
-share class LocalResourceError implements Error {
+share class LocalResourceError implements Error, Stringifiable {
     private inmut reason: LocalError;
+    // The platform cause as it was when this error was made.
+    private inmut platform: NetworkCause?;
 
-    construct(reason: LocalError) { this.reason = reason; }
+    construct(reason: LocalError) {
+        this.reason = reason;
+        this.platform = NetworkCause.last();
+    }
+
+    // The captured cause is read through `cause`, not printed.
+    #override to_string(): String { return "LocalResourceError(reason: " + this.reason.to_string() + ")"; }
     message(): String { return this.reason.to_string(); }
     code(): String { return "LOCAL_RESOURCE"; }
-    cause(): Error? { return null; }
+    cause(): Error? {
+        match this.platform {
+            null => { return null; }
+            found => { return found; }
+        };
+    }
 }
 
 // A bounded local byte stream. Unix endpoints use filesystem sockets;
@@ -48,12 +66,71 @@ share class LocalStream implements Resource<LocalResourceError> {
         return LocalStream.connect_native(endpoint);
     }
 
+    // Like `connect`, with timeouts.
+    static connect_with_options(
+        endpoint: String,
+        options: LocalOptions,
+    ): Result<LocalStream, LocalError> {
+        inmut text = options.encoded() + "\n" + endpoint;
+        return match LocalStream.run(70, 0 as UInt64, text) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => LocalStream.open_ok(LocalStream(handle));
+                Error(_) => LocalStream.open_error(LocalError.Io);
+            };
+            Error(error) => LocalStream.open_error(error);
+        };
+    }
+
+    // Changes the read and write timeouts that `options` sets.
+    configure(options: LocalOptions): Result<Void, LocalError> {
+        return match LocalStream.run(71, this.handle, options.encoded()) {
+            Ok(_) => LocalStream.done();
+            Error(error) => LocalStream.failed(error);
+        };
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, LocalError> {
+        return Error(LocalError.Closed);
+    }
+
+    private static run(op: Int32, handle: UInt64, text: String): Result<String, LocalError> {
+        mut data: Array<Byte> = Array(0);
+        return LocalStream.operation_native(op, handle, text, data);
+    }
+
+    private static open_ok(value: LocalStream): Result<LocalStream, LocalError> {
+        return Ok(value);
+    }
+    private static open_error(error: LocalError): Result<LocalStream, LocalError> {
+        return Error(error);
+    }
+
+    private static done(): Result<Void, LocalError> { return Ok(LocalStream.unit()); }
+    private static failed(error: LocalError): Result<Void, LocalError> { return Error(error); }
+
     read(max_bytes: UInt64): LocalReadResult<Array<Byte>> {
         return LocalStream.read_native(this.handle, max_bytes);
     }
 
     write(bytes: Array<Byte>): Result<UInt64, LocalError> {
         return LocalStream.write_native(this.handle, bytes);
+    }
+
+    // How many bytes the last `write_all` handed to the operating system
+    // before it ran out of time.
+    accepted_bytes(): UInt64 {
+        return match LocalStream.run(72, this.handle, "") {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(accepted) => accepted;
+                Error(_) => 0 as UInt64;
+            };
+            Error(_) => 0 as UInt64;
+        };
     }
 
     write_all(bytes: Array<Byte>): Result<Void, LocalError> {

@@ -216,6 +216,10 @@ share class File implements Resource<FileResourceError> {
         return File.read_bytes_handle_async_native(this.handle, max_bytes);
     }
 
+    write(bytes: Array<Byte>): Result<UInt64, FileError> {
+        return File.write_handle_native(this.handle, bytes);
+    }
+
     write_async(bytes: Array<Byte>): Result<UInt64, FileError> {
         return File.write_handle_async_native(this.handle, bytes);
     }
@@ -489,6 +493,9 @@ share class File implements Resource<FileResourceError> {
         return Error(FileError.Io);
     }
     private static read_bytes_handle_async_native(handle: UInt64, max_bytes: UInt64): Result<Array<Byte>, FileError> {
+        return Error(FileError.Io);
+    }
+    private static write_handle_native(handle: UInt64, bytes: Array<Byte>): Result<UInt64, FileError> {
         return Error(FileError.Io);
     }
     private static write_handle_async_native(handle: UInt64, bytes: Array<Byte>): Result<UInt64, FileError> {

@@ -29,15 +29,19 @@ directly yields `Tuple<K, V>` entries in that order. `keys()`, `values()` and
 Unique key/value associations; insertion-order iteration; `K` requires coherent
 `Hash` + `Equal`.
 
-> The runtime supports typed key and value storage for currently admitted
-> scalar key types (all integer widths, binary floats, Decimal, Boolean, text,
-> Duration, Date, Time, and DateTime), reference keys, and nullable keys with
-> a defined runtime layout, including nullable text. Heterogeneous tuples and
-> payload enums derive key equality from recursively eligible, byte-canonical
-> fields; embedded `String` and `Char` fields are not yet eligible because
-> their equality is content-based. Nullable Decimal, other structural aggregate keys,
-> and union keys remain unsupported. Layout-aware Map values and aggregate
-> snapshots are implemented; eager transformations are still pending.
+> The runtime supports typed key and value storage for all integer widths,
+> binary floats, Decimal, Boolean, text, Duration, Date, Time, DateTime,
+> reference keys, and nullable keys with a defined runtime layout.
+> Heterogeneous tuples, payload enums, unions, and intersections of class and
+> contract references are matched by the values they hold, including text. A
+> composition with a part that has no canonical equality and hashing, such as a
+> callable, is rejected with a diagnostic that names that part. A union
+> with a tuple, intersection, or generic-enum member does not compile yet.
+> Values may also be collections, ranges, callables, temporal values, `Regex`,
+> `Channel`, `Mutex`, and `Weak`. For collections other than `List`, `Set`, and
+> `Map`, and for the other kinds just listed, read an entry with `m[k]` or match
+> the `Result` of `get`: it has no nullable `V?` form yet. Eager transformations
+> are still pending.
 
 ### Properties
 
@@ -51,7 +55,7 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
 | `Map()` | `Map<K,V>` | Empty map construction | implemented |
-| `Map<K,V>(entries)` | `Map<K,V>` | Construction from entries | implemented |
+| `Map((k0, v0), (k1, v1), …)` | `Map<K,V>` | Construction from entries; a later key replaces the value | implemented |
 | `m[key]` | `V` | Checked lookup; absence is a typed error | implemented |
 | `m.get(key)` | `Result<V, LookupError>` (or `V?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `m.set(key, value)` | `Void` | Inserts or replaces; replacement retains insertion position | implemented |
@@ -67,7 +71,7 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | `m.to_array()` | `Array<Tuple(K, V)>` | Materializes all entries | implemented |
 | `m.clear()` | `Void` | Logical emptying | implemented |
 | `m.clone()` | `Map<K,V>` | Independent map per key/value clone contracts | implemented |
-| `m.to_string()` | `String` | Rendering | implemented |
+| `m.to_string()` | `String` | Rendering, with entries sorted by key | implemented |
 
 ### Examples
 

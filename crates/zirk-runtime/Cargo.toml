@@ -18,7 +18,7 @@ zirk-runtime-core.workspace = true
 zirk-diagnostics.workspace = true
 sha2.workspace = true
 libc = "0.2"
-tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "time"] }
+tokio = { version = "1", default-features = false, features = ["io-util", "macros", "net", "rt-multi-thread", "sync", "time"] }
 async-compression = { version = "0.4.51", default-features = false, features = ["tokio", "brotli", "gzip", "zlib"] }
 tokio-rustls.workspace = true
 rustls-native-certs.workspace = true
@@ -32,8 +32,13 @@ mime.workspace = true
 hyper = { version = "1", default-features = false, features = ["client", "server", "http1", "http2"] }
 hyper-util = { version = "0.1", default-features = false, features = ["tokio"] }
 futures-util.workspace = true
+async-trait = "0.1"
+h2 = "0.4"
+hickory-net.workspace = true
+ring.workspace = true
 tokio-tungstenite.workspace = true
 url.workspace = true
+idna.workspace = true
 if-addrs = "=0.15.0"
 quinn = { version = "=0.11.12", default-features = false, features = ["runtime-tokio", "rustls-ring"], optional = true }
 h3 = { version = "=0.0.8", optional = true }
@@ -43,11 +48,13 @@ h3-quinn = { version = "=0.0.10", optional = true }
 http3 = ["dep:quinn", "dep:h3", "dep:h3-quinn"]
 
 [dev-dependencies]
+time = { version = "0.3", default-features = false }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 cap-fs-ext.workspace = true
 cap-std.workspace = true
 getrandom.workspace = true
+socket2 = { version = "0.6", features = ["all"] }
 notify.workspace = true
 
 # Stackful-coroutine stack switching for `task`/`await` (ADR-017). Only pulled
@@ -57,5 +64,9 @@ notify.workspace = true
 [target.'cfg(any(all(target_arch = "x86_64", any(target_os = "linux", target_os = "macos", target_os = "windows")), all(target_arch = "aarch64", any(target_os = "linux", target_os = "macos"))))'.dependencies]
 corosensei = "0.3"
 
+[target.'cfg(unix)'.dependencies]
+resolv-conf.workspace = true
+
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.59", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Environment", "Win32_System_Threading"] }
+ipconfig.workspace = true
+windows-sys = { version = "0.59", features = ["Wdk_Foundation", "Wdk_Storage_FileSystem", "Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Storage_FileSystem", "Win32_System_Console", "Win32_System_Environment", "Win32_System_IO", "Win32_System_Kernel", "Win32_System_SystemServices", "Win32_System_Threading"] }

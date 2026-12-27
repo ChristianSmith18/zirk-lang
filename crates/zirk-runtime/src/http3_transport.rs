@@ -17,6 +17,9 @@ use zirk_runtime_core::http_values::{
 };
 use zirk_runtime_core::network_policy::{EffectiveNetworkGrant, NetworkOrigin};
 
+use crate::http_limits::{ServerLimits, rejection};
+use crate::http_runtime::{RequestCancellationGuard, RequestTaskCancellation};
+
 use crate::network_transport::{NetworkTransportError, client_tls_config_for_http3};
 
 const MAX_QUIC_STREAMS: u32 = 16;
@@ -60,6 +63,7 @@ struct Http3ServerAdmission {
     active_handler_tasks: std::sync::Mutex<HashSet<crate::task::TaskId>>,
     /// Total time for a request body, and for the peer to take a response.
     transfer_timeout: Duration,
+    limits: ServerLimits,
 }
 
 impl Http3ServerAdmission {
@@ -80,6 +84,7 @@ impl Http3ServerAdmission {
             max_queued_response_bytes,
             active_handler_tasks: std::sync::Mutex::new(HashSet::new()),
             transfer_timeout: crate::http_runtime::HTTP_SERVER_TRANSFER_TIMEOUT,
+            limits: ServerLimits::default(),
         })
     }
 
@@ -169,6 +174,7 @@ pub(crate) async fn accept_websocket_request(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
     expected_path: &str,
     policy: zirk_runtime_core::http_websocket::WebSocketAcceptPolicy,
+    limits: ServerLimits,
 ) -> Result<
     Option<(
         tokio::io::DuplexStream,
@@ -203,9 +209,12 @@ pub(crate) async fn accept_websocket_request(
             .extensions()
             .get::<h3::ext::Protocol>()
             .is_none_or(|protocol| *protocol != h3::ext::Protocol::WEBSOCKET)
-        || request.headers().len() > MAX_HTTP_HEADER_COUNT
     {
         reject!(StatusCode::BAD_REQUEST);
+        return Ok(None);
+    }
+    if limits.headers_exceed(request.headers()) {
+        reject!(StatusCode::REQUEST_HEADER_FIELDS_TOO_LARGE);
         return Ok(None);
     }
     if request.uri().path() != expected_path {
@@ -328,6 +337,7 @@ pub(crate) fn accept_websocket_endpoint(
     endpoint: Endpoint,
     expected_path: String,
     policy: zirk_runtime_core::http_websocket::WebSocketAcceptPolicy,
+    limits: ServerLimits,
 ) -> Result<
     (
         tokio::io::DuplexStream,
@@ -368,7 +378,8 @@ pub(crate) fn accept_websocket_endpoint(
                     .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?
                     .ok_or(super::http_runtime::HttpRuntimeError::Cancelled)?;
                 if let Some((stream, selected, bridge)) =
-                    accept_websocket_request(resolver, &expected_path, policy.clone()).await?
+                    accept_websocket_request(resolver, &expected_path, policy.clone(), limits)
+                        .await?
                 {
                     let (session_done_tx, session_done_rx) = tokio::sync::oneshot::channel();
                     if session_tx.send((stream, selected, session_done_rx)).is_err() {
@@ -521,6 +532,37 @@ pub(crate) fn serve_endpoint_with_shutdown(
     shutdown: tokio::sync::watch::Receiver<bool>,
     handler: impl Fn(Request<Vec<u8>>) -> Http3ServerResponse + Clone + Send + 'static,
 ) -> Result<usize, super::http_runtime::HttpRuntimeError> {
+    serve_endpoint_with_limits(
+        endpoint,
+        max_requests,
+        max_connections,
+        max_handshakes,
+        max_handler_tasks,
+        max_streams_per_connection,
+        max_queued_response_bytes,
+        drain_timeout,
+        shutdown,
+        ServerLimits::default(),
+        handler,
+    )
+}
+
+/// [`serve_endpoint_with_shutdown`] with limits on each request and its
+/// handler.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn serve_endpoint_with_limits(
+    endpoint: Endpoint,
+    max_requests: usize,
+    max_connections: usize,
+    max_handshakes: usize,
+    max_handler_tasks: usize,
+    max_streams_per_connection: usize,
+    max_queued_response_bytes: usize,
+    drain_timeout: Duration,
+    shutdown: tokio::sync::watch::Receiver<bool>,
+    limits: ServerLimits,
+    handler: impl Fn(Request<Vec<u8>>) -> Http3ServerResponse + Clone + Send + 'static,
+) -> Result<usize, super::http_runtime::HttpRuntimeError> {
     if max_requests == 0
         || max_connections == 0
         || max_connections > MAX_HTTP3_SERVER_CONNECTIONS
@@ -537,8 +579,11 @@ pub(crate) fn serve_endpoint_with_shutdown(
         endpoint.close(VarInt::from_u32(0), HTTP3_CLOSE_REASON);
         return Err(super::http_runtime::HttpRuntimeError::InvalidRequest);
     }
-    let admission =
+    let mut admission =
         Http3ServerAdmission::new(max_requests, max_handler_tasks, max_queued_response_bytes);
+    Arc::get_mut(&mut admission)
+        .expect("a new admission has one owner")
+        .limits = limits;
     let _handler_cancellation = ServerHandlerCancellation(Arc::clone(&admission));
     let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handshake_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_handshakes));
@@ -735,12 +780,20 @@ fn serve_connection(
     }
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(max_handler_tasks);
     let connection_admission = std::sync::Arc::clone(&admission);
+    let executor = crate::executor::current_executor_id();
     let server = crate::network_future::spawn_on_reactor(async move {
-        serve_connection_inner(connection, max_requests, request_tx, connection_admission).await
+        serve_connection_inner(
+            connection,
+            max_requests,
+            executor,
+            request_tx,
+            connection_admission,
+        )
+        .await
     });
     let handler_failure = std::sync::Arc::new(std::sync::Mutex::new(None));
     let mut active_tasks = std::collections::VecDeque::new();
-    while let Some((request, response_tx)) =
+    while let Some((request, response_tx, cancellation, expired)) =
         crate::network_future::block_on_current(request_rx.recv())
             .map_err(map_network_future_error)?
     {
@@ -753,12 +806,21 @@ fn serve_connection(
         let handler = handler.clone();
         let task_failure = std::sync::Arc::clone(&handler_failure);
         let response_admission = std::sync::Arc::clone(&admission);
+        let task_cancellation = Arc::clone(&cancellation);
         let task = crate::executor::spawn(move || {
+            if task_cancellation.is_cancelled() {
+                return 0;
+            }
             let mut response = match crate::http_runtime::run_callback_with_deadline(
                 || handler(request),
-                crate::http_runtime::DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT,
+                response_admission.limits.handler_timeout,
             ) {
                 Ok(response) => response,
+                // Dropping the sender makes the stream answer 503.
+                Err(super::http_runtime::HttpRuntimeError::Timeout) => {
+                    expired.store(true, std::sync::atomic::Ordering::Release);
+                    return 0;
+                }
                 Err(error) => {
                     if error != super::http_runtime::HttpRuntimeError::Cancelled {
                         task_failure
@@ -804,6 +866,7 @@ fn serve_connection(
             }
             1
         });
+        cancellation.register(executor, task);
         admission.register_handler(task);
         active_tasks.push_back(task);
         crate::executor::yield_now();
@@ -829,6 +892,8 @@ fn serve_connection(
 type Http3ServerRequest = (
     Request<Vec<u8>>,
     tokio::sync::oneshot::Sender<QueuedHttp3ServerResponse>,
+    Arc<RequestTaskCancellation>,
+    Arc<std::sync::atomic::AtomicBool>,
 );
 
 struct QueuedHttp3ServerResponse {
@@ -865,6 +930,7 @@ fn reserve_http3_response_budget(
 async fn serve_connection_inner(
     connection: quinn::Connection,
     max_requests: usize,
+    executor: u64,
     request_tx: tokio::sync::mpsc::Sender<Http3ServerRequest>,
     admission: std::sync::Arc<Http3ServerAdmission>,
 ) -> Result<usize, super::http_runtime::HttpRuntimeError> {
@@ -899,7 +965,7 @@ async fn serve_connection_inner(
                 let request_tx = request_tx.clone();
                 let admission = std::sync::Arc::clone(&admission);
                 streams.spawn(async move {
-                    serve_h3_request_stream(resolver, request_tx, admission).await
+                    serve_h3_request_stream(resolver, executor, request_tx, admission).await
                 });
             }
             completed = streams.join_next(), if !streams.is_empty() => {
@@ -936,6 +1002,7 @@ async fn serve_connection_inner(
 
 async fn serve_h3_request_stream(
     resolver: h3::server::RequestResolver<h3_quinn::Connection, Bytes>,
+    executor: u64,
     request_tx: tokio::sync::mpsc::Sender<Http3ServerRequest>,
     admission: std::sync::Arc<Http3ServerAdmission>,
 ) -> Result<bool, super::http_runtime::HttpRuntimeError> {
@@ -944,8 +1011,16 @@ async fn serve_h3_request_stream(
             .await
             .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
             .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
-    if request.headers().len() > MAX_HTTP_HEADER_COUNT {
-        return Err(super::http_runtime::HttpRuntimeError::InvalidRequest);
+    let limits = admission.limits;
+    if limits.headers_exceed(request.headers()) {
+        answer_h3_stream(
+            &mut stream,
+            rejection(super::http_runtime::HttpRuntimeError::HeadersTooLarge),
+            admission.transfer_timeout,
+        )
+        .await?;
+        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        return Ok(false);
     }
     if admission.is_exhausted() {
         reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
@@ -972,9 +1047,13 @@ async fn serve_h3_request_stream(
         return Ok(false);
     }
 
-    let (parts, ()) = request.into_parts();
+    let (mut parts, ()) = request.into_parts();
     let mut body = Vec::new();
-    tokio::time::timeout(admission.transfer_timeout, async {
+    // As over HTTP/1.1, a body over the limit is read and thrown away up to the
+    // fixed bound, so that the peer can read the 413.
+    let mut received = 0_usize;
+    let deadline = tokio::time::Instant::now() + admission.transfer_timeout;
+    let read = tokio::time::timeout_at(deadline, async {
         loop {
             let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, stream.recv_data())
                 .await
@@ -982,19 +1061,47 @@ async fn serve_h3_request_stream(
                 .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
             let Some(mut chunk) = chunk else { break };
             let size = chunk.remaining();
-            if body
-                .len()
-                .checked_add(size)
-                .is_none_or(|total| total > MAX_HTTP_BUFFERED_BODY_BYTES)
-            {
-                return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
+            received = received.saturating_add(size);
+            let data = chunk.copy_to_bytes(size);
+            if received <= limits.body_bytes {
+                body.extend_from_slice(&data);
+            } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
+                break;
+            } else {
+                body = Vec::new();
             }
-            body.extend_from_slice(&chunk.copy_to_bytes(size));
         }
         Ok::<_, super::http_runtime::HttpRuntimeError>(())
     })
-    .await
-    .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
+    .await;
+    let refused = if received > limits.body_bytes {
+        Some(super::http_runtime::HttpRuntimeError::BodyTooLarge)
+    } else {
+        read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
+        let decoded = tokio::time::timeout_at(
+            deadline,
+            decode_h3_content(&mut parts.headers, &mut body, limits.body_bytes),
+        )
+        .await
+        .unwrap_or(Err(super::http_runtime::HttpRuntimeError::Timeout));
+        match decoded {
+            Err(error) => Some(error),
+            Ok(()) => {
+                let content_type = parts
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .map(|value| value.as_bytes());
+                limits
+                    .parts_exceed(content_type, &body)
+                    .then_some(super::http_runtime::HttpRuntimeError::TooManyParts)
+            }
+        }
+    };
+    if let Some(error) = refused {
+        answer_h3_stream(&mut stream, rejection(error), admission.transfer_timeout).await?;
+        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        return Ok(false);
+    }
 
     if !admission.admit_request() {
         reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
@@ -1004,14 +1111,37 @@ async fn serve_h3_request_stream(
     let mut incoming = Request::from_parts(parts, body);
     *incoming.version_mut() = Version::HTTP_3;
     let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+    let cancellation = Arc::new(RequestTaskCancellation::default());
+    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
     request_tx
-        .send((incoming, response_tx))
+        .send((
+            incoming,
+            response_tx,
+            Arc::clone(&cancellation),
+            Arc::clone(&expired),
+        ))
         .await
         .map_err(|_| super::http_runtime::HttpRuntimeError::Cancelled)?;
-    let queued = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, response_rx)
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Cancelled)?;
+    let mut guard = RequestCancellationGuard::for_request(executor, cancellation);
+    let queued = match tokio::time::timeout(limits.handler_timeout, response_rx).await {
+        Ok(Ok(queued)) => {
+            guard.disarm();
+            Some(queued)
+        }
+        Ok(Err(_)) if !expired.load(std::sync::atomic::Ordering::Acquire) => {
+            return Err(super::http_runtime::HttpRuntimeError::Cancelled);
+        }
+        _ => None,
+    };
+    let Some(queued) = queued else {
+        answer_h3_stream(
+            &mut stream,
+            crate::http_limits::handler_expired(),
+            admission.transfer_timeout,
+        )
+        .await?;
+        return Ok(true);
+    };
     let _response_queue_permit = queued._queue_permit;
     let outgoing = queued.response;
     if outgoing.headers().len() > MAX_HTTP_HEADER_COUNT
@@ -1067,6 +1197,47 @@ async fn serve_h3_request_stream(
     }
     write_h3!(stream.finish(), admission.transfer_timeout)?;
     Ok(true)
+}
+
+/// Decodes a request body as the HTTP/1.1 and HTTP/2 server does, and drops
+/// the fields that described the coded form.
+async fn decode_h3_content(
+    headers: &mut HeaderMap,
+    body: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), super::http_runtime::HttpRuntimeError> {
+    if !headers.contains_key(http::header::CONTENT_ENCODING) {
+        return Ok(());
+    }
+    let mut coded = zirk_runtime_core::http_values::Headers::new();
+    for (name, value) in headers.iter() {
+        coded
+            .append(name.as_str(), value.as_bytes())
+            .map_err(|_| super::http_runtime::HttpRuntimeError::InvalidRequest)?;
+    }
+    super::http_runtime::decode_content(&mut coded, body, limit).await?;
+    if coded.get("content-encoding").is_none() {
+        headers.remove(http::header::CONTENT_ENCODING);
+        headers.remove(http::header::CONTENT_LENGTH);
+    }
+    Ok(())
+}
+
+/// Writes a whole response the server itself decided on.
+async fn answer_h3_stream<S>(
+    stream: &mut h3::server::RequestStream<S, Bytes>,
+    answer: crate::http_runtime::HttpResponseValues,
+    timeout: Duration,
+) -> Result<(), super::http_runtime::HttpRuntimeError>
+where
+    S: h3::quic::SendStream<Bytes>,
+{
+    let mut response = Response::new(());
+    *response.status_mut() = http::StatusCode::from_u16(answer.status.as_u16())
+        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+    write_h3!(stream.send_response(response), timeout)?;
+    write_h3!(stream.send_data(Bytes::from(answer.body)), timeout)?;
+    write_h3!(stream.finish(), timeout)
 }
 
 async fn reject_h3_request_stream<S>(
@@ -2011,11 +2182,15 @@ mod tests {
                         &["echo.v1"],
                     )
                     .unwrap();
-                    let (mut websocket_io, selected, driver) =
-                        accept_websocket_request(resolver, "/socket", policy)
-                            .await
-                            .unwrap()
-                            .unwrap();
+                    let (mut websocket_io, selected, driver) = accept_websocket_request(
+                        resolver,
+                        "/socket",
+                        policy,
+                        ServerLimits::default(),
+                    )
+                    .await
+                    .unwrap()
+                    .unwrap();
                     assert_eq!(selected.as_deref(), Some("echo.v1"));
                     let mut frame = vec![0; 11];
                     tokio::io::AsyncReadExt::read_exact(&mut websocket_io, &mut frame)
@@ -2153,8 +2328,13 @@ mod tests {
                 &["echo.v1"],
             )
             .unwrap();
-            let (io, selected, driver, close_drain) =
-                accept_websocket_endpoint(endpoint, "/socket".to_owned(), policy).unwrap();
+            let (io, selected, driver, close_drain) = accept_websocket_endpoint(
+                endpoint,
+                "/socket".to_owned(),
+                policy,
+                ServerLimits::default(),
+            )
+            .unwrap();
             let mut socket = crate::http_runtime::HttpWebSocket::from_http3_server_stream(
                 io,
                 selected,

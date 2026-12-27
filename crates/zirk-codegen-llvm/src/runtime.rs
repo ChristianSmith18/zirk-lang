@@ -372,6 +372,10 @@ pub mod symbols {
     pub const HTTP_URL_NORMALIZE: &str = "zirk_http_url_normalize";
     pub const HTTP_URL_RESOLVE: &str = "zirk_http_url_resolve";
     pub const HTTP_VALUE_OPERATION: &str = "zirk_http_value_operation";
+    pub const NETWORK_OPERATION: &str = "zirk_network_operation";
+    pub const NETWORK_DNS_OPERATION: &str = "zirk_network_dns_operation";
+    pub const NETWORK_TLS_CONFIGURATION_OPERATION: &str =
+        "zirk_network_tls_configuration_operation";
     pub const HTTP_RESPONSE_TEXT: &str = "zirk_http_response_text";
     pub const HTTP_RESPONSE_HEADER_VALUES: &str = "zirk_http_response_header_values";
     pub const HTTP_ROUTE_MATCH: &str = "zirk_http_route_match";
@@ -379,6 +383,7 @@ pub mod symbols {
     pub const HTTP_MULTIPART_PARSE: &str = "zirk_http_multipart_parse";
     pub const HTTP_UPLOAD_READ: &str = "zirk_http_upload_read";
     pub const HTTP_UPLOAD_CLOSE: &str = "zirk_http_upload_close";
+    pub const HTTP_SERVER_APPLY_LIMITS: &str = "zirk_http_server_apply_limits";
     pub const HTTP_SERVER_SERVE_ONCE: &str = "zirk_http_server_serve_once";
     pub const HTTP_SERVER_SERVE_LISTENER: &str = "zirk_http_server_serve_listener";
     pub const HTTP_SERVER_SERVE_HTTP3: &str = "zirk_http_server_serve_http3";
@@ -989,6 +994,9 @@ pub struct Runtime<'ctx> {
     pub http_url_normalize: FunctionValue<'ctx>,
     pub http_url_resolve: FunctionValue<'ctx>,
     pub http_value_operation: FunctionValue<'ctx>,
+    pub network_operation: FunctionValue<'ctx>,
+    pub network_dns_operation: FunctionValue<'ctx>,
+    pub network_tls_configuration_operation: FunctionValue<'ctx>,
     pub http_response_text: FunctionValue<'ctx>,
     pub http_response_header_values: FunctionValue<'ctx>,
     pub http_route_match: FunctionValue<'ctx>,
@@ -996,6 +1004,7 @@ pub struct Runtime<'ctx> {
     pub http_multipart_parse: FunctionValue<'ctx>,
     pub http_upload_read: FunctionValue<'ctx>,
     pub http_upload_close: FunctionValue<'ctx>,
+    pub http_server_apply_limits: FunctionValue<'ctx>,
     pub http_server_serve_once: FunctionValue<'ctx>,
     pub http_server_serve_listener: FunctionValue<'ctx>,
     pub http_server_serve_http3: FunctionValue<'ctx>,
@@ -2626,6 +2635,48 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let network_operation = module.add_function(
+        symbols::NETWORK_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let network_dns_operation = module.add_function(
+        symbols::NETWORK_DNS_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let network_tls_configuration_operation = module.add_function(
+        symbols::NETWORK_TLS_CONFIGURATION_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let http_response_text = module.add_function(
         symbols::HTTP_RESPONSE_TEXT,
         void.fn_type(&[ptr.into(), ptr.into()], false),
@@ -2679,6 +2730,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let http_server_control_request_shutdown = module.add_function(
         symbols::HTTP_SERVER_CONTROL_REQUEST_SHUTDOWN,
         i32.fn_type(&[i64.into()], false),
+        external,
+    );
+    let http_server_apply_limits = module.add_function(
+        symbols::HTTP_SERVER_APPLY_LIMITS,
+        i32.fn_type(&[i64.into(); 5], false),
         external,
     );
     let http_server_serve_once = module.add_function(
@@ -4286,6 +4342,9 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_url_normalize,
         http_url_resolve,
         http_value_operation,
+        network_operation,
+        network_dns_operation,
+        network_tls_configuration_operation,
         http_response_text,
         http_response_header_values,
         http_route_match,
@@ -4293,6 +4352,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_multipart_parse,
         http_upload_read,
         http_upload_close,
+        http_server_apply_limits,
         http_server_serve_once,
         http_server_serve_listener,
         http_server_serve_http3,

@@ -1,0 +1,22 @@
+// The imported `print` and `println` of 02-std-io.md.
+import { println, print } from std.io::stdout;
+
+class Label {
+    text: String;
+    construct(text: String) { this.text = text; }
+    #override to_string(): String { return this.text; }
+}
+
+class Silent { }
+
+fn main(): Void {
+    println("ready");
+    print("a", "b");
+    println();
+    print("count", 2);
+    print();
+    println();
+    println(Label("labelled"), Silent(), true);
+}
+
+main();

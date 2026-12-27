@@ -34,13 +34,20 @@ pub struct NetworkOrigin {
     scheme: String,
     host: String,
     port: u16,
+    interface: Option<String>,
     canonical: String,
 }
 
 impl NetworkOrigin {
     pub fn parse(input: &str) -> Result<Self, NetworkPolicyError> {
+        if let Some(name) = input.strip_prefix("dns://") {
+            return Self::parse_dns_name(input, name);
+        }
+        if input.contains('%') {
+            return Self::parse_scoped(input);
+        }
         let parsed = url::Url::parse(input).map_err(|_| NetworkPolicyError::InvalidOrigin)?;
-        if !matches!(parsed.scheme(), "http" | "https" | "tcp")
+        if !matches!(parsed.scheme(), "http" | "https" | "tcp" | "tls")
             || !parsed.username().is_empty()
             || parsed.password().is_some()
             || parsed.query().is_some()
@@ -53,7 +60,7 @@ impl NetworkOrigin {
         let port = parsed
             .port_or_known_default()
             .ok_or(NetworkPolicyError::InvalidOrigin)?;
-        if parsed.scheme() == "tcp" && parsed.port().is_none() {
+        if matches!(parsed.scheme(), "tcp" | "tls") && parsed.port().is_none() {
             return Err(NetworkPolicyError::InvalidOrigin);
         }
         let (host, authority_host) = match parsed.host() {
@@ -79,8 +86,51 @@ impl NetworkOrigin {
             scheme: parsed.scheme().to_owned(),
             host,
             port,
+            interface: None,
             canonical,
         })
+    }
+
+    /// `dns://<name>`: authority to query records of exactly that name.
+    fn parse_dns_name(input: &str, name: &str) -> Result<Self, NetworkPolicyError> {
+        if !is_canonical_query_name(name) {
+            return Err(NetworkPolicyError::InvalidOrigin);
+        }
+        Ok(Self {
+            scheme: "dns".to_owned(),
+            host: name.to_owned(),
+            port: 0,
+            interface: None,
+            canonical: input.to_owned(),
+        })
+    }
+
+    /// `tcp://[address%interface]:port`: consent that names the interface.
+    fn parse_scoped(input: &str) -> Result<Self, NetworkPolicyError> {
+        const INVALID: NetworkPolicyError = NetworkPolicyError::InvalidOrigin;
+        let (address, rest) = input
+            .strip_prefix("tcp://[")
+            .and_then(|rest| rest.split_once('%'))
+            .ok_or(INVALID)?;
+        let (interface, port) = rest.split_once("]:").ok_or(INVALID)?;
+        let address: Ipv6Addr = address.parse().map_err(|_| INVALID)?;
+        let port: u16 = port.parse().map_err(|_| INVALID)?;
+        let canonical = format!("tcp://[{address}%{interface}]:{port}");
+        if port == 0 || !is_valid_interface_name(interface) || canonical != input {
+            return Err(INVALID);
+        }
+        Ok(Self {
+            scheme: "tcp".to_owned(),
+            host: address.to_string(),
+            port,
+            interface: Some(interface.to_owned()),
+            canonical,
+        })
+    }
+
+    /// The interface a scoped IPv6 origin is limited to.
+    pub fn interface(&self) -> Option<&str> {
+        self.interface.as_deref()
     }
 
     pub fn scheme(&self) -> &str {
@@ -95,6 +145,35 @@ impl NetworkOrigin {
     pub fn as_str(&self) -> &str {
         &self.canonical
     }
+}
+
+/// Interface names as accepted in scoped addresses and interface options.
+pub fn is_valid_interface_name(name: &str) -> bool {
+    // A name starts with a letter; a host that identifies interfaces by
+    // number uses digits only.
+    (name.starts_with(|c: char| c.is_ascii_alphabetic())
+        || name.bytes().all(|byte| byte.is_ascii_digit()))
+        && !name.is_empty()
+        && name.len() <= 64
+        && name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+}
+
+/// A lower-case ASCII domain name without a trailing dot, as used in `dns://`
+/// resources. Labels may start with `_` for service names.
+pub fn is_canonical_query_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 253
+        && name.split('.').all(|label| {
+            !label.is_empty()
+                && label.len() <= 63
+                && label.bytes().all(|byte| {
+                    byte.is_ascii_lowercase()
+                        || byte.is_ascii_digit()
+                        || matches!(byte, b'-' | b'_')
+                })
+        })
 }
 
 /// Builds a canonical TCP origin from a host and a non-zero port without
@@ -143,12 +222,52 @@ pub struct EffectiveNetworkGrant {
     udp_listen_addresses: BTreeSet<SocketAddr>,
     udp_broadcast_destinations: BTreeSet<SocketAddr>,
     udp_multicast_groups: BTreeSet<IpAddr>,
+    udp_multicast_interfaces: BTreeSet<(IpAddr, String)>,
     local_connect_endpoints: BTreeSet<String>,
     local_listen_endpoints: BTreeSet<String>,
     inspect_interfaces: bool,
+    name_resolver: Option<NameResolver>,
 }
 
+/// The resolver a host chose for the connections made under a grant. It names
+/// no authority: every address it answers is authorized like any other.
+#[derive(Clone)]
+pub struct NameResolver(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl NameResolver {
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for NameResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("NameResolver")
+    }
+}
+
+impl PartialEq for NameResolver {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for NameResolver {}
+
 impl EffectiveNetworkGrant {
+    /// The same authority, resolving host names through `resolver`.
+    pub fn with_name_resolver(
+        mut self,
+        resolver: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self.name_resolver = Some(NameResolver(resolver));
+        self
+    }
+
+    pub fn name_resolver(&self) -> Option<&NameResolver> {
+        self.name_resolver.as_ref()
+    }
+
     /// Creates a policy object from scopes that have already passed approval
     /// verification in the trusted host.
     pub fn from_verified_scopes(
@@ -263,7 +382,9 @@ impl EffectiveNetworkGrant {
                     .parse::<SocketAddr>()
                     .map_err(|_| NetworkPolicyError::AddressNotAllowed)?;
                 if address.port() == 0
-                    || !matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast())
+                    // A network's own broadcast address depends on the
+                    // host's interfaces, which the transport reads.
+                    || !address.is_ipv4()
                     || destination != format!("udp://{address}")
                 {
                     return Err(NetworkPolicyError::AddressNotAllowed);
@@ -271,18 +392,16 @@ impl EffectiveNetworkGrant {
                 Ok(address)
             })
             .collect::<Result<_, _>>()?;
-        let udp_multicast_groups = udp_multicast_groups
-            .into_iter()
-            .map(|group| {
-                let address = group
-                    .parse::<IpAddr>()
-                    .map_err(|_| NetworkPolicyError::AddressNotAllowed)?;
-                if !address.is_multicast() || group != address.to_string() {
-                    return Err(NetworkPolicyError::AddressNotAllowed);
-                }
-                Ok(address)
-            })
-            .collect::<Result<_, _>>()?;
+        let mut groups = BTreeSet::new();
+        let mut group_interfaces = BTreeSet::new();
+        for resource in udp_multicast_groups {
+            match parse_multicast_resource(&resource)
+                .ok_or(NetworkPolicyError::AddressNotAllowed)?
+            {
+                (group, None) => groups.insert(group),
+                (group, Some(interface)) => group_interfaces.insert((group, interface.to_owned())),
+            };
+        }
         let local_connect_endpoints = local_connect_endpoints
             .into_iter()
             .map(|endpoint| {
@@ -303,10 +422,12 @@ impl EffectiveNetworkGrant {
             udp_destinations,
             udp_listen_addresses,
             udp_broadcast_destinations,
-            udp_multicast_groups,
+            udp_multicast_groups: groups,
+            udp_multicast_interfaces: group_interfaces,
             local_connect_endpoints,
             local_listen_endpoints,
             inspect_interfaces,
+            name_resolver: None,
         })
     }
 
@@ -319,12 +440,33 @@ impl EffectiveNetworkGrant {
         origin: &str,
         candidate: SocketAddr,
     ) -> Result<(), NetworkPolicyError> {
+        self.authorize_connect_on(origin, candidate, 0)
+    }
+
+    /// Like [`Self::authorize_connect`] for an origin that names an interface:
+    /// `interface_index` is the host's index for that name, resolved by the
+    /// caller immediately before the attempt.
+    pub fn authorize_connect_on(
+        &self,
+        origin: &str,
+        candidate: SocketAddr,
+        interface_index: u32,
+    ) -> Result<(), NetworkPolicyError> {
         let parsed = NetworkOrigin::parse(origin)?;
         self.authorize_origin(origin)?;
-        // The permission origin has no interface/scope identifier. Accepting
-        // a scoped IPv6 SocketAddr here would therefore let the resolver add
-        // interface-specific routing authority that the user never granted.
-        if matches!(candidate, SocketAddr::V6(address) if address.scope_id() != 0) {
+        // A scope selects an interface. Only an origin that names one covers
+        // a scoped candidate, and then only on that interface; a resolver can
+        // never add one to an ordinary origin.
+        let scope = match candidate {
+            SocketAddr::V6(address) => address.scope_id(),
+            SocketAddr::V4(_) => 0,
+        };
+        let expected = match parsed.interface() {
+            Some(_) if interface_index == 0 => return Err(NetworkPolicyError::AddressNotAllowed),
+            Some(_) => interface_index,
+            None => 0,
+        };
+        if scope != expected {
             return Err(NetworkPolicyError::AddressNotAllowed);
         }
         if candidate.port() != parsed.port() {
@@ -388,6 +530,18 @@ impl EffectiveNetworkGrant {
             .ok_or(NetworkPolicyError::PermissionDenied)
     }
 
+    /// Membership on one named interface, which consent must name.
+    pub fn authorize_udp_multicast_on(
+        &self,
+        group: IpAddr,
+        interface: &str,
+    ) -> Result<(), NetworkPolicyError> {
+        self.udp_multicast_interfaces
+            .contains(&(group, interface.to_owned()))
+            .then_some(())
+            .ok_or(NetworkPolicyError::PermissionDenied)
+    }
+
     pub fn authorize_local_connect(&self, endpoint: &str) -> Result<(), NetworkPolicyError> {
         validate_local_endpoint(endpoint)?;
         self.local_connect_endpoints
@@ -409,6 +563,20 @@ impl EffectiveNetworkGrant {
             .then_some(())
             .ok_or(NetworkPolicyError::PermissionDenied)
     }
+}
+
+/// Splits a canonical multicast resource: a group, optionally followed by
+/// `%` and the interface the membership is limited to.
+pub fn parse_multicast_resource(resource: &str) -> Option<(IpAddr, Option<&str>)> {
+    let (group, interface) = match resource.split_once('%') {
+        Some((group, interface)) => (group, Some(interface)),
+        None => (resource, None),
+    };
+    let address: IpAddr = group.parse().ok()?;
+    (address.is_multicast()
+        && group == address.to_string()
+        && interface.is_none_or(is_valid_interface_name))
+    .then_some((address, interface))
 }
 
 /// Validates the canonical platform endpoint forms accepted in `.zkinit`.
@@ -437,7 +605,7 @@ pub fn validate_local_endpoint(value: &str) -> Result<(), NetworkPolicyError> {
         .ok_or(NetworkPolicyError::InvalidEndpoint)
 }
 
-fn is_public_address(address: IpAddr) -> bool {
+pub fn is_public_address(address: IpAddr) -> bool {
     match address {
         IpAddr::V4(ip) => is_public_v4(ip),
         IpAddr::V6(ip) => is_public_v6(ip),

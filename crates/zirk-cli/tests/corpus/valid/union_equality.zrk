@@ -1,0 +1,29 @@
+// `==`, `contains` and `remove` compare the member and what it holds.
+import { stdout } from std.io;
+
+type Value = Int32 | String;
+
+fn main(): Void {
+    mut l: List<Value> = List(1, "one", 2);
+    stdout.println(l.contains(2));
+    stdout.println(l.contains("one"));
+    stdout.println(l.contains("two"));
+    stdout.println(l.remove("one"));
+    stdout.println(l.remove("one"));
+    stdout.println(l.length);
+    inmut a: Value = "x" + "y";
+    inmut b: Value = "xy";
+    inmut c: Value = 1;
+    stdout.println(a == b);
+    stdout.println(a != c);
+    mut same: List<Value> = List(1, 2);
+    stdout.println(l == same);
+    mut o: Value | null = null;
+    stdout.println(o == null);
+    o = c;
+    stdout.println(o == null);
+    stdout.println(c);
+    stdout.println("v={a}");
+}
+
+main();

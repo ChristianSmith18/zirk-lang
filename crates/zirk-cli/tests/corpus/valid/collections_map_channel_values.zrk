@@ -1,0 +1,39 @@
+// Native only: channels, mutexes, weak references and the clock are unavailable
+// to the browser engine.
+import { stdout } from std.io;
+import { Map } from std.collections;
+import { ZonedDateTime } from std.time;
+
+class Marker {
+    public construct() { }
+}
+
+fn main(): Void {
+    mut channels: Map<Int32, Channel<Int32 >> = Map();
+    inmut channel: Channel<Int32> = Channel(1);
+    channels.set(1, channel);
+    channels[1].send(5);
+    stdout.println(channels.length.to_string());
+
+    mut marker: Marker = Marker();
+    mut weaks: Map<Int32, Weak<Marker >> = Map();
+    weaks.set(1, Weak.from (marker));
+    stdout.println(weaks.length.to_string());
+
+    mut locks: Map<Int32, Mutex<Int32 >> = Map();
+    mut lock: Mutex<Int32> = Mutex(1);
+    locks.set(1, lock);
+    stdout.println(locks.length.to_string());
+
+    match TimeZone.parse("America/New_York") {
+        Ok(zone) => {
+            mut moments: Map<Int32, ZonedDateTime> = Map();
+            moments.set(1, ZonedDateTime.from_instant(Instant.now(), zone));
+            inmut moment: ZonedDateTime = moments[1];
+            stdout.println(moments.length.to_string());
+        }
+        Error(_) => { }
+    }
+}
+
+main();

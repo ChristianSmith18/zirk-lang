@@ -1225,6 +1225,15 @@ impl Instruction {
     }
 }
 
+/// The runtime function a [`InstKind::NetworkOperation`] calls. Each is apart
+/// so that a program links only the code it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NetworkEntry {
+    General,
+    Dns,
+    TlsConfiguration,
+}
+
 /// What an instruction does.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InstKind {
@@ -2565,6 +2574,16 @@ pub enum InstKind {
         data: Operand,
         enum_id: u32,
     },
+    /// Runs one `std.net` operation, returning a `Result` whose success value
+    /// is a `String`.
+    NetworkOperation {
+        entry: NetworkEntry,
+        op: Operand,
+        handle: Operand,
+        text: Operand,
+        data: Operand,
+        enum_id: u32,
+    },
     /// Resolves a relative HTTP reference against an immutable absolute URL.
     HttpUrlResolve {
         base: Operand,
@@ -2619,6 +2638,15 @@ pub enum InstKind {
     /// Requests idempotent shutdown through a previously created control.
     HttpServerControlRequestShutdown {
         handle: Operand,
+    },
+    /// Sets the request limits of the serving call that follows it on the
+    /// same task.
+    HttpServerApplyLimits {
+        header_bytes: Operand,
+        header_count: Operand,
+        body_bytes: Operand,
+        multipart_parts: Operand,
+        handler_timeout_ms: Operand,
     },
     /// Parses one request from an accepted TCP stream, invokes a generated
     /// Zirk handler on the owning task stack, and serializes its response.
@@ -4019,7 +4047,27 @@ impl InstKind {
                 text,
                 data,
                 ..
+            }
+            | InstKind::NetworkOperation {
+                op,
+                handle,
+                text,
+                data,
+                ..
             } => vec![op, handle, text, data],
+            InstKind::HttpServerApplyLimits {
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            } => vec![
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            ],
             InstKind::HttpResponseText { body, .. } => vec![body],
             InstKind::HttpResponseHeaderValues { headers, name, .. } => vec![headers, name],
             InstKind::HttpRouteMatch { pattern, path } => vec![pattern, path],

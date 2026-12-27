@@ -1,0 +1,11 @@
+true[20, 30, 40]
+20 40 [30] [20, 40]
+v2 true [v1]
+1 1
+(v4, 4) true 0
+1
+v0 1
+true true 3 0
+[Ada, Grace][1, 2]
+falsefalsefalse
+v9[v10]

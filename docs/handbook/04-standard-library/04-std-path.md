@@ -77,8 +77,9 @@ represented by `PathError`.
 identity of the two objects, following links, so two hard links or a link and
 its target are the same file while two files with equal content are not. It
 requires `filesystem.metadata` for both paths; if either is denied, the result
-is `PathError.PermissionDenied` and nothing is learned about the other. It is
-`PathError.Unsupported` on Windows.
+is `PathError.PermissionDenied` and nothing is learned about the other. On
+Windows it compares the volume and file index of the open objects; this is
+type-checked but has not been run yet.
 
 `absolute_async`, `canonicalize_async`, and `same_file_async` suspend the
 current task and otherwise behave like their blocking forms.

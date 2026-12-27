@@ -104,6 +104,7 @@ fn filesystem_operation(binding: &str) -> Option<i32> {
         "std.fs.File.append_bytes" => 110,
         "std.fs.File.append_text" => 111,
         "std.fs.File.append_handle" => 112,
+        "std.fs.File.write_handle" => 130,
         "std.fs.File.metadata" => 113,
         "std.fs.File.exists" => 114,
         "std.fs.File.write_bytes_atomic" => 115,
@@ -227,7 +228,7 @@ fn closure_signature<'ctx>(
         .iter()
         .chain(&layout.params)
         .map(|ty| {
-            llvm_type_in(context, *ty, closures, values, enums)
+            storage_type_in(context, *ty, closures, values, enums)
                 .expect("a capture or parameter cannot be Void")
                 .into()
         })
@@ -252,7 +253,7 @@ fn callable_dispatch_signature<'ctx>(
     let mut params = vec![context.ptr_type(AddressSpace::default()).into()];
     for ty in &layout.params {
         params.push(
-            llvm_type_in(context, *ty, closures, values, enums)
+            storage_type_in(context, *ty, closures, values, enums)
                 .expect("a callable parameter cannot be Void")
                 .into(),
         );
@@ -892,6 +893,21 @@ fn debug_type<'ctx>(builder: &DebugInfoBuilder<'ctx>, ty: ir::IrType) -> DIType<
         .create_basic_type(name, size, encoding, DIFlags::PUBLIC)
         .expect("Zirk debug type has a non-empty name")
         .as_type()
+}
+
+/// The type of a slot or parameter. `Never` has no value, but `fn f(x: Never)`
+/// is a valid declaration that nothing can call, so it takes an empty one.
+fn storage_type_in<'ctx>(
+    context: &'ctx Context,
+    ty: ir::IrType,
+    closures: &[ir::ClosureLayout],
+    values: &[ir::ValueLayout],
+    enums: &[ir::EnumLayout],
+) -> Option<BasicTypeEnum<'ctx>> {
+    if ty == ir::IrType::Never {
+        return Some(context.struct_type(&[], false).into());
+    }
+    llvm_type_in(context, ty, closures, values, enums)
 }
 
 /// The LLVM type of an IR type, resolving closure and value layouts against
@@ -1764,7 +1780,7 @@ fn declare_function<'ctx>(
         .params
         .iter()
         .map(|slot| {
-            llvm_type_in(
+            storage_type_in(
                 context,
                 function.slots[slot.0 as usize].ty,
                 closures,
@@ -2141,7 +2157,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // unnecessary (design D2).
         self.builder.position_at_end(self.blocks[&function.entry]);
         for (index, slot) in function.slots.iter().enumerate() {
-            let ty = llvm_type_in(
+            let ty = storage_type_in(
                 self.context,
                 slot.ty,
                 &self.module.closures,
@@ -12634,7 +12650,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 text,
                 data,
                 enum_id,
+            }
+            | ir::InstKind::NetworkOperation {
+                entry: _,
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
             } => {
+                let function = match instruction.kind {
+                    ir::InstKind::NetworkOperation { entry, .. } => match entry {
+                        ir::NetworkEntry::General => self.runtime.network_operation,
+                        ir::NetworkEntry::Dns => self.runtime.network_dns_operation,
+                        ir::NetworkEntry::TlsConfiguration => {
+                            self.runtime.network_tls_configuration_operation
+                        }
+                    },
+                    _ => self.runtime.http_value_operation,
+                };
                 let op = self.operand(*op);
                 let handle = self.operand(*handle);
                 let text = self.operand(*text);
@@ -12650,7 +12684,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let out = self.entry_alloca(out_ty, "http.value.out");
                 self.builder
                     .build_call(
-                        self.runtime.http_value_operation,
+                        function,
                         &[
                             op.into(),
                             handle.into(),
@@ -12895,43 +12929,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("extract managed upload handles")
                     .into_pointer_value();
 
-                let roots_type = self.context.struct_type(&[ptr.into(); 7], false);
-                let roots = self.entry_alloca(roots_type, "http.multipart.roots");
-                for (index, value) in [
-                    names,
-                    filenames,
-                    filename_present,
-                    content_types,
-                    content_type_present,
-                    bodies,
-                    upload_handles,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let slot = self
-                        .builder
-                        .build_struct_gep(
-                            roots_type,
-                            roots,
-                            index as u32,
-                            "http.multipart.root.slot",
-                        )
-                        .expect("address multipart managed root slot");
-                    self.builder
-                        .build_store(slot, value)
-                        .expect("root multipart managed list");
-                }
-                self.builder
-                    .build_call(
-                        self.runtime.push_frame,
-                        &[
-                            roots.into(),
-                            self.context.i64_type().const_int(7, false).into(),
-                        ],
-                        "http.multipart.push.roots",
-                    )
-                    .expect("root multipart result lists");
+                self.push_temporary_roots(
+                    &[
+                        names,
+                        filenames,
+                        filename_present,
+                        content_types,
+                        content_type_present,
+                        bodies,
+                        upload_handles,
+                    ],
+                    "http.multipart",
+                );
 
                 let layout = &self.module.objects[*data_class_id as usize];
                 debug_assert_eq!(layout.fields.len(), 7);
@@ -13118,45 +13127,51 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_load(out_ty, out, "http.route.match.out.load")
                     .expect("load HTTP route match outcome")
                     .into_struct_value();
-                let kind = self
-                    .builder
-                    .build_extract_value(value, 0, "http.route.match.kind")
-                    .expect("extract HTTP route match tag")
-                    .into_int_value();
-                let parameters = self
-                    .builder
-                    .build_extract_value(value, 2, "http.route.match.parameters")
-                    .expect("extract HTTP route parameters")
-                    .into_pointer_value();
-                let is_success = self
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        kind,
-                        self.context.i32_type().const_zero(),
-                        "http.route.match.succeeded",
-                    )
-                    .expect("compare HTTP route match outcome");
-                let empty = self
-                    .builder
-                    .build_call(
-                        self.runtime.list_new,
-                        &[
-                            self.context.i64_type().const_int(8, false).into(),
-                            self.context.i64_type().const_int(8, false).into(),
-                            self.context.bool_type().const_int(1, false).into(),
-                        ],
-                        "http.route.match.empty",
-                    )
-                    .expect("allocate empty HTTP route match list")
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("list_new returns a list")
-                    .into_pointer_value();
+                // The runtime always returns a list; it is empty when the
+                // pattern does not match. Nothing may allocate after it here.
                 Some(
                     self.builder
-                        .build_select(is_success, parameters, empty, "http.route.match.result")
-                        .expect("select HTTP route match list"),
+                        .build_extract_value(value, 2, "http.route.match.parameters")
+                        .expect("extract HTTP route parameters"),
+                )
+            }
+            ir::InstKind::HttpServerApplyLimits {
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            } => {
+                let limits = [
+                    header_bytes,
+                    header_count,
+                    body_bytes,
+                    multipart_parts,
+                    handler_timeout_ms,
+                ]
+                .map(|value| self.operand(*value).into());
+                let result = self
+                    .builder
+                    .build_call(
+                        self.runtime.http_server_apply_limits,
+                        &limits,
+                        "http.server.limits",
+                    )
+                    .expect("set HTTP server request limits")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("HTTP server limit call returns i32")
+                    .into_int_value();
+                Some(
+                    self.builder
+                        .build_int_compare(
+                            IntPredicate::NE,
+                            result,
+                            self.context.i32_type().const_zero(),
+                            "http.server.limits.accepted",
+                        )
+                        .expect("compare HTTP server limit result")
+                        .into(),
                 )
             }
             ir::InstKind::HttpServerServeOnce {
@@ -17479,6 +17494,49 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into()
     }
 
+    /// Registers managed pointers with the collector until the matching
+    /// `pop_frame`. A frame holds the address of a slot, not the pointer, so
+    /// each value gets a slot of its own.
+    fn push_temporary_roots(&mut self, values: &[PointerValue<'ctx>], name: &str) {
+        let pointer_type = self.context.ptr_type(AddressSpace::default());
+        let roots_type = pointer_type.array_type(values.len() as u32);
+        let roots = self.entry_alloca(roots_type, &format!("{name}.roots"));
+        for (index, value) in values.iter().enumerate() {
+            let slot = self.entry_alloca(pointer_type, &format!("{name}.root"));
+            self.builder
+                .build_store(slot, *value)
+                .expect("store temporary root");
+            let entry = unsafe {
+                self.builder.build_gep(
+                    roots_type,
+                    roots,
+                    &[
+                        self.context.i32_type().const_zero(),
+                        self.context.i32_type().const_int(index as u64, false),
+                    ],
+                    &format!("{name}.root.entry"),
+                )
+            }
+            .expect("index temporary root");
+            self.builder
+                .build_store(entry, slot)
+                .expect("register temporary root");
+        }
+        self.builder
+            .build_call(
+                self.runtime.push_frame,
+                &[
+                    roots.into(),
+                    self.context
+                        .i64_type()
+                        .const_int(values.len() as u64, false)
+                        .into(),
+                ],
+                "",
+            )
+            .expect("push temporary roots");
+    }
+
     fn build_udp_datagram_tagged_outcome(
         &mut self,
         enum_id: u32,
@@ -17488,15 +17546,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         bytes: PointerValue<'ctx>,
         peer: PointerValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
-        let pointer_type = self.context.ptr_type(AddressSpace::default());
-        let rooted_bytes = self.entry_alloca(pointer_type, "udp.datagram.bytes.root");
-        self.builder
-            .build_store(rooted_bytes, bytes)
-            .expect("root UDP payload across allocation");
-        let rooted_peer = self.entry_alloca(pointer_type, "udp.datagram.peer.root");
-        self.builder
-            .build_store(rooted_peer, peer)
-            .expect("root UDP peer across allocation");
+        self.push_temporary_roots(&[bytes, peer], "udp.datagram");
 
         let layout = self.module.objects[class_id as usize].clone();
         let object_type = object_struct(
@@ -17527,9 +17577,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_store(object, self.descriptors[class_id as usize])
             .expect("write UDPDatagram type descriptor");
-        for (field_index, rooted, name) in [
-            (0, rooted_bytes, "udp.datagram.bytes"),
-            (1, rooted_peer, "udp.datagram.peer"),
+        for (field_index, value, name) in [
+            (0, bytes, "udp.datagram.bytes"),
+            (1, peer, "udp.datagram.peer"),
         ] {
             let field = self
                 .builder
@@ -17540,14 +17590,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     &format!("{name}.field"),
                 )
                 .expect("address UDPDatagram field");
-            let value = self
-                .builder
-                .build_load(pointer_type, rooted, &format!("{name}.load"))
-                .expect("load rooted UDPDatagram field");
             self.builder
                 .build_store(field, value)
                 .expect("store UDPDatagram field");
         }
+        self.builder
+            .build_call(self.runtime.pop_frame, &[], "")
+            .expect("pop UDPDatagram roots");
 
         let result_layout = self.module.enums[enum_id as usize].clone();
         let result_type = enum_struct(

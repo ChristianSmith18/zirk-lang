@@ -1,0 +1,33 @@
+// A union widens into a union that holds its members.
+import { stdout } from std.io;
+
+type Small = Int64 | String;
+type Wide = Int64 | String | Boolean;
+
+class Holder { public mut value: Wide; public construct(value: Wide) { this.value = value; } }
+
+fn take(value: Wide): Wide { return value; }
+fn widen(value: Small): Wide { return value; }
+
+fn main(): Void {
+    inmut small: Small = 1;
+    inmut wide: Wide = small;
+    stdout.println(wide);
+    stdout.println(take(small));
+    stdout.println(widen("two"));
+    mut holder = Holder(small);
+    stdout.println(holder.value);
+    inmut other: Small = "three";
+    holder.value = other;
+    stdout.println("held {holder.value}");
+    mut list: List<Wide> = List(true);
+    list.add(small);
+    list.add(other);
+    stdout.println(list);
+    inmut picked: Wide = if holder.value == "three" { small } else { other };
+    stdout.println(picked);
+    inmut ternary: Wide = list.length > 0 ? other : small;
+    stdout.println(ternary.to_string());
+}
+
+main();

@@ -3,7 +3,7 @@
 `std.http` provides an HTTP client and server built on [`std.net`](11-std-net.md).
 It includes immutable URLs, validated headers, typed methods and status codes,
 streaming bodies, connection pooling, cookies, redirects, middleware, and
-Server-Sent Events (SSE), and bounded WebSocket client/server previews.
+Server-Sent Events (SSE), and bounded WebSocket clients and servers.
 HTTP operations share one application API across HTTP/1.1 and HTTP/2, with an
 optional native HTTP/3 client and bounded HTTP/3 server/WebSocket endpoints.
 
@@ -12,12 +12,12 @@ cancel their structured work, and network permissions are revalidated at every
 dynamic destination. Framework routing, dependency injection, templating, and ORM
 behavior belong in packages built on this module.
 
-> **Implementation status:** this page is the normative public contract. The
-> current implementation may support only a subset. Missing functionality must be
-> reported explicitly and must never weaken parsing, TLS, permissions, limits, or
-> cancellation behavior.
+> **Implementation status:** this page is the normative public contract, and
+> its operations are available. HTTP/3 needs the runtime's optional `http3`
+> feature. An unavailable operation is reported explicitly and never weakens
+> parsing, TLS, permissions, limits, or cancellation behavior.
 >
-> The current native preview provides `URL.parse`, one-shot `HTTP.get` and
+> The library provides `URL.parse`, one-shot `HTTP.get` and
 > `HTTP.head`, JSON `HTTP.query` plus `HTTP.query_with_content_type` for an
 > explicit validated query media type, UTF-8 text `HTTP.post`, JSON
 > `HTTP.post_json`, `HTTP.post_json_value<T>` for values implementing the
@@ -44,7 +44,7 @@ behavior belong in packages built on this module.
 > `HTTP.get_cached` and `HTTP.request_cached` methods provide a bounded
 > process-local cache partitioned by approved project/manifest, with freshness,
 > `Vary`, `Age`, and conditional validator handling for GET/HEAD/QUERY; cache
-> state is not yet owned by `HTTPClient`. The current reusable-client preview
+> state is not yet owned by `HTTPClient`. The reusable client
 > supports `HTTPClient.create(max_origins = 8)`,
 > `create_with_trust_roots(roots, max_origins = 8)`,
 > `create_with_proxy_and_trust_roots(proxy, roots, max_origins = 8)`,
@@ -95,7 +95,7 @@ behavior belong in packages built on this module.
 > Each timeout is validated from 1 ms through one hour, and the origin pool is
 > bounded from 1 through 32 entries. The options object is accepted by direct,
 > custom-trust-root, proxy, and combined proxy/custom-root client factories.
-> TLS identity validation always uses the URL host for SNI and certificate-name verification with either platform roots or explicitly supplied DER roots. The public HTTP client API exposes no custom verifier, hostname override, or client identity; `std.net::tls` separately supports mutual TLS. The first HTTP/environment delivery passed full-workspace CI on macOS ARM64, Linux x86_64, Linux ARM64, and Windows x86_64 (run 39359107965). The networking extension adds UDP, local IPC, interface snapshots, extended TLS, native HTTP/3, and injected browser Fetch; see the dated evidence in the feature-status catalog for its target-by-target status. Generic response-producer backpressure remains covered by HTTP/1.1 and HTTP/2 Unix fixtures and HTTP/2 on Windows; the Windows HTTP/1.1 slow-consumer fixture remains Unix-gated.
+> TLS identity validation always uses the URL host for SNI and certificate-name verification with either platform roots or explicitly supplied DER roots. The public HTTP client API exposes no custom verifier or hostname override. `HTTPClient.create_with_identity` presents a client certificate, only to the origins it lists. The first HTTP/environment delivery passed full-workspace CI on macOS ARM64, Linux x86_64, Linux ARM64, and Windows x86_64 (run 39359107965). The networking extension adds UDP, local IPC, interface snapshots, extended TLS, native HTTP/3, and injected browser Fetch; see the dated evidence in the feature-status catalog for its target-by-target status. Generic response-producer backpressure remains covered by HTTP/1.1 and HTTP/2 Unix fixtures and HTTP/2 on Windows; the Windows HTTP/1.1 slow-consumer fixture remains Unix-gated.
 > `HTTPServer.bind`
 > applies the exact listener grant, and `HTTPFormData.parse(request)` parses
 > bounded `application/x-www-form-urlencoded` bodies with repeated-value access.
@@ -109,7 +109,7 @@ behavior belong in packages built on this module.
 > values. `HTTPRequest` exposes parsed `method()`, `target()`, `body()`, and
 > `header_values(name)`; request-header lookup preserves repeated values in
 > wire order. `HTTPServer.bind(endpoint)` returns a listener after the exact
-> listen-consent check and maps TCP failures to `HTTPError`. The native preview's
+> listen-consent check and maps TCP failures to `HTTPError`. The library's
 > `HTTPServer.serve_once(stream, handler)`
 > handles one accepted TCP stream; `HTTPServer.serve_next(listener, handler)`
 > accepts and serves one connection, while
@@ -195,9 +195,9 @@ behavior belong in packages built on this module.
 > `JsonConversionError` for cycles or values without a JSON representation.
 > The text constructor preserves the supplied bytes as text and does not
 > validate JSON syntax.
-> Typed response decoding is available as `decode_json<T>(response)` for types
-> that implement `HTTPJsonParsable<T>` with a static `parse_json(String)`;
-> this generic top-level function uses compile-time specialization. A parser
+> Typed response decoding is available as `response.json<T>()`, or the equivalent
+> `decode_json<T>(response)`, for types that implement `HTTPJsonParsable<T>` with
+> a static `parse_json(String)`; both use compile-time specialization. A parser
 > failure maps to `HTTPError.InvalidJson`, while invalid response UTF-8 remains
 > `HTTPError.InvalidText`.
 > `HTTPHeaders.create()` provides a validated in-memory collection with
@@ -270,9 +270,8 @@ behavior belong in packages built on this module.
 > a `POST` to `303` transition, cross-origin credential stripping, and that the
 > original query value is absent from printed and JSON history. `history_json()`
 > returns a bounded JSON array with string delimiters escaped.
-> These paths have approved-project runtime evidence on macOS;
-> the remaining client/server surface below is the target contract, not a claim
-> that those APIs are already usable.
+> The operations in this chapter are available. A limit that applies to one of
+> them is stated where it is described.
 
 ## Imports and naming
 
@@ -337,10 +336,10 @@ connection setup. An invalid method token returns
 `HTTPError.UnsupportedMethod` because ordinary requests do not create tunnels.
 
 ```zirk
-client.get(url:)
-client.post(url:, json: command)
-client.query(url:, json: filter)
-client.request(HTTPMethod.Put, url:, json: replacement)
+client.request(HTTPMethod.Get, url, no_body, HTTPHeaders.create())
+client.request_body(HTTPMethod.Post, url, HTTPBody.Json(command))
+client.request(HTTPMethod.Put, url, replacement_bytes, headers)
+HTTP.query(url, filter_json)
 HTTP.request(HTTPMethod.Patch, url, body_bytes, headers)
 HTTP.request_named("M-SEARCH", url, body_bytes, headers)
 ```
@@ -378,17 +377,10 @@ network permission, and TLS identity. The default limit is five redirects and
 the maximum is twenty.
 
 ```zirk
-inmut filter = {
-    "published_after": "2026-01-01",
-    "tags": ["zirk", "language"],
-};
+inmut filter = "\{\"published_after\": \"2026-01-01\"\}";
 
-match HTTP.query(
-    URL("https://api.example.com/articles"),
-    json: filter,
-    timeout: 10s,
-) {
-    Ok(response) => stdout.println(response.status);
+match HTTP.query(url, filter) {
+    Ok(response) => stdout.println(response.status_code());
     Error(error) => stderr.println(error);
 }
 ```
@@ -496,7 +488,7 @@ the secret to a Zirk `String`, and does not follow redirects.
 
 ## Reusable clients
 
-The native preview exposes a smaller API than the full policy contract below:
+A client is created with the number of origins it may keep connections to:
 
 ```zirk
 match HTTPClient.create(8) {
@@ -603,6 +595,14 @@ connections, streams per HTTP/2 connection, queue time, and lifetime are
 bounded. Closing the client cancels queued work and gracefully closes owned
 connections.
 
+### Chosen resolver
+
+`client.use_resolver(resolver)` makes the client resolve host names through a
+`DNSResolver` of [`std.net`](11-std-net.md#encrypted-resolvers), and no other
+way, for the requests and WebSockets that have not started yet, including those
+waiting for their turn. It drops the client's idle connections and needs consent
+for the resolver's own origin. Its DNSSEC policy applies.
+
 ## Request bodies
 
 One-shot requests and reusable-client requests accept a closed `HTTPBody`
@@ -644,21 +644,13 @@ and `HTTP.post_multipart` delegate to those validated paths. Lower-level
 `HTTP.request` and `HTTPClient.request` remain byte-buffer APIs for callers that
 need to supply explicit headers.
 
-High-level body parameters are mutually exclusive:
-
-```zirk
-client.post(url:, json: user)
-client.post(url:, text: message)
-client.post(url:, bytes: content)
-client.post(url:, form: fields)
-client.post(url:, stream: source)
-```
-
-Passing more than one is a compile-time error when statically visible and a
-typed configuration error otherwise. `json` validates and sends a JSON document; typed values can be converted explicitly with `std.json.JSONCodec<T>`;
-`text` defaults to UTF-8; `form` uses form URL encoding; and `multipart` creates
-a caller-supplied multipart boundary. Streaming bodies do not
-require their full content in memory and apply backpressure to their producer.
+The request methods have no named body parameters such as `json:` or `text:`;
+the `HTTPBody` variant names the encoding, so one request cannot carry two.
+`HTTPBody.Json` validates and sends a JSON document; typed values can be
+converted explicitly with `std.json.JSONCodec<T>`. `Text` is sent as UTF-8,
+`Form` uses form URL encoding, `Multipart` takes a caller-supplied boundary, and
+`Stream` does not require its content in memory and applies backpressure to its
+producer.
 
 A retryable request body must be replayable. Bytes, text, JSON, multipart, and
 form values are replayable. `HTTPClient.request_body_with_retries` also accepts
@@ -731,10 +723,9 @@ and discards URL fragments.
 These entries contain no request headers or cookies. A response body is
 consumed exactly once through one of:
 
-The current bundled API exposes typed JSON decoding as the top-level
-`decode_json<T>(response)` function. The `response.json<T>()` form below is the
-target instance API; the current compiler does not yet support generic instance
-methods. The current preview returns a bounded buffered body from
+Typed JSON decoding is available as `response.json<T>()` and as the top-level
+`decode_json<T>(response)` function, with the same results and errors. The
+client returns a bounded buffered body from
 `HTTPResponse.bytes(): Result<Array<Byte>, HTTPError>` or decodes it through
 `.text()`. Both consume the same body, so calling either after the other
 returns `HTTPError.BodyConsumed`. Incremental reads use `read_chunk(max_bytes)`
@@ -761,8 +752,8 @@ response.stream()
 ```
 
 Buffered readers enforce configured size limits. `text` validates the declared
-or selected encoding; the current preview validates UTF-8. Typed JSON decoding
-is available through the top-level `decode_json<T>(response)` function and
+or selected encoding; only UTF-8 is accepted. Typed JSON decoding
+is available through `response.json<T>()` or `decode_json<T>(response)` and
 uses strict JSON decoding. `stream` transfers body ownership to a bounded
 asynchronous byte stream. A second body access returns
 `HTTPError.BodyConsumed`.
@@ -810,7 +801,8 @@ requests remove known credential headers and preserve ordinary headers. A
 `303` changes the method to GET, except HEAD, and drops the body and its content
 metadata. Other supported redirect statuses preserve method and body. Stream
 producers restart at chunk zero when replayed, so they must return the same
-chunk for the same index. Response history is not exposed. One-shot
+chunk for the same index. The `_with_history` methods report the followed hops
+(see [Responses and body consumption](#responses-and-body-consumption)). One-shot
 `HTTP.get_following` and QUERY helpers remain available for their respective
 methods.
 
@@ -821,9 +813,9 @@ failures for GET, HEAD, OPTIONS, TRACE, and QUERY. Asking either API to retry
 POST, PUT, PATCH, DELETE, or CONNECT fails before the request is opened. Permission,
 protocol, and cancellation errors are returned immediately, and HTTP status
 codes do not trigger retries. Explicit proxy configuration is available through
-`HTTPProxy` and `HTTPClient.create_with_proxy`. Retry delays use the current
-bounded exponential runtime policy; status-based retries and public backoff
-configuration are not available.
+`HTTPProxy` and `HTTPClient.create_with_proxy`. These two methods use the
+built-in backoff; status-based retries and configurable delays are in
+`request_with_retry_policy`.
 
 ## Cookies
 
@@ -888,24 +880,26 @@ forced HTTP/3 protocol returns `HTTPError.Protocol`.
 
 ## Query, route, and form parameters
 
-Missing values use `Option`; malformed typed values use `Result`:
+`request.query_parameters()` and `url.query_parameters()` return a `Result` with
+the decoded `HTTPQueryParameters`. A missing value is `null`; a typed read such
+as `get_int32` returns `HTTPParameter.Value`, `Absent`, or `Invalid`:
 
 ```zirk
-inmut search = request.query.get("search");
-
-match request.query.parse<Int>("page") {
-    Ok(Some(page)) => stdout.println(page);
-    Ok(None) => stdout.println("default page");
-    Error(error) => stderr.println(error);
+fn page_of(request: HTTPRequest): Int32 {
+    return match request.query_parameters() {
+        Ok(query) => match query.get_int32("page") {
+            HTTPParameter.Value(page) => page;
+            _ => 1;
+        };
+        Error(error) => 1;
+    };
 }
 ```
 
 Route parameters use `:name`, consistent with Zirk's established placeholder
-syntax. They are accessed with collection indexing:
-
-```zirk
-inmut id = request.params["id"];
-```
+syntax. The route handler receives them as `HTTPRouteParameters` and reads one
+with `parameters.get("id")` or a typed read such as
+`parameters.get_int32("id")`.
 
 `HTTPFormData.create()` builds URL-encoded form bodies. Add each name/value pair
 with `add`; duplicate names and insertion order are preserved. `add` returns a
@@ -1018,7 +1012,7 @@ match HTTPMultipartData.parse(request) {
 
 ## Servers and routing
 
-The current bundled preview uses `HTTPRouter` with an explicit listener. A
+The server uses `HTTPRouter` with an explicit listener. A
 plain TCP server can serve a bounded number of requests:
 
 ```zirk
@@ -1054,8 +1048,8 @@ seconds to drain; if streams remain, the connection is dropped and the call
 returns `HTTPError.Timeout`. It requires negotiated `h2`; it returns a protocol error
 if TLS selected HTTP/1.1. For long-lived plain or TLS service, use
 `router.serve_forever(listener)` or `router.serve_tls_forever(listener)`.
-Both admit one connection at a time until the owner task is cancelled; task
-cleanup releases the listener.
+Both accept connections until the owner task is cancelled, each on its own
+task; task cleanup releases the listener.
 
 A handler has the conceptual form:
 
@@ -1124,7 +1118,7 @@ one-shot body to the streaming reader.
 
 ## Middleware
 
-The bundled preview installs middleware on an `HTTPRouter`:
+Middleware is installed on an `HTTPRouter`:
 
 ```zirk
 fn logging(request: HTTPRequest, next: HTTPNext): HTTPResponse {
@@ -1158,14 +1152,15 @@ registration order, and the continuation chain.
 
 ## Compression and representation limits
 
-The native client preview advertises `br`, `gzip`, and `deflate` when the
+The native client advertises `br`, `gzip`, and `deflate` when the
 caller does not provide `Accept-Encoding`. It incrementally decodes up to four
 stacked `Content-Encoding` layers, in reverse order of application, on a Tokio
 worker and removes `Content-Encoding` and `Content-Length` before returning the
 response. A caller-supplied `Accept-Encoding` is validated, and a response
 using a coding with quality zero fails with `HTTPError.Protocol`. Compressed
 input and expanded output are each limited to 16 MiB; expansion of the whole
-stack is also limited to 1000:1. Decoded chunks pass through a two-item bounded
+stack is also limited to 1000:1. Both limits apply to what every coding layer
+produces, not only the last one. Decoded chunks pass through a two-item bounded
 queue, and each worker iteration yields after at most 64 KiB of output.
 Synchronous codec polling has a cumulative two-second CPU budget per body.
 Invalid and unsupported codings fail closed.
@@ -1180,7 +1175,9 @@ runs on Tokio workers. The codec applies a cumulative two-second CPU budget per
 body, excluding async waits. It returns an empty 406 response when identity
 is forbidden and no supported coding is acceptable. The server incrementally
 decodes stacked `Content-Encoding` layers on incoming requests before
-dispatching them, with the same compressed, expanded, ratio, and queue bounds.
+dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3, with the same compressed,
+expanded, ratio, time and queue bounds; receiving and decoding a request body
+share one 60-second deadline.
 Invalid or truncated coding data fails with a typed protocol error; byte-limit
 and expansion-ratio violations fail with a typed body-limit error.
 
@@ -1191,7 +1188,7 @@ and `HTTPClient.create_with_proxy`. Use
 `HTTPClient.create_with_proxy_and_trust_roots(proxy, roots)` when a proxied
 HTTPS client must use caller-supplied roots; those roots authenticate HTTPS
 proxy and destination TLS peers independently by their own hostnames. The
-current preview supports HTTP and HTTPS forward proxies: HTTP requests use
+client supports HTTP and HTTPS forward proxies: HTTP requests use
 absolute-form targets, and HTTPS uses CONNECT followed by destination TLS.
 `HTTPProxy.address()` returns the configured proxy URL without exposing its
 separately stored credentials.
@@ -1208,7 +1205,7 @@ An approved compiled-Zirk loopback test verifies authenticated HTTPS-proxy
 proxy credential out of the destination tunnel.
 
 Caching is opt-in through `HTTP.get_cached(url)` or
-`HTTP.request_cached(method, url, body, headers)`. The current native preview
+`HTTP.request_cached(method, url, body, headers)`. The native client
 keeps a bounded process-local cache partitioned by the approved project and
 manifest. It stores complete GET, HEAD, or QUERY responses with explicit
 freshness from `Cache-Control: max-age` or a valid `Expires` date (using
@@ -1225,7 +1222,7 @@ contacting the origin; malformed cache directives fail closed. Other methods
 passed to `request_cached` are sent normally and never stored. Ordinary
 `HTTP.get` and `HTTP.request` never read or write this cache.
 
-The preview follows a conservative subset of [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html)
+The cache follows a conservative subset of [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html)
 and applies QUERY cache identity from [RFC 10008](https://www.rfc-editor.org/rfc/rfc10008.html).
 
 Retries are opt-in, bounded to four attempts, and restricted to transport or
@@ -1247,11 +1244,11 @@ returned.
 
 ## SSE
 
-The native preview includes a demand-driven client. `next_event()` reads only
+The library includes a demand-driven client. `next_event()` reads only
 until one complete event is available, so consumers control backpressure:
 
 ```zirk
-match HTTPEventStream.connect(URL("https://example.com/events")) {
+match HTTPEventStream.connect(url) {
     Ok(events) => {
         loop {
             match events.next_event() {
@@ -1305,7 +1302,7 @@ second and above one hour on macOS aarch64 and Linux ARM64 Docker.
 > **Availability:** `HTTPWebSocket` provides bounded HTTP/1.1 and TLS HTTP/2
 > extended CONNECT (RFC 8441) clients, plus an opt-in HTTP/3 client using
 > RFC 9220 extended CONNECT when the runtime is built with its `http3` feature.
-> The server preview supports HTTP/1.1 and TLS HTTP/1.1 or HTTP/2. Supported
+> The server supports HTTP/1.1 and TLS HTTP/1.1 or HTTP/2. Supported
 > transports provide typed messages, origin/subprotocol policy, and close
 > handshakes.
 
@@ -1436,10 +1433,9 @@ allow_tls12)` allow applications to supply bounded DER trust roots instead of
 platform roots. A compiled-Zirk macOS loopback E2E verifies TLS certificate
 validation with a caller-provided root, ALPN negotiation, RFC 8441 extended
 CONNECT, Origin and subprotocol negotiation, text exchange, and close. The
-implemented preview passes the native full-workspace matrix on all four
-supported targets. Extended hostile HTTP/2 combinations beyond the recorded
-fixtures, mutual TLS client authentication, and other explicitly staged
-protocol contracts remain outside the current preview.
+baseline passes the native full-workspace matrix on all four
+supported targets. A client created with a TLS
+identity presents it for WebSocket too.
 
 `close()` sends a normal close handshake. `close_with(code, reason)` validates
 the application-selected close code and UTF-8 reason, sends the close frame,
@@ -1477,7 +1473,7 @@ and known cleanup limitations are tracked in the
 
 ## Protocol versions
 
-The current server preview supports HTTP/1.1, TLS ALPN negotiation of HTTP/2,
+The server supports HTTP/1.1, TLS ALPN negotiation of HTTP/2,
 and opt-in bounded HTTP/3 listeners.
 `serve_tls_many` handles a caller-bounded number of multiplexed streams on one
 accepted HTTP/2 TLS connection and gracefully shuts it down after the final
@@ -1572,13 +1568,71 @@ Linux ARM64. Broader HTTP/2 conformance remains pending. A malformed message is 
 connection is closed or reset when reuse could permit request smuggling.
 
 The native server enforces fixed runtime bounds for request lines and URLs,
-header count and bytes, buffered and decoded bodies, form and multipart data,
-uploads, routes, and active protocol streams. `HTTPServerOptions` adjusts the
-connection, request, handler and timing limits of the controlled serving
-methods, not those size bounds. Finite serving methods take the number of
-accepted requests or streams in their `max_requests` arguments. Handler
-deadlines are cooperative and can be exceeded by a handler that does not reach
-a cancellation point.
+form data, uploads, routes, and active protocol streams. `HTTPServerOptions`
+adjusts the connection, request, concurrency and drain limits of the controlled
+serving methods. Finite serving methods take the number of accepted requests or
+streams in their `max_requests` arguments.
+
+### Server limits
+
+`HTTPServerLimits` bounds the headers, body, multipart parts, and handler time
+of each request. It is immutable, and every serving method of `HTTPServer`,
+`HTTPServerControl` and `HTTPRouter` accepts it as its last parameter,
+`limits`. A call without it uses `HTTPServerLimits.defaults()`.
+
+```zirk
+import { HTTPServerLimits } from std.http;
+import { stdout } from std.io;
+
+fn main(): Void {
+    match HTTPServerLimits.create(max_body_bytes: 65536, handler_timeout_ms: 5000) {
+        Ok(limits) => stdout.println(limits.max_body_bytes());
+        Error(error) => stdout.println(error.to_string());
+    }
+}
+```
+
+| Parameter of `create` | Default | Accepted values |
+|---|---|---|
+| `max_header_bytes` | 65536 | 1 to 65536 |
+| `max_header_count` | 256 | 1 to 256 |
+| `max_body_bytes` | 16777216 (16 MiB) | 0 to 16777216 |
+| `max_multipart_parts` | 256 | 1 to 256 |
+| `handler_timeout_ms` | 30000 (30 s) | 1 to 3600000 (1 h) |
+
+A value outside its range gives `HTTPError.InvalidArgument` from `create`, so
+it is reported before anything listens.
+
+**The size limits can only be lowered.** Each maximum equals the default. The
+server holds a request's headers and body in memory, for each of the
+connections it has open at once, so these bounds are what keeps the memory of
+one connection, and of the process, bounded whatever values a program chooses.
+Handler time does not change the memory of a connection, so it can be raised,
+up to one hour, after which a stuck handler still frees its place.
+
+- Header bytes are the sum of the lengths of the field names and values.
+  HTTP/2 and HTTP/3 pseudo-fields do not count. A request over either header
+  limit receives `431`. HTTP/2 also keeps the protocol stack's own bound on
+  the header list, 16 KiB by default.
+- The body limit applies to the body as received and to the decoded body. A
+  request over it, compressed or not, receives `413` and the handler does not
+  run.
+- A `multipart/form-data` request with more parts than a lowered limit
+  receives `413` before the handler runs. With the default of 256, the
+  handler's own multipart parsing reports `TooManyFields`.
+- A refused request ends its HTTP/1.1 connection, so nothing left on it is read
+  as another request. In HTTP/2 and HTTP/3 only its stream ends.
+- A handler that runs past its time is cancelled and the client receives
+  `503`. Cancellation is cooperative: a handler that does not reach a
+  cancellation point runs to its end, although the client already has the
+  `503`. The handler's time does not cut a response that has already started.
+  The task that called the serving method is not cancelled. `serve_once`,
+  `serve_next`, `serve_tls_once` and a `serve_tls_many` of one request then
+  return `HTTPError.Timeout`; a method that serves several requests carries
+  on.
+- A WebSocket method applies only the header limits, to the upgrade request. A
+  session has no handler time limit, and `max_body_bytes`,
+  `max_multipart_parts` and `handler_timeout_ms` do not apply to it.
 
 ## Errors and cancellation
 
@@ -1586,9 +1640,7 @@ The current bundled API returns the closed `HTTPError` enum for URL,
 permission, transport/protocol, body, timeout, cancellation, redirect, and
 method failures. `HTTPHeaderError`, `HTTPRouteError`, and
 `HTTPStreamProducerError` describe header validation, route registration, and
-stream-producer outcomes. The broader target contract may split these into
-more specialized error families; those families are not current public types.
-HTTP status codes remain ordinary responses rather than transport failures.
+stream-producer outcomes. HTTP status codes remain ordinary responses rather than transport failures.
 
 `HTTPClientOptions` currently configures bounded connect,
 response-header, and response-idle timeouts, independently from the bounded
@@ -1596,9 +1648,9 @@ origin pool. Cancellation stops pending DNS/connect work, resets or closes the
 affected protocol stream, releases pool capacity, removes temporary resources,
 and never leaves detached handlers.
 
-These client timeout settings are not server limits. The server's protocol
-bounds remain fixed runtime policy; only request/stream counts exposed by a
-serving method are caller-configurable in the current API.
+These client timeout settings are not server limits. The server's limits are
+configured with `HTTPServerLimits` and, for the controlled serving methods,
+`HTTPServerOptions`.
 
 ## Standards baseline
 

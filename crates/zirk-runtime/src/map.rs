@@ -2,7 +2,9 @@
 
 use std::ffi::c_void;
 
-use crate::ordered::{CollectionTextField, CompositeKey, OrderedMap, TemporaryRoots};
+use crate::ordered::{
+    CollectionTextField, CompositeKey, IncomingRoots, OrderedMap, TemporaryRoots, UnionField,
+};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
@@ -258,6 +260,24 @@ pub unsafe extern "C" fn zirk_rt_map_new_with_text_fields(
     map
 }
 
+impl CollectionUnionRoot {
+    fn field(&self) -> UnionField<'_> {
+        UnionField {
+            offset: self.offset,
+            descriptor: self.descriptor,
+            present_offset: self.present_offset,
+            enum_guards: &self.enum_guards,
+        }
+    }
+}
+
+/// The metadata of unions that start `base` bytes into each array element.
+fn union_words(roots: &[CollectionUnionRoot], base: usize, words: &mut Vec<usize>) {
+    for root in roots {
+        root.field().encode(base, words);
+    }
+}
+
 /// Decodes records of `[value offset, descriptor, present offset, guard count,
 /// (enum tag offset, expected tag)*]` words generated for a collection layout.
 unsafe fn collection_union_roots(
@@ -426,14 +446,17 @@ unsafe fn snapshot_array(
     element_align: usize,
     reference_offsets: *const usize,
     reference_offset_count: usize,
+    unions: &[usize],
 ) -> *mut c_void {
     unsafe {
-        crate::array::zirk_rt_array_new_with_layout(
+        crate::array::zirk_rt_array_new_with_union_layout(
             length,
             element_size,
             element_align,
             reference_offsets,
             reference_offset_count,
+            unions.as_ptr(),
+            unions.len(),
         )
     }
 }
@@ -462,6 +485,10 @@ pub unsafe extern "C" fn zirk_rt_map_keys(
         "Map.keys element layout differs from the stored key layout"
     );
     let entries = &map_body.entries;
+    // Materializing text keys allocates while only this function holds the array.
+    let _map = TemporaryRoots::keeping(map);
+    let mut unions = Vec::new();
+    union_words(&map_body.key_union_roots, 0, &mut unions);
     let result = unsafe {
         snapshot_array(
             entries.len(),
@@ -469,9 +496,9 @@ pub unsafe extern "C" fn zirk_rt_map_keys(
             element_align,
             reference_offsets,
             reference_offset_count,
+            &unions,
         )
     };
-    // Materializing text keys allocates while only this function holds the array.
     let _result = TemporaryRoots::keeping(result);
     match entries {
         MapEntries::Words(entries) => {
@@ -486,10 +513,9 @@ pub unsafe extern "C" fn zirk_rt_map_keys(
         }
         MapEntries::Composite(entries) => {
             for (index, (key, _)) in entries.iter().enumerate() {
-                let (bytes, _roots) = key
-                    .materialize(&map_body.key_text_fields)
-                    .expect("materialize composite map key");
-                unsafe { crate::array::write_bytes(result, index, element_size, &bytes) };
+                unsafe {
+                    key.write_into(&map_body.key_text_fields, result, index, element_size, 0)
+                };
             }
         }
     }
@@ -518,6 +544,9 @@ pub unsafe extern "C" fn zirk_rt_map_values(
         "Map.values element layout differs from the stored value layout"
     );
     let entries = &map_body.entries;
+    let _map = TemporaryRoots::keeping(map);
+    let mut unions = Vec::new();
+    union_words(&map_body.value_union_roots, 0, &mut unions);
     let result = unsafe {
         snapshot_array(
             entries.len(),
@@ -525,6 +554,7 @@ pub unsafe extern "C" fn zirk_rt_map_values(
             element_align,
             reference_offsets,
             reference_offset_count,
+            &unions,
         )
     };
     match entries {
@@ -577,6 +607,10 @@ pub unsafe extern "C" fn zirk_rt_map_entries(
         "Map.entries value layout differs from the stored value layout"
     );
     let entries = &map_body.entries;
+    let _map = TemporaryRoots::keeping(map);
+    let mut unions = Vec::new();
+    union_words(&map_body.key_union_roots, key_offset, &mut unions);
+    union_words(&map_body.value_union_roots, value_offset, &mut unions);
     let result = unsafe {
         snapshot_array(
             entries.len(),
@@ -584,6 +618,7 @@ pub unsafe extern "C" fn zirk_rt_map_entries(
             tuple_align,
             reference_offsets,
             reference_offset_count,
+            &unions,
         )
     };
     let _result = TemporaryRoots::keeping(result);
@@ -625,11 +660,14 @@ pub unsafe extern "C" fn zirk_rt_map_entries(
         }
         MapEntries::Composite(entries) => {
             for (index, (key, value)) in entries.iter().enumerate() {
-                let (key_bytes, _roots) = key
-                    .materialize(&map_body.key_text_fields)
-                    .expect("materialize composite map entry key");
                 unsafe {
-                    crate::array::write_bytes_at(result, index, tuple_size, key_offset, &key_bytes);
+                    key.write_into(
+                        &map_body.key_text_fields,
+                        result,
+                        index,
+                        tuple_size,
+                        key_offset,
+                    );
                     crate::array::write_bytes_at(
                         result,
                         index,
@@ -699,6 +737,24 @@ unsafe fn map_set_bytes(map: *mut c_void, key: &[u8], value: &[u8]) -> i32 {
                 else {
                     return 2;
                 };
+                // Snapshotting allocates, and neither the key nor the value is
+                // in the map yet.
+                let mut incoming = IncomingRoots::new();
+                unsafe {
+                    incoming.add(
+                        key.as_ptr(),
+                        &body.key_reference_offsets,
+                        body.key_union_roots.iter().map(CollectionUnionRoot::field),
+                    );
+                    incoming.add(
+                        value.as_ptr(),
+                        &body.value_reference_offsets,
+                        body.value_union_roots
+                            .iter()
+                            .map(CollectionUnionRoot::field),
+                    );
+                }
+                let _incoming = incoming.enter();
                 let Ok(_roots) = composite.snapshot_handles(&body.key_text_fields) else {
                     return 2;
                 };
@@ -924,60 +980,62 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
         }
         return snapshots_array(&keys);
     }
-    let mut snapshot_roots = Vec::new();
-    // Text keys are materialized one by one into the rooted result.
-    let mut texts = Vec::new();
-    let (key_size, key_offsets, mut keys): (usize, Vec<usize>, Vec<Vec<u8>>) = if map.is_null() {
-        (WORD, Vec::new(), Vec::new())
-    } else {
-        let map_body = unsafe { &*body(map) };
-        let keys = match &map_body.entries {
-            MapEntries::Words(entries) => entries.iter().map(|(key, _)| key.clone()).collect(),
-            MapEntries::Text(entries) => {
-                let mut text_keys: Vec<_> = entries.iter().map(|(key, _)| key.clone()).collect();
-                if sorted {
-                    text_keys.sort();
-                }
-                texts = text_keys;
-                vec![vec![0; map_body.key_size]; texts.len()]
-            }
-            MapEntries::Composite(entries) => entries
-                .iter()
-                .map(|(key, _)| {
-                    let (bytes, roots) = key
-                        .materialize(&map_body.key_text_fields)
-                        .expect("materialize composite map snapshot key");
-                    snapshot_roots.push(roots);
-                    bytes
-                })
-                .collect(),
+    if map.is_null() {
+        return unsafe {
+            crate::array::zirk_rt_array_new_with_layout(0, WORD, WORD, std::ptr::null(), 0)
         };
-        // A text key is always written as a new String, which the array must trace.
-        let key_offsets = match &map_body.entries {
-            MapEntries::Text(_) if map_body.key_size > WORD => vec![WORD],
-            MapEntries::Text(_) => vec![0],
-            _ => map_body.key_reference_offsets.to_vec(),
-        };
-        (map_body.key_size, key_offsets, keys)
-    };
-    if sorted {
-        keys.sort_unstable();
     }
+    // Text keys allocate while only this function holds the array.
+    let _map = TemporaryRoots::keeping(map);
+    let map_body = unsafe { &*body(map) };
+    let size = map_body.key_size;
+    // A text key is always written as a new String, which the array must trace.
+    let offsets = match &map_body.entries {
+        MapEntries::Text(_) if size > WORD => vec![WORD],
+        MapEntries::Text(_) => vec![0],
+        _ => map_body.key_reference_offsets.to_vec(),
+    };
+    let mut unions = Vec::new();
+    union_words(&map_body.key_union_roots, 0, &mut unions);
     let array = unsafe {
-        crate::array::zirk_rt_array_new_with_layout(
-            keys.len(),
-            key_size,
-            key_size.max(1).next_power_of_two(),
-            key_offsets.as_ptr(),
-            key_offsets.len(),
+        snapshot_array(
+            map_body.entries.len(),
+            size,
+            size.max(1).next_power_of_two(),
+            offsets.as_ptr(),
+            offsets.len(),
+            &unions,
         )
     };
     let _array = TemporaryRoots::keeping(array);
-    for (index, key) in keys.iter().enumerate() {
-        unsafe { crate::array::write_bytes(array, index, key_size, key) };
-    }
-    for (index, text) in texts.iter().enumerate() {
-        write_text_key(array, index, key_size, 0, key_size, text.as_deref());
+    match &map_body.entries {
+        MapEntries::Words(entries) => {
+            let mut keys: Vec<&Vec<u8>> = entries.iter().map(|(key, _)| key).collect();
+            if sorted {
+                keys.sort_unstable();
+            }
+            for (index, key) in keys.into_iter().enumerate() {
+                unsafe { crate::array::write_bytes(array, index, size, key) };
+            }
+        }
+        MapEntries::Text(entries) => {
+            let mut keys: Vec<&Option<Box<str>>> = entries.iter().map(|(key, _)| key).collect();
+            if sorted {
+                keys.sort();
+            }
+            for (index, key) in keys.into_iter().enumerate() {
+                write_text_key(array, index, size, 0, size, key.as_deref());
+            }
+        }
+        MapEntries::Composite(entries) => {
+            let mut keys: Vec<&CompositeKey> = entries.iter().map(|(key, _)| key).collect();
+            if sorted {
+                keys.sort_by(|left, right| left.order_bytes().cmp(right.order_bytes()));
+            }
+            for (index, key) in keys.into_iter().enumerate() {
+                unsafe { key.write_into(&map_body.key_text_fields, array, index, size, 0) };
+            }
+        }
     }
     array
 }

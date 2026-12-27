@@ -1,0 +1,89 @@
+// std.path, written from docs/handbook/04-standard-library/04-std-path.md.
+import { stdout } from std.io;
+import { Path, PathError, PathStyle } from std.path::path;
+
+fn text(value: String?): String {
+    return match value { null => "null"; found => "[{found}]"; };
+}
+
+fn path(value: Path?): String {
+    return match value { null => "null"; found => found.as_string(); };
+}
+
+fn result(value: Result<Path, PathError>): String {
+    return match value {
+        Ok(found) => found.as_string();
+        Error(error) => "error {error}";
+    };
+}
+
+fn row(source: Path): String {
+    return "{text(source.name(PathStyle.Posix))} {text(source.stem(PathStyle.Posix))} {text(source.extension(PathStyle.Posix))}";
+}
+
+fn main(): Void {
+    inmut base = Path.of("project");
+    inmut source = base.join("src", PathStyle.Posix).join("main.zrk", PathStyle.Posix);
+    stdout.println(source.as_string());
+    stdout.println(path(source.parent(PathStyle.Posix)));
+    for part in source.components(PathStyle.Posix) { stdout.println(part); }
+    stdout.println(Path.of("a/./b/../c").normalize(PathStyle.Posix).as_string());
+    stdout.println(Path.of("a/b").equals(Path.of("a/./b"), PathStyle.Posix));
+    stdout.println(Path.of("a/b").equals(Path.of("A/b"), PathStyle.Posix));
+
+    stdout.println(row(Path.of("a/archive.tar.gz")));
+    stdout.println(row(Path.of(".gitignore")));
+    stdout.println(row(Path.of("dir/name/")));
+    stdout.println(row(Path.of("foo.")));
+    stdout.println(row(Path.of("/")));
+    stdout.println(row(Path.of("a/..")));
+
+    inmut file = Path.of("a/b.txt");
+    stdout.println(result(file.with_name("c.md", PathStyle.Posix)));
+    stdout.println(result(file.with_stem("c", PathStyle.Posix)));
+    stdout.println(result(file.with_extension("md", PathStyle.Posix)));
+    stdout.println(result(file.with_extension("", PathStyle.Posix)));
+    stdout.println(result(Path.of("/").with_name("c", PathStyle.Posix)));
+    stdout.println(result(file.with_name("", PathStyle.Posix)));
+    stdout.println(result(file.with_name(".", PathStyle.Posix)));
+    stdout.println(result(file.with_name("..", PathStyle.Posix)));
+    stdout.println(result(file.with_name("x/y", PathStyle.Posix)));
+    stdout.println(result(file.with_name("x\0y", PathStyle.Posix)));
+    stdout.println(result(file.with_name("x:y", PathStyle.Windows)));
+    stdout.println(result(file.with_name("x:y", PathStyle.Posix)));
+    stdout.println(result(Path.of("/").with_stem("c", PathStyle.Posix)));
+    stdout.println(result(Path.of("/").with_extension("c", PathStyle.Posix)));
+
+    inmut report = Path.of("C:\\data\\x.txt");
+    stdout.println(text(report.stem(PathStyle.Windows)));
+    stdout.println(result(report.with_extension("md", PathStyle.Windows)));
+    stdout.println(text(report.name(PathStyle.Posix)));
+    stdout.println(path(Path.of("\\\\server\\share\\x").parent(PathStyle.Windows)));
+    stdout.println(base.join("/etc", PathStyle.Posix).as_string());
+
+    // Names that are not Unicode.
+    stdout.println(text(source.to_text()));
+    inmut bytes = source.native_bytes();
+    stdout.println(bytes.length);
+    stdout.println(
+        match Path.from_native_bytes(bytes) {
+        Ok(again) => again.as_string();
+        Error(error) => "error {error}";
+    },
+    );
+    stdout.println(Path.of(source.native_spelling()).as_string());
+    inmut bad: Array<Byte> = [97 as Byte, 255 as Byte];
+    match Path.from_native_bytes(bad) {
+        Ok(odd) => {
+            stdout.println(odd.as_string() == "a\u{fffd}");
+            stdout.println(text(odd.to_text()));
+            stdout.println(odd.native_bytes().length);
+            stdout.println(Path.of(odd.native_spelling()).equals(odd, PathStyle.Posix));
+        }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    inmut nul: Array<Byte> = [97 as Byte, 0 as Byte];
+    stdout.println(result(Path.from_native_bytes(nul)));
+}
+
+main();

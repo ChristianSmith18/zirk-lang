@@ -16,6 +16,7 @@ mod carry;
 #[path = "lower_equality.rs"]
 mod equality;
 mod temporal_library;
+mod unions;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
@@ -2511,6 +2512,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             name: "zirk_rt_monotonic_nanos".to_string(),
             params: Vec::new(),
             return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_epoch".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_wake".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_park".to_string(),
+            params: vec![IrType::Int(IntWidth::I64), nanos],
+            return_type: IrType::Int(IntWidth::U32),
         },
         ExternFn {
             name: "zirk_rt_local_offset_seconds".to_string(),
@@ -5372,7 +5388,7 @@ fn http_method_property_value(variant: &str, property: &str) -> bool {
 /// that suffix is a compiler detail that must never surface in rendered
 /// output (`universal-to-string-and-multiline-strings`).
 fn surface_name(interned: &str) -> &str {
-    interned.split("$local$").next().unwrap_or(interned)
+    ast::declared_name(interned.split("$local$").next().unwrap_or(interned))
 }
 
 /// Converts a frontend type into an IR type.
@@ -5538,6 +5554,13 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
         Base::Param(id) => {
             let mut key = vec![45];
             key.extend_from_slice(&id.to_be_bytes());
+            return key;
+        }
+        Base::Tuple(_) | Base::Intersection(_) | Base::EnumInstance(_) | Base::Contract(_) => {
+            let mut key = vec![60];
+            key.extend_from_slice(
+                describe(Type::of(member), &TypeNamesResolver(checked)).as_bytes(),
+            );
             return key;
         }
         _ => unreachable!("checker rejects unsupported union alternatives: {member:?}"),
@@ -6232,6 +6255,30 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
     }
 }
 
+/// The first member of a written union or intersection, on its own. It is
+/// held by the reference itself, except an object shape, which only the
+/// reference's type expression keeps.
+fn first_written_member(reference: &ast::TypeRef) -> ast::TypeRef {
+    let mut first = reference.clone();
+    // `&` binds closer than `|`, so a union's first member keeps its `&`.
+    if first.union_with.is_empty() {
+        first.intersection_with.clear();
+    } else {
+        first.union_with.clear();
+    }
+    let mut expression = reference.expression.as_deref();
+    while let Some(
+        ast::TypeExpr::Union { members, .. } | ast::TypeExpr::Intersection { members, .. },
+    ) = expression
+    {
+        expression = members.first();
+    }
+    first.expression = expression
+        .filter(|expression| matches!(expression, ast::TypeExpr::Object { .. }))
+        .map(|expression| Box::new(expression.clone()));
+    first
+}
+
 impl<'a> FunctionLowering<'a> {
     /// Returns a direct `Concurrent.of` call and its optional timeout duration
     /// from a checked terminal. Lowering reads the original AST so duration
@@ -6692,6 +6739,42 @@ impl<'a> FunctionLowering<'a> {
         ty
     }
 
+    /// The type the checker decided for a written `A & B`, looked up by its
+    /// members after generic substitution. An intersection that still names a
+    /// type parameter is not compilable, so it never gets here.
+    fn resolve_written_intersection(&self, reference: &ast::TypeRef) -> Type {
+        let first = first_written_member(reference);
+        let members: Vec<Base> = std::iter::once(&first)
+            .chain(reference.intersection_with.iter())
+            .map(|member| self.resolve_written_type(member).base)
+            .collect();
+        let intersections = &self.checked.intersections;
+        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let same = |left: &[Base], right: &[Base]| {
+            left.len() == right.len() && left.iter().all(|base| right.contains(base))
+        };
+        let decided = self
+            .checked
+            .intersection_reductions
+            .iter()
+            .find(|(members, _)| same(members, &written))
+            .and_then(|(_, reduced)| match reduced.as_slice() {
+                [single] => Some(*single),
+                reduced => intersections
+                    .iter()
+                    .position(|candidate| {
+                        same(
+                            &zirk_sema::flatten_intersection(intersections, candidate),
+                            reduced,
+                        )
+                    })
+                    .map(|id| Base::Intersection(id as u32)),
+            });
+        Type::of(decided.unwrap_or_else(|| {
+            panic!("internal compiler error: the checker decided no type for {written:?}")
+        }))
+    }
+
     /// Resolves a written type reference the same way the checker's own
     /// `resolve_type` did, but against lowering's tables — needed because a
     /// generic class's annotation (`Box<Int32>`) names its arguments in the
@@ -6700,6 +6783,14 @@ impl<'a> FunctionLowering<'a> {
     /// (roadmap task 11.1). A bare `Box` without arguments is the ordinary,
     /// unspecialized class it always was.
     fn resolve_written_type(&self, reference: &ast::TypeRef) -> Type {
+        // `Null` is the absent member of a union, not a declaration.
+        if reference.name == "Null"
+            && reference.arguments.is_empty()
+            && reference.union_with.is_empty()
+            && reference.intersection_with.is_empty()
+        {
+            return Type::of(Base::Null);
+        }
         // In `1 | 2` the reference holds the first literal and `union_with`
         // the rest, which the union arm below reads.
         if reference.union_with.is_empty()
@@ -6737,6 +6828,10 @@ impl<'a> FunctionLowering<'a> {
                     .position(|candidate| *candidate == canonical)
                     .expect("the checker interned every temporal singleton it type-checked");
                 return Type::of(Base::Singleton(id as u32));
+            }
+            // `null` in a union is the ordinary nullable bit, not a literal.
+            if let ast::TypeValue::Null(_) = value {
+                return Type::of(Base::Null);
             }
             let expression = match value {
                 ast::TypeValue::Int(value) => ast::Expr::Int(value.clone()),
@@ -6805,13 +6900,15 @@ impl<'a> FunctionLowering<'a> {
             return Type::of(Base::Shape(id as u32));
         }
 
+        if !reference.intersection_with.is_empty() && reference.union_with.is_empty() {
+            return self.resolve_written_intersection(reference);
+        }
+
         // Transparent aliases can target a source union. Resolve every member
         // against the checker's already-normalized table so layout ids stay
         // identical across signatures, fields, collections, and captures.
         if !reference.union_with.is_empty() {
-            let mut first = reference.clone();
-            first.union_with.clear();
-            first.expression = None;
+            let first = first_written_member(reference);
             let members = std::iter::once(first)
                 .chain(reference.union_with.iter().cloned())
                 .map(|member| self.resolve_written_type(&member))
@@ -7206,7 +7303,8 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let target = zirk_sema::substitute_alias_type_ref(&target, &substitutions);
                 let mut resolved = self.resolve_written_type(&target);
-                resolved.nullable = reference.nullable;
+                // The target may be nullable on its own, as in `T? | String`.
+                resolved.nullable |= reference.nullable || target.nullable;
                 return resolved;
             }
             if let Some(id) = self.checked.enums.iter().position(|e| e.name == declared) {
@@ -7449,27 +7547,22 @@ impl<'a> FunctionLowering<'a> {
                 }
                 return value;
             }
+            // Another union, or a nullable value: the member it holds is
+            // only known when it runs.
+            if matches!(actual.base, Base::Union(_))
+                || (actual.nullable && actual.base != Base::Null)
+            {
+                let value = self.lower_expr(expr);
+                return self.widen_into_union(value, actual, expected, expr.span());
+            }
             if matches!(actual.base, Base::Null) {
                 // The nullable conversion below creates the absent union
                 // value with its explicit present flag.
             } else {
                 let members = &self.checked.unions[union_id as usize];
                 let actual_member = actual.without_null().base;
-                let exact_member = members.iter().find(|member| **member == actual_member);
-                // Union normalization may soundly absorb a numeric source
-                // type into a wider alternative (for example Int128 into
-                // Decimal). Materialize that widening before injecting the
-                // payload; matching only identical bases leaves an invalid
-                // scalar in the union's physical slot.
-                let numeric_member = members.iter().find(|member| {
-                    let numeric =
-                        |base| matches!(base, Base::Int(_) | Base::Float(_) | Base::Decimal);
-                    numeric(**member)
-                        && numeric(actual_member)
-                        && Type::of(**member).accepts(actual.without_null())
-                });
-                if let Some(member) = exact_member.or(numeric_member) {
-                    let canonical = union_member_canonical_key(*member, self.checked);
+                if let Some(member) = self.member_holding(union_id, members, actual_member) {
+                    let canonical = union_member_canonical_key(member, self.checked);
                     let layout = &self.module.union_types[union_id as usize];
                     let Some(variant) = layout
                         .canonical_alternatives
@@ -10365,6 +10458,58 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
     }
 
+    /// A range value keeps its step in a signed word, where a written
+    /// `UInt64` step of 2^63 or more would read as a descending one. Such a
+    /// value is refused when it is created; a `for` over the literal keeps no
+    /// value and takes any step.
+    fn reject_wide_range_step(
+        &mut self,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+        element: IrType,
+        span: Span,
+    ) -> (Operand, Operand, Operand) {
+        let start = self.spill(start, element, span);
+        let end = self.spill(end, element, span);
+        let step = self.spill(step, element, span);
+        let value = self.emit(InstKind::Load(step), element, span);
+        let limit = self.const_int_at(1 << 63, element, span);
+        let too_wide = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::GtEq,
+                left: value,
+                right: limit,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let fits = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: too_wide,
+            then_block: fail,
+            else_block: fits,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a range registered the native failures");
+        self.throw_native_failure(
+            native.invalid_step,
+            "a range value's step must be below 2^63",
+            span,
+        );
+        self.terminate(Terminator::Jump(fits));
+        self.current = fits;
+        (
+            self.emit(InstKind::Load(start), element, span),
+            self.emit(InstKind::Load(end), element, span),
+            self.emit(InstKind::Load(step), element, span),
+        )
+    }
+
     /// The range words are `i64`; a `UInt64` bound is stored biased so that
     /// signed comparisons order it.
     fn range_element_to_word(&mut self, value: Operand, element: IrType, span: Span) -> Operand {
@@ -11769,7 +11914,9 @@ impl<'a> FunctionLowering<'a> {
                 if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
                     && !matches!(&*e.right, ast::Expr::Null(_))
                     && !matches!(&*e.left, ast::Expr::Null(_))
-                    && self.value_equality_type(&e.left).is_some() =>
+                    && self
+                        .value_equality_type(&e.left)
+                        .is_some_and(|ty| self.compares_with(ty, &e.right)) =>
             {
                 let ty = self.value_equality_type(&e.left).expect("checked above");
                 self.lower_value_equality(e, ty, span)
@@ -11813,6 +11960,37 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr(&e.right);
+
+                if e.op == ast::BinaryOp::Sub
+                    && [&e.left, &e.right].iter().all(|side| {
+                        self.semantic_type(side)
+                            .is_some_and(|ty| ty.base == zirk_sema::Base::ZonedDateTime)
+                    })
+                {
+                    let span = e.span;
+                    let right_slot = self.spill(right, IrType::String, span);
+                    let left = self.emit(
+                        InstKind::Call {
+                            callee: "zirk_rt_zoned_datetime_instant".to_string(),
+                            args: vec![left],
+                        },
+                        IrType::Int(IntWidth::I128),
+                        span,
+                    );
+                    let left_slot = self.spill(left, IrType::Int(IntWidth::I128), span);
+                    let right = self.emit(InstKind::Load(right_slot), IrType::String, span);
+                    let right = self.emit(
+                        InstKind::Call {
+                            callee: "zirk_rt_zoned_datetime_instant".to_string(),
+                            args: vec![right],
+                        },
+                        IrType::Int(IntWidth::I128),
+                        span,
+                    );
+                    let left =
+                        self.emit(InstKind::Load(left_slot), IrType::Int(IntWidth::I128), span);
+                    return self.lower_timeline_difference(left, right, span);
+                }
 
                 // Civil temporal arithmetic (`date-and-time-types`) is
                 // decided before `Duration`'s own dispatch: `Time + 2h`
@@ -12292,8 +12470,21 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    // A `Duration` argument is its nanoseconds.
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_typed_args(&e.args, &args);
+                    if callee == "zirk_rt_timer_park" {
+                        let status = self.emit(
+                            InstKind::Call {
+                                callee: callee.to_string(),
+                                args,
+                            },
+                            IrType::Int(IntWidth::U32),
+                            span,
+                        );
+                        self.lower_sleep_status(status, span);
+                        return self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+                    }
                     return self.emit(
                         InstKind::Call {
                             callee: callee.to_string(),
@@ -12661,6 +12852,37 @@ impl<'a> FunctionLowering<'a> {
                                 self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::U64));
                             self.emit(
                                 InstKind::NetworkTlsPeerCertificateSha256 { handle, enum_id },
+                                returns,
+                                span,
+                            )
+                        }
+                        binding @ ("std.net.operation"
+                        | "std.net.dns_operation"
+                        | "std.net.tls_configuration_operation") => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("network operations return a typed Result enum")
+                            };
+                            let op =
+                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+                            let handle =
+                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+                            let data = self.lower_expr(&e.args[3].value);
+                            self.emit(
+                                InstKind::NetworkOperation {
+                                    entry: match binding {
+                                        "std.net.dns_operation" => NetworkEntry::Dns,
+                                        "std.net.tls_configuration_operation" => {
+                                            NetworkEntry::TlsConfiguration
+                                        }
+                                        _ => NetworkEntry::General,
+                                    },
+                                    op,
+                                    handle,
+                                    text,
+                                    data,
+                                    enum_id,
+                                },
                                 returns,
                                 span,
                             )
@@ -14821,6 +15043,25 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.server.apply_limits" => {
+                            let mut values = e
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    self.lower_expr_as(&arg.value, IrType::Int(IntWidth::U64))
+                                })
+                                .collect::<Vec<_>>()
+                                .into_iter();
+                            let mut next = || values.next().expect("five server limits");
+                            let inst = InstKind::HttpServerApplyLimits {
+                                header_bytes: next(),
+                                header_count: next(),
+                                body_bytes: next(),
+                                multipart_parts: next(),
+                                handler_timeout_ms: next(),
+                            };
+                            self.emit(inst, returns, span)
+                        }
                         "std.http.server.serve_http3" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("HTTP/3 server dispatch returns a typed Result enum")
@@ -15496,7 +15737,10 @@ impl<'a> FunctionLowering<'a> {
         let element = self.range_loop_element_type(range.span);
         let (start, end, step) = if element == unsigned_words {
             // Normalized as `UInt64`, then stored in the range's own words.
-            let (start, end, step) = self.lower_normalized_range(range, element, span);
+            let (mut start, mut end, mut step) = self.lower_normalized_range(range, element, span);
+            if range.step.is_some() {
+                (start, end, step) = self.reject_wide_range_step(start, end, step, element, span);
+            }
             let start = self.range_element_to_word(start, element, span);
             let end = self.range_element_to_word(end, element, span);
             (start, end, self.emit(InstKind::IntCast(step), i64_ty, span))
@@ -20193,6 +20437,76 @@ impl<'a> FunctionLowering<'a> {
         self.lower_throws_check(result, IrType::Void, span)
     }
 
+    /// Turns a sleep status into its error, then reaches the cancellation
+    /// checkpoint.
+    fn lower_sleep_status(&mut self, status: Operand, span: Span) -> Operand {
+        let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
+        let timer_full = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: timer_full_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let timer_error = self.new_block();
+        let check_duration = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: timer_full,
+            then_block: timer_error,
+            else_block: check_duration,
+        });
+        self.current = timer_error;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("native errors are registered");
+        self.throw_native_failure(
+            native.timer_capacity_error,
+            "executor timer capacity reached",
+            span,
+        );
+
+        self.current = check_duration;
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
+        let invalid_duration = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: invalid_duration_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let duration_error = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: invalid_duration,
+            then_block: duration_error,
+            else_block: cont,
+        });
+        self.current = duration_error;
+        self.throw_native_failure(native.native_error, "duration must not be negative", span);
+        self.current = cont;
+        let result = self.emit(InstKind::Undefined, IrType::Void, span);
+        // Unlike timer registration, sleep suspends and can deliver
+        // cancellation. Route it through the ordinary post-call
+        // checkpoint so lexical finally blocks run before Cancel.
+        self.lower_throws_check(result, IrType::Void, span)
+    }
+
     fn is_timer_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if matches!(&*field.object, ast::Expr::Path(base)
@@ -20267,75 +20581,7 @@ impl<'a> FunctionLowering<'a> {
                     IrType::Int(IntWidth::U32),
                     span,
                 );
-                let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
-                let timer_full = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: timer_full_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let timer_error = self.new_block();
-                let check_duration = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: timer_full,
-                    then_block: timer_error,
-                    else_block: check_duration,
-                });
-                self.current = timer_error;
-                let native = self
-                    .checked
-                    .native_exceptions
-                    .expect("native errors are registered");
-                self.throw_native_failure(
-                    native.timer_capacity_error,
-                    "executor timer capacity reached",
-                    span,
-                );
-
-                self.current = check_duration;
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
-                let invalid_duration = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: invalid_duration_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let duration_error = self.new_block();
-                let cont = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: invalid_duration,
-                    then_block: duration_error,
-                    else_block: cont,
-                });
-                self.current = duration_error;
-                self.throw_native_failure(
-                    native.native_error,
-                    "duration must not be negative",
-                    span,
-                );
-                self.current = cont;
-                let result = self.emit(InstKind::Undefined, IrType::Void, span);
-                // Unlike timer registration, sleep suspends and can deliver
-                // cancellation. Route it through the ordinary post-call
-                // checkpoint so lexical finally blocks run before Cancel.
-                self.lower_throws_check(result, IrType::Void, span)
+                self.lower_sleep_status(status, span)
             }
             "after" | "every" => {
                 let kind = if field.name.name == "after" {
@@ -20606,6 +20852,13 @@ impl<'a> FunctionLowering<'a> {
         });
 
         match &*expr.body {
+            // A `Void` expression body is run for its effect; it has no value.
+            ast::LambdaBody::Expr(e) if returns == IrType::Void => {
+                if !inner.lower_discarded_result(e, e.span()) {
+                    inner.lower_expr_for_effect(e);
+                }
+                inner.terminate(Terminator::Return(None));
+            }
             ast::LambdaBody::Expr(e) => {
                 let value = inner.lower_expr_as(e, returns);
                 inner.terminate(Terminator::Return(Some(value)));
@@ -29797,6 +30050,27 @@ impl<'a> FunctionLowering<'a> {
             ("sum", 0, IrType::Array(_) | IrType::List(_)) => {
                 Some(self.lower_sequence_sum(receiver, receiver_ty, element_ty, span))
             }
+            ("is_empty", 0, IrType::Array(_) | IrType::List(_)) => {
+                let length = self.emit(
+                    if matches!(receiver_ty, IrType::Array(_)) {
+                        InstKind::ArrayLength(receiver)
+                    } else {
+                        InstKind::ListLength(receiver)
+                    },
+                    IrType::Int(IntWidth::U64),
+                    span,
+                );
+                let zero = self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::U64), span);
+                Some(self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: length,
+                        right: zero,
+                    },
+                    IrType::Boolean,
+                    span,
+                ))
+            }
             ("count", 0, IrType::Array(_) | IrType::List(_)) => {
                 let length = self.emit(
                     if matches!(receiver_ty, IrType::Array(_)) {
@@ -29885,26 +30159,41 @@ impl<'a> FunctionLowering<'a> {
             ("remove", 1, IrType::List(_)) => {
                 let receiver_ty = self.value_types[&receiver.0];
                 let element_ty = self.array_list_element_type(receiver_ty);
-                let arg_ty = self.type_of(&call.args[0].value, call.args[0].value.span());
+                // An integer of another type than the elements is a position,
+                // also when a nullable or union element could hold it. The
+                // types are the checked ones, before any specialization, so
+                // the choice matches the result type the checker gave.
+                let is_index = {
+                    let checked_type =
+                        |expr: &ast::Expr| self.checked.expr_types.get(&expr.span()).copied();
+                    let element = match &*call.callee {
+                        ast::Expr::Field(field) => checked_type(&field.object),
+                        _ => None,
+                    }
+                    .and_then(|ty| match ty.base {
+                        Base::List(id) => self.checked.list_types.get(id as usize).copied(),
+                        _ => None,
+                    });
+                    checked_type(&call.args[0].value).is_some_and(|ty| {
+                        matches!(ty.base, Base::Int(_)) && !ty.nullable && Some(ty) != element
+                    })
+                };
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
-                if arg_ty == element_ty {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
+                if is_index {
+                    Some(self.lower_sequence_remove_at(
+                        receiver_slot,
+                        receiver_ty,
+                        element_ty,
+                        &call.args[0].value,
                         span,
                     ))
-                } else if matches!(arg_ty, IrType::Int(_)) {
-                    let index = self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::I64));
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(InstKind::ListRemove { receiver, index }, IrType::Void, span))
                 } else {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
+                    let needle = self.lower_expr_as(&call.args[0].value, element_ty);
+                    Some(self.lower_sequence_remove_value(
+                        receiver_slot,
+                        receiver_ty,
+                        (element_ty, element_sema),
+                        needle,
                         span,
                     ))
                 }
@@ -31762,6 +32051,122 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), IrType::Boolean, span)
+    }
+
+    /// `list.remove(index)`: removes the element at `index` and returns it.
+    fn lower_sequence_remove_at(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        element_ty: IrType,
+        index_expr: &ast::Expr,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::I64);
+        let index = self.lower_expr_as(index_expr, index_ty);
+        let index_slot = self.spill(index, index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+        let element = self.sequence_load(receiver, index, element_ty, span);
+        // The slot keeps a reference element rooted while the list lets go of
+        // it, which may move its buffer.
+        let removed = self.spill(element, element_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+        self.emit_effect(InstKind::ListRemove { receiver, index }, span);
+        self.emit(InstKind::Load(removed), element_ty, span)
+    }
+
+    /// `list.remove(value)`: removes the first element that is `==` to
+    /// `needle`, the one `contains` finds, and reports whether there was one.
+    fn lower_sequence_remove_value(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        (element_ty, element_sema): (IrType, Option<Type>),
+        needle: Operand,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let needle_slot = self.spill(needle, element_ty, span);
+        let zero = self.emit(InstKind::ConstInt(0), index_ty, span);
+        let index = self.spill(zero, index_ty, span);
+        let absent = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
+        let removed = self.spill(absent, IrType::Boolean, span);
+        let header = self.new_block();
+        let body = self.new_block();
+        let step = self.new_block();
+        let found = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Jump(header));
+
+        self.current = header;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let length = self.sequence_length(receiver, receiver_ty, span);
+        let more = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: position,
+                right: length,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: more,
+            then_block: body,
+            else_block: done,
+        });
+
+        self.current = body;
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let element = self.sequence_load(receiver, position, element_ty, span);
+        let needle = self.emit(InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.emit_element_equals((element_ty, element_sema), element, needle, span);
+        self.terminate(Terminator::Branch {
+            condition: equal,
+            then_block: found,
+            else_block: step,
+        });
+
+        self.current = found;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let position = self.emit(
+            InstKind::IntCast(position),
+            IrType::Int(IntWidth::I64),
+            span,
+        );
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        self.emit_effect(
+            InstKind::ListRemove {
+                receiver,
+                index: position,
+            },
+            span,
+        );
+        let present = self.emit(InstKind::ConstBool(true), IrType::Boolean, span);
+        self.emit_effect(InstKind::Store(removed, present), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = step;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let one = self.emit(InstKind::ConstInt(1), index_ty, span);
+        let next = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Add,
+                left: position,
+                right: one,
+            },
+            index_ty,
+            span,
+        );
+        self.emit_effect(InstKind::Store(index, next), span);
+        self.terminate(Terminator::Jump(header));
+
+        self.current = done;
+        self.emit(InstKind::Load(removed), IrType::Boolean, span)
     }
 
     fn lower_sequence_reverse(
@@ -38837,6 +39242,10 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_enum_to_string(operand, enum_id, span);
         }
 
+        if matches!(ty, IrType::Union(_)) {
+            return self.lower_union_to_string(operand, span);
+        }
+
         if let IrType::Value(id) = ty {
             let fields: Vec<(u32, String, zirk_sema::Type)> = self.checked.tuple_types[id as usize]
                 .elements
@@ -39516,6 +39925,11 @@ impl<'a> FunctionLowering<'a> {
                 span,
             ),
             zirk_sema::Base::Enum(enum_id) => self.lower_enum_to_string(operand, enum_id, span),
+            zirk_sema::Base::Union(_)
+                if matches!(self.type_of_operand(operand), IrType::Union(_)) =>
+            {
+                self.lower_union_to_string(operand, span)
+            }
             zirk_sema::Base::Range(id) => {
                 let element = self.checked.range_types[id as usize];
                 self.lower_range_to_string(operand, element, span)
@@ -42082,14 +42496,17 @@ impl<'a> FunctionLowering<'a> {
             .is_some_and(|ty| matches!(ty.base, zirk_sema::Base::Duration))
     }
 
-    /// Whether an expression's semantic type is one of the civil temporal
-    /// types (`date-and-time-types`) — the values `lower_temporal_binary`
+    /// Whether an expression's semantic type is a civil temporal or `Instant`
+    /// type (`date-and-time-types`) — the values `lower_temporal_binary`
     /// and `lower_to_string_expr` route on.
     fn is_temporal(&self, expr: &ast::Expr) -> bool {
         self.semantic_type(expr).is_some_and(|ty| {
             matches!(
                 ty.base,
-                zirk_sema::Base::Date | zirk_sema::Base::Time | zirk_sema::Base::DateTime
+                zirk_sema::Base::Date
+                    | zirk_sema::Base::Time
+                    | zirk_sema::Base::DateTime
+                    | zirk_sema::Base::Instant
             )
         })
     }
@@ -42098,11 +42515,72 @@ impl<'a> FunctionLowering<'a> {
     /// `DateTime`), or `None` when it is not one of them.
     fn temporal_base(&self, expr: &ast::Expr) -> Option<zirk_sema::Base> {
         self.semantic_type(expr).and_then(|ty| match ty.base {
-            b @ (zirk_sema::Base::Date | zirk_sema::Base::Time | zirk_sema::Base::DateTime) => {
-                Some(b)
-            }
+            b @ (zirk_sema::Base::Date
+            | zirk_sema::Base::Time
+            | zirk_sema::Base::DateTime
+            | zirk_sema::Base::Instant) => Some(b),
             _ => None,
         })
+    }
+
+    /// The exact difference of two `i128` nanosecond points as a `Duration`,
+    /// which throws `ArithmeticOverflowError` past the `i64` range.
+    fn lower_timeline_difference(&mut self, left: Operand, right: Operand, span: Span) -> Operand {
+        use ast::BinaryOp::Sub;
+
+        let i128ty = IrType::Int(IntWidth::I128);
+        let i64ty = IrType::Int(IntWidth::I64);
+        let diff = self.emit_checked_binary(binary_op(Sub), left, right, i128ty, span);
+        let diff_slot = self.spill(diff, i128ty, span);
+        let lo = self.const_int_at(i64::MIN as i128, i128ty, span);
+        let hi = self.const_int_at(i64::MAX as i128, i128ty, span);
+        let below = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: diff,
+                right: lo,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let above = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Gt,
+                left: diff,
+                right: hi,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let overflow = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Or,
+                left: below,
+                right: above,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: overflow,
+            then_block: fail,
+            else_block: cont,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with DateTime arithmetic registered the exception hierarchy");
+        self.throw_native_failure(
+            native.arithmetic_overflow,
+            "the DateTime difference exceeds the Duration range",
+            span,
+        );
+        self.current = cont;
+        let diff = self.emit(InstKind::Load(diff_slot), i128ty, span);
+        self.emit(InstKind::IntCast(diff), i64ty, span)
     }
 
     /// Lowers civil temporal arithmetic and comparison
@@ -42233,59 +42711,7 @@ impl<'a> FunctionLowering<'a> {
                 Some(zirk_sema::Base::DateTime | zirk_sema::Base::Instant)
             )
         {
-            let i128ty = IrType::Int(IntWidth::I128);
-            let i64ty = IrType::Int(IntWidth::I64);
-            let diff = self.emit_checked_binary(binary_op(Sub), left, right, i128ty, span);
-            let diff_slot = self.spill(diff, i128ty, span);
-            let lo = self.const_int_at(i64::MIN as i128, i128ty, span);
-            let hi = self.const_int_at(i64::MAX as i128, i128ty, span);
-            let below = self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Lt,
-                    left: diff,
-                    right: lo,
-                },
-                IrType::Boolean,
-                span,
-            );
-            let above = self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Gt,
-                    left: diff,
-                    right: hi,
-                },
-                IrType::Boolean,
-                span,
-            );
-            let overflow = self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Or,
-                    left: below,
-                    right: above,
-                },
-                IrType::Boolean,
-                span,
-            );
-            let fail = self.new_block();
-            let cont = self.new_block();
-            self.terminate(Terminator::Branch {
-                condition: overflow,
-                then_block: fail,
-                else_block: cont,
-            });
-            self.current = fail;
-            let native = self
-                .checked
-                .native_exceptions
-                .expect("a program with DateTime arithmetic registered the exception hierarchy");
-            self.throw_native_failure(
-                native.arithmetic_overflow,
-                "the DateTime difference exceeds the Duration range",
-                span,
-            );
-            self.current = cont;
-            let diff = self.emit(InstKind::Load(diff_slot), i128ty, span);
-            return self.emit(InstKind::IntCast(diff), i64ty, span);
+            return self.lower_timeline_difference(left, right, span);
         }
 
         // `Time`(+|-)`Duration` returns the tagged clock `TimeShift`, which

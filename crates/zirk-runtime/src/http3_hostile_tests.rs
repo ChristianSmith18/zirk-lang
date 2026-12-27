@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::executor::{Executor, await_task, spawn};
+use crate::http_limits::ServerLimits;
 use crate::network_future::{block_on_current, spawn_on_reactor};
 use quinn::crypto::rustls::QuicClientConfig;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -83,6 +84,33 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = T>,
 {
+    let handler = move |_: http::Request<Vec<u8>>| {
+        let mut response = http::Response::new(Http3ResponseBody::Buffered(vec![b'x'; body_bytes]));
+        if header_bytes > 0 {
+            response.headers_mut().insert(
+                "x-large",
+                http::HeaderValue::from_bytes(&vec![b'v'; header_bytes]).unwrap(),
+            );
+        }
+        response
+    };
+    serve_handler(ServerLimits::default(), window, handler, peer)
+}
+
+/// [`serve`] with limits and a handler of the caller's.
+fn serve_handler<T, F>(
+    limits: ServerLimits,
+    window: Option<u32>,
+    handler: impl Fn(http::Request<Vec<u8>>) -> http::Response<Http3ResponseBody>
+    + Clone
+    + Send
+    + 'static,
+    peer: impl FnOnce(Requests) -> F + Send + 'static,
+) -> (usize, Duration, T)
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T>,
+{
     let _gc_guard = crate::collector::test_support::test_guard();
     crate::http_serve::within(2 * BOUND, move || {
         let config = crate::network_transport::TlsServerConfig::from_der(
@@ -127,26 +155,18 @@ where
                 .unwrap()
                 .unwrap();
                 let mut admission = Http3ServerAdmission::new(1_000, 4, 64 * 1024 * 1024);
-                Arc::get_mut(&mut admission).unwrap().transfer_timeout = TRANSFER;
+                let settings = Arc::get_mut(&mut admission).unwrap();
+                settings.transfer_timeout = TRANSFER;
+                settings.limits = limits;
                 let started = Instant::now();
                 let _ = serve_connection(
                     connection,
                     PER_CONNECTION,
                     4,
-                    move |_| {
+                    move |request| {
                         calls.fetch_add(1, Ordering::SeqCst);
-                        let mut response = http::Response::new(Http3ResponseBody::Buffered(vec![
-                                b'x';
-                                body_bytes
-                            ]));
-                        if header_bytes > 0 {
-                            response.headers_mut().insert(
-                                "x-large",
-                                http::HeaderValue::from_bytes(&vec![b'v'; header_bytes]).unwrap(),
-                            );
-                        }
                         Http3ServerResponse {
-                            response,
+                            response: handler(request),
                             producer: None,
                         }
                     },
@@ -315,4 +335,196 @@ fn a_peer_with_a_tiny_receive_window_does_not_hold_the_response_headers() {
         !delivered,
         "the response head was still waiting for the peer"
     );
+}
+
+/// Sends one request and returns the status and body of the answer.
+async fn exchange(
+    requests: &mut Requests,
+    headers: &[(&str, String)],
+    body: Vec<u8>,
+) -> (u16, Vec<u8>) {
+    let mut stream = requests.send_request(request(headers)).await.unwrap();
+    // A refusal can stop the upload before it ends.
+    if !body.is_empty() {
+        let _ = stream.send_data(Bytes::from(body)).await;
+    }
+    let _ = stream.finish().await;
+    let status = stream.recv_response().await.unwrap().status().as_u16();
+    let mut answer = Vec::new();
+    while let Ok(Some(mut chunk)) = stream.recv_data().await {
+        let size = chunk.remaining();
+        answer.extend_from_slice(&chunk.copy_to_bytes(size));
+    }
+    (status, answer)
+}
+
+/// Answers with the request's body, and names a coded form that reached it.
+fn echo(request: http::Request<Vec<u8>>) -> http::Response<Http3ResponseBody> {
+    let coded = request
+        .headers()
+        .contains_key(http::header::CONTENT_ENCODING);
+    let body = if coded {
+        b"still coded".to_vec()
+    } else {
+        request.into_body()
+    };
+    http::Response::new(Http3ResponseBody::Buffered(body))
+}
+
+/// The header fields and body of one request.
+type Sent = (Vec<(&'static str, String)>, Vec<u8>);
+
+fn statuses(limits: ServerLimits, sent: Vec<Sent>) -> (usize, Vec<(u16, Vec<u8>)>) {
+    let (handled, _, answers) = serve_handler(limits, None, echo, |mut requests| async move {
+        let mut answers = Vec::new();
+        for (headers, body) in sent {
+            answers.push(exchange(&mut requests, &headers, body).await);
+        }
+        answers
+    });
+    (handled, answers)
+}
+
+fn codes(answers: &[(u16, Vec<u8>)]) -> Vec<u16> {
+    answers.iter().map(|(status, _)| *status).collect()
+}
+
+#[test]
+fn headers_and_bodies_are_limited_at_the_boundary() {
+    let limits = ServerLimits {
+        header_count: 2,
+        header_bytes: 64,
+        body_bytes: 16,
+        ..ServerLimits::default()
+    };
+    let field = |name: &'static str, size: usize| (name, "v".repeat(size));
+    let (handled, answers) = statuses(
+        limits,
+        vec![
+            (vec![field("a", 63)], Vec::new()),
+            (vec![field("a", 64)], Vec::new()),
+            (
+                vec![field("a", 1), field("b", 1), field("c", 1)],
+                Vec::new(),
+            ),
+            (Vec::new(), vec![b'x'; 16]),
+            (Vec::new(), vec![b'x'; 17]),
+            (Vec::new(), vec![b'x'; 2 * 1024 * 1024]),
+        ],
+    );
+    assert_eq!(codes(&answers), [200, 431, 431, 200, 413, 413]);
+    assert_eq!(handled, 2);
+}
+
+fn gzip(body: Vec<u8>) -> Vec<u8> {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    runtime.block_on(async {
+        use tokio::io::AsyncReadExt;
+        let mut encoded = Vec::new();
+        async_compression::tokio::bufread::GzipEncoder::new(body.as_slice())
+            .read_to_end(&mut encoded)
+            .await
+            .unwrap();
+        encoded
+    })
+}
+
+#[test]
+fn request_content_is_decoded_within_the_body_limit() {
+    let limits = ServerLimits {
+        body_bytes: 1024,
+        ..ServerLimits::default()
+    };
+    let coded = |name: &str| vec![("content-encoding", name.to_owned())];
+    let (handled, answers) = statuses(
+        limits,
+        vec![
+            (coded("gzip"), gzip(vec![b'a'; 1024])),
+            (coded("gzip"), gzip(vec![b'a'; 1025])),
+            (coded("x-unknown"), b"abc".to_vec()),
+            (coded("gzip"), b"not gzip".to_vec()),
+        ],
+    );
+    assert_eq!(codes(&answers), [200, 413, 400, 400]);
+    assert_eq!(answers[0].1, vec![b'a'; 1024]);
+    assert_eq!(handled, 1);
+}
+
+#[test]
+fn multipart_parts_are_limited_after_decoding() {
+    let limits = ServerLimits {
+        multipart_parts: 2,
+        ..ServerLimits::default()
+    };
+    let form = |parts: usize| {
+        let mut body = String::new();
+        for index in 0..parts {
+            body.push_str(&format!(
+                "--b\r\nContent-Disposition: form-data; name=\"f{index}\"\r\n\r\nv\r\n"
+            ));
+        }
+        body.push_str("--b--\r\n");
+        body.into_bytes()
+    };
+    let kind = ("content-type", "multipart/form-data; boundary=b".to_owned());
+    let coded = ("content-encoding", "gzip".to_owned());
+    let (handled, answers) = statuses(
+        limits,
+        vec![
+            (vec![kind.clone()], form(2)),
+            (vec![kind.clone()], form(3)),
+            (vec![kind, coded], gzip(form(3))),
+        ],
+    );
+    assert_eq!(codes(&answers), [200, 413, 413]);
+    assert_eq!(handled, 1);
+}
+
+#[test]
+fn an_expired_handler_is_answered_with_503() {
+    let limits = ServerLimits {
+        handler_timeout: Duration::from_millis(100),
+        ..ServerLimits::default()
+    };
+    for yields in [true, false] {
+        let slow = move |_: http::Request<Vec<u8>>| {
+            if yields {
+                crate::executor::sleep(10_000_000_000);
+            } else {
+                std::thread::sleep(Duration::from_secs(1));
+            }
+            http::Response::new(Http3ResponseBody::Buffered(b"late".to_vec()))
+        };
+        let (handled, _, (status, body)) =
+            serve_handler(limits, None, slow, |mut requests| async move {
+                exchange(&mut requests, &[], Vec::new()).await
+            });
+        assert_eq!((handled, status), (1, 503), "{yields}");
+        assert_ne!(body, b"late", "{yields}");
+    }
+}
+
+#[test]
+fn an_inner_coding_layer_over_the_limit_is_413() {
+    let inner_gzip = {
+        let mut stream = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+        for _ in 0..(MAX_HTTP_BUFFERED_BODY_BYTES / 5 + 1024) {
+            stream.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        stream.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        stream.extend_from_slice(&[0; 8]);
+        stream
+    };
+    let coded = ("content-encoding", "gzip, gzip".to_owned());
+    let (handled, answers) = statuses(
+        ServerLimits::default(),
+        vec![
+            (vec![coded], gzip(inner_gzip)),
+            (Vec::new(), b"next".to_vec()),
+        ],
+    );
+    assert_eq!(codes(&answers), [413, 200]);
+    assert_eq!(handled, 1);
 }
