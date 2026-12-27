@@ -63,6 +63,16 @@ try {
 }
 ```
 
+## Stack exhaustion
+
+A call that does not fit in the running stack raises `StackOverflowError`, a
+`RuntimeError`, instead of crashing the process. It applies to the main
+program, spawned tasks, parallel workers and `Thread.run`, and can be caught
+like any other exception; if nothing catches it, the program reports stack
+exhaustion and exits with a nonzero status. Tasks have much smaller stacks
+than the main program, so the recursion depth they reach is correspondingly
+lower.
+
 ---
 
 **Previous:** [← Error Propagation](03-error-propagation.md) · **Next:** [ Typed catch](05-typed-catch.md)

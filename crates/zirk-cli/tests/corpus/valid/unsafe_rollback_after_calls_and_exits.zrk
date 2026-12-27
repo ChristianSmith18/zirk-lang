@@ -1,0 +1,68 @@
+import { stdout } from std.io;
+
+class ValidationError implements Throwable {
+    inmut reason: String;
+
+    construct(reason: String) {
+        this.reason = reason;
+    }
+
+    #override message(): String {
+        return this.reason;
+    }
+
+    #override code(): String {
+        return "VALIDATION";
+    }
+
+    #override cause(): Error? {
+        return null;
+    }
+
+    #override stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+class Pair {
+    mut a: Int32;
+    mut b: Int32;
+    construct(a: Int32, b: Int32) { this.a = a; this.b = b; }
+}
+
+// Calls and early exits inside `unsafe` leave the journal open for the paths
+// that continue.
+fn value(): Int32 { return 100; }
+
+fn after_call(p: Pair): Void {
+    try {
+        unsafe {
+            p.a = value();
+            throw ValidationError("after a call");
+        }
+    } catch ValidationError(e) {
+        stdout.println(e.message());
+    }
+}
+
+fn after_untaken_return(p: Pair, stop: Boolean): Void {
+    try {
+        unsafe {
+            p.b = 200;
+            if stop {
+                return;
+            }
+            throw ValidationError("after a return branch");
+        }
+    } catch ValidationError(e) {
+        stdout.println(e.message());
+    }
+}
+
+fn main(): Void {
+    mut p: Pair = Pair(1, 2);
+    after_call(p);
+    stdout.println(p.a);
+    after_untaken_return(p, false);
+    stdout.println(p.b);
+}

@@ -148,6 +148,14 @@ const EXCLUDED: &[(&str, &str)] = &[
         "unsafe_journal_rollback_two_writes_reverse_order",
         "`unsafe` journal blocks",
     ),
+    (
+        "unsafe_journal_commit_follows_the_path",
+        "`unsafe` journal blocks",
+    ),
+    (
+        "unsafe_rollback_after_calls_and_exits",
+        "`unsafe` journal blocks",
+    ),
 ];
 
 fn corpus_dir() -> PathBuf {

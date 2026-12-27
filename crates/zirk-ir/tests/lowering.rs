@@ -234,13 +234,58 @@ fn main_body(body: &str) -> Function {
     module.function("main").expect("main exists").clone()
 }
 
-/// Every instruction of a function, in block order.
+/// Every instruction of a function's own code, in block order: the entry
+/// stack check and the error path behind it, which every source function has,
+/// are left out.
 fn instructions(function: &Function) -> Vec<InstKind> {
+    own_blocks(function)
+        .into_iter()
+        .flat_map(|b| b.instructions.iter().map(|i| i.kind.clone()))
+        .filter(|kind| !matches!(kind, InstKind::StackExhausted))
+        .collect()
+}
+
+/// The blocks of a function without the error path of its entry stack check.
+fn own_blocks(function: &Function) -> Vec<&zirk_ir::Block> {
+    let overflow = stack_overflow_blocks(function);
     function
         .blocks
         .iter()
-        .flat_map(|b| b.instructions.iter().map(|i| i.kind.clone()))
+        .filter(|b| !overflow.contains(&b.id))
         .collect()
+}
+
+/// The blocks that only run when the entry stack check fails.
+fn stack_overflow_blocks(function: &Function) -> std::collections::HashSet<BlockId> {
+    let mut pending: Vec<BlockId> = function
+        .blocks
+        .iter()
+        .filter(|block| {
+            block
+                .instructions
+                .iter()
+                .any(|i| matches!(i.kind, InstKind::StackExhausted))
+        })
+        .filter_map(|block| match block.terminator {
+            Some(Terminator::Branch { then_block, .. }) => Some(then_block),
+            _ => None,
+        })
+        .collect();
+    let mut blocks = std::collections::HashSet::new();
+    while let Some(id) = pending.pop() {
+        if blocks.insert(id) {
+            match function.block(id).and_then(|b| b.terminator.as_ref()) {
+                Some(Terminator::Jump(next)) => pending.push(*next),
+                Some(Terminator::Branch {
+                    then_block,
+                    else_block,
+                    ..
+                }) => pending.extend([*then_block, *else_block]),
+                _ => {}
+            }
+        }
+    }
+    blocks
 }
 
 /// The fixed `code()` strings of the native failure classes
@@ -250,7 +295,7 @@ fn instructions(function: &Function) -> Vec<InstKind> {
 /// `synthesize_native_failure_bodies` lowers their bodies — every module's
 /// string table starts with these, whether or not the program itself ever
 /// names one of the classes or triggers a native check.
-const NATIVE_FAILURE_CODES: [&str; 48] = [
+const NATIVE_FAILURE_CODES: [&str; 49] = [
     "E_DIVISION_BY_ZERO",
     "E_INVALID_SHIFT",
     "E_INVALID_REPEAT",
@@ -306,6 +351,7 @@ const NATIVE_FAILURE_CODES: [&str; 48] = [
     "E_SERVICE_CAPACITY",
     "E_SERVICE_LIFECYCLE",
     "E_INVALID_ARGUMENT",
+    "E_STACK_OVERFLOW",
     "E_PERMISSION_DENIED",
 ];
 
@@ -327,7 +373,7 @@ fn native_failure_codes_then<const N: usize>(rest: [&str; N]) -> Vec<String> {
 fn an_empty_function_has_entry_cancellation_check_and_return() {
     let f = main_body("");
 
-    assert_eq!(f.blocks.len(), 3);
+    assert_eq!(own_blocks(&f).len(), 4);
     assert!(matches!(
         f.blocks[0].terminator,
         Some(Terminator::Branch { .. })
@@ -438,14 +484,18 @@ fn a_string_literal_goes_into_the_module_table() {
     // unconditionally, the same way `UNREACHABLE_ABSTRACT_METHOD` is always
     // synthesized whether or not a program ever names an `abstract class` —
     // so every module's string table starts with those, regardless of
-    // what the program itself writes.
-    assert_eq!(module.strings, native_failure_codes_then(["hola"]));
+    // what the program itself writes. The message of the entry stack check
+    // comes with the first source function.
+    assert_eq!(
+        module.strings,
+        native_failure_codes_then(["stack exhausted", "hola"])
+    );
 }
 
 #[test]
 fn a_repeated_literal_is_interned_once() {
     let module = compile("fn main(): Void {\nmut a: String = \"x\";\nmut b: String = \"x\";\n}");
-    assert_eq!(module.strings.len(), NATIVE_FAILURE_CODE_COUNT + 1);
+    assert_eq!(module.strings.len(), NATIVE_FAILURE_CODE_COUNT + 2);
 }
 
 #[test]
@@ -1010,8 +1060,8 @@ fn a_conditional_produces_a_branch() {
 fn a_conditional_produces_blocks_for_both_branches_and_the_continuation() {
     let f = main_body("if true { } else { }\nreturn;");
 
-    // Cancellation branch + body entry, then + else + continuation.
-    assert_eq!(f.blocks.len(), 6);
+    // Cancellation branch, stack check, body entry, then + else + continuation.
+    assert_eq!(own_blocks(&f).len(), 7);
 }
 
 #[test]
@@ -1036,9 +1086,9 @@ fn if_both_branches_return_no_continuation_is_created() {
     // An unreachable continuation block would have no terminator and the
     // verifier would reject it, but the count states the intent explicitly.
     assert_eq!(
-        f.blocks.len(),
-        5,
-        "cancellation entry, body entry, then and else"
+        own_blocks(f).len(),
+        6,
+        "cancellation entry, stack check, body entry, then and else"
     );
 }
 
@@ -1046,13 +1096,15 @@ fn if_both_branches_return_no_continuation_is_created() {
 fn a_chained_conditional_nests_blocks() {
     let f = main_body("if true { } else if false { } else { }\nreturn;");
 
-    let branches = f
-        .blocks
+    let branches = own_blocks(&f)
         .iter()
         .filter(|b| matches!(b.terminator, Some(Terminator::Branch { .. })))
         .count();
 
-    assert_eq!(branches, 3, "entry cancellation plus each `if` branch");
+    assert_eq!(
+        branches, 4,
+        "entry cancellation, stack check and each `if` branch"
+    );
 }
 
 // --- Calls and println ------------------------------------------------------
@@ -1325,9 +1377,8 @@ fn a_conversion_requires_allocation() {
         "the adapter exposes a real contract table"
     );
 
-    let allocating: Vec<_> = f
-        .blocks
-        .iter()
+    let allocating: Vec<_> = own_blocks(f)
+        .into_iter()
         .flat_map(|b| &b.instructions)
         .filter(|i| i.allocates())
         .collect();
@@ -1354,8 +1405,12 @@ fn every_instruction_keeps_its_source_location() {
     let module = lower(&program, &checked);
 
     let main = module.function("main").expect("main exists");
-    for block in &main.blocks {
-        for inst in &block.instructions {
+    for block in own_blocks(main) {
+        for inst in block
+            .instructions
+            .iter()
+            .filter(|i| !matches!(i.kind, InstKind::StackExhausted))
+        {
             let (line, _) = sources.file(file).line_column(inst.span.start);
             assert!(
                 line == 2 || matches!(&inst.kind, InstKind::IsCancelled),
@@ -1371,9 +1426,8 @@ fn every_instruction_keeps_its_source_location() {
 fn only_strings_require_allocation() {
     let f = main_body("mut a: Int32 = 1;\nmut b: Boolean = true;\nmut c: String = \"x\";");
 
-    let allocating: Vec<_> = f
-        .blocks
-        .iter()
+    let allocating: Vec<_> = own_blocks(&f)
+        .into_iter()
         .flat_map(|b| &b.instructions)
         .filter(|i| i.allocates())
         .collect();
@@ -1389,9 +1443,8 @@ fn the_ir_names_no_memory_strategy() {
     // literal, not a call to any allocator.
     let f = main_body("mut c: String = \"x\";");
 
-    let allocating = f
-        .blocks
-        .iter()
+    let allocating = own_blocks(&f)
+        .into_iter()
         .flat_map(|b| &b.instructions)
         .find(|i| i.allocates())
         .expect("there must be an allocating instruction");
@@ -1437,10 +1490,14 @@ fn a_do_while_enters_its_body_before_its_condition() {
 
     // The header is the block that branches on the condition; the body is not
     // it, which is exactly what makes the body run first.
-    let header = f
-        .blocks
-        .iter()
-        .skip(2)
+    // The cancellation and stack checks of the entry branch too.
+    let header = own_blocks(&f)
+        .into_iter()
+        .filter(|b| {
+            !b.instructions
+                .iter()
+                .any(|i| matches!(i.kind, InstKind::IsCancelled | InstKind::StackExhausted))
+        })
         .find(|b| matches!(b.terminator, Some(Terminator::Branch { .. })))
         .expect("the loop has a header that branches");
 
@@ -1462,10 +1519,14 @@ fn a_while_enters_through_its_header() {
     let Some(Terminator::Jump(target)) = entry.terminator else {
         panic!("the entry block must jump into the loop");
     };
-    let header = f
-        .blocks
-        .iter()
-        .skip(2)
+    // The cancellation and stack checks of the entry branch too.
+    let header = own_blocks(&f)
+        .into_iter()
+        .filter(|b| {
+            !b.instructions
+                .iter()
+                .any(|i| matches!(i.kind, InstKind::IsCancelled | InstKind::StackExhausted))
+        })
         .find(|b| matches!(b.terminator, Some(Terminator::Branch { .. })))
         .expect("the loop has a header that branches");
 
@@ -1513,9 +1574,8 @@ fn a_ternary_evaluates_only_the_branch_it_selects() {
 
     // Two string literals, one per branch, in different blocks: neither is
     // materialized before the branch is decided.
-    let branching = f
-        .blocks
-        .iter()
+    let branching = own_blocks(&f)
+        .into_iter()
         .filter(|b| {
             b.instructions
                 .iter()
@@ -3284,7 +3344,7 @@ fn unsafe_block_with_a_managed_write_lowers_begin_record_store_commit_in_order()
         .unwrap_or_else(|| panic!("StoreField missing, found {kinds:?}"));
     let commit = kinds
         .iter()
-        .position(|k| matches!(k, InstKind::JournalCommit(_)))
+        .position(|k| matches!(k, InstKind::JournalCommit { .. }))
         .unwrap_or_else(|| panic!("JournalCommit missing, found {kinds:?}"));
 
     assert!(
@@ -3302,18 +3362,16 @@ fn unsafe_block_with_a_managed_write_lowers_begin_record_store_commit_in_order()
     assert!(
         !kinds
             .iter()
-            .any(|k| matches!(k, InstKind::JournalRollback(_))),
+            .any(|k| matches!(k, InstKind::JournalRollback { .. })),
         "a block that never throws must never roll back, found {kinds:?}"
     );
 }
 
 /// `commit {}` inside `unsafe {}` emits `JournalCommit` at commit's own
-/// entry, against the outer journal — exactly once: the enclosing `unsafe`
-/// block's own fall-through commit is suppressed once its journal is
-/// already spent (design D2), so a second `JournalCommit` (which would
-/// double-free the same handle) must never appear.
+/// entry, against the outer journal. The block's fall-through commit is still
+/// emitted: whether the journal is open is decided when it runs.
 #[test]
-fn commit_block_emits_a_single_journal_commit_at_its_own_entry() {
+fn commit_block_commits_the_journal_at_its_own_entry() {
     let source = format!(
         "{JOURNAL_COUNTER}\nfn main(): Void {{
              mut c: Counter = Counter(1);
@@ -3332,14 +3390,14 @@ fn commit_block_emits_a_single_journal_commit_at_its_own_entry() {
     let commits: Vec<usize> = kinds
         .iter()
         .enumerate()
-        .filter(|(_, k)| matches!(k, InstKind::JournalCommit(_)))
+        .filter(|(_, k)| matches!(k, InstKind::JournalCommit { .. }))
         .map(|(i, _)| i)
         .collect();
     assert_eq!(
         commits.len(),
-        1,
-        "expected exactly one JournalCommit (commit{{}}'s own entry, not a \
-         second at the unsafe block's own fall-through), found {kinds:?}"
+        2,
+        "expected commit{{}}'s own entry and the unsafe block's fall-through, \
+         which finds no open journal when it runs, found {kinds:?}"
     );
 
     let stores: Vec<usize> = kinds
@@ -3366,8 +3424,9 @@ fn commit_block_emits_a_single_journal_commit_at_its_own_entry() {
         .filter(|k| matches!(k, InstKind::JournalRecordField { .. }))
         .count();
     assert_eq!(
-        records, 1,
-        "only the write before commit{{}} must be journaled, found {kinds:?}"
+        records, 2,
+        "both writes ask to be journaled; the one after commit{{}} finds no \
+         open journal when it runs, found {kinds:?}"
     );
 }
 
@@ -3419,7 +3478,7 @@ fn an_exception_escaping_unsafe_emits_journal_rollback() {
     assert!(
         kinds
             .iter()
-            .any(|k| matches!(k, InstKind::JournalRollback(_))),
+            .any(|k| matches!(k, InstKind::JournalRollback { .. })),
         "an exception escaping the block must roll back, found {kinds:?}"
     );
 }
@@ -3666,7 +3725,7 @@ fn cancellation_exit_runs_finally_and_rolls_back_active_journals() {
     assert!(
         kinds
             .iter()
-            .any(|kind| matches!(kind, InstKind::JournalRollback(_)))
+            .any(|kind| matches!(kind, InstKind::JournalRollback { .. }))
     );
     assert!(
         main.blocks
@@ -3692,7 +3751,7 @@ fn return_inside_unsafe_emits_journal_rollback() {
     assert!(
         kinds
             .iter()
-            .any(|k| matches!(k, InstKind::JournalRollback(_))),
+            .any(|k| matches!(k, InstKind::JournalRollback { .. })),
         "a return leaving the unsafe block must roll back, found {kinds:?}"
     );
 }
@@ -3716,7 +3775,7 @@ fn break_inside_unsafe_emits_journal_rollback() {
     assert!(
         kinds
             .iter()
-            .any(|k| matches!(k, InstKind::JournalRollback(_))),
+            .any(|k| matches!(k, InstKind::JournalRollback { .. })),
         "a break leaving the unsafe block must roll back, found {kinds:?}"
     );
 }
@@ -3740,7 +3799,7 @@ fn continue_inside_unsafe_emits_journal_rollback() {
     assert!(
         kinds
             .iter()
-            .any(|k| matches!(k, InstKind::JournalRollback(_))),
+            .any(|k| matches!(k, InstKind::JournalRollback { .. })),
         "a continue leaving the unsafe block must roll back, found {kinds:?}"
     );
 }
@@ -4121,7 +4180,7 @@ fn nothing_ever_writes_to_a_box_again_after_its_construction() {
     // just produced with `Alloc(point_id)` — i.e. one of the two boxing
     // sites, never a value reloaded from a slot or reached some other way.
     let main = module.function("main").expect("main exists");
-    for block in &main.blocks {
+    for block in own_blocks(main) {
         let mut boxed: std::collections::HashSet<ValueId> = std::collections::HashSet::new();
         for inst in &block.instructions {
             match &inst.kind {
@@ -4325,12 +4384,14 @@ fn from_name_lowers_to_a_comparison_chain_producing_a_result() {
         .filter(|k| matches!(k, InstKind::BuildEnum { .. }))
         .count();
     assert_eq!(builds, 3, "two Ok arms and the Err tail");
-    let branches = main
-        .blocks
+    let branches = own_blocks(main)
         .iter()
         .filter(|b| matches!(b.terminator, Some(Terminator::Branch { .. })))
         .count();
-    assert_eq!(branches, 3, "entry cancellation plus one branch per case");
+    assert_eq!(
+        branches, 4,
+        "entry cancellation, stack check and one branch per case"
+    );
 }
 
 #[test]
