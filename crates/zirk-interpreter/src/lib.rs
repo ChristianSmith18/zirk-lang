@@ -19,6 +19,8 @@ use zirk_ir::{
 };
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 
+mod temporal_library;
+use temporal_library::is_temporal_library_extern;
 mod compile_time;
 pub use compile_time::{
     CompileTimeBudget, CompileTimeExecution, CompileTimeExecutor, CompileTimeInput,
@@ -1122,12 +1124,19 @@ fn is_host_clock_extern(name: &str) -> bool {
             | "zirk_rt_datetime_now_utc"
             | "zirk_rt_datetime_now_local"
             | "zirk_rt_instant_now"
+            | "zirk_rt_monotonic_nanos"
+            | "zirk_rt_local_offset_seconds"
+            | "zirk_rt_timezone_system_ok"
+            | "zirk_rt_timezone_system_value"
     )
 }
 
 fn is_browser_intrinsic(name: &str) -> bool {
     if is_host_clock_extern(name) {
         return false;
+    }
+    if is_temporal_library_extern(name) {
+        return true;
     }
     if name.starts_with("zirk_regex_")
         || name.starts_with("zirk_char_")
@@ -2061,6 +2070,17 @@ impl<'module> Interpreter<'module> {
 
             if let Some(instruction) = instruction {
                 self.frames[frame_index].instruction += 1;
+                // The preflight sees only the calls reachable from `main`
+                // directly; a `Clock` value reads the host through methods.
+                if let InstKind::Call { callee, .. } = &instruction.kind
+                    && is_host_clock_extern(callee)
+                {
+                    return ExecutionResult::CapabilityFailure(CapabilityFailure {
+                        code: "ZB002".into(),
+                        message: "reading the host clock is unavailable in the browser; use a ManualClock".into(),
+                        span: Some(instruction.span),
+                    });
+                }
                 #[cfg(feature = "http")]
                 match self.browser_http_convenience_request(frame_index, &instruction.kind) {
                     Ok(Some((request, enum_id, response_class_id))) => {
@@ -6541,6 +6561,9 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
+        if is_temporal_library_extern(name) {
+            return self.execute_temporal_library_intrinsic(name, arguments, ty);
+        }
         if name.starts_with("zirk_rt_date_")
             || name.starts_with("zirk_rt_time_")
             || name.starts_with("zirk_rt_datetime_")
@@ -6668,6 +6691,31 @@ impl<'module> Interpreter<'module> {
         const SECOND: i64 = 1_000_000_000;
         const MILLI: i64 = 1_000_000;
         const MICRO: i64 = 1_000;
+        // These take components or text rather than a `Duration` receiver.
+        match name {
+            "zirk_rt_duration_components_ok" | "zirk_rt_duration_components_value" => {
+                let mut components = [0_i64; 8];
+                for (index, component) in components.iter_mut().enumerate() {
+                    *component = self.integer_from_value(arguments.get(index))?;
+                }
+                let total = zirk_runtime_core::duration::from_components(components);
+                return if name.ends_with("_ok") {
+                    Ok(Value::Boolean(total.is_some()))
+                } else {
+                    self.int_result(i128::from(total.unwrap_or(0)), ty, name)
+                };
+            }
+            "zirk_rt_duration_parse_ok" | "zirk_rt_duration_parse_value" => {
+                let parsed =
+                    zirk_runtime_core::duration::parse(&self.text_argument(arguments.first())?);
+                return if name.ends_with("_ok") {
+                    Ok(Value::Boolean(parsed.is_ok()))
+                } else {
+                    self.int_result(i128::from(parsed.unwrap_or(0)), ty, name)
+                };
+            }
+            _ => {}
+        }
         let nanos = self.integer_from_value(arguments.first())?;
         let int = |value: i64| match ty {
             IrType::Int(width) => IntegerValue::from_literal(i128::from(value), width)
@@ -6740,12 +6788,20 @@ impl<'module> Interpreter<'module> {
                 .map(Value::Heap)
             }
             "zirk_duration_humanize" => {
+                let max_units = self.i32_argument(arguments.get(1))?;
+                self.allocate_string(zirk_runtime_core::duration::humanize(nanos, max_units))
+                    .map(Value::Heap)
+            }
+            "zirk_rt_duration_humanize_locale_ok" | "zirk_rt_duration_humanize_locale_value" => {
                 let locale = self.text_argument(arguments.get(1))?;
                 let max_units = self.i32_argument(arguments.get(2))?;
-                self.allocate_string(zirk_runtime_core::duration::humanize(
-                    nanos, &locale, max_units,
-                ))
-                .map(Value::Heap)
+                let text = zirk_runtime_core::duration::humanize_locale(nanos, &locale, max_units);
+                if name.ends_with("_ok") {
+                    Ok(Value::Boolean(text.is_ok()))
+                } else {
+                    self.allocate_string(text.unwrap_or_default())
+                        .map(Value::Heap)
+                }
             }
             "zirk_duration_round" => int(zirk_runtime_core::duration::round(
                 nanos,
@@ -7942,6 +7998,26 @@ impl<'module> Interpreter<'module> {
                     .map(CoreInstant::unix_nanoseconds)
                     .unwrap_or(0),
             ),
+            "zirk_rt_period_add_date_ok" | "zirk_rt_period_add_date_value" => {
+                let subtract = matches!(arguments.get(2), Some(Value::Boolean(true)));
+                let period = CorePeriod::decode(wide(1)?);
+                let result = tmp::add_period_days(int64(0)?, period.parts(), subtract);
+                if name.ends_with("_ok") {
+                    Ok(Value::Boolean(result.is_some()))
+                } else {
+                    int(result.unwrap_or(0))
+                }
+            }
+            "zirk_rt_period_add_datetime_ok" | "zirk_rt_period_add_datetime_value" => {
+                let subtract = matches!(arguments.get(2), Some(Value::Boolean(true)));
+                let period = CorePeriod::decode(wide(1)?);
+                let result = tmp::add_period_datetime(wide(0)?, period.parts(), subtract);
+                if name.ends_with("_ok") {
+                    Ok(Value::Boolean(result.is_some()))
+                } else {
+                    wide_result(result.unwrap_or(0))
+                }
+            }
             "zirk_rt_period_new" => {
                 wide_result(CorePeriod::new(int32(0)?, int32(1)?, int32(2)?, int32(3)?).encode())
             }
@@ -11301,6 +11377,8 @@ mod tests {
             "zirk_rt_datetime_now_utc",
             "zirk_rt_datetime_now_local",
             "zirk_rt_instant_now",
+            "zirk_rt_monotonic_nanos",
+            "zirk_rt_local_offset_seconds",
         ] {
             assert!(is_host_clock_extern(name), "{name}");
             assert!(!is_browser_intrinsic(name), "{name}");

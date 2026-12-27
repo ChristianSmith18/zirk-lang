@@ -747,29 +747,19 @@ impl Period {
 
     pub fn add_to(self, local: NaiveDateTime) -> Result<NaiveDateTime, TemporalError> {
         let date = local.date();
-        let month_index = i64::from(date.year())
-            .checked_mul(12)
-            .and_then(|year| year.checked_add(i64::from(date.month0())))
-            .and_then(|months| months.checked_add(i64::from(self.years).checked_mul(12)?))
-            .and_then(|months| months.checked_add(i64::from(self.months)))
+        let days =
+            crate::temporal::days_from_civil(date.year(), date.month() as i32, date.day() as i32);
+        let days = crate::temporal::add_period_days(days, self.parts(), false)
             .ok_or(TemporalError::OutOfRange)?;
-        let year =
-            i32::try_from(month_index.div_euclid(12)).map_err(|_| TemporalError::OutOfRange)?;
-        let month =
-            u32::try_from(month_index.rem_euclid(12) + 1).map_err(|_| TemporalError::OutOfRange)?;
-        let last_day = days_in_month(year, month).ok_or(TemporalError::OutOfRange)?;
-        let target_date = chrono::NaiveDate::from_ymd_opt(year, month, date.day().min(last_day))
-            .ok_or(TemporalError::OutOfRange)?;
-        let week_days = i64::from(self.weeks)
-            .checked_mul(7)
-            .ok_or(TemporalError::OutOfRange)?;
-        let day_delta = week_days
-            .checked_add(i64::from(self.days))
-            .ok_or(TemporalError::OutOfRange)?;
-        let target_date = target_date
-            .checked_add_signed(CalendarDuration::days(day_delta))
+        let (year, month, day) = crate::temporal::civil_from_days(days);
+        let target_date = chrono::NaiveDate::from_ymd_opt(year, month as u32, day as u32)
             .ok_or(TemporalError::OutOfRange)?;
         Ok(target_date.and_time(local.time()))
+    }
+
+    /// The components in `[years, months, weeks, days]` order.
+    pub const fn parts(self) -> [i32; 4] {
+        [self.years, self.months, self.weeks, self.days]
     }
 }
 
@@ -1026,16 +1016,6 @@ fn parse_gap_token(token: &str) -> Result<GapPolicy, TemporalError> {
         "forward" => Ok(GapPolicy::ShiftForwardByGap),
         "backward" => Ok(GapPolicy::ShiftBackwardByGap),
         _ => Err(TemporalError::InvalidDstPolicy),
-    }
-}
-
-fn days_in_month(year: i32, month: u32) -> Option<u32> {
-    match month {
-        1 | 3 | 5 | 7 | 8 | 10 | 12 => Some(31),
-        4 | 6 | 9 | 11 => Some(30),
-        2 if chrono::NaiveDate::from_ymd_opt(year, 2, 29).is_some() => Some(29),
-        2 => Some(28),
-        _ => None,
     }
 }
 

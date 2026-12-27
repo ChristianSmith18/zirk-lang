@@ -72,6 +72,30 @@ pub fn civil_from_days_checked(days: i64) -> Option<(i32, i32, i32)> {
     Some((year, m as i32, d as i32))
 }
 
+/// Applies a calendar period to the day count `days`: years and months first,
+/// clamping to the last day of the target month, then weeks and days.
+/// `negate` subtracts the period. `None` when the result's year leaves the
+/// public `Int32` range.
+pub fn add_period_days(days: i64, period: [i32; 4], negate: bool) -> Option<i64> {
+    let sign: i64 = if negate { -1 } else { 1 };
+    let [years, months, weeks, period_days] = period.map(|part| sign * i64::from(part));
+    let (year, month, day) = civil_from_days_checked(days)?;
+    let month_index = i64::from(year) * 12 + i64::from(month - 1) + years * 12 + months;
+    let year = i32::try_from(month_index.div_euclid(12)).ok()?;
+    let month = month_index.rem_euclid(12) as i32 + 1;
+    let day = day.min(days_in_month(year, month));
+    let result = days_from_civil(year, month, day).checked_add(weeks * 7 + period_days)?;
+    civil_from_days_checked(result).map(|_| result)
+}
+
+/// [`add_period_days`] over a packed `DateTime`, which keeps its clock time.
+pub fn add_period_datetime(value: i128, period: [i32; 4], negate: bool) -> Option<i128> {
+    let per_day = i128::from(NANOS_PER_DAY);
+    let days = i64::try_from(value.div_euclid(per_day)).ok()?;
+    let days = add_period_days(days, period, negate)?;
+    Some(i128::from(days) * per_day + value.rem_euclid(per_day))
+}
+
 /// Whether `year`-`month`-`day` is a real calendar day — never normalized.
 pub fn date_is_valid(year: i32, month: i32, day: i32) -> bool {
     (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month)
@@ -385,15 +409,15 @@ pub fn parse_time_text(text: &str) -> Option<i64> {
         return None;
     }
     let hour = digits(&text[0..2])? as i32;
-    let minute = digits(&text[3..5])? as i32;
+    let minute = digits(text.get(3..5)?)? as i32;
     let (second, nanos) = if b.len() == 5 {
         (0, 0)
     } else if b.len() >= 8 && b[5] == b':' {
-        let second = digits(&text[6..8])? as i32;
+        let second = digits(text.get(6..8)?)? as i32;
         let nanos = if b.len() == 8 {
             0
         } else if b[8] == b'.' && b.len() <= 18 {
-            let frac = &text[9..];
+            let frac = text.get(9..)?;
             let mut v = digits(frac)?;
             // Right-pad the fraction to nanosecond digits.
             for _ in frac.len()..9 {
@@ -416,8 +440,8 @@ pub fn parse_datetime_text(text: &str) -> Option<i128> {
     if b.len() < 16 || (b[10] != b'T' && b[10] != b' ') {
         return None;
     }
-    let days = parse_date_text(&text[..10])?;
-    let nanos = parse_time_text(&text[11..])?;
+    let days = parse_date_text(text.get(..10)?)?;
+    let nanos = parse_time_text(text.get(11..)?)?;
     Some(datetime_pack(days, nanos))
 }
 
@@ -544,5 +568,33 @@ mod checked_wide_arithmetic_tests {
         assert!((1..=7).contains(&date_day_of_week(i64::MAX)));
         let first_year_day = days_from_civil(i32::MIN, 1, 1);
         assert!((1..=53).contains(&date_week_of_year(first_year_day)));
+    }
+}
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    fn day(year: i32, month: u8, day: u8) -> i64 {
+        days_from_civil(year, month.into(), day.into())
+    }
+
+    #[test]
+    fn months_clamp_and_apply_before_days() {
+        let add = |from, period, negate| add_period_days(from, period, negate);
+        assert_eq!(
+            add(day(2028, 1, 31), [0, 1, 0, 0], false),
+            Some(day(2028, 2, 29))
+        );
+        assert_eq!(
+            add(day(2028, 2, 29), [1, 0, 0, 0], true),
+            Some(day(2027, 2, 28))
+        );
+        assert_eq!(
+            add(day(2028, 1, 31), [0, 1, 0, 1], false),
+            Some(day(2028, 3, 1))
+        );
+        assert_eq!(add(day(2026, 1, 1), [i32::MAX, 0, 0, 0], false), None);
+        assert_eq!(add(day(2026, 1, 1), [i32::MIN, 0, 0, 0], true), None);
     }
 }

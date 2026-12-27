@@ -24,8 +24,10 @@ It exposes `date`, `time` and their component properties through nanoseconds.
 
 `DateTime ± Duration` moves the local components by the exact quantity and
 `DateTime - DateTime` yields the local-component `Duration` — not a globally
-meaningful elapsed time across zones. Direct calendar `Period` arithmetic is
-not implemented in the current language API.
+meaningful elapsed time across zones. `DateTime ± Period` moves the date by
+calendar units, years and months first with the day clamped to the target
+month, then weeks and days, and keeps the clock time. A result outside the year
+range throws `ArithmeticOverflowError`.
 
 ## Resolving a local time in a zone
 
@@ -79,13 +81,13 @@ A `Date` + `Time` pair, deliberately without a zone.
 | `DateTime(date, time)` | `DateTime` | Composition construction | implemented |
 | `DateTime.parse(text)` | `Result<DateTime, ParseError>` | Strict ISO parsing | implemented |
 | `date + time` | `DateTime` | Composition | implemented |
-| `DateTime.parse(text, format)` | `Result<DateTime, ParseError>` | Explicit-pattern parsing | not implemented; strict ISO parsing is available |
+| `DateTime.parse(text, format)` | `Result<DateTime, ParseError>` | Explicit-pattern parsing | implemented |
 | `dt.with_date(date)` / `dt.with_time(time)` | `DateTime` | Part replacement | implemented |
 | `dt.with_year`/`with_month`/`with_day` | `DateTime` | Date-component replacement; invalid result throws `InvalidDateError` | implemented |
 | `dt.with_hour`/`with_minute`/`with_second`/`with_nanosecond` | `DateTime` | Time-component replacement; invalid result throws `InvalidTimeError` | implemented |
 | `dt.start_of(unit)` / `dt.end_of(unit)` | `Result<DateTime, ParseError>` | Boundary of `unit` — date units (`"year"`, `"month"`, `"week"`, `"day"`) and clock units (`"hour"`, `"minute"`, `"second"`) | implemented |
 | `dt ± Duration` | `DateTime` | Exact local-component shift | implemented |
-| `dt ± Period` | `DateTime` | Calendar arithmetic preserving local clock | not implemented |
+| `dt ± Period` | `DateTime` | Calendar arithmetic preserving local clock | implemented |
 | `dt - other` | `Duration` | Local component difference — not a global elapsed time | implemented |
 | `dt.in_zone(zone, overlap, gap)` | `Result<ZonedDateTime, LocaleError>` | Local-time resolution with explicit overlap (`reject`/`earlier`/`later`) and gap (`reject`/`forward`/`backward`) choices | implemented |
 | `dt.format(pattern)` | `String` | Pattern formatting (`YYYY`/`MM`/`DD`/`HH`/`mm`/`ss`/`SSS`); unrecognized text is literal | implemented |

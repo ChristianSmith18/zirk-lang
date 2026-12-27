@@ -2,11 +2,11 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 1. Consent and native code
 
-- [ ] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
-- [ ] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
-- [ ] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
-- [ ] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
-- [ ] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
+- [x] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
+- [x] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
+- [x] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
+- [x] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
+- [x] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
 
 ## 2. Source text safety
 
@@ -34,6 +34,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
 - [ ] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
+- [ ] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 
 ## 6. Compiler scalability
 
@@ -51,6 +52,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.2 Compile tuple patterns in native and interpreted execution with exhaustiveness; verify nested, literal, wildcard, and enum-payload cases.
 - [ ] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
 - [ ] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
+- [ ] 8.5 Reproduce and correct member access on a narrowed nullable scalar, returning a closure that captures variables, and block match arms that end in a discarded call; verify each in native and interpreted execution.
 
 ## 9. Testing tools
 

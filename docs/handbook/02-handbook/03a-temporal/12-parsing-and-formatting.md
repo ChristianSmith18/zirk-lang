@@ -46,6 +46,24 @@ the BCP 47 tag, including Unicode decimal digits. A two-digit year returns
 remain `LocaleError` outcomes. Existing ISO `parse` methods keep their
 locale-neutral behavior.
 
+`Date.parse`, `Time.parse`, and `DateTime.parse` also accept a second argument
+with the symbols of `format`: `YYYY`, `MM`, `DD`, `HH`, `mm`, `ss`, and `SSS`.
+The whole input must match, other characters match literally, a repeated symbol
+must read the same value, and every component the type needs must be present.
+Seconds and milliseconds default to zero.
+
+```zirk
+import { stdout } from std.io;
+
+fn main(): Void {
+    match Date.parse("15/08/2026", "DD/MM/YYYY") {
+        Ok(value) => { stdout.println(value); } // 2026-08-15
+        Error(_) => { stdout.println("invalid date"); }
+    };
+}
+main();
+```
+
 `to_iso_string()` emits the canonical machine form. Implemented
 `format(pattern)` methods are for presentation; their pattern symbols are
 shared consistently across types but only meaningful components are accepted.
@@ -60,7 +78,7 @@ fn main(): Void {
     inmut date = Date(2026, 8, 15);
     inmut duration = 90m;
     stdout.println(date.format("DD/MM/YYYY"));
-    stdout.println(duration.humanize(locale: "es", max_units: 2)); // English labels currently
+    stdout.println(duration.humanize("es", 2)); // 1 hora y 30 minutos
 }
 main();
 ```
@@ -72,8 +90,7 @@ The overlap choices are `reject`, `earlier`, and `later`; gap choices are
 times as errors. `ZonedDateTime.parse` is available for RFC 3339 timestamps
 with bracketed zone identifiers and validates the supplied offset against
 pinned rules. Localized parse APIs cover civil date, time, and date-time; they
-do not parse a time-zone name into a zoned value. `Duration.humanize` accepts
-`locale:` for forward compatibility, but currently ignores it.
+do not parse a time-zone name into a zoned value.
 
 The API tables in the temporal chapters label each member `implemented` or
 `specified`; a `specified` row describes the target contract and is not

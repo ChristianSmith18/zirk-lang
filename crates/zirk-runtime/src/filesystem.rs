@@ -22,7 +22,7 @@ use notify::Watcher as _;
 use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
 mod ops;
-mod paths;
+pub(crate) mod paths;
 mod single;
 
 #[cfg(all(test, target_os = "linux"))]
@@ -190,7 +190,7 @@ impl FilesystemOut {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FsError {
+pub(crate) enum FsError {
     InvalidPath,
     InvalidOptions,
     NotFound,

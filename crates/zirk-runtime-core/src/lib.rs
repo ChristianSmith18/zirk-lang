@@ -13,6 +13,7 @@ pub mod binary_float;
 pub mod char;
 pub mod collections;
 pub mod decimal;
+pub mod display;
 pub mod duration;
 pub mod environment;
 #[cfg(feature = "native-http")]
@@ -50,5 +51,6 @@ pub mod regex;
 pub mod scalar;
 pub mod stdin;
 pub mod temporal;
+pub mod temporal_library;
 pub mod text;
 pub mod zoned_temporal;

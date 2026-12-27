@@ -21,15 +21,37 @@ use crate::types::{
     Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use unicode_segmentation::UnicodeSegmentation;
 use zirk_ast::*;
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceMap, Span};
+use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+/// The permission requester of each source file (see
+/// [`CheckedProgram::source_packages`]).
+fn source_packages(sources: &SourceMap) -> BTreeMap<FileId, String> {
+    let packages: BTreeMap<FileId, String> = sources
+        .files()
+        .filter_map(|(id, file)| {
+            let package = file
+                .identity()
+                .map_or(APPLICATION_REQUESTER, |identity| &identity.package);
+            (!package.starts_with("std.")).then(|| (id, package.to_owned()))
+        })
+        .collect();
+    if packages
+        .values()
+        .all(|package| package == APPLICATION_REQUESTER)
+    {
+        return BTreeMap::new();
+    }
+    packages
+}
 
 fn json_codec_type_source(reference: &TypeRef) -> Option<String> {
     if reference.expression.is_some()
@@ -1166,10 +1188,13 @@ pub struct CheckedProgram {
     /// standard API call. This uses source spans and canonical API bindings,
     /// never short-name matching.
     pub protected_api_effects: HashMap<Span, String>,
-    /// Package that owns each user call site which reaches a protected API.
-    /// Standard-library implementation frames are omitted so the nearest
-    /// application or dependency call site remains the runtime requester.
-    pub protected_api_requesters: HashMap<Span, String>,
+    /// The permission requester of each source file: the application or a
+    /// package name. Standard-library files are absent. Empty when no file
+    /// belongs to a package.
+    pub source_packages: BTreeMap<FileId, String>,
+    /// Each native call a package is responsible for, by call span, with the
+    /// package whose consent it needs before it runs.
+    pub native_consent_calls: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -1232,6 +1257,12 @@ pub struct CheckedProgram {
     /// names a type, not a function — lowering emits the runtime validation
     /// call instead of resolving the path as a value.
     pub temporal_constructions: std::collections::HashSet<Span>,
+    /// Current-value constructors given a clock, such as `Instant.now(clock)`,
+    /// with the class id of `std.time`'s `Clock`.
+    pub clock_reads: HashMap<Span, u32>,
+    /// Calls to the bundled `std.time` host leaves, with the runtime function
+    /// each one reads the host clock or zone through.
+    pub host_clock_reads: HashMap<Span, &'static str>,
     /// `.parallel` adapter accesses (`collection.parallel`, design D2/D3 of
     /// `parallel-cpu-regions`), by the field expression's span. Typed
     /// identically to `collection` itself (spec `zirk-type-system`, "adapter
@@ -1430,6 +1461,8 @@ pub struct OwnershipProperties {
     /// The complete reachable graph can be observed concurrently without a data race.
     pub share: bool,
 }
+
+mod temporal_library;
 
 impl CheckedProgram {
     /// Renders a checked type with this program's own symbol tables.
@@ -2070,6 +2103,9 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    /// Raised when consent for a protected operation that has no `Result` to
+    /// carry the denial, a package's native call, is missing.
+    pub permission_denied: u32,
 }
 
 /// What the checker learned about one lambda.
@@ -2525,7 +2561,6 @@ struct Checker<'a> {
     current_function: Option<Span>,
     direct_function_calls: HashMap<Span, HashSet<Span>>,
     capability_function_calls: HashMap<Span, HashSet<Span>>,
-    direct_function_call_sites: HashMap<Span, Span>,
     /// Method metadata keeps the identifier span for diagnostics and editor
     /// references, while callable summaries are keyed by the full body span.
     /// Calls must bridge those two identities before entering either graph.
@@ -2575,6 +2610,10 @@ struct Checker<'a> {
     enum_static_accesses: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::temporal_constructions`].
     temporal_constructions: std::collections::HashSet<Span>,
+    /// See [`CheckedProgram::clock_reads`].
+    clock_reads: HashMap<Span, u32>,
+    /// See [`CheckedProgram::host_clock_reads`].
+    host_clock_reads: HashMap<Span, &'static str>,
     /// See [`CheckedProgram::parallel_adapter_accesses`].
     parallel_adapter_accesses: std::collections::HashSet<Span>,
     /// Per file, the names it imported: bound name to original name.
@@ -2605,7 +2644,6 @@ struct Checker<'a> {
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
     protected_api_effects: HashMap<Span, String>,
-    protected_api_requesters: HashMap<Span, String>,
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
@@ -2839,6 +2877,10 @@ struct Checker<'a> {
     set_types: Vec<Type>,
     /// See [`CheckedProgram::externs`].
     externs: HashMap<String, ExternSignature>,
+    /// The file that declares each entry of `externs`.
+    extern_files: HashMap<String, FileId>,
+    /// See [`CheckedProgram::native_consent_calls`].
+    native_consent_calls: HashMap<Span, String>,
     /// Id of the language's own `Clone` contract, minted by
     /// [`Self::register_native_clone_contract`] (roadmap Phase 4e,
     /// `fase-4e-clone`, design D1) — unlike `Iterable`/`Resource`, it
@@ -3717,7 +3759,6 @@ impl<'a> Checker<'a> {
             current_function: None,
             direct_function_calls: HashMap::new(),
             capability_function_calls: HashMap::new(),
-            direct_function_call_sites: HashMap::new(),
             callable_span_by_declaration: HashMap::new(),
             local_suspend_seeds: HashMap::new(),
             callable_spans: HashSet::new(),
@@ -3756,6 +3797,8 @@ impl<'a> Checker<'a> {
             static_type_param_accesses: HashMap::new(),
             enum_static_accesses: std::collections::HashSet::new(),
             temporal_constructions: std::collections::HashSet::new(),
+            clock_reads: HashMap::new(),
+            host_clock_reads: HashMap::new(),
             parallel_adapter_accesses: std::collections::HashSet::new(),
             imported: HashMap::new(),
             standard_output_imports: HashMap::new(),
@@ -3770,7 +3813,6 @@ impl<'a> Checker<'a> {
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
             protected_api_effects: HashMap::new(),
-            protected_api_requesters: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             generic_call_owners: HashMap::new(),
@@ -3844,6 +3886,8 @@ impl<'a> Checker<'a> {
             map_types: Vec::new(),
             set_types: Vec::new(),
             externs: HashMap::new(),
+            extern_files: HashMap::new(),
+            native_consent_calls: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
             expr_types: HashMap::new(),
@@ -4209,18 +4253,6 @@ impl<'a> Checker<'a> {
         if !capabilities.is_empty() {
             self.protected_api_effects
                 .insert(span, capabilities.join(","));
-            let requester = self.sources.file(span.file).identity().map(|identity| {
-                if identity.package.starts_with("std.") {
-                    None
-                } else {
-                    Some(identity.package.clone())
-                }
-            });
-            if let Some(Some(requester)) = requester {
-                self.protected_api_requesters.insert(span, requester);
-            } else if self.sources.file(span.file).identity().is_none() {
-                self.protected_api_requesters.insert(span, "local".into());
-            }
             if let Some(function) = self.current_function {
                 self.protected_effect_seeds
                     .entry(function)
@@ -4447,7 +4479,6 @@ impl<'a> Checker<'a> {
             .get(&target)
             .copied()
             .unwrap_or(target);
-        self.direct_function_call_sites.insert(call_span, target);
         if self.parallel_depth > 0 {
             self.parallel_calls.push((call_span, Some(target)));
         }
@@ -4795,25 +4826,6 @@ impl<'a> Checker<'a> {
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
-        for (call_span, target) in &self.direct_function_call_sites {
-            if callable_capability_effects
-                .get(target)
-                .is_none_or(|effects| effects.is_empty())
-            {
-                continue;
-            }
-            let Some(identity) = self.sources.file(call_span.file).identity() else {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| "local".into());
-                continue;
-            };
-            if !identity.package.starts_with("std.") {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| identity.package.clone());
-            }
-        }
         self.validate_parallel_call_effects(&suspend_summaries);
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries);
@@ -4944,6 +4956,8 @@ impl<'a> Checker<'a> {
             static_type_param_accesses: self.static_type_param_accesses,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
+            clock_reads: self.clock_reads,
+            host_clock_reads: self.host_clock_reads,
             parallel_adapter_accesses: self.parallel_adapter_accesses,
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
@@ -4951,7 +4965,7 @@ impl<'a> Checker<'a> {
             standard_network_calls: self.standard_network_calls,
             standard_http_calls: self.standard_http_calls,
             protected_api_effects: self.protected_api_effects,
-            protected_api_requesters: self.protected_api_requesters,
+            source_packages: source_packages(self.sources),
             callable_capability_effects,
             standard_json_calls: self.standard_json_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,
@@ -4989,6 +5003,7 @@ impl<'a> Checker<'a> {
             map_types: self.map_types,
             set_types: self.set_types,
             externs: self.externs,
+            native_consent_calls: self.native_consent_calls,
             expr_types: self.expr_types,
             result_projections: self.result_projections,
             type_map,
@@ -7325,7 +7340,8 @@ impl<'a> Checker<'a> {
             | Base::Date
             | Base::Time
             | Base::DateTime
-            | Base::Instant => true,
+            | Base::Instant
+            | Base::Period => true,
             // The unified tagged clock/calendar value has a canonical runtime
             // token representation shared by the native and interpreter paths.
             Base::TimeShift => true,
@@ -8411,6 +8427,7 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
             error,
@@ -8464,6 +8481,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            permission_denied,
         });
     }
 
@@ -13554,6 +13572,62 @@ impl<'a> Checker<'a> {
 
         self.externs
             .insert(f.name.name.clone(), ExternSignature { params, returns });
+        self.extern_files
+            .insert(f.name.name.clone(), f.name.span.file);
+        self.require_native_call(f.name.span, &f.name.name, "declares");
+    }
+
+    /// The package that wrote `file`, when it is neither the application nor
+    /// the standard library.
+    fn dependency_package(&self, file: FileId) -> Option<String> {
+        self.sources
+            .file(file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .filter(|package| package != APPLICATION_REQUESTER && !package.starts_with("std."))
+    }
+
+    /// A native call needs the consent of the package that declared the
+    /// function, so re-exporting it changes nothing, or else of the package
+    /// that calls it.
+    fn record_native_call(&mut self, function: &str, call: Span) {
+        let package = self
+            .extern_files
+            .get(function)
+            .and_then(|&file| self.dependency_package(file))
+            .or_else(|| self.dependency_package(call.file));
+        if let Some(package) = package {
+            self.native_consent_calls.insert(call, package);
+        }
+    }
+
+    /// Rejects native code written by a package whose manifest does not say
+    /// that it uses any.
+    fn require_native_call(&mut self, span: Span, function: &str, verb: &str) {
+        let Some(package) = self
+            .sources
+            .file(span.file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .or_else(|| Some(APPLICATION_REQUESTER.into()))
+            .filter(|package| self.sources.packages_without_native_call.contains(package))
+        else {
+            return;
+        };
+        let package = if package == APPLICATION_REQUESTER {
+            "this package".to_owned()
+        } else {
+            format!("package `{package}`")
+        };
+        self.error(
+            codes::NATIVE_CALL_UNDECLARED,
+            span,
+            format!(
+                "{package} {verb} native function `{function}` without requiring `native.call`"
+            ),
+            "native code can do anything the process can, so a package must announce it",
+            Some("add `requires { native.call; }` to the package's `.zkinit`".into()),
+        );
     }
 
     /// Resolves one parameter, applying the rule that `name?: T` is nullable.
@@ -23839,7 +23913,7 @@ impl<'a> Checker<'a> {
                 let ok = !operand.nullable
                     && (matches!(operand.base, Base::Int(w) if w.signed())
                         || matches!(operand.base, Base::Float(_) | Base::Decimal)
-                        || operand.base == Base::Duration);
+                        || matches!(operand.base, Base::Duration | Base::Period));
                 if !ok && !operand.is_unknown() {
                     let found = self.name(operand);
                     self.error(
@@ -27573,6 +27647,16 @@ impl<'a> Checker<'a> {
             return self.check_path(&qualified);
         }
 
+        if let Expr::Path(base) = &*expr.object
+            && base.name == "TimeZone"
+            && expr.name.name == "UTC"
+            && !expr.safe
+            && self.scopes.lookup(&base.name).is_none()
+        {
+            self.scalar_static_accesses.insert(expr.span);
+            return Type::TIME_ZONE;
+        }
+
         if let Expr::Path(module) = &*expr.object
             && matches!(module.name.as_str(), "stdout" | "stderr")
             && matches!(expr.name.name.as_str(), "print" | "println" | "flush")
@@ -28183,6 +28267,9 @@ impl<'a> Checker<'a> {
                 ) =>
             {
                 return Type::INT32;
+            }
+            Base::Date | Base::DateTime if member.name == "weekday" => {
+                return self.check_weekday(member.span);
             }
             Base::DateTime if member.name == "is_leap_year" => {
                 return Type::BOOLEAN;
@@ -35322,6 +35409,10 @@ impl<'a> Checker<'a> {
                     })))
             && !field.safe
             && self.scopes.lookup(&base.name).is_none()
+            // With a pattern, civil values are parsed by `check_temporal_static`.
+            && !(expr.args.len() == 2
+                && field.name.name == "parse"
+                && matches!(base.name.as_str(), "Date" | "Time" | "DateTime"))
         {
             if field.name.name == "parse_locale" {
                 let target = Type::from_name(&base.name)
@@ -35388,6 +35479,7 @@ impl<'a> Checker<'a> {
                             | Base::Time
                             | Base::DateTime
                             | Base::Instant
+                            | Base::Duration
                             | Base::TimeZone
                             | Base::ZonedDateTime
                     )
@@ -35585,11 +35677,11 @@ impl<'a> Checker<'a> {
                 }
                 return Type::UNKNOWN;
             }
+            self.check_name_argument(&expr.args[2].value, "Overlap", "the overlap policy");
+            self.check_name_argument(&expr.args[3].value, "Gap", "the gap policy");
             for (index, expected, label) in [
                 (0, Type::PERIOD, "the calendar period"),
                 (1, Type::DURATION, "the exact duration"),
-                (2, Type::STRING, "the overlap policy"),
-                (3, Type::STRING, "the gap policy"),
             ] {
                 let actual = self.check_expr(&expr.args[index].value);
                 if !actual.is_unknown() {
@@ -35736,6 +35828,26 @@ impl<'a> Checker<'a> {
                 self.scalar_static_accesses.insert(field.span);
                 return ty;
             }
+        }
+
+        if let Expr::Field(field) = &*expr.callee
+            && let Expr::Path(base) = &*field.object
+            && !field.safe
+            && self.scopes.lookup(&base.name).is_none()
+            && let Some(result) = self.check_temporal_static(expr, &base.name, &field.name.name)
+        {
+            self.scalar_static_accesses.insert(field.span);
+            return result;
+        }
+
+        if let Expr::Field(field) = &*expr.callee
+            && let Expr::Path(base) = &*field.object
+            && !field.safe
+            && self.scopes.lookup(&base.name).is_none()
+            && !expr.args.is_empty()
+            && let Some(target) = clock_current_value(&base.name, &field.name.name)
+        {
+            return self.check_clock_current_value(target, field.span, expr);
         }
 
         // `Pin(obj)` (roadmap Phase 4e, `phase-4e-memory`, design D1): a
@@ -35899,6 +36011,18 @@ impl<'a> Checker<'a> {
                         self.standard_json_calls.insert(expr.span, binding.into());
                     }
                     let standard_identity = self.sources.file(class.span.file).identity().cloned();
+                    let host_clock_read = match method.name.as_str() {
+                        "now_native" => Some("zirk_rt_monotonic_nanos"),
+                        "utc_offset_native" => Some("zirk_rt_local_offset_seconds"),
+                        _ => None,
+                    };
+                    if let Some(callee) = host_clock_read
+                        && standard_identity
+                            .as_ref()
+                            .is_some_and(|identity| identity.package == "std.time")
+                    {
+                        self.host_clock_reads.insert(expr.span, callee);
+                    }
                     let standard_module = standard_identity
                         .as_ref()
                         .and_then(|identity| identity.canonical_module_path.rsplit('.').next())
@@ -36564,26 +36688,16 @@ impl<'a> Checker<'a> {
                         }
                         return Type::STRING;
                     }
-                    "humanize" if expr.args.len() == 2 => {
-                        let locale = self.check_expr(&expr.args[0].value);
-                        if !locale.is_unknown() {
-                            self.expect_assignable(
-                                Type::STRING,
-                                locale,
-                                expr.args[0].value.span(),
-                                "the locale",
-                            );
-                        }
-                        let max_units = self.check_expr(&expr.args[1].value);
-                        if !max_units.is_unknown() {
-                            self.expect_assignable(
-                                Type::INT32,
-                                max_units,
-                                expr.args[1].value.span(),
-                                "max_units",
-                            );
-                        }
-                        return Type::STRING;
+                    "humanize" if expr.args.len() <= 2 => {
+                        return self.check_humanize(expr);
+                    }
+                    "humanize_locale" if expr.args.len() == 2 => {
+                        self.check_humanize(expr);
+                        let locale_error = self
+                            .native_exceptions
+                            .expect("the exception hierarchy is registered")
+                            .locale_error;
+                        return self.native_result_with(Type::STRING, locale_error);
                     }
                     _ => {}
                 }
@@ -36603,6 +36717,12 @@ impl<'a> Checker<'a> {
             // parsing-formatting. Recognized by receiver type and lowered
             // to runtime calls or pure comparisons — `d.is_before(x)`
             // names no declared method.
+            if !field.safe
+                && !object.nullable
+                && let Some(result) = self.check_temporal_member(expr, object, &field.name.name)
+            {
+                return result;
+            }
             if !field.safe && !object.nullable {
                 let zone_target = match (object.base, field.name.name.as_str()) {
                     (Base::Instant, "in_zone") => Some(Type::ZONED_DATE_TIME),
@@ -36653,20 +36773,12 @@ impl<'a> Checker<'a> {
                     }
                     return Type::UNKNOWN;
                 }
-                for (index, expected, label) in [
-                    (0, Type::TIME_ZONE, "the time zone"),
-                    (1, Type::STRING, "the overlap policy"),
-                    (2, Type::STRING, "the gap policy"),
-                ] {
-                    let actual = self.check_expr(&expr.args[index].value);
-                    if !actual.is_unknown() {
-                        self.expect_assignable(
-                            expected,
-                            actual,
-                            expr.args[index].value.span(),
-                            label,
-                        );
-                    }
+                self.check_name_argument(&expr.args[1].value, "Overlap", "the overlap policy");
+                self.check_name_argument(&expr.args[2].value, "Gap", "the gap policy");
+                let zone = &expr.args[0].value;
+                let actual = self.check_expr(zone);
+                if !actual.is_unknown() {
+                    self.expect_assignable(Type::TIME_ZONE, actual, zone.span(), "the time zone");
                 }
                 let native = self
                     .native_exceptions
@@ -36872,15 +36984,7 @@ impl<'a> Checker<'a> {
                         Some(Type::DATETIME)
                     }
                     "start_of" | "end_of" if expr.args.len() == 1 => {
-                        let arg = self.check_expr(&expr.args[0].value);
-                        if !arg.is_unknown() {
-                            self.expect_assignable(
-                                Type::STRING,
-                                arg,
-                                expr.args[0].value.span(),
-                                "the unit",
-                            );
-                        }
+                        self.check_name_argument(&expr.args[0].value, "CalendarUnit", "the unit");
                         let native = self
                             .native_exceptions
                             .expect("the exception hierarchy is registered");
@@ -36924,12 +37028,16 @@ impl<'a> Checker<'a> {
                     "format_locale_in_zone"
                         if expr.args.len() == 5 && object.base == Base::DateTime =>
                     {
+                        self.check_name_argument(
+                            &expr.args[3].value,
+                            "Overlap",
+                            "the overlap policy",
+                        );
+                        self.check_name_argument(&expr.args[4].value, "Gap", "the gap policy");
                         for (index, label) in [
                             (0, "the time-zone identifier"),
                             (1, "the locale"),
                             (2, "the style"),
-                            (3, "the overlap policy"),
-                            (4, "the gap policy"),
                         ] {
                             let arg = self.check_expr(&expr.args[index].value);
                             if !arg.is_unknown() {
@@ -37361,6 +37469,8 @@ impl<'a> Checker<'a> {
             // irreversible, so it needs both `unsafe` and a nested `commit`,
             // with no purity inference.
             if let Some(signature) = self.externs.get(&declared).cloned() {
+                self.require_native_call(expr.span, &declared, "calls");
+                self.record_native_call(&declared, expr.span);
                 self.mark_suspend_unknown();
                 if self.parallel_depth > 0 {
                     self.parallel_calls.push((expr.span, None));
@@ -37423,6 +37533,9 @@ impl<'a> Checker<'a> {
                 && self.scopes.lookup(&callee.name).is_none()
             {
                 return self.check_temporal_construction(target, expr);
+            }
+            if callee.name == "Duration" && self.scopes.lookup(&callee.name).is_none() {
+                return self.check_duration_construction(expr);
             }
 
             if let Some(target) = Type::from_name(&callee.name)
@@ -37782,6 +37895,137 @@ impl<'a> Checker<'a> {
         let value = &expr.args[0].value;
         let actual = self.check_expr(value);
         self.expect_scalar_convertible(target, actual, value.span());
+        target
+    }
+
+    /// `Duration(hours: 1, minutes: 30)`: named integer components, each
+    /// optional. Overflow is detected at run time.
+    fn check_duration_construction(&mut self, expr: &CallExpr) -> Type {
+        let mut seen = HashSet::new();
+        for arg in &expr.args {
+            self.expected_type = Some(Type::of(Base::Int(IntWidth::I64)));
+            let actual = self.check_expr(&arg.value);
+            let component = arg.name.as_ref().filter(|name| {
+                DURATION_COMPONENTS.contains(&name.name.as_str()) && seen.insert(name.name.clone())
+            });
+            if component.is_none() || arg.is_spread {
+                self.error(
+                    codes::WRONG_ARGUMENT_COUNT,
+                    arg.value.span(),
+                    "`Duration` takes named components",
+                    "expected each of these at most once",
+                    Some(format!("write any of: {}", DURATION_COMPONENTS.join(", "))),
+                );
+            } else if !actual.is_unknown() {
+                self.expect_assignable(
+                    Type::of(Base::Int(IntWidth::I64)),
+                    actual,
+                    arg.value.span(),
+                    "the duration component",
+                );
+            }
+        }
+        self.temporal_constructions.insert(expr.span);
+        Type::DURATION
+    }
+
+    /// The arguments of `d.humanize(...)` and `d.humanize_locale(...)`:
+    /// `()`, `(max_units)` or `(locale, max_units)`.
+    fn check_humanize(&mut self, expr: &CallExpr) -> Type {
+        let expected: &[(Type, &str)] = match expr.args.len() {
+            0 => &[],
+            1 => &[(Type::INT32, "max_units")],
+            _ => &[(Type::STRING, "the locale"), (Type::INT32, "max_units")],
+        };
+        for (arg, &(expected, label)) in expr.args.iter().zip(expected) {
+            let actual = self.check_expr(&arg.value);
+            if !actual.is_unknown() {
+                self.expect_assignable(expected, actual, arg.value.span(), label);
+            }
+        }
+        Type::STRING
+    }
+
+    /// `Instant.now(clock)` and the other current-value constructors given a
+    /// `std.time` `Clock`.
+    /// The id of `std.time`'s `Clock`.
+    fn std_clock(&self) -> Option<usize> {
+        self.classes.iter().position(|class| {
+            class.name == "Clock"
+                && self
+                    .sources
+                    .file(class.span.file)
+                    .identity()
+                    .is_some_and(|identity| identity.package == "std.time")
+        })
+    }
+
+    /// The clock of `ZonedDateTime.now(zone, clock)`, recorded for lowering
+    /// under the call's span.
+    fn check_clock_argument(&mut self, value: &Expr, call: Span) {
+        let actual = self.check_expr(value);
+        let Some(clock) = self.std_clock() else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                value.span(),
+                "the argument must be a `Clock`",
+                "`Clock` comes from `std.time`",
+                Some("write `import { Clock } from std.time;`".into()),
+            );
+            return;
+        };
+        if !actual.is_unknown() {
+            let expected = Type::of(Base::Class(clock as u32));
+            if actual.nullable
+                || !(expected.accepts(actual) || self.is_subclass_of(actual, expected))
+            {
+                self.expect_assignable(expected, actual, value.span(), "the clock");
+            }
+        }
+        self.clock_reads.insert(call, clock as u32);
+    }
+
+    fn check_clock_current_value(&mut self, target: Type, callee: Span, expr: &CallExpr) -> Type {
+        let clock = self.std_clock();
+        let arity_ok = expr.args.len() == 1 && expr.args[0].name.is_none();
+        let mut actual = Type::UNKNOWN;
+        for arg in &expr.args {
+            actual = self.check_expr(&arg.value);
+        }
+        if !arity_ok || expr.args[0].is_spread {
+            self.error(
+                codes::WRONG_ARGUMENT_COUNT,
+                expr.span,
+                "this takes at most one positional `Clock`",
+                format!("received {} argument(s)", expr.args.len()),
+                None,
+            );
+            return target;
+        }
+        if target == Type::DATE && actual == Type::TIME_ZONE {
+            self.scalar_static_accesses.insert(callee);
+            return target;
+        }
+        let Some(clock) = clock else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                expr.args[0].value.span(),
+                "the argument must be a `Clock`",
+                "`Clock` comes from `std.time`",
+                Some("write `import { Clock } from std.time;`".into()),
+            );
+            return target;
+        };
+        if !actual.is_unknown() {
+            let expected = Type::of(Base::Class(clock as u32));
+            if actual.nullable
+                || !(expected.accepts(actual) || self.is_subclass_of(actual, expected))
+            {
+                self.expect_assignable(expected, actual, expr.args[0].value.span(), "the clock");
+            }
+        }
+        self.scalar_static_accesses.insert(callee);
+        self.clock_reads.insert(expr.span, clock as u32);
         target
     }
 
@@ -40131,6 +40375,29 @@ fn constructors_overlap_positionally(left: &[ParamInfo], right: &[ParamInfo]) ->
     (0..arity).all(|index| type_at(left, index) == type_at(right, index))
 }
 
+/// The named components of `Duration(...)`, largest first.
+pub const DURATION_COMPONENTS: [&str; 8] = [
+    "weeks",
+    "days",
+    "hours",
+    "minutes",
+    "seconds",
+    "milliseconds",
+    "microseconds",
+    "nanoseconds",
+];
+
+/// The type of a current-value constructor that accepts a `Clock`.
+fn clock_current_value(base: &str, name: &str) -> Option<Type> {
+    match (base, name) {
+        ("Instant", "now") => Some(Type::INSTANT),
+        ("Date", "today") => Some(Type::DATE),
+        ("Time", "now_local" | "now_utc") => Some(Type::TIME),
+        ("DateTime", "now_local" | "now_utc") => Some(Type::DATETIME),
+        _ => None,
+    }
+}
+
 /// The result of a native arithmetic operator, if the operands are native and
 /// the operator is one they offer.
 ///
@@ -40163,6 +40430,9 @@ fn native_arithmetic(left: Type, right: Type, op: BinaryOp) -> Option<Type> {
         // `Duration` arithmetic.
         (Base::Duration, Base::Duration, Add | Sub) => Some(Type::DURATION),
         (Base::Duration, Base::Duration, Div) => Some(Type::FLOAT64),
+        (Base::Duration, Base::Duration, Rem) => Some(Type::DURATION),
+        (Base::Period, Base::Period, Add | Sub) => Some(Type::PERIOD),
+        (Base::Period, Base::Int(_), Mul) | (Base::Int(_), Base::Period, Mul) => Some(Type::PERIOD),
         (Base::Duration, Base::Int(_) | Base::Float(_) | Base::Decimal, Mul | Div)
         | (Base::Int(_) | Base::Float(_) | Base::Decimal, Base::Duration, Mul) => {
             Some(Type::DURATION)
@@ -40173,6 +40443,8 @@ fn native_arithmetic(left: Type, right: Type, op: BinaryOp) -> Option<Type> {
         // is a `Time` (wrapping around midnight, civil-style); `Time - Time`
         // is the `Duration` between them. `Date + Time` composes into a
         // `DateTime`.
+        (Base::Date, Base::Period, Add | Sub) => Some(Type::DATE),
+        (Base::DateTime, Base::Period, Add | Sub) => Some(Type::DATETIME),
         (Base::Date, Base::Int(_), Add | Sub) => Some(Type::DATE),
         (Base::Int(_), Base::Date, Add) => Some(Type::DATE),
         (Base::Date, Base::Date, Sub) => Some(Type::of(Base::Int(IntWidth::I64))),

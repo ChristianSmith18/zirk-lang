@@ -30,11 +30,12 @@ pub mod type_budget;
 mod types;
 
 pub use checker::{
-    Capture, CheckedProgram, ConcurrentPlan, EffectSummary, GenericCallInfo, LambdaInfo,
-    OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo, ProjectGlobalInfo,
-    ProjectGlobalOperation, ProjectGlobalSpec, ProjectGlobalSubscriptionCallInfo,
-    ProjectGlobalSubscriptionOperation, ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind,
-    check, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
+    Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, EffectSummary, GenericCallInfo,
+    LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
+    ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
+    ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, ServiceSpawnInfo,
+    SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
+    check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
     check_with_globals_cancellable, substitute_alias_type_ref,
 };
@@ -344,4 +345,6 @@ pub mod codes {
     pub const DECORATOR_REPEATABILITY: Code = Code::new("E0495");
     /// A decorator body reaches an effectful or unclassified operation.
     pub const DECORATOR_EFFECT: Code = Code::new("E0496");
+    /// A package declares or calls native code without requiring `native.call`.
+    pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
 }

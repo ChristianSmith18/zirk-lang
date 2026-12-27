@@ -41,10 +41,8 @@ fn iterated_watched_and_linked_non_unicode_names_keep_their_bytes() {
     std::os::unix::fs::symlink(OsStr::from_bytes(b"bad-\xff"), root.join("link")).unwrap();
     let lookalike_text = lookalike.to_str().unwrap().to_owned();
 
-    let mut scopes = PermissionScopes {
-        filesystem_read: [lookalike_text.clone()].into(),
-        ..PermissionScopes::default()
-    };
+    let mut scopes = PermissionScopes::default();
+    scopes.of_mut("local").filesystem_read = [lookalike_text.clone()].into();
     use FilesystemScopeExtent::{Directory, Exact};
     scopes.filesystem_operations = [
         scope(
@@ -67,6 +65,7 @@ fn iterated_watched_and_linked_non_unicode_names_keep_their_bytes() {
         ),
     ]
     .into();
+    let operations = scopes.filesystem_operations.clone();
     crate::permissions::replace_current_scopes_for_test(scopes);
 
     // Iteration.
@@ -113,11 +112,25 @@ fn iterated_watched_and_linked_non_unicode_names_keep_their_bytes() {
     opened.read_to_string(&mut content).unwrap();
     assert_eq!(content, "native");
 
-    // Consent for the look-alike never covers the native name. The permission
-    // store cannot yet hold a tagged resource, so the native name is denied.
+    // Consent for the look-alike never covers the native name.
     assert!(open_read_path(&lookalike_text).is_ok());
     assert!(matches!(
         open_read_path(spelling),
+        Err(FsError::PermissionDenied)
+    ));
+
+    // Consent for the native name covers exactly it, also after the approval
+    // record is written and read back.
+    let mut scopes = PermissionScopes::default();
+    scopes.of_mut("local").filesystem_read = [spelling.clone()].into();
+    let record = serde_json::to_string(&scopes).unwrap();
+    let saved: PermissionScopes = serde_json::from_str(&record).unwrap();
+    assert_eq!(saved, scopes);
+    scopes.filesystem_operations = operations;
+    crate::permissions::replace_current_scopes_for_test(scopes);
+    assert!(open_read_path(spelling).is_ok());
+    assert!(matches!(
+        open_read_path(&lookalike_text),
         Err(FsError::PermissionDenied)
     ));
 

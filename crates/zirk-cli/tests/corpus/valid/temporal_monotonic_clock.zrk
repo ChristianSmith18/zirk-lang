@@ -1,0 +1,28 @@
+import { stdout } from std.io;
+import { Clock, Measurement, MonotonicInstant } from std.time;
+
+fn main(): Void {
+    mut previous = Clock.monotonic.now();
+    mut ordered = true;
+    for i in 0 .. 1000 {
+        inmut current = Clock.monotonic.now();
+        ordered = ordered && current >= previous &&(current - previous) >= 0s;
+        previous = current;
+    }
+    stdout.println(ordered);
+    stdout.println(previous == previous);
+    inmut measured: Measurement<Int32> = Clock.monotonic.measure((): Int32 => 41 + 1);
+    stdout.println(measured.value);
+    stdout.println(measured.elapsed >= 0s);
+    try {
+        mut zero = 0;
+        inmut failed = Clock.monotonic.measure((): Int32 => 1 % zero);
+        stdout.println(failed.value);
+    } catch DivisionByZeroError(error) {
+        stdout.println("callback error reached the caller");
+    }
+    stdout.println(Instant.now(Clock.system) >= Instant.now() - 1m);
+    stdout.println((DateTime.now_utc(Clock.system) - DateTime.now_utc()).abs() < 1m);
+    stdout.println((DateTime.now_local(Clock.system) - DateTime.now_local()).abs() < 1m);
+}
+main();

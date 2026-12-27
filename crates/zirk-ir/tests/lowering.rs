@@ -242,7 +242,7 @@ fn instructions(function: &Function) -> Vec<InstKind> {
 /// `synthesize_native_failure_bodies` lowers their bodies — every module's
 /// string table starts with these, whether or not the program itself ever
 /// names one of the classes or triggers a native check.
-const NATIVE_FAILURE_CODES: [&str; 47] = [
+const NATIVE_FAILURE_CODES: [&str; 48] = [
     "E_DIVISION_BY_ZERO",
     "E_INVALID_SHIFT",
     "E_INVALID_REPEAT",
@@ -298,6 +298,7 @@ const NATIVE_FAILURE_CODES: [&str; 47] = [
     "E_SERVICE_CAPACITY",
     "E_SERVICE_LIFECYCLE",
     "E_INVALID_ARGUMENT",
+    "E_PERMISSION_DENIED",
 ];
 
 const NATIVE_FAILURE_CODE_COUNT: usize = NATIVE_FAILURE_CODES.len();

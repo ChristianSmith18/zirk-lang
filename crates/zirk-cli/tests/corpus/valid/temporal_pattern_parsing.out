@@ -1,0 +1,22 @@
+2026-08-15
+2026-08-15
+no date from '15/08'
+no date from '15/08/2026x'
+no date from '15/08/2026 16'
+no date from '31/02/2026'
+07:05:00.000
+07:05:09.250
+no time from '07'
+no time from '12:3é'
+no time from '24:00'
+true
+rejected
+January
+enero
+janvier
+unsupported locale
+2028-02-29
+strict rejects the clamped day
+2028-03-31
+2028-01-31T09:30:00
+2028-01-31T09:30:00

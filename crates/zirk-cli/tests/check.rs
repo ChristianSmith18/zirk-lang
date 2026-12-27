@@ -1503,11 +1503,8 @@ fn protected_standard_api_effects_propagate_through_static_function_calls() {
             .any(|effect| effect == "environment.read")
     );
     assert!(
-        result
-            .checked
-            .protected_api_requesters
-            .values()
-            .any(|requester| requester == "local")
+        result.checked.source_packages.is_empty(),
+        "a program without packages needs no requester tracking"
     );
     for function_name in [
         "read_mode",
@@ -2856,4 +2853,154 @@ fn a_program_with_zrk_extension_still_works() {
         stderr.is_empty(),
         "`zirk check hello.zrk` must not produce diagnostics, got: {stderr}"
     );
+}
+
+#[test]
+fn clock_readings_and_duration_components_reject_mixed_values() {
+    let path = corpus("invalid").join("clock_values_mixed.zrk");
+    let (success, _, stderr) = zirk_check(&path, "clock_values_mixed");
+    assert!(!success, "mixing clock values must be rejected");
+    for expected in [
+        "`-` is not available on Instant and MonotonicInstant",
+        "incompatible types",
+        "`<` on `MonotonicInstant` does not accept Instant",
+        "`Duration` takes named components",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+}
+
+#[test]
+fn temporal_library_members_reject_wrong_arguments() {
+    let path = corpus("invalid").join("temporal_members_misused.zrk");
+    let (success, _, stderr) = zirk_check(&path, "temporal_members_misused");
+    assert!(!success, "misused temporal members must be rejected");
+    for line in [5, 6, 7, 8, 9, 10, 11, 12] {
+        assert!(
+            stderr.contains(&format!("temporal_members_misused.zrk:{line}:")),
+            "missing a diagnostic on line {line}:\n{stderr}"
+        );
+    }
+}
+
+/// An application depending on `acme.native`, whose manifest and source the
+/// caller chooses, plus the application's own `extern` declaration.
+fn native_package_check(name: &str, requires: &str, package_source: &str) -> (bool, String) {
+    let dir = workspace(name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("vendor/native/src")).unwrap();
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"native.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.native: { from: \"path:vendor/native\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.zrk"),
+        "import { magnitude } from acme.native;\nextern \"C\" fn labs(n: Int64): Int64;\nfn main(): Void { mut value = magnitude(); _ = value; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("vendor/native/.zkinit"),
+        format!(
+            "project {{ name: \"acme.native\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n{requires}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("vendor/native/src/package.zrk"),
+        format!("package acme.native;\n{package_source}"),
+    )
+    .unwrap();
+    lock_local_dependency(&dir, "acme.native", "vendor/native");
+    let output = Command::new(compiler())
+        .args(["check", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("check a project with native code");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+const DECLARING_PACKAGE: &str = "extern \"C\" fn abs(n: Int32): Int32;\nshare fn magnitude(): Int32 { unsafe { commit { return abs(-7); } } }\n";
+
+#[test]
+fn a_package_with_native_code_must_require_native_call() {
+    let (success, stderr) = native_package_check("native_undeclared", "", DECLARING_PACKAGE);
+    assert!(!success);
+    let declaration = "error[E0514]: package `acme.native` declares native function `abs` without requiring `native.call`";
+    assert!(stderr.contains(declaration), "{stderr}");
+    assert!(
+        stderr.contains("add `requires { native.call; }` to the package's `.zkinit`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("package `acme.native` calls native function `abs`"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("`labs`"),
+        "the application is not a package: {stderr}"
+    );
+
+    let (success, stderr) = native_package_check(
+        "native_declared",
+        "requires { native.call; }\n",
+        DECLARING_PACKAGE,
+    );
+    assert!(success, "{stderr}");
+}
+
+#[test]
+fn a_package_calling_the_applications_native_function_must_require_native_call() {
+    let (success, stderr) = native_package_check(
+        "native_borrowed",
+        "",
+        "share fn magnitude(): Int64 { unsafe { commit { return labs(-7); } } }\n",
+    );
+    assert!(!success);
+    assert!(
+        stderr.contains(
+            "package `acme.native` calls native function `labs` without requiring `native.call`"
+        ),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_dependency_cannot_take_the_applications_requester_name() {
+    for name in ["local", "std.extra"] {
+        let dir = workspace(&format!("reserved_{}", name.replace('.', "_")));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor/taken/src")).unwrap();
+        std::fs::write(
+            dir.join(".zkinit"),
+            format!("project {{ name: \"reserved.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }}\ndependencies {{ {name}: {{ from: \"path:vendor/taken\"; version: \"^1.0\"; }} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.zrk"), "mut x = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("vendor/taken/.zkinit"),
+            format!("project {{ name: \"{name}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("vendor/taken/src/package.zrk"),
+            format!("package {name};\n"),
+        )
+        .unwrap();
+        lock_local_dependency(&dir, name, "vendor/taken");
+        let output = Command::new(compiler())
+            .args(["check", "."])
+            .current_dir(&dir)
+            .output()
+            .expect("check a project with a reserved dependency name");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!("`{name}` is a reserved package name")),
+            "{stderr}"
+        );
+    }
 }
