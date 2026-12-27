@@ -98,6 +98,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
 - [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
 - [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
+- [ ] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
+- [ ] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
 
 ## 9. Testing tools
 
@@ -108,10 +110,10 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 10. Project commands
 
-- [ ] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
-- [ ] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
-- [ ] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
-- [ ] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
+- [x] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
+- [x] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
+- [x] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
+- [x] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
 
 ## 11. Standard library
 
