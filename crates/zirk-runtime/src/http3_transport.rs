@@ -1047,7 +1047,7 @@ async fn serve_h3_request_stream(
         return Ok(false);
     }
 
-    let (parts, ()) = request.into_parts();
+    let (mut parts, ()) = request.into_parts();
     let mut body = Vec::new();
     // As over HTTP/1.1, a body over the limit is read and thrown away up to the
     // fixed bound, so that the peer can read the 413.
@@ -1073,17 +1073,22 @@ async fn serve_h3_request_stream(
         Ok::<_, super::http_runtime::HttpRuntimeError>(())
     })
     .await;
-    let content_type = parts
-        .headers
-        .get(http::header::CONTENT_TYPE)
-        .map(|value| value.as_bytes());
     let refused = if received > limits.body_bytes {
         Some(super::http_runtime::HttpRuntimeError::BodyTooLarge)
     } else {
         read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
-        limits
-            .parts_exceed(content_type, &body)
-            .then_some(super::http_runtime::HttpRuntimeError::TooManyParts)
+        match decode_h3_content(&mut parts.headers, &mut body, limits.body_bytes).await {
+            Err(error) => Some(error),
+            Ok(()) => {
+                let content_type = parts
+                    .headers
+                    .get(http::header::CONTENT_TYPE)
+                    .map(|value| value.as_bytes());
+                limits
+                    .parts_exceed(content_type, &body)
+                    .then_some(super::http_runtime::HttpRuntimeError::TooManyParts)
+            }
+        }
     };
     if let Some(error) = refused {
         answer_h3_stream(&mut stream, rejection(error), admission.transfer_timeout).await?;
@@ -1185,6 +1190,30 @@ async fn serve_h3_request_stream(
     }
     write_h3!(stream.finish(), admission.transfer_timeout)?;
     Ok(true)
+}
+
+/// Decodes a request body as the HTTP/1.1 and HTTP/2 server does, and drops
+/// the fields that described the coded form.
+async fn decode_h3_content(
+    headers: &mut HeaderMap,
+    body: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), super::http_runtime::HttpRuntimeError> {
+    if !headers.contains_key(http::header::CONTENT_ENCODING) {
+        return Ok(());
+    }
+    let mut coded = zirk_runtime_core::http_values::Headers::new();
+    for (name, value) in headers.iter() {
+        coded
+            .append(name.as_str(), value.as_bytes())
+            .map_err(|_| super::http_runtime::HttpRuntimeError::InvalidRequest)?;
+    }
+    super::http_runtime::decode_content(&mut coded, body, limit).await?;
+    if coded.get("content-encoding").is_none() {
+        headers.remove(http::header::CONTENT_ENCODING);
+        headers.remove(http::header::CONTENT_LENGTH);
+    }
+    Ok(())
 }
 
 /// Writes a whole response the server itself decided on.

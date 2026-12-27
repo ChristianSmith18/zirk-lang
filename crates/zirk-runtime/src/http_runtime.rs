@@ -6924,13 +6924,23 @@ async fn decode_request_content(
     request: &mut HttpRequestValues,
     limit: usize,
 ) -> Result<(), HttpRuntimeError> {
-    if request.headers.get("content-encoding").is_none() {
+    decode_content(&mut request.headers, &mut request.body, limit).await
+}
+
+/// Decodes a received body in place, keeping the decoded bytes within `limit`.
+/// Every server protocol decodes request content through here.
+pub(crate) async fn decode_content(
+    request_headers: &mut Headers,
+    request_body: &mut Vec<u8>,
+    limit: usize,
+) -> Result<(), HttpRuntimeError> {
+    if request_headers.get("content-encoding").is_none() {
         return Ok(());
     }
     let accepted =
         AcceptEncoding::parse(&Headers::new()).map_err(|_| HttpRuntimeError::Protocol)?;
-    let headers = std::mem::take(&mut request.headers);
-    let encoded = std::mem::take(&mut request.body);
+    let headers = std::mem::take(request_headers);
+    let encoded = std::mem::take(request_body);
     let (headers, body, starting) = begin_decoding(
         headers,
         HttpStreamingBody::Buffered {
@@ -6948,16 +6958,16 @@ async fn decode_request_content(
     match body {
         HttpStreamingBody::Chunks(mut chunks) => {
             while let Some(chunk) = chunks.recv().await {
-                append_bounded_body(&mut request.body, &chunk?, limit)?;
+                append_bounded_body(request_body, &chunk?, limit)?;
             }
         }
         HttpStreamingBody::Buffered { bytes, .. } => {
-            append_bounded_body(&mut request.body, &bytes, limit)?;
+            append_bounded_body(request_body, &bytes, limit)?;
         }
         HttpStreamingBody::Http1(_) => return Err(HttpRuntimeError::Protocol),
     }
     drop(worker);
-    request.headers = headers;
+    *request_headers = headers;
     Ok(())
 }
 
