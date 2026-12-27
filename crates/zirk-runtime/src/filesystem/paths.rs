@@ -122,7 +122,7 @@ fn lexical_bytes(spelled: &str) -> Vec<u8> {
 }
 
 /// The host path named by a spelling.
-pub(super) fn host_path(spelled: &str) -> Result<PathBuf, FsError> {
+pub(crate) fn host_path(spelled: &str) -> Result<PathBuf, FsError> {
     let bytes = decode(spelled)?;
     #[cfg(unix)]
     {
@@ -138,7 +138,7 @@ pub(super) fn host_path(spelled: &str) -> Result<PathBuf, FsError> {
 }
 
 /// The spelling of a path the host returned.
-pub(super) fn spelled(path: &HostPath) -> Result<String, FsError> {
+pub(crate) fn spelled(path: &HostPath) -> Result<String, FsError> {
     #[cfg(unix)]
     {
         use std::os::unix::ffi::OsStrExt;

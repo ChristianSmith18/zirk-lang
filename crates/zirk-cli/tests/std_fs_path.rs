@@ -392,12 +392,11 @@ fn same_file_compares_identity_and_needs_both_paths() {
         std::fs::write(data.join("private"), "x").unwrap();
         std::fs::hard_link(data.join("a"), data.join("hard")).unwrap();
         std::os::unix::fs::symlink(data.join("a"), data.join("link")).unwrap();
-        fixture.consent(PermissionScopes {
-            filesystem_metadata: ["a", "copy", "hard", "absent"]
-                .map(|name| fixture.resource(&format!("src/data/{name}")))
-                .into(),
-            ..PermissionScopes::default()
-        });
+        let mut scopes = PermissionScopes::default();
+        scopes.of_mut("local").filesystem_metadata = ["a", "copy", "hard", "absent"]
+            .map(|name| fixture.resource(&format!("src/data/{name}")))
+            .into();
+        fixture.consent(scopes);
         let output = fixture.run(&format!(
             r#"
 import {{ Path }} from std.path::path;
@@ -503,13 +502,15 @@ fn suspending_counterparts_return_the_same_results_under_the_same_authority() {
         "tree",
         Descendants,
     ));
-    fixture.consent(PermissionScopes {
-        filesystem_read: [resource("file")].into(),
-        filesystem_write: [resource("file"), resource("atomic")].into(),
-        filesystem_metadata: [resource("file"), resource("atomic")].into(),
+    let mut scopes = PermissionScopes {
         filesystem_operations: operations,
         ..PermissionScopes::default()
-    });
+    };
+    let resources = scopes.of_mut("local");
+    resources.filesystem_read = [resource("file")].into();
+    resources.filesystem_write = [resource("file"), resource("atomic")].into();
+    resources.filesystem_metadata = [resource("file"), resource("atomic")].into();
+    fixture.consent(scopes);
 
     let output = fixture.run(
         r#"
