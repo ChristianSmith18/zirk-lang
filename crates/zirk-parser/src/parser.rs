@@ -5124,7 +5124,7 @@ impl<'a> Parser<'a> {
                     // the namespace first, but the formatter parses the source.
                     let mut enum_name = Ident::new(name.clone(), span);
                     if matches!(self.peek(), TokenKind::Dot)
-                        && crate::net_namespace::namespace_qualifier(&self.tokens)
+                        && crate::net_namespace::namespace_qualifier(self.tokens)
                             .is_some_and(|qualifier| qualifier == name)
                     {
                         while self.eat(&TokenKind::Dot) {

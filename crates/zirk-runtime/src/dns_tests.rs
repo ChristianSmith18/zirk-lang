@@ -974,3 +974,59 @@ fn a_connection_asks_the_chosen_resolver_and_still_judges_its_answers() {
     );
     assert!(server.seen.load(Ordering::Relaxed) >= 2);
 }
+
+#[test]
+fn an_http_request_asks_the_clients_resolver() {
+    use crate::http_runtime::{HttpClientPool, HttpRuntimeError, HttpTimeouts};
+    use zirk_runtime_core::http_values::{Headers, HttpMethod, HttpRequestValues, Url};
+
+    let server = serve(Kind::Datagram, plain_world());
+    let chosen = plain_resolver(&server, Policy::Off);
+    let origin = "http://host.example:80".to_owned();
+    let grant = Arc::new(grant(std::slice::from_ref(&origin)).with_name_resolver(Arc::new(chosen)));
+    let url = Url::parse(&format!("{origin}/")).unwrap();
+    crate::executor::Executor::new().run_with_root(move || {
+        let mut client = HttpClientPool::new(1, HttpTimeouts::default()).unwrap();
+        let request = HttpRequestValues {
+            method: HttpMethod::Get,
+            method_token: "GET".to_owned(),
+            url,
+            headers: Headers::default(),
+            body: Vec::new(),
+        };
+        // Refused by the address policy, or by the transport, never answered.
+        assert!(matches!(
+            client.request(request, grant),
+            Err(HttpRuntimeError::PermissionDenied | HttpRuntimeError::Transport)
+        ));
+        0
+    });
+    assert!(server.seen.load(Ordering::Relaxed) >= 2);
+}
+
+#[test]
+fn a_revoked_name_is_not_answered_from_the_cache() {
+    use zirk_runtime_core::permission_grant::{
+        APPLICATION_REQUESTER, PermissionScopes, ResourceScopes,
+    };
+
+    let server = serve(Kind::Datagram, plain_world());
+    let resolver = plain_resolver(&server, Policy::Off);
+    let mut approved = PermissionScopes::default();
+    approved.requesters.insert(
+        APPLICATION_REQUESTER.to_owned(),
+        ResourceScopes {
+            network_connect: ["dns://host.example".to_owned()].into(),
+            ..Default::default()
+        },
+    );
+    crate::executor::Executor::new().run_with_root(move || {
+        let ask = || query(resolver.clone(), "host.example".to_owned(), RecordType::A);
+        crate::permissions::replace_current_scopes_for_test(approved);
+        ask().unwrap();
+        crate::permissions::replace_current_scopes_for_test(PermissionScopes::default());
+        assert_eq!(ask(), Err(ResolveError::PermissionDenied));
+        0
+    });
+    assert_eq!(server.seen.load(Ordering::Relaxed), 1);
+}

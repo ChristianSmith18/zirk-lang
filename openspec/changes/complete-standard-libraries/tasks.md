@@ -50,14 +50,14 @@ Every implementation task includes a test that fails without the change, in nati
 ## 5. Networking (wave 2, `lib/net`)
 
 - [x] 5.1 Add the typed address values and `NetworkPrefix`; verify canonical text, IDNA, port bounds, host bits, and family separation.
-- [ ] 5.2 Add typed DNS records and reverse lookup; verify every record type, absence, alias loops, oversized answers, cancellation, and denial against a local fixture resolver.
+- [x] 5.2 Add typed DNS records and reverse lookup; verify every record type, absence, alias loops, oversized answers, cancellation, and denial against a local fixture resolver.
 - [x] 5.3 Add socket options and timeouts; verify each option on loopback, invalid values before any effect, and stream use after a read timeout.
 - [x] 5.4 Add scoped IPv6 connections; verify consent that names the interface, and rejection of an unapproved scope.
-- [ ] 5.5 Add `DNSResolver` with DNS over TLS and over HTTPS, and accept it in queries, connections, and HTTP clients; verify against local servers a wrong certificate, a lost server, no unencrypted fallback, and both consents.
-- [ ] 5.6 Validate DNSSEC locally with the three policies; verify with signed fixture zones a valid chain, a tampered record, an expired signature, an unsigned zone, denial of existence, and a resolver that falsely claims validation.
-- [ ] 5.7 Add the bounded positive and negative cache; verify expiry, bounds, separation by policy, and a revoked consent on a cached name.
+- [x] 5.5 Add `DNSResolver` with DNS over TLS and over HTTPS, and accept it in queries, connections, and HTTP clients; verify against local servers a wrong certificate, a lost server, no unencrypted fallback, and both consents.
+- [x] 5.6 Validate DNSSEC locally with the three policies; verify with signed fixture zones a valid chain, a tampered record, an expired signature, an unsigned zone, denial of existence, and a resolver that falsely claims validation.
+- [x] 5.7 Add the bounded positive and negative cache; verify expiry, bounds, separation by policy, and a revoked consent on a cached name.
 - [x] 5.8 Race addresses for host-name connections; verify an unreachable first address, cancellation of losers, and that no unapproved address is contacted.
-- [ ] 5.9 Add `TLSConfiguration` with session resumption; verify resumption, isolation between identities and trust settings, an overridden server name that is still checked, and unchanged results of the existing overloads.
+- [x] 5.9 Add `TLSConfiguration` with session resumption; verify resumption, isolation between identities and trust settings, an overridden server name that is still checked, and unchanged results of the existing overloads.
 - [x] 5.10 Add broadcast, multicast, and the required size of a truncated datagram; verify group membership, scope limits, and separate consent.
 - [x] 5.11 Add the `Net.*` namespace and the platform cause in network errors; verify equal symbols from both import forms and no sensitive data in causes.
 
