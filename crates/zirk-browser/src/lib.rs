@@ -4066,6 +4066,60 @@ fn main(): Void {
     }
 
     #[test]
+    fn writing_through_an_object_view_leaves_the_secret_field_alone() {
+        let source = r#"import { stdout } from std.io;
+import { SecretString } from std.environment;
+import { JSON } from std.json;
+class Token extends SecretString { construct(value: String) { super(value); } }
+
+fn overwrite(secret: SecretString): Void {
+    mut open: Object = secret;
+    try {
+        open.__secret_payload = "written";
+        stdout.println("wrote");
+    } catch RuntimeError(_) {
+        stdout.println("rejected");
+    }
+    try {
+        inmut read: String = open.__secret_payload as String;
+        stdout.println(read);
+    } catch RuntimeError(_) {
+        stdout.println("absent");
+    }
+    stdout.println(secret);
+    try {
+        stdout.println(JSON.stringify(secret));
+    } catch JsonConversionError(_) {
+        stdout.println("unrepresentable");
+    }
+}
+fn main(): Void {
+    overwrite(SecretString("PAY" + "LOAD"));
+    overwrite(Token("PAY" + "LOAD"));
+}
+main();
+"#;
+        let response = run(Request {
+            api_version: API_VERSION,
+            trace: None,
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "secret-write.zrk".into(),
+            limits: None,
+        });
+        assert!(response.failure.is_none(), "{response:?}");
+        let printed: String = response
+            .output
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect();
+        assert_eq!(
+            printed,
+            "wrote\nwritten\n<redacted>\n\"<redacted>\"\nwrote\nwritten\n<redacted>\n\"<redacted>\"\n"
+        );
+    }
+
+    #[test]
     fn browser_output_and_trace_hold_no_part_of_a_secret() {
         let source = r#"import { stdout } from std.io;
 import { SecretString } from std.environment;
