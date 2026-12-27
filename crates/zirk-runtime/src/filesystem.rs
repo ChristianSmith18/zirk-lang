@@ -25,6 +25,10 @@ mod ops;
 mod paths;
 mod single;
 
+#[cfg(all(test, target_os = "linux"))]
+#[path = "filesystem/native_path_tests.rs"]
+mod native_path_tests;
+
 use paths::{host_path, spelled};
 
 pub const MAX_WHOLE_FILE_BYTES: u64 = 64 * 1024 * 1024;

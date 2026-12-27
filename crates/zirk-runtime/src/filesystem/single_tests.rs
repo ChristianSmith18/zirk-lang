@@ -205,14 +205,15 @@ fn moving_by_copying_removes_only_the_object_it_copied() {
 #[cfg(target_os = "linux")]
 #[test]
 fn a_move_between_devices_copies_then_removes() {
-    use std::os::unix::fs::MetadataExt as _;
+    use std::os::unix::fs::MetadataExt;
 
+    let device = |path: &Path| MetadataExt::dev(&std::fs::metadata(path).unwrap());
     let root = scratch("cross-device");
     let other = PathBuf::from(format!("/dev/shm/zirk-single-{}", std::process::id()));
     std::fs::create_dir_all(&other).unwrap();
     assert_ne!(
-        std::fs::metadata(&root).unwrap().dev(),
-        std::fs::metadata(&other).unwrap().dev(),
+        device(&root),
+        device(&other),
         "this test needs /dev/shm on another device than the temporary directory"
     );
     let source = root.join("source");
