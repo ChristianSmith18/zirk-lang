@@ -2275,6 +2275,19 @@ mod tests {
     }
 
     #[test]
+    fn source_text_safety_diagnostics_reach_the_browser() {
+        // A bidirectional control, and two names that differ by a Cyrillic letter.
+        let (_, sink) = check_source(
+            "// \u{202E}\nfn main(): Void { mut pay = 1; mut p\u{0430}y = 2; }",
+            "client.zrk",
+        );
+        let codes: Vec<&str> = sink.diagnostics().iter().map(|d| d.code.as_str()).collect();
+        for code in ["E0214", "W0215", "W0497"] {
+            assert!(codes.contains(&code), "{codes:?}");
+        }
+    }
+
+    #[test]
     fn package_graph_rejects_unknown_schema_before_frontend_import() {
         let graph = crate::contract::PackageGraph {
             schema_version: 2,

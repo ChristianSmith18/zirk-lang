@@ -12717,3 +12717,42 @@ fn callable_unions_require_all_alternatives_and_intersections_select_one_signatu
         "intersection calls need one unique match: {ambiguous}"
     );
 }
+
+// --- Confusable names -------------------------------------------------------
+
+/// Each pair differs only in a Cyrillic letter that looks like a Latin one.
+#[test]
+fn look_alike_names_in_one_scope_warn_and_point_at_both() {
+    for source_text in [
+        "fn main(): Void {\n mut pay = 1;\n mut p\u{0430}y = 2;\n}",
+        "fn main(): Void {\n mut p\u{0430}y = 2;\n mut pay = 1;\n}",
+        "fn main(): Void {\n mut pay = 1;\n if true { mut p\u{0430}y = 2; }\n}",
+        "fn f(pay: Int,\n p\u{0430}y: Int): Void { }\nfn main(): Void { }",
+        "fn pay(): Void { }\nfn p\u{0430}y(): Void { }\nfn main(): Void { }",
+        "class C { pay: Int;\n p\u{0430}y: Int;\n construct() { this.pay = 1; this.p\u{0430}y = 2; } }\nfn main(): Void { }",
+        "fn pay(): Void { }\nfn main(): Void {\n mut p\u{0430}y = 2;\n}",
+    ] {
+        let rendered = accepted_with_warnings(source_text);
+        assert_eq!(
+            rendered.matches("W0497").count(),
+            1,
+            "{source_text}\n{rendered}"
+        );
+        assert!(rendered.contains("is declared here"), "{rendered}");
+    }
+}
+
+#[test]
+fn names_that_cannot_be_mistaken_do_not_warn() {
+    for source_text in [
+        // ASCII resemblances are ordinary spelling.
+        "fn main(): Void { mut rn = 1; mut m = 2; mut l1 = 3; mut ll = 4; }",
+        // A single non-Latin script, with nothing that looks like it.
+        "fn main(): Void { mut \u{0441}\u{0447}\u{0451}\u{0442} = 1; mut total = 2; }",
+        // Separate scopes.
+        "fn f(): Void { mut pay = 1; }\nfn main(): Void { mut p\u{0430}y = 2; }",
+    ] {
+        let rendered = accepted_with_warnings(source_text);
+        assert!(!rendered.contains("W0497"), "{source_text}\n{rendered}");
+    }
+}

@@ -7,6 +7,7 @@
 //! derived ones.
 
 use crate::codes;
+use crate::confusables::look_alike;
 use crate::constant_value::{CanonicalConst, ConstValue};
 use crate::flow::{FlowPath, FlowState};
 use crate::ide::{
@@ -2469,6 +2470,11 @@ struct Checker<'a> {
     project_global_subscription_calls: HashMap<Span, ProjectGlobalSubscriptionCallInfo>,
     scopes: Scopes,
     flow_state: FlowState,
+    /// Top-level names, kept to compare locals against.
+    top_level_names: Vec<(String, Span)>,
+    /// Set once any declared name leaves ASCII; until then nothing can look
+    /// like anything else, and no comparison is made.
+    has_non_ascii_names: bool,
     /// Safe, body-verified predicates inferred from functions whose sole
     /// return expression is a direct `parameter is Type` test.
     type_predicate_functions: HashMap<String, (usize, Type)>,
@@ -3662,6 +3668,8 @@ impl<'a> Checker<'a> {
             project_global_subscription_calls: HashMap::new(),
             scopes: Scopes::new(),
             flow_state: FlowState::default(),
+            top_level_names: Vec::new(),
+            has_non_ascii_names: false,
             type_predicate_functions: HashMap::new(),
             resolved_semantic_references: Vec::new(),
             semantic_owners: HashMap::new(),
@@ -4597,6 +4605,7 @@ impl<'a> Checker<'a> {
         self.register_native_resource_contract();
         self.register_native_transferable_resource_contract();
         self.register_native_resource_failure_enum();
+        self.check_confusable_declarations(program);
         self.record_imports(program);
         self.declare_type_aliases(program);
 
@@ -7194,9 +7203,99 @@ impl<'a> Checker<'a> {
                 Some("rename this declaration, or read the outer value before it is hidden".into()),
             );
         }
+        self.check_confusable_local(&binding);
         self.flow_state
             .declare(FlowPath::local(binding.span), binding.ty);
         self.scopes.declare(binding);
+    }
+
+    fn check_confusable_local(&mut self, binding: &Binding) {
+        self.has_non_ascii_names |= !binding.name.is_ascii();
+        if !self.has_non_ascii_names {
+            return;
+        }
+        let other = self
+            .scopes
+            .visible()
+            .map(|b| (&b.name, b.span))
+            .chain(self.top_level_names.iter().map(|(n, span)| (n, *span)))
+            .find(|(name, _)| look_alike(name, &binding.name))
+            .map(|(name, span)| (name.clone(), span));
+        if let Some(other) = other {
+            self.warn_confusable(&other.0, other.1, &binding.name, binding.span);
+        }
+    }
+
+    /// Top-level declarations share one scope; so do the members of each
+    /// class and the variants of each enum.
+    fn check_confusable_declarations(&mut self, program: &Program) {
+        let top_level: Vec<&Ident> = program
+            .functions
+            .iter()
+            .map(|f| &f.name)
+            .chain(program.externs.iter().map(|e| &e.name))
+            .chain(program.classes.iter().map(|c| &c.name))
+            .chain(program.enums.iter().map(|e| &e.name))
+            .chain(program.contracts.iter().map(|c| &c.name))
+            .chain(program.type_aliases.iter().map(|a| &a.name))
+            .collect();
+        self.top_level_names = top_level
+            .iter()
+            .map(|name| (name.name.clone(), name.span))
+            .collect();
+        self.check_confusable_group(&top_level);
+        for class in Self::class_decls_flat(program) {
+            let members: Vec<&Ident> = class
+                .fields
+                .iter()
+                .map(|f| &f.name)
+                .chain(class.methods.iter().map(|m| &m.name))
+                .collect();
+            self.check_confusable_group(&members);
+        }
+        for declared in &program.enums {
+            let variants: Vec<&Ident> = declared.variants.iter().map(|v| &v.name).collect();
+            self.check_confusable_group(&variants);
+        }
+    }
+
+    fn check_confusable_group(&mut self, names: &[&Ident]) {
+        for (index, name) in names.iter().enumerate() {
+            if name.name.is_ascii() {
+                continue;
+            }
+            self.has_non_ascii_names = true;
+            // Each pair once: against every ASCII name, and against the
+            // non-ASCII names declared before this one.
+            let other = names.iter().enumerate().find(|(at, other)| {
+                (*at < index || other.name.is_ascii()) && look_alike(&other.name, &name.name)
+            });
+            if let Some((_, other)) = other {
+                self.warn_confusable(&other.name, other.span, &name.name, name.span);
+            }
+        }
+    }
+
+    fn warn_confusable(&mut self, first: &str, first_span: Span, second: &str, second_span: Span) {
+        let (first_location, first_snippet) = (
+            self.sources.location(first_span),
+            self.sources.snippet(first_span),
+        );
+        self.sink.emit(
+            Diagnostic::warning(
+                codes::CONFUSABLE_NAMES,
+                format!("`{second}` looks like `{first}`"),
+            )
+            .at(self.sources.location(second_span))
+            .with_snippet(self.sources.snippet(second_span))
+            .with_related(
+                format!("`{first}` is declared here"),
+                first_location,
+                Some(first_snippet),
+            )
+            .with_cause("the two names differ only by characters that look alike")
+            .with_help("rename one of them"),
+        );
     }
 
     /// The declaration a name refers to, following the file's import aliases.

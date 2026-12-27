@@ -24,6 +24,7 @@ pub use token::{
     DurationUnit, FLOAT_WIDTHS, Keyword, NumberLit, OLD_FLOAT_WIDTHS, StrPart, Token, TokenKind,
 };
 
+use unicode_script::{Script, UnicodeScript};
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, Span, is_bidi_control};
 
 /// A comment retained by [`tokenize_with_trivia`]. Whitespace deliberately
@@ -67,12 +68,15 @@ pub mod codes {
     pub const STRING_CLOSING_MID_LINE: Code = Code::new("E0213");
     /// A bidirectional control character written directly in source.
     pub const BIDI_CONTROL: Code = Code::new("E0214");
+    /// An identifier that mixes Latin, Greek and Cyrillic letters.
+    pub const MIXED_SCRIPT_IDENTIFIER: Code = Code::new("W0215");
 }
 
 /// Turns a source file into tokens, accumulating any errors found.
 pub fn tokenize(source: &SourceFile, sink: &mut DiagnosticSink) -> Vec<Token> {
     reject_bidi_controls(source, sink);
     let tokens = tokenize_fragment(source, sink);
+    warn_mixed_scripts(source, &tokens, sink);
     tokens
 }
 
@@ -104,6 +108,42 @@ fn reject_bidi_controls(source: &SourceFile, sink: &mut DiagnosticSink) {
                 "remove it; a string or character that needs it can write `\\u{{{:04X}}}`",
                 u32::from(c)
             )),
+        );
+    }
+}
+
+/// Warns, once per spelling, about an identifier whose letters come from more
+/// than one of the three scripts that have look-alike letters.
+fn warn_mixed_scripts(source: &SourceFile, tokens: &[Token], sink: &mut DiagnosticSink) {
+    let mut seen = std::collections::HashSet::new();
+    for token in tokens {
+        let TokenKind::Identifier(name) = &token.kind else {
+            continue;
+        };
+        if name.is_ascii() {
+            continue;
+        }
+        let mut scripts: Vec<Script> = name
+            .chars()
+            .map(|c| c.script())
+            .filter(|s| matches!(s, Script::Latin | Script::Greek | Script::Cyrillic))
+            .collect();
+        scripts.dedup();
+        if scripts.iter().all(|&s| s == scripts[0]) || !seen.insert(name) {
+            continue;
+        }
+        scripts.sort_unstable_by_key(|s| s.full_name());
+        scripts.dedup();
+        let scripts: Vec<&str> = scripts.iter().map(|s| s.full_name()).collect();
+        sink.emit(
+            Diagnostic::warning(
+                codes::MIXED_SCRIPT_IDENTIFIER,
+                format!("`{name}` mixes {} letters", scripts.join(" and ")),
+            )
+            .at(source.location(token.span))
+            .with_snippet(source.snippet(token.span))
+            .with_cause("letters of different scripts can look exactly alike")
+            .with_help("write the identifier in a single script"),
         );
     }
 }

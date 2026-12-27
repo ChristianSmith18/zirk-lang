@@ -1185,3 +1185,31 @@ fn malformed_unicode_escapes_are_rejected() {
         assert!(errors(source_text).contains("E0203"), "{source_text}");
     }
 }
+
+#[test]
+fn mixed_script_identifiers_warn_once() {
+    // The second letter is Cyrillic.
+    let source = SourceFile::new("test.zrk", "p\u{0430}y + p\u{0430}y + \u{0394}t");
+    let mut sink = DiagnosticSink::new();
+    tokenize(&source, &mut sink);
+    assert!(!sink.has_errors());
+    let rendered = sink.render(zirk_diagnostics::RenderStyle::Human);
+    assert_eq!(rendered.matches("W0215").count(), 2, "{rendered}");
+    assert!(rendered.contains("Cyrillic and Latin"), "{rendered}");
+    assert!(rendered.contains("Greek and Latin"), "{rendered}");
+}
+
+#[test]
+fn single_script_identifiers_do_not_warn() {
+    let source = SourceFile::new(
+        "test.zrk",
+        "total \u{441}\u{447}\u{451}\u{442} \u{03C0} a\u{F1}o x_2 \u{5024}a",
+    );
+    let mut sink = DiagnosticSink::new();
+    tokenize(&source, &mut sink);
+    assert!(
+        sink.is_empty(),
+        "{}",
+        sink.render(zirk_diagnostics::RenderStyle::Human)
+    );
+}
