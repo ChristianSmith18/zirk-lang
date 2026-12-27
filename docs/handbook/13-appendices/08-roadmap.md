@@ -63,6 +63,12 @@ independently hosted registry interoperability and process APIs remain incomplet
 and [current limitations](07-current-limitations.md) pages define the current
 boundary.
 
+The nine bundled libraries (`std.collections`, `std.environment`, `std.fs`,
+`std.http`, `std.io` with `std.terminal`, `std.json`, `std.net`, `std.path`, and
+`std.time`) have their reference tables delivered. Open for them: running the
+filesystem, path, and terminal suites on Windows, collector stress, and the
+collection key unions listed under [current limitations](07-current-limitations.md).
+
 Future features require an explicit specification change and compatibility
 analysis. Excluded 1.x ideas are not automatically roadmap commitments, and a
 completed documentation design is not an implementation-complete claim.

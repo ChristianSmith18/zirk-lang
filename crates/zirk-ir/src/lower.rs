@@ -11943,6 +11943,37 @@ impl<'a> FunctionLowering<'a> {
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr(&e.right);
 
+                if e.op == ast::BinaryOp::Sub
+                    && [&e.left, &e.right].iter().all(|side| {
+                        self.semantic_type(side)
+                            .is_some_and(|ty| ty.base == zirk_sema::Base::ZonedDateTime)
+                    })
+                {
+                    let span = e.span;
+                    let right_slot = self.spill(right, IrType::String, span);
+                    let left = self.emit(
+                        InstKind::Call {
+                            callee: "zirk_rt_zoned_datetime_instant".to_string(),
+                            args: vec![left],
+                        },
+                        IrType::Int(IntWidth::I128),
+                        span,
+                    );
+                    let left_slot = self.spill(left, IrType::Int(IntWidth::I128), span);
+                    let right = self.emit(InstKind::Load(right_slot), IrType::String, span);
+                    let right = self.emit(
+                        InstKind::Call {
+                            callee: "zirk_rt_zoned_datetime_instant".to_string(),
+                            args: vec![right],
+                        },
+                        IrType::Int(IntWidth::I128),
+                        span,
+                    );
+                    let left =
+                        self.emit(InstKind::Load(left_slot), IrType::Int(IntWidth::I128), span);
+                    return self.lower_timeline_difference(left, right, span);
+                }
+
                 // Civil temporal arithmetic (`date-and-time-types`) is
                 // decided before `Duration`'s own dispatch: `Time + 2h`
                 // carries a `Duration` operand but wraps around midnight
@@ -20803,6 +20834,13 @@ impl<'a> FunctionLowering<'a> {
         });
 
         match &*expr.body {
+            // A `Void` expression body is run for its effect; it has no value.
+            ast::LambdaBody::Expr(e) if returns == IrType::Void => {
+                if !inner.lower_discarded_result(e, e.span()) {
+                    inner.lower_expr_for_effect(e);
+                }
+                inner.terminate(Terminator::Return(None));
+            }
             ast::LambdaBody::Expr(e) => {
                 let value = inner.lower_expr_as(e, returns);
                 inner.terminate(Terminator::Return(Some(value)));
@@ -42446,14 +42484,17 @@ impl<'a> FunctionLowering<'a> {
             .is_some_and(|ty| matches!(ty.base, zirk_sema::Base::Duration))
     }
 
-    /// Whether an expression's semantic type is one of the civil temporal
-    /// types (`date-and-time-types`) — the values `lower_temporal_binary`
+    /// Whether an expression's semantic type is a civil temporal or `Instant`
+    /// type (`date-and-time-types`) — the values `lower_temporal_binary`
     /// and `lower_to_string_expr` route on.
     fn is_temporal(&self, expr: &ast::Expr) -> bool {
         self.semantic_type(expr).is_some_and(|ty| {
             matches!(
                 ty.base,
-                zirk_sema::Base::Date | zirk_sema::Base::Time | zirk_sema::Base::DateTime
+                zirk_sema::Base::Date
+                    | zirk_sema::Base::Time
+                    | zirk_sema::Base::DateTime
+                    | zirk_sema::Base::Instant
             )
         })
     }
@@ -42462,11 +42503,72 @@ impl<'a> FunctionLowering<'a> {
     /// `DateTime`), or `None` when it is not one of them.
     fn temporal_base(&self, expr: &ast::Expr) -> Option<zirk_sema::Base> {
         self.semantic_type(expr).and_then(|ty| match ty.base {
-            b @ (zirk_sema::Base::Date | zirk_sema::Base::Time | zirk_sema::Base::DateTime) => {
-                Some(b)
-            }
+            b @ (zirk_sema::Base::Date
+            | zirk_sema::Base::Time
+            | zirk_sema::Base::DateTime
+            | zirk_sema::Base::Instant) => Some(b),
             _ => None,
         })
+    }
+
+    /// The exact difference of two `i128` nanosecond points as a `Duration`,
+    /// which throws `ArithmeticOverflowError` past the `i64` range.
+    fn lower_timeline_difference(&mut self, left: Operand, right: Operand, span: Span) -> Operand {
+        use ast::BinaryOp::Sub;
+
+        let i128ty = IrType::Int(IntWidth::I128);
+        let i64ty = IrType::Int(IntWidth::I64);
+        let diff = self.emit_checked_binary(binary_op(Sub), left, right, i128ty, span);
+        let diff_slot = self.spill(diff, i128ty, span);
+        let lo = self.const_int_at(i64::MIN as i128, i128ty, span);
+        let hi = self.const_int_at(i64::MAX as i128, i128ty, span);
+        let below = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: diff,
+                right: lo,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let above = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Gt,
+                left: diff,
+                right: hi,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let overflow = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Or,
+                left: below,
+                right: above,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: overflow,
+            then_block: fail,
+            else_block: cont,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with DateTime arithmetic registered the exception hierarchy");
+        self.throw_native_failure(
+            native.arithmetic_overflow,
+            "the DateTime difference exceeds the Duration range",
+            span,
+        );
+        self.current = cont;
+        let diff = self.emit(InstKind::Load(diff_slot), i128ty, span);
+        self.emit(InstKind::IntCast(diff), i64ty, span)
     }
 
     /// Lowers civil temporal arithmetic and comparison
@@ -42597,59 +42699,7 @@ impl<'a> FunctionLowering<'a> {
                 Some(zirk_sema::Base::DateTime | zirk_sema::Base::Instant)
             )
         {
-            let i128ty = IrType::Int(IntWidth::I128);
-            let i64ty = IrType::Int(IntWidth::I64);
-            let diff = self.emit_checked_binary(binary_op(Sub), left, right, i128ty, span);
-            let diff_slot = self.spill(diff, i128ty, span);
-            let lo = self.const_int_at(i64::MIN as i128, i128ty, span);
-            let hi = self.const_int_at(i64::MAX as i128, i128ty, span);
-            let below = self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Lt,
-                    left: diff,
-                    right: lo,
-                },
-                IrType::Boolean,
-                span,
-            );
-            let above = self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Gt,
-                    left: diff,
-                    right: hi,
-                },
-                IrType::Boolean,
-                span,
-            );
-            let overflow = self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Or,
-                    left: below,
-                    right: above,
-                },
-                IrType::Boolean,
-                span,
-            );
-            let fail = self.new_block();
-            let cont = self.new_block();
-            self.terminate(Terminator::Branch {
-                condition: overflow,
-                then_block: fail,
-                else_block: cont,
-            });
-            self.current = fail;
-            let native = self
-                .checked
-                .native_exceptions
-                .expect("a program with DateTime arithmetic registered the exception hierarchy");
-            self.throw_native_failure(
-                native.arithmetic_overflow,
-                "the DateTime difference exceeds the Duration range",
-                span,
-            );
-            self.current = cont;
-            let diff = self.emit(InstKind::Load(diff_slot), i128ty, span);
-            return self.emit(InstKind::IntCast(diff), i64ty, span);
+            return self.lower_timeline_difference(left, right, span);
         }
 
         // `Time`(+|-)`Duration` returns the tagged clock `TimeShift`, which

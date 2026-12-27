@@ -130,6 +130,27 @@ string interpolation and conversion. Computed access uses a string expression,
 for example `body[key]`. JSON serialization is separate from ordinary object
 rendering.
 
+## Signatures
+
+| Member | Result |
+| --- | --- |
+| `JSON.pointer(value, pointer: String)` | `Dynamic` |
+| `JSON.has_pointer(value, pointer: String)` | `Boolean`, without throwing for a missing value |
+| `JSON.query(value, expression: String)` | `List<Dynamic>` |
+| `JSON.validate(value, schema: String)` | `List<Dynamic>` of issues; empty when valid |
+| `JSON.validate_with_resolver(value, schema: String, resources)` | the same; `resources` is an object mapping each identifier to its schema |
+| `JSONStreamReader.create(limits)` | `JSONStreamReader` |
+| `reader.push_chunk(text)`, `reader.push_bytes(bytes)` | `Result<Void, JSONStreamError>`; a chunk holds at most 64 KiB |
+| `reader.finish()` | `Result<Dynamic, JSONStreamError>` |
+| `reader.cancel()` | `Void` |
+| `JSONStreamWriter.create(value, max_chunk_bytes, limits)` | `Result<JSONStreamWriter, JSONStreamError>`; 1 to 65536 bytes per chunk |
+| `writer.next_chunk()` | `JSONStreamChunk`: `Data(chunk: String)`, `End`, or `Error(error)` |
+| `writer.cancel()` | `Void` |
+
+`JSONStreamError` is `InvalidLimits`, `InvalidChunkSize`, `ChunkTooLarge`,
+`DocumentTooLarge`, `OutputTooLarge`, `InvalidDocument`, `InvalidState`,
+`Cancelled`, or `Io`.
+
 ## Typed codecs
 
 Typed conversion is explicit and uses the `JSONCodec<T>` contract. A manual

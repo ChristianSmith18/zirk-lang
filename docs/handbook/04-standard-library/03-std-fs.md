@@ -27,13 +27,87 @@ exact path; metadata consent never allows reading file contents.
 `Path` is lexical until `absolute()` or `canonicalize()` is called. Filesystem
 operations resolve the effective path and authorize that canonical resource.
 They open relative to an already-open parent directory and verify object
-identity before using the file. On Unix, final-component symlinks are rejected
-when opening a file. The browser compiler rejects reachable filesystem calls
+identity before using the file. Opening a path that is a symbolic link resolves
+it first, so the target is what needs approval; on Unix the final open does not
+follow a link put in place after that check. The browser compiler rejects reachable filesystem calls
 before execution; it never provides a virtual or ambient filesystem.
 
 The runtime uses a 256-handle process ceiling. Read, write, or read/write modes
 request their respective capability families; a handle opened for both modes
 checks each operation independently.
+
+## API reference
+
+Paths are `Path` values. Every operation returns `Result<T, FileError>` unless
+the table says otherwise; `T` is shown.
+
+| `File` member | `T` | Notes |
+| --- | --- | --- |
+| `File.read_bytes(path, limit)` | `Array<Byte>` | |
+| `File.read_text(path, limit, encoding = Encoding.Utf8)` | `String` | |
+| `File.write_bytes(path, bytes)` | `Void` | |
+| `File.write_text(path, text, encoding = Encoding.Utf8)` | `Void` | |
+| `File.write_bytes_atomic(path, bytes)` | `Void` | |
+| `File.write_text_atomic(path, text)` | `Void` | writes UTF-8 |
+| `File.append_bytes(path, bytes)` | `Void` | |
+| `File.append_text(path, text, encoding = Encoding.Utf8)` | `Void` | |
+| `File.exists(path)` | `Boolean` | |
+| `File.metadata_for(path)` | `FileMetadata` | |
+| `File.set_readonly(path, readonly)` | `Void` | |
+| `File.copy(source, destination, replace)` | `UInt64` | bytes copied |
+| `File.move(source, destination, replace)` | `Void` | |
+| `File.remove(path)` | `Void` | |
+| `File.open(path, options)` | `File` | |
+| `file.read(max_bytes)`, `file.read_exact(count)` | `Array<Byte>` | |
+| `file.read_line()` | `FileLine` | `Line(text)`, `End`, or `Error(error)` |
+| `file.write(bytes)` | `UInt64` | bytes written |
+| `file.append(bytes)` | `Void` | needs an appending handle |
+| `file.metadata()` | `FileMetadata` | |
+| `file.lines()` | `Iterable<FileLine>`, not a `Result` | |
+| `file.chunks(size)` | `Iterable<FileChunk>` | `Data(bytes)` or `Error(error)` |
+| `file.lock_shared()`, `file.lock_exclusive()` | `FileLock` | wait; `close()` releases |
+| `file.try_lock_shared()`, `file.try_lock_exclusive()` | `FileLock` | `WouldBlock` instead of waiting |
+
+A handle holds one lock at a time: a second lock request on a handle that
+already holds one returns `WouldBlock`.
+
+`FileMetadata` has `size()`, `is_file()`, `is_directory()`, `is_symlink()`,
+`is_readonly()`, and `modified_unix_ms()`, `accessed_unix_ms()`,
+`created_unix_ms()`, which are `UInt64?`.
+
+| `Directory` member | `T` | Notes |
+| --- | --- | --- |
+| `Directory.create(path)`, `create_all(path)` | `Void` | |
+| `Directory.entries(path)` | `DirectoryEntries` | iterable resource |
+| `Directory.walk(path, max_depth, max_entries)` | `DirectoryWalker` | iterable resource |
+| `Directory.is_empty(path)` | `Boolean` | |
+| `Directory.size(path, max_depth, max_entries, max_bytes)` | `UInt64` | |
+| `Directory.copy(source, destination, replace, max_depth, max_entries)` | `Void` | |
+| `Directory.move(source, destination, replace)` | `Void` | |
+| `Directory.remove(path)` | `Void` | empty directories only |
+| `Directory.remove_all(path, max_depth, max_entries)` | `Void` | |
+| `Directory.watch(path, recursive = false, queue_capacity = 256)` | `FileWatcher` | |
+
+Iterating entries yields `DirectoryEntry`: `Item(path: String, kind:
+DirectoryEntryKind)`, `End`, or `Error(error)`. `next_entry()` returns one
+directly. `FileWatcher.next()` returns a `FileWatchEvent`: `Created(path)`,
+`Modified(path)`, `Removed(path)`, `Renamed(path)`, `Overflow`, `Closed`, or
+`Error(error)`, with `String` paths.
+
+| `Link` and `Temporary` member | `T` | Notes |
+| --- | --- | --- |
+| `Link.create(target, destination, kind)` | `Void` | `LinkKind.File` or `LinkKind.Directory` |
+| `Link.is_link(path)` | `Boolean` | |
+| `Link.read_target(path)` | `Path` | |
+| `Temporary.file(parent)`, `Temporary.directory(parent)` | `TemporaryPath` | created inside `parent` |
+
+`Link.create` stores `target` as written, so a relative target resolves from
+the directory that holds the link, not from the working directory.
+
+A `TemporaryPath` is a resource: `path()` returns `Result<Path, FileError>`,
+`close()` removes the file or tree, `release()` keeps it, and `is_closed()`
+reports which happened. `close()` and `release()` return
+`Result<Void, FileResourceError>`.
 
 ## Asynchronous file and directory operations
 

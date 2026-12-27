@@ -684,6 +684,7 @@ pub fn compiler_binding_for_filesystem_member(
         "append_bytes_native" => Some("std.fs.File.append_bytes"),
         "append_text_native" => Some("std.fs.File.append_text"),
         "append_handle_native" => Some("std.fs.File.append_handle"),
+        "write_handle_native" => Some("std.fs.File.write_handle"),
         "metadata_native" => Some("std.fs.File.metadata"),
         "metadata_for_native" => Some("std.fs.File.metadata_for"),
         "exists_native" => Some("std.fs.File.exists"),

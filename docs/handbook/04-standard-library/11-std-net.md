@@ -120,6 +120,12 @@ and performs no DNS lookup and opens no socket.
 | `SocketAddress` | An IP literal and a non-zero port. | `parse`, `of`, `ip`, `port`, `as_tcp_origin` |
 | `HostPortAddress` | An outbound DNS name or IP literal and a non-zero port. | `parse`, `host`, `port`, `as_tcp_origin` |
 
+`to_ip()` and `NetworkPrefix.address()` return
+`Result<IPAddress, AddressError>`; `ScopedIPv6Address.address()` returns the
+address text without the zone. `as_ipv4()` and `as_ipv6()` return `null` for
+the other family. `host()` returns the normalized name or IP literal without
+brackets.
+
 `classification()` returns an `AddressClass`: `Global`, `Private`, `Shared`,
 `Loopback`, `LinkLocal`, `Multicast`, `Broadcast`, `Unspecified`,
 `Documentation`, `Benchmarking`, or `Reserved`. A class describes an address;
@@ -173,8 +179,8 @@ import { stdout } from std.io;
 fn main(): Void {
     match DNS.query_mx("example.com") {
         Ok(answer) => {
-            for record in answer.records() {
-                stdout.println(record.exchange());
+            for entry in answer.records() {
+                stdout.println(entry.exchange());
             }
         }
         Error(error) => stdout.println(error);

@@ -44,7 +44,7 @@ component, rounding, formatting, and `std.time` surface is documented in
 
 | Member | Type | Description | Status |
 | --- | --- | --- | --- |
-| `Duration.ZERO` | `Duration` | The zero duration | specified |
+| `Duration.ZERO` | `Duration` | The zero duration | implemented |
 
 ### Methods (everyday subset)
 
@@ -54,7 +54,7 @@ component, rounding, formatting, and `std.time` surface is documented in
 | `d.sign()` | `Int32` | `-1`, `0`, or `1` | implemented |
 | `d.is_zero()` / `d.is_negative()` / `d.is_positive()` | `Boolean` | Sign tests | implemented |
 | `d.to_string()` | `String` | Human-readable rendering used by `stdout.println` | implemented |
-| `Duration.parse(text)` | `Result<Duration, ParseError>` | Compact and ISO 8601 input | specified |
+| `Duration.parse(text)` | `Result<Duration, ParseError>` | Compact and ISO 8601 input | implemented |
 
 ### Examples
 
@@ -65,9 +65,8 @@ inmut ratio = 3h / 30m; // 6.0 (Float)
 stdout.println("wait {total}");
 ```
 
-> Literals, arithmetic, printing and sign/magnitude methods are delivered.
 > Component accessors, `total_*`/`whole_*` methods, rounding, `format()`,
-> `humanize()`, and `to_iso_string()` are specified; see the temporal
+> `humanize()`, and `to_iso_string()` are delivered too; see the temporal
 > `Duration` page.
 
 ---

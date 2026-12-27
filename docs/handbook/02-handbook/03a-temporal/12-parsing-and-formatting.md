@@ -39,7 +39,8 @@ main();
 
 Parsing validates complete input, ranges, leap days, offsets and zone/offset
 consistency. It never repairs invalid values or uses locale heuristics without
-an explicit locale. Localized input accepts the numbering system selected by
+an explicit locale. Where a locale separates fields with a no-break space, a
+plain space is accepted too. Localized input accepts the numbering system selected by
 the BCP 47 tag, including Unicode decimal digits. A two-digit year returns
 `AmbiguousLocalizedInputError`; malformed text returns
 `InvalidLocalizedInputError`; malformed/unsupported locale tags and styles
@@ -92,9 +93,7 @@ with bracketed zone identifiers and validates the supplied offset against
 pinned rules. Localized parse APIs cover civil date, time, and date-time; they
 do not parse a time-zone name into a zoned value.
 
-The API tables in the temporal chapters label each member `implemented` or
-`specified`; a `specified` row describes the target contract and is not
-available in the current compiler/runtime.
+The API tables in the temporal chapters label each member as implemented.
 
 Serialization should prefer ISO forms plus explicit zone IDs/version context
 where replay depends on zone rules. Humanized strings are not stable machine

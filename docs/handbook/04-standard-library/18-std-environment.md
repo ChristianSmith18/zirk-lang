@@ -23,7 +23,7 @@ secret values remain redacted.
 > remain available as explicit convenience methods. The implemented
 > environment subset passes full-workspace native CI on macOS ARM64, Linux
 > x86_64, Linux ARM64, and Windows x86_64 (run 39359107965, compiler revision
-> b28daa7); additional reveal sinks remain staged.
+> b28daa7).
 
 ## Import and basic access
 
@@ -148,8 +148,9 @@ rule, so it cannot be used as an existence side channel.
 `list_names()` returns only names visible under the effective grant, in
 lexicographic order for stable results across platforms. Discovering all
 environment names requires the separate `environment.list_names` capability and explicit
-consent for that operation. It never returns values; temporary process-local
-copies used by `contains()` and `list_names()` are zeroized after inspection.
+consent for that operation. Without that consent, the call lists the names
+approved for reading, or returns `PermissionDenied` when there is none. It never
+returns values; temporary process-local copies used by `contains()` and `list_names()` are zeroized after inspection.
 This does not erase the operating system's environment storage.
 
 Permission approvals remain bound to the project location, requester versions,
@@ -161,6 +162,8 @@ repository edit alone cannot authorize a new environment name.
 `Env.get_secret` requires secret-specific authority and returns `SecretString`:
 
 ```zirk
+import { Env, SecretString } from std.environment;
+
 match Env.get_secret("DATABASE_PASSWORD") {
     Ok(password) => connect_database(password:);
     Error(error) => report_secret_error(error);

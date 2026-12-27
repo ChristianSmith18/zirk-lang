@@ -73,9 +73,10 @@ client.get(url, timeout: 5s);
 process.wait(timeout: 30s);
 ```
 
-There is no language-level timeout operator for arbitrary work. Timeout
-operators and task-aware file/network APIs remain planned contracts; consult
-[Feature Status](../11-reference/12-feature-status.md) for module availability.
+There is no language-level timeout operator for arbitrary work. File, stream,
+network, and timer operations that suspend the current task are listed in their
+module chapters; consult [Feature Status](../11-reference/12-feature-status.md)
+for module availability.
 
 ## Resources
 

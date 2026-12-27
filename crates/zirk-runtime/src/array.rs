@@ -457,7 +457,7 @@ pub(crate) unsafe fn write_bytes_at(
 ///
 /// Bounds follow the Python convention `zirk_str_slice` uses: `i64::MIN`
 /// marks a part the source left out, negative indices count from the end,
-/// out-of-range values clamp, a positive `step` walks `[start, end)` forward
+/// a written bound outside the array terminates the program, a positive `step` walks `[start, end)` forward
 /// and a negative one walks `(end, start]` backward (defaulting to the whole
 /// array reversed). A `step` of `0` is invalid and terminates the program,
 /// the same check `Range` performs before a range value exists.

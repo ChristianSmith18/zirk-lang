@@ -980,6 +980,7 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.File.append_bytes"
         | "std.fs.File.append_text"
         | "std.fs.File.append_handle"
+        | "std.fs.File.write_handle"
         | "std.fs.File.append_bytes_async"
         | "std.fs.File.append_text_async"
         | "std.fs.File.append_async"
@@ -4441,6 +4442,7 @@ impl<'a> Checker<'a> {
             | "std.fs.File.append_bytes"
             | "std.fs.File.append_text"
             | "std.fs.File.append_handle"
+            | "std.fs.File.write_handle"
             | "std.fs.File.metadata"
             | "std.fs.File.metadata_for"
             | "std.fs.File.exists"
@@ -22733,7 +22735,13 @@ impl<'a> Checker<'a> {
     /// written `implements Iterable<Int32>` it does not have — nothing
     /// changes for it, and Phase 2's corpus keeps compiling unmodified.
     fn element_type(&mut self, iterable: Type, span: Span) -> Type {
-        let mut found = self.element_type_of(iterable);
+        // A value that may be null cannot be looped over; this also covers a
+        // `Result` read where its value is expected.
+        let mut found = if iterable.nullable {
+            None
+        } else {
+            self.element_type_of(iterable)
+        };
         if found.is_none() {
             found = self.iterator_element(iterable);
             if found.is_some() {
@@ -24844,6 +24852,16 @@ impl<'a> Checker<'a> {
                     // is comparing two values of the *same* callable shape,
                     // not deciding cross-shape compatibility.
                     Base::Contract(_) | Base::Object | Base::String | Base::Function(_) => true,
+                    // Collections are managed references: assignment aliases
+                    // them, so two names can be asked whether they share one.
+                    Base::Array(_)
+                    | Base::List(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_) => true,
                     Base::Intersection(id) => {
                         self.intersections[id as usize].iter().all(|member| {
                             matches!(
@@ -28737,6 +28755,16 @@ impl<'a> Checker<'a> {
         {
             self.scalar_static_accesses.insert(expr.span);
             return Type::TIME_ZONE;
+        }
+
+        if let Expr::Path(base) = &*expr.object
+            && base.name == "Duration"
+            && expr.name.name == "ZERO"
+            && !expr.safe
+            && self.scopes.lookup(&base.name).is_none()
+        {
+            self.scalar_static_accesses.insert(expr.span);
+            return Type::DURATION;
         }
 
         if let Expr::Path(module) = &*expr.object
@@ -36143,24 +36171,6 @@ impl<'a> Checker<'a> {
             return Type::VOID;
         }
 
-        if let Expr::Field(field) = &*expr.callee
-            && let Expr::Path(module) = &*field.object
-            && matches!(module.name.as_str(), "stdout" | "stderr")
-            && matches!(field.name.name.as_str(), "print" | "println" | "flush")
-        {
-            self.error(
-                codes::UNDECLARED_NAME,
-                module.span,
-                format!("`{}` is not available in this file", module.name),
-                "stream modules must be imported before their members can be called",
-                Some(format!(
-                    "import `{{ {} }}` from `std.io` first",
-                    module.name
-                )),
-            );
-            return Type::UNKNOWN;
-        }
-
         if matches!(&*expr.callee, Expr::Super(_)) {
             return self.check_super_construction(expr);
         }
@@ -36186,6 +36196,26 @@ impl<'a> Checker<'a> {
                 span: expr.span,
             };
             return self.check_call(&redirected, expected);
+        }
+
+        // Reached only when the module was not imported; an imported member
+        // was redirected above.
+        if let Expr::Field(field) = &*expr.callee
+            && let Expr::Path(module) = &*field.object
+            && matches!(module.name.as_str(), "stdout" | "stderr")
+            && matches!(field.name.name.as_str(), "print" | "println" | "flush")
+        {
+            self.error(
+                codes::UNDECLARED_NAME,
+                module.span,
+                format!("`{}` is not available in this file", module.name),
+                "stream modules must be imported before their members can be called",
+                Some(format!(
+                    "import `{{ {} }}` from `std.io` first",
+                    module.name
+                )),
+            );
+            return Type::UNKNOWN;
         }
 
         if let Expr::Field(field) = &*expr.callee
@@ -36803,6 +36833,7 @@ impl<'a> Checker<'a> {
                     }
                     return Type::UNKNOWN;
                 }
+                self.expected_type = Some(parameter);
                 let argument = self.check_expr(&expr.args[0].value);
                 if !argument.is_unknown() {
                     self.expect_assignable(
@@ -41746,6 +41777,8 @@ fn native_arithmetic(left: Type, right: Type, op: BinaryOp) -> Option<Type> {
         (Base::Instant, Base::Duration, Add | Sub) => Some(Type::INSTANT),
         (Base::Duration, Base::Instant, Add) => Some(Type::INSTANT),
         (Base::Instant, Base::Instant, Sub) => Some(Type::DURATION),
+        // Two zoned values are two points on that timeline.
+        (Base::ZonedDateTime, Base::ZonedDateTime, Sub) => Some(Type::DURATION),
         (Base::Date, Base::Duration, Add | Sub) => Some(Type::DATETIME),
         (Base::Duration, Base::Date, Add) => Some(Type::DATETIME),
         (Base::DateTime, Base::DateTime, Sub) => Some(Type::DURATION),
