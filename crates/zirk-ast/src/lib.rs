@@ -2007,7 +2007,6 @@ impl Pattern {
         }
     }
 
-    /// Whether the pattern matches every possible value.
     /// Whether this pattern matches every value of `ty`, described by
     /// `shape`. It depends on the type: a tuple or collection pattern never
     /// matches `null`, at any depth.
