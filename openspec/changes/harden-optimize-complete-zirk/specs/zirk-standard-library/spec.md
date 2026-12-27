@@ -54,7 +54,7 @@
 
 ### Requirement: Calendar periods combine with dates
 
-`Period` SHALL be addable to and subtractable from dates and date-times, with day-of-month clamping documented and deterministic, and localized date text SHALL be parseable with an explicit locale and format.
+`Period` SHALL be addable to and subtractable from dates and date-times with documented and deterministic day-of-month clamping.
 
 #### Scenario: Month end
 - **WHEN** one month is added to 31 January 2027

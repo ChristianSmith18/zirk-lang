@@ -81,11 +81,14 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 13. Partial areas
 
-- [ ] 13.1 Add `Period` arithmetic and localized parsing; verify month ends, leap years, and zone transitions.
+- [ ] 13.1 Add and subtract `Period` on `Date` and `DateTime`; verify month ends and leap years.
 - [ ] 13.2 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
 - [ ] 13.3 Admit the rejected union compositions in collections; verify each new row of the admission matrix in both engines.
 - [ ] 13.4 Support decorators on generic constructors and generic contract methods; verify with the wrapper parity suite.
-- [ ] 13.5 Close the catalogued gaps of `std.json`, `std.environment`, `std.net`, and `std.http`; verify each row with a named test.
+- [ ] 13.5 `std.json`: add asynchronous reading and writing, and the incremental reader in the browser; verify parity with the synchronous API and cancellation.
+- [ ] 13.6 `std.environment`: keep secrets redacted in the debugger, test reports, and structured output; verify each sink with a test.
+- [ ] 13.7 `std.net`: add typed DNS records (MX, TXT, SRV) and reverse lookup, socket options and timeouts, `HostName`, `Port`, `NetworkPrefix`, and IPv6 scopes; verify with loopback and fixture resolvers.
+- [ ] 13.8 `std.http`: add URL component access and construction, query and path parameter access, custom and persistent cookies, and TLS client identity; verify each with an end-to-end test.
 
 ## 14. Consolidation and publication
 

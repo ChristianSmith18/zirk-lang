@@ -30,7 +30,7 @@ Three reviews of `develop` at `904d1d5c` (security, performance, and language st
 - Commands: `test`, `bench`, `lint`, `new`, `doc`, `add`, `remove`.
 - Library: `std.testing`, `std.sync` (`RwLock`, `Semaphore`, `Barrier`, `Once`), `std.process`, `std.crypto`, `std.system`, and the specified `std.reflect` identity.
 - Language: `fn gen`/`yield` and `|>`.
-- Partial areas: `Period` arithmetic and localized parsing, range formatting, union compositions in collections, generic constructor and contract-method decorators, and the catalogued gaps of `std.json`, `std.environment`, `std.net`, and `std.http`.
+- Partial areas: `Period` arithmetic on dates, range formatting, union compositions in collections, generic constructor and contract-method decorators, and the contract gaps of `std.json`, `std.environment`, `std.net`, and `std.http`.
 
 **Repository order**
 - The seven open decorator changes that repeat the same plan are archived, and their remaining work moves here.
