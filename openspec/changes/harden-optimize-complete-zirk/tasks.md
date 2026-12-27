@@ -99,17 +99,17 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
 - [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
 - [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
-- [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
-- [ ] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
+- [x] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
+- [x] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
 - [x] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
 - [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
 - [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
 - [ ] 8.50 Warn when the entry program declares `main` and never calls it.
-- [ ] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
-- [ ] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
-- [ ] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
+- [x] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
+- [x] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
+- [x] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
 - [ ] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
-- [ ] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
+- [x] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
 - [ ] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
 - [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
 - [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
@@ -119,6 +119,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
 - [ ] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
 - [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
+- [ ] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
+- [ ] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
 
 ## 9. Testing tools
 
