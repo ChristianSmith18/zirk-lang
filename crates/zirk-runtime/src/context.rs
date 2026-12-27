@@ -13,7 +13,8 @@
 //!   toolchain supports for running the executor — macOS aarch64, Linux x86_64,
 //!   Linux aarch64, Windows x86_64 (`ADR-004` addendum "portability C") — the
 //!   switch is provided by [`corosensei`], whose default stack also carries an
-//!   OS guard page and whose trap API can later back `StackOverflowError`.
+//!   OS guard page. `StackOverflowError` does not depend on it: compiled code
+//!   checks the limit on function entry ([`crate::stack_limit`]).
 //! * **Fallback**: any other host (a contributor's machine `corosensei` does not
 //!   cover) gets a thread-backed implementation with the *same* API and the
 //!   *same* cooperative "only one side runs at a time" semantics, so
@@ -113,7 +114,7 @@ pub(crate) mod requester {
 #[cfg(task_context_native)]
 mod imp {
     use super::{DEFAULT_TASK_STACK_BYTES, Run, requester};
-    use corosensei::stack::{DefaultStack, MIN_STACK_SIZE};
+    use corosensei::stack::{DefaultStack, MIN_STACK_SIZE, Stack};
     use corosensei::{Coroutine, CoroutineResult};
     use std::cell::Cell;
 
@@ -160,7 +161,11 @@ mod imp {
     }
 
     /// A suspendable unit of execution with its own stack.
-    pub struct TaskContext(Coroutine<(), (), usize, DefaultStack>);
+    pub struct TaskContext {
+        coroutine: Coroutine<(), (), usize, DefaultStack>,
+        /// The stack-exhaustion limit installed while the task runs.
+        limit: usize,
+    }
 
     impl TaskContext {
         /// Creates a task context that will run `body` on a fresh
@@ -173,6 +178,8 @@ mod imp {
         {
             let size = stack_bytes.max(MIN_STACK_SIZE);
             let stack = DefaultStack::new(size).expect("task stack allocation failed");
+            let low = stack.limit().get();
+            let limit = crate::stack_limit::floor(low, stack.base().get() - low);
             // A task runs on behalf of whoever created it.
             let requester = requester::capture();
             let coroutine = Coroutine::with_stack(stack, move |yielder, ()| {
@@ -182,14 +189,15 @@ mod imp {
                 ARMED.set(previous);
                 out
             });
-            TaskContext(coroutine)
+            TaskContext { coroutine, limit }
         }
 
         /// Runs the task until it next suspends or returns.
         pub fn resume(&mut self) -> Run {
+            let _limit = crate::stack_limit::enter(self.limit);
             // The task's requester must not leak back into the resumer.
             let requester = requester::capture();
-            requester::with(requester, || match self.0.resume(()) {
+            requester::with(requester, || match self.coroutine.resume(()) {
                 CoroutineResult::Yield(()) => Run::Suspended,
                 CoroutineResult::Return(value) => Run::Finished(value),
             })
@@ -197,7 +205,7 @@ mod imp {
 
         /// Whether the body has returned.
         pub fn is_finished(&self) -> bool {
-            self.0.done()
+            self.coroutine.done()
         }
     }
 

@@ -1,0 +1,67 @@
+import { stdout } from std.io;
+
+class Item {
+    value: Int32;
+    construct(value: Int32) { this.value = value; }
+    doubled(): Int32 { return this.value * 2; }
+}
+
+class Holder {
+    text: String?;
+    item: Item?;
+    construct(text: String?, item: Item?) { this.text = text; this.item = item; }
+}
+
+fn identity(value: Int32): Int32 { return value; }
+
+fn returned(text: String?): String {
+    if text != null { return text; }
+    return "none";
+}
+
+fn declared(item: Item?): Int32 {
+    if item == null { return -1; }
+    mut copy: Item = item;
+    return copy.value + item.value + item.doubled();
+}
+
+fn passed(number: Int32?): Int32 {
+    if number != null {
+        mut copy: Int32 = number;
+        return identity(number) + copy;
+    }
+    return 0;
+}
+
+fn members(holder: Holder): String {
+    if holder.text == null { return "no text"; }
+    mut text: String = holder.text;
+    if holder.item != null {
+        mut item: Item = holder.item;
+        return "{text} {holder.text} {item.value} {holder.item.value}";
+    }
+    return holder.text;
+}
+
+fn compared(number: Int32?): Void {
+    if number != null {
+        stdout.println("{number == null} {null == number} {number != null} {null != number}");
+    }
+}
+
+fn generic<T>(value: T?, fallback: T): T {
+    if value != null { return value; }
+    return fallback;
+}
+
+fn main(): Void {
+    stdout.println(returned("some"));
+    stdout.println(returned(null));
+    stdout.println("{declared(Item(3))} {declared(null)}");
+    stdout.println("{passed(5)} {passed(null)}");
+    stdout.println(members(Holder("a", Item(7))));
+    stdout.println(members(Holder("b", null)));
+    stdout.println(members(Holder(null, null)));
+    compared(4);
+    stdout.println(generic(1, 2));
+}

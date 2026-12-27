@@ -254,6 +254,17 @@ pub mod symbols {
     /// compiler-packed machine words and its output is the stable
     /// `(kind, error, scalar, payload)` record.
     pub const FILESYSTEM_CALL: &str = "zirk_fs_call";
+    pub const IO_STDIN_READ_LINE_ASYNC: &str = "zirk_io_stdin_read_line_async";
+    pub const IO_STDIN_READ_CHAR_ASYNC: &str = "zirk_io_stdin_read_char_async";
+    pub const IO_STDIN_READ_BYTES_ASYNC: &str = "zirk_io_stdin_read_bytes_async";
+    pub const IO_STDIN_READ_EXACT_ASYNC: &str = "zirk_io_stdin_read_exact_async";
+    pub const IO_PRINT_ASYNC: &str = "zirk_io_print_async";
+    pub const IO_PRINTLN_ASYNC: &str = "zirk_io_println_async";
+    pub const IO_EPRINT_ASYNC: &str = "zirk_io_eprint_async";
+    pub const IO_EPRINTLN_ASYNC: &str = "zirk_io_eprintln_async";
+    pub const IO_STDOUT_FLUSH_ASYNC: &str = "zirk_io_stdout_flush_async";
+    pub const IO_STDERR_FLUSH_ASYNC: &str = "zirk_io_stderr_flush_async";
+    pub const TERMINAL_CALL: &str = "zirk_term_call";
     pub const NETWORK_TCP_CONNECT: &str = "zirk_network_tcp_connect";
     pub const NETWORK_UDP_CONNECT: &str = "zirk_network_udp_connect";
     pub const NETWORK_UDP_BIND: &str = "zirk_network_udp_bind";
@@ -369,6 +380,7 @@ pub mod symbols {
     pub const HTTP_UPLOAD_READ: &str = "zirk_http_upload_read";
     pub const HTTP_UPLOAD_CLOSE: &str = "zirk_http_upload_close";
     pub const HTTP_SERVER_SERVE_ONCE: &str = "zirk_http_server_serve_once";
+    pub const HTTP_SERVER_SERVE_LISTENER: &str = "zirk_http_server_serve_listener";
     pub const HTTP_SERVER_SERVE_HTTP3: &str = "zirk_http_server_serve_http3";
     pub const HTTP_SERVER_CONTROL_CREATE: &str = "zirk_http_server_control_create";
     pub const HTTP_SERVER_CONTROL_REQUEST_SHUTDOWN: &str =
@@ -490,6 +502,8 @@ pub mod symbols {
     /// Whether an active cancellation token is set (roadmap Phase 4c,
     /// `phase-4c-resources`, design D5) — consulted before resource close.
     pub const IS_CANCELLED: &str = "zirk_rt_is_cancelled";
+    /// Consulted on entry to every function lowered from source.
+    pub const STACK_EXHAUSTED: &str = "zirk_rt_stack_exhausted";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
     pub const CANCEL_SHIELD_EXIT: &str = "zirk_rt_cancel_shield_exit";
     /// Closes a group of acquired resources right-to-left (roadmap Phase 4c,
@@ -864,6 +878,17 @@ pub struct Runtime<'ctx> {
     pub environment_contains: FunctionValue<'ctx>,
     pub environment_list_names: FunctionValue<'ctx>,
     pub filesystem_call: FunctionValue<'ctx>,
+    pub io_stdin_read_line_async: FunctionValue<'ctx>,
+    pub io_stdin_read_char_async: FunctionValue<'ctx>,
+    pub io_stdin_read_bytes_async: FunctionValue<'ctx>,
+    pub io_stdin_read_exact_async: FunctionValue<'ctx>,
+    pub io_print_async: FunctionValue<'ctx>,
+    pub io_println_async: FunctionValue<'ctx>,
+    pub io_eprint_async: FunctionValue<'ctx>,
+    pub io_eprintln_async: FunctionValue<'ctx>,
+    pub io_stdout_flush_async: FunctionValue<'ctx>,
+    pub io_stderr_flush_async: FunctionValue<'ctx>,
+    pub terminal_call: FunctionValue<'ctx>,
     pub network_tcp_connect: FunctionValue<'ctx>,
     pub network_udp_connect: FunctionValue<'ctx>,
     pub network_udp_bind: FunctionValue<'ctx>,
@@ -972,6 +997,7 @@ pub struct Runtime<'ctx> {
     pub http_upload_read: FunctionValue<'ctx>,
     pub http_upload_close: FunctionValue<'ctx>,
     pub http_server_serve_once: FunctionValue<'ctx>,
+    pub http_server_serve_listener: FunctionValue<'ctx>,
     pub http_server_serve_http3: FunctionValue<'ctx>,
     pub http_server_control_create: FunctionValue<'ctx>,
     pub http_server_control_request_shutdown: FunctionValue<'ctx>,
@@ -1026,6 +1052,8 @@ pub struct Runtime<'ctx> {
     /// `zirk_rt_is_cancelled` (roadmap Phase 4c, `phase-4c-resources`,
     /// design D5) — checked before resource close.
     pub is_cancelled: FunctionValue<'ctx>,
+    /// `zirk_rt_stack_exhausted`: the function-entry stack check.
+    pub stack_exhausted: FunctionValue<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
     pub cancel_shield_exit: FunctionValue<'ctx>,
     /// `zirk_rt_resource_close_group` (roadmap Phase 4c,
@@ -1816,6 +1844,61 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let filesystem_call = module.add_function(
         symbols::FILESYSTEM_CALL,
+        void.fn_type(&[i32.into(), ptr.into(), i64.into(), ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_line_async = module.add_function(
+        symbols::IO_STDIN_READ_LINE_ASYNC,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_char_async = module.add_function(
+        symbols::IO_STDIN_READ_CHAR_ASYNC,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_bytes_async = module.add_function(
+        symbols::IO_STDIN_READ_BYTES_ASYNC,
+        void.fn_type(&[i64.into(), ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_exact_async = module.add_function(
+        symbols::IO_STDIN_READ_EXACT_ASYNC,
+        void.fn_type(&[i64.into(), ptr.into()], false),
+        external,
+    );
+    let io_print_async = module.add_function(
+        symbols::IO_PRINT_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_println_async = module.add_function(
+        symbols::IO_PRINTLN_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_eprint_async = module.add_function(
+        symbols::IO_EPRINT_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_eprintln_async = module.add_function(
+        symbols::IO_EPRINTLN_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_stdout_flush_async = module.add_function(
+        symbols::IO_STDOUT_FLUSH_ASYNC,
+        context.i32_type().fn_type(&[], false),
+        external,
+    );
+    let io_stderr_flush_async = module.add_function(
+        symbols::IO_STDERR_FLUSH_ASYNC,
+        context.i32_type().fn_type(&[], false),
+        external,
+    );
+    let terminal_call = module.add_function(
+        symbols::TERMINAL_CALL,
         void.fn_type(&[i32.into(), ptr.into(), i64.into(), ptr.into()], false),
         external,
     );
@@ -2614,6 +2697,26 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let http_server_serve_listener = module.add_function(
+        symbols::HTTP_SERVER_SERVE_LISTENER,
+        void.fn_type(
+            &[
+                i64.into(),
+                i32.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let http_server_serve_http3 = module.add_function(
         symbols::HTTP_SERVER_SERVE_HTTP3,
         void.fn_type(
@@ -2743,6 +2846,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     // `phase-4c-resources`, design D5): cancellation-aware cleanup guardrail.
     let is_cancelled = module.add_function(
         symbols::IS_CANCELLED,
+        context.bool_type().fn_type(&[], false),
+        external,
+    );
+    let stack_exhausted = module.add_function(
+        symbols::STACK_EXHAUSTED,
         context.bool_type().fn_type(&[], false),
         external,
     );
@@ -4067,6 +4175,17 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         environment_contains,
         environment_list_names,
         filesystem_call,
+        io_stdin_read_line_async,
+        io_stdin_read_char_async,
+        io_stdin_read_bytes_async,
+        io_stdin_read_exact_async,
+        io_print_async,
+        io_println_async,
+        io_eprint_async,
+        io_eprintln_async,
+        io_stdout_flush_async,
+        io_stderr_flush_async,
+        terminal_call,
         network_tcp_connect,
         network_udp_connect,
         network_udp_bind,
@@ -4175,6 +4294,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_upload_read,
         http_upload_close,
         http_server_serve_once,
+        http_server_serve_listener,
         http_server_serve_http3,
         http_server_control_create,
         http_server_control_request_shutdown,
@@ -4211,6 +4331,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         journal_rollback,
         native_slice_validate,
         is_cancelled,
+        stack_exhausted,
         cancel_shield_enter,
         cancel_shield_exit,
         resource_close_group,

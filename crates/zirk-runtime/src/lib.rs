@@ -66,6 +66,7 @@ pub mod http_api;
 #[cfg(test)]
 mod http_identity_tests;
 pub mod http_runtime;
+mod http_serve;
 mod http_value_api;
 pub mod local_transport;
 mod priority_queue;
@@ -78,11 +79,13 @@ mod failure;
 // Bounded event queues for project-global subscriptions.
 mod global_watch;
 mod host_signal;
+mod input;
 mod io;
 mod journal;
 mod list;
 mod map;
 mod memory;
+mod terminal;
 // Bounded native-work pool foundation; it accepts Rust-owned jobs only and is
 // not yet the launcher for managed Zirk `Thread.run` closures.
 #[allow(dead_code)]
@@ -108,6 +111,7 @@ mod resource;
 mod scalar;
 pub mod services;
 mod set;
+mod stack_limit;
 mod string;
 #[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
 mod sync_mutex;
@@ -209,6 +213,7 @@ pub use string::{
 /// supported.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_init() {
+    io::flush_stdout_when_process_ends();
     collector::reset_registered_object_count();
     // Reset the portable host notification slot before starting the run.
     host_signal::reset();
@@ -1213,6 +1218,7 @@ pub unsafe extern "C" fn zirk_rt_shutdown() {
     // worker registrations cannot outlive the published heap/runtime.
     managed_blocking::shutdown_managed_pool();
     io::flush();
+    terminal::restore_terminal();
 }
 
 /// Allocates a boxed callable's capture block (roadmap Phase 4d,

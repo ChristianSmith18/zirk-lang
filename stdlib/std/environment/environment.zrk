@@ -136,17 +136,19 @@ share class Environment {
 }
 
 // Redacted even in ordinary string formatting; no accessor reveals contents.
+// The compiler and both engines recognize the payload field by name and keep it
+// out of dynamic property access, serialization, traces, and the debugger.
 share class SecretString {
-    private inmut value: String;
+    private inmut __secret_payload: String;
 
-    construct(value: String) { this.value = value; }
+    construct(value: String) { this.__secret_payload = value; }
 
     #override to_string(): String { return "<redacted>"; }
 
     // Add an authorization scheme or other header prefix without exposing
     // the secret as an ordinary application String.
     with_prefix(prefix: String): SecretString {
-        return SecretString(prefix + this.value);
+        return SecretString(prefix + this.__secret_payload);
     }
 }
 

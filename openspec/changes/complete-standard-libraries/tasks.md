@@ -63,20 +63,20 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 6. JSON (wave 2, `lib/json`)
 
-- [ ] 6.1 Add `std.json::stream` with source and sink contracts and file implementations; verify arbitrary splits, limits, failures on either side, cancellation, and bounded memory.
-- [ ] 6.2 Run the incremental reader and writer in the browser; verify parity in the browser behavior suite.
+- [x] 6.1 Add `std.json::stream` with source and sink contracts and file implementations; verify arbitrary splits, limits, failures on either side, cancellation, and bounded memory.
+- [x] 6.2 Run the incremental reader and writer in the browser; verify parity in the browser behavior suite.
 
 ## 7. Streams and terminal (wave 2, `lib/terminal`)
 
-- [ ] 7.1 Add asynchronous standard-stream operations; verify sibling progress, cancelled reads without loss, mixed reads, and order.
-- [ ] 7.2 Add `std.terminal` capabilities and styles; verify color reduction, `NO_COLOR`, redirected output, and escaped content.
-- [ ] 7.3 Add cursor, screen, raw mode, and key events; verify in a pseudo-terminal that every exit path restores the mode, including signals.
-- [ ] 7.4 Add the progress display; verify known and unknown totals, redraw limits, interleaved lines, and redirected output.
+- [x] 7.1 Add asynchronous standard-stream operations; verify sibling progress, cancelled reads without loss, mixed reads, and order.
+- [x] 7.2 Add `std.terminal` capabilities and styles; verify color reduction, `NO_COLOR`, redirected output, and escaped content.
+- [x] 7.3 Add cursor, screen, raw mode, and key events; verify in a pseudo-terminal that every exit path restores the mode, including signals.
+- [x] 7.4 Add the progress display; verify known and unknown totals, redraw limits, interleaved lines, and redirected output.
 
 ## 8. Secrets (wave 2, `lib/secrets`)
 
-- [ ] 8.1 Inventory every sink that can render a value, with its code location, and add a redaction test for each; verify that removing the redaction makes each test fail.
-- [ ] 8.2 Correct every sink that fails, including debugger evaluation and JSON serialization; verify with nested, derived, captured, and thrown values.
+- [x] 8.1 Inventory every sink that can render a value, with its code location, and add a redaction test for each; verify that removing the redaction makes each test fail.
+- [x] 8.2 Correct every sink that fails, including debugger evaluation and JSON serialization; verify with nested, derived, captured, and thrown values.
 
 ## 9. Key and value compositions (wave 2, `lib/keys`)
 

@@ -7,6 +7,7 @@
 //! derived ones.
 
 use crate::codes;
+use crate::confusables::look_alike;
 use crate::constant_value::{CanonicalConst, ConstValue};
 use crate::flow::{FlowPath, FlowState};
 use crate::ide::{
@@ -866,6 +867,8 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.http.server.serve_once"
         | "std.http.server.serve_tls_once"
         | "std.http.server.serve_tls_requests"
+        | "std.http.server.serve_listener"
+        | "std.http.server.serve_tls_listener"
         | "std.http.server.websocket_serve_once"
         | "std.http.server.websocket_serve_tls_once" => &["network.listen"],
         "std.http.server.serve_http3" | "std.http.server.websocket_serve_http3_once" => {
@@ -976,11 +979,6 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
 fn is_standard_io_source(name: &str) -> bool {
     let name = name.replace('\\', "/");
     name.contains("/stdlib/std/io/") || name.starts_with("std.io/")
-}
-
-fn is_standard_io_package_source(name: &str) -> bool {
-    let name = name.replace('\\', "/");
-    name.ends_with("/stdlib/std/io/package.zrk") || name.ends_with("std.io/package.zrk")
 }
 
 fn is_borrowed_scalar_value(ty: Type) -> bool {
@@ -1158,6 +1156,9 @@ pub struct CheckedProgram {
     /// these checked facts to build a non-escaping borrowed callback ABI.
     pub mutex_with_calls: HashMap<Span, u32>,
     pub mutex_view_lambdas: HashMap<Span, u32>,
+    /// Reads of a local or field that flow facts typed differently from its
+    /// declaration.
+    pub refined_reads: HashSet<Span>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -1205,6 +1206,7 @@ pub struct CheckedProgram {
     pub standard_filesystem_calls: HashMap<Span, String>,
     /// Compiler-owned `std.path` host calls resolved from the bundled package.
     pub standard_path_calls: HashMap<Span, String>,
+    pub standard_terminal_calls: HashMap<Span, String>,
     /// Concrete type-parameter substitutions inferred for direct generic
     /// calls, keyed by call span. IR specialization consumes this metadata so
     /// generic dispatch stays compile-time and never needs runtime reflection.
@@ -2122,6 +2124,7 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    pub stack_overflow: u32,
     /// Raised when consent for a protected operation that has no `Result` to
     /// carry the denial, a package's native call, is missing.
     pub permission_denied: u32,
@@ -2555,6 +2558,11 @@ struct Checker<'a> {
     project_global_subscription_calls: HashMap<Span, ProjectGlobalSubscriptionCallInfo>,
     scopes: Scopes,
     flow_state: FlowState,
+    /// Top-level names, kept to compare locals against.
+    top_level_names: Vec<(String, Span)>,
+    /// Set once any declared name leaves ASCII; until then nothing can look
+    /// like anything else, and no comparison is made.
+    has_non_ascii_names: bool,
     /// Safe, body-verified predicates inferred from functions whose sole
     /// return expression is a direct `parameter is Type` test.
     type_predicate_functions: HashMap<String, (usize, Type)>,
@@ -2663,6 +2671,7 @@ struct Checker<'a> {
     standard_json_calls: HashMap<Span, String>,
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
+    standard_terminal_calls: HashMap<Span, String>,
     protected_api_effects: HashMap<Span, String>,
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
@@ -2885,6 +2894,7 @@ struct Checker<'a> {
     mutex_types: Vec<Type>,
     mutex_with_calls: HashMap<Span, u32>,
     mutex_view_lambdas: HashMap<Span, u32>,
+    refined_reads: HashSet<Span>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -3774,6 +3784,8 @@ impl<'a> Checker<'a> {
             project_global_subscription_calls: HashMap::new(),
             scopes: Scopes::new(),
             flow_state: FlowState::default(),
+            top_level_names: Vec::new(),
+            has_non_ascii_names: false,
             type_predicate_functions: HashMap::new(),
             resolved_semantic_references: Vec::new(),
             semantic_owners: HashMap::new(),
@@ -3852,6 +3864,7 @@ impl<'a> Checker<'a> {
             standard_json_calls: HashMap::new(),
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
+            standard_terminal_calls: HashMap::new(),
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
@@ -3922,6 +3935,7 @@ impl<'a> Checker<'a> {
             mutex_types: Vec::new(),
             mutex_with_calls: HashMap::new(),
             mutex_view_lambdas: HashMap::new(),
+            refined_reads: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -4737,19 +4751,16 @@ impl<'a> Checker<'a> {
         self.register_native_resource_contract();
         self.register_native_transferable_resource_contract();
         self.register_native_resource_failure_enum();
+        self.check_confusable_declarations(program);
         self.record_imports(program);
         self.declare_type_aliases(program);
 
-        // Contracts before classes: a class says which it satisfies, and a
-        // field or signature may name one.
-        for c in &program.contracts {
-            self.declare_contract(c);
-        }
-        self.expand_json_codec_classes(program);
-
-        // A class's own name (and how many type parameters it takes) is
-        // registered before enums resolve their associated field types
-        // below: an algebraic variant may carry a class as its payload
+        // Every class and enum name is registered before contracts, whose
+        // signatures may name one.
+        //
+        // A class's own name (and how many type parameters it takes) comes
+        // before enums resolve their associated field types below: an
+        // algebraic variant may carry a class as its payload
         // (`Event.Login(user: User)`), the same way a class's own field may
         // name an enum. `register_class` only mints the name and arity here
         // — nothing that resolves a type, so nothing about it needs enums,
@@ -4772,6 +4783,13 @@ impl<'a> Checker<'a> {
         for e in &program.enums {
             self.register_enum(e);
         }
+
+        // Contracts before class members: a class says which it satisfies,
+        // and a field or signature may name one.
+        for c in &program.contracts {
+            self.declare_contract(c);
+        }
+        self.expand_json_codec_classes(program);
 
         // Contract inheritance arguments can mention any declared class or
         // enum, including nested applications such as `Container<Box<T>>`.
@@ -4937,6 +4955,7 @@ impl<'a> Checker<'a> {
                     native.service_capacity_error,
                     native.service_lifecycle_error,
                     native.invalid_argument,
+                    native.stack_overflow,
                 ]
                 .into_iter()
                 .filter_map(|id| {
@@ -4994,6 +5013,7 @@ impl<'a> Checker<'a> {
             mutex_types: self.mutex_types,
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
+            refined_reads: self.refined_reads,
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -5028,6 +5048,7 @@ impl<'a> Checker<'a> {
             standard_json_calls: self.standard_json_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,
             standard_path_calls: self.standard_path_calls,
+            standard_terminal_calls: self.standard_terminal_calls,
             generic_call_substitutions: self.generic_call_substitutions,
             pipeline_calls: self.pipeline_calls,
             pipeline_intrinsics: self.pipeline_intrinsics,
@@ -5735,6 +5756,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether a declaration is the one `package` calls `name`, however it is
+    /// spelled after isolation.
+    fn is_declared_by(&self, declared: &str, span: Span, package: &str, name: &str) -> bool {
+        zirk_ast::declared_name(declared) == name
+            && self
+                .sources
+                .file(span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == package)
+    }
+
+    fn is_http_enum(&self, id: u32, name: &str) -> bool {
+        let decl = &self.enums[id as usize];
+        self.is_declared_by(&decl.name, decl.span, "std.http", name)
+    }
+
     /// Resolves the manifest's global names only after all source-level type
     /// declarations and aliases are available, and before function bodies are
     /// checked. The resulting table is shared by every file in the merged
@@ -5744,13 +5781,7 @@ impl<'a> Checker<'a> {
     /// same checker, IR, interpreter, and native paths as handwritten code.
     fn expand_json_codec_classes(&mut self, program: &mut Program) {
         let Some(json_codec_contract) = self.contracts.iter().position(|contract| {
-            contract.name == "JSONCodec"
-                && self
-                    .sources
-                    .file(contract.span.file)
-                    .name()
-                    .replace('\\', "/")
-                    .ends_with("stdlib/std/json/json.zrk")
+            self.is_declared_by(&contract.name, contract.span, "std.json", "JSONCodec")
         }) else {
             return;
         };
@@ -7334,9 +7365,99 @@ impl<'a> Checker<'a> {
                 Some("rename this declaration, or read the outer value before it is hidden".into()),
             );
         }
+        self.check_confusable_local(&binding);
         self.flow_state
             .declare(FlowPath::local(binding.span), binding.ty);
         self.scopes.declare(binding);
+    }
+
+    fn check_confusable_local(&mut self, binding: &Binding) {
+        self.has_non_ascii_names |= !binding.name.is_ascii();
+        if !self.has_non_ascii_names {
+            return;
+        }
+        let other = self
+            .scopes
+            .visible()
+            .map(|b| (&b.name, b.span))
+            .chain(self.top_level_names.iter().map(|(n, span)| (n, *span)))
+            .find(|(name, _)| look_alike(name, &binding.name))
+            .map(|(name, span)| (name.clone(), span));
+        if let Some(other) = other {
+            self.warn_confusable(&other.0, other.1, &binding.name, binding.span);
+        }
+    }
+
+    /// Top-level declarations share one scope; so do the members of each
+    /// class and the variants of each enum.
+    fn check_confusable_declarations(&mut self, program: &Program) {
+        let top_level: Vec<&Ident> = program
+            .functions
+            .iter()
+            .map(|f| &f.name)
+            .chain(program.externs.iter().map(|e| &e.name))
+            .chain(program.classes.iter().map(|c| &c.name))
+            .chain(program.enums.iter().map(|e| &e.name))
+            .chain(program.contracts.iter().map(|c| &c.name))
+            .chain(program.type_aliases.iter().map(|a| &a.name))
+            .collect();
+        self.top_level_names = top_level
+            .iter()
+            .map(|name| (name.name.clone(), name.span))
+            .collect();
+        self.check_confusable_group(&top_level);
+        for class in Self::class_decls_flat(program) {
+            let members: Vec<&Ident> = class
+                .fields
+                .iter()
+                .map(|f| &f.name)
+                .chain(class.methods.iter().map(|m| &m.name))
+                .collect();
+            self.check_confusable_group(&members);
+        }
+        for declared in &program.enums {
+            let variants: Vec<&Ident> = declared.variants.iter().map(|v| &v.name).collect();
+            self.check_confusable_group(&variants);
+        }
+    }
+
+    fn check_confusable_group(&mut self, names: &[&Ident]) {
+        for (index, name) in names.iter().enumerate() {
+            if name.name.is_ascii() {
+                continue;
+            }
+            self.has_non_ascii_names = true;
+            // Each pair once: against every ASCII name, and against the
+            // non-ASCII names declared before this one.
+            let other = names.iter().enumerate().find(|(at, other)| {
+                (*at < index || other.name.is_ascii()) && look_alike(&other.name, &name.name)
+            });
+            if let Some((_, other)) = other {
+                self.warn_confusable(&other.name, other.span, &name.name, name.span);
+            }
+        }
+    }
+
+    fn warn_confusable(&mut self, first: &str, first_span: Span, second: &str, second_span: Span) {
+        let (first_location, first_snippet) = (
+            self.sources.location(first_span),
+            self.sources.snippet(first_span),
+        );
+        self.sink.emit(
+            Diagnostic::warning(
+                codes::CONFUSABLE_NAMES,
+                format!("`{second}` looks like `{first}`"),
+            )
+            .at(self.sources.location(second_span))
+            .with_snippet(self.sources.snippet(second_span))
+            .with_related(
+                format!("`{first}` is declared here"),
+                first_location,
+                Some(first_snippet),
+            )
+            .with_cause("the two names differ only by characters that look alike")
+            .with_help("rename one of them"),
+        );
     }
 
     /// The declaration a name refers to, following the file's import aliases.
@@ -8490,6 +8611,8 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        // Raised on function entry when the running stack is nearly spent.
+        let stack_overflow = register_native_failure(&mut self.classes, "StackOverflowError");
         let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
@@ -8547,6 +8670,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            stack_overflow,
             permission_denied,
         });
     }
@@ -8906,9 +9030,7 @@ impl<'a> Checker<'a> {
             shared: decl.shared,
             span: decl.name.span,
         });
-        if decl.name.name == "Stringifiable"
-            && is_standard_io_package_source(self.sources.file(decl.name.span.file).name())
-        {
+        if self.is_declared_by(&decl.name.name, decl.name.span, "std.io", "Stringifiable") {
             self.native_stringifiable = Some(id);
         }
     }
@@ -13052,6 +13174,7 @@ impl<'a> Checker<'a> {
         };
 
         self.scopes.push_function();
+        let outer_flow = self.flow_state.checkpoint();
         // Method and constructor defaults are checked in the declaration's
         // scope, just like function defaults, before `this` or parameters are
         // introduced. The lowerer materializes the default at call sites and
@@ -13112,6 +13235,7 @@ impl<'a> Checker<'a> {
         check(self);
 
         self.scopes.pop();
+        self.flow_state.restore(outer_flow);
         self.current_function = previous_function;
         self.current_return = previous_return;
         self.this_type = previous_this;
@@ -17978,12 +18102,12 @@ impl<'a> Checker<'a> {
                 .contracts
                 .get(instance.contract as usize)
                 .is_some_and(|contract| {
-                    contract.name == "EnvironmentParsable"
-                        && self
-                            .sources
-                            .file(contract.span.file)
-                            .identity()
-                            .is_some_and(|identity| identity.package == "std.environment")
+                    self.is_declared_by(
+                        &contract.name,
+                        contract.span,
+                        "std.environment",
+                        "EnvironmentParsable",
+                    )
                 })
             && instance.args.as_slice() == [arg]
             && matches!(
@@ -18551,6 +18675,8 @@ impl<'a> Checker<'a> {
         // A function body cannot see the locals of another: the barrier is what
         // makes a name from outside a capture rather than a plain read.
         self.scopes.push_function();
+        // Flow facts die with the body that declared them.
+        let outer_flow = self.flow_state.checkpoint();
 
         let params = signature.map(|s| s.params).unwrap_or_default();
         let is_service_callback = self.service_callback_functions.contains(&f.name.name);
@@ -18607,6 +18733,7 @@ impl<'a> Checker<'a> {
         }
 
         self.scopes.pop();
+        self.flow_state.restore(outer_flow);
 
         // Every path of a non-`Void` function must return a value.
         if self.current_return != Type::VOID && !self.current_return.is_unknown() && !always_returns
@@ -18814,10 +18941,8 @@ impl<'a> Checker<'a> {
             for &next in &deps[node] {
                 match state[next] {
                     0 => topo(next, deps, state, order, cycle),
-                    1 => {
-                        if cycle.is_none() {
-                            *cycle = Some(next);
-                        }
+                    1 if cycle.is_none() => {
+                        *cycle = Some(next);
                     }
                     _ => {}
                 }
@@ -19900,15 +20025,14 @@ impl<'a> Checker<'a> {
                                 return true;
                             }
                         }
-                        Base::Contract(id) => {
+                        Base::Contract(id)
                             if self
                                 .contract_method_mutates
                                 .get(&(id, f.name.name.clone()))
                                 .copied()
-                                .unwrap_or(false)
-                            {
-                                return true;
-                            }
+                                .unwrap_or(false) =>
+                        {
+                            return true;
                         }
                         _ => {}
                     }
@@ -24057,7 +24181,15 @@ impl<'a> Checker<'a> {
                 .declared(&path)
                 .unwrap_or(resolved.binding.ty)
         } else {
-            self.flow_state.read(&path, resolved.binding.ty)
+            let declared = self
+                .flow_state
+                .declared(&path)
+                .unwrap_or(resolved.binding.ty);
+            let read = self.flow_state.read(&path, resolved.binding.ty);
+            if read != declared {
+                self.refined_reads.insert(ident.span);
+            }
+            read
         }
     }
 
@@ -26835,6 +26967,10 @@ impl<'a> Checker<'a> {
             }
 
             let (ty, arm_returns) = match &arm.body {
+                // The arm of a statement is itself a statement.
+                ArmBody::Expr(Expr::Match(nested)) if !as_value => {
+                    (Type::VOID, self.check_match_statement(nested))
+                }
                 ArmBody::Expr(e) => {
                     // A value-producing match first joins its arm values, then
                     // the match expression itself is projected if its caller
@@ -28485,7 +28621,11 @@ impl<'a> Checker<'a> {
         }
         let result = if let Some(path) = flow_path {
             self.flow_state.declare_if_absent(path.clone(), result);
-            self.flow_state.read(&path, result)
+            let read = self.flow_state.read(&path, result);
+            if read != result {
+                self.refined_reads.insert(expr.span);
+            }
+            read
         } else {
             result
         };
@@ -29001,7 +29141,7 @@ impl<'a> Checker<'a> {
                 return Type::INT32;
             }
             Base::Enum(id)
-                if zirk_ast::declared_name(&self.enums[id as usize].name) == "HTTPStatus"
+                if self.is_http_enum(id, "HTTPStatus")
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -29019,9 +29159,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::EnumInstance(id)
-                if zirk_ast::declared_name(
-                    &self.enums[self.enum_instances[id as usize].enum_id as usize].name,
-                ) == "HTTPStatus"
+                if self.is_http_enum(self.enum_instances[id as usize].enum_id, "HTTPStatus")
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -29039,7 +29177,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::Enum(id)
-                if zirk_ast::declared_name(&self.enums[id as usize].name) == "HTTPMethod"
+                if self.is_http_enum(id, "HTTPMethod")
                     && matches!(member.name.as_str(), "is_safe" | "is_idempotent") =>
             {
                 return Type::BOOLEAN;
@@ -35651,6 +35789,13 @@ impl<'a> Checker<'a> {
             self.standard_stream_calls.insert(expr.span, binding.into());
         }
 
+        if let Some(binding) = self.standard_stream_calls.get(&expr.span)
+            && binding.starts_with("std.io.")
+            && binding.ends_with("_async")
+        {
+            self.mark_may_suspend();
+        }
+
         // Output functions are variadic `Stringifiable` functions. Their
         // import provenance needs this small early branch, but each argument
         // is checked against the actual standard trait rather than a
@@ -35664,6 +35809,10 @@ impl<'a> Checker<'a> {
                     | "std.io.stdout.println"
                     | "std.io.stderr.print"
                     | "std.io.stderr.println"
+                    | "std.io.stdout.print_async"
+                    | "std.io.stdout.println_async"
+                    | "std.io.stderr.print_async"
+                    | "std.io.stderr.println_async"
             )
         ) {
             if let Expr::Field(field) = &*expr.callee
@@ -36838,6 +36987,18 @@ impl<'a> Checker<'a> {
                     }) {
                         self.mark_standard_library_binding_effect(binding, expr.span);
                         self.standard_path_calls.insert(expr.span, binding.into());
+                    }
+                    if let Some(binding) = standard_identity.as_ref().and_then(|identity| {
+                        crate::stdlib::compiler_binding_for_terminal_member(
+                            &identity.package,
+                            &method.name,
+                        )
+                    }) {
+                        if binding == "std.terminal.read_key_async" {
+                            self.mark_may_suspend();
+                        }
+                        self.standard_terminal_calls
+                            .insert(expr.span, binding.into());
                     }
                     let from_inside = self.this_type == Some(Type::of(Base::Class(class_id)))
                         || self.current_class_body == Some(class_id);
@@ -41357,9 +41518,6 @@ mod borrowed_view_checker_tests {
     fn standard_io_source_detection_accepts_windows_paths() {
         assert!(is_standard_io_source(
             r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\stderr.zrk"
-        ));
-        assert!(is_standard_io_package_source(
-            r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\package.zrk"
         ));
         assert!(is_standard_io_source("std.io/stderr.zrk"));
     }

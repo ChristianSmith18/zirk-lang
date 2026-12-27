@@ -54,7 +54,7 @@ pub unsafe extern "C" fn zirk_rt_journal_begin() -> *mut c_void {
 ///
 /// # Safety
 ///
-/// `journal` must be a live handle from [`zirk_rt_journal_begin`], not yet
+/// `journal` must be null or a live handle from [`zirk_rt_journal_begin`], not yet
 /// passed to [`zirk_rt_journal_commit`]/[`zirk_rt_journal_rollback`].
 /// `address` must be valid for `len` bytes of reads (for this call) and, if
 /// this journal is later rolled back, of writes.
@@ -64,7 +64,10 @@ pub unsafe extern "C" fn zirk_rt_journal_record(
     address: *mut u8,
     len: usize,
 ) {
-    let journal = unsafe { &mut *(journal as *mut Journal) };
+    // Null stands for a journal already committed or rolled back.
+    let Some(journal) = (unsafe { (journal as *mut Journal).as_mut() }) else {
+        return;
+    };
     let mut before = vec![0u8; len];
     if len > 0 {
         unsafe { std::ptr::copy_nonoverlapping(address, before.as_mut_ptr(), len) };
@@ -78,7 +81,7 @@ pub unsafe extern "C" fn zirk_rt_journal_record(
 ///
 /// # Safety
 ///
-/// `journal` must be live and `string` must be a live runtime String handle.
+/// `journal` must be null or live and `string` must be a live runtime String handle.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_journal_record_string_backing(
     journal: *mut c_void,
@@ -97,12 +100,14 @@ pub unsafe extern "C" fn zirk_rt_journal_record_string_backing(
 ///
 /// # Safety
 ///
-/// `journal` must be a live handle from [`zirk_rt_journal_begin`], not
-/// already committed or rolled back. It must not be used again after this
-/// call.
+/// `journal` must be null, which does nothing, or a live handle from
+/// [`zirk_rt_journal_begin`], not already committed or rolled back. It must
+/// not be used again after this call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_journal_commit(journal: *mut c_void) {
-    drop(unsafe { Box::from_raw(journal as *mut Journal) });
+    if !journal.is_null() {
+        drop(unsafe { Box::from_raw(journal as *mut Journal) });
+    }
 }
 
 /// Rolls `journal` back: restores every recorded snapshot in reverse order,
@@ -113,6 +118,9 @@ pub unsafe extern "C" fn zirk_rt_journal_commit(journal: *mut c_void) {
 /// Same obligations as [`zirk_rt_journal_commit`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_journal_rollback(journal: *mut c_void) {
+    if journal.is_null() {
+        return;
+    }
     let journal = unsafe { Box::from_raw(journal as *mut Journal) };
     for record in journal.records.into_iter().rev() {
         if !record.before.is_empty() {

@@ -63,6 +63,25 @@ struct CollectionTextLocation<'ctx> {
     tag_guards: Vec<(IntValue<'ctx>, u32)>,
 }
 
+fn terminal_operation(binding: &str) -> Option<i32> {
+    use zirk_runtime_core::terminal::ops;
+    Some(match binding {
+        "std.terminal.is_terminal" => ops::IS_TERMINAL,
+        "std.terminal.color_level" => ops::COLOR_LEVEL,
+        "std.terminal.size" => ops::SIZE,
+        "std.terminal.render" => ops::RENDER,
+        "std.terminal.control" => ops::CONTROL,
+        "std.terminal.raw_enter" => ops::RAW_ENTER,
+        "std.terminal.raw_leave" => ops::RAW_LEAVE,
+        "std.terminal.read_key" => ops::READ_KEY,
+        "std.terminal.read_key_async" => ops::READ_KEY_ASYNC,
+        "std.terminal.progress_new" => ops::PROGRESS_NEW,
+        "std.terminal.progress_update" => ops::PROGRESS_UPDATE,
+        "std.terminal.progress_println" => ops::PROGRESS_PRINTLN,
+        _ => return None,
+    })
+}
+
 fn filesystem_operation(binding: &str) -> Option<i32> {
     Some(match binding {
         "std.path.Path.join" => 1,
@@ -490,10 +509,12 @@ fn emit_inner<'ctx>(
                         .expect("class instance fields are sized")
                         .into(),
                 );
-                fields.push(
-                    word.const_int(u64::from(field.ty.dynamic_tag().unwrap_or(0)), false)
-                        .into(),
-                );
+                let tag = if field.is_concealed() {
+                    zirk_runtime_core::display::CONCEALED_FIELD_TAG
+                } else {
+                    field.ty.dynamic_tag().unwrap_or(0)
+                };
+                fields.push(word.const_int(u64::from(tag), false).into());
                 fields.push(word.const_int(reference_paths.len() as u64, false).into());
                 for path in &reference_paths {
                     let reference_offset = const_field_offset(context, struct_type, path);
@@ -9156,6 +9177,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 call.try_as_basic_value().basic()
             }
 
+            ir::InstKind::StackExhausted => {
+                let call = self
+                    .builder
+                    .build_call(self.runtime.stack_exhausted, &[], "stack_exhausted")
+                    .expect("query the remaining stack");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::IsCancelled => {
                 let call = self
                     .builder
@@ -9601,6 +9630,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .collect::<Vec<_>>();
                 let (kind, error, scalar, payload) = self.call_filesystem(operation, &words);
                 Some(self.build_filesystem_outcome(instruction.ty, kind, error, scalar, payload))
+            }
+
+            ir::InstKind::StreamCall { binding, args } => {
+                Some(self.build_stream_call(instruction.ty, binding, args))
             }
 
             ir::InstKind::NetworkTcpConnect { endpoint, enum_id } => {
@@ -13214,23 +13247,91 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 Some(self.build_void_tagged_outcome(*enum_id, kind, error))
             }
             ir::InstKind::HttpServerServeHttp3 {
-                endpoint,
-                certificate_chain_der,
-                private_key_der,
-                max_requests,
-                max_connections,
-                control_handle,
-                drain_timeout_ms,
-                max_handshakes,
-                max_handler_tasks,
-                max_streams_per_connection,
-                max_queued_response_bytes,
                 callback,
                 callback_layout,
                 request_class_id,
                 response_class_id,
                 enum_id,
+                ..
+            }
+            | ir::InstKind::HttpServerServeListener {
+                callback,
+                callback_layout,
+                request_class_id,
+                response_class_id,
+                enum_id,
+                ..
             } => {
+                // Both serving loops share their callback ABI and outcome
+                // layout and differ only in the bounds they take.
+                let (serve, mut arguments): (_, Vec<BasicMetadataValueEnum<'ctx>>) =
+                    match &instruction.kind {
+                        ir::InstKind::HttpServerServeHttp3 {
+                            endpoint,
+                            certificate_chain_der,
+                            private_key_der,
+                            max_requests,
+                            max_connections,
+                            control_handle,
+                            drain_timeout_ms,
+                            max_handshakes,
+                            max_handler_tasks,
+                            max_streams_per_connection,
+                            max_queued_response_bytes,
+                            ..
+                        } => (
+                            self.runtime.http_server_serve_http3,
+                            [
+                                endpoint,
+                                certificate_chain_der,
+                                private_key_der,
+                                max_requests,
+                                max_connections,
+                                control_handle,
+                                drain_timeout_ms,
+                                max_handshakes,
+                                max_handler_tasks,
+                                max_streams_per_connection,
+                                max_queued_response_bytes,
+                            ]
+                            .map(|operand| self.operand(*operand).into())
+                            .to_vec(),
+                        ),
+                        ir::InstKind::HttpServerServeListener {
+                            listener_handle,
+                            secure,
+                            control_handle,
+                            max_accepted,
+                            max_connections,
+                            max_handlers,
+                            header_timeout_ms,
+                            drain_timeout_ms,
+                            ..
+                        } => {
+                            let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = vec![
+                                self.operand(*listener_handle).into(),
+                                self.context
+                                    .i32_type()
+                                    .const_int(u64::from(*secure), false)
+                                    .into(),
+                            ];
+                            arguments.extend(
+                                [
+                                    control_handle,
+                                    max_accepted,
+                                    max_connections,
+                                    max_handlers,
+                                    header_timeout_ms,
+                                    drain_timeout_ms,
+                                ]
+                                .map(|operand| {
+                                    BasicMetadataValueEnum::from(self.operand(*operand))
+                                }),
+                            );
+                            (self.runtime.http_server_serve_listener, arguments)
+                        }
+                        _ => unreachable!("matched above"),
+                    };
                 let ptr = self.context.ptr_type(AddressSpace::default());
                 let callable = self.operand(*callback).into_struct_value();
                 let capture_value = self
@@ -13291,28 +13392,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     *request_class_id,
                     *response_class_id,
                 );
+                arguments.extend::<[BasicMetadataValueEnum<'ctx>; 3]>([
+                    thunk.as_global_value().as_pointer_value().into(),
+                    context.into(),
+                    out.into(),
+                ]);
                 self.builder
-                    .build_call(
-                        self.runtime.http_server_serve_http3,
-                        &[
-                            self.operand(*endpoint).into(),
-                            self.operand(*certificate_chain_der).into(),
-                            self.operand(*private_key_der).into(),
-                            self.operand(*max_requests).into(),
-                            self.operand(*max_connections).into(),
-                            self.operand(*control_handle).into(),
-                            self.operand(*drain_timeout_ms).into(),
-                            self.operand(*max_handshakes).into(),
-                            self.operand(*max_handler_tasks).into(),
-                            self.operand(*max_streams_per_connection).into(),
-                            self.operand(*max_queued_response_bytes).into(),
-                            thunk.as_global_value().as_pointer_value().into(),
-                            context.into(),
-                            out.into(),
-                        ],
-                        "http3.server.serve",
-                    )
-                    .expect("serve HTTP/3 requests");
+                    .build_call(serve, &arguments, "http3.server.serve")
+                    .expect("serve HTTP requests");
                 let value = self
                     .builder
                     .build_load(out_ty, out, "http3.server.out.value")
@@ -15587,22 +15674,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // An `unsafe {}` block's own normal fall-through exit, or
             // `commit {}`'s own entry against the enclosing block's journal
             // (design D1/D2): discards the undo log without restoring.
-            ir::InstKind::JournalCommit(journal) => {
-                let journal = self.operand(*journal);
-                self.builder
-                    .build_call(self.runtime.journal_commit, &[journal.into()], "")
-                    .expect("call zirk_rt_journal_commit");
+            ir::InstKind::JournalCommit { journal } => {
+                self.close_journal(self.runtime.journal_commit, *journal);
                 None
             }
 
             // An `unsafe {}` block's own exit check point when an exception
             // is pending (design D1/D2): restores every recorded snapshot
             // in reverse order, then discards the log.
-            ir::InstKind::JournalRollback(journal) => {
-                let journal = self.operand(*journal);
-                self.builder
-                    .build_call(self.runtime.journal_rollback, &[journal.into()], "")
-                    .expect("call zirk_rt_journal_rollback");
+            ir::InstKind::JournalRollback { journal } => {
+                self.close_journal(self.runtime.journal_rollback, *journal);
                 None
             }
 
@@ -16795,6 +16876,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         IntValue<'ctx>,
         PointerValue<'ctx>,
     ) {
+        self.call_word_operation(self.runtime.filesystem_call, operation, words)
+    }
+
+    /// Calls a runtime entry that takes an operation code and argument words.
+    fn call_word_operation(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        operation: i32,
+        words: &[IntValue<'ctx>],
+    ) -> (
+        IntValue<'ctx>,
+        IntValue<'ctx>,
+        IntValue<'ctx>,
+        PointerValue<'ctx>,
+    ) {
         let args_pointer = if words.is_empty() {
             self.context.ptr_type(AddressSpace::default()).const_null()
         } else {
@@ -16822,9 +16918,70 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let operation = self.context.i32_type().const_int(operation as u64, false);
         let count = self.context.i64_type().const_int(words.len() as u64, false);
         self.call_network_out(
-            self.runtime.filesystem_call,
+            function,
             &[operation.into(), args_pointer.into(), count.into()],
         )
+    }
+
+    /// A suspending `std.io` operation or a `std.terminal` operation.
+    fn build_stream_call(
+        &mut self,
+        result_type: ir::IrType,
+        binding: &str,
+        args: &[ir::Operand],
+    ) -> BasicValueEnum<'ctx> {
+        if let Some(operation) = terminal_operation(binding) {
+            let words = args
+                .iter()
+                .map(|argument| self.filesystem_argument_word(*argument))
+                .collect::<Vec<_>>();
+            let (kind, error, scalar, payload) =
+                self.call_word_operation(self.runtime.terminal_call, operation, &words);
+            return self.build_filesystem_outcome(result_type, kind, error, scalar, payload);
+        }
+        let ir::IrType::Enum(enum_id) = result_type else {
+            panic!("`{binding}` must produce an enum")
+        };
+        let values = args
+            .iter()
+            .map(|argument| self.operand(*argument))
+            .collect::<Vec<BasicValueEnum<'ctx>>>();
+        let read = match binding {
+            "std.io.stdin.read_line_result_async" => {
+                Some((self.runtime.io_stdin_read_line_async, 2))
+            }
+            "std.io.stdin.read_char_async" => Some((self.runtime.io_stdin_read_char_async, 2)),
+            "std.io.stdin.read_bytes_async" => Some((self.runtime.io_stdin_read_bytes_async, 2)),
+            // `Result<T, IoError>`: Ok = 0, Error = 1.
+            "std.io.stdin.read_exact_async" => Some((self.runtime.io_stdin_read_exact_async, 1)),
+            _ => None,
+        };
+        if let Some((function, error_variant)) = read {
+            let (kind, error, payload) = self.call_stdin_read(function, &values);
+            return self.build_tagged_outcome(enum_id, kind, error, payload, 0, error_variant);
+        }
+        let function = match binding {
+            "std.io.stdout.write_async" => self.runtime.io_print_async,
+            "std.io.stderr.write_async" => self.runtime.io_eprint_async,
+            "std.io.stdout.write_line_async" => self.runtime.io_println_async,
+            "std.io.stderr.write_line_async" => self.runtime.io_eprintln_async,
+            "std.io.stdout.flush_async" => self.runtime.io_stdout_flush_async,
+            "std.io.stderr.flush_async" => self.runtime.io_stderr_flush_async,
+            _ => panic!("unregistered stream compiler binding: {binding}"),
+        };
+        let values = values
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<BasicMetadataValueEnum<'ctx>>>();
+        let status = self
+            .builder
+            .build_call(function, &values, "stream_write")
+            .expect("call to a suspending stream write")
+            .try_as_basic_value()
+            .basic()
+            .expect("a write returns a status")
+            .into_int_value();
+        self.build_flush_result(enum_id, status)
     }
 
     fn build_filesystem_outcome(
@@ -16872,6 +17029,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .expect("convert filesystem boolean")
                 .into(),
             ir::IrType::String | ir::IrType::List(_) | ir::IrType::Array(_) => payload.into(),
+            ir::IrType::Int(ir::IntWidth::U64) => scalar.into(),
             ir::IrType::Nullable(ir::Nullable::String) => {
                 let nullable_type = self
                     .llvm_type(result_type)
@@ -19137,6 +19295,22 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("create the requester string")
             .as_pointer_value();
         self.swap_requester(name)
+    }
+
+    /// Commits or rolls back the journal held in `slot` and leaves the slot
+    /// holding none, so that no later instruction reaches the freed one.
+    fn close_journal(&self, close: FunctionValue<'ctx>, slot: ir::SlotId) {
+        let handle_type = self.context.ptr_type(AddressSpace::default());
+        let journal = self
+            .builder
+            .build_load(handle_type, self.slots[&slot], "journal")
+            .expect("load the journal handle");
+        self.builder
+            .build_call(close, &[journal.into()], "")
+            .expect("close the journal");
+        self.builder
+            .build_store(self.slots[&slot], handle_type.const_null())
+            .expect("forget the journal handle");
     }
 
     fn pop_gc_frame(&self) {

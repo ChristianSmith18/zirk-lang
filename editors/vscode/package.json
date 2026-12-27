@@ -10,6 +10,15 @@
     "vscode": "^1.75.0"
   },
   "main": "./extension.js",
+  "scripts": {
+    "test": "node --test"
+  },
+  "capabilities": {
+    "untrustedWorkspaces": {
+      "supported": "limited",
+      "description": "Restricted Mode uses only installed Zirk tools, never ones shipped in the workspace, and disables Build and Run."
+    }
+  },
   "activationEvents": [
     "onLanguage:zirk",
     "onLanguage:zirk-init",
@@ -35,7 +44,8 @@
         "zirk.executablePath": {
           "type": "string",
           "default": "",
-          "description": "Path to the zirk or zirk-check executable. If empty, the extension searches target/debug/zirk-check, target/release/zirk-check, target/debug/zirk, target/release/zirk, and PATH."
+          "scope": "machine",
+          "description": "Absolute path to the zirk or zirk-check executable. If empty, the extension uses the one installed on PATH. A build found in target/debug or target/release, or anywhere inside the workspace, runs only after you confirm it."
         },
         "zirk.checkOnSave": {
           "type": "boolean",
@@ -60,17 +70,20 @@
         "zirk.lspPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the zirk-lsp language server executable. If empty, the extension searches its bin directory, target/debug, target/release, and PATH. When the server runs it provides live diagnostics, hover, document/workspace symbols, formatting, definition/type definition, references, safe rename, completion and resolution, signature help, inlay hints, quick fixes, highlights, and semantic tokens; without it semantic editor features are unavailable and the CLI bridge remains the fallback."
+          "scope": "machine",
+          "description": "Absolute path to the zirk-lsp language server executable. If empty, the extension uses its bin directory or PATH; a workspace build runs only after you confirm it. When the server runs it provides live diagnostics, hover, document/workspace symbols, formatting, definition/type definition, references, safe rename, completion and resolution, signature help, inlay hints, quick fixes, highlights, and semantic tokens; without it semantic editor features are unavailable and the CLI bridge remains the fallback."
         },
         "zirk.dapPath": {
           "type": "string",
           "default": "",
-          "description": "Path to the zirk-dap interpreter debug adapter. If empty, the extension searches its bin directory, target/debug, target/release, and PATH."
+          "scope": "machine",
+          "description": "Absolute path to the zirk-dap interpreter debug adapter. If empty, the extension uses its bin directory or PATH; a workspace build runs only after you confirm it."
         },
         "zirk.nativeDebuggerPath": {
           "type": "string",
           "default": "",
-          "description": "Path to lldb-dap for native Zirk debugging. If empty, the extension uses xcrun on macOS and then searches PATH for lldb-dap or lldb-vscode."
+          "scope": "machine",
+          "description": "Absolute path to lldb-dap for native Zirk debugging. If empty, the extension uses xcrun on macOS and then searches PATH for lldb-dap or lldb-vscode."
         }
       }
     },
@@ -90,6 +103,11 @@
         "title": "Run File",
         "category": "Zirk",
         "icon": "$(play)"
+      },
+      {
+        "command": "zirk.resetWorkspaceExecutables",
+        "title": "Forget Workspace Executables",
+        "category": "Zirk"
       }
     ],
     "menus": {
