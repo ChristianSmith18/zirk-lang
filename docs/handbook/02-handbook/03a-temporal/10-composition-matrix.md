@@ -10,11 +10,15 @@ Composition is explicit and type-directed:
 | `DateTime` | `±` | `Duration` | `DateTime` |
 | `Instant` | `±` | `Duration` | `Instant` |
 | `Time` | `±` | `Duration` | `TimeShift` |
+| `Date` | `±` | `Period` | `Date` |
+| `DateTime` | `±` | `Period` | `DateTime` |
+| `Period` | `±` | `Period` | `Period` |
+| `Period` | `*` | integer | `Period` |
+| `ZonedDateTime` | `add` / `subtract` | `Period` | `Result<ZonedDateTime, LocaleError>` |
 | `ZonedDateTime` | `apply_to` | calendar `TimeShift` | `Result<ZonedDateTime, TimeShiftError>` |
 | two timeline points | `-` | same kind | `Duration` |
 
-`Period` currently provides value construction, component access, ISO parsing,
-and formatting; direct period arithmetic on temporal values is not available.
+`Period` does not apply to an `Instant`, and periods have no ordering.
 `TimeShift.calendar(...)` makes the calendar operation and DST policies
 explicit before applying it to a zoned value.
 

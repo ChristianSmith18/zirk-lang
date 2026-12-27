@@ -23,7 +23,7 @@ values. The detailed arithmetic contract belongs to the temporal-type chapters.
 > component access, ISO parsing, and formatting. `TimeShift` exposes clock and
 > calendar forms, nullable form-specific fields, and ordered application to a
 > `ZonedDateTime`; native/interpreter behavior has local parity evidence. The
-> supported-host temporal matrix and localized parsing are still open. The examples below describe the
+> supported-host temporal matrix is still open. The examples below describe the
 > target contract wherever the listed API is not marked as delivered.
 
 ## Getting the current time
@@ -119,8 +119,8 @@ versioned IANA zone or an explicit fixed offset, a BCP 47 locale, and one of
 or `later`; the gap policy is `reject`, `forward`, or `backward`. Invalid,
 ambiguous, and nonexistent local times return a `LocaleError` result instead
 of silently choosing a value. Names and offset text use bundled ICU4X 2.4.0 /
-CLDR 49 data, independent of the host locale. Localized parsing remains
-unavailable. `TimeZone.parse` accepts IANA identifiers, `UTC`/`Z`, and fixed
+CLDR 49 data, independent of the host locale. Pattern parsing is available for
+`Date`, `Time`, and `DateTime`. `TimeZone.parse` accepts IANA identifiers, `UTC`/`Z`, and fixed
 offsets in `±HH:MM[:SS]` form. It canonicalizes IANA aliases and exposes
 `canonical_identifier`, `offset_seconds_at(instant)`, `is_dst_at(instant)`,
 `abbreviation_at(instant)`, and `local_datetime_at(instant)`. Its
@@ -147,7 +147,8 @@ are typed failures resolved through explicit policies.
 
 `std.time` exports the canonical aliases `Instant`, `Duration`, `Period`,
 `TimeShift`, `TimeZone`, and `ZonedDateTime`, and the classes `Clock`,
-`ManualClock`, `MonotonicClock`, `MonotonicInstant`, and `Measurement`.
+`ManualClock`, `MonotonicClock`, `MonotonicInstant`, and `Measurement`, and the
+enums `Weekday`, `CalendarUnit`, `Overlap`, and `Gap`.
 Existing unqualified built-in spellings remain supported.
 
 ## Timers

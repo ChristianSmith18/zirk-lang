@@ -81,7 +81,7 @@ A `Date` + `Time` pair, deliberately without a zone.
 | `DateTime(date, time)` | `DateTime` | Composition construction | implemented |
 | `DateTime.parse(text)` | `Result<DateTime, ParseError>` | Strict ISO parsing | implemented |
 | `date + time` | `DateTime` | Composition | implemented |
-| `DateTime.parse(text, format)` | `Result<DateTime, ParseError>` | Explicit-pattern parsing | not implemented; strict ISO parsing is available |
+| `DateTime.parse(text, format)` | `Result<DateTime, ParseError>` | Explicit-pattern parsing | implemented |
 | `dt.with_date(date)` / `dt.with_time(time)` | `DateTime` | Part replacement | implemented |
 | `dt.with_year`/`with_month`/`with_day` | `DateTime` | Date-component replacement; invalid result throws `InvalidDateError` | implemented |
 | `dt.with_hour`/`with_minute`/`with_second`/`with_nanosecond` | `DateTime` | Time-component replacement; invalid result throws `InvalidTimeError` | implemented |

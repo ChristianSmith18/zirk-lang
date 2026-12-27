@@ -45,9 +45,9 @@ fn main(): Void {
 main();
 ```
 
-`Period` currently represents and parses calendar components; direct
-`Date.add(Period)` is not available. Apply a calendar `TimeShift` to a
-`ZonedDateTime` when zone rules and explicit DST behavior are required. No
+`Period` represents calendar components; `Date.add(period)` and `date + period`
+apply them to a civil date. Use `ZonedDateTime.add` or a calendar `TimeShift`
+when zone rules and explicit DST behavior are required. No
 operation mutates `today`, even if its binding is `mut`; `mut` only permits
 assigning a new temporal value to the name.
 

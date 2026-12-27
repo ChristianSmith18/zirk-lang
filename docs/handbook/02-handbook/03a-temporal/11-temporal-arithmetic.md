@@ -72,7 +72,8 @@ use their local same-context components and should not be mistaken for a zoned
 elapsed measurement.
 
 Arithmetic returns new immutable values. Overflow and unresolved DST outcomes
-are controlled errors. `add_strict()` remains unavailable.
+are controlled errors. `Date.add_strict(period)` returns an error where `+` would
+clamp the day.
 
 ---
 

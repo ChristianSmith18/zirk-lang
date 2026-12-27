@@ -94,7 +94,8 @@ whole-unit methods truncate toward zero and return integers.
 Duration supports unary sign; Duration addition/subtraction; multiplication by
 an integer or Float scalar in either appropriate order; division by scalar;
 Duration/Duration ratio returning Float; equality/order; and compound
-assignments. Remainder is not available.
+assignments. `Duration % Duration` is the remainder, with the sign of the left
+operand; a zero divisor throws `DivisionByZeroError`.
 
 ```zirk
 import { stdout } from std.io;
@@ -138,7 +139,7 @@ years belong to `Period`.
 | `d.abs()` | `Duration` | Magnitude | implemented |
 | `d.sign()` | `Int32` | `-1`, `0`, `1` | implemented |
 | `d.is_zero()` / `is_positive()` / `is_negative()` | `Boolean` | Sign tests | implemented |
-| `d.min(other)` / `d.max(other)` / `d.clamp(lo, hi)` | `Duration` | Bounds | specified |
+| `d.min(other)` / `d.max(other)` / `d.clamp(lo, hi)` | `Duration` | Bounds; `clamp` throws `InvalidArgumentError` when `lo > hi` | implemented |
 | `d.total_weeks()` … `d.total_nanoseconds()` | `Float` | Complete quantity; may be fractional | implemented |
 | `d.whole_weeks()` … `d.whole_nanoseconds()` | integer | Truncated-toward-zero whole units | implemented |
 | `d.round(unit)` / `floor(unit)` / `ceil(unit)` / `truncate(unit)` | `Duration` | Unit rounding | implemented |
