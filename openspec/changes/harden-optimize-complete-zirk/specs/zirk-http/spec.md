@@ -15,3 +15,23 @@
 #### Scenario: Connection limit is one
 - **WHEN** the configured connection limit is one
 - **THEN** connections are served one at a time
+
+### Requirement: Waits on a served peer are bounded
+
+A server SHALL NOT wait without a deadline for a step that only the peer can complete, using the server's existing header, idle, transfer and drain limits. This covers WebSocket upgrades and sessions over HTTP/1.1 and HTTP/2, a multiplexed connection before and between requests, and a streamed body whose producer is idle. A slow peer that stays within those limits SHALL be served.
+
+#### Scenario: Silent peer after a multiplexed handshake
+- **WHEN** a peer of a server that serves several HTTP/2 requests on one connection sends no request
+- **THEN** the connection is closed at the header deadline
+
+#### Scenario: WebSocket peer stops during the upgrade
+- **WHEN** a peer stops at any step before its session starts
+- **THEN** the serving call returns within the configured limits
+
+#### Scenario: Idle event stream that is not read
+- **WHEN** the producer of an event stream is idle and the peer takes no queued data for the transfer limit
+- **THEN** the body ends with an error and the producing task is cancelled
+
+#### Scenario: Slow honest peer
+- **WHEN** a peer sends or reads slowly and stays within each limit
+- **THEN** every request, message and chunk is delivered

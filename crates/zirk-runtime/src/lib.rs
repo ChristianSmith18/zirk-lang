@@ -69,6 +69,7 @@ mod http_limits;
 pub mod http_runtime;
 mod http_serve;
 mod http_value_api;
+mod http_waits;
 pub mod local_transport;
 mod priority_queue;
 mod private_storage;

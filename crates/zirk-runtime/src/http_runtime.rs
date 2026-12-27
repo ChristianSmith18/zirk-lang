@@ -41,6 +41,7 @@ use crate::network_transport::{
 };
 
 use crate::http_limits::{ServerLimits, handler_expired, rejection};
+use crate::http_waits::{Activity, BodyWatch, ObservedIo, within_limit};
 
 type HttpClientRequestBody = UnsyncBoxBody<Bytes, std::convert::Infallible>;
 
@@ -105,7 +106,7 @@ impl Default for HttpTimeouts {
 
 pub(crate) const DEFAULT_HTTP_SERVER_HEADER_TIMEOUT: Duration =
     DEFAULT_HTTP_SERVER_TIMEOUTS.response_headers;
-const DEFAULT_HTTP_SERVER_TIMEOUTS: HttpTimeouts = HttpTimeouts {
+pub(crate) const DEFAULT_HTTP_SERVER_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     connect: Duration::from_secs(10),
     response_headers: Duration::from_secs(10),
     response_idle: Duration::from_secs(30),
@@ -5638,6 +5639,7 @@ pub(crate) fn serve_http1_websocket_once(
         path,
         policy,
         max_messages,
+        DEFAULT_HTTP_SERVER_TIMEOUTS,
         ServerLimits::default(),
         handler,
     )
@@ -5651,6 +5653,7 @@ pub(crate) fn serve_websocket_with_limits(
     path: &str,
     policy: zirk_runtime_core::http_websocket::WebSocketAcceptPolicy,
     max_messages: usize,
+    timeouts: HttpTimeouts,
     limits: ServerLimits,
     handler: impl FnOnce(HttpWebSocket) -> Result<(), HttpRuntimeError>,
 ) -> Result<(), HttpRuntimeError> {
@@ -5660,6 +5663,7 @@ pub(crate) fn serve_websocket_with_limits(
             path,
             policy,
             max_messages,
+            timeouts,
             limits,
             handler,
         );
@@ -5841,7 +5845,7 @@ pub(crate) fn serve_websocket_with_limits(
     let mut builder = hyper::server::conn::http1::Builder::new();
     builder
         .timer(hyper_util::rt::TokioTimer::new())
-        .header_read_timeout(Some(DEFAULT_HTTP_SERVER_TIMEOUTS.response_headers))
+        .header_read_timeout(Some(timeouts.response_headers))
         .max_headers(256)
         .max_buf_size(HTTP1_SERVER_BUFFER_BYTES);
     let connection = builder
@@ -5864,9 +5868,7 @@ pub(crate) fn serve_websocket_with_limits(
         match crate::network_future::block_on_current(upgrade_rx).map_err(map_network_future)? {
             Ok(Some(on_upgrade)) => on_upgrade,
             Ok(None) | Err(_) => {
-                crate::network_future::block_on_current(connection_task)
-                    .map_err(map_network_future)?
-                    .map_err(|_| HttpRuntimeError::Transport)??;
+                close_within_drain_limit(connection_task)?;
                 return if rejected.load(std::sync::atomic::Ordering::Acquire) {
                     Err(HttpRuntimeError::Protocol)
                 } else {
@@ -5874,8 +5876,7 @@ pub(crate) fn serve_websocket_with_limits(
                 };
             }
         };
-    let upgraded = crate::network_future::block_on_current(on_upgrade)
-        .map_err(map_network_future)?
+    let upgraded = within_limit(timeouts.response_headers, on_upgrade)?
         .map_err(|_| HttpRuntimeError::Protocol)?;
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.max_message_size = Some(HTTP_WEBSOCKET_MESSAGE_LIMIT);
@@ -5894,7 +5895,7 @@ pub(crate) fn serve_websocket_with_limits(
         h2_driver: None,
         http3_server_close: None,
         owner: crate::executor::current_task(),
-        idle_timeout: DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
+        idle_timeout: timeouts.response_idle,
         negotiated_subprotocol: selected_protocol,
         closed: false,
         receive_limit: max_messages,
@@ -5902,10 +5903,20 @@ pub(crate) fn serve_websocket_with_limits(
     };
 
     handler(websocket)?;
-    crate::network_future::block_on_current(connection_task)
-        .map_err(map_network_future)?
-        .map_err(|_| HttpRuntimeError::Transport)??;
+    close_within_drain_limit(connection_task)?;
     Ok(())
+}
+
+/// Lets a WebSocket connection finish for at most the drain limit. A peer that
+/// keeps it open longer has it closed by dropping the task.
+fn close_within_drain_limit(
+    connection_task: crate::network_future::ReactorTask<Result<(), HttpRuntimeError>>,
+) -> Result<(), HttpRuntimeError> {
+    match within_limit(DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT, connection_task) {
+        Ok(finished) => finished.map_err(|_| HttpRuntimeError::Transport)?,
+        Err(HttpRuntimeError::Timeout) => Ok(()),
+        Err(error) => Err(error),
+    }
 }
 
 /// Accepts one RFC 8441 extended CONNECT WebSocket stream. Hyper keeps HTTP/2
@@ -5934,6 +5945,7 @@ pub(crate) fn serve_http2_websocket_once(
         path,
         policy,
         max_messages,
+        DEFAULT_HTTP_SERVER_TIMEOUTS,
         ServerLimits::default(),
         handler,
     )
@@ -5944,6 +5956,7 @@ fn serve_http2_websocket_with_limits(
     path: &str,
     policy: zirk_runtime_core::http_websocket::WebSocketAcceptPolicy,
     max_messages: usize,
+    timeouts: HttpTimeouts,
     limits: ServerLimits,
     handler: impl FnOnce(HttpWebSocket) -> Result<(), HttpRuntimeError>,
 ) -> Result<(), HttpRuntimeError> {
@@ -6077,19 +6090,19 @@ fn serve_http2_websocket_with_limits(
             }
         }
     });
-    let (on_upgrade, selected_protocol) =
-        match crate::network_future::block_on_current(upgrade_rx).map_err(map_network_future)? {
-            Ok(Some(upgrade)) => upgrade,
-            Ok(None) | Err(_) => {
-                crate::network_future::block_on_current(connection_task)
-                    .map_err(map_network_future)?
-                    .map_err(|_| HttpRuntimeError::Transport)??;
-                return Ok(());
-            }
-        };
-    let upgraded = crate::network_future::block_on_current(on_upgrade)
-        .map_err(map_network_future)?
-        .map_err(|_| HttpRuntimeError::Protocol)?;
+    let header_timeout = timeouts.response_headers;
+    let (on_upgrade, selected_protocol) = match within_limit(header_timeout, upgrade_rx)? {
+        Ok(Some(upgrade)) => upgrade,
+        Ok(None) | Err(_) => {
+            // The refusal is queued; the peer does not decide how long the
+            // connection stays open after it.
+            let _ = shutdown_tx.send(());
+            close_within_drain_limit(connection_task)?;
+            return Ok(());
+        }
+    };
+    let upgraded =
+        within_limit(header_timeout, on_upgrade)?.map_err(|_| HttpRuntimeError::Protocol)?;
     let mut config = tokio_tungstenite::tungstenite::protocol::WebSocketConfig::default();
     config.max_message_size = Some(HTTP_WEBSOCKET_MESSAGE_LIMIT);
     config.max_frame_size = Some(HTTP_WEBSOCKET_MESSAGE_LIMIT);
@@ -6106,7 +6119,7 @@ fn serve_http2_websocket_with_limits(
         h2_driver: None,
         http3_server_close: None,
         owner: crate::executor::current_task(),
-        idle_timeout: DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
+        idle_timeout: timeouts.response_idle,
         negotiated_subprotocol: selected_protocol,
         closed: false,
         receive_limit: max_messages,
@@ -6114,9 +6127,7 @@ fn serve_http2_websocket_with_limits(
     };
     handler(websocket)?;
     let _ = shutdown_tx.send(());
-    crate::network_future::block_on_current(connection_task)
-        .map_err(map_network_future)?
-        .map_err(|_| HttpRuntimeError::Transport)??;
+    close_within_drain_limit(connection_task)?;
     Ok(())
 }
 
@@ -6336,7 +6347,14 @@ pub(crate) fn serve_http2_requests_with_limits(
             handler,
         );
     }
-    serve_http2_many_offloaded(stream, secure, max_requests, limits, handler)
+    serve_http2_many_offloaded(
+        stream,
+        secure,
+        max_requests,
+        DEFAULT_HTTP_SERVER_TIMEOUTS,
+        limits,
+        handler,
+    )
 }
 
 type Http2ShutdownSignal = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
@@ -6377,6 +6395,7 @@ fn serve_http2_many_offloaded(
     stream: HttpServerIo,
     secure: bool,
     max_requests: u64,
+    timeouts: HttpTimeouts,
     limits: ServerLimits,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
@@ -6387,12 +6406,19 @@ fn serve_http2_many_offloaded(
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let shutdown_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
     let admitted = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Fired when the first request's headers arrive.
+    let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
+    let headers_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(headers_tx)));
+    let activity = Activity::new();
+    let observed = Arc::clone(&activity);
     let server = crate::network_future::spawn_on_reactor(async move {
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
             let shutdown_tx = Arc::clone(&shutdown_tx);
             let admitted = Arc::clone(&admitted);
+            let headers_tx = Arc::clone(&headers_tx);
             async move {
+                signal_http2_shutdown_after_final_request(&headers_tx, 0, 1);
                 let sequence = admitted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
                 if sequence >= max_requests {
                     return Ok::<_, std::convert::Infallible>(to_hyper_response(simple_response(
@@ -6403,7 +6429,7 @@ fn serve_http2_many_offloaded(
                 let request = match parse_incoming_request(
                     request,
                     secure,
-                    DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
+                    timeouts.response_idle,
                     HTTP_SERVER_TRANSFER_TIMEOUT,
                     &limits,
                 )
@@ -6476,7 +6502,10 @@ fn serve_http2_many_offloaded(
         let mut connection = Box::pin(
             builder
                 .max_concurrent_streams(Some(MAX_CONCURRENT_SERVER_STREAMS))
-                .serve_connection(TokioIo::new(stream), service),
+                .serve_connection(
+                    TokioIo::new(ObservedIo::new(stream, Arc::clone(&observed))),
+                    service,
+                ),
         );
         tokio::select! {
             result = &mut connection => result.map_err(|_| HttpRuntimeError::Protocol),
@@ -6486,8 +6515,17 @@ fn serve_http2_many_offloaded(
                 }
                 await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
             }
+            // A connection with nothing left to do is closed like an idle
+            // keep-alive one.
+            _ = observed.quiet(timeouts.response_idle) => {
+                connection.as_mut().graceful_shutdown();
+                await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
+            }
         }
     });
+
+    // Dropping the reactor task closes the connection.
+    let _ = within_limit(timeouts.response_headers, headers_rx)?;
 
     let mut active_tasks = std::collections::VecDeque::new();
     let handler_failure = Arc::new(std::sync::Mutex::new(None));
@@ -6515,7 +6553,9 @@ fn serve_http2_many_offloaded(
             accepted: None,
             transfer_timeout: HTTP_SERVER_TRANSFER_TIMEOUT,
         };
+        let running = activity.handler();
         let task = crate::executor::spawn(move || {
+            let _running = running;
             let outcome = dispatch.respond(request, handler);
             let error = if expired.load(std::sync::atomic::Ordering::Acquire) {
                 Some(HttpRuntimeError::Timeout)
@@ -7248,37 +7288,19 @@ pub(crate) fn pump_http_response_producer(
     sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
     stall_timeout: Duration,
 ) -> Result<(), HttpRuntimeError> {
-    let heartbeat = producer.sse_heartbeat_interval().map(|interval| {
-        let (activity_sender, mut activity_receiver) = tokio::sync::watch::channel(());
-        let heartbeat_sender = sender.clone();
-        let task = crate::network_future::spawn_on_reactor(async move {
-            let mut deadline = Box::pin(tokio::time::sleep(interval));
-            loop {
-                tokio::select! {
-                    _ = heartbeat_sender.closed() => return,
-                    changed = activity_receiver.changed() => {
-                        if changed.is_err() {
-                            return;
-                        }
-                        deadline.as_mut().reset(tokio::time::Instant::now() + interval);
-                    }
-                    _ = &mut deadline => {
-                        if heartbeat_sender
-                            .send(Ok(Bytes::from_static(b": keep-alive\n\n")))
-                            .await
-                            .is_err()
-                        {
-                            return;
-                        }
-                        deadline.as_mut().reset(tokio::time::Instant::now() + interval);
-                    }
-                }
-            }
-        });
-        (task, activity_sender)
-    });
+    let watch = BodyWatch::start(
+        sender.clone(),
+        producer.sse_heartbeat_interval(),
+        stall_timeout,
+    );
     loop {
-        match producer.next_chunk() {
+        watch.set_producing(true);
+        let produced = producer.next_chunk();
+        watch.set_producing(false);
+        if watch.stalled() {
+            return Err(HttpRuntimeError::Timeout);
+        }
+        match produced {
             Ok(Some(chunk)) => {
                 let sent = crate::network_future::block_on_current(async {
                     tokio::time::timeout(stall_timeout, sender.send(Ok(Bytes::from(chunk)))).await
@@ -7290,9 +7312,6 @@ pub(crate) fn pump_http_response_producer(
                 };
                 if sent.is_err() {
                     return Ok(());
-                }
-                if let Some((_, activity)) = &heartbeat {
-                    activity.send_replace(());
                 }
             }
             Ok(None) => return Ok(()),
@@ -7320,7 +7339,9 @@ fn producer_failure() -> io::Error {
 /// Ends the body of a peer that is not reading with an error, so that it never
 /// reads as complete. The error waits on the reactor, not on the owner, until
 /// the peer makes room or the connection goes away.
-fn fail_response_body_later(sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>) {
+pub(crate) fn fail_response_body_later(
+    sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+) {
     drop(crate::network_future::spawn_detached_on_reactor(
         async move {
             let _ = sender.send(Err(producer_failure())).await;
@@ -7671,14 +7692,21 @@ mod tests {
                 let stream: HttpServerIo = stream.into();
                 assert!(stream.negotiated_http2());
                 usize::from(
-                    serve_http2_many_offloaded(stream, true, 2, Default::default(), move |_| {
-                        handler_entered.store(true, Ordering::Release);
-                        crate::executor::sleep(10_000_000_000);
-                        if crate::executor::current_task_cancel_requested() {
-                            handler_cancellation_seen.store(true, Ordering::Release);
-                        }
-                        simple_response(200, b"late response")
-                    })
+                    serve_http2_many_offloaded(
+                        stream,
+                        true,
+                        2,
+                        DEFAULT_HTTP_SERVER_TIMEOUTS,
+                        Default::default(),
+                        move |_| {
+                            handler_entered.store(true, Ordering::Release);
+                            crate::executor::sleep(10_000_000_000);
+                            if crate::executor::current_task_cancel_requested() {
+                                handler_cancellation_seen.store(true, Ordering::Release);
+                            }
+                            simple_response(200, b"late response")
+                        },
+                    )
                     .is_ok(),
                 )
             });

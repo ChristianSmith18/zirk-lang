@@ -140,7 +140,18 @@ fn serve<T: Send + 'static>(
                         handler,
                     )
                 } else {
-                    serve_http2_many_offloaded(io, false, max_requests, Default::default(), handler)
+                    serve_http2_many_offloaded(
+                        io,
+                        false,
+                        max_requests,
+                        HttpTimeouts {
+                            response_headers: header_timeout,
+                            response_idle: TRANSFER,
+                            ..DEFAULT_HTTP_SERVER_TIMEOUTS
+                        },
+                        Default::default(),
+                        handler,
+                    )
                 };
                 *report.lock().unwrap() = Some((outcome, started.elapsed()));
                 0
@@ -470,4 +481,176 @@ fn a_producer_that_fails_while_the_peer_is_not_reading_does_not_block_its_owner(
             0
         });
     });
+}
+
+/// Yields one chunk and then stays idle for `pause_ms` before ending the body.
+unsafe fn one_then_idle(chunk_index: u64, out: *mut *mut std::ffi::c_void, pause_ms: i64) -> i32 {
+    let bytes: &[u8] = if chunk_index == 0 {
+        b"first"
+    } else {
+        crate::executor::sleep(pause_ms * 1_000_000);
+        b""
+    };
+    unsafe { out.write(crate::array::alloc_byte_array(bytes)) };
+    0
+}
+
+unsafe extern "C" fn endlessly_idle_producer(
+    _context: *mut std::ffi::c_void,
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    unsafe { one_then_idle(chunk_index, out, 60_000) }
+}
+
+unsafe extern "C" fn briefly_idle_producer(
+    _context: *mut std::ffi::c_void,
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    unsafe { one_then_idle(chunk_index, out, 2_500) }
+}
+
+fn registered(
+    callback: crate::http_api::HttpUploadProducerCallback,
+    heartbeat_ms: i32,
+) -> crate::http_api::HttpServerBodyProducer {
+    let capture = crate::string::alloc_owned("idle response producer");
+    let context = crate::http_api::HttpServerProducerContext {
+        function: 0,
+        captures: capture as usize,
+        dispatch: 0,
+    };
+    let handle = unsafe {
+        crate::http_api::zirk_http_server_producer_register(Some(callback), &context, capture)
+    };
+    let mut producer = crate::http_api::take_http_server_producer(handle).unwrap();
+    producer.set_sse_heartbeat_ms(heartbeat_ms).unwrap();
+    producer
+}
+
+#[test]
+fn an_idle_producer_whose_peer_does_not_read_is_released() {
+    // With keep-alives, and with only the body itself left unread.
+    for (capacity, heartbeat_ms) in [(2, 1_000), (1, 0)] {
+        let _gc_guard = crate::collector::test_support::test_guard();
+        crate::http_serve::within(BOUND, move || {
+            let (sender, mut receiver) = tokio::sync::mpsc::channel(capacity);
+            let seen = Arc::new(std::sync::Mutex::new(None));
+            let report = Arc::clone(&seen);
+            Executor::new().run_with_root(move || {
+                let server = spawn(move || {
+                    let producer = registered(endlessly_idle_producer, heartbeat_ms);
+                    let outcome =
+                        pump_http_response_producer(producer, sender, Duration::from_millis(500));
+                    let cancelled = crate::executor::current_task_cancel_requested();
+                    *report.lock().unwrap() = Some((outcome, cancelled));
+                    0
+                });
+                while !crate::executor::task_is_terminal(server) {
+                    crate::executor::sleep(1_000_000);
+                }
+                0
+            });
+            assert_eq!(
+                seen.lock().unwrap().take(),
+                Some((Err(HttpRuntimeError::Timeout), true))
+            );
+            // The body ends with an error once the peer makes room.
+            let failed =
+                std::iter::from_fn(|| receiver.blocking_recv()).any(|chunk| chunk.is_err());
+            assert!(failed, "the body would have ended as complete");
+        });
+    }
+}
+
+#[test]
+fn a_slow_reader_of_an_idle_event_stream_receives_it_whole() {
+    let _gc_guard = crate::collector::test_support::test_guard();
+    crate::http_serve::within(BOUND, || {
+        Executor::new().run_with_root(|| {
+            let server = spawn(|| {
+                let producer = registered(briefly_idle_producer, 1_000);
+                let (sender, mut receiver) =
+                    tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(1);
+                let reader = crate::network_future::spawn_on_reactor(async move {
+                    let mut body = Vec::new();
+                    loop {
+                        tokio::time::sleep(Duration::from_millis(700)).await;
+                        match receiver.recv().await {
+                            Some(chunk) => body.extend(chunk.unwrap()),
+                            None => return body,
+                        }
+                    }
+                });
+                let outcome = pump_http_response_producer(producer, sender, Duration::from_secs(2));
+                assert_eq!(outcome, Ok(()));
+                let body = block_on_current(reader).unwrap().unwrap();
+                let body = String::from_utf8(body).unwrap();
+                assert!(body.starts_with("first: keep-alive\n\n"), "{body:?}");
+                1
+            });
+            assert_eq!(await_task(server), 1);
+            0
+        });
+    });
+}
+
+#[test]
+fn a_multiplexed_peer_that_sends_no_request_is_disconnected() {
+    let (served, closed) = serve(2, Duration::from_secs(1), 2, |mut stream| {
+        open_connection(&mut stream, &[]);
+        read_frames(&mut stream, BOUND).1
+    });
+    assert!(closed);
+    assert_eq!(served.outcome, Err(HttpRuntimeError::Timeout));
+    assert_eq!(served.handled, 0);
+    assert!(
+        served.elapsed < Duration::from_secs(10),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_multiplexed_peer_that_goes_silent_between_requests_is_disconnected() {
+    let (served, closed) = serve(3, BOUND, 2, |mut stream| {
+        open_connection(&mut stream, &[]);
+        let request = frame(HEADERS, END_STREAM | END_HEADERS, 1, &request_block(false));
+        stream.write_all(&request).unwrap();
+        read_frames(&mut stream, BOUND).1
+    });
+    assert!(closed);
+    assert_eq!(served.handled, 1);
+    assert!(
+        served.elapsed < Duration::from_secs(12),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_slow_multiplexed_peer_is_served_every_request() {
+    let (served, answered) = serve(2, Duration::from_secs(4), 2, |mut stream| {
+        open_connection(&mut stream, &[]);
+        let mut answered = 0;
+        for id in [1, 3] {
+            // Slow, and within the bounds: one byte group at a time.
+            std::thread::sleep(Duration::from_secs(1));
+            let request = frame(HEADERS, END_STREAM | END_HEADERS, id, &request_block(false));
+            for part in request.chunks(7) {
+                stream.write_all(part).unwrap();
+                std::thread::sleep(Duration::from_millis(200));
+            }
+            let (frames, _) = read_frames(&mut stream, Duration::from_millis(500));
+            answered += frames
+                .iter()
+                .filter(|(kind, stream, _)| *kind == DATA && *stream == id)
+                .count()
+                .min(1);
+        }
+        answered
+    });
+    assert_eq!(served.outcome, Ok(()));
+    assert_eq!((served.handled, answered), (2, 2));
 }

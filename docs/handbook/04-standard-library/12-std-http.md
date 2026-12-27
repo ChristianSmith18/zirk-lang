@@ -1634,6 +1634,20 @@ up to one hour, after which a stuck handler still frees its place.
   session has no handler time limit, and `max_body_bytes`,
   `max_multipart_parts` and `handler_timeout_ms` do not apply to it.
 
+No wait that depends on the peer is left open, with or without
+`HTTPServerLimits`:
+
+- A WebSocket peer has 10 seconds to send its upgrade request and to complete
+  the upgrade. In a session, receiving and sending each give it 30 seconds.
+  After a refusal or the end of the session, the connection is closed within 5
+  seconds.
+- An HTTP/2 connection that serves several requests has 10 seconds to send the
+  headers of the first one. It is then closed after 30 seconds in which no
+  handler runs and no bytes move.
+- A streaming body is given up, and its producer's task cancelled, when the
+  peer takes no queued chunk for 60 seconds, keep-alive comments included,
+  whether or not the producer has more to send.
+
 ## Errors and cancellation
 
 The current bundled API returns the closed `HTTPError` enum for URL,
