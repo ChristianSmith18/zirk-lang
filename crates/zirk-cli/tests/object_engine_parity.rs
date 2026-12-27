@@ -2241,3 +2241,12 @@ fn collections_eager_operations_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_eager_operations.out"),
     );
 }
+
+#[test]
+fn collections_sort_with_match_native_and_interpreter() {
+    assert_parity(
+        "collections_sort_with",
+        include_str!("corpus/valid/collections_sort_with.zrk"),
+        include_str!("corpus/valid/collections_sort_with.out"),
+    );
+}

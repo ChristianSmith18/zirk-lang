@@ -37720,7 +37720,10 @@ impl<'a> FunctionLowering<'a> {
         match expr {
             // Ahead of the void-call-by-name arm, which would call the
             // placeholder body.
-            ast::Expr::Call(e) if self.checked.pipeline_intrinsics.contains(&e.span) => {
+            ast::Expr::Call(e)
+                if self.checked.pipeline_intrinsics.contains(&e.span)
+                    || self.checked.pipeline_calls.contains_key(&e.span) =>
+            {
                 let _ = self.lower_expr(expr);
             }
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
