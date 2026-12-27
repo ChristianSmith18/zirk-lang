@@ -17586,3 +17586,31 @@ fn collection_count_follows_allocated_memory_with_a_large_live_set() {
         "expected a number of collections proportional to allocated memory, got {collections}"
     );
 }
+
+#[test]
+fn map_operations_in_a_long_loop_use_bounded_stack_in_the_root_and_in_a_task() {
+    let source = r#"import { stdout } from std.io;
+fn churn(): Int32 {
+    mut values: Map<Int32, Int32> = Map();
+    mut total = 0;
+    mut i = 0;
+    while i < 1000000 {
+        values.set(i % 64, i);
+        total = total + (values.get(i % 64) ?? 0) - i + 1;
+        i = i + 1;
+    }
+    return total;
+}
+fn main(): Void {
+    stdout.println(churn());
+    concurrent {
+        inmut in_task: Int32 = churn();
+    }
+    stdout.println(in_task);
+}
+"#;
+    let output = zirk_with_env(source, "map_loop_bounded_stack", &[]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "1000000\n1000000\n");
+}
