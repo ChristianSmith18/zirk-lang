@@ -1016,7 +1016,8 @@ fn check_generated_component_templates(
     let package_root = root.to_string_lossy().into_owned();
     let generated_written_path = generated_file_name.clone();
     generated_file.set_identity(zirk_diagnostics::SourceIdentity {
-        package: project.manifest.name.clone(),
+        // Generated components are application code.
+        package: "local".into(),
         canonical_module_path: module_path,
         written_path: generated_written_path,
         package_root,

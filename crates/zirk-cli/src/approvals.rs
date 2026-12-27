@@ -1,13 +1,17 @@
 //! Explicit, project-bound local permission approvals.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+#[cfg(test)]
+use zirk_runtime_core::permission_grant::ResourceScopes;
 use zirk_runtime_core::permission_grant::{
-    FilesystemScopeExtent, PermissionHistoryAction, PermissionScopes, SignedPermissionGrant,
-    SignedPermissionHistoryEvent, VerifiedPermissionHistoryEvent,
+    APPLICATION_REQUESTER, FilesystemScopeExtent, GrantVerificationError, PermissionHistoryAction,
+    PermissionScopes, SignedPermissionGrant, SignedPermissionHistoryEvent,
+    VerifiedPermissionHistoryEvent,
 };
 
 use crate::project::{self, ProjectError, ProjectKind, ProjectManifest};
@@ -310,7 +314,7 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
             if scope_entries(&scopes).is_empty() {
                 println!("  (none)");
             }
-            print_scopes(&scopes);
+            print_scopes(&context.project_name, &scopes);
         }
     }
     println!("`requires` declares possible operations; saved consent contains exact resources.");
@@ -341,8 +345,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
     for capability in &context.effective_requires {
         let resources = scope_entries(&scopes)
             .into_iter()
-            .filter(|(name, _)| name == capability.as_str())
-            .map(|(_, resource)| resource)
+            .filter(|entry| entry.capability == capability.as_str())
             .collect::<Vec<_>>();
         let requesters = requesters_for(&context, *capability);
         println!("  {}", capability.as_str());
@@ -358,8 +361,12 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
                 "    Consent: no exact resource saved; first use will ask interactively or deny without a TTY"
             );
         } else {
-            for resource in resources {
-                println!("    Saved resource: {resource}");
+            for entry in resources {
+                println!(
+                    "    Saved resource: {} (requester: {})",
+                    entry.resource,
+                    requester_label(&context.project_name, &entry.requester)
+                );
             }
         }
     }
@@ -368,9 +375,14 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
         .iter()
         .map(|capability| capability.as_str())
         .collect::<BTreeSet<_>>();
-    for (capability, resource) in scope_entries(&scopes) {
-        if !declared.contains(capability.as_str()) {
-            println!("  Saved but undeclared: {capability} {resource}");
+    for entry in scope_entries(&scopes) {
+        if !declared.contains(entry.capability.as_str()) {
+            println!(
+                "  Saved but undeclared: {} {} (requester: {})",
+                entry.capability,
+                entry.resource,
+                requester_label(&context.project_name, &entry.requester)
+            );
         }
     }
     Ok(())
@@ -466,30 +478,50 @@ fn requesters_for(
     requesters
 }
 
-fn scope_entries(scopes: &PermissionScopes) -> Vec<(String, String)> {
+struct ScopeEntry {
+    requester: String,
+    capability: String,
+    resource: String,
+}
+
+fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
     let mut entries = Vec::new();
-    {
-        let mut add = |capability: &str, values: &BTreeSet<String>| {
-            entries.extend(
-                values
-                    .iter()
-                    .cloned()
-                    .map(|resource| (capability.to_owned(), resource)),
-            );
+    for (requester, scopes) in &scopes.requesters {
+        let mut add = |capability: &str, resource: String| {
+            entries.push(ScopeEntry {
+                requester: requester.clone(),
+                capability: capability.to_owned(),
+                resource,
+            });
         };
-        add("filesystem.read", &scopes.filesystem_read);
-        add("filesystem.write", &scopes.filesystem_write);
-        add("filesystem.metadata", &scopes.filesystem_metadata);
-        add("environment.read", &scopes.environment_read);
-        add("secrets.read", &scopes.environment_secrets);
-        add("network.connect", &scopes.network_connect);
-        add("network.listen", &scopes.network_listen);
-        add("network.udp.send", &scopes.network_udp_destinations);
-        add("network.udp.listen", &scopes.network_udp_listen);
-        add("network.local.connect", &scopes.network_local_connect);
-        add("network.local.listen", &scopes.network_local_listen);
-        add("process.execute", &scopes.process_execute);
-        add("process.shell", &scopes.process_shell);
+        for (capability, values) in [
+            ("filesystem.read", &scopes.filesystem_read),
+            ("filesystem.write", &scopes.filesystem_write),
+            ("filesystem.metadata", &scopes.filesystem_metadata),
+            ("environment.read", &scopes.environment_read),
+            ("secrets.read", &scopes.environment_secrets),
+            ("network.connect", &scopes.network_connect),
+            ("network.listen", &scopes.network_listen),
+            ("network.udp.send", &scopes.network_udp_destinations),
+            ("network.udp.listen", &scopes.network_udp_listen),
+            ("network.local.connect", &scopes.network_local_connect),
+            ("network.local.listen", &scopes.network_local_listen),
+            ("process.execute", &scopes.process_execute),
+            ("process.shell", &scopes.process_shell),
+        ] {
+            for resource in values {
+                add(capability, resource.clone());
+            }
+        }
+        for group in &scopes.network_udp_multicast_groups {
+            add("network.udp.send", format!("udp-multicast://{group}"));
+        }
+        if scopes.environment_list_names {
+            add("environment.list_names", "all environment names".into());
+        }
+        if scopes.network_inspect_interfaces {
+            add("network.inspect_interfaces", "network interfaces".into());
+        }
     }
     entries.extend(scopes.filesystem_operations.iter().map(|scope| {
         let extent = match scope.extent {
@@ -497,34 +529,28 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<(String, String)> {
             FilesystemScopeExtent::Directory => "directory object only",
             FilesystemScopeExtent::Descendants => "directory and descendants",
         };
-        (
-            scope.capability.clone(),
-            format!(
-                "{} [operation={}, extent={extent}, requester={}]",
-                scope.resource, scope.operation, scope.requester
+        ScopeEntry {
+            requester: scope.requester.clone(),
+            capability: scope.capability.clone(),
+            resource: format!(
+                "{} [operation={}, extent={extent}]",
+                scope.resource, scope.operation
             ),
-        )
+        }
     }));
-    entries.extend(scopes.network_udp_multicast_groups.iter().map(|group| {
-        (
-            "network.udp.send".to_owned(),
-            format!("udp-multicast://{group}"),
-        )
-    }));
-    if scopes.environment_list_names {
-        entries.push((
-            "environment.list_names".into(),
-            "all environment names".into(),
-        ));
-    }
-    if scopes.network_inspect_interfaces {
-        entries.push((
-            "network.inspect_interfaces".into(),
-            "network interfaces".into(),
-        ));
-    }
-    entries.sort();
+    entries.sort_by(|a, b| {
+        (&a.capability, &a.resource, &a.requester).cmp(&(&b.capability, &b.resource, &b.requester))
+    });
     entries
+}
+
+/// The name shown for a saved requester identity.
+fn requester_label<'a>(project_name: &str, requester: &'a str) -> Cow<'a, str> {
+    if requester == APPLICATION_REQUESTER {
+        format!("{project_name} (application)").into()
+    } else {
+        requester.into()
+    }
 }
 
 fn read_history(
@@ -862,11 +888,10 @@ fn project_id(root: &Path, name: &str) -> String {
 
 #[cfg(test)]
 fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
-    PermissionScopes {
+    let application = ResourceScopes {
         filesystem_read: Default::default(),
         filesystem_write: Default::default(),
         filesystem_metadata: Default::default(),
-        filesystem_operations: Default::default(),
         environment_read: manifest.environment_permissions.read_names.clone(),
         environment_secrets: manifest.environment_permissions.secret_names.clone(),
         environment_list_names: manifest.environment_permissions.list_names,
@@ -884,6 +909,10 @@ fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
         network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
         process_execute: Default::default(),
         process_shell: Default::default(),
+    };
+    PermissionScopes {
+        requesters: [(APPLICATION_REQUESTER.to_owned(), application)].into(),
+        ..PermissionScopes::default()
     }
 }
 
@@ -908,7 +937,6 @@ pub fn revoke(start: &Path) -> Result<(), ApprovalError> {
 pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let consent = load_consent_state(&context, security_directory)?;
-    let previous_history = read_history(&context, security_directory).unwrap_or_default();
     let grant_path = grant_path(
         &security_directory.join("permissions.key"),
         &context.project_id,
@@ -920,30 +948,21 @@ pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), Approval
                 ConsentState::Missing | ConsentState::Stale => Vec::new(),
             };
             if revoked.is_empty() {
-                revoked.push((
-                    "permissions.revoke".into(),
-                    "stale or unverified project approval record".into(),
-                ));
+                revoked.push(ScopeEntry {
+                    requester: "project-level approval record".into(),
+                    capability: "permissions.revoke".into(),
+                    resource: "stale or unverified project approval record".into(),
+                });
             }
             let actor = current_user();
-            for (capability, resource) in revoked {
-                let requester = previous_history
-                    .iter()
-                    .rev()
-                    .find(|event| {
-                        event.action() == PermissionHistoryAction::Approved
-                            && event.capability() == capability
-                            && event.resource() == resource
-                    })
-                    .map(VerifiedPermissionHistoryEvent::requester)
-                    .unwrap_or("project-level approval record");
+            for entry in revoked {
                 if let Err(error) = append_history_event(
                     security_directory,
                     &context,
                     PermissionHistoryAction::Revoked,
-                    &capability,
-                    &resource,
-                    requester,
+                    &entry.capability,
+                    &entry.resource,
+                    &requester_label(&context.project_name, &entry.requester),
                     &actor,
                 ) {
                     eprintln!("warning: approval was revoked but history was not updated: {error}");
@@ -1003,9 +1022,17 @@ pub fn verified_token_in(
             )));
         }
     };
-    let signed = SignedPermissionGrant::decode(&encoded).map_err(|error| {
-        ApprovalError(format!("saved permission approval is invalid: {error:?}"))
-    })?;
+    let signed = match SignedPermissionGrant::decode(&encoded) {
+        Ok(signed) => signed,
+        // A record that names no requester grants nothing; the protected
+        // operation asks again and replaces it.
+        Err(GrantVerificationError::UnsupportedVersion) => return Ok(None),
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "saved permission approval is invalid: {error:?}"
+            )));
+        }
+    };
     let verified = signed.verify(&key).map_err(|error| {
         ApprovalError(format!(
             "saved permission approval failed verification: {error:?}"
@@ -1045,68 +1072,14 @@ fn project_root_for_execution_path(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub fn print_scopes(scopes: &PermissionScopes) {
-    for path in &scopes.filesystem_read {
-        println!("  filesystem.read: {path}");
-    }
-    for path in &scopes.filesystem_write {
-        println!("  filesystem.write: {path}");
-    }
-    for path in &scopes.filesystem_metadata {
-        println!("  filesystem.metadata: {path}");
-    }
-    for scope in &scopes.filesystem_operations {
-        let extent = match scope.extent {
-            FilesystemScopeExtent::Exact => "exact object",
-            FilesystemScopeExtent::Directory => "directory object only",
-            FilesystemScopeExtent::Descendants => "directory and descendants",
-        };
+pub fn print_scopes(project_name: &str, scopes: &PermissionScopes) {
+    for entry in scope_entries(scopes) {
         println!(
-            "  {}: {} (operation: {}; extent: {}; requester: {})",
-            scope.capability, scope.resource, scope.operation, extent, scope.requester
+            "  {}: {} (requester: {})",
+            entry.capability,
+            entry.resource,
+            requester_label(project_name, &entry.requester)
         );
-    }
-    for name in &scopes.environment_read {
-        println!("  environment.read: {name}");
-    }
-    for name in &scopes.environment_secrets {
-        println!("  environment.secrets: {name}");
-    }
-    if scopes.environment_list_names {
-        println!("  environment.list_names: all visible names");
-    }
-    for origin in &scopes.network_connect {
-        println!("  network.connect: {origin}");
-    }
-    for address in &scopes.network_listen {
-        println!("  network.listen: {address}");
-    }
-    for destination in &scopes.network_udp_destinations {
-        println!("  network.udp_send: {destination}");
-    }
-    for address in &scopes.network_udp_listen {
-        println!("  network.udp_listen: {address}");
-    }
-    for destination in &scopes.network_udp_broadcast_destinations {
-        println!("  network.udp_broadcast: {destination}");
-    }
-    for group in &scopes.network_udp_multicast_groups {
-        println!("  network.udp_multicast: {group}");
-    }
-    for endpoint in &scopes.network_local_connect {
-        println!("  network.local_connect: {endpoint}");
-    }
-    for endpoint in &scopes.network_local_listen {
-        println!("  network.local_listen: {endpoint}");
-    }
-    if scopes.network_inspect_interfaces {
-        println!("  network.inspect_interfaces: enabled");
-    }
-    for executable in &scopes.process_execute {
-        println!("  process.execute: {executable}");
-    }
-    for command in &scopes.process_shell {
-        println!("  process.shell: {command}");
     }
 }
 
@@ -1207,10 +1180,10 @@ mod tests {
 
         let entries = scope_entries(&scopes);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, "filesystem.read");
-        assert!(entries[0].1.contains("directory.walk"));
-        assert!(entries[0].1.contains("directory and descendants"));
-        assert!(entries[0].1.contains("example.parser"));
+        assert_eq!(entries[0].capability, "filesystem.read");
+        assert!(entries[0].resource.contains("directory.walk"));
+        assert!(entries[0].resource.contains("directory and descendants"));
+        assert_eq!(entries[0].requester, "example.parser");
     }
 
     fn write_test_key(path: &Path, key: &[u8]) {
@@ -1248,7 +1221,7 @@ mod tests {
             "project \"app\"\nkind application\npermissions {\nenvironment {\nread: { names: [\"APP_MODE\"]; during: runtime; }\nsecrets: { names: [\"DB_PASSWORD\"]; during: runtime; }\nlist_names: { during: runtime; }\n}\nnetwork {\nconnect: { origins: [\"https://api.example:443\"]; during: runtime; }\nlisten: { addresses: [\"127.0.0.1:8080\"]; during: runtime; }\n}\n}\n",
         )
         .unwrap();
-        let scopes = scopes(&manifest);
+        let scopes = scopes(&manifest).of(APPLICATION_REQUESTER);
         assert_eq!(scopes.environment_read, ["APP_MODE".to_owned()].into());
         assert_eq!(
             scopes.environment_secrets,
@@ -1462,10 +1435,9 @@ mod tests {
         let key = [42; 32];
         write_test_key(&security.join("permissions.key"), &key);
         let context = context(&project).unwrap();
-        let scopes = PermissionScopes {
-            network_connect: ["https://api.example:443".to_owned()].into(),
-            ..PermissionScopes::default()
-        };
+        let mut scopes = PermissionScopes::default();
+        scopes.of_mut(APPLICATION_REQUESTER).network_connect =
+            ["https://api.example:443".to_owned()].into();
         let signed = SignedPermissionGrant::sign(
             context.project_id.clone(),
             context.manifest_digest.clone(),
@@ -1482,10 +1454,17 @@ mod tests {
         assert!(matches!(
             load_consent_state(&context, &security).unwrap(),
             ConsentState::Current(scopes)
-                if scopes.network_connect.contains("https://api.example:443")
+                if scopes
+                    .of(APPLICATION_REQUESTER)
+                    .network_connect
+                    .contains("https://api.example:443")
         ));
         let entries = scope_entries(&scopes);
-        assert!(entries.contains(&("network.connect".into(), "https://api.example:443".into())));
+        assert!(entries.iter().any(|entry| {
+            entry.requester == APPLICATION_REQUESTER
+                && entry.capability == "network.connect"
+                && entry.resource == "https://api.example:443"
+        }));
 
         revoke_in(&project, &security).unwrap();
         assert!(matches!(
@@ -1497,6 +1476,38 @@ mod tests {
         assert_eq!(events[0].action(), PermissionHistoryAction::Revoked);
         assert_eq!(events[0].capability(), "network.connect");
         assert_eq!(events[0].resource(), "https://api.example:443");
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_record_without_requesters_grants_nothing_and_does_not_block_the_launch() {
+        let base = std::env::temp_dir().join(format!(
+            "zirk-permission-unkeyed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = permission_project(&base);
+        let security = base.join("security");
+        std::fs::create_dir_all(security.join("approvals")).unwrap();
+        let key_path = security.join("permissions.key");
+        write_test_key(&key_path, &[42; 32]);
+        let context = context(&project).unwrap();
+        // The record shape written before approvals named their requester.
+        let record = format!(
+            r#"{{"schema_version":4,"project_id":"{}","manifest_digest":"{}","scopes":{{"environment_read":[],"environment_secrets":[],"environment_list_names":false,"network_connect":["https://api.example:443"],"network_listen":[]}},"mac":"00"}}"#,
+            context.project_id, context.manifest_digest,
+        );
+        std::fs::write(grant_path(&key_path, &context.project_id), record).unwrap();
+
+        assert_eq!(verified_token_in(&project, &security).unwrap(), None);
+        assert!(matches!(
+            load_consent_state(&context, &security).unwrap(),
+            ConsentState::Stale
+        ));
 
         std::fs::remove_dir_all(base).unwrap();
     }

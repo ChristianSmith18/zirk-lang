@@ -498,7 +498,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
 
     let mut module = Module {
         objects,
-        capability_requesters: checked.protected_api_requesters.clone(),
+        source_packages: checked.source_packages.clone(),
         contracts: checked
             .contracts
             .iter()

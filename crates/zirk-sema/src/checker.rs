@@ -21,15 +21,37 @@ use crate::types::{
     Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use unicode_segmentation::UnicodeSegmentation;
 use zirk_ast::*;
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceMap, Span};
+use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+/// The permission requester of each source file (see
+/// [`CheckedProgram::source_packages`]).
+fn source_packages(sources: &SourceMap) -> BTreeMap<FileId, String> {
+    let packages: BTreeMap<FileId, String> = sources
+        .files()
+        .filter_map(|(id, file)| {
+            let package = file
+                .identity()
+                .map_or(APPLICATION_REQUESTER, |identity| &identity.package);
+            (!package.starts_with("std.")).then(|| (id, package.to_owned()))
+        })
+        .collect();
+    if packages
+        .values()
+        .all(|package| package == APPLICATION_REQUESTER)
+    {
+        return BTreeMap::new();
+    }
+    packages
+}
 
 fn json_codec_type_source(reference: &TypeRef) -> Option<String> {
     if reference.expression.is_some()
@@ -1135,10 +1157,10 @@ pub struct CheckedProgram {
     /// standard API call. This uses source spans and canonical API bindings,
     /// never short-name matching.
     pub protected_api_effects: HashMap<Span, String>,
-    /// Package that owns each user call site which reaches a protected API.
-    /// Standard-library implementation frames are omitted so the nearest
-    /// application or dependency call site remains the runtime requester.
-    pub protected_api_requesters: HashMap<Span, String>,
+    /// The permission requester of each source file: the application or a
+    /// package name. Standard-library files are absent. Empty when no file
+    /// belongs to a package.
+    pub source_packages: BTreeMap<FileId, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -2494,7 +2516,6 @@ struct Checker<'a> {
     current_function: Option<Span>,
     direct_function_calls: HashMap<Span, HashSet<Span>>,
     capability_function_calls: HashMap<Span, HashSet<Span>>,
-    direct_function_call_sites: HashMap<Span, Span>,
     /// Method metadata keeps the identifier span for diagnostics and editor
     /// references, while callable summaries are keyed by the full body span.
     /// Calls must bridge those two identities before entering either graph.
@@ -2574,7 +2595,6 @@ struct Checker<'a> {
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
     protected_api_effects: HashMap<Span, String>,
-    protected_api_requesters: HashMap<Span, String>,
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
@@ -3686,7 +3706,6 @@ impl<'a> Checker<'a> {
             current_function: None,
             direct_function_calls: HashMap::new(),
             capability_function_calls: HashMap::new(),
-            direct_function_call_sites: HashMap::new(),
             callable_span_by_declaration: HashMap::new(),
             local_suspend_seeds: HashMap::new(),
             callable_spans: HashSet::new(),
@@ -3739,7 +3758,6 @@ impl<'a> Checker<'a> {
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
             protected_api_effects: HashMap::new(),
-            protected_api_requesters: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             generic_call_owners: HashMap::new(),
@@ -4178,18 +4196,6 @@ impl<'a> Checker<'a> {
         if !capabilities.is_empty() {
             self.protected_api_effects
                 .insert(span, capabilities.join(","));
-            let requester = self.sources.file(span.file).identity().map(|identity| {
-                if identity.package.starts_with("std.") {
-                    None
-                } else {
-                    Some(identity.package.clone())
-                }
-            });
-            if let Some(Some(requester)) = requester {
-                self.protected_api_requesters.insert(span, requester);
-            } else if self.sources.file(span.file).identity().is_none() {
-                self.protected_api_requesters.insert(span, "local".into());
-            }
             if let Some(function) = self.current_function {
                 self.protected_effect_seeds
                     .entry(function)
@@ -4383,7 +4389,6 @@ impl<'a> Checker<'a> {
             .get(&target)
             .copied()
             .unwrap_or(target);
-        self.direct_function_call_sites.insert(call_span, target);
         if self.parallel_depth > 0 {
             self.parallel_calls.push((call_span, Some(target)));
         }
@@ -4731,25 +4736,6 @@ impl<'a> Checker<'a> {
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
-        for (call_span, target) in &self.direct_function_call_sites {
-            if callable_capability_effects
-                .get(target)
-                .is_none_or(|effects| effects.is_empty())
-            {
-                continue;
-            }
-            let Some(identity) = self.sources.file(call_span.file).identity() else {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| "local".into());
-                continue;
-            };
-            if !identity.package.starts_with("std.") {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| identity.package.clone());
-            }
-        }
         self.validate_parallel_call_effects(&suspend_summaries);
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries);
@@ -4887,7 +4873,7 @@ impl<'a> Checker<'a> {
             standard_network_calls: self.standard_network_calls,
             standard_http_calls: self.standard_http_calls,
             protected_api_effects: self.protected_api_effects,
-            protected_api_requesters: self.protected_api_requesters,
+            source_packages: source_packages(self.sources),
             callable_capability_effects,
             standard_json_calls: self.standard_json_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,

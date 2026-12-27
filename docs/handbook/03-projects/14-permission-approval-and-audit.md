@@ -34,6 +34,13 @@ and permits the current operation. `n` stores no consent and denies that
 operation. A non-interactive run denies the operation immediately and does not
 hang or infer approval.
 
+Consent belongs to the requester named in the prompt. Approving an environment
+variable for your application does not let a dependency read it, and approving
+it for one dependency does not authorize another one or your application.
+Closures and callbacks act for the package that wrote them, wherever they are
+called. Approval records created before requesters were stored grant nothing,
+so Zirk asks once more.
+
 The approval record is user-owned, private to the operating-system user, and
 authenticated with a local signing key. Scope changes and requester graph
 changes invalidate the affected approval. The signed history is append-only

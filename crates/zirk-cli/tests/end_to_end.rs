@@ -137,9 +137,7 @@ fn seed_exact_test_consent(project: &Path, home: &Path) {
 fn test_permission_scopes(
     manifest: &zirk_cli::project::ProjectManifest,
 ) -> zirk_runtime_core::permission_grant::PermissionScopes {
-    use zirk_runtime_core::permission_grant::PermissionScopes;
-
-    PermissionScopes {
+    application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
         environment_read: manifest.environment_permissions.read_names.clone(),
         environment_secrets: manifest.environment_permissions.secret_names.clone(),
         environment_list_names: manifest.environment_permissions.list_names,
@@ -155,8 +153,8 @@ fn test_permission_scopes(
         network_local_connect: manifest.network_permissions.local_connect_endpoints.clone(),
         network_local_listen: manifest.network_permissions.local_listen_endpoints.clone(),
         network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
-        ..PermissionScopes::default()
-    }
+        ..Default::default()
+    })
 }
 
 fn seed_exact_test_consent_with_scopes(
@@ -7968,7 +7966,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
     )
     .unwrap();
     let mut scopes = test_permission_scopes(&manifest);
-    scopes.network_listen = [address.to_string()].into();
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
     let mut child = TestCommand::new(compiler())
@@ -8087,7 +8085,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     )
     .unwrap();
     let mut scopes = test_permission_scopes(&manifest);
-    scopes.network_listen = [address.to_string()].into();
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
     let mut child = TestCommand::new(compiler())
@@ -10143,10 +10141,10 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             network_listen: [format!("127.0.0.1:{}", address.port())].into(),
             ..Default::default()
-        },
+        }),
     );
 
     let address_for_client = address;
@@ -13006,7 +13004,6 @@ fn public_json_stream_reader_and_writer_obey_chunk_and_document_limits() {
 #[test]
 fn public_json_stream_writer_applies_async_file_backpressure() {
     use std::fs;
-    use zirk_runtime_core::permission_grant::PermissionScopes;
 
     let project = workspace("public_json_stream_writer_async");
     let home = workspace("public_json_stream_writer_async_home");
@@ -13021,15 +13018,15 @@ fn public_json_stream_writer_applies_async_file_backpressure() {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_write: [output_path
                 .canonicalize()
                 .unwrap()
                 .to_string_lossy()
                 .into_owned()]
             .into(),
-            ..PermissionScopes::default()
-        },
+            ..Default::default()
+        }),
     );
     write_entry(
         project.join("src/main.zrk"),
@@ -14931,8 +14928,6 @@ fn bundled_std_net_local_listener_denies_missing_authority_before_path_creation(
 
 #[test]
 fn bundled_std_fs_runs_bounded_reads_writes_lines_chunks_append_and_metadata() {
-    use zirk_runtime_core::permission_grant::PermissionScopes;
-
     let project = workspace("std_fs_core_roundtrip");
     let home = workspace("std_fs_core_roundtrip_home");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -15076,7 +15071,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             // `Path.absolute()` authorizes the lexical absolute spelling;
             // file reads authorize the resolved canonical spelling. On
             // Windows these can differ because canonical paths use the
@@ -15088,8 +15083,8 @@ fn main(): Void {
             ]
             .into(),
             filesystem_write: [output_scope].into(),
-            ..PermissionScopes::default()
-        },
+            ..Default::default()
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -16255,7 +16250,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_write: [file.to_string_lossy().into_owned()].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16264,7 +16258,10 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Directory,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_write: [file.to_string_lossy().into_owned()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16463,8 +16460,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [input_scope.clone(), output_scope.clone()].into(),
-            filesystem_write: [output_scope.clone()].into(),
             filesystem_operations: [
                 FilesystemOperationScope {
                     capability: "filesystem.read".into(),
@@ -16489,7 +16484,11 @@ fn main(): Void {
                 },
             ]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [input_scope.clone(), output_scope.clone()].into(),
+                filesystem_write: [output_scope.clone()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16596,17 +16595,19 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [lock_resource.clone()].into(),
-            filesystem_write: [lock_resource.clone(), progress_resource.clone()].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.write".into(),
                 operation: "file.lock.exclusive".into(),
                 requester: "local".into(),
-                resource: lock_resource,
+                resource: lock_resource.clone(),
                 extent: FilesystemScopeExtent::Exact,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [lock_resource.clone()].into(),
+                filesystem_write: [lock_resource.clone(), progress_resource.clone()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16744,8 +16745,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [root.join("missing.txt").to_string_lossy().into_owned()].into(),
-            filesystem_write: [event_scope].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16754,7 +16753,11 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Directory,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [root.join("missing.txt").to_string_lossy().into_owned()].into(),
+                filesystem_write: [event_scope].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16877,11 +16880,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_write: [
-                inside_file.to_string_lossy().into_owned(),
-                external_file.to_string_lossy().into_owned(),
-            ]
-            .into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16890,7 +16888,14 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Descendants,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_write: [
+                    inside_file.to_string_lossy().into_owned(),
+                    external_file.to_string_lossy().into_owned(),
+                ]
+                .into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17002,9 +17007,11 @@ fn main(): Void {
                 },
             ]
             .into(),
-            filesystem_read: [resource.clone()].into(),
-            filesystem_write: [resource].into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [resource.clone()].into(),
+                filesystem_write: [resource].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17294,7 +17301,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_read: [approved_input
                 .canonicalize()
                 .unwrap()
@@ -17302,7 +17309,7 @@ fn main(): Void {
                 .into_owned()]
             .into(),
             ..Default::default()
-        },
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -17388,7 +17395,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_metadata: [
                 input.canonicalize().unwrap().to_string_lossy().into_owned(),
                 project
@@ -17400,7 +17407,7 @@ fn main(): Void {
             ]
             .into(),
             ..Default::default()
-        },
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -17492,8 +17499,10 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Exact,
             }]
             .into(),
-            filesystem_metadata: [resource].into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_metadata: [resource].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17514,4 +17523,188 @@ fn main(): Void {
         "true\nreadonly-set\ntrue\nreadonly-cleared\n"
     );
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
+}
+
+/// Consent given to the application's own code.
+fn application_scopes(
+    resources: zirk_runtime_core::permission_grant::ResourceScopes,
+) -> zirk_runtime_core::permission_grant::PermissionScopes {
+    zirk_runtime_core::permission_grant::PermissionScopes {
+        requesters: [("local".to_owned(), resources)].into(),
+        ..Default::default()
+    }
+}
+
+/// Writes a project with two local dependencies, locks it, and returns the
+/// project and an isolated home.
+fn two_package_project(name: &str, app: &str, alpha: &str, beta: &str) -> (PathBuf, PathBuf) {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project { name: \"requester.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { environment.read; }\ndependencies { acme.alpha: { from: \"path:vendor/alpha\"; version: \"^1.0\"; } acme.beta: { from: \"path:vendor/beta\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), app).unwrap();
+    for (package, source) in [("alpha", alpha), ("beta", beta)] {
+        let root = project.join("vendor").join(package);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join(".zkinit"),
+            format!(
+                "project {{ name: \"acme.{package}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\nrequires {{ environment.read; }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/package.zrk"),
+            format!("package acme.{package};\n{source}"),
+        )
+        .unwrap();
+    }
+    let install = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock local dependencies");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    (project, home)
+}
+
+fn run_with_shared_value(project: &Path, home: &Path) -> String {
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .env("SHARED_VALUE", "value")
+        .output()
+        .expect("run the requester fixture");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn seed_shared_value_consent(project: &Path, home: &Path, requester: &str) {
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes
+        .of_mut(requester)
+        .environment_read
+        .insert("SHARED_VALUE".into());
+    seed_exact_test_consent_with_scopes(project, home, scopes);
+}
+
+/// Each package reads the same variable directly, from a closure it hands to
+/// the application, from a closure the application hands to it, through a
+/// generic, from a task, and from a default argument evaluated at the
+/// application's call site.
+fn requester_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let package = |prefix: &str| {
+        format!(
+            r#"import {{ Env }} from std.environment;
+import {{ stdout }} from std.io;
+fn {prefix}_report(who: String): Void {{
+    match Env.get("SHARED_VALUE") {{
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }}
+}}
+share fn {prefix}_default(
+    value: String = match Env.get("SHARED_VALUE") {{ Ok(_) => "allowed", Error(_) => "denied" }}
+): Void {{
+    stdout.println("{prefix} default " + value);
+}}
+share fn {prefix}_direct(): Void {{ {prefix}_report("{prefix} direct"); }}
+share fn {prefix}_closure(): Fn() => Void {{
+    return (): Void => {{ {prefix}_report("{prefix} closure"); }};
+}}
+share fn {prefix}_call(action: Fn() => Void): Void {{
+    action();
+    {prefix}_report("{prefix} after callback");
+}}
+share fn {prefix}_generic<T>(value: T): T {{ {prefix}_report("{prefix} generic"); return value; }}
+share fn {prefix}_task(): Void {{
+    concurrent {{
+        spawn {prefix}_report("{prefix} task");
+    }}
+}}
+"#
+        )
+    };
+    let app = r#"import { alpha_direct, alpha_closure, alpha_call, alpha_generic, alpha_task, alpha_default } from acme.alpha;
+import { beta_direct } from acme.beta;
+import { Env } from std.environment;
+import { stdout } from std.io;
+fn report(who: String): Void {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+}
+report("app");
+alpha_direct();
+report("app after package");
+mut closure = alpha_closure();
+closure();
+alpha_call((): Void => { report("app callback"); });
+mut echoed = alpha_generic(1);
+alpha_task();
+alpha_default();
+beta_direct();
+report("app at end");
+"#;
+    two_package_project(name, app, &package("alpha"), &package("beta"))
+}
+
+#[test]
+fn application_consent_does_not_authorize_a_dependency() {
+    let (project, home) = requester_fixture("requester_application_consent");
+    seed_shared_value_consent(&project, &home, "local");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "app allowed\n\
+         alpha direct denied\n\
+         app after package allowed\n\
+         alpha closure denied\n\
+         app callback allowed\n\
+         alpha after callback denied\n\
+         alpha generic denied\n\
+         alpha task denied\n\
+         alpha default denied\n\
+         beta direct denied\n\
+         app at end allowed\n"
+    );
+}
+
+#[test]
+fn dependency_consent_authorizes_neither_the_application_nor_another_dependency() {
+    let (project, home) = requester_fixture("requester_dependency_consent");
+    seed_shared_value_consent(&project, &home, "acme.alpha");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "app denied\n\
+         alpha direct allowed\n\
+         app after package denied\n\
+         alpha closure allowed\n\
+         app callback denied\n\
+         alpha after callback allowed\n\
+         alpha generic allowed\n\
+         alpha task allowed\n\
+         alpha default allowed\n\
+         beta direct denied\n\
+         app at end denied\n"
+    );
 }

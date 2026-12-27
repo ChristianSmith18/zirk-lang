@@ -1837,6 +1837,14 @@ pub fn resolve_package_roots_with_dev(
             dependencies.extend(manifest.dev_dependencies.values());
         }
         for dependency in dependencies {
+            // These names identify the application and the standard library,
+            // whose authority a package must never take.
+            if dependency.name == "local" || dependency.name.starts_with("std.") {
+                return Err(ProjectError(format!(
+                    "`{}` is a reserved package name",
+                    dependency.name
+                )));
+            }
             let entry = lock.packages.get(&dependency.name).ok_or_else(|| {
                 ProjectError(format!(
                     "dependency `{}` is missing from `zirk.lock`",

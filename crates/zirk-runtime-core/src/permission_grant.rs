@@ -4,13 +4,18 @@
 //! bound scope after the user approves it; the runtime verifies that record
 //! before constructing any effective environment or network grant.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use hmac::{Hmac, Mac};
 use serde::{Deserialize, Serialize};
 use sha2::Sha256;
 
-const GRANT_SCHEMA_VERSION: u32 = 4;
+/// Version 5 keys every scope by requester. Version 4 records name no
+/// requester, so they grant nothing and the next protected operation asks again.
+const GRANT_SCHEMA_VERSION: u32 = 5;
+const UNKEYED_GRANT_SCHEMA_VERSION: u32 = 4;
+/// Requester identity of the application's own code.
+pub const APPLICATION_REQUESTER: &str = "local";
 const HISTORY_SCHEMA_VERSION: u32 = 1;
 const MAX_GRANT_BYTES: usize = 64 * 1024;
 const MAX_HISTORY_EVENT_BYTES: usize = 16 * 1024;
@@ -20,19 +25,38 @@ type HmacSha256 = Hmac<Sha256>;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionScopes {
+    /// Resource approvals of each requester: [`APPLICATION_REQUESTER`] or a
+    /// package name.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub requesters: BTreeMap<String, ResourceScopes>,
+    /// Operation-specific filesystem approvals added after the exact-path
+    /// core contract. Keeping them separate ensures exact file grants cannot
+    /// silently become directory, watcher, link, or lock authority.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub filesystem_operations: BTreeSet<FilesystemOperationScope>,
+}
+
+impl PermissionScopes {
+    /// Approvals of exactly `requester`; another requester's never apply.
+    pub fn of(&self, requester: &str) -> ResourceScopes {
+        self.requesters.get(requester).cloned().unwrap_or_default()
+    }
+
+    pub fn of_mut(&mut self, requester: &str) -> &mut ResourceScopes {
+        self.requesters.entry(requester.to_owned()).or_default()
+    }
+}
+
+/// Exact resources approved for one requester.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+pub struct ResourceScopes {
     #[serde(default)]
     pub filesystem_read: BTreeSet<String>,
     #[serde(default)]
     pub filesystem_write: BTreeSet<String>,
-    // Empty scopes are omitted so existing schema-v4 grants keep the same
-    // signed representation until metadata-only consent is actually saved.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub filesystem_metadata: BTreeSet<String>,
-    /// Operation-specific filesystem approvals added after the exact-path
-    /// core contract. Keeping them separate ensures legacy exact file grants
-    /// cannot silently become directory, watcher, link, or lock authority.
-    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
-    pub filesystem_operations: BTreeSet<FilesystemOperationScope>,
     pub environment_read: BTreeSet<String>,
     pub environment_secrets: BTreeSet<String>,
     pub environment_list_names: bool,
@@ -194,7 +218,18 @@ impl SignedPermissionGrant {
         if encoded.len() > MAX_GRANT_BYTES {
             return Err(GrantVerificationError::TooLarge);
         }
-        serde_json::from_str(encoded).map_err(|_| GrantVerificationError::Malformed)
+        serde_json::from_str(encoded).map_err(|_| {
+            #[derive(Deserialize)]
+            struct Version {
+                schema_version: u32,
+            }
+            match serde_json::from_str::<Version>(encoded) {
+                Ok(Version {
+                    schema_version: UNKEYED_GRANT_SCHEMA_VERSION,
+                }) => GrantVerificationError::UnsupportedVersion,
+                _ => GrantVerificationError::Malformed,
+            }
+        })
     }
 
     pub fn project_id(&self) -> &str {
@@ -407,17 +442,11 @@ fn hex_digit(value: u8) -> Option<u8> {
 mod tests {
     use super::*;
 
-    fn scopes() -> PermissionScopes {
-        PermissionScopes {
-            filesystem_read: BTreeSet::new(),
-            filesystem_write: BTreeSet::new(),
-            filesystem_metadata: BTreeSet::new(),
-            filesystem_operations: BTreeSet::new(),
+    fn resources() -> ResourceScopes {
+        ResourceScopes {
             environment_read: ["APP_MODE".into()].into(),
             environment_secrets: ["DB_PASSWORD".into()].into(),
-            environment_list_names: false,
             network_connect: ["https://api.example:443".into()].into(),
-            network_listen: BTreeSet::new(),
             network_udp_destinations: ["udp://192.0.2.9:53".into()].into(),
             network_udp_listen: ["127.0.0.1:5353".into()].into(),
             network_udp_broadcast_destinations: ["udp://255.255.255.255:9000".into()].into(),
@@ -425,8 +454,14 @@ mod tests {
             network_local_connect: ["unix:///tmp/zirk.sock".into()].into(),
             network_local_listen: ["npipe://./pipe/zirk".into()].into(),
             network_inspect_interfaces: true,
-            process_execute: BTreeSet::new(),
-            process_shell: BTreeSet::new(),
+            ..ResourceScopes::default()
+        }
+    }
+
+    fn scopes() -> PermissionScopes {
+        PermissionScopes {
+            requesters: [(APPLICATION_REQUESTER.to_owned(), resources())].into(),
+            ..PermissionScopes::default()
         }
     }
 
@@ -465,7 +500,8 @@ mod tests {
             SignedPermissionGrant::sign("a".repeat(64), "b".repeat(64), scopes(), b"test-key")
                 .unwrap();
         let mut value = serde_json::to_value(signed).unwrap();
-        value["scopes"]["environment_list_names"] = serde_json::Value::Bool(true);
+        value["scopes"]["requesters"]["local"]["environment_list_names"] =
+            serde_json::Value::Bool(true);
         let tampered = serde_json::to_string(&value).unwrap();
         assert_eq!(
             SignedPermissionGrant::decode(&tampered)
@@ -477,10 +513,9 @@ mod tests {
 
     #[test]
     fn metadata_only_scope_round_trips_as_signed_authority() {
-        let scopes = PermissionScopes {
-            filesystem_metadata: ["/tmp/metadata-only.txt".to_owned()].into(),
-            ..scopes()
-        };
+        let mut scopes = scopes();
+        scopes.of_mut(APPLICATION_REQUESTER).filesystem_metadata =
+            ["/tmp/metadata-only.txt".to_owned()].into();
         let signed = SignedPermissionGrant::sign(
             "a".repeat(64),
             "b".repeat(64),
@@ -497,7 +532,7 @@ mod tests {
         assert_eq!(verified.scopes(), &scopes);
 
         let mut value = serde_json::to_value(signed).unwrap();
-        value["scopes"]["filesystem_metadata"][0] =
+        value["scopes"]["requesters"]["local"]["filesystem_metadata"][0] =
             serde_json::Value::String("/tmp/other.txt".to_owned());
         let tampered = serde_json::to_string(&value).unwrap();
         assert_eq!(
@@ -544,6 +579,19 @@ mod tests {
         assert_eq!(
             SignedPermissionGrant::decode(r#"{"schema_version":1,"unknown":true}"#),
             Err(GrantVerificationError::Malformed)
+        );
+    }
+
+    #[test]
+    fn a_record_that_names_no_requester_is_an_unsupported_version() {
+        let old = format!(
+            r#"{{"schema_version":4,"project_id":"{}","manifest_digest":"{}","scopes":{{"environment_read":["APP_MODE"],"environment_secrets":[],"environment_list_names":false,"network_connect":[],"network_listen":[]}},"mac":"00"}}"#,
+            "a".repeat(64),
+            "b".repeat(64),
+        );
+        assert_eq!(
+            SignedPermissionGrant::decode(&old),
+            Err(GrantVerificationError::UnsupportedVersion)
         );
     }
 

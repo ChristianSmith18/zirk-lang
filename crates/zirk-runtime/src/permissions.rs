@@ -1,7 +1,7 @@
 //! Runtime verification of launcher-issued project permission grants.
 
-use std::cell::RefCell;
 use std::collections::BTreeSet;
+use std::ffi::{CStr, c_char};
 use std::io::{self, IsTerminal, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -12,8 +12,9 @@ use zirk_runtime_core::network_policy::{
     EffectiveNetworkGrant, NetworkOrigin, NetworkPolicyError, validate_local_endpoint,
 };
 use zirk_runtime_core::permission_grant::{
-    FilesystemOperationScope, FilesystemScopeExtent, PermissionHistoryAction, PermissionScopes,
-    SignedPermissionGrant, SignedPermissionHistoryEvent, VerifiedPermissionGrant,
+    APPLICATION_REQUESTER, FilesystemOperationScope, FilesystemScopeExtent,
+    PermissionHistoryAction, PermissionScopes, ResourceScopes, SignedPermissionGrant,
+    SignedPermissionHistoryEvent, VerifiedPermissionGrant,
 };
 
 const RUNTIME_GRANT_ENV: &str = "ZIRK_RUNTIME_PERMISSION_GRANT";
@@ -23,70 +24,36 @@ static PROMPT_LOCK: Mutex<()> = Mutex::new(());
 static WARNED_DENIALS: OnceLock<Mutex<BTreeSet<String>>> = OnceLock::new();
 static NEXT_TEMP_FILE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
-thread_local! {
-    /// Set immediately around a compiler-resolved protected operation. This
-    /// keeps provenance tied to the active call site even when several
-    /// packages request the same capability.
-    static ACTIVE_REQUESTER: RefCell<String> = const { RefCell::new(String::new()) };
-}
+pub(crate) use crate::context::requester::{
+    capture as capture_active_requester, with as with_active_requester,
+};
 
-/// Sets the package identity for the protected operation emitted next to this
-/// call. The generated code always supplies a valid UTF-8 identifier.
+/// Makes `requester` the active package and returns the previous one.
 ///
 /// # Safety
-/// When `length` is nonzero, `requester` must point to `length` readable bytes
-/// that remain valid for this call.
+/// `requester` is null or a NUL-terminated string that lives for the rest of
+/// the process.
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zirk_rt_permission_requester_set(requester: *const u8, length: u64) {
-    let Ok(length) = usize::try_from(length) else {
-        return;
-    };
-    if requester.is_null() && length != 0 {
-        return;
+pub unsafe extern "C" fn zirk_rt_permission_requester_swap(
+    requester: *const c_char,
+) -> *const c_char {
+    crate::context::requester::swap(requester)
+}
+
+pub(crate) fn active_requester() -> String {
+    let requester = capture_active_requester().as_ptr();
+    if requester.is_null() {
+        return APPLICATION_REQUESTER.into();
     }
-    let bytes = if length == 0 {
-        &[][..]
-    } else {
-        // SAFETY: generated code passes a pointer to the global string bytes
-        // for exactly `length` bytes, which outlives this synchronous call.
-        unsafe { std::slice::from_raw_parts(requester, length) }
-    };
-    let value = String::from_utf8_lossy(bytes).into_owned();
-    ACTIVE_REQUESTER.with(|current| *current.borrow_mut() = value);
-}
-
-/// Clears the call-site identity after the protected operation returns.
-#[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_permission_requester_clear() {
-    ACTIVE_REQUESTER.with(|current| current.borrow_mut().clear());
-}
-
-fn active_requester() -> String {
-    ACTIVE_REQUESTER.with(|current| current.borrow().clone())
-}
-
-pub(crate) fn capture_active_requester() -> String {
-    active_requester()
-}
-
-pub(crate) fn with_active_requester<R>(requester: String, operation: impl FnOnce() -> R) -> R {
-    struct RestoreRequester(String);
-
-    impl Drop for RestoreRequester {
-        fn drop(&mut self) {
-            ACTIVE_REQUESTER.with(|current| *current.borrow_mut() = self.0.clone());
-        }
-    }
-
-    let previous =
-        ACTIVE_REQUESTER.with(|current| std::mem::replace(&mut *current.borrow_mut(), requester));
-    let _restore = RestoreRequester(previous);
-    operation()
+    // SAFETY: non-null values are static NUL-terminated strings.
+    unsafe { CStr::from_ptr(requester) }
+        .to_string_lossy()
+        .into_owned()
 }
 
 #[cfg(test)]
-fn set_active_requester(value: &str) {
-    ACTIVE_REQUESTER.with(|current| *current.borrow_mut() = value.to_owned());
+pub(crate) fn set_active_requester(value: &'static CStr) {
+    crate::context::requester::swap(value.as_ptr());
 }
 
 /// Returns a project grant only when the signed token from the trusted
@@ -96,10 +63,11 @@ pub fn verified_grant() -> Option<&'static VerifiedPermissionGrant> {
     VERIFIED_GRANT.get_or_init(load_verified_grant).as_ref()
 }
 
-/// Builds the process network policy only from a grant verified from the
-/// launcher's signed project approval.
+/// Builds a network policy from the signed approvals of the active requester
+/// only. Transports keep it, so redirects, DNS answers and reconnects are
+/// checked against the same requester.
 pub fn current_network_grant() -> Result<Arc<EffectiveNetworkGrant>, NetworkPolicyError> {
-    network_grant_from_scopes(&current_scopes())
+    network_grant_from_scopes(&current_scopes().of(&active_requester()))
 }
 
 pub fn network_grant_for(
@@ -129,7 +97,7 @@ pub fn network_grant_for_http_request(
 }
 
 fn network_grant_from_scopes(
-    scopes: &PermissionScopes,
+    scopes: &ResourceScopes,
 ) -> Result<Arc<EffectiveNetworkGrant>, NetworkPolicyError> {
     EffectiveNetworkGrant::from_verified_datagram_scopes(
         scopes.network_connect.iter().cloned(),
@@ -149,7 +117,7 @@ fn network_grant_from_scopes(
 fn network_grant_from_verified(
     verified: &VerifiedPermissionGrant,
 ) -> Result<Arc<EffectiveNetworkGrant>, NetworkPolicyError> {
-    network_grant_from_scopes(verified.scopes())
+    network_grant_from_scopes(&verified.scopes().of(APPLICATION_REQUESTER))
 }
 
 /// Returns the verified scopes plus approvals accepted during this process.
@@ -169,6 +137,11 @@ pub fn current_scopes() -> PermissionScopes {
         .clone()
 }
 
+/// The approvals of the active requester, and nobody else's.
+pub(crate) fn current_requester_scopes() -> ResourceScopes {
+    current_scopes().of(&active_requester())
+}
+
 #[cfg(test)]
 pub(crate) fn replace_current_scopes_for_test(scopes: PermissionScopes) {
     let live = LIVE_SCOPES.get_or_init(|| RwLock::new(PermissionScopes::default()));
@@ -180,13 +153,14 @@ pub(crate) fn replace_current_scopes_for_test(scopes: PermissionScopes) {
 /// Requests one concrete runtime resource. A successful response is persisted
 /// before the caller proceeds to its protected host effect.
 pub fn request_resource(capability: &str, resource: &str) -> bool {
+    let identity = active_requester();
     if !is_canonical_resource(capability, resource) {
         let requester = requester_text();
         warn_denied(capability, resource, &requester);
         return false;
     }
     let current = current_scopes();
-    if scope_contains(&current, capability, resource) {
+    if scope_contains(&current.of(&identity), capability, resource) {
         return true;
     }
 
@@ -194,7 +168,7 @@ pub fn request_resource(capability: &str, resource: &str) -> bool {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let current = current_scopes();
-    if scope_contains(&current, capability, resource) {
+    if scope_contains(&current.of(&identity), capability, resource) {
         return true;
     }
     if !io::stdin().is_terminal() {
@@ -225,7 +199,7 @@ pub fn request_resource(capability: &str, resource: &str) -> bool {
     }
 
     let mut updated = current;
-    add_scope(&mut updated, capability, resource);
+    add_scope(updated.of_mut(&identity), capability, resource);
     if should_add_direct_requirement() {
         if !add_manifest_requirement(capability) {
             warn_denied(capability, resource, &requester);
@@ -267,11 +241,6 @@ pub fn request_filesystem_operation(
     extent: FilesystemScopeExtent,
 ) -> bool {
     let requester_identity = active_requester();
-    let requester_identity = if requester_identity.is_empty() {
-        "local".to_owned()
-    } else {
-        requester_identity
-    };
     if !matches!(
         capability,
         "filesystem.read" | "filesystem.write" | "filesystem.metadata"
@@ -441,7 +410,7 @@ fn filesystem_extent_label(extent: FilesystemScopeExtent) -> &'static str {
     }
 }
 
-fn scope_contains(scopes: &PermissionScopes, capability: &str, resource: &str) -> bool {
+fn scope_contains(scopes: &ResourceScopes, capability: &str, resource: &str) -> bool {
     match capability {
         "filesystem.read" => scopes
             .filesystem_read
@@ -560,7 +529,7 @@ fn operation_description(capability: &str) -> &'static str {
     }
 }
 
-fn add_scope(scopes: &mut PermissionScopes, capability: &str, resource: &str) {
+fn add_scope(scopes: &mut ResourceScopes, capability: &str, resource: &str) {
     if capability == "network.udp.send"
         && let Some(group) = resource.strip_prefix("udp-multicast://")
     {
@@ -605,10 +574,7 @@ fn add_scope(scopes: &mut PermissionScopes, capability: &str, resource: &str) {
 
 fn requester_text() -> String {
     let identity = active_requester();
-    if identity.is_empty() {
-        return "application code".into();
-    }
-    if identity == "local" {
+    if identity == APPLICATION_REQUESTER {
         return format!(
             "{} (application)",
             std::env::var("ZIRK_RUNTIME_PROJECT_NAME")
@@ -663,7 +629,7 @@ fn warn_scoped_denial(
 }
 
 fn should_add_direct_requirement() -> bool {
-    active_requester() == "local"
+    active_requester() == APPLICATION_REQUESTER
 }
 
 fn add_manifest_requirement(capability: &str) -> bool {
@@ -1120,11 +1086,11 @@ mod tests {
 
     #[test]
     fn direct_requirement_write_distinguishes_application_from_dependency_identity() {
-        set_active_requester("local");
+        set_active_requester(c"local");
         assert!(should_add_direct_requirement());
-        set_active_requester("parser");
+        set_active_requester(c"parser");
         assert!(!should_add_direct_requirement());
-        set_active_requester("");
+        crate::context::requester::swap(std::ptr::null());
     }
 
     #[test]
@@ -1191,17 +1157,17 @@ mod tests {
     #[test]
     fn metadata_scope_does_not_grant_content_read_but_read_includes_metadata() {
         let path = "/tmp/zirk-metadata-scope.txt";
-        let metadata_only = PermissionScopes {
+        let metadata_only = ResourceScopes {
             filesystem_metadata: [path.to_owned()].into(),
-            ..PermissionScopes::default()
+            ..ResourceScopes::default()
         };
         assert!(scope_contains(&metadata_only, "filesystem.metadata", path));
         assert!(!scope_contains(&metadata_only, "filesystem.read", path));
         assert!(!scope_contains(&metadata_only, "filesystem.write", path));
 
-        let read_scope = PermissionScopes {
+        let read_scope = ResourceScopes {
             filesystem_read: [path.to_owned()].into(),
-            ..PermissionScopes::default()
+            ..ResourceScopes::default()
         };
         assert!(scope_contains(&read_scope, "filesystem.metadata", path));
         assert!(scope_contains(&read_scope, "filesystem.read", path));
@@ -1212,11 +1178,11 @@ mod tests {
     fn windows_filesystem_grants_match_extended_and_regular_path_spellings() {
         let regular_file = r"C:\zirk\project\data.txt";
         let extended_file = r"\\?\C:\zirk\project\data.txt";
-        let exact_scopes = PermissionScopes {
+        let exact_scopes = ResourceScopes {
             filesystem_read: [extended_file.to_owned()].into(),
             filesystem_write: [extended_file.to_owned()].into(),
             filesystem_metadata: [extended_file.to_owned()].into(),
-            ..PermissionScopes::default()
+            ..ResourceScopes::default()
         };
         assert!(scope_contains(
             &exact_scopes,
@@ -1281,8 +1247,15 @@ mod tests {
     #[test]
     fn filesystem_operation_scopes_do_not_widen_exact_grants_or_cross_operations() {
         let root = "/tmp/zirk-authorized-tree";
-        let legacy = PermissionScopes {
-            filesystem_read: [root.to_owned()].into(),
+        let exact = PermissionScopes {
+            requesters: [(
+                "local".to_owned(),
+                ResourceScopes {
+                    filesystem_read: [root.to_owned()].into(),
+                    ..ResourceScopes::default()
+                },
+            )]
+            .into(),
             ..PermissionScopes::default()
         };
         let listing = FilesystemOperationScope {
@@ -1292,7 +1265,7 @@ mod tests {
             resource: root.into(),
             extent: FilesystemScopeExtent::Directory,
         };
-        assert!(!filesystem_operation_scope_contains(&legacy, &listing));
+        assert!(!filesystem_operation_scope_contains(&exact, &listing));
 
         let listing_scope = PermissionScopes {
             filesystem_operations: [listing.clone()].into(),
@@ -1371,8 +1344,38 @@ mod tests {
     }
 
     #[test]
+    fn approvals_belong_to_exactly_one_requester() {
+        let approved = |requester: &str| {
+            let mut scopes = PermissionScopes::default();
+            add_scope(scopes.of_mut(requester), "environment.read", "APP_MODE");
+            add_scope(
+                scopes.of_mut(requester),
+                "network.connect",
+                "https://api.example:443",
+            );
+            scopes
+        };
+        let may = |scopes: &PermissionScopes, requester: &str| {
+            scope_contains(&scopes.of(requester), "environment.read", "APP_MODE")
+                || network_grant_from_scopes(&scopes.of(requester))
+                    .unwrap()
+                    .authorize_origin("https://api.example:443")
+                    .is_ok()
+        };
+
+        let application = approved(APPLICATION_REQUESTER);
+        assert!(may(&application, APPLICATION_REQUESTER));
+        assert!(!may(&application, "acme.parser"));
+
+        let dependency = approved("acme.parser");
+        assert!(may(&dependency, "acme.parser"));
+        assert!(!may(&dependency, "acme.logger"));
+        assert!(!may(&dependency, APPLICATION_REQUESTER));
+    }
+
+    #[test]
     fn udp_broadcast_and_multicast_scopes_are_added_only_for_exact_destinations() {
-        let mut scopes = PermissionScopes::default();
+        let mut scopes = ResourceScopes::default();
         add_scope(
             &mut scopes,
             "network.udp.send",
@@ -1407,7 +1410,6 @@ mod tests {
             "udp://239.1.2.3:9001"
         ));
     }
-    use zirk_runtime_core::permission_grant::{PermissionScopes, SignedPermissionGrant};
 
     #[test]
     fn missing_grant_is_fail_closed() {
@@ -1418,7 +1420,7 @@ mod tests {
 
     #[test]
     fn verified_project_scopes_build_an_exact_network_policy() {
-        let scopes = PermissionScopes {
+        let resources = ResourceScopes {
             network_connect: ["https://api.example:443".into()].into(),
             network_listen: ["127.0.0.1:8080".into()].into(),
             network_udp_destinations: ["udp://192.0.2.9:5353".into()].into(),
@@ -1428,6 +1430,10 @@ mod tests {
             network_local_connect: ["unix:///tmp/zirk.sock".into()].into(),
             network_local_listen: ["npipe://./pipe/zirk".into()].into(),
             network_inspect_interfaces: true,
+            ..ResourceScopes::default()
+        };
+        let scopes = PermissionScopes {
+            requesters: [("local".to_owned(), resources)].into(),
             ..PermissionScopes::default()
         };
         let verified = SignedPermissionGrant::sign("a".repeat(64), "b".repeat(64), scopes, b"key")

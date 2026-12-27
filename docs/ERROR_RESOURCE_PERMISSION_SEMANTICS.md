@@ -265,6 +265,16 @@ the project location or identity, lock selection, requester version/integrity,
 or dependency path invalidates the affected record. The approval record's
 scopes remain exact; a manifest edit alone never grants authority.
 
+Every saved scope names its requester: the application or one package. An
+operation is allowed only when capability, resource, and requester all match,
+so consent given to the application authorizes no package and consent given to
+one package authorizes neither the application nor another package. The
+requester is the package that wrote the running code, including closures,
+contract methods, tasks, and default arguments; standard-library code runs as
+its caller. Records that name no requester grant nothing and the next protected
+operation asks again. `local` and names starting with `std.` are reserved and
+cannot be used as dependency names.
+
 ## 8. First-use prompt and audit
 
 At the protected operation, an interactive runtime displays project, operation,

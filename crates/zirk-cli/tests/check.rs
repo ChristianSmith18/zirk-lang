@@ -1503,11 +1503,8 @@ fn protected_standard_api_effects_propagate_through_static_function_calls() {
             .any(|effect| effect == "environment.read")
     );
     assert!(
-        result
-            .checked
-            .protected_api_requesters
-            .values()
-            .any(|requester| requester == "local")
+        result.checked.source_packages.is_empty(),
+        "a program without packages needs no requester tracking"
     );
     for function_name in [
         "read_mode",
