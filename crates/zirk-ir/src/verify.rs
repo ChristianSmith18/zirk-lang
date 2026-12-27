@@ -201,6 +201,34 @@ fn mutex_callback_functions(module: &Module) -> HashSet<String> {
         .collect()
 }
 
+/// The blocks that raise `StackOverflowError` at a function's entry. They
+/// allocate, but only on an activation that is abandoned without touching a
+/// borrowed payload, so they do not make the function effectful.
+fn stack_overflow_blocks(function: &Function) -> HashSet<BlockId> {
+    function
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let Some(Terminator::Branch {
+                condition,
+                then_block,
+                ..
+            }) = &block.terminator
+            else {
+                return None;
+            };
+            block
+                .instructions
+                .iter()
+                .any(|inst| {
+                    inst.result == Some(condition.0)
+                        && matches!(inst.kind, InstKind::StackExhausted)
+                })
+                .then_some(*then_block)
+        })
+        .collect()
+}
+
 /// Whether an instruction may cross a scheduler, host-blocking, shared-runtime,
 /// or GC/safepoint boundary while a BorrowedView is live. Direct calls to
 /// module functions are handled by `direct_call_effects` below.
@@ -250,6 +278,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::EnvironmentContains { .. }
             | InstKind::EnvironmentListNames { .. }
             | InstKind::FilesystemCall { .. }
+            | InstKind::StreamCall { .. }
             | InstKind::NetworkTcpConnect { .. }
             | InstKind::NetworkDnsResolve { .. }
             | InstKind::NetworkInterfacesSnapshot { .. }
@@ -348,6 +377,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpServerServeOnce { .. }
+            | InstKind::HttpServerServeListener { .. }
             | InstKind::HttpServerServeHttp3 { .. }
             | InstKind::HttpServerWebSocketServeOnce { .. }
             | InstKind::HttpServerWebSocketServeHttp3Once { .. }
@@ -402,6 +432,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::SetClear(_)
             | InstKind::SetOperation { .. }
             | InstKind::ArraySlice { .. }
+            | InstKind::SliceAssign { .. }
     )
 }
 
@@ -419,7 +450,13 @@ fn direct_call_effects(module: &Module) -> HashMap<String, bool> {
 
     for function in &module.functions {
         let mut effectful = false;
-        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let raising = stack_overflow_blocks(function);
+        for instruction in function
+            .blocks
+            .iter()
+            .filter(|block| !raising.contains(&block.id))
+            .flat_map(|block| &block.instructions)
+        {
             match &instruction.kind {
                 InstKind::Call { callee, .. } if function_names.contains(callee.as_str()) => {
                     callers
@@ -1096,6 +1133,7 @@ fn verify_function(
     let mut values: HashMap<ValueId, (BlockId, IrType)> = HashMap::new();
     let mut borrow_regions = HashSet::new();
 
+    let raising = stack_overflow_blocks(function);
     for block in &function.blocks {
         let mut defined_here: Vec<ValueId> = Vec::new();
         let mut open_borrows: HashMap<ValueId, u32> = HashMap::new();
@@ -1208,6 +1246,7 @@ fn verify_function(
             }
 
             if (!open_borrows.is_empty() || has_borrowed_param)
+                && !raising.contains(&block.id)
                 && may_suspend_or_spawn(&inst.kind, direct_effects)
             {
                 report(format!(
@@ -2089,6 +2128,9 @@ fn verify_instruction(
             );
         }
 
+        InstKind::StackExhausted => {
+            expect(inst.ty, IrType::Boolean, position, "StackExhausted", report);
+        }
         InstKind::IsCancelled => {
             expect(inst.ty, IrType::Boolean, position, "IsCancelled", report);
         }
@@ -3643,7 +3685,23 @@ fn verify_instruction(
         // instruction — no body to check argument count against a
         // `Function`'s own slots, only its declared signature.
         InstKind::Call { callee, args } if module.function(callee).is_none() => {
-            match module.externs.iter().find(|e| &e.name == callee) {
+            // One C symbol may be declared once per concrete element type
+            // (`zirk_rt_array_from_list`), so prefer the declaration whose
+            // signature this call uses.
+            let declared = module
+                .externs
+                .iter()
+                .find(|e| {
+                    &e.name == callee
+                        && e.return_type == inst.ty
+                        && e.params.len() == args.len()
+                        && e.params
+                            .iter()
+                            .zip(args)
+                            .all(|(parameter, argument)| type_of(argument) == Some(*parameter))
+                })
+                .or_else(|| module.externs.iter().find(|e| &e.name == callee));
+            match declared {
                 None => report(format!(
                     "{position}: calls `{callee}`, which does not exist"
                 )),
@@ -3675,12 +3733,14 @@ fn verify_instruction(
                             ));
                         }
                     }
-                    if callee.starts_with("zirk_rt_atomic_") {
+                    if callee.starts_with("zirk_") {
                         for (index, (argument, expected)) in
                             args.iter().zip(&target.params).enumerate()
                         {
                             if let Some(actual) = type_of(argument)
                                 && actual != *expected
+                                // A `Char` is one grapheme held as a string.
+                                && (actual, *expected) != (IrType::Char, IrType::String)
                             {
                                 report(format!(
                                     "{position}: argument {} to extern `{callee}` has type {}, expected {}",
@@ -3860,6 +3920,21 @@ fn verify_instruction(
             if inst.ty == IrType::Void {
                 report(format!(
                     "{position}: FilesystemCall must produce a typed result"
+                ));
+            }
+        }
+
+        InstKind::StreamCall { binding, args } => {
+            if !(binding.starts_with("std.io.") || binding.starts_with("std.terminal."))
+                || args.len() > 8
+            {
+                report(format!(
+                    "{position}: StreamCall must name a registered operation and have at most eight arguments"
+                ));
+            }
+            if inst.ty == IrType::Void {
+                report(format!(
+                    "{position}: StreamCall must produce a typed result"
                 ));
             }
         }
@@ -6461,6 +6536,64 @@ fn verify_instruction(
             }
         }
 
+        InstKind::HttpServerServeListener {
+            listener_handle,
+            secure: _,
+            control_handle,
+            max_accepted,
+            max_connections,
+            max_handlers,
+            header_timeout_ms,
+            drain_timeout_ms,
+            callback,
+            callback_layout,
+            request_class_id,
+            response_class_id,
+            enum_id,
+        } => {
+            expect(
+                inst.ty,
+                IrType::Enum(*enum_id),
+                position,
+                "HttpServerServeListener",
+                report,
+            );
+            for operand in [
+                listener_handle,
+                control_handle,
+                max_accepted,
+                max_connections,
+                max_handlers,
+                header_timeout_ms,
+                drain_timeout_ms,
+            ] {
+                if let Some(actual) = type_of(operand)
+                    && actual != IrType::Int(IntWidth::U64)
+                {
+                    report(format!(
+                        "{position}: HttpServerServeListener receives {} where UInt64 is expected",
+                        actual.as_str()
+                    ));
+                }
+            }
+            let callback_ok =
+                module
+                    .closures
+                    .get(*callback_layout as usize)
+                    .is_some_and(|layout| {
+                        layout.params == vec![IrType::Object(*request_class_id)]
+                            && layout.returns == IrType::Object(*response_class_id)
+                    });
+            if !callback_ok
+                || type_of(callback)
+                    .is_some_and(|actual| actual != IrType::Callable(*callback_layout))
+            {
+                report(format!(
+                    "{position}: HttpServerServeListener callback layout {callback_layout} must accept the request object and return the response object"
+                ));
+            }
+        }
+
         InstKind::HttpServerServeHttp3 {
             endpoint,
             certificate_chain_der,
@@ -7283,7 +7416,7 @@ fn verify_instruction(
                 ));
             }
         }
-        InstKind::JournalCommit(journal) | InstKind::JournalRollback(journal) => {
+        InstKind::JournalCommit { journal } | InstKind::JournalRollback { journal } => {
             expect(
                 inst.ty,
                 IrType::Void,
@@ -7291,13 +7424,15 @@ fn verify_instruction(
                 "JournalCommit/Rollback",
                 report,
             );
-            if let Some(ty) = type_of(journal)
-                && ty != IrType::JournalHandle
-            {
-                report(format!(
+            match function.slot(*journal).map(|slot| slot.ty) {
+                Some(IrType::JournalHandle) => {}
+                Some(ty) => report(format!(
                     "{position}: journal commit/rollback operates on {}, expected JournalHandle",
                     ty.as_str()
-                ));
+                )),
+                None => report(format!(
+                    "{position}: journal commit/rollback names a missing slot"
+                )),
             }
         }
         InstKind::MakeCallable { target, captures } => {
@@ -7617,6 +7752,30 @@ fn verify_instruction(
             expect(inst.ty, IrType::Boolean, position, "DequeIsEmpty", report);
             if !matches!(type_of(operand), Some(IrType::List(_))) {
                 report(format!("{position}: DequeIsEmpty receiver is not a Deque"));
+            }
+        }
+        InstKind::ListVersion(operand) => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::U64),
+                position,
+                "ListVersion",
+                report,
+            );
+            if !matches!(type_of(operand), Some(IrType::List(_))) {
+                report(format!("{position}: ListVersion receiver is not a List"));
+            }
+        }
+        InstKind::SetVersion(operand) => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::U64),
+                position,
+                "SetVersion",
+                report,
+            );
+            if !matches!(type_of(operand), Some(IrType::Set(_))) {
+                report(format!("{position}: SetVersion receiver is not a Set"));
             }
         }
         InstKind::DequeVersion(operand) => {
@@ -8445,12 +8604,15 @@ fn verify_instruction(
             end,
             step,
         } => {
-            let expected = if let Some(IrType::Array(id)) = type_of(receiver) {
-                IrType::Array(id)
-            } else {
-                report(format!("{position}: ArraySlice receiver is not an Array"));
-                inst.ty
-            };
+            let expected =
+                if let Some(ty @ (IrType::Array(_) | IrType::List(_))) = type_of(receiver) {
+                    ty
+                } else {
+                    report(format!(
+                        "{position}: ArraySlice receiver is not an Array or a List"
+                    ));
+                    inst.ty
+                };
             if inst.ty != expected {
                 report(format!(
                     "{position}: ArraySlice declares {}, expected {}",
@@ -8464,6 +8626,36 @@ fn verify_instruction(
                 {
                     report(format!(
                         "{position}: ArraySlice {name} is {}, expected an integer",
+                        ty.as_str()
+                    ));
+                }
+            }
+        }
+
+        InstKind::SliceAssign {
+            receiver,
+            source,
+            start,
+            end,
+            step,
+        } => {
+            expect(inst.ty, IrType::Boolean, position, "SliceAssign", report);
+            for (name, op) in [("receiver", receiver), ("source", source)] {
+                if let Some(ty) = type_of(op)
+                    && !matches!(ty, IrType::Array(_) | IrType::List(_))
+                {
+                    report(format!(
+                        "{position}: SliceAssign {name} is {}, expected an Array or a List",
+                        ty.as_str()
+                    ));
+                }
+            }
+            for (name, op) in [("start", start), ("end", end), ("step", step)] {
+                if let Some(ty) = type_of(op)
+                    && !matches!(ty, IrType::Int(_))
+                {
+                    report(format!(
+                        "{position}: SliceAssign {name} is {}, expected an integer",
                         ty.as_str()
                     ));
                 }
@@ -9531,6 +9723,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::StackTrace(exception) | InstKind::Suppressed(exception) => vec![*exception],
         InstKind::HasPendingException
         | InstKind::IsCancelled
+        | InstKind::StackExhausted
         | InstKind::CancelShieldEnter
         | InstKind::CancelShieldExit
         | InstKind::TakePendingException => Vec::new(),
@@ -9754,7 +9947,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::EnvironmentGet { name, .. } | InstKind::EnvironmentContains { name, .. } => {
             vec![*name]
         }
-        InstKind::FilesystemCall { args, .. } => args.clone(),
+        InstKind::FilesystemCall { args, .. } | InstKind::StreamCall { args, .. } => args.clone(),
         InstKind::NetworkTcpConnect { endpoint, .. }
         | InstKind::NetworkDnsResolve { endpoint, .. }
         | InstKind::NetworkTlsConnect { endpoint, .. }
@@ -10113,6 +10306,26 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
             callback,
             ..
         } => vec![*stream_handle, *max_requests, *callback],
+        InstKind::HttpServerServeListener {
+            listener_handle,
+            control_handle,
+            max_accepted,
+            max_connections,
+            max_handlers,
+            header_timeout_ms,
+            drain_timeout_ms,
+            callback,
+            ..
+        } => vec![
+            *listener_handle,
+            *control_handle,
+            *max_accepted,
+            *max_connections,
+            *max_handlers,
+            *header_timeout_ms,
+            *drain_timeout_ms,
+            *callback,
+        ],
         InstKind::HttpServerServeHttp3 {
             endpoint,
             certificate_chain_der,
@@ -10200,7 +10413,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::JournalRecordField {
             journal, object, ..
         } => vec![*journal, *object],
-        InstKind::JournalCommit(journal) | InstKind::JournalRollback(journal) => vec![*journal],
+        InstKind::JournalCommit { .. } | InstKind::JournalRollback { .. } => Vec::new(),
         InstKind::NativeSliceValidate {
             pointer, length, ..
         } => vec![*pointer, *length],
@@ -10233,6 +10446,8 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::DequeLength(receiver)
         | InstKind::DequeIsEmpty(receiver)
         | InstKind::DequeVersion(receiver)
+        | InstKind::ListVersion(receiver)
+        | InstKind::SetVersion(receiver)
         | InstKind::DequeFront(receiver)
         | InstKind::DequeBack(receiver)
         | InstKind::DequePopFront(receiver)
@@ -10294,6 +10509,13 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
             end,
             step,
         } => vec![*receiver, *start, *end, *step],
+        InstKind::SliceAssign {
+            receiver,
+            source,
+            start,
+            end,
+            step,
+        } => vec![*receiver, *source, *start, *end, *step],
         InstKind::ScopeEnter | InstKind::ScopeEnterCollectAll => Vec::new(),
         InstKind::ScopeExit { scope }
         | InstKind::ScopeExitCollectAll { scope }

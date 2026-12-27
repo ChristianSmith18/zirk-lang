@@ -33,6 +33,30 @@ ending. Arguments are rendered left-to-right, joined by one space, and preserve
 call order. `stdout` and `stderr` have separate destinations. `print()` emits
 nothing; `println()` emits only a line ending.
 
+### Buffering
+
+On a terminal, every completed line is visible at once. When standard output is
+a file or a pipe, it is written in 8 KiB blocks, and whatever is pending is
+delivered:
+
+- on `stdout.flush()`;
+- before every write to standard error, so both keep program order;
+- before reading standard input and before a permission prompt;
+- when the program waits for a timer, the network, or background work;
+- when the program ends: normally, with an uncaught exception, with a fatal
+  runtime error, or at the shutdown deadline (bounded to 100 ms there, so a
+  stalled reader cannot postpone it).
+
+A server that logs to a pipe therefore delivers its lines each time it goes
+idle. One that never waits delivers them block by block: call `stdout.flush()`
+after a line that must be seen immediately. An ending program waits at most one
+second for another thread that is still writing, which may be stuck on a reader
+that stopped reading; the last write itself waits for a slow reader like any
+other write. Pending output is lost when that wait expires, if the process is
+killed by a signal it does not handle (such as `SIGKILL`) or crashes
+in native code, and native code that writes to the descriptor directly is not
+ordered with it.
+
 `Stringifiable` is a real standard trait: every value-producing type satisfies
 it automatically and receives a base `to_string()` implementation. A class may
 replace that implementation, but must declare `#override`, just as when it
@@ -101,10 +125,46 @@ bounded injected input and records ordered output events labelled `stdout` or
 reachable stdin operation before execution; it never prompts, touches the DOM,
 storage, or network to emulate input.
 
-This delivery is synchronous. Async stream APIs, terminal styling, cursor
-control, prompts, raw mode, and progress regions are deferred to later
-standard-library work.
+Terminal styling, cursor control, raw input, and progress displays are in
+[`std.terminal`](02a-std-terminal.md). `std.io` never writes control sequences.
+
+## Suspending operations
+
+Each operation has a form that suspends only the calling task, with the same
+outcomes and bounds:
+
+| Operation | Result |
+| --- | --- |
+| `stdin.read_line_async()` | `String?` |
+| `stdin.read_line_result_async()` | `ReadResult<String>` |
+| `stdin.read_char_async()` | `ReadResult<Char>` |
+| `stdin.read_bytes_async(max)` | `ReadResult<Array<Byte>>` |
+| `stdin.read_exact_async(count)` | `Result<Array<Byte>, IoError>` |
+| `stdout.write_async(text)`, `stderr.write_async(text)` | `Result<Void, IoError>` |
+| `print_async(...args)`, `println_async(...args)` | `Void` |
+| `flush_async()` | `Result<Void, IoError>` |
+
+Synchronous and suspending reads share one buffer and are answered in the order
+they were requested. A cancelled read takes nothing: input that arrives later
+goes to the next read, including the first part of a line. A synchronous read
+made while suspending reads wait is answered after them.
+
+Output to one stream keeps its order: a synchronous write waits for the
+suspending writes queued before it. Cancelling a task that waits for a write
+ends the wait; the text is still written, in order. `write_async` writes the
+text as it is, without a line ending.
+
+```zirk
+concurrent {
+    inmut reader: Job<String?> = spawn stdin.read_line_async();
+    stdout.println_async("waiting for input");
+    stdout.println(reader.wait() ?? "no input");
+}
+```
+
+In the browser, the suspending output operations run like the synchronous ones,
+and a reachable read is rejected before execution.
 
 ---
 
-**Previous:** [← Common API Contracts](01-common-api-contracts.md) · **Next:** [std.fs →](03-std-fs.md)
+**Previous:** [← Common API Contracts](01-common-api-contracts.md) · **Next:** [std.terminal →](02a-std-terminal.md)

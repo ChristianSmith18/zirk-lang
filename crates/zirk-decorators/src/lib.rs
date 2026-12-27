@@ -1962,6 +1962,20 @@ fn rewrite_compile_time_diagnostics(
                     intrinsics,
                 )?;
             }
+            AssignTarget::Slice(value) => {
+                visit_expression(
+                    &mut value.receiver,
+                    target_binding,
+                    payload_binding,
+                    intrinsics,
+                )?;
+                for part in [&mut value.start, &mut value.end, &mut value.step]
+                    .into_iter()
+                    .flatten()
+                {
+                    visit_expression(part, target_binding, payload_binding, intrinsics)?;
+                }
+            }
             AssignTarget::Index(value) => {
                 visit_expression(
                     &mut value.receiver,
@@ -5544,6 +5558,13 @@ fn target_block_uses_builder(target: &DecoratorTargetBlock) -> bool {
         match target {
             AssignTarget::Name(_) => false,
             AssignTarget::Field(field) => expression_uses_builder(&field.object),
+            AssignTarget::Slice(slice) => {
+                expression_uses_builder(&slice.receiver)
+                    || [&slice.start, &slice.end, &slice.step]
+                        .into_iter()
+                        .flatten()
+                        .any(|part| expression_uses_builder(part))
+            }
             AssignTarget::Index(index) => {
                 expression_uses_builder(&index.receiver) || expression_uses_builder(&index.index)
             }
@@ -10060,6 +10081,13 @@ fn visit_program_lambdas_mut(
         match target {
             AssignTarget::Name(_) => false,
             AssignTarget::Field(field) => expression(&mut field.object, visitor),
+            AssignTarget::Slice(slice) => {
+                expression(&mut slice.receiver, visitor)
+                    || [&mut slice.start, &mut slice.end, &mut slice.step]
+                        .into_iter()
+                        .flatten()
+                        .any(|part| expression(part, visitor))
+            }
             AssignTarget::Index(index) => {
                 expression(&mut index.receiver, visitor) || expression(&mut index.index, visitor)
             }
@@ -12789,6 +12817,15 @@ fn decorator_variant_arms(target: &DecoratorTargetBlock, enum_name: &str) -> Vec
         match target {
             AssignTarget::Name(_) => {}
             AssignTarget::Field(field) => scan_expression(&field.object, enum_name, found),
+            AssignTarget::Slice(slice) => {
+                scan_expression(&slice.receiver, enum_name, found);
+                for part in [&slice.start, &slice.end, &slice.step]
+                    .into_iter()
+                    .flatten()
+                {
+                    scan_expression(part, enum_name, found);
+                }
+            }
             AssignTarget::Index(index) => {
                 scan_expression(&index.receiver, enum_name, found);
                 scan_expression(&index.index, enum_name, found);
@@ -13109,6 +13146,15 @@ fn one_shot_transform_usage(body: &ArmBody, name: &str) -> TransformUsage {
             AssignTarget::Name(_) => {}
             AssignTarget::Field(field) => {
                 scan_expression(&field.object, name, false, deferred, repeated, usage)
+            }
+            AssignTarget::Slice(slice) => {
+                scan_expression(&slice.receiver, name, false, deferred, repeated, usage);
+                for part in [&slice.start, &slice.end, &slice.step]
+                    .into_iter()
+                    .flatten()
+                {
+                    scan_expression(part, name, false, deferred, repeated, usage);
+                }
             }
             AssignTarget::Index(index) => {
                 scan_expression(&index.receiver, name, false, deferred, repeated, usage);
@@ -13550,6 +13596,15 @@ fn erase_assignment_target(target: &mut AssignTarget) {
     match target {
         AssignTarget::Name(_) => {}
         AssignTarget::Field(field) => erase_expr(&mut field.object),
+        AssignTarget::Slice(slice) => {
+            erase_expr(&mut slice.receiver);
+            for part in [&mut slice.start, &mut slice.end, &mut slice.step]
+                .into_iter()
+                .flatten()
+            {
+                erase_expr(part);
+            }
+        }
         AssignTarget::Index(index) => {
             erase_expr(&mut index.receiver);
             erase_expr(&mut index.index);

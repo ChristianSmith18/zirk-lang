@@ -217,7 +217,7 @@ mod tests {
             Err(FormError::BodyTooLarge)
         );
         let joined = (0..=MAX_FORM_FIELDS)
-            .flat_map(|_| [b'x', b'&'])
+            .flat_map(|_| *b"x&")
             .collect::<Vec<_>>();
         assert_eq!(parse_form(&joined), Err(FormError::TooManyFields));
     }

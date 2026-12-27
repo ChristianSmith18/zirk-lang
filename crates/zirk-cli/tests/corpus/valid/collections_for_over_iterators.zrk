@@ -1,0 +1,81 @@
+// `for ... in` advances an `Iterator<T>` value itself, and consumes it.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Counter implements Iterator<Int32> {
+    private mut n: Int32;
+    private mut limit: Int32;
+    public construct(limit: Int32) {
+        this.n = 0;
+        this.limit = limit;
+    }
+    public next(): Iteration<Int32> {
+        if this.n >= this.limit { return Iteration.Done; }
+        this.n = this.n + 1;
+        return Iteration.Item(this.n);
+    }
+}
+
+fn numbers(): List<Int32> {
+    mut list: List<Int32> = [1, 2, 3, 4, 5];
+    return list;
+}
+
+fn show(label: String, source: Iterator<Int32>): Void {
+    mut text: String = label + ":";
+    for value in source {
+        text = text + " " + value.to_string();
+    }
+    stdout.println(text);
+}
+
+fn main(): Void {
+    // An adapter result.
+    inmut doubled: Iterator<Int32> = numbers().iterator()
+    .map((n: Int32): Int32 => n * 2)
+    .filter(
+        (n: Int32): Boolean => n > 2,
+    );
+    show("adapters", doubled);
+    show("adapters again", doubled);
+
+    // A class that only implements `next`.
+    mut counter: Counter = Counter(3);
+    for value in counter {
+        stdout.println("counter " + value.to_string());
+    }
+    for value in counter {
+        stdout.println("unreachable " + value.to_string());
+    }
+
+    // `break` leaves the rest to be consumed later.
+    mut rest: Counter = Counter(5);
+    for value in rest {
+        if value == 2 { break; }
+    }
+    show("rest", rest);
+
+    // An exception in the body leaves the loop.
+    mut failing: Counter = Counter(5);
+    try {
+        for value in failing {
+            inmut broken: Int32 = 1 %(value - 2);
+            stdout.println("body " + value.to_string());
+        }
+    } catch DivisionByZeroError(error) {
+        stdout.println("body failed");
+    }
+    show("after failure", failing);
+
+    // An exception from `next` leaves the loop too.
+    mut list: List<Int32> = numbers();
+    inmut live: Iterator<Int32> = list.iterator().map((n: Int32): Int32 => n);
+    try {
+        for value in live {
+            list.add(value);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("invalidated after " + list.length.to_string());
+    }
+}
+main();

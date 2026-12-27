@@ -17,6 +17,10 @@ use crate::io;
 const FATAL_EXIT_CODE: i32 = 70;
 
 pub(crate) fn fatal(reason: &str) -> ! {
+    // What the program printed comes before the report of why it stopped.
+    io::flush_stdout_at_exit();
+    // Before the diagnostic, so it is printed on an ordinary screen.
+    crate::terminal::restore_terminal();
     if std::env::var_os("ZIRK_RUNTIME_DIAGNOSTIC_JSON").is_some_and(|value| value == "1") {
         let diagnostic =
             zirk_diagnostics::Diagnostic::error(zirk_diagnostics::codes::RUNTIME_FAILURE, reason);
@@ -24,8 +28,7 @@ pub(crate) fn fatal(reason: &str) -> ! {
     } else {
         eprintln!("fatal error: {reason}");
     }
-    // The streams are flushed before terminating so the diagnostic is not lost
-    // when output is buffered into a pipe.
+    // The streams are flushed before terminating so the diagnostic is not lost.
     io::flush();
     std::process::exit(FATAL_EXIT_CODE);
 }

@@ -1,0 +1,47 @@
+// One lazy adapter pipeline over a list and over a class that only has `next`.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Counter implements Iterator<Int32> {
+    private mut n: Int32;
+    private mut limit: Int32;
+    public construct(limit: Int32) {
+        this.n = 0;
+        this.limit = limit;
+    }
+    public next(): Iteration<Int32> {
+        if this.n >= this.limit { return Iteration.Done; }
+        this.n = this.n + 1;
+        return Iteration.Item(this.n);
+    }
+}
+
+// A declared method wins over the adapter of the same name.
+class OwnTake implements Iterator<Int32> {
+    public construct() { }
+    public next(): Iteration<Int32> { return Iteration.Done; }
+    public take(count: Int32): Int32 { return count * 7; }
+}
+
+fn main(): Void {
+    mut list: List<Int32> = [1, 2, 3, 4];
+    inmut offset: Int32 = 100;
+    inmut lazy: Iterator<Int32> = list.iterator()
+    .map((x: Int32): Int32 => {
+        stdout.println("map " + x.to_string());
+        return x + offset;
+    })
+    .take(
+        2,
+    );
+    stdout.println("created");
+    for value in lazy.to_list() { stdout.println(value.to_string()); }
+    for value in Counter(6).filter((x: Int32): Boolean => x % 2 == 0).to_list() {
+        stdout.println(value.to_string());
+    }
+    for value in Counter(3).map((x: Int32): String => x.to_string() + "!").to_list() {
+        stdout.println(value);
+    }
+    stdout.println(OwnTake().take(3).to_string());
+}
+main();

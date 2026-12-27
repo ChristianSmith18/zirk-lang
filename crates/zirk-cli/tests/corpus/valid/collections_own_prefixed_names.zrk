@@ -1,0 +1,16 @@
+// A program that uses no adapter may name its functions like the library does.
+import { stdout } from std.io;
+
+fn __zirk_version(value: Int32): Int32 {
+    return value + 1;
+}
+
+fn __zirk_iter_map(value: Int32): Int32 {
+    return value + 2;
+}
+
+fn main(): Void {
+    stdout.println(__zirk_version(1).to_string());
+    stdout.println(__zirk_iter_map(1).to_string());
+}
+main();

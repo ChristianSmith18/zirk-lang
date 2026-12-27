@@ -1,0 +1,9 @@
+list add
+list remove
+list last turn
+[13, 1, 3]
+map
+set
+deque
+queue
+stack

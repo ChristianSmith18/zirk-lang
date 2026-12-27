@@ -1202,6 +1202,7 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
             "process environment access"
         }
         "FilesystemCall" => "native filesystem access",
+        "StreamCall" => "standard input and terminal access",
         "NetworkDnsResolve" => "native DNS access",
         "NetworkInterfacesSnapshot" => "network interface inspection",
         "NetworkIpAddressParse" => "IP address parsing",
@@ -1275,6 +1276,9 @@ impl From<String> for ExecutionFault {
     }
 }
 
+/// How many progress displays a bounded execution may hold open.
+const MAX_PROGRESS_DISPLAYS: usize = 64;
+
 /// Execution instance for one verified module. Dropping it drops the complete
 /// arena and all frames, so no state can leak into another browser run.
 pub struct Interpreter<'module> {
@@ -1286,6 +1290,10 @@ pub struct Interpreter<'module> {
     compile_time_builder_operations: usize,
     compile_time_intrinsics: Vec<CompileTimeIntrinsicEvent>,
     deque_versions: HashMap<HeapId, u64>,
+    progress_displays: HashMap<u64, (zirk_runtime_core::terminal::Progress, OutputDestination)>,
+    next_progress_display: u64,
+    /// Structural versions of lists and sets that have been mutated.
+    collection_versions: HashMap<HeapId, u64>,
     priority_queue_orders: HashMap<HeapId, i32>,
     frames: Vec<Frame>,
     executed_steps: u64,
@@ -1368,6 +1376,9 @@ impl<'module> Interpreter<'module> {
             compile_time_builder_operations: 0,
             compile_time_intrinsics: Vec::new(),
             deque_versions: HashMap::new(),
+            progress_displays: HashMap::new(),
+            next_progress_display: 0,
+            collection_versions: HashMap::new(),
             priority_queue_orders: HashMap::new(),
             frames: Vec::new(),
             executed_steps: 0,
@@ -2596,7 +2607,7 @@ impl<'module> Interpreter<'module> {
                 ExecutionFault::Internal("HTTP response references a missing class layout".into())
             })?
             .clone();
-        if response_layout.name != "HTTPResponse" {
+        if response_layout.name.rsplit('$').next() != Some("HTTPResponse") {
             return Err(ExecutionFault::Internal(
                 "HTTP response class id does not identify the official HTTPResponse layout".into(),
             ));
@@ -3899,7 +3910,12 @@ impl<'module> Interpreter<'module> {
                             "ArrayNew references missing element type {element_id}"
                         ))
                     })?;
-                let default = self.default_value(element)?;
+                // A tuple or other aggregate has no default: every slot is
+                // written by the initializer that follows.
+                let default = match element {
+                    IrType::Value(_) => Value::Undefined,
+                    _ => self.default_value(element)?,
+                };
                 let bytes = std::mem::size_of::<HeapEntry>()
                     .checked_add(capacity.saturating_mul(std::mem::size_of::<Value>()))
                     .ok_or(ExecutionFault::Limit(LimitFailure::Heap))?;
@@ -3959,6 +3975,12 @@ impl<'module> Interpreter<'module> {
                     return Err(ExecutionFault::Internal("DequeIsEmpty receiver is not a deque".into()));
                 };
                 Ok(Some(Value::Boolean(values.is_empty())))
+            }
+            InstKind::ListVersion(receiver) | InstKind::SetVersion(receiver) => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let version = self.collection_versions.get(&id).copied().unwrap_or(0);
+                self.collection_length_value(version as usize, instruction.ty)
+                    .map(Some)
             }
             InstKind::DequeVersion(receiver) => {
                 let id = self.heap_operand(frame_index, *receiver)?;
@@ -4128,6 +4150,7 @@ impl<'module> Interpreter<'module> {
                     ));
                 };
                 values.push(value);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListInsert {
@@ -4146,6 +4169,7 @@ impl<'module> Interpreter<'module> {
                 let index = zirk_runtime_core::collections::insertion_index(values.len(), index)
                     .ok_or_else(Self::collection_bounds_error)?;
                 values.insert(index, value);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListRemove { receiver, index } => {
@@ -4159,6 +4183,7 @@ impl<'module> Interpreter<'module> {
                 let index = zirk_runtime_core::collections::element_index(values.len(), index)
                     .ok_or_else(Self::collection_bounds_error)?;
                 values.remove(index);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListRemoveValue { receiver, value } => {
@@ -4179,6 +4204,7 @@ impl<'module> Interpreter<'module> {
                         unreachable!("checked above");
                     };
                     values.remove(index);
+                    self.bump_collection_version(id);
                 }
                 Ok(Some(Value::Boolean(position.is_some())))
             }
@@ -4450,7 +4476,12 @@ impl<'module> Interpreter<'module> {
             InstKind::SetClear(receiver) => {
                 let id = self.heap_operand(frame_index, *receiver)?;
                 match self.heap.get_mut(id) {
-                    Some(HeapEntry::Set(values)) => values.clear(),
+                    Some(HeapEntry::Set(values)) => {
+                        if !values.is_empty() {
+                            values.clear();
+                            self.bump_collection_version(id);
+                        }
+                    }
                     _ => return Err(ExecutionFault::Internal("SetClear receiver is not a set".into())),
                 }
                 Ok(None)
@@ -4653,6 +4684,7 @@ impl<'module> Interpreter<'module> {
                             unreachable!("checked above");
                         };
                         values.push(value);
+                        self.bump_collection_version(id);
                         1
                     }
                 };
@@ -4695,6 +4727,7 @@ impl<'module> Interpreter<'module> {
                         unreachable!("checked above");
                     };
                     values.remove(index);
+                    self.bump_collection_version(id);
                 }
                 Ok(Some(Value::Boolean(position.is_some())))
             }
@@ -4708,11 +4741,12 @@ impl<'module> Interpreter<'module> {
                 let start = self.integer_operand(frame_index, *start)?;
                 let end = self.integer_operand(frame_index, *end)?;
                 let step = self.integer_operand(frame_index, *step)?;
-                let values = match self.heap.get(id) {
-                    Some(HeapEntry::Array(values)) => values,
+                let (values, is_list) = match self.heap.get(id) {
+                    Some(HeapEntry::Array(values)) => (values, false),
+                    Some(HeapEntry::List(values)) => (values, true),
                     _ => {
                         return Err(ExecutionFault::Internal(
-                            "ArraySlice receiver is not an array".into(),
+                            "ArraySlice receiver is not an array or a list".into(),
                         ));
                     }
                 };
@@ -4728,10 +4762,56 @@ impl<'module> Interpreter<'module> {
                     .collect::<Vec<_>>();
                 let bytes =
                     std::mem::size_of::<HeapEntry>() + sliced.len() * std::mem::size_of::<Value>();
+                let entry = if is_list {
+                    HeapEntry::List(sliced)
+                } else {
+                    HeapEntry::Array(sliced)
+                };
                 self.heap
-                    .allocate(HeapEntry::Array(sliced), bytes, self.limits)
+                    .allocate(entry, bytes, self.limits)
                     .map(|id| Some(Value::Heap(id)))
                     .map_err(ExecutionFault::Limit)
+            }
+            InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let source = self.heap_operand(frame_index, *source)?;
+                let start = self.integer_operand(frame_index, *start)?;
+                let end = self.integer_operand(frame_index, *end)?;
+                let step = self.integer_operand(frame_index, *step)?;
+                let incoming = match self.heap.get(source) {
+                    Some(HeapEntry::Array(values) | HeapEntry::List(values)) => values.clone(),
+                    _ => {
+                        return Err(ExecutionFault::Internal(
+                            "SliceAssign source is not an array or a list".into(),
+                        ));
+                    }
+                };
+                let Some(HeapEntry::Array(values) | HeapEntry::List(values)) =
+                    self.heap.get_mut(id)
+                else {
+                    return Err(ExecutionFault::Internal(
+                        "SliceAssign receiver is not an array or a list".into(),
+                    ));
+                };
+                let indexes =
+                    zirk_runtime_core::collections::slice_indices(values.len(), start, end, step)
+                        .map_err(|message| ExecutionFault::Runtime {
+                        category: "BoundsError".into(),
+                        message: message.into(),
+                    })?;
+                if indexes.len() != incoming.len() {
+                    return Ok(Some(Value::Boolean(false)));
+                }
+                for (index, value) in indexes.into_iter().zip(incoming) {
+                    values[index] = value;
+                }
+                Ok(Some(Value::Boolean(true)))
             }
             InstKind::Alloc(layout) => {
                 let fields = self
@@ -5381,7 +5461,7 @@ impl<'module> Interpreter<'module> {
                     max_container_items: limit(self, *max_container_items)?,
                     max_number_bytes: limit(self, *max_number_bytes)?,
                 };
-                let handle = zirk_runtime_core::json::stream_reader_create(limits).unwrap_or(0);
+                let handle = zirk_runtime_core::json::stream_reader_create_inline(limits).unwrap_or(0);
                 Ok(Some(Value::Int(IntegerValue::from_bits(
                     handle.into(),
                     IntWidth::U64,
@@ -5518,7 +5598,7 @@ impl<'module> Interpreter<'module> {
                     .ok();
                 let handle = value
                     .and_then(|value| {
-                        zirk_runtime_core::json::stream_writer_create(
+                        zirk_runtime_core::json::stream_writer_create_inline(
                             value,
                             limits,
                             zirk_runtime_core::json::JsonStreamFormat::Compact,
@@ -5594,7 +5674,7 @@ impl<'module> Interpreter<'module> {
                 let document = self.string_operand(frame_index, *document)?;
                 let parsed = zirk_runtime_core::json::validate_document(&document)
                     .ok()
-                    .and_then(|()| serde_json::from_str::<serde_json::Value>(&document).ok());
+                    .and_then(|()| zirk_runtime_core::json::parse_validated_document(&document).ok());
                 let value = if let Some(parsed) = parsed {
                     let mut budget = 100_000usize;
                     Some(Box::new(self.json_dynamic_value(
@@ -5660,11 +5740,20 @@ impl<'module> Interpreter<'module> {
                     max_container_items: limit(self, *max_container_items)?,
                     max_number_bytes: limit(self, *max_number_bytes)?,
                 };
+                // This interpreter recurses on the host stack, which holds
+                // documents up to the default depth. Deeper ones are refused
+                // rather than overflowing it.
                 let parsed = zirk_runtime_core::json::validate_document_with_limits(
-                    &document, limits,
+                    &document,
+                    zirk_runtime_core::json::JsonLimits {
+                        max_nesting_depth: limits
+                            .max_nesting_depth
+                            .min(zirk_runtime_core::json::MAX_NESTING_DEPTH),
+                        ..limits
+                    },
                 )
                 .ok()
-                .and_then(|()| serde_json::from_str::<serde_json::Value>(&document).ok());
+                .and_then(|()| zirk_runtime_core::json::parse_validated_document(&document).ok());
                 let value = if let Some(parsed) = parsed {
                     let mut budget = document.len().saturating_add(1);
                     Some(Box::new(self.json_dynamic_value(
@@ -6197,6 +6286,9 @@ impl<'module> Interpreter<'module> {
             InstKind::PrintlnStderr(operand) => {
                 self.emit_output(frame_index, *operand, true, OutputDestination::Stderr, host)
             }
+            // Recursion here is bounded by `InterpreterLimits::call_depth`,
+            // not by the host stack.
+            InstKind::StackExhausted => Ok(Some(Value::Boolean(false))),
             InstKind::IsCancelled => Ok(Some(Value::Boolean(
                 self.cancellation_shield_depth == 0 && host.is_cancelled(),
             ))),
@@ -6213,6 +6305,9 @@ impl<'module> Interpreter<'module> {
                 // (`add-stdin-stdout-standard-library`, design D3): flushing
                 // it always succeeds.
                 self.build_flush_ok(*enum_id).map(Some)
+            }
+            InstKind::StreamCall { binding, args } => {
+                self.execute_stream_call(frame_index, instruction.ty, binding, args, host)
             }
             InstKind::StdinReadLineResult { enum_id } => {
                 let outcome = zirk_runtime_core::stdin::read_line(&mut HostReader(host));
@@ -6267,6 +6362,15 @@ impl<'module> Interpreter<'module> {
         if newline {
             text.push('\n');
         }
+        self.emit_text(text, destination, host)
+    }
+
+    fn emit_text(
+        &mut self,
+        text: String,
+        destination: OutputDestination,
+        host: &mut dyn InterpreterHost,
+    ) -> Result<Option<Value>, ExecutionFault> {
         let bytes = text.len();
         let next_bytes = match self
             .output_bytes
@@ -6310,6 +6414,179 @@ impl<'module> Interpreter<'module> {
             index: next_events - 1,
         });
         Ok(None)
+    }
+
+    /// The discriminant or integer an argument word of a `std.terminal`
+    /// operation carries.
+    fn stream_word(
+        &self,
+        frame_index: usize,
+        operand: zirk_ir::Operand,
+    ) -> Result<u64, ExecutionFault> {
+        match self
+            .value(frame_index, operand)
+            .map_err(ExecutionFault::Internal)?
+        {
+            Value::Int(value) => Ok(value.unsigned() as u64),
+            Value::Boolean(value) => Ok(u64::from(value)),
+            Value::Heap(id) => match self.heap.get(id) {
+                Some(HeapEntry::Enum { variant, .. }) => Ok(u64::from(*variant)),
+                _ => Err(ExecutionFault::Internal(
+                    "a stream operation argument is not a scalar".into(),
+                )),
+            },
+            _ => Err(ExecutionFault::Internal(
+                "a stream operation argument is not a scalar".into(),
+            )),
+        }
+    }
+
+    /// A suspending `std.io` operation or a `std.terminal` operation. Input is
+    /// bounded and always ready here, and no destination is a terminal.
+    fn execute_stream_call(
+        &mut self,
+        frame_index: usize,
+        ty: IrType,
+        binding: &str,
+        args: &[zirk_ir::Operand],
+        host: &mut dyn InterpreterHost,
+    ) -> Result<Option<Value>, ExecutionFault> {
+        use zirk_runtime_core::{stdin, terminal};
+        let enum_id = match ty {
+            IrType::Enum(id) => Some(id),
+            _ => None,
+        };
+        let enum_of = || {
+            enum_id.ok_or_else(|| {
+                ExecutionFault::Internal(format!("`{binding}` must produce an enum"))
+            })
+        };
+        let destination = if binding.starts_with("std.io.stderr.") {
+            OutputDestination::Stderr
+        } else {
+            OutputDestination::Stdout
+        };
+        match binding {
+            "std.io.stdin.read_line_result_async" => {
+                let outcome = stdin::read_line(&mut HostReader(host));
+                self.build_text_outcome(enum_of()?, outcome, false)
+                    .map(Some)
+            }
+            "std.io.stdin.read_char_async" => {
+                let outcome = stdin::read_char(&mut HostReader(host));
+                self.build_text_outcome(enum_of()?, outcome, true).map(Some)
+            }
+            "std.io.stdin.read_bytes_async" => {
+                let max = self.uint_operand(frame_index, args[0])?;
+                let outcome = stdin::read_bytes(&mut HostReader(host), max);
+                self.build_bytes_outcome(enum_of()?, outcome).map(Some)
+            }
+            "std.io.stdin.read_exact_async" => {
+                let count = self.uint_operand(frame_index, args[0])?;
+                let outcome = stdin::read_exact(&mut HostReader(host), count);
+                self.build_exact_outcome(enum_of()?, outcome).map(Some)
+            }
+            "std.io.stdout.write_async"
+            | "std.io.stderr.write_async"
+            | "std.io.stdout.write_line_async"
+            | "std.io.stderr.write_line_async" => {
+                let mut text = self.string_operand(frame_index, args[0])?;
+                if binding.ends_with("write_line_async") {
+                    text.push('\n');
+                }
+                self.emit_text(text, destination, host)?;
+                self.build_flush_ok(enum_of()?).map(Some)
+            }
+            "std.io.stdout.flush_async" | "std.io.stderr.flush_async" => {
+                self.build_flush_ok(enum_of()?).map(Some)
+            }
+            "std.terminal.is_terminal" => Ok(Some(Value::Boolean(false))),
+            "std.terminal.color_level" | "std.terminal.size" => {
+                IntegerValue::from_literal(0, IntWidth::U64)
+                    .map(|zero| Some(Value::Int(zero)))
+                    .map_err(ExecutionFault::Internal)
+            }
+            "std.terminal.render" => {
+                let content = self.string_operand(frame_index, args[0])?;
+                let rendered = terminal::render(&content, 0, 0, 0, terminal::ColorLevel::None);
+                self.allocate_string(rendered)
+                    .map(|id| Some(Value::Heap(id)))
+            }
+            "std.terminal.control" => self
+                .build_tagged_outcome(enum_of()?, 1, terminal::errors::NOT_A_TERMINAL, None, 0, 1)
+                .map(Some),
+            "std.terminal.raw_enter"
+            | "std.terminal.raw_leave"
+            | "std.terminal.read_key"
+            | "std.terminal.read_key_async" => self
+                .build_tagged_outcome(enum_of()?, 1, terminal::errors::UNSUPPORTED, None, 0, 1)
+                .map(Some),
+            "std.terminal.progress_new" => {
+                let total = self.stream_word(frame_index, args[0])?;
+                let has_total = self.stream_word(frame_index, args[1])? != 0;
+                let stream = self.stream_word(frame_index, args[2])?;
+                let label = self.string_operand(frame_index, args[3])?;
+                if self.progress_displays.len() >= MAX_PROGRESS_DISPLAYS {
+                    return Err(ExecutionFault::Runtime {
+                        category: "FatalError".into(),
+                        message: "too many progress displays are open".into(),
+                    });
+                }
+                self.next_progress_display += 1;
+                let handle = self.next_progress_display;
+                let destination = if stream == terminal::STREAM_STDOUT {
+                    OutputDestination::Stdout
+                } else {
+                    OutputDestination::Stderr
+                };
+                let progress =
+                    terminal::Progress::new(has_total.then_some(total), &label, false, 0);
+                self.progress_displays
+                    .insert(handle, (progress, destination));
+                IntegerValue::from_literal(i128::from(handle), IntWidth::U64)
+                    .map(|handle| Some(Value::Int(handle)))
+                    .map_err(ExecutionFault::Internal)
+            }
+            "std.terminal.progress_update" | "std.terminal.progress_println" => {
+                let handle = self.stream_word(frame_index, args[0])?;
+                let line = if binding.ends_with("println") {
+                    Some(self.string_operand(frame_index, args[1])?)
+                } else {
+                    None
+                };
+                let operation = if line.is_none() {
+                    Some((
+                        self.stream_word(frame_index, args[1])?,
+                        self.stream_word(frame_index, args[2])?,
+                    ))
+                } else {
+                    None
+                };
+                let Some((progress, destination)) = self.progress_displays.get_mut(&handle) else {
+                    return self
+                        .build_tagged_outcome(enum_of()?, 1, terminal::errors::CLOSED, None, 0, 1)
+                        .map(Some);
+                };
+                let destination = *destination;
+                let text = match (line, operation) {
+                    (Some(line), _) => progress.println(&line, 0),
+                    (None, Some((0, value))) => progress.advance(value, 0),
+                    (None, Some((1, value))) => progress.set(value, 0),
+                    (None, Some((2, _))) => progress.finish(),
+                    (None, _) => progress.close(),
+                };
+                if matches!(operation, Some((3, _))) {
+                    self.progress_displays.remove(&handle);
+                }
+                if !text.is_empty() {
+                    self.emit_text(text, destination, host)?;
+                }
+                self.build_flush_ok(enum_of()?).map(Some)
+            }
+            _ => Err(ExecutionFault::Internal(format!(
+                "unregistered stream binding `{binding}`"
+            ))),
+        }
     }
 
     fn truncate_output(&mut self, host: &mut dyn InterpreterHost) -> ExecutionFault {
@@ -6963,6 +7240,16 @@ impl<'module> Interpreter<'module> {
                 };
                 int(range(receiver, &self.heap)?.element_at(self.integer_from_value(Some(index))?))
             }
+            "zirk_range_contains" => {
+                let [receiver, value] = arguments else {
+                    return Err(ExecutionFault::Internal(
+                        "zirk_range_contains has invalid arity".into(),
+                    ));
+                };
+                int(i64::from(
+                    range(receiver, &self.heap)?.contains(self.integer_from_value(Some(value))?),
+                ))
+            }
             "zirk_range_slice" => {
                 let [receiver, start, end, step] = arguments else {
                     return Err(ExecutionFault::Internal(
@@ -6984,13 +7271,13 @@ impl<'module> Interpreter<'module> {
                     .map_err(ExecutionFault::Limit)
             }
             "zirk_range_to_string" => {
-                let [receiver, duration_parts] = arguments else {
+                let [receiver, kind] = arguments else {
                     return Err(ExecutionFault::Internal(
                         "zirk_range_to_string has invalid arity".into(),
                     ));
                 };
-                let text = range(receiver, &self.heap)?
-                    .format(self.integer_from_value(Some(duration_parts))? != 0);
+                let text =
+                    range(receiver, &self.heap)?.format(self.integer_from_value(Some(kind))?);
                 self.allocate_string(text).map(Value::Heap)
             }
             _ => Err(ExecutionFault::Internal(format!(
@@ -9384,6 +9671,10 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn bump_collection_version(&mut self, id: HeapId) {
+        *self.collection_versions.entry(id).or_default() += 1;
+    }
+
     fn collection_length_value(&self, length: usize, ty: IrType) -> Result<Value, ExecutionFault> {
         let IrType::Int(width) = ty else {
             return Err(ExecutionFault::Internal(
@@ -10161,6 +10452,15 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn ordering_holds(op: BinaryOp, order: std::cmp::Ordering) -> bool {
+        match op {
+            BinaryOp::Lt => order.is_lt(),
+            BinaryOp::LtEq => order.is_le(),
+            BinaryOp::Gt => order.is_gt(),
+            _ => order.is_ge(),
+        }
+    }
+
     fn execute_binary(
         &self,
         op: BinaryOp,
@@ -10172,6 +10472,19 @@ impl<'module> Interpreter<'module> {
                 BinaryOp::Eq => Ok(Value::Boolean(self.value_equals(left, right))),
                 BinaryOp::NotEq => Ok(Value::Boolean(!self.value_equals(left, right))),
                 BinaryOp::Identical => Ok(Value::Boolean(self.identity_equals(left, right))),
+                // `String` and `Char` carry the order the collections use.
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    let text = |id| match self.heap.get(id) {
+                        Some(HeapEntry::String(text) | HeapEntry::Char(text)) => Ok(text),
+                        _ => Err(Self::arithmetic_error(format!(
+                            "operator {op:?} is not defined for heap values"
+                        ))),
+                    };
+                    Ok(Value::Boolean(Self::ordering_holds(
+                        op,
+                        text(left)?.cmp(text(right)?),
+                    )))
+                }
                 _ => Err(Self::arithmetic_error(format!(
                     "operator {op:?} is not defined for heap values"
                 ))),
@@ -10226,6 +10539,9 @@ impl<'module> Interpreter<'module> {
                 BinaryOp::And => Ok(Value::Boolean(left && right)),
                 BinaryOp::Or => Ok(Value::Boolean(left || right)),
                 BinaryOp::Identical => Ok(Value::Boolean(left == right)),
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    Ok(Value::Boolean(Self::ordering_holds(op, left.cmp(&right))))
+                }
                 _ => Err(Self::arithmetic_error(format!(
                     "operator {op:?} is not defined for Boolean"
                 ))),
@@ -11064,6 +11380,25 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::StdinReadChar { .. }
         | InstKind::StdinReadBytes { .. }
         | InstKind::StdinReadExact { .. } => BrowserSupport::Excluded,
+        // The same rule for suspending input, and for raw input, cursor, and
+        // size operations, which need a terminal.
+        InstKind::StreamCall { binding, .. } => {
+            if binding.starts_with("std.io.stdin.")
+                || matches!(
+                    binding.as_str(),
+                    "std.terminal.size"
+                        | "std.terminal.control"
+                        | "std.terminal.raw_enter"
+                        | "std.terminal.raw_leave"
+                        | "std.terminal.read_key"
+                        | "std.terminal.read_key_async"
+                )
+            {
+                BrowserSupport::Excluded
+            } else {
+                BrowserSupport::BoundedHost
+            }
+        }
         // Environment access and native sockets require process/OS authority
         // and the native runtime. Browser execution rejects them in preflight
         // instead of attempting to emulate host permissions or networking.
@@ -11165,7 +11500,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         InstKind::HttpServerServeOnce { .. }
         | InstKind::HttpServerControlCreate
         | InstKind::HttpServerControlRequestShutdown { .. } => BrowserSupport::Excluded,
-        InstKind::HttpServerServeHttp3 { .. }
+        InstKind::HttpServerServeListener { .. }
+        | InstKind::HttpServerServeHttp3 { .. }
         | InstKind::HttpServerWebSocketServeHttp3Once { .. } => BrowserSupport::Excluded,
         InstKind::HttpServerWebSocketServeOnce { .. } => BrowserSupport::Excluded,
         InstKind::ConstString(_)
@@ -11197,6 +11533,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::DequeLength(_)
         | InstKind::DequeIsEmpty(_)
         | InstKind::DequeVersion(_)
+        | InstKind::ListVersion(_)
+        | InstKind::SetVersion(_)
         | InstKind::PriorityQueueLength(_)
         | InstKind::PriorityQueueIsEmpty(_)
         | InstKind::PriorityQueueVersion(_)
@@ -11255,6 +11593,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::SetContains { .. }
         | InstKind::SetRemove { .. }
         | InstKind::ArraySlice { .. }
+        | InstKind::SliceAssign { .. }
         | InstKind::Clone(_) => BrowserSupport::RuntimeCore,
         InstKind::Print(_)
         | InstKind::Println(_)
@@ -11263,6 +11602,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::FlushStdout { .. }
         | InstKind::FlushStderr { .. }
         | InstKind::IsCancelled
+        | InstKind::StackExhausted
         | InstKind::CancelShieldEnter
         | InstKind::CancelShieldExit => BrowserSupport::BoundedHost,
         InstKind::MutexAcquire { .. } | InstKind::MutexRelease { .. } => BrowserSupport::Excluded,
@@ -11337,8 +11677,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::JournalBegin
         | InstKind::JournalRecordSlot { .. }
         | InstKind::JournalRecordField { .. }
-        | InstKind::JournalCommit(_)
-        | InstKind::JournalRollback(_)
+        | InstKind::JournalCommit { .. }
+        | InstKind::JournalRollback { .. }
         | InstKind::NativeSliceValidate { .. }
         | InstKind::NativeSliceValue { .. }
         | InstKind::NativeSliceLength(_)

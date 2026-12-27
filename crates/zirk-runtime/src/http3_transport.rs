@@ -26,7 +26,6 @@ const DEFAULT_HTTP3_STREAMS_PER_CONNECTION: usize = 16;
 const MAX_HTTP3_SERVER_CONNECTIONS: usize = 256;
 // Keep slow QUIC handshakes from serializing admission for valid peers.
 const MAX_HTTP3_SERVER_HANDSHAKES: usize = 16;
-const MAX_HTTP3_SERVER_REQUESTS: usize = 65_536;
 // Four in-flight requests can each hold a 16 MiB request and response body.
 // Application body vectors are therefore capped at 128 MiB across this server,
 // alongside Quinn's separately bounded transport windows.
@@ -37,6 +36,20 @@ const HTTP3_CLOSE_REASON: &[u8] = b"request complete";
 #[allow(dead_code)] // Wired to the public listener lifecycle in the next step.
 const HTTP3_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Runs one response write, resetting the stream if the peer does not take it
+/// within `timeout`.
+macro_rules! write_h3 {
+    ($stream:ident.$method:ident($($argument:expr),*), $timeout:expr) => {
+        match tokio::time::timeout($timeout, $stream.$method($($argument),*)).await {
+            Ok(written) => written.map_err(|_| super::http_runtime::HttpRuntimeError::Protocol),
+            Err(_) => {
+                $stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                Err(super::http_runtime::HttpRuntimeError::Timeout)
+            }
+        }
+    };
+}
+
 struct Http3ServerAdmission {
     max_requests: usize,
     admitted_requests: std::sync::atomic::AtomicUsize,
@@ -45,6 +58,8 @@ struct Http3ServerAdmission {
     response_queue_bytes: std::sync::Arc<tokio::sync::Semaphore>,
     max_queued_response_bytes: usize,
     active_handler_tasks: std::sync::Mutex<HashSet<crate::task::TaskId>>,
+    /// Total time for a request body, and for the peer to take a response.
+    transfer_timeout: Duration,
 }
 
 impl Http3ServerAdmission {
@@ -64,6 +79,7 @@ impl Http3ServerAdmission {
             )),
             max_queued_response_bytes,
             active_handler_tasks: std::sync::Mutex::new(HashSet::new()),
+            transfer_timeout: crate::http_runtime::HTTP_SERVER_TRANSFER_TIMEOUT,
         })
     }
 
@@ -336,10 +352,14 @@ pub(crate) fn accept_websocket_endpoint(
             builder
                 .max_field_section_size(MAX_HTTP_HEADER_BYTES as u64)
                 .enable_extended_connect(true);
-            let mut server = builder
-                .build::<_, Bytes>(h3_quinn::Connection::new(connection))
-                .await
-                .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+            // The handshake writes to the peer, who may not be granting credit.
+            let mut server = tokio::time::timeout(
+                HTTP3_SERVER_IO_TIMEOUT,
+                builder.build::<_, Bytes>(h3_quinn::Connection::new(connection)),
+            )
+            .await
+            .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
+            .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
 
             for _ in 0..64 {
                 let resolver = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, server.accept())
@@ -376,16 +396,22 @@ pub(crate) fn accept_websocket_endpoint(
                                         return Ok(());
                                     }
                                 };
-                                let (_, mut stream) = resolver
-                                    .resolve_request()
-                                    .await
-                                    .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+                                let (_, mut stream) = tokio::time::timeout(
+                                    HTTP3_SERVER_IO_TIMEOUT,
+                                    resolver.resolve_request(),
+                                )
+                                .await
+                                .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
+                                .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
                                 let response = Response::builder()
                                     .status(http::StatusCode::SERVICE_UNAVAILABLE)
                                     .body(())
                                     .expect("fixed HTTP/3 busy response is valid");
-                                let _ = stream.send_response(response).await;
-                                let _ = stream.finish().await;
+                                let _ = write_h3!(
+                                    stream.send_response(response),
+                                    HTTP3_SERVER_IO_TIMEOUT
+                                );
+                                let _ = write_h3!(stream.finish(), HTTP3_SERVER_IO_TIMEOUT);
                             }
                         }
                     }
@@ -482,6 +508,7 @@ pub(crate) fn serve_endpoint(
 /// Serves HTTP/3 until the finite admission limit or an external shutdown
 /// signal. Shutdown stops new handshakes and streams immediately, then gives
 /// admitted Zirk handlers the configured cooperative drain interval.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_endpoint_with_shutdown(
     endpoint: Endpoint,
     max_requests: usize,
@@ -495,7 +522,6 @@ pub(crate) fn serve_endpoint_with_shutdown(
     handler: impl Fn(Request<Vec<u8>>) -> Http3ServerResponse + Clone + Send + 'static,
 ) -> Result<usize, super::http_runtime::HttpRuntimeError> {
     if max_requests == 0
-        || max_requests > MAX_HTTP3_SERVER_REQUESTS
         || max_connections == 0
         || max_connections > MAX_HTTP3_SERVER_CONNECTIONS
         || max_handshakes == 0
@@ -504,8 +530,8 @@ pub(crate) fn serve_endpoint_with_shutdown(
         || max_handler_tasks > 64
         || max_streams_per_connection == 0
         || max_streams_per_connection > MAX_HTTP3_REQUESTS_PER_CONNECTION
-        || max_queued_response_bytes < crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES
-        || max_queued_response_bytes > 128 * 1024 * 1024
+        || !(crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES..=128 * 1024 * 1024)
+            .contains(&max_queued_response_bytes)
         || drain_timeout > Duration::from_secs(3_600)
     {
         endpoint.close(VarInt::from_u32(0), HTTP3_CLOSE_REASON);
@@ -516,12 +542,27 @@ pub(crate) fn serve_endpoint_with_shutdown(
     let _handler_cancellation = ServerHandlerCancellation(Arc::clone(&admission));
     let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handshake_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_handshakes));
-    let mut accepted = 0;
     let mut connection_tasks = std::collections::VecDeque::new();
-    while accepted < max_connections && !admission.is_exhausted() {
+    while !admission.is_exhausted() {
         if *shutdown.borrow() {
             admission.request_shutdown();
             break;
+        }
+        // `max_connections` bounds the connections open at once; the request
+        // limit bounds the whole call.
+        connection_tasks.retain(|&task| {
+            let live = !crate::executor::task_is_terminal(task);
+            if !live {
+                crate::http_runtime::await_server_handler_task(task);
+            }
+            live
+        });
+        if connection_tasks.len() >= max_connections {
+            crate::network_future::block_on_current(async {
+                tokio::time::sleep(Duration::from_millis(2)).await
+            })
+            .map_err(map_network_future_error)?;
+            continue;
         }
         let accept_endpoint = endpoint.clone();
         let request_limit = admission.subscribe_to_limit();
@@ -540,7 +581,6 @@ pub(crate) fn serve_endpoint_with_shutdown(
         .map_err(map_network_future_error)?
         .map_err(|_| super::http_runtime::HttpRuntimeError::Transport)??;
         let Some(incoming) = incoming else { break };
-        accepted += 1;
         let handler = handler.clone();
         let connection_admission = std::sync::Arc::clone(&admission);
         let connection_served = std::sync::Arc::clone(&served);
@@ -672,10 +712,9 @@ async fn accept_http3_connection(
     if *request_limit.borrow() {
         return Ok(None);
     }
+    // Like a TCP listener, an idle endpoint waits for its next peer.
     tokio::select! {
-        accepted = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, endpoint.accept()) => {
-            accepted.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)
-        }
+        accepted = endpoint.accept() => Ok(accepted),
         _ = request_limit.changed() => Ok(None),
     }
 }
@@ -752,8 +791,11 @@ fn serve_connection(
                 return 0;
             }
             if let Some((producer, sender)) = producer
-                && let Err(error) =
-                    crate::http_runtime::pump_http_response_producer(producer, sender)
+                && let Err(error) = crate::http_runtime::pump_http_response_producer(
+                    producer,
+                    sender,
+                    crate::http_runtime::HTTP_SERVER_TRANSFER_TIMEOUT,
+                )
             {
                 task_failure
                     .lock()
@@ -832,10 +874,14 @@ async fn serve_connection_inner(
     // request path still applies its own method and body limits; this setting
     // only advertises the protocol capability to the peer.
     builder.enable_extended_connect(true);
-    let mut server = builder
-        .build::<_, Bytes>(h3_quinn::Connection::new(connection))
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+    // The handshake writes to the peer, who may not be granting credit.
+    let mut server = tokio::time::timeout(
+        HTTP3_SERVER_IO_TIMEOUT,
+        builder.build::<_, Bytes>(h3_quinn::Connection::new(connection)),
+    )
+    .await
+    .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
+    .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
     let mut served = 0;
     let mut accepted = 0;
     let mut streams = tokio::task::JoinSet::new();
@@ -880,7 +926,7 @@ async fn serve_connection_inner(
             Err(_) => return Err(super::http_runtime::HttpRuntimeError::Protocol),
         }
     }
-    let _ = server.shutdown(0).await;
+    let _ = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, server.shutdown(0)).await;
     // Keep the h3 connection driver alive until the peer has consumed the
     // response and closes its connection. Dropping `server` here closes QUIC
     // immediately and can discard response DATA that is still in flight.
@@ -902,7 +948,7 @@ async fn serve_h3_request_stream(
         return Err(super::http_runtime::HttpRuntimeError::InvalidRequest);
     }
     if admission.is_exhausted() {
-        reject_h3_request_stream(&mut stream).await?;
+        reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
         return Ok(false);
     }
     let mut request_limit = admission.subscribe_to_limit();
@@ -915,38 +961,43 @@ async fn serve_h3_request_stream(
             .map_err(|_| super::http_runtime::HttpRuntimeError::Cancelled)?,
         _ = request_limit.changed() => {
             if admission.is_exhausted() {
-                reject_h3_request_stream(&mut stream).await?;
+                reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
                 return Ok(false);
             }
             return Err(super::http_runtime::HttpRuntimeError::Cancelled);
         }
     };
     if admission.is_exhausted() {
-        reject_h3_request_stream(&mut stream).await?;
+        reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
         return Ok(false);
     }
 
     let (parts, ()) = request.into_parts();
     let mut body = Vec::new();
-    loop {
-        let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, stream.recv_data())
-            .await
-            .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
-            .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
-        let Some(mut chunk) = chunk else { break };
-        let size = chunk.remaining();
-        if body
-            .len()
-            .checked_add(size)
-            .is_none_or(|total| total > MAX_HTTP_BUFFERED_BODY_BYTES)
-        {
-            return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
+    tokio::time::timeout(admission.transfer_timeout, async {
+        loop {
+            let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, stream.recv_data())
+                .await
+                .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
+                .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+            let Some(mut chunk) = chunk else { break };
+            let size = chunk.remaining();
+            if body
+                .len()
+                .checked_add(size)
+                .is_none_or(|total| total > MAX_HTTP_BUFFERED_BODY_BYTES)
+            {
+                return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
+            }
+            body.extend_from_slice(&chunk.copy_to_bytes(size));
         }
-        body.extend_from_slice(&chunk.copy_to_bytes(size));
-    }
+        Ok::<_, super::http_runtime::HttpRuntimeError>(())
+    })
+    .await
+    .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
 
     if !admission.admit_request() {
-        reject_h3_request_stream(&mut stream).await?;
+        reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
         return Ok(false);
     }
 
@@ -979,50 +1030,48 @@ async fn serve_h3_request_stream(
     let (parts, body) = outgoing.into_parts();
     let mut response = Response::from_parts(parts, ());
     *response.version_mut() = Version::HTTP_3;
-    stream
-        .send_response(response)
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+    write_h3!(stream.send_response(response), admission.transfer_timeout)?;
     match body {
         Http3ResponseBody::Buffered(body) => {
             if body.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
                 return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
             }
             if !body.is_empty() {
-                stream
-                    .send_data(Bytes::from(body))
-                    .await
-                    .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+                write_h3!(
+                    stream.send_data(Bytes::from(body)),
+                    admission.transfer_timeout
+                )?;
             }
         }
         Http3ResponseBody::Stream(mut receiver) => loop {
-            let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, receiver.recv())
-                .await
-                .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?;
+            let Ok(chunk) = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, receiver.recv()).await
+            else {
+                // A dropped stream would end the truncated body cleanly.
+                stream.stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+                return Err(super::http_runtime::HttpRuntimeError::Timeout);
+            };
             match chunk {
                 Some(Ok(chunk)) => {
                     if chunk.len() > crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES {
                         return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
                     }
-                    stream
-                        .send_data(chunk)
-                        .await
-                        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+                    write_h3!(stream.send_data(chunk), admission.transfer_timeout)?;
                 }
-                Some(Err(_)) => return Err(super::http_runtime::HttpRuntimeError::Transport),
+                Some(Err(_)) => {
+                    stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
+                    return Err(super::http_runtime::HttpRuntimeError::Transport);
+                }
                 None => break,
             }
         },
     }
-    stream
-        .finish()
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+    write_h3!(stream.finish(), admission.transfer_timeout)?;
     Ok(true)
 }
 
 async fn reject_h3_request_stream<S>(
     stream: &mut h3::server::RequestStream<S, Bytes>,
+    timeout: Duration,
 ) -> Result<(), super::http_runtime::HttpRuntimeError>
 where
     S: h3::quic::SendStream<Bytes>,
@@ -1031,18 +1080,12 @@ where
         .status(503)
         .body(())
         .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
-    stream
-        .send_response(response)
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
-    stream
-        .send_data(Bytes::from_static(b"HTTP/3 request limit reached"))
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
-    stream
-        .finish()
-        .await
-        .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)
+    write_h3!(stream.send_response(response), timeout)?;
+    write_h3!(
+        stream.send_data(Bytes::from_static(b"HTTP/3 request limit reached")),
+        timeout
+    )?;
+    write_h3!(stream.finish(), timeout)
 }
 
 fn validate_request(
@@ -1666,6 +1709,10 @@ fn map_network_future_error(
         }
     }
 }
+
+#[cfg(test)]
+#[path = "http3_hostile_tests.rs"]
+mod hostile_peer_tests;
 
 #[cfg(test)]
 mod tests {

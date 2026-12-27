@@ -117,8 +117,10 @@ fn typed_union_injection_crosses_function_parameter_and_return_abi() {
         .split("\n}")
         .next()
         .expect("function body is terminated");
+    // The one allocation is the `StackOverflowError` of the entry stack check.
     assert!(
-        !widen.contains("call ptr @zirk_rt_alloc"),
+        widen.matches("call ptr @zirk_rt_alloc").count() == 1
+            && widen.contains("@zk.type.StackOverflowError"),
         "injecting and transporting this union must not allocate a managed wrapper: {widen}"
     );
 }
@@ -883,10 +885,18 @@ fn bundled_standard_package(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
 ) -> zirk_ast::Program {
-    let file = sources.add(SourceFile::new(
+    let mut file = SourceFile::new(
         "std.io/package.zrk",
         include_str!("../../../stdlib/std/io/package.zrk"),
-    ));
+    );
+    // As the loaders do: the library's contracts are known by their package.
+    file.set_identity(zirk_diagnostics::SourceIdentity {
+        package: "std.io".into(),
+        canonical_module_path: String::new(),
+        written_path: "std.io/package.zrk".into(),
+        package_root: "std.io".into(),
+    });
+    let file = sources.add(file);
     let tokens = tokenize(sources.file(file), sink);
     parse(sources.file(file), &tokens, sink)
 }
@@ -1430,8 +1440,8 @@ fn every_return_path_pops_its_own_gc_frame() {
     );
     assert_eq!(
         body.matches("call void @zirk_rt_pop_frame").count(),
-        4,
-        "one pop per return path plus the entry cancellation exit:\n{body}"
+        5,
+        "one pop per return path plus the entry cancellation and stack check exits:\n{body}"
     );
 }
 
@@ -1443,15 +1453,16 @@ fn a_reference_typed_local_is_pushed_as_a_gc_root() {
     );
     let body = function_body(&ir, "zk_main");
 
-    // Two roots, not one: `p` itself, plus design D4's own synthetic slot
-    // spilling `Point(1)`'s `Alloc` result the moment it is produced —
-    // before the constructor call that follows it, so a collection
-    // triggered by anything the constructor itself might allocate can never
-    // collect the object being constructed.
+    // `p` itself and design D4's own synthetic slot spilling `Point(1)`'s
+    // `Alloc` result the moment it is produced — before the constructor call
+    // that follows it, so a collection triggered by anything the constructor
+    // itself might allocate can never collect the object being constructed.
+    // The other eleven root the errors of the entry stack check and of the
+    // check after the constructor call.
     assert!(
-        body.contains("call void @zirk_rt_push_frame(ptr %gc_roots, i64 2)"),
+        body.contains("call void @zirk_rt_push_frame(ptr %gc_roots, i64 13)"),
         "a function with a named reference local plus its own D4 synthetic \
-         spill must push a frame of exactly two roots:\n{body}"
+         spill must root both, next to the error paths:\n{body}"
     );
     assert!(
         body.contains("<gc_root>"),

@@ -18,6 +18,7 @@
 //! error does not produce a dozen derived ones.
 
 mod checker;
+mod confusables;
 pub mod const_eval;
 pub mod constant_value;
 mod decorator_purity;
@@ -346,6 +347,9 @@ pub mod codes {
     pub const DECORATOR_REPEATABILITY: Code = Code::new("E0495");
     /// A decorator body reaches an effectful or unclassified operation.
     pub const DECORATOR_EFFECT: Code = Code::new("E0496");
+    /// Two names visible in the same scope that differ only by confusable
+    /// characters.
+    pub const CONFUSABLE_NAMES: Code = Code::new("W0497");
     /// A package declares or calls native code without requiring `native.call`.
     pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
 }

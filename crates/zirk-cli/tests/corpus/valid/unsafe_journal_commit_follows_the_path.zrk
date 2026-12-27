@@ -1,0 +1,106 @@
+import { stdout } from std.io;
+
+class ValidationError implements Throwable {
+    inmut reason: String;
+
+    construct(reason: String) {
+        this.reason = reason;
+    }
+
+    #override message(): String {
+        return this.reason;
+    }
+
+    #override code(): String {
+        return "VALIDATION";
+    }
+
+    #override cause(): Error? {
+        return null;
+    }
+
+    #override stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+class Pair {
+    mut a: Int32;
+    mut b: Int32;
+    construct(a: Int32, b: Int32) { this.a = a; this.b = b; }
+}
+
+// Whether the journal is still open is decided by the path that ran.
+fn fail(p: Pair, e: ValidationError): Void {
+    stdout.println(e.message());
+    stdout.println(p.a);
+    stdout.println(p.b);
+    p.a = 1;
+    p.b = 2;
+}
+
+// Writes published by the first iteration stay, and so do the later ones.
+fn commit_in_a_loop(p: Pair): Void {
+    try {
+        unsafe {
+            mut i: Int32 = 0;
+            while i < 3 {
+                p.a = p.a + 1;
+                commit {
+                    stdout.println("committed");
+                }
+                if i == 2 {
+                    throw ValidationError("loop");
+                }
+                i = i + 1;
+            }
+        }
+    } catch ValidationError(e) {
+        fail(p, e);
+    }
+}
+
+fn conditional_commit(p: Pair, publish: Boolean): Void {
+    try {
+        unsafe {
+            p.a = 10;
+            if publish {
+                commit {
+                    stdout.println("published");
+                }
+            }
+            p.b = 20;
+            throw ValidationError("branch");
+        }
+    } catch ValidationError(e) {
+        fail(p, e);
+    }
+}
+
+// The outer block still undoes what the inner one committed.
+fn inner_commit(p: Pair): Void {
+    try {
+        unsafe {
+            p.a = 5;
+            unsafe {
+                p.b = 6;
+                commit {
+                    stdout.println("inner committed");
+                }
+                p.a = 7;
+            }
+            p.b = 8;
+            throw ValidationError("nested");
+        }
+    } catch ValidationError(e) {
+        fail(p, e);
+    }
+}
+
+fn main(): Void {
+    mut p: Pair = Pair(1, 2);
+    commit_in_a_loop(p);
+    conditional_commit(p, true);
+    conditional_commit(p, false);
+    inner_commit(p);
+}
