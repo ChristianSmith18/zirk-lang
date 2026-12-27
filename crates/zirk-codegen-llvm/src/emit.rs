@@ -12571,7 +12571,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.value.out");
+                let out = self.entry_alloca(out_ty, "http.value.out");
                 self.builder
                     .build_call(
                         self.runtime.http_value_operation,
