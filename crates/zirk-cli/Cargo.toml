@@ -40,7 +40,10 @@ url.workspace = true
 ring.workspace = true
 zeroize.workspace = true
 http.workspace = true
-ureq = { version = "=3.5.0", default-features = false, features = ["rustls", "platform-verifier"] }
+# The `rustls` feature also bundles Mozilla's root certificates, which Zirk never
+# uses: registries trust the platform store or explicitly configured roots.
+# `_ring` is the crypto provider that feature selects; the exact pin covers it.
+ureq = { version = "=3.5.0", default-features = false, features = ["rustls-no-provider", "_ring", "platform-verifier"] }
 signal-hook = "0.3"
 
 [dev-dependencies]

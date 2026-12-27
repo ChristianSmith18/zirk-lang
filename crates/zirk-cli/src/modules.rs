@@ -573,7 +573,7 @@ impl Loader<'_> {
             .with_extension("")
             .display()
             .to_string()
-            .replace('/', ".");
+            .replace(['/', '\\'], ".");
         let mut source = SourceFile::new(path.display().to_string(), text);
         source.set_identity(zirk_diagnostics::SourceIdentity {
             package,
@@ -785,7 +785,7 @@ impl Loader<'_> {
 }
 
 /// Makes a path absolute and removes `.` and `..` without touching the filesystem.
-fn absolute_normalize(path: &Path) -> PathBuf {
+pub(crate) fn absolute_normalize(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
@@ -1486,7 +1486,7 @@ mod tests {
             frontend
                 .sources
                 .files()
-                .any(|(_, file)| file.name().ends_with("src/settings.zrk"))
+                .any(|(_, file)| Path::new(file.name()).ends_with("src/settings.zrk"))
         );
         assert!(!frontend.program.functions.iter().any(|function| {
             function.name.name.starts_with("$zirk.module.")

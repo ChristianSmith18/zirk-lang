@@ -58,6 +58,8 @@ fn native_check_and_run_use_the_shared_decorator_expansion_path() {
         let output = Command::new(compiler())
             .arg(command)
             .arg(&source)
+            // CI enables backend tracing, which also writes to stderr.
+            .env_remove("ZIRK_TRACE")
             .current_dir(&dir)
             .output()
             .expect("execute CLI decorator frontend");
@@ -152,6 +154,8 @@ fn native_frontend_expands_and_erases_all_five_decorator_targets() {
     let output = Command::new(compiler())
         .arg("run")
         .arg(&source)
+        // CI enables backend tracing, which also writes to stderr.
+        .env_remove("ZIRK_TRACE")
         .current_dir(&dir)
         .output()
         .expect("execute native five-target decorator fixture");
@@ -243,7 +247,7 @@ fn source_package_clients_import_generated_public_members_and_reject_stale_lock_
         "client must import the generated public member:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "0");
 
     std::fs::write(&api_path, api_source.replace("\"Int32\"", "\"String\""))
         .expect("change package output without refreshing the lock");

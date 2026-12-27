@@ -259,11 +259,15 @@ fn native_and_browser_generated_code_errors_keep_the_same_primary_location_and_o
 
 #[test]
 fn browser_and_native_catalog_rejections_keep_stable_diagnostics() {
-    let repository_root = root()
-        .canonicalize()
-        .expect("workspace root exists")
-        .to_string_lossy()
-        .into_owned();
+    // Native diagnostics name files with host paths, so compare them with
+    // forward slashes and without the Windows verbatim prefix.
+    let portable = |text: &str| text.replace(r"\\?\", "").replace('\\', "/");
+    let repository_root = portable(
+        &root()
+            .canonicalize()
+            .expect("workspace root exists")
+            .to_string_lossy(),
+    );
     for relative_path in [
         "demo/fixtures/61-member-invalid.zrk",
         "demo/fixtures/59-metodo-generado-colision.zrk",
@@ -301,7 +305,7 @@ fn browser_and_native_catalog_rejections_keep_stable_diagnostics() {
                             .as_ref()
                             .map(|location| (location.line, location.column)),
                         diagnostic.cause.as_ref().map(|cause| {
-                            cause
+                            portable(cause)
                                 .replace(&repository_root, "")
                                 .trim_start_matches('/')
                                 .to_owned()

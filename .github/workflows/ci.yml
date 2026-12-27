@@ -84,6 +84,9 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    # A hung test must not hold a runner until GitHub's six-hour limit. The
+    # slowest healthy system is expected to need a little over two hours.
+    timeout-minutes: 180
     strategy:
       # Un fallo en una plataforma no debe ocultar el estado de las demas:
       # necesitamos saber si el problema es de una o de todas.
@@ -91,6 +94,9 @@ jobs:
       # macOS volvio a la matriz al hacerse publico el repositorio: Actions
       # es gratis e ilimitado ahi, y el argumento de costo que lo habia
       # dejado fuera desaparecio. Ver ADR-004.
+      #
+      # linux-x86_64 fija ubuntu-24.04: ubuntu-latest ya es 26.04 y
+      # apt.llvm.org no publica LLVM 20 para esa version.
       #
       # aarch64-windows tambien sigue fuera: apila un riesgo nuevo sobre la
       # plataforma que todavia no esta estable.
@@ -101,9 +107,9 @@ jobs:
             || (inputs.platform_filter == 'auto'
               && inputs.test_filter == ''
               && inputs.runtime_test_filter == ''))
-          && '{"include":[{"name":"linux-x86_64","runner":"ubuntu-latest"},{"name":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"name":"windows-x86_64","runner":"windows-latest"},{"name":"macos-x86_64","runner":"macos-15-intel"},{"name":"macos-aarch64","runner":"macos-15"}]}'
+          && '{"include":[{"name":"linux-x86_64","runner":"ubuntu-24.04"},{"name":"linux-aarch64","runner":"ubuntu-24.04-arm"},{"name":"windows-x86_64","runner":"windows-latest"},{"name":"macos-x86_64","runner":"macos-15-intel"},{"name":"macos-aarch64","runner":"macos-15"}]}'
           || (inputs.platform_filter == 'linux-x86_64'
-            && '{"include":[{"name":"linux-x86_64","runner":"ubuntu-latest"}]}')
+            && '{"include":[{"name":"linux-x86_64","runner":"ubuntu-24.04"}]}')
           || (inputs.platform_filter == 'linux-aarch64'
             && '{"include":[{"name":"linux-aarch64","runner":"ubuntu-24.04-arm"}]}')
           || (inputs.platform_filter == 'macos-aarch64'
@@ -132,11 +138,35 @@ jobs:
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-${LLVM_VERSION}" >> "$GITHUB_ENV"
 
       # --- LLVM: macOS -----------------------------------------------------
-      - name: Instalar LLVM (macOS)
-        if: runner.os == 'macOS'
+      - name: Instalar LLVM (macOS ARM)
+        if: runner.os == 'macOS' && runner.arch == 'ARM64'
         run: |
           brew install "llvm@${LLVM_VERSION}" "lld@${LLVM_VERSION}"
           echo "LLVM_SYS_201_PREFIX=$(brew --prefix llvm@${LLVM_VERSION})" >> "$GITHUB_ENV"
+
+      # Homebrew no longer ships Intel bottles for llvm@20, so installing it
+      # there compiles LLVM from source for hours. conda-forge still publishes
+      # the same version, static libraries included.
+      - name: Instalar LLVM (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        uses: mamba-org/setup-micromamba@v2
+        with:
+          environment-name: llvm
+          create-args: >-
+            -c conda-forge
+            llvmdev=${{ env.LLVM_FULL_VERSION }}
+            lld=${{ env.LLVM_FULL_VERSION }}
+          init-shell: none
+          cache-environment: true
+
+      # The conda libraries use @rpath install names, so test binaries need the
+      # environment's lib directory on their search path.
+      - name: Declarar prefijo de LLVM (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          prefix="$MAMBA_ROOT_PREFIX/envs/llvm"
+          echo "LLVM_SYS_201_PREFIX=$prefix" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_X86_64_APPLE_DARWIN_RUSTFLAGS=-C link-arg=-Wl,-rpath,$prefix/lib" >> "$GITHUB_ENV"
 
       # --- LLVM: Windows ---------------------------------------------------
       # NO se usa la distribucion oficial de LLVM para Windows. Se probaron sus
@@ -239,6 +269,12 @@ jobs:
       - name: Build
         if: inputs.test_filter == '' && inputs.runtime_test_filter == ''
         run: cargo build --workspace
+
+      # The parity suites run this example as a separate process. Focused
+      # `cargo test --test ...` steps do not build it on their own.
+      - name: Build browser interpreter harness
+        if: inputs.test_filter == '' && inputs.runtime_test_filter == ''
+        run: cargo build -p zirk-browser --example interp_repro
 
       # A permission-isolation E2E clears the child process environment. Restore
       # the native linker/SDK variables before running conformance on Windows.
@@ -446,7 +482,8 @@ jobs:
 
       - name: Tests
         if: inputs.test_filter == '' && inputs.runtime_test_filter == ''
-        run: cargo test --workspace -- --test-threads=1 --nocapture
+        # Report every failing suite in one run instead of stopping at the first.
+        run: cargo test --workspace --no-fail-fast -- --test-threads=1 --nocapture
         env:
           RUST_BACKTRACE: "1"
           # Trazas del backend: un fallo dentro de LLVM puede abortar sin dejar

@@ -17,6 +17,7 @@ use std::time::UNIX_EPOCH;
 use cap_fs_ext::DirExt as _;
 use cap_std::ambient_authority;
 use cap_std::fs::{Dir, OpenOptions, ReadDir};
+#[cfg(unix)]
 use notify::Watcher as _;
 use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
@@ -26,14 +27,22 @@ pub const MAX_LINE_BYTES: usize = 1024 * 1024;
 pub const MAX_OPEN_FILES: usize = 256;
 pub const MAX_OPEN_DIRECTORIES: usize = 128;
 pub const MAX_TEMPORARY_RESOURCES: usize = 128;
+// Advisory locks and watchers are Unix-only: other hosts report a typed
+// `Unsupported` error, so their supporting items are unused there.
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_OPEN_LOCKS: usize = 128;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_OPEN_WATCHERS: usize = 32;
 pub const MAX_DIRECTORY_DEPTH: u32 = 64;
 pub const MAX_DIRECTORY_ENTRIES: u64 = 1_000_000;
 pub const MAX_DIRECTORY_BYTES: u64 = 1_u64 << 40;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_WATCHER_QUEUE_CAPACITY: u32 = 256;
+#[cfg_attr(not(unix), allow(dead_code))]
 pub const MAX_WATCHED_DIRECTORIES: u64 = 1_024;
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_WATCH_PATHS_PER_EVENT: usize = 128;
+#[cfg_attr(not(unix), allow(dead_code))]
 const MAX_WATCH_EVENT_PATH_BYTES: usize = 4_096;
 
 const FLAG_READ: u32 = 1;
@@ -269,11 +278,13 @@ static LOCK_COUNT: AtomicUsize = AtomicUsize::new(0);
 static FILE_LOCKS: OnceLock<Mutex<HashMap<u64, FileLockResource>>> = OnceLock::new();
 static LOCKED_FILE_HANDLES: OnceLock<Mutex<HashSet<u64>>> = OnceLock::new();
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FileLockResource {
     file: cap_std::fs::File,
     file_handle: u64,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct FileWatcherResource {
     root: PathBuf,
     recursive: bool,
@@ -285,6 +296,7 @@ struct FileWatcherResource {
     closed_reported: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 enum WatcherRecord {
     Created(String),
     Modified(String),
@@ -310,6 +322,7 @@ struct AcquiredFileLock {
     native_locked: bool,
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 struct WatcherReservation {
     committed: bool,
 }
@@ -659,6 +672,7 @@ fn register_watcher_waiter(handle: u64) -> Result<WatcherWaiterRegistration, FsE
     Ok(WatcherWaiterRegistration { waiters, target })
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn map_notify_error(error: notify::Error) -> FsError {
     match error.kind {
         notify::ErrorKind::Io(error) => map_io(error),
@@ -669,6 +683,7 @@ fn map_notify_error(error: notify::Error) -> FsError {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn watcher_record_from_notify_error(error: notify::Error) -> WatcherRecord {
     if matches!(error.kind, notify::ErrorKind::WatchNotFound) {
         WatcherRecord::Closed
@@ -677,6 +692,7 @@ fn watcher_record_from_notify_error(error: notify::Error) -> WatcherRecord {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn watcher_record_from_kind(marker: char, path: String) -> WatcherRecord {
     match marker {
         'c' => WatcherRecord::Created(path),
@@ -687,6 +703,7 @@ fn watcher_record_from_kind(marker: char, path: String) -> WatcherRecord {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn watcher_event_marker(kind: &notify::EventKind) -> Option<char> {
     use notify::event::{EventKind, ModifyKind};
     match kind {
@@ -698,6 +715,7 @@ fn watcher_event_marker(kind: &notify::EventKind) -> Option<char> {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn watcher_event_path(root: &HostPath, event_path: &HostPath, marker: char) -> Option<String> {
     let absolute = if event_path.is_absolute() {
         event_path.to_path_buf()
@@ -743,6 +761,7 @@ fn encode_watcher_record(record: WatcherRecord) -> String {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 fn enqueue_watcher_record(
     sender: &mpsc::SyncSender<WatcherRecord>,
     overflow: &AtomicBool,
@@ -2131,6 +2150,7 @@ impl TemporaryReservation {
     }
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl WatcherReservation {
     fn reserve() -> Result<Self, FsError> {
         WATCHER_COUNT
@@ -2174,6 +2194,7 @@ fn locked_file_handles() -> &'static Mutex<HashSet<u64>> {
     LOCKED_FILE_HANDLES.get_or_init(|| Mutex::new(HashSet::new()))
 }
 
+#[cfg_attr(not(unix), allow(dead_code))]
 impl LockReservation {
     fn reserve() -> Result<Self, FsError> {
         LOCK_COUNT
@@ -2239,8 +2260,8 @@ fn acquire_file_lock_resource(
 ) -> Result<AcquiredFileLock, FsError> {
     #[cfg(not(unix))]
     {
-        let _ = (file_handle, exclusive, nonblocking);
-        return Err(FsError::Unsupported);
+        let _ = (file_handle, exclusive, nonblocking, cancellation);
+        Err(FsError::Unsupported)
     }
 
     #[cfg(unix)]
@@ -2378,11 +2399,11 @@ fn register_acquired_file_lock(mut acquired: AcquiredFileLock) -> u64 {
 }
 
 fn release_file_lock(handle: u64) -> Result<(), FsError> {
-    #[cfg(windows)]
-    return Err(FsError::Unsupported);
-
     #[cfg(not(unix))]
-    return Err(FsError::Unsupported);
+    {
+        let _ = handle;
+        Err(FsError::Unsupported)
+    }
 
     #[cfg(unix)]
     {
@@ -2592,8 +2613,9 @@ fn cleanup_temporary_resource(resource: &TemporaryResource) -> Result<(), FsErro
 }
 
 fn temporary_create(parent_path: &str, is_directory: bool) -> Result<FilesystemOut, FsError> {
-    #[cfg(windows)]
-    return Err(FsError::Unsupported);
+    if cfg!(windows) {
+        return Err(FsError::Unsupported);
+    }
 
     let operation = if is_directory {
         "temporary.directory"
@@ -3130,6 +3152,9 @@ fn open_authorized_directory(
     if !same_cap_metadata_snapshot(&expected, &current) {
         return Err(FsError::InvalidPath);
     }
+    // Windows compares the opened handle with the resolved path below.
+    #[cfg(not(unix))]
+    let _ = current;
     let dir = resolved
         .parent
         .open_dir_nofollow(&resolved.name)

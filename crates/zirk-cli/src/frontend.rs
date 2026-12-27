@@ -3241,7 +3241,12 @@ fn project_global_specs(
             type_source: global
                 .from
                 .as_ref()
-                .map(|source| project.root.join(source).to_string_lossy().into_owned()),
+                // Match the loader's file names, whose separators are native.
+                .map(|source| {
+                    crate::modules::absolute_normalize(&project.root.join(source))
+                        .display()
+                        .to_string()
+                }),
             readonly: global.readonly,
             has_explicit_default: global.default.is_some(),
             default_function: Some(format!("$zirk.global.default.{index}")),

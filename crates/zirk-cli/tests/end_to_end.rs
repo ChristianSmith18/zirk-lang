@@ -16,8 +16,8 @@ use std::process::{Command, Stdio};
 type TestCommand = Command;
 
 // Native project startup can compile substantial standard-library code before
-// binding the test server. Keep loopback clients alive for up to one minute.
-const LOOPBACK_CONNECT_ATTEMPTS: usize = 1_200;
+// binding the test server. Keep loopback clients alive for up to ten minutes.
+const LOOPBACK_CONNECT_ATTEMPTS: usize = 12_000;
 
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
@@ -48,10 +48,118 @@ fn corpus(kind: &str) -> PathBuf {
 /// A private working directory per test, so parallel runs do not collide over
 /// the `build/` directory.
 fn workspace(name: &str) -> PathBuf {
+    watch_current_test();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("working directory");
     dir
+}
+
+/// Limit for a spawned `zirk run` to reach its first network or filesystem
+/// step. It covers compiling and linking the fixture, which can take over three
+/// minutes for a framework demo on a busy Intel runner; it does not bound the
+/// behavior under test.
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether a failed connection only means that the fixture is still compiling.
+/// Windows retries a refused loopback connection, so it reports a timeout.
+fn listener_is_not_ready(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Longest time a single test may take. The slowest one, the valid corpus,
+/// needs fifteen minutes on the Windows runner.
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Ends the test binary, naming the test, when one waits forever for a peer
+/// that already gave up. Without it the whole CI job hangs with no evidence.
+fn watch_current_test() {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, Once};
+    use std::thread::ThreadId;
+    use std::time::Instant;
+
+    static RUNNING: Mutex<Option<HashMap<ThreadId, (String, Instant)>>> = Mutex::new(None);
+    static WATCHDOG: Once = Once::new();
+
+    struct Finished(ThreadId);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            if let Ok(mut running) = RUNNING.lock()
+                && let Some(running) = running.as_mut()
+            {
+                running.remove(&self.0);
+            }
+        }
+    }
+    thread_local! {
+        static GUARD: Finished = {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed").to_owned();
+            RUNNING
+                .lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(thread.id(), (name, Instant::now()));
+            Finished(thread.id())
+        };
+    }
+
+    GUARD.with(|_| {});
+    WATCHDOG.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let running = RUNNING.lock().unwrap();
+                let stuck = running.iter().flatten().find_map(|(_, (name, started))| {
+                    (started.elapsed() > TEST_LIMIT).then(|| name.clone())
+                });
+                if let Some(name) = stuck {
+                    eprintln!("test {name} did not finish within {TEST_LIMIT:?}; stopping");
+                    std::process::exit(101);
+                }
+            }
+        });
+    });
+}
+
+/// Waits for a spawned server fixture, failing instead of hanging when its peer
+/// gave up first and the server keeps waiting for a connection.
+fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let limit = STARTUP_TIMEOUT * 2;
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the Zirk fixture did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().expect("read fixture stdout"),
+        stderr: stderr.join().expect("read fixture stderr"),
+    })
 }
 
 /// Makes the legacy test fixtures that use a function named `main` call it
@@ -2411,6 +2519,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -2718,6 +2827,7 @@ fn capability_requirements_are_not_consent_and_denial_stays_local() {
         .args(["permissions", "inspect", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("inspect the capability tree");
     assert!(inspection.status.success());
@@ -2732,6 +2842,7 @@ fn capability_requirements_are_not_consent_and_denial_stays_local() {
         .current_dir(&project)
         .env_clear()
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PATH", &toolchain_path)
         .env("APPROVAL_FIXTURE_VALUE", "must-not-be-read")
         .output()
@@ -2772,6 +2883,7 @@ fn capability_requirements_are_not_consent_and_denial_stays_local() {
         .args(["permissions", "approve", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("reject the removed blanket approval command");
     assert!(!blanket.status.success());
@@ -2813,6 +2925,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
         .arg("install")
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("lock local permission dependency");
     assert!(
@@ -2827,6 +2940,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
         .current_dir(&project)
         .env_clear()
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PATH", &toolchain_path)
         .env("DEPENDENCY_ONLY_VALUE", "must-not-be-read")
         .output()
@@ -2896,6 +3010,7 @@ import { stdout } from std.io;
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("SINK_TEST_SECRET", "never-send-this-in-plaintext")
         .output()
         .expect("run compiled secret sink fixture");
@@ -3083,6 +3198,7 @@ fn bundled_std_http_get_and_head_return_managed_responses_under_an_exact_grant()
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.http GET program");
     eprintln!(
@@ -3207,6 +3323,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -3290,12 +3407,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -3363,7 +3481,7 @@ fn main(): Void {{
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "{}{}",
@@ -3502,6 +3620,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved WebSocket client");
     assert!(
@@ -3661,6 +3780,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -3771,6 +3891,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("HTTP_CONTROL_FIXTURE", "ok")
         .output()
         .unwrap();
@@ -3852,6 +3973,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -3957,6 +4079,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -4026,6 +4149,7 @@ fn bundled_std_http1_client_interoperates_with_independent_hyper_peer() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled-Zirk HTTP/1.1 client against Hyper peer");
     assert!(
@@ -4206,6 +4330,7 @@ fn bundled_std_http_client_reuses_connection_and_scopes_cookie_jar() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved reusable HTTP client program");
     assert!(
@@ -4424,6 +4549,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved generic redirect fixture");
     assert!(
@@ -4580,6 +4706,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved JSON redirect fixture");
     assert!(
@@ -4719,6 +4846,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved streamed redirect fixture");
     assert!(
@@ -4832,6 +4960,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HEAD redirect fixture");
     assert!(
@@ -4931,6 +5060,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run duplicate Location redirect fixture");
     assert!(
@@ -5032,6 +5162,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved SameOrigin redirect fixture");
     assert!(
@@ -5096,6 +5227,7 @@ fn http_client_options_enforce_response_header_timeout() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP timeout fixture");
     assert!(
@@ -5165,6 +5297,7 @@ fn http_client_options_enforce_tls_connect_timeout() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTPS timeout fixture");
     assert!(
@@ -5262,6 +5395,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run shared HTTP client program");
     assert!(
@@ -5376,6 +5510,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run HTTP client close cancellation fixture");
     assert!(
@@ -5553,6 +5688,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved retry client program");
     assert!(
@@ -5677,6 +5813,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTPS pooled client");
     assert!(
@@ -5873,6 +6010,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP/2 pooled client");
     assert!(
@@ -5916,7 +6054,7 @@ fn bundled_std_http_explicit_cache_reuses_get_and_revalidates_query() {
         ] {
             // Permission approval and compiler startup can take several
             // seconds under emulation; the socket is bound before either runs.
-            let deadline = Instant::now() + Duration::from_secs(30);
+            let deadline = Instant::now() + STARTUP_TIMEOUT;
             let (stream, _) = loop {
                 match listener.accept() {
                     Ok(accepted) => break accepted,
@@ -6037,6 +6175,7 @@ fn bundled_std_http_explicit_cache_reuses_get_and_revalidates_query() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run explicitly cached HTTP client");
     assert!(
@@ -6091,6 +6230,7 @@ fn bundled_std_http_get_fails_closed_without_a_network_approval() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run unapproved std.http GET program");
     assert!(
@@ -6330,6 +6470,7 @@ fn bundled_std_http_query_and_text_post_use_exact_grant_and_media_contracts() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -6551,7 +6692,7 @@ fn bundled_std_net_tls_client_completes_approved_trusted_public_api_handshake() 
         .unwrap()
         .alpn_protocols = vec![b"zirktest/1".to_vec()];
     let server = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let (socket, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -6636,6 +6777,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved Zirk TLS client");
     let server_result = server.join().expect("TLS fixture should not panic");
@@ -6684,7 +6826,7 @@ fn bundled_std_net_tcp_upgrades_the_same_authorized_socket_to_tls() {
         .unwrap()
         .alpn_protocols = vec![b"zirk-upgrade/1".to_vec()];
     let server = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let (socket, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -6778,6 +6920,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved Zirk TCP-to-TLS upgrade");
     let server_result = server.join().expect("upgrade fixture should not panic");
@@ -6830,7 +6973,7 @@ fn bundled_std_net_tls_client_identity_completes_approved_mutual_authentication(
     let address = listener.local_addr().unwrap();
     let origin = format!("https://127.0.0.1:{}", address.port());
     let server = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let (socket, _) = loop {
             match listener.accept() {
                 Ok(connection) => break connection,
@@ -6946,6 +7089,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved Zirk mTLS client");
     let server_result = server.join().expect("mTLS fixture should not panic");
@@ -7093,6 +7237,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved invalid TLS identity cases");
     assert!(
@@ -7178,12 +7323,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk TLS server");
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -7234,7 +7380,7 @@ fn main(): Void {{
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -7343,13 +7489,14 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk mTLS server");
 
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let unauthenticated_socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -7451,7 +7598,7 @@ fn main(): Void {{
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -7517,6 +7664,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7527,7 +7675,7 @@ fn main(): Void {{
             .build()
             .map_err(|error| error.to_string())?;
         runtime.block_on(async move {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let socket = loop {
                 match tokio::net::TcpStream::connect(address).await {
                     Ok(socket) => break socket,
@@ -7564,7 +7712,7 @@ fn main(): Void {{
         })
     });
 
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -7773,6 +7921,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7784,7 +7933,7 @@ fn main(): Void {{
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let mut stream = loop {
                 match std::net::TcpStream::connect(address) {
                     Ok(stream) => break stream,
@@ -7840,7 +7989,7 @@ fn main(): Void {{
         !bodies[2].contains("internal secret"),
         "internal error details must not reach the client"
     );
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -7856,7 +8005,7 @@ fn main(): Void {{
         bodies[1]
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "request-closed\nrequest-closed\nrequest-closed\napplication-closed\nserved"
     );
 }
@@ -7893,13 +8042,14 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the FastAPI-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for (path, body) in [("/items/2", "3"), ("/items/0", "3"), ("/items/9", "3")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -7916,14 +8066,14 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -7966,7 +8116,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         !responses[2].contains("internal database credential detail"),
         "internal exception details must not reach clients"
     );
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8011,13 +8161,14 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start the NestJS-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for authorization in [None, Some("Bearer demo")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8034,14 +8185,14 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8077,7 +8228,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     assert!(responses[0].ends_with("unauthorized"), "{}", responses[0]);
     assert!(responses[1].starts_with("HTTP/1.1 200"), "{}", responses[1]);
     assert!(responses[1].ends_with("catalog:1:1"), "{}", responses[1]);
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8111,6 +8262,7 @@ fn spring_like_demo_commits_rolls_back_and_closes_transactions() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run the Spring-like service demo");
     assert!(
@@ -8245,6 +8397,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run generated startup cleanup fixture");
     assert!(
@@ -8254,7 +8407,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "closed-first\nstartup failure retained\ncleanup failure retained"
     );
 }
@@ -8340,12 +8493,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk server with throwing handler");
     let peer = std::thread::spawn(move || {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let mut responses = Vec::new();
         for path in ["/fail", "/structured", "/middleware-error", "/ok"] {
             let mut stream = loop {
@@ -8372,7 +8526,7 @@ fn main(): Void {{
         }
         responses
     });
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -8476,12 +8630,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk HTTPS server");
     let client = std::thread::spawn(move || -> Result<String, String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -8557,7 +8712,7 @@ fn main(): Void {{
     let response = response.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.ends_with("secure /ping"), "{response}");
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8635,6 +8790,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -8717,12 +8873,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let client = std::thread::spawn(move || -> Result<Vec<u8>, String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let mut socket = loop {
             match std::net::TcpStream::connect(address) {
                 Ok(socket) => break socket,
@@ -8747,7 +8904,7 @@ fn main(): Void {{
             .map_err(|error| error.to_string())?;
         Ok(response)
     });
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8855,13 +9012,14 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled HTTP/2 TLS server");
 
     let client = std::thread::spawn(move || -> Result<(), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(address) {
                 Ok(socket) => break socket,
@@ -8959,7 +9117,7 @@ fn main(): Void {{
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -9064,6 +9222,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -9198,12 +9357,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -9307,7 +9467,7 @@ fn main(): Void {{
     }
     let response = result.unwrap();
     assert_eq!(response, (200, "h2 2".to_owned()));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -9323,7 +9483,7 @@ fn main(): Void {{
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -9442,12 +9602,13 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .unwrap();
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -9584,7 +9745,7 @@ fn main(): Void {{
         );
     }
     assert_eq!(result.unwrap(), (200, "h2:hello".to_owned()));
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -9650,6 +9811,7 @@ fn bundled_std_net_tls_client_uses_approved_origin_and_tls_handshake() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net TLS client");
     assert!(
@@ -9733,6 +9895,7 @@ fn bundled_std_net_tcp_stream_runs_an_approved_loopback_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net TCP program");
     assert!(
@@ -9813,6 +9976,7 @@ fn bundled_std_net_udp_socket_runs_an_approved_loopback_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net UDP program");
     assert!(
@@ -9906,6 +10070,7 @@ fn bundled_std_net_udp_bound_socket_uses_separate_listen_and_send_grants() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -9922,7 +10087,7 @@ fn bundled_std_net_udp_bound_socket_uses_separate_listen_and_send_grants() {
 
     let mut remaining = String::new();
     output.read_to_string(&mut remaining).unwrap();
-    let status = run.wait_with_output().unwrap();
+    let status = wait_within_limit(run).unwrap();
     assert!(
         status.status.success(),
         "stdout: {remaining}\nstderr: {}",
@@ -9969,6 +10134,7 @@ fn bundled_std_net_dns_resolves_only_an_approved_origin() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net DNS program");
     assert!(
@@ -10027,6 +10193,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run listener without listen approval");
     assert!(
@@ -10072,6 +10239,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net listener program");
     assert!(
@@ -10221,11 +10389,12 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
         .expect("start SSE server");
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     let mut client = loop {
         match TcpStream::connect(address) {
             Ok(stream) => break stream,
@@ -10280,7 +10449,7 @@ fn main(): Void {{
         "omitting heartbeat_ms must disable heartbeats: {quiet_response:?}"
     );
 
-    let output = server.wait_with_output().unwrap();
+    let output = wait_within_limit(server).unwrap();
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",
@@ -10431,6 +10600,7 @@ fn bundled_http_server_invokes_handler_on_accepted_stream() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP server program");
     assert!(
@@ -10585,6 +10755,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -10598,15 +10769,12 @@ fn main(): Void {{
         let mut responses = Vec::new();
         for body in requests {
             let mut stream = None;
-            // First run compiles the server in this workspace; allow slower
-            // native Linux CI hosts enough time before treating startup as a
-            // bind failure.
-            for _ in 0..500 {
+            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
                 if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                     stream = Some(connected);
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(50));
             }
             let mut stream = stream.expect("multipart server should accept a connection");
             write!(stream, "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=\"zirk-boundary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -10617,7 +10785,7 @@ fn main(): Void {{
         }
         responses
     });
-    let output = run.wait_with_output().expect("wait for multipart server");
+    let output = wait_within_limit(run).expect("wait for multipart server");
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -10752,6 +10920,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP QUERY server program");
     assert!(
@@ -12988,7 +13157,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "stream write complete\n"
     );
     assert_eq!(
@@ -13093,6 +13262,7 @@ class JsonFlag implements HTTPJsonSerializable<JsonFlag> {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -13242,6 +13412,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled URL-encoded form request");
     assert!(
@@ -13459,6 +13630,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled-Zirk SSE client");
     assert!(
@@ -13626,6 +13798,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled streaming HTTP upload");
     assert!(
@@ -13712,6 +13885,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run streaming producer error fixture");
     assert!(
@@ -13831,6 +14005,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run buffered response stream transfer");
     assert!(
@@ -13925,6 +14100,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -14142,6 +14318,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PROXY_AUTH", "user:secret")
         .output()
         .expect("run authenticated HTTP proxy fixture");
@@ -14276,6 +14453,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PROXY_AUTH", "user:secret")
         .output()
         .unwrap();
@@ -14368,11 +14546,10 @@ fn bundled_http_client_uses_authenticated_proxy_for_custom_root_tunnel() {
             .unwrap();
         runtime.block_on(async move {
             let listener = tokio::net::TcpListener::from_std(proxy_listener).unwrap();
-            let (socket, _) =
-                tokio::time::timeout(std::time::Duration::from_secs(10), listener.accept())
-                    .await
-                    .unwrap()
-                    .unwrap();
+            let (socket, _) = tokio::time::timeout(STARTUP_TIMEOUT, listener.accept())
+                .await
+                .unwrap()
+                .unwrap();
             let acceptor = tokio_rustls::TlsAcceptor::from(proxy_server_config);
             let tls =
                 tokio::time::timeout(std::time::Duration::from_secs(10), acceptor.accept(socket))
@@ -14504,6 +14681,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PROXY_AUTH", "user:secret")
         .output()
         .expect("run HTTPS client through explicit proxy");
@@ -14557,6 +14735,7 @@ fn bundled_std_net_interfaces_returns_an_approved_typed_snapshot() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved interface inspection program");
     assert!(
@@ -14604,6 +14783,7 @@ fn bundled_std_net_interfaces_denies_snapshot_without_authority() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run interface inspection without authority");
     assert!(
@@ -14677,6 +14857,7 @@ fn bundled_std_net_local_streams_run_an_approved_unix_socket_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved local socket program");
     assert!(
@@ -14750,6 +14931,7 @@ fn bundled_std_net_local_streams_run_an_approved_named_pipe_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved named pipe program");
     assert!(
@@ -14792,6 +14974,7 @@ fn bundled_std_net_local_listener_denies_missing_authority_before_path_creation(
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run local listener without listen authority");
     assert!(
@@ -16510,7 +16693,7 @@ fn main(): Void {
         .spawn()
         .expect("start async lock contention fixture");
 
-    let deadline = Instant::now() + Duration::from_secs(10);
+    let deadline = Instant::now() + STARTUP_TIMEOUT;
     while !progress.exists() && Instant::now() < deadline {
         if let Some(status) = child.try_wait().expect("poll Zirk process") {
             let output = child
@@ -16530,7 +16713,7 @@ fn main(): Void {
     assert_eq!(unlock_result, 0, "release the external contention lock");
     drop(host_lock);
 
-    let output = child.wait_with_output().expect("collect async lock output");
+    let output = wait_within_limit(child).expect("collect async lock output");
     assert!(
         sibling_progressed_while_locked,
         "the sibling async write should finish while the host still holds the lock; stdout: {}; stderr: {}",
