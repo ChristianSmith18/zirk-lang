@@ -1,5 +1,8 @@
 package std.net.tls;
 
+import { NetworkCause } from std.net::cause;
+import { TLSOptions } from std.net::options;
+
 share enum TLSError {
     InvalidAddress,
     PermissionDenied,
@@ -44,7 +47,12 @@ share class TLSResourceError implements Error {
 
     message(): String { return this.reason.to_string(); }
     code(): String { return "TLS_RESOURCE"; }
-    cause(): Error? { return null; }
+    cause(): Error? {
+        match NetworkCause.last() {
+            null => { return null; }
+            found => { return found; }
+        };
+    }
 }
 
 // TLS 1.3, system trust roots, SNI, and hostname/certificate validation are
@@ -60,6 +68,47 @@ share class TLSStream implements Resource<TLSResourceError> {
             Error(error) => TLSStream.connect_error(error);
         };
     }
+
+    // Like `connect`, with timeouts.
+    static connect_with_socket_options(
+        endpoint: String,
+        options: TLSOptions,
+    ): Result<TLSStream, TLSError> {
+        inmut text = options.encoded() + "\n" + endpoint;
+        return match TLSStream.run(50, 0 as UInt64, text) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TLSStream.connect_ok(TLSStream(handle));
+                Error(_) => TLSStream.connect_error(TLSError.Io);
+            };
+            Error(error) => TLSStream.connect_error(error);
+        };
+    }
+
+    // Changes the read and write timeouts that `options` sets.
+    configure(options: TLSOptions): Result<Void, TLSError> {
+        return match TLSStream.run(51, this.handle, options.encoded()) {
+            Ok(_) => TLSStream.done();
+            Error(error) => TLSStream.failed(error);
+        };
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
+    }
+
+    private static run(op: Int32, handle: UInt64, text: String): Result<String, TLSError> {
+        mut data: Array<Byte> = Array(0);
+        return TLSStream.operation_native(op, handle, text, data);
+    }
+
+    private static done(): Result<Void, TLSError> { return Ok(TLSStream.nothing()); }
+    private static nothing(): Void { return; }
+    private static failed(error: TLSError): Result<Void, TLSError> { return Error(error); }
 
     static connect_with_trust_roots(
         endpoint: String,
@@ -123,6 +172,18 @@ share class TLSStream implements Resource<TLSResourceError> {
 
     read(max_bytes: UInt64): TLSReadResult<Array<Byte>> {
         return TLSStream.read_native(this.handle, max_bytes);
+    }
+
+    // How many bytes the last `write_all` handed to the operating system
+    // before it ran out of time.
+    accepted_bytes(): UInt64 {
+        return match TLSStream.run(52, this.handle, "") {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(accepted) => accepted;
+                Error(_) => 0 as UInt64;
+            };
+            Error(_) => 0 as UInt64;
+        };
     }
 
     write_all(bytes: Array<Byte>): Result<Void, TLSError> {

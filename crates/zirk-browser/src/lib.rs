@@ -224,6 +224,7 @@ fn check_source_with_packages(
     let file = sources.add(SourceFile::new(virtual_name, source));
     let mut sink = DiagnosticSink::new();
     let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
+    let tokens = zirk_parser::expand_std_net_namespace(tokens);
     let mut program = zirk_parser::parse(sources.file(file), &tokens, &mut sink);
     let derives_json_codec = program.classes.iter().any(|class| {
         class.implements.iter().any(|implemented| {
@@ -320,7 +321,10 @@ fn check_source_with_packages(
             });
             let package_file = sources.add(file);
             package_file_ids.insert(relative.clone(), package_file.0);
-            let tokens = zirk_lexer::tokenize(sources.file(package_file), &mut sink);
+            let tokens = zirk_parser::expand_std_net_namespace(zirk_lexer::tokenize(
+                sources.file(package_file),
+                &mut sink,
+            ));
             let package_program =
                 zirk_parser::parse(sources.file(package_file), &tokens, &mut sink);
             package_units.insert(relative, package_program);
@@ -928,6 +932,11 @@ fn bundled_standard_sources(
                 ("tls", include_str!("../../../stdlib/std/net/tls.zrk")),
                 ("udp", include_str!("../../../stdlib/std/net/udp.zrk")),
                 ("local", include_str!("../../../stdlib/std/net/local.zrk")),
+                (
+                    "options",
+                    include_str!("../../../stdlib/std/net/options.zrk"),
+                ),
+                ("cause", include_str!("../../../stdlib/std/net/cause.zrk")),
                 (
                     "interfaces",
                     include_str!("../../../stdlib/std/net/interfaces.zrk"),

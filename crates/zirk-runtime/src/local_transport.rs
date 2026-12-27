@@ -7,7 +7,10 @@
 
 use std::time::Duration;
 
-use crate::network_transport::{MAX_TCP_READ_BYTES, MAX_TCP_WRITE_BYTES, NetworkTransportError};
+use crate::network_options::SocketOptions;
+use crate::network_transport::{
+    MAX_TCP_READ_BYTES, MAX_TCP_WRITE_BYTES, NetworkTransportError, timed,
+};
 use zirk_runtime_core::network_policy::{EffectiveNetworkGrant, validate_local_endpoint};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,9 +31,31 @@ enum LocalStreamKind {
 /// An owner-managed local byte stream with bounded, cooperative I/O.
 pub struct LocalStream {
     inner: LocalStreamKind,
+    read_timeout: Option<Duration>,
+    write_timeout: Option<Duration>,
+    accepted: usize,
 }
 
 impl LocalStream {
+    fn new(inner: LocalStreamKind) -> Self {
+        Self {
+            inner,
+            read_timeout: None,
+            write_timeout: None,
+            accepted: 0,
+        }
+    }
+
+    pub(crate) fn configure(&mut self, options: &SocketOptions) {
+        self.read_timeout = options.read_timeout.or(self.read_timeout);
+        self.write_timeout = options.write_timeout.or(self.write_timeout);
+    }
+
+    /// Bytes the last `write_all` handed over before it returned.
+    pub(crate) fn accepted(&self) -> usize {
+        self.accepted
+    }
+
     pub fn connect(
         endpoint: &str,
         grant: &EffectiveNetworkGrant,
@@ -50,9 +75,7 @@ impl LocalStream {
                     .map_err(|_| NetworkTransportError::Timeout)?
                     .map_err(map_io_error)
             })?;
-            return Ok(Self {
-                inner: LocalStreamKind::Unix(stream),
-            });
+            return Ok(Self::new(LocalStreamKind::Unix(stream)));
         }
 
         #[cfg(windows)]
@@ -78,9 +101,7 @@ impl LocalStream {
                     }
                 }
             })?;
-            return Ok(Self {
-                inner: LocalStreamKind::PipeClient(client),
-            });
+            return Ok(Self::new(LocalStreamKind::PipeClient(client)));
         }
 
         Err(NetworkTransportError::UnsupportedTransport)
@@ -93,7 +114,8 @@ impl LocalStream {
         if max_bytes == 0 {
             return Ok(Some(Vec::new()));
         }
-        block_on(async {
+        let limit = self.read_timeout;
+        block_on(timed(limit, async {
             let mut bytes = vec![0; max_bytes];
             let count = match &mut self.inner {
                 #[cfg(unix)]
@@ -116,7 +138,7 @@ impl LocalStream {
                 bytes.truncate(count);
                 Ok(Some(bytes))
             }
-        })
+        }))
     }
 
     pub fn write(&mut self, bytes: &[u8]) -> Result<usize, NetworkTransportError> {
@@ -127,7 +149,8 @@ impl LocalStream {
             return Ok(0);
         }
         let bytes = bytes.to_vec();
-        block_on(async {
+        let limit = self.write_timeout;
+        block_on(timed(limit, async {
             match &mut self.inner {
                 #[cfg(unix)]
                 LocalStreamKind::Unix(stream) => {
@@ -143,31 +166,42 @@ impl LocalStream {
                 }
             }
             .map_err(map_io_error)
-        })
+        }))
     }
 
     pub fn write_all(&mut self, bytes: &[u8]) -> Result<(), NetworkTransportError> {
         if bytes.len() > MAX_TCP_WRITE_BYTES {
             return Err(NetworkTransportError::BufferLimitExceeded);
         }
-        let bytes = bytes.to_vec();
-        block_on(async {
-            match &mut self.inner {
-                #[cfg(unix)]
-                LocalStreamKind::Unix(stream) => {
-                    tokio::io::AsyncWriteExt::write_all(stream, &bytes).await
+        let limit = self.write_timeout;
+        self.accepted = 0;
+        let accepted = &mut self.accepted;
+        let inner = &mut self.inner;
+        block_on(timed(limit, async move {
+            while *accepted < bytes.len() {
+                let rest = &bytes[*accepted..];
+                let count = match &mut *inner {
+                    #[cfg(unix)]
+                    LocalStreamKind::Unix(stream) => {
+                        tokio::io::AsyncWriteExt::write(stream, rest).await
+                    }
+                    #[cfg(windows)]
+                    LocalStreamKind::PipeClient(stream) => {
+                        tokio::io::AsyncWriteExt::write(stream, rest).await
+                    }
+                    #[cfg(windows)]
+                    LocalStreamKind::PipeServer(stream) => {
+                        tokio::io::AsyncWriteExt::write(stream, rest).await
+                    }
                 }
-                #[cfg(windows)]
-                LocalStreamKind::PipeClient(stream) => {
-                    tokio::io::AsyncWriteExt::write_all(stream, &bytes).await
+                .map_err(map_io_error)?;
+                if count == 0 {
+                    return Err(NetworkTransportError::Io);
                 }
-                #[cfg(windows)]
-                LocalStreamKind::PipeServer(stream) => {
-                    tokio::io::AsyncWriteExt::write_all(stream, &bytes).await
-                }
+                *accepted += count;
             }
-            .map_err(map_io_error)
-        })
+            Ok(())
+        }))
     }
 
     pub fn shutdown(&mut self) -> Result<(), NetworkTransportError> {
@@ -256,9 +290,7 @@ impl LocalListener {
                     .map_err(|_| NetworkTransportError::Timeout)?
                     .map_err(map_io_error)
             })?;
-            Ok(LocalStream {
-                inner: LocalStreamKind::Unix(stream),
-            })
+            Ok(LocalStream::new(LocalStreamKind::Unix(stream)))
         }
 
         #[cfg(windows)]
@@ -284,9 +316,7 @@ impl LocalListener {
                     .map_err(map_io_error)
             })?;
             self.listener = Some(next);
-            Ok(LocalStream {
-                inner: LocalStreamKind::PipeServer(server),
-            })
+            Ok(LocalStream::new(LocalStreamKind::PipeServer(server)))
         }
     }
 }
@@ -451,7 +481,7 @@ fn map_io_error(error: std::io::Error) -> NetworkTransportError {
     match error.kind() {
         std::io::ErrorKind::PermissionDenied => NetworkTransportError::PermissionDenied,
         std::io::ErrorKind::NotFound => NetworkTransportError::InvalidAddress,
-        _ => NetworkTransportError::Io,
+        _ => crate::network_cause::io(error),
     }
 }
 

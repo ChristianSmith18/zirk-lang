@@ -17,6 +17,8 @@ use crate::network_transport::{
 use crate::task::TaskId;
 use zirk_runtime_core::network_policy::NetworkOrigin;
 
+mod ops;
+
 const MAX_NETWORK_HANDLES: usize = 1_024;
 static NEXT_HANDLE: AtomicU64 = AtomicU64::new(1);
 static STREAMS: OnceLock<Mutex<HashMap<u64, OwnedTcpStream>>> = OnceLock::new();
@@ -198,6 +200,7 @@ fn insert_network_handle<T>(registry: &Mutex<HashMap<u64, T>>, handle: u64, valu
 /// Explicit `TCPStream.close()` remains observable in source code, while this
 /// fallback prevents abandoned handles from surviving task completion.
 pub(crate) fn close_task_streams(owner: TaskId) {
+    crate::network_cause::forget(owner);
     local_streams()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1270,7 +1273,7 @@ unsafe fn tls_listener_bind(
         return;
     };
     let origin = match NetworkOrigin::parse(unsafe { endpoint.as_str() }) {
-        Ok(origin) if origin.scheme() == "tcp" => origin,
+        Ok(origin) if origin.scheme() == "tcp" && origin.interface().is_none() => origin,
         _ => {
             unsafe { set_out(out, empty_out(1, 0)) };
             return;
@@ -1741,6 +1744,7 @@ pub unsafe extern "C" fn zirk_network_tcp_peer_address(handle: u64, out: *mut Ne
 }
 
 unsafe fn set_out(out: *mut NetworkOut, value: NetworkOut) {
+    crate::network_cause::settle(value.kind != 0 && value.error != 0);
     if !out.is_null() {
         unsafe { *out = value };
     }
@@ -2166,6 +2170,7 @@ pub unsafe extern "C" fn zirk_network_udp_receive(
         },
         Err(error) => empty_datagram_out(1, error_code(error)),
     };
+    crate::network_cause::settle(outcome.kind != 0);
     if !out.is_null() {
         unsafe { *out = outcome };
     }
@@ -2686,8 +2691,9 @@ pub unsafe extern "C" fn zirk_network_tcp_connect(endpoint: *const c_void, out: 
         return;
     };
     let text = unsafe { endpoint.as_str() };
+    // An interface scope is accepted only through `ScopedIPv6Address`.
     let origin = match NetworkOrigin::parse(text) {
-        Ok(origin) if origin.scheme() == "tcp" => origin,
+        Ok(origin) if origin.scheme() == "tcp" && origin.interface().is_none() => origin,
         _ => {
             unsafe { set_out(out, empty_out(1, 0)) };
             return;
@@ -2742,7 +2748,7 @@ pub unsafe extern "C" fn zirk_network_tcp_listen(endpoint: *const c_void, out: *
         return;
     };
     let origin = match NetworkOrigin::parse(unsafe { endpoint.as_str() }) {
-        Ok(origin) if origin.scheme() == "tcp" => origin,
+        Ok(origin) if origin.scheme() == "tcp" && origin.interface().is_none() => origin,
         _ => {
             unsafe { set_out(out, empty_out(1, 0)) };
             return;

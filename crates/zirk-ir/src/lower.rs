@@ -12306,6 +12306,28 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.net.operation" => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("network operations return a typed Result enum")
+                            };
+                            let op =
+                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+                            let handle =
+                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+                            let data = self.lower_expr(&e.args[3].value);
+                            self.emit(
+                                InstKind::NetworkOperation {
+                                    op,
+                                    handle,
+                                    text,
+                                    data,
+                                    enum_id,
+                                },
+                                returns,
+                                span,
+                            )
+                        }
                         "std.net.address.parse" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("IP address parsing returns a typed Result enum")

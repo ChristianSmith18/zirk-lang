@@ -19069,3 +19069,486 @@ fn main(): Void {{
     // The cancelled wait was 30 seconds; compiling takes far less.
     assert!(elapsed < std::time::Duration::from_secs(28), "{elapsed:?}");
 }
+
+/// Runs a `std.net` program against the given consent and returns its output.
+#[cfg(unix)]
+fn run_net_program(
+    name: &str,
+    scopes: zirk_runtime_core::permission_grant::ResourceScopes,
+    source: &str,
+) -> (String, String) {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"{}.fixture\"\nkind application\nentry \"src/main.zrk\"\n",
+            name.replace('_', ".")
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    // Migrates the fixture manifest; the second record holds the real grant.
+    seed_exact_test_consent(&project, &home);
+    seed_exact_test_consent_with_scopes(&project, &home, application_scopes(scopes));
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run std.net program");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    (normalize(&String::from_utf8_lossy(&run.stdout)), stderr)
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_timeouts_keep_the_stream_usable() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Answer only after the client's short read gave up.
+        let mut ready = [0; 1];
+        std::io::Read::read_exact(&mut stream, &mut ready).unwrap();
+        std::io::Write::write_all(&mut stream, b"pong").unwrap();
+        // Never read the large write, so it runs out of time.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    let (stdout, _) = run_net_program(
+        "std_net_timeouts",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://127.0.0.1:{}", address.port())].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TCPError, TCPReadResult, TCPStream }} from std.net::tcp;
+import {{ NetworkOptionError, TCPOptions }} from std.net::options;
+import {{ stdout }} from std.io;
+
+fn invalid(): Void {{
+    match TCPOptions.create(read_timeout: 0ms) {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+// Writes until the peer stops taking data.
+fn fill(stream: TCPStream, large: Array<Byte>): Void {{
+    mut rounds = 0;
+    mut failed = false;
+    while !failed && rounds < 64 {{
+        rounds = rounds + 1;
+        match stream.write_all(large) {{
+            Ok(_) => {{ }}
+            Error(error) => {{
+                failed = true;
+                stdout.println(error);
+                stdout.println(stream.accepted_bytes() < (1048576 as UInt64));
+            }}
+        }}
+    }}
+}}
+
+fn exchange(options: TCPOptions): Void {{
+    match TCPStream.connect_with_options("tcp://127.0.0.1:{port}", options) with stream {{
+        Ok(stream) => {{
+            match stream.read(4 as UInt64) {{
+                TCPReadResult.Error(error) => stdout.println(error);
+                _ => stdout.println("unexpected");
+            }}
+            mut ready = [0x21 as UInt8];
+            match stream.write_all(ready) {{ Ok(_) => {{ }} Error(_) => stdout.println("write failed"); }}
+            match TCPOptions.create(read_timeout: 5s) {{
+                Ok(longer) => match stream.configure(longer) {{
+                    Ok(_) => stdout.println("configured");
+                    Error(error) => stdout.println(error);
+                }};
+                Error(error) => stdout.println(error);
+            }}
+            match stream.read(4 as UInt64) {{
+                TCPReadResult.Value(bytes) => stdout.println(bytes.length);
+                _ => stdout.println("no data");
+            }}
+            mut large: Array<Byte> = Array(1048576);
+            fill(stream, large);
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn main(): Void {{
+    invalid();
+    match TCPOptions.create(
+        connect_timeout: 5s,
+        read_timeout: 100ms,
+        write_timeout: 500ms,
+        no_delay: true,
+        keepalive: 30s,
+        send_buffer: 65536 as UInt32,
+        receive_buffer: 65536 as UInt32,
+    ) {{
+        Ok(options) => exchange(options);
+        Error(error) => stdout.println(error);
+    }}
+}}
+"#,
+            port = address.port()
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "InvalidTimeout\nTimeout\nconfigured\n4\nTimeout\ntrue\n"
+    );
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_reports_the_platform_cause_without_names() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (stdout, _) = run_net_program(
+        "std_net_cause",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://127.0.0.1:{closed}")].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ Net }} from std.net;
+import {{ stdout }} from std.io;
+
+fn report(): Void {{
+    match Net.NetworkCause.last() {{
+        null => stdout.println("no cause");
+        cause => {{
+            stdout.println(cause.category());
+            stdout.println(cause.os_code() != 0);
+            stdout.println(cause.message());
+        }}
+    }};
+}}
+
+fn main(): Void {{
+    report();
+    match Net.TCPStream.connect("tcp://127.0.0.1:{closed}") {{
+        Ok(_) => stdout.println("connected");
+        Error(error) => stdout.println(error);
+    }};
+    report();
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "no cause\nIo\nconnection_refused\ntrue\nconnection_refused\n"
+    );
+}
+
+// Only the connection is checked: some hosts answer a link-local handshake on
+// the loopback interface without ever delivering it to the listener.
+#[cfg(target_os = "macos")]
+const LOOPBACK_INTERFACE: &str = "lo0";
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundled_std_net_connects_through_an_approved_ipv6_scope_only() {
+    let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+    let listener = std::net::TcpListener::bind(std::net::SocketAddrV6::new(
+        "fe80::1".parse().unwrap(),
+        0,
+        0,
+        index,
+    ))
+    .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stdout, stderr) = run_net_program(
+        "std_net_scope",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://[fe80::1%{LOOPBACK_INTERFACE}]:{port}")].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ ScopedIPv6Address, Port }} from std.net::address;
+import {{ TCPStream }} from std.net::tcp;
+import {{ stdout }} from std.io;
+
+fn connect(text: String): Void {{
+    match ScopedIPv6Address.parse(text) {{
+        Ok(address) => match TCPStream.connect_scoped(address, Port({port} as UInt16)) {{
+            Ok(stream) => stdout.println("connected");
+            Error(error) => stdout.println(error);
+        }};
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn main(): Void {{
+    connect("fe80::1%lo0");
+    connect("fe80::1%en0");
+    match TCPStream.connect("tcp://[fe80::1]:{port}") {{
+        Ok(_) => stdout.println("connected");
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout, "connected\nPermissionDenied\nPermissionDenied\n",
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_udp_broadcast_needs_the_option_and_datagrams_are_not_cut() {
+    let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let address = server.local_addr().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut request = [0; 8];
+        let (_, sender) = server.recv_from(&mut request).unwrap();
+        server.send_to(&[7; 100], sender).unwrap();
+        server.send_to(b"ok", sender).unwrap();
+    });
+    let local = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (stdout, stderr) = run_net_program(
+        "std_net_udp_options",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_udp_destinations: [
+                format!("udp://127.0.0.1:{}", address.port()),
+                "udp://255.255.255.255:9".into(),
+            ]
+            .into(),
+            network_udp_listen: [format!("0.0.0.0:{local}")].into(),
+            network_udp_broadcast_destinations: ["udp://255.255.255.255:9".into()].into(),
+            network_udp_multicast_groups: ["239.1.2.3".into()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ IPAddress }} from std.net::address;
+import {{ UDPError, UDPSocket }} from std.net::udp;
+import {{ UDPOptions }} from std.net::options;
+import {{ stdout }} from std.io;
+
+fn expect_nothing(socket: UDPSocket): Void {{
+    match socket.receive(10 as UInt64) {{
+        Ok(_) => stdout.println("unexpected");
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn client(): Void {{
+    match UDPSocket.connect("udp://127.0.0.1:{port}") with socket {{
+        Ok(socket) => {{
+            mut ping = [0x70 as UInt8];
+            match socket.send(ping) {{ Ok(_) => {{ }} Error(error) => stdout.println(error); }}
+            match socket.receive(10 as UInt64) {{
+                Ok(_) => stdout.println("cut");
+                Error(error) => {{
+                    stdout.println(error);
+                    stdout.println(socket.required_size());
+                }}
+            }}
+            match socket.receive(10 as UInt64) {{
+                Ok(datagram) => stdout.println(datagram.bytes().length);
+                Error(error) => stdout.println(error);
+            }}
+            match UDPOptions.create(read_timeout: 100ms) {{
+                Ok(options) => match socket.configure(options) {{
+                    Ok(_) => expect_nothing(socket);
+                    Error(error) => stdout.println(error);
+                }};
+                Error(error) => stdout.println(error);
+            }}
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn group(socket: UDPSocket, text: String): Void {{
+    match IPAddress.parse(text) {{
+        Ok(address) => {{
+            match socket.join_multicast(text) {{ Ok(_) => stdout.println("joined"); Error(error) => stdout.println(error); }}
+            match socket.join_multicast_on(address, "no-such-interface") {{ Ok(_) => stdout.println("joined"); Error(error) => stdout.println(error); }}
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn broadcast(): Void {{
+    match UDPSocket.bind("udp://0.0.0.0:{local}") with socket {{
+        Ok(socket) => {{
+            mut ping = [0x70 as UInt8];
+            match socket.send_broadcast(ping, "udp://255.255.255.255:9") {{
+                Ok(_) => stdout.println("sent");
+                Error(error) => stdout.println(error);
+            }}
+            group(socket, "239.1.2.3");
+            group(socket, "239.9.9.9");
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+// With the option on, the send reaches the host, whose routing decides it.
+fn enabled(options: UDPOptions): Void {{
+    match UDPSocket.bind_with_options("udp://0.0.0.0:{local}", options) with socket {{
+        Ok(socket) => {{
+            mut ping = [0x70 as UInt8];
+            match socket.send_broadcast(ping, "udp://255.255.255.255:9") {{
+                Ok(_) => stdout.println("allowed");
+                Error(error) => match error {{
+                    UDPError.AddressNotAllowed => stdout.println("refused");
+                    UDPError.PermissionDenied => stdout.println("refused");
+                    _ => stdout.println("allowed");
+                }};
+            }}
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn main(): Void {{
+    client();
+    broadcast();
+    match UDPOptions.create(broadcast: true, multicast_hops: 2 as UInt8) {{
+        Ok(options) => enabled(options);
+        Error(error) => stdout.println(error);
+    }}
+}}
+"#,
+            port = address.port()
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "BufferLimitExceeded\n100\n2\nTimeout\nAddressNotAllowed\njoined\nPermissionDenied\n\
+         UDPResourceError(reason: PermissionDenied)\nPermissionDenied\nallowed\n",
+        "{stderr}"
+    );
+    server_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_listener_local_and_tls_options_apply() {
+    // Accepts TCP and then stays silent, so only the handshake can time out.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = silent.local_addr().unwrap().port();
+    let tcp_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let socket = std::env::temp_dir().join(format!("zirk-options-{tcp_port}.sock"));
+    let _ = std::fs::remove_file(&socket);
+    let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let endpoint = format!("unix://{}", socket.display());
+    let (stdout, stderr) = run_net_program(
+        "std_net_more_options",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("https://127.0.0.1:{tls_port}")].into(),
+            network_listen: [format!("127.0.0.1:{tcp_port}")].into(),
+            network_local_connect: [endpoint.clone()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TCPListener }} from std.net::tcp;
+import {{ TLSStream }} from std.net::tls;
+import {{ LocalReadResult, LocalStream }} from std.net::local;
+import {{ LocalOptions, TCPListenerOptions, TLSOptions }} from std.net::options;
+import {{ stdout }} from std.io;
+
+fn listen(options: TCPListenerOptions): Void {{
+    match TCPListener.bind_with_options("tcp://127.0.0.1:{tcp_port}", options) {{
+        Ok(listener) => stdout.println("listening");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn handshake(options: TLSOptions): Void {{
+    match TLSStream.connect_with_socket_options("https://127.0.0.1:{tls_port}", options) {{
+        Ok(_) => stdout.println("connected");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+// Writes to a peer that never reads.
+fn fill(stream: LocalStream, large: Array<Byte>): Void {{
+    mut rounds = 0;
+    mut failed = false;
+    while !failed && rounds < 64 {{
+        rounds = rounds + 1;
+        match stream.write_all(large) {{
+            Ok(_) => {{ }}
+            Error(error) => {{
+                failed = true;
+                stdout.println(error);
+                stdout.println(stream.accepted_bytes() < (1048576 as UInt64));
+            }}
+        }}
+    }}
+}}
+
+fn local(options: LocalOptions): Void {{
+    match LocalStream.connect_with_options("{endpoint}", options) with stream {{
+        Ok(stream) => {{
+            match stream.read(4 as UInt64) {{
+                LocalReadResult.Error(error) => stdout.println(error);
+                _ => stdout.println("unexpected");
+            }}
+            mut large: Array<Byte> = Array(1048576);
+            fill(stream, large);
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn main(): Void {{
+    match TCPListenerOptions.create(
+        backlog: 4 as UInt32,
+        reuse_address: true,
+        send_buffer: 65536 as UInt32,
+        receive_buffer: 65536 as UInt32,
+    ) {{
+        Ok(options) => listen(options);
+        Error(error) => stdout.println(error);
+    }}
+    match TLSOptions.create(connect_timeout: 5s, handshake_timeout: 200ms) {{
+        Ok(options) => handshake(options);
+        Error(error) => stdout.println(error);
+    }}
+    match LocalOptions.create(connect_timeout: 5s, read_timeout: 100ms, write_timeout: 1s) {{
+        Ok(options) => local(options);
+        Error(error) => stdout.println(error);
+    }}
+}}
+"#
+        ),
+    );
+    let _ = std::fs::remove_file(&socket);
+    assert_eq!(
+        stdout, "listening\nTimeout\nTimeout\nTimeout\ntrue\n",
+        "{stderr}"
+    );
+    drop(server);
+}

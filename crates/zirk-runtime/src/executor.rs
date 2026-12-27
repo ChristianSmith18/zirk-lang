@@ -2433,6 +2433,11 @@ pub(crate) fn current_task() -> TaskId {
         .expect("channel operation outside a task body")
 }
 
+/// The running task, or `None` on a thread that is not inside one.
+pub(crate) fn try_current_task() -> Option<TaskId> {
+    CURRENT_TASK.get()
+}
+
 /// Wakes a task parked by a channel operation. Stale task ids are harmless:
 /// registries validate generations before changing a slot.
 pub(crate) fn wake_task(task: TaskId) {

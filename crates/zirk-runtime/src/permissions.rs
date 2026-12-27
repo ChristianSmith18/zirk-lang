@@ -514,9 +514,7 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
             .is_ok_and(|address| address.to_string() == resource),
         "network.udp.send" => {
             if let Some(group) = resource.strip_prefix("udp-multicast://") {
-                group
-                    .parse::<std::net::IpAddr>()
-                    .is_ok_and(|address| address.is_multicast() && address.to_string() == group)
+                zirk_runtime_core::network_policy::parse_multicast_resource(group).is_some()
             } else if let Some(destination) = resource.strip_prefix("udp://") {
                 destination
                     .parse::<std::net::SocketAddr>()

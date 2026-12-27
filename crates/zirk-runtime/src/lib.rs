@@ -89,10 +89,14 @@ mod memory;
 mod managed_blocking;
 mod native_slice;
 pub mod network_api;
+mod network_cause;
 #[allow(dead_code)] // Runtime spike; public transport bindings are delivered in later tasks.
 mod network_future;
 pub(crate) mod network_interfaces;
+mod network_options;
+mod network_race;
 pub mod network_transport;
+mod network_values;
 mod object;
 mod ordered;
 pub mod permissions;

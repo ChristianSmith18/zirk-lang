@@ -467,6 +467,8 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "net/tls.zrk" => Some(include_str!("../../../stdlib/std/net/tls.zrk")),
         "net/udp.zrk" => Some(include_str!("../../../stdlib/std/net/udp.zrk")),
         "net/local.zrk" => Some(include_str!("../../../stdlib/std/net/local.zrk")),
+        "net/options.zrk" => Some(include_str!("../../../stdlib/std/net/options.zrk")),
+        "net/cause.zrk" => Some(include_str!("../../../stdlib/std/net/cause.zrk")),
         "net/interfaces.zrk" => Some(include_str!("../../../stdlib/std/net/interfaces.zrk")),
         "path/package.zrk" => Some(include_str!("../../../stdlib/std/path/package.zrk")),
         "path/path.zrk" => Some(include_str!("../../../stdlib/std/path/path.zrk")),
@@ -627,6 +629,7 @@ impl Loader<'_> {
         self.by_path.insert(identity_path.clone(), file);
 
         let tokens = zirk_lexer::tokenize(self.sources.file(file), self.sink);
+        let tokens = zirk_parser::expand_std_net_namespace(tokens);
         let mut program = zirk_parser::parse(self.sources.file(file), &tokens, self.sink);
         let derives_json_codec = program.classes.iter().any(|class| {
             class.implements.iter().any(|implemented| {

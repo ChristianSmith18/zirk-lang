@@ -1,0 +1,225 @@
+package std.net.options;
+
+// Validated socket options. A value that exists is within its bounds, so an
+// invalid setting is reported before any socket is opened. Timeouts are
+// positive and at most 24 hours; buffers are 1 byte to 16 MiB. An option left
+// out keeps the default.
+share enum NetworkOptionError {
+    InvalidTimeout,
+    InvalidKeepalive,
+    InvalidBufferSize,
+    InvalidBacklog,
+    InvalidHopLimit,
+}
+
+// Private encoding shared by the option values.
+class OptionText {
+    static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, NetworkOptionError> {
+        return Error(NetworkOptionError.InvalidTimeout);
+    }
+
+    static validate(text: String): Result<String, NetworkOptionError> {
+        mut data: Array<Byte> = Array(0);
+        return OptionText.operation_native(30, 0 as UInt64, text, data);
+    }
+
+    static time(key: String, value: Duration?): String {
+        return match value {
+            null => "";
+            limit => key + "=" + limit.total_milliseconds().to_string() + ";";
+        };
+    }
+
+    static size(key: String, value: UInt32?): String {
+        return match value {
+            null => "";
+            number => key + "=" + number.to_string() + ";";
+        };
+    }
+
+    static flag(key: String, value: Boolean?): String {
+        return match value {
+            null => "";
+            enabled => key + "=" + enabled.to_string() + ";";
+        };
+    }
+
+    static hops(key: String, value: UInt8?): String {
+        return match value {
+            null => "";
+            number => key + "=" + number.to_string() + ";";
+        };
+    }
+}
+
+// Options of a connected TCP stream. `keepalive` is the idle time and the
+// interval between probes, at least one second.
+share class TCPOptions {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static create(
+        connect_timeout: Duration? = null,
+        read_timeout: Duration? = null,
+        write_timeout: Duration? = null,
+        no_delay: Boolean? = null,
+        keepalive: Duration? = null,
+        send_buffer: UInt32? = null,
+        receive_buffer: UInt32? = null,
+    ): Result<TCPOptions, NetworkOptionError> {
+        inmut text = OptionText.time("connect", connect_timeout)
+            + OptionText.time("read", read_timeout)
+            + OptionText.time("write", write_timeout)
+            + OptionText.flag("nodelay", no_delay)
+            + OptionText.time("keepalive", keepalive)
+            + OptionText.size("sendbuf", send_buffer)
+            + OptionText.size("recvbuf", receive_buffer);
+        return match OptionText.validate(text) {
+            Ok(valid) => TCPOptions.create_ok(TCPOptions(valid));
+            Error(error) => TCPOptions.create_error(error);
+        };
+    }
+
+    encoded(): String { return this.value; }
+
+    private static create_ok(value: TCPOptions): Result<TCPOptions, NetworkOptionError> {
+        return Ok(value);
+    }
+    private static create_error(error: NetworkOptionError): Result<TCPOptions, NetworkOptionError> {
+        return Error(error);
+    }
+}
+
+share class TCPListenerOptions {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static create(
+        backlog: UInt32? = null,
+        reuse_address: Boolean? = null,
+        send_buffer: UInt32? = null,
+        receive_buffer: UInt32? = null,
+    ): Result<TCPListenerOptions, NetworkOptionError> {
+        inmut text = OptionText.size("backlog", backlog)
+            + OptionText.flag("reuse", reuse_address)
+            + OptionText.size("sendbuf", send_buffer)
+            + OptionText.size("recvbuf", receive_buffer);
+        return match OptionText.validate(text) {
+            Ok(valid) => TCPListenerOptions.create_ok(TCPListenerOptions(valid));
+            Error(error) => TCPListenerOptions.create_error(error);
+        };
+    }
+
+    encoded(): String { return this.value; }
+
+    private static create_ok(value: TCPListenerOptions): Result<TCPListenerOptions, NetworkOptionError> {
+        return Ok(value);
+    }
+    private static create_error(error: NetworkOptionError): Result<TCPListenerOptions, NetworkOptionError> {
+        return Error(error);
+    }
+}
+
+share class TLSOptions {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static create(
+        connect_timeout: Duration? = null,
+        handshake_timeout: Duration? = null,
+        read_timeout: Duration? = null,
+        write_timeout: Duration? = null,
+    ): Result<TLSOptions, NetworkOptionError> {
+        inmut text = OptionText.time("connect", connect_timeout)
+            + OptionText.time("handshake", handshake_timeout)
+            + OptionText.time("read", read_timeout)
+            + OptionText.time("write", write_timeout);
+        return match OptionText.validate(text) {
+            Ok(valid) => TLSOptions.create_ok(TLSOptions(valid));
+            Error(error) => TLSOptions.create_error(error);
+        };
+    }
+
+    encoded(): String { return this.value; }
+
+    private static create_ok(value: TLSOptions): Result<TLSOptions, NetworkOptionError> {
+        return Ok(value);
+    }
+    private static create_error(error: NetworkOptionError): Result<TLSOptions, NetworkOptionError> {
+        return Error(error);
+    }
+}
+
+// `broadcast` must be true before a socket can send to a broadcast address.
+// `multicast_hops` is 1, the local network, unless raised.
+share class UDPOptions {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static create(
+        read_timeout: Duration? = null,
+        write_timeout: Duration? = null,
+        send_buffer: UInt32? = null,
+        receive_buffer: UInt32? = null,
+        broadcast: Boolean? = null,
+        multicast_hops: UInt8? = null,
+    ): Result<UDPOptions, NetworkOptionError> {
+        inmut text = OptionText.time("read", read_timeout)
+            + OptionText.time("write", write_timeout)
+            + OptionText.size("sendbuf", send_buffer)
+            + OptionText.size("recvbuf", receive_buffer)
+            + OptionText.flag("broadcast", broadcast)
+            + OptionText.hops("hops", multicast_hops);
+        return match OptionText.validate(text) {
+            Ok(valid) => UDPOptions.create_ok(UDPOptions(valid));
+            Error(error) => UDPOptions.create_error(error);
+        };
+    }
+
+    encoded(): String { return this.value; }
+
+    private static create_ok(value: UDPOptions): Result<UDPOptions, NetworkOptionError> {
+        return Ok(value);
+    }
+    private static create_error(error: NetworkOptionError): Result<UDPOptions, NetworkOptionError> {
+        return Error(error);
+    }
+}
+
+share class LocalOptions {
+    private inmut value: String;
+
+    private construct(value: String) { this.value = value; }
+
+    static create(
+        connect_timeout: Duration? = null,
+        read_timeout: Duration? = null,
+        write_timeout: Duration? = null,
+    ): Result<LocalOptions, NetworkOptionError> {
+        inmut text = OptionText.time("connect", connect_timeout)
+            + OptionText.time("read", read_timeout)
+            + OptionText.time("write", write_timeout);
+        return match OptionText.validate(text) {
+            Ok(valid) => LocalOptions.create_ok(LocalOptions(valid));
+            Error(error) => LocalOptions.create_error(error);
+        };
+    }
+
+    encoded(): String { return this.value; }
+
+    private static create_ok(value: LocalOptions): Result<LocalOptions, NetworkOptionError> {
+        return Ok(value);
+    }
+    private static create_error(error: NetworkOptionError): Result<LocalOptions, NetworkOptionError> {
+        return Error(error);
+    }
+}

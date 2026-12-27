@@ -12683,7 +12683,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 text,
                 data,
                 enum_id,
+            }
+            | ir::InstKind::NetworkOperation {
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
             } => {
+                let function = if matches!(instruction.kind, ir::InstKind::NetworkOperation { .. })
+                {
+                    self.runtime.network_operation
+                } else {
+                    self.runtime.http_value_operation
+                };
                 let op = self.operand(*op);
                 let handle = self.operand(*handle);
                 let text = self.operand(*text);
@@ -12699,7 +12712,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let out = self.aligned_alloca(out_ty.into(), "http.value.out");
                 self.builder
                     .build_call(
-                        self.runtime.http_value_operation,
+                        function,
                         &[
                             op.into(),
                             handle.into(),

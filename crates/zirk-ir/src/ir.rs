@@ -2518,6 +2518,15 @@ pub enum InstKind {
         data: Operand,
         enum_id: u32,
     },
+    /// Runs one `std.net` operation, returning a `Result` whose success value
+    /// is a `String`.
+    NetworkOperation {
+        op: Operand,
+        handle: Operand,
+        text: Operand,
+        data: Operand,
+        enum_id: u32,
+    },
     /// Resolves a relative HTTP reference against an immutable absolute URL.
     HttpUrlResolve {
         base: Operand,

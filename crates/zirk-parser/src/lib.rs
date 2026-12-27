@@ -19,8 +19,10 @@
 //! the design, and it is what makes the subset comprehensible instead of a
 //! different language that happens to resemble Zirk.
 
+mod net_namespace;
 mod parser;
 
+pub use net_namespace::expand_std_net_namespace;
 pub use parser::parse;
 
 /// Diagnostic codes of the parser.

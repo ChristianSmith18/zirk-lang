@@ -12,6 +12,22 @@ use zirk_runtime_core::network_policy::EffectiveNetworkGrant;
 pub const MAX_NETWORK_INTERFACE_RECORDS: usize = 256;
 pub const MAX_NETWORK_INTERFACE_NAME_BYTES: usize = 256;
 
+/// The host's index of a network interface, or 0 when it has none by that name.
+#[cfg(unix)]
+pub(crate) fn interface_index(name: &str) -> u32 {
+    let Ok(name) = std::ffi::CString::new(name) else {
+        return 0;
+    };
+    // SAFETY: `name` is a NUL-terminated string that outlives the call.
+    unsafe { libc::if_nametoindex(name.as_ptr()) }
+}
+
+/// Windows zone identifiers are the numeric interface index.
+#[cfg(not(unix))]
+pub(crate) fn interface_index(name: &str) -> u32 {
+    name.parse().unwrap_or(0)
+}
+
 /// One address assigned to an interface at snapshot time.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NetworkInterfaceAddress {
