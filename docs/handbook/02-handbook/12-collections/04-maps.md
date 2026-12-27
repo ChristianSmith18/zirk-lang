@@ -35,7 +35,8 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 > Heterogeneous tuples, payload enums, unions, and intersections of class and
 > contract references are matched by the values they hold, including text. A
 > composition with a part that has no canonical equality and hashing, such as a
-> callable, is rejected with a diagnostic that names that part.
+> callable, is rejected with a diagnostic that names that part. A union
+> with a tuple, intersection, or generic-enum member does not compile yet.
 > Values may also be collections, ranges, callables, temporal values, `Regex`,
 > `Channel`, `Mutex`, and `Weak`. For collections other than `List`, `Set`, and
 > `Map`, and for the other kinds just listed, read an entry with `m[k]` or match

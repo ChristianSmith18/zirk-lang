@@ -13232,7 +13232,9 @@ fn equality_of_an_enum_that_permutes_its_arguments_is_rejected() {
          fn main(): Void { }",
     );
     assert!(errors.contains("cannot tell whether"), "{errors}");
+}
 
+#[test]
 fn a_nullable_value_cannot_be_looped_over() {
     let output = rejected(
         "fn walk(pairs: Result<List<Int32>, LookupError>): Void { for value in pairs { } }\n\

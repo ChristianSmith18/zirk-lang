@@ -44,8 +44,8 @@ insertion order.
 > reference identity, including enum payloads with `String`/`Char` fields.
 > Intersections of class and contract references are covered. A composition with
 > a part that has no canonical Hash/Equal, such as a callable, is
-> rejected with a diagnostic that names that part. Generated composition, GC-boundary and
-> cross-target evidence is still incomplete. The 4096-byte inline union payload
+> rejected with a diagnostic that names that part. A union with a tuple,
+> intersection, or generic-enum member does not compile yet. The 4096-byte inline union payload
 > limit is a defined representation boundary; oversized alternatives must be
 > rejected before backend emission.
 

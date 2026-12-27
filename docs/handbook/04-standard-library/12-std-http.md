@@ -3,7 +3,7 @@
 `std.http` provides an HTTP client and server built on [`std.net`](11-std-net.md).
 It includes immutable URLs, validated headers, typed methods and status codes,
 streaming bodies, connection pooling, cookies, redirects, middleware, and
-Server-Sent Events (SSE), and bounded WebSocket client/server previews.
+Server-Sent Events (SSE), and bounded WebSocket clients and servers.
 HTTP operations share one application API across HTTP/1.1 and HTTP/2, with an
 optional native HTTP/3 client and bounded HTTP/3 server/WebSocket endpoints.
 
@@ -12,12 +12,12 @@ cancel their structured work, and network permissions are revalidated at every
 dynamic destination. Framework routing, dependency injection, templating, and ORM
 behavior belong in packages built on this module.
 
-> **Implementation status:** this page is the normative public contract. The
-> current implementation may support only a subset. Missing functionality must be
-> reported explicitly and must never weaken parsing, TLS, permissions, limits, or
-> cancellation behavior.
+> **Implementation status:** this page is the normative public contract, and
+> its operations are available. HTTP/3 needs the runtime's optional `http3`
+> feature. An unavailable operation is reported explicitly and never weakens
+> parsing, TLS, permissions, limits, or cancellation behavior.
 >
-> The current native preview provides `URL.parse`, one-shot `HTTP.get` and
+> The library provides `URL.parse`, one-shot `HTTP.get` and
 > `HTTP.head`, JSON `HTTP.query` plus `HTTP.query_with_content_type` for an
 > explicit validated query media type, UTF-8 text `HTTP.post`, JSON
 > `HTTP.post_json`, `HTTP.post_json_value<T>` for values implementing the
@@ -44,7 +44,7 @@ behavior belong in packages built on this module.
 > `HTTP.get_cached` and `HTTP.request_cached` methods provide a bounded
 > process-local cache partitioned by approved project/manifest, with freshness,
 > `Vary`, `Age`, and conditional validator handling for GET/HEAD/QUERY; cache
-> state is not yet owned by `HTTPClient`. The current reusable-client preview
+> state is not yet owned by `HTTPClient`. The reusable client
 > supports `HTTPClient.create(max_origins = 8)`,
 > `create_with_trust_roots(roots, max_origins = 8)`,
 > `create_with_proxy_and_trust_roots(proxy, roots, max_origins = 8)`,
@@ -95,7 +95,7 @@ behavior belong in packages built on this module.
 > Each timeout is validated from 1 ms through one hour, and the origin pool is
 > bounded from 1 through 32 entries. The options object is accepted by direct,
 > custom-trust-root, proxy, and combined proxy/custom-root client factories.
-> TLS identity validation always uses the URL host for SNI and certificate-name verification with either platform roots or explicitly supplied DER roots. The public HTTP client API exposes no custom verifier, hostname override, or client identity; `std.net::tls` separately supports mutual TLS. The first HTTP/environment delivery passed full-workspace CI on macOS ARM64, Linux x86_64, Linux ARM64, and Windows x86_64 (run 39359107965). The networking extension adds UDP, local IPC, interface snapshots, extended TLS, native HTTP/3, and injected browser Fetch; see the dated evidence in the feature-status catalog for its target-by-target status. Generic response-producer backpressure remains covered by HTTP/1.1 and HTTP/2 Unix fixtures and HTTP/2 on Windows; the Windows HTTP/1.1 slow-consumer fixture remains Unix-gated.
+> TLS identity validation always uses the URL host for SNI and certificate-name verification with either platform roots or explicitly supplied DER roots. The public HTTP client API exposes no custom verifier or hostname override. `HTTPClient.create_with_identity` presents a client certificate, only to the origins it lists. The first HTTP/environment delivery passed full-workspace CI on macOS ARM64, Linux x86_64, Linux ARM64, and Windows x86_64 (run 39359107965). The networking extension adds UDP, local IPC, interface snapshots, extended TLS, native HTTP/3, and injected browser Fetch; see the dated evidence in the feature-status catalog for its target-by-target status. Generic response-producer backpressure remains covered by HTTP/1.1 and HTTP/2 Unix fixtures and HTTP/2 on Windows; the Windows HTTP/1.1 slow-consumer fixture remains Unix-gated.
 > `HTTPServer.bind`
 > applies the exact listener grant, and `HTTPFormData.parse(request)` parses
 > bounded `application/x-www-form-urlencoded` bodies with repeated-value access.
@@ -109,7 +109,7 @@ behavior belong in packages built on this module.
 > values. `HTTPRequest` exposes parsed `method()`, `target()`, `body()`, and
 > `header_values(name)`; request-header lookup preserves repeated values in
 > wire order. `HTTPServer.bind(endpoint)` returns a listener after the exact
-> listen-consent check and maps TCP failures to `HTTPError`. The native preview's
+> listen-consent check and maps TCP failures to `HTTPError`. The library's
 > `HTTPServer.serve_once(stream, handler)`
 > handles one accepted TCP stream; `HTTPServer.serve_next(listener, handler)`
 > accepts and serves one connection, while
@@ -270,9 +270,8 @@ behavior belong in packages built on this module.
 > a `POST` to `303` transition, cross-origin credential stripping, and that the
 > original query value is absent from printed and JSON history. `history_json()`
 > returns a bounded JSON array with string delimiters escaped.
-> These paths have approved-project runtime evidence on macOS;
-> the remaining client/server surface below is the target contract, not a claim
-> that those APIs are already usable.
+> The operations in this chapter are available. A limit that applies to one of
+> them is stated where it is described.
 
 ## Imports and naming
 
@@ -489,7 +488,7 @@ the secret to a Zirk `String`, and does not follow redirects.
 
 ## Reusable clients
 
-The native preview exposes a smaller API than the full policy contract below:
+A client is created with the number of origins it may keep connections to:
 
 ```zirk
 match HTTPClient.create(8) {
@@ -726,7 +725,7 @@ consumed exactly once through one of:
 
 Typed JSON decoding is available as `response.json<T>()` and as the top-level
 `decode_json<T>(response)` function, with the same results and errors. The
-current preview returns a bounded buffered body from
+client returns a bounded buffered body from
 `HTTPResponse.bytes(): Result<Array<Byte>, HTTPError>` or decodes it through
 `.text()`. Both consume the same body, so calling either after the other
 returns `HTTPError.BodyConsumed`. Incremental reads use `read_chunk(max_bytes)`
@@ -753,7 +752,7 @@ response.stream()
 ```
 
 Buffered readers enforce configured size limits. `text` validates the declared
-or selected encoding; the current preview validates UTF-8. Typed JSON decoding
+or selected encoding; only UTF-8 is accepted. Typed JSON decoding
 is available through `response.json<T>()` or `decode_json<T>(response)` and
 uses strict JSON decoding. `stream` transfers body ownership to a bounded
 asynchronous byte stream. A second body access returns
@@ -1013,7 +1012,7 @@ match HTTPMultipartData.parse(request) {
 
 ## Servers and routing
 
-The current bundled preview uses `HTTPRouter` with an explicit listener. A
+The server uses `HTTPRouter` with an explicit listener. A
 plain TCP server can serve a bounded number of requests:
 
 ```zirk
@@ -1119,7 +1118,7 @@ one-shot body to the streaming reader.
 
 ## Middleware
 
-The bundled preview installs middleware on an `HTTPRouter`:
+Middleware is installed on an `HTTPRouter`:
 
 ```zirk
 fn logging(request: HTTPRequest, next: HTTPNext): HTTPResponse {
@@ -1153,7 +1152,7 @@ registration order, and the continuation chain.
 
 ## Compression and representation limits
 
-The native client preview advertises `br`, `gzip`, and `deflate` when the
+The native client advertises `br`, `gzip`, and `deflate` when the
 caller does not provide `Accept-Encoding`. It incrementally decodes up to four
 stacked `Content-Encoding` layers, in reverse order of application, on a Tokio
 worker and removes `Content-Encoding` and `Content-Length` before returning the
@@ -1189,7 +1188,7 @@ and `HTTPClient.create_with_proxy`. Use
 `HTTPClient.create_with_proxy_and_trust_roots(proxy, roots)` when a proxied
 HTTPS client must use caller-supplied roots; those roots authenticate HTTPS
 proxy and destination TLS peers independently by their own hostnames. The
-current preview supports HTTP and HTTPS forward proxies: HTTP requests use
+client supports HTTP and HTTPS forward proxies: HTTP requests use
 absolute-form targets, and HTTPS uses CONNECT followed by destination TLS.
 `HTTPProxy.address()` returns the configured proxy URL without exposing its
 separately stored credentials.
@@ -1206,7 +1205,7 @@ An approved compiled-Zirk loopback test verifies authenticated HTTPS-proxy
 proxy credential out of the destination tunnel.
 
 Caching is opt-in through `HTTP.get_cached(url)` or
-`HTTP.request_cached(method, url, body, headers)`. The current native preview
+`HTTP.request_cached(method, url, body, headers)`. The native client
 keeps a bounded process-local cache partitioned by the approved project and
 manifest. It stores complete GET, HEAD, or QUERY responses with explicit
 freshness from `Cache-Control: max-age` or a valid `Expires` date (using
@@ -1223,7 +1222,7 @@ contacting the origin; malformed cache directives fail closed. Other methods
 passed to `request_cached` are sent normally and never stored. Ordinary
 `HTTP.get` and `HTTP.request` never read or write this cache.
 
-The preview follows a conservative subset of [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html)
+The cache follows a conservative subset of [RFC 9111](https://www.rfc-editor.org/rfc/rfc9111.html)
 and applies QUERY cache identity from [RFC 10008](https://www.rfc-editor.org/rfc/rfc10008.html).
 
 Retries are opt-in, bounded to four attempts, and restricted to transport or
@@ -1245,7 +1244,7 @@ returned.
 
 ## SSE
 
-The native preview includes a demand-driven client. `next_event()` reads only
+The library includes a demand-driven client. `next_event()` reads only
 until one complete event is available, so consumers control backpressure:
 
 ```zirk
@@ -1303,7 +1302,7 @@ second and above one hour on macOS aarch64 and Linux ARM64 Docker.
 > **Availability:** `HTTPWebSocket` provides bounded HTTP/1.1 and TLS HTTP/2
 > extended CONNECT (RFC 8441) clients, plus an opt-in HTTP/3 client using
 > RFC 9220 extended CONNECT when the runtime is built with its `http3` feature.
-> The server preview supports HTTP/1.1 and TLS HTTP/1.1 or HTTP/2. Supported
+> The server supports HTTP/1.1 and TLS HTTP/1.1 or HTTP/2. Supported
 > transports provide typed messages, origin/subprotocol policy, and close
 > handshakes.
 
@@ -1434,10 +1433,9 @@ allow_tls12)` allow applications to supply bounded DER trust roots instead of
 platform roots. A compiled-Zirk macOS loopback E2E verifies TLS certificate
 validation with a caller-provided root, ALPN negotiation, RFC 8441 extended
 CONNECT, Origin and subprotocol negotiation, text exchange, and close. The
-implemented preview passes the native full-workspace matrix on all four
-supported targets. Extended hostile HTTP/2 combinations beyond the recorded
-fixtures, mutual TLS client authentication, and other explicitly staged
-protocol contracts remain outside the current preview.
+baseline passes the native full-workspace matrix on all four
+supported targets. A client created with a TLS
+identity presents it for WebSocket too.
 
 `close()` sends a normal close handshake. `close_with(code, reason)` validates
 the application-selected close code and UTF-8 reason, sends the close frame,
@@ -1475,7 +1473,7 @@ and known cleanup limitations are tracked in the
 
 ## Protocol versions
 
-The current server preview supports HTTP/1.1, TLS ALPN negotiation of HTTP/2,
+The server supports HTTP/1.1, TLS ALPN negotiation of HTTP/2,
 and opt-in bounded HTTP/3 listeners.
 `serve_tls_many` handles a caller-bounded number of multiplexed streams on one
 accepted HTTP/2 TLS connection and gracefully shuts it down after the final
@@ -1642,9 +1640,7 @@ The current bundled API returns the closed `HTTPError` enum for URL,
 permission, transport/protocol, body, timeout, cancellation, redirect, and
 method failures. `HTTPHeaderError`, `HTTPRouteError`, and
 `HTTPStreamProducerError` describe header validation, route registration, and
-stream-producer outcomes. The broader target contract may split these into
-more specialized error families; those families are not current public types.
-HTTP status codes remain ordinary responses rather than transport failures.
+stream-producer outcomes. HTTP status codes remain ordinary responses rather than transport failures.
 
 `HTTPClientOptions` currently configures bounded connect,
 response-header, and response-idle timeouts, independently from the bounded
