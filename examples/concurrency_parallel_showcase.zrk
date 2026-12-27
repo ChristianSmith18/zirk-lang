@@ -103,3 +103,5 @@ fn main(): Void {
     stdout.println("parallel last");
     stdout.println(shifted[7]);
 }
+
+main();

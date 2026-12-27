@@ -1906,6 +1906,119 @@ fn crate_of_with_input(name: &str, source: &str, input: &[u8]) -> Output {
 }
 
 #[test]
+fn concurrent_of_terminals_compile_with_inferred_bindings_in_every_position() {
+    let output = crate_of(
+        "concurrent_of_inferred_terminals",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn show(value: Int32): Void { stdout.println(value); }
+inmut first = Concurrent.of((): Int32 => 1, (): Int32 => 1).first();
+stdout.println(first);
+inmut bounded = Concurrent.of((): Int32 => 2, (): Int32 => 2).within(5s).first();
+stdout.println(bounded + 1);
+inmut nullable: Int32? = Concurrent.of((): Int32 => 4, (): Int32 => 4).first();
+stdout.println(nullable ?? 0);
+stdout.println(Concurrent.of((): String => "a", (): String => "a").first());
+show(Concurrent.of((): Int32 => 5, (): Int32 => 5).first());
+Concurrent.of((): Int32 => 6, (): Int32 => 6).first();
+Concurrent.of((): Int32 => 7, (): Int32 => 7).settled();
+inmut outcomes = Concurrent.of((): Int32 => 8, (): Int32 => 8).settled();
+stdout.println(outcomes.length);
+inmut::strict values: List<Int32> = [1, 2, 3];
+inmut mapped = Concurrent.each(values, (value: Int32): Int32 => value * 2);
+stdout.println(mapped[2]);
+inmut settled = Concurrent.each_settled(values, (value: Int32): Int32 => value);
+stdout.println(settled.length);
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "1\n3\n4\na\n5\n2\n6\n3\n");
+}
+
+#[test]
+fn tuple_match_reports_missing_combinations_and_unreachable_arms() {
+    let cases = [
+        (
+            "match (a, b) { (true, true) => {}, (true, false) => {}, (false, true) => {} }",
+            "no arm matches: (false, false)",
+        ),
+        (
+            "match c { C.Empty => {}, C.Full((0, _)) => {}, C.Full((_, true)) => {} }",
+            "no arm matches: C.Full((_, false))",
+        ),
+        (
+            "match (a, b) { (true, _) => {}, (false, _) => {}, (_, true) => {} }",
+            "this match arm is unreachable",
+        ),
+        (
+            "match t { (0, x) => {}, (1, y) => {} }",
+            "no arm matches: (_, _)",
+        ),
+    ];
+    for (index, (body, expected)) in cases.into_iter().enumerate() {
+        let source = format!(
+            "enum C {{ Empty, Full(value: Tuple<Int32, Boolean>) }}\n\
+             fn f(a: Boolean, b: Boolean, c: C, t: Tuple<Int32, Int32>): Void {{ {body} }}\n"
+        );
+        let output = crate_of(
+            &format!("tuple_match_diagnostic_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{body}");
+        assert!(
+            output.stderr.contains(expected),
+            "{body}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn declarations_reject_tuple_patterns_over_nullable_values_at_any_depth() {
+    let cases = [
+        "inmut (a, b) = pick(0);",
+        "inmut ((a, b), c) = (pick(0), 7);",
+        "inmut (((a, b), d), c) = ((pick(0), 1), 7);",
+        "inmut [(a, b), ...rest] = [pick(0)];",
+    ];
+    for (index, declaration) in cases.into_iter().enumerate() {
+        let source = format!(
+            "fn pick(n: Int32) {{ if n == 0 {{ return null; }} return (n, n); }}\n{declaration}\n"
+        );
+        let output = crate_of(
+            &format!("nullable_tuple_declaration_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{declaration}");
+        assert!(
+            output
+                .stderr
+                .contains("a variable declaration must use an irrefutable pattern"),
+            "{declaration}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn tuple_elements_may_open_blocks_of_their_own() {
+    let output = crate_of(
+        "tuple_elements_with_guards",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn pair(n: Int32): Tuple<Int32, Int32> { return (n, n + 1); }
+match pair(1) { (a, b) => stdout.println(a * 10 + b), }
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "12\n");
+}
+
+#[test]
 fn generic_free_function_is_monomorphized_and_executes() {
     let output = crate_of(
         "generic_free_function_monomorphization",

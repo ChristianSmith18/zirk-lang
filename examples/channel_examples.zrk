@@ -33,3 +33,5 @@ fn main(): Void {
     stdout.println(streamed[0]);
     stdout.println(streamed[2]);
 }
+
+main();

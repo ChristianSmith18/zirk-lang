@@ -19,3 +19,5 @@ fn main(): Void {
     inmut neg = -1500ms;
     stdout.println("sign and magnitude:", neg.abs(), neg.sign(), neg.is_negative());
 }
+
+main();

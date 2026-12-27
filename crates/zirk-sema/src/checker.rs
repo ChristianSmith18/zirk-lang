@@ -22,6 +22,8 @@ use crate::types::{
 };
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+mod tuple_match;
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
@@ -1185,6 +1187,9 @@ pub struct CheckedProgram {
     /// Lowering uses this to preserve union alternative provenance while
     /// building tag dispatch and payload projections.
     pub match_arm_types: HashMap<Span, Type>,
+    /// Exhaustive `match` expressions that destructure tuples. Lowering tests
+    /// their arms element by element and takes the last one unconditionally.
+    pub tuple_matches: HashSet<Span>,
     /// Type names used as the right operand of `value is Type` tests.
     pub type_test_targets: HashMap<Span, Type>,
     /// Member accesses that turned out to be enum variants, by their span.
@@ -2560,6 +2565,7 @@ struct Checker<'a> {
     concurrent_each_plans: HashMap<Span, ConcurrentEachPlan>,
     matches: HashMap<Span, Type>,
     match_arm_types: HashMap<Span, Type>,
+    tuple_matches: HashSet<Span>,
     type_test_targets: HashMap<Span, Type>,
     checked_cast_targets: HashMap<Span, Type>,
     variant_accesses: std::collections::HashSet<Span>,
@@ -3745,6 +3751,7 @@ impl<'a> Checker<'a> {
             concurrent_each_plans: HashMap::new(),
             matches: HashMap::new(),
             match_arm_types: HashMap::new(),
+            tuple_matches: HashSet::new(),
             type_test_targets: HashMap::new(),
             checked_cast_targets: HashMap::new(),
             variant_accesses: std::collections::HashSet::new(),
@@ -4870,6 +4877,7 @@ impl<'a> Checker<'a> {
             thread_run_calls: self.thread_run_calls,
             matches: self.matches,
             match_arm_types: self.match_arm_types,
+            tuple_matches: self.tuple_matches,
             type_test_targets: self.type_test_targets,
             variant_accesses: self.variant_accesses,
             scalar_static_accesses: self.scalar_static_accesses,
@@ -19990,17 +19998,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        // Only irrefutable patterns are allowed in a declaration, and a tuple
-        // pattern needs an initializer to destructure.
-        if !stmt.pattern.is_irrefutable() {
-            self.error(
-                codes::TYPE_MISMATCH,
-                stmt.pattern.span(),
-                "a variable declaration must use an irrefutable pattern",
-                "only names, wildcards, and tuple patterns are allowed here",
-                None,
-            );
-        }
+        // A tuple pattern needs an initializer to destructure.
         if matches!(stmt.pattern, Pattern::Tuple(_)) && stmt.init.is_none() {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -20150,6 +20148,7 @@ impl<'a> Checker<'a> {
         let mut covered = Vec::new();
         let mut has_wildcard = false;
         let mut bindings = Vec::new();
+        let diagnostics_before = self.sink.len();
         self.check_pattern(
             &stmt.pattern,
             ty,
@@ -20157,6 +20156,18 @@ impl<'a> Checker<'a> {
             &mut has_wildcard,
             &mut bindings,
         );
+        // Only irrefutable patterns are allowed in a declaration. A pattern
+        // of the wrong type was already reported above.
+        if self.sink.len() == diagnostics_before && !self.pattern_is_irrefutable(&stmt.pattern, ty)
+        {
+            self.error(
+                codes::TYPE_MISMATCH,
+                stmt.pattern.span(),
+                "a variable declaration must use an irrefutable pattern",
+                "only names, wildcards, and tuple patterns are allowed here, and a tuple pattern never matches `null`",
+                Some("handle the `null` case with `match` first".into()),
+            );
+        }
 
         for binding in &mut bindings {
             binding.mutability = stmt.mutability;
@@ -25894,7 +25905,16 @@ impl<'a> Checker<'a> {
 
         // Only an exhaustive match can guarantee anything: with a case left
         // uncovered, execution can fall past it.
-        let covers_everything = expr.arms.iter().any(|a| a.pattern.is_irrefutable())
+        let scrutinee = self
+            .matches
+            .get(&expr.span)
+            .copied()
+            .unwrap_or(Type::UNKNOWN);
+        let covers_everything = expr
+            .arms
+            .iter()
+            .any(|a| self.pattern_is_irrefutable(&a.pattern, scrutinee))
+            || self.tuple_matches.contains(&expr.span)
             || self.matches.get(&expr.span).is_some_and(|scrutinee| {
                 matches!(scrutinee.base, Base::Enum(_)) && !scrutinee.nullable
             });
@@ -26059,6 +26079,14 @@ impl<'a> Checker<'a> {
         }
 
         if let Some(error) = &expr.error {
+            // This branch binds its pattern without testing it.
+            if tuple_match::contains_tuple(&error.pattern) {
+                self.not_lowered(
+                    error.pattern.span(),
+                    "a tuple pattern in a resource `error` branch",
+                    "bind the value to a name and destructure it in the branch's body",
+                );
+            }
             let mut covered = Vec::new();
             let mut has_wildcard = false;
             let mut bindings = Vec::new();
@@ -26129,15 +26157,31 @@ impl<'a> Checker<'a> {
             scrutinee
         };
 
+        // Coverage of a match that destructures tuples depends on combinations
+        // of element patterns, which `check_tuple_match` decides as a whole.
+        let has_tuple_pattern = expr
+            .arms
+            .iter()
+            .any(|arm| tuple_match::contains_tuple(&arm.pattern));
+        let tuple_shaped = has_tuple_pattern
+            && matches!(
+                scrutinee.base,
+                Base::Tuple(_) | Base::Enum(_) | Base::EnumInstance(_)
+            );
+        if has_tuple_pattern && matches!(scrutinee.base, Base::Union(_)) {
+            self.not_lowered(
+                expr.span,
+                "a tuple pattern inside a union `match`",
+                "narrow the union first and match the tuple in a nested `match`",
+            );
+        }
+
         for arm in &expr.arms {
-            if matches!(
-                arm.pattern,
-                Pattern::Tuple(_) | Pattern::Collection(_) | Pattern::Object(_)
-            ) {
+            if matches!(arm.pattern, Pattern::Collection(_) | Pattern::Object(_)) {
                 self.not_lowered(
                     arm.pattern.span(),
-                    "tuple, collection, or record matching patterns",
-                    "use the supported literal, enum-variant, or wildcard patterns until pattern testing is lowered",
+                    "collection or record matching patterns",
+                    "use the supported literal, enum-variant, tuple, or wildcard patterns until pattern testing is lowered",
                 );
             }
             self.flow_state.restore(incoming_flow.clone());
@@ -26167,9 +26211,10 @@ impl<'a> Checker<'a> {
             );
             let covered_new_case = covered.iter().any(|case| !covered_before.contains(case));
             let fully_covered_pattern = self.pattern_covers_complete_case(&arm.pattern);
-            if repeated_pattern
-                || arm_scrutinee.base == Base::Never
-                || (fully_covered_pattern && !covered_new_case)
+            if !tuple_shaped
+                && (repeated_pattern
+                    || arm_scrutinee.base == Base::Never
+                    || (fully_covered_pattern && !covered_new_case))
             {
                 self.error(
                     codes::UNREACHABLE_PATTERN,
@@ -26257,10 +26302,18 @@ impl<'a> Checker<'a> {
 
         self.scopes.join_moves(&arm_moves);
 
-        let exhaustive = has_wildcard
-            || self
-                .finite_match_cases(scrutinee)
-                .is_some_and(|cases| cases.iter().all(|(key, _)| covered.contains(key)));
+        let exhaustive = if tuple_shaped {
+            let exhaustive = self.check_tuple_match(expr, scrutinee);
+            if exhaustive {
+                self.tuple_matches.insert(expr.span);
+            }
+            exhaustive
+        } else {
+            has_wildcard
+                || self
+                    .finite_match_cases(scrutinee)
+                    .is_some_and(|cases| cases.iter().all(|(key, _)| covered.contains(key)))
+        };
         if !exhaustive {
             arm_flows.push(incoming_flow.clone());
         }
@@ -26285,7 +26338,9 @@ impl<'a> Checker<'a> {
             );
         }
 
-        self.check_exhaustive(expr, scrutinee, &covered, has_wildcard);
+        if !tuple_shaped {
+            self.check_exhaustive(expr, scrutinee, &covered, has_wildcard);
+        }
 
         if !as_value {
             return Type::VOID;
@@ -26841,16 +26896,16 @@ impl<'a> Checker<'a> {
                     );
                     return;
                 }
-                if pattern.is_irrefutable() {
+                // A tuple pattern never matches `null`, so it leaves that
+                // case to a sibling arm and binds the elements as declared.
+                if self.pattern_is_irrefutable(pattern, scrutinee) {
                     *has_wildcard = true;
                 }
                 for (sub, &element) in t.elements.iter().zip(element_types.iter()) {
-                    let element = if scrutinee.nullable {
-                        element.as_nullable()
-                    } else {
-                        element
-                    };
-                    self.check_pattern(sub, element, covered, has_wildcard, bindings);
+                    // What an element covers says nothing about the whole
+                    // tuple, so it must not reach the outer coverage state.
+                    self.check_pattern(sub, element, &mut Vec::new(), &mut false, bindings);
+                    self.check_element_pattern_support(sub, element);
                 }
             }
             // `re'pattern' name?` matches a `String` scrutinee and binds the
@@ -26894,7 +26949,7 @@ impl<'a> Checker<'a> {
                     );
                     return;
                 };
-                if pattern.is_irrefutable() {
+                if self.pattern_is_irrefutable(pattern, scrutinee) {
                     *has_wildcard = true;
                 }
                 let element = if scrutinee.nullable {
@@ -27109,7 +27164,12 @@ impl<'a> Checker<'a> {
                 // literal or a nested variant sub-pattern would need the
                 // combined-condition compilation a plain binding does not,
                 // which this pass does not build yet.
-                if !matches!(sub_pattern, Pattern::Binding(_) | Pattern::Wildcard(_)) {
+                // A tuple payload is the exception: it is tested element by
+                // element.
+                if !matches!(
+                    sub_pattern,
+                    Pattern::Binding(_) | Pattern::Wildcard(_) | Pattern::Tuple(_)
+                ) {
                     self.not_lowered(
                         sub_pattern.span(),
                         "a literal or nested pattern destructuring a variant's field",
@@ -27123,7 +27183,8 @@ impl<'a> Checker<'a> {
             || pattern
                 .bindings
                 .iter()
-                .all(|binding| matches!(binding, Pattern::Binding(_) | Pattern::Wildcard(_)));
+                .zip(&associated)
+                .all(|(binding, field)| self.pattern_is_irrefutable(binding, field.ty));
         let coverage_key = Self::enum_variant_coverage_key(index as u32, &pattern.variant.name);
         if covers_variant && !covered.contains(&coverage_key) {
             covered.push(coverage_key);
@@ -27149,6 +27210,55 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn pattern_is_irrefutable(&self, pattern: &Pattern, ty: Type) -> bool {
+        pattern.is_irrefutable(ty, &|ty: Type| {
+            if ty.is_unknown() {
+                PatternShape::Unknown
+            } else if ty.admits_null() {
+                PatternShape::Nullable
+            } else if let Base::Tuple(id) = ty.base {
+                PatternShape::Tuple(self.tuple_types[id as usize].elements.clone())
+            } else if let Base::Array(id) = ty.base {
+                PatternShape::Elements(self.array_types[id as usize])
+            } else if let Base::List(id) = ty.base {
+                PatternShape::Elements(self.list_types[id as usize])
+            } else {
+                PatternShape::Other
+            }
+        })
+    }
+
+    /// Rejects a refutable element pattern whose value cannot yet be tested.
+    fn check_element_pattern_support(&mut self, pattern: &Pattern, element: Type) {
+        let testable = match pattern {
+            Pattern::Wildcard(_)
+            | Pattern::Binding(_)
+            | Pattern::Null(_)
+            | Pattern::Constant(_) => true,
+            Pattern::Regex(_) | Pattern::Collection(_) | Pattern::Object(_) => false,
+            _ => matches!(
+                element.base,
+                Base::Int(_)
+                    | Base::Float(_)
+                    | Base::Boolean
+                    | Base::Char
+                    | Base::String
+                    | Base::Duration
+                    | Base::Tuple(_)
+                    | Base::Enum(_)
+                    | Base::EnumInstance(_)
+                    | Base::Unknown
+            ),
+        };
+        if !testable {
+            self.not_lowered(
+                pattern.span(),
+                "this pattern on a tuple element",
+                "bind the element to a name and test it in the arm's body instead",
+            );
         }
     }
 

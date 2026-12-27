@@ -19,6 +19,14 @@ match point {
 }
 ```
 
+Exhaustiveness is computed over the combination of elements: a match over two
+booleans needs all four pairs, or a binding or `_` that takes the rest, and the
+diagnostic names a combination that is missing. A tuple pattern never matches
+`null`, so a nullable tuple also needs a `null` or `_` arm. Elements may be
+literals, `null`, bindings, `_`, nested tuples, and enum variants. A tuple
+carried by an enum payload is destructured in place, as in
+`Shape.Pair((0, name))`.
+
 An algebraic enum is not destructured directly. Its payload is selected and
 extracted only inside `match`; a nested object or tuple pattern may then inspect
 that payload.

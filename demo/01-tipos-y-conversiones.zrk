@@ -41,3 +41,5 @@ fn main(): Void {
     stdout.println(p / q);
     stdout.println(p % q);
 }
+
+main();

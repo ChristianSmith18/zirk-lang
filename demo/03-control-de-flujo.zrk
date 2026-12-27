@@ -25,3 +25,5 @@ fn main(): Void {
     }
     stdout.println(guard);
 }
+
+main();

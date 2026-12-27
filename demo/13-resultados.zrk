@@ -37,3 +37,5 @@ fn main(): Void {
     // forma deliberada, `_ = expresión;` expresa esa decisión.
     _ = divide(1, 0);
 }
+
+main();
