@@ -11,7 +11,7 @@ nominal reference types. Their existence in documentation does not imply every p
 stage implements them.
 
 `Map` keys and `Set` elements are admitted by capability: nullable, tuple, enum,
-union, intersection, and structural compositions of components with canonical
+union, and intersection compositions of components with canonical
 equality and hashing work in both engines. Resources, callables, `Dynamic`, and
 records, at any depth, are rejected with a diagnostic. A union with a tuple,
 intersection, or generic-enum member does not compile yet, and widening a union

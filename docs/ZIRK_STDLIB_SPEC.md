@@ -266,8 +266,8 @@ Map and Set built-in keys/elements use content equality for String, value
 equality for scalars, normalized equality for floating signed zero, and
 identity equality for mutable class references. NaN remains an invalid scalar
 value. Nullable keys distinguish null from non-null values. Keys and elements
-are admitted by capability: tuples, payload enums, unions, intersections, and
-structural compositions of components with canonical equality and hashing.
+are admitted by capability: tuples, payload enums, unions, and intersections of
+components with canonical equality and hashing.
 Records are rejected at any depth, as are resources, callables, and `Dynamic`.
 Equal keys always share the same hash. Map/Set
 growth and sequence growth failures report catchable `AllocationError` without
