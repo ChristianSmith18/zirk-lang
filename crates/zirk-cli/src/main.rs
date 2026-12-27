@@ -86,6 +86,8 @@ fn dispatch(args: &[String]) -> i32 {
         }
 
         Some("new") => new_project(&args[1..]),
+        Some("add") => add(&args[1..]),
+        Some("remove") => remove(&args[1..]),
         Some("test") => test(&args[1..]),
         Some("bench") => bench(&args[1..]),
 
@@ -133,6 +135,124 @@ fn new_project(args: &[String]) -> i32 {
             "could not create the project",
             &escape_display(&error),
             None,
+        ),
+    }
+}
+
+const ADD_USAGE: &str = "write `zirk add <package>[@REQ] [--dev] [--version REQ] [--path DIR | --git URL --rev REV | --registry NAME | --vendored PATH]`";
+
+fn add(args: &[String]) -> i32 {
+    use zirk_cli::dependencies::{Added, Change, Source};
+    let usage = |why: &str| {
+        fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk add` arguments",
+            &escape_display(why),
+            Some(ADD_USAGE),
+        )
+    };
+    let mut name = None;
+    let mut source = None;
+    let (mut version, mut revision, mut development) = (None, None, false);
+    let mut args = args.iter();
+    while let Some(argument) = args.next() {
+        if argument == "--dev" {
+            development = true;
+            continue;
+        }
+        if !argument.starts_with('-') {
+            if name.replace(argument.clone()).is_some() {
+                return usage("it adds one package at a time");
+            }
+            continue;
+        }
+        let Some(value) = args.next().cloned() else {
+            return usage(&format!("`{argument}` needs a value"));
+        };
+        let repeated = match argument.as_str() {
+            "--version" => version.replace(value).is_some(),
+            "--rev" => revision.replace(value).is_some(),
+            "--registry" => source.replace(Source::Registry(value)).is_some(),
+            "--path" => source.replace(Source::Path(value)).is_some(),
+            "--git" => source.replace(Source::Git(value)).is_some(),
+            "--vendored" => source.replace(Source::Vendored(value)).is_some(),
+            _ => return usage(&format!("unknown argument `{argument}`")),
+        };
+        if repeated {
+            return usage(&format!("`{argument}` or another source is already given"));
+        }
+    }
+    let Some(mut name) = name else {
+        return usage("it needs the name of a package");
+    };
+    if let Some((package, requirement)) = name.split_once('@') {
+        if version.replace(requirement.to_string()).is_some() {
+            return usage("the version is given twice");
+        }
+        name = package.to_string();
+    }
+    change(&Change::Add(Added {
+        name,
+        version,
+        revision,
+        source: source.unwrap_or_else(|| Source::Registry("default".into())),
+        development,
+    }))
+}
+
+fn remove(args: &[String]) -> i32 {
+    use zirk_cli::dependencies::Change;
+    let development = args.iter().any(|argument| argument == "--dev");
+    let names = args
+        .iter()
+        .filter(|argument| *argument != "--dev")
+        .collect::<Vec<_>>();
+    match names[..] {
+        [name] if !name.starts_with('-') => change(&Change::Remove {
+            name: name.clone(),
+            development,
+        }),
+        _ => fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk remove` arguments",
+            "it takes the name of one package",
+            Some("write `zirk remove <package> [--dev]`"),
+        ),
+    }
+}
+
+/// Carries out `zirk add` or `zirk remove` on the project of the current
+/// directory and says what it brought.
+fn change(change: &zirk_cli::dependencies::Change) -> i32 {
+    use zirk_cli::dependencies::Change;
+    match zirk_cli::dependencies::apply(std::path::Path::new("."), change) {
+        Ok(applied) => {
+            let (done, name) = match change {
+                Change::Add(added) => ("Added", &added.name),
+                Change::Remove { name, .. } => ("Removed", name),
+            };
+            println!(
+                "{done} {}; {} locked dependencies.",
+                escape_display(name),
+                applied.locked
+            );
+            if !applied.introduced.is_empty() {
+                println!("The dependencies now require new capabilities:");
+                for (capability, packages) in &applied.introduced {
+                    let packages = packages.iter().cloned().collect::<Vec<_>>().join(", ");
+                    println!("  {capability} ({})", escape_display(&packages));
+                }
+                println!(
+                    "Nothing was granted: access is still asked for where it is used. See `zirk permissions diff .`."
+                );
+            }
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            "could not change the dependencies",
+            &escape_display(&error),
+            Some("`.zkinit` and `zirk.lock` are unchanged"),
         ),
     }
 }
@@ -1393,6 +1513,8 @@ fn help() {
         println!("      --release      optimize the generated code");
     }
     println!("  new <name>         create an application with a test");
+    println!("  add <package>      add a dependency and lock it (--dev)");
+    println!("  remove <package>   remove a dependency and lock the rest (--dev)");
     #[cfg(all(feature = "backend", unix))]
     println!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
     #[cfg(all(feature = "backend", unix))]

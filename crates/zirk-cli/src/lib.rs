@@ -9,12 +9,14 @@
 pub mod approvals;
 pub mod codes;
 pub mod component_templates;
+pub mod dependencies;
 pub mod format;
 pub mod framework_openapi;
 pub mod frontend;
 #[cfg(feature = "backend")]
 pub mod generator;
 pub mod initializer;
+mod manifest_edit;
 mod manifest_parser;
 pub mod modules;
 pub mod packages;

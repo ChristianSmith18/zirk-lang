@@ -1,4 +1,5 @@
-//! `zirk new`, run as a user runs it.
+//! `zirk new`, `zirk add` and `zirk remove`, run as a user runs them. No test
+//! uses the network: dependencies are local paths.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -81,4 +82,129 @@ fn new_refuses_what_is_already_there_and_names_that_are_not_one_folder() {
         [".gitignore", ".zkinit", "src"]
     );
     let _ = std::fs::remove_dir_all(parent);
+}
+
+const MANIFEST: &str = "// The application.\nproject {\n  name: \"app\"; # its name\n  version: \"0.1.0\";\n  type: application;\n  entry: \"src/main.zrk\";\n}\nsource \"src\";\n";
+
+fn package(directory: &Path, name: &str, extra: &str) {
+    std::fs::create_dir_all(directory.join("src")).expect("create");
+    std::fs::write(
+        directory.join(".zkinit"),
+        format!(
+            "project {{ name: \"{name}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\nsource \"src\";\n{extra}"
+        ),
+    )
+    .expect("write");
+    std::fs::write(
+        directory.join("src/package.zrk"),
+        format!("package {name};\nshare class Api {{ }}\n"),
+    )
+    .expect("write");
+}
+
+/// An application beside the packages it may depend on.
+fn workspace(name: &str) -> (PathBuf, PathBuf) {
+    let root = directory(name);
+    let app = root.join("app");
+    std::fs::create_dir_all(app.join("src")).expect("create");
+    std::fs::write(app.join(".zkinit"), MANIFEST).expect("write");
+    std::fs::write(app.join("src/main.zrk"), "").expect("write");
+    package(&root.join("plain"), "plain", "");
+    package(
+        &root.join("online"),
+        "online",
+        "requires { network.connect }\n",
+    );
+    (root, app)
+}
+
+fn read(app: &Path, name: &str) -> Option<String> {
+    std::fs::read_to_string(app.join(name)).ok()
+}
+
+#[test]
+fn add_and_remove_change_the_manifest_and_the_lock_together() {
+    let (root, app) = workspace("add");
+    let (status, output) = zirk(&app, &["add", "plain", "--path", "../plain"]);
+    assert_eq!(status, 0, "{output}");
+    assert!(!output.contains("capabilities"), "{output}");
+    let manifest = read(&app, ".zkinit").expect("manifest");
+    assert_eq!(
+        manifest,
+        format!("{MANIFEST}\ndependencies {{\n    plain: {{ from: \"path:../plain\"; }}\n}}\n")
+    );
+    assert!(read(&app, "zirk.lock").expect("lock").contains("plain"));
+
+    let (status, output) = zirk(&app, &["add", "online@^1", "--dev", "--path", "../online"]);
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("network.connect (online)"), "{output}");
+    assert!(output.contains("Nothing was granted"), "{output}");
+    let lock = read(&app, "zirk.lock").expect("lock");
+    assert!(lock.contains("plain") && lock.contains("online"), "{lock}");
+
+    let (status, output) = zirk(&app, &["remove", "online", "--dev"]);
+    assert_eq!(status, 0, "{output}");
+    let (status, output) = zirk(&app, &["remove", "plain"]);
+    assert_eq!(status, 0, "{output}");
+    assert_eq!(
+        read(&app, ".zkinit").expect("manifest"),
+        format!("{MANIFEST}\ndependencies {{\n}}\n\ndev_dependencies {{\n}}\n")
+    );
+    let lock = read(&app, "zirk.lock").expect("lock");
+    assert!(
+        !lock.contains("plain") && !lock.contains("online"),
+        "{lock}"
+    );
+    assert_eq!(entries(&app), [".zkinit", "src", "zirk.lock"]);
+    let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn a_change_that_fails_leaves_both_files_as_they_were() {
+    let (root, app) = workspace("add-fails");
+    package(
+        &root.join("broken"),
+        "broken",
+        "dependencies {\n  gone: { from: \"path:../gone\"; }\n}\n",
+    );
+    let check = |before: (Option<String>, Option<String>)| {
+        for args in [
+            &["add", "absent", "--path", "../absent"][..],
+            &["add", "broken", "--path", "../broken"],
+            &["add", "online", "--path", "../plain"],
+            &["add", "online", "--path", "../online", "--version", "^2"],
+            &["add", "online", "--path", "/absolute"],
+            &["add", "online", "--version", "not a version"],
+            &["add", "online", "--git", "https://example.invalid/x"],
+            &[
+                "add",
+                "online",
+                "--registry",
+                "unconfigured",
+                "--version",
+                "1",
+            ],
+            &["add", "std.io", "--path", "../plain"],
+            &["add", "a: \"1\"; b", "--path", "../plain"],
+            &["remove", "absent"],
+        ] {
+            let (status, output) = zirk(&app, args);
+            assert_ne!(status, 0, "{args:?}: {output}");
+            assert_eq!(
+                (read(&app, ".zkinit"), read(&app, "zirk.lock")),
+                before,
+                "{args:?}: {output}"
+            );
+            assert!(
+                entries(&app).iter().all(|name| !name.ends_with(".tmp")),
+                "{args:?}: {:?}",
+                entries(&app)
+            );
+        }
+    };
+    check((Some(MANIFEST.into()), None));
+    let (status, output) = zirk(&app, &["add", "plain", "--path", "../plain"]);
+    assert_eq!(status, 0, "{output}");
+    check((read(&app, ".zkinit"), read(&app, "zirk.lock")));
+    let _ = std::fs::remove_dir_all(root);
 }

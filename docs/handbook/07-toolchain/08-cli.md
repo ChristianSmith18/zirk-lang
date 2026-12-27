@@ -1,6 +1,6 @@
 # CLI
 
-The implemented CLI includes `init`, `new`, `run`, `build`,
+The implemented CLI includes `init`, `new`, `add`, `remove`, `run`, `build`,
 `check`, `test`, `bench`, `format`, `migrate`,
 `package create|verify`, `publish`, dependency resolution commands, and
 `permissions inspect|diff|approve|revoke|history`.
