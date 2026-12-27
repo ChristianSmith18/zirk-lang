@@ -3472,6 +3472,8 @@ version = "0.0.0"
 dependencies = [
  "base64 0.22.1",
  "bytes",
+ "cap-fs-ext",
+ "cap-std",
  "futures-util",
  "hmac",
  "http",

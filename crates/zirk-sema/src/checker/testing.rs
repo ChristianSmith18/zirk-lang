@@ -1,6 +1,5 @@
-//! The checker's side of `std.testing`: where the testing decorators may be
-//! written, which files may import a test file, and the assertion failure that
-//! needs no `throws` clause.
+//! The checker's side of `std.testing`: the calls it expands and the assertion
+//! failure that needs no `throws` clause.
 //!
 //! An assertion cannot be written as a generic function: equality, rendering,
 //! iteration and `catch` depend on the concrete types at the call. Each call is
@@ -13,48 +12,11 @@ use std::rc::Rc;
 use super::*;
 use crate::synth::Synth;
 use crate::testing::{
-    EVENT, INIT, NEXT, RETURNED, TestFileKind, is_testing_decorator, test_file_kind, test_options,
+    BENCH_BATCH, EVENT, INIT, KEEP, NEXT, RETURNED, SNAPSHOT, is_testing_decorator,
 };
 use zirk_ast::DecoratorApplication;
-use zirk_runtime_core::test_protocol as protocol;
-
-/// The declaration a testing decorator is written on.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Target {
-    Function,
-    Class,
-    Method { in_suite: bool },
-}
 
 impl Checker<'_> {
-    /// Checks every testing decorator and test-file import in the program.
-    pub(super) fn check_testing_declarations(&mut self, program: &Program) {
-        for function in &program.functions {
-            self.check_testing_target(program, &function.decorators, Target::Function);
-            self.check_test_signature(program, function);
-        }
-        for class in &program.classes {
-            self.check_testing_class(program, class);
-        }
-        for import in &program.imports {
-            let zirk_ast::ImportSource::Local { path, span } = &import.source else {
-                continue;
-            };
-            let names_test_file = [".spec", ".e2e", ".bench"]
-                .iter()
-                .any(|suffix| path.ends_with(suffix));
-            if names_test_file && self.testing_file_kind(import.span).is_none() {
-                self.error(
-                    codes::TEST_IMPORT,
-                    *span,
-                    "only a test file may import a test file",
-                    "test code never enters a build of the project",
-                    Some("move what both need into an ordinary file".into()),
-                );
-            }
-        }
-    }
-
     /// The appended test registry names the assertion failure in the test
     /// file, whether or not that file imports it.
     fn name_assertion_error_for_registry(&mut self, file: FileId) {
@@ -72,118 +34,6 @@ impl Checker<'_> {
             .entry(file)
             .or_default()
             .insert(error.clone(), error);
-    }
-
-    fn check_test_signature(&mut self, program: &Program, function: &zirk_ast::FnDecl) {
-        let Some(application) = function.decorators.iter().find(|application| {
-            matches!(application.name.name.as_str(), "test" | "e2e")
-                && is_testing_decorator(program, application)
-        }) else {
-            return;
-        };
-        let returns_outcome = function
-            .return_type
-            .as_ref()
-            .is_none_or(|ty| matches!(ty.name.as_str(), "Void" | "Result"));
-        if !returns_outcome || !function.type_params.is_empty() {
-            self.error(
-                codes::TEST_DECORATOR,
-                application.span,
-                format!("`{}` cannot be a test", function.name.name),
-                "a test is not generic and returns `Void` or `Result<Void, E>`",
-                None,
-            );
-        }
-    }
-
-    fn check_testing_class(&mut self, program: &Program, class: &zirk_ast::ClassDecl) {
-        self.check_testing_target(program, &class.decorators, Target::Class);
-        let in_suite = class.decorators.iter().any(|application| {
-            application.name.name == "suite" && is_testing_decorator(program, application)
-        });
-        for method in &class.methods {
-            self.check_testing_target(program, &method.decorators, Target::Method { in_suite });
-        }
-        for nested in &class.nested {
-            self.check_testing_class(program, nested);
-        }
-    }
-
-    fn testing_file_kind(&self, span: Span) -> Option<TestFileKind> {
-        test_file_kind(std::path::Path::new(self.sources.file(span.file).name()))
-    }
-
-    fn check_testing_target(
-        &mut self,
-        program: &Program,
-        applications: &[DecoratorApplication],
-        target: Target,
-    ) {
-        for application in applications {
-            if !is_testing_decorator(program, application) {
-                continue;
-            }
-            let name = application.name.name.as_str();
-            let kind = self.testing_file_kind(application.span);
-            let belongs = match name {
-                "test" => kind == Some(TestFileKind::Unit),
-                "e2e" => kind == Some(TestFileKind::EndToEnd),
-                "bench" => kind == Some(TestFileKind::Benchmark),
-                _ => kind.is_some(),
-            };
-            if !belongs {
-                let place = match name {
-                    "test" => "`@test` belongs in a `.spec.zrk` file",
-                    "e2e" => "`@e2e` belongs in a `test/*.e2e.zrk` file",
-                    "bench" => "`@bench` belongs in a `.bench.zrk` file",
-                    _ => "suites, hooks and fixtures belong in a test file",
-                };
-                self.error(
-                    codes::TEST_DECORATOR,
-                    application.span,
-                    format!("`@{name}` cannot be used in this file"),
-                    place,
-                    Some("tests live in their own files and never enter a build".into()),
-                );
-                continue;
-            }
-            let fits = match name {
-                "suite" => target == Target::Class,
-                "before_all" | "before_each" | "after_each" | "after_all" => {
-                    target == Target::Method { in_suite: true }
-                }
-                "test" | "e2e" => {
-                    matches!(target, Target::Function | Target::Method { in_suite: true })
-                }
-                _ => target == Target::Function,
-            };
-            if !fits {
-                let expected = match name {
-                    "suite" => "a class",
-                    "before_all" | "before_each" | "after_each" | "after_all" => {
-                        "a method of a `@suite` class"
-                    }
-                    "test" | "e2e" => "a function or a method of a `@suite` class",
-                    _ => "a function",
-                };
-                self.error(
-                    codes::TEST_DECORATOR,
-                    application.span,
-                    format!("`@{name}` does not apply here"),
-                    format!("it decorates {expected}"),
-                    None,
-                );
-            }
-            if let Err((span, message)) = test_options(application) {
-                self.error(
-                    codes::TEST_DECORATOR,
-                    span,
-                    message,
-                    "the runner reads these from the source",
-                    None,
-                );
-            }
-        }
     }
 
     /// The spans of the applications the checker handles itself, which no
@@ -233,9 +83,9 @@ const NO_EQUALITY: &str = "`==` has nothing to compare in this type";
 
 /// The statements one `std.testing` call expands to, with what they need to be
 /// built: fresh spans and names inside the call.
-struct Rewrite {
+pub(super) struct Rewrite {
     /// The whole call, which diagnostics about it point at.
-    call: Span,
+    pub(super) call: Span,
     /// The assertion as the user wrote it, for failure messages.
     title: String,
     location: String,
@@ -243,16 +93,21 @@ struct Rewrite {
     error: String,
     synth: Synth,
     statements: Vec<Stmt>,
+    /// What builds the text of the values the next failure shows. It runs
+    /// only when the assertion fails.
+    pub(super) pending: Vec<Stmt>,
+    /// How many composite values this assertion has described.
+    pub(super) described: usize,
 }
 
 /// An argument of an assertion after it has been evaluated once.
 #[derive(Clone)]
-struct Operand {
-    expr: Expr,
-    ty: Type,
+pub(super) struct Operand {
+    pub(super) expr: Expr,
+    pub(super) ty: Type,
     /// The source text of a literal, which is used as written so that it keeps
     /// taking its type from what it is compared with.
-    literal: Option<String>,
+    pub(super) literal: Option<String>,
 }
 
 impl std::ops::Deref for Rewrite {
@@ -286,10 +141,17 @@ impl Rewrite {
         let error = self.error.clone();
         let callee = self.path(&error);
         let construction = self.call(callee, vec![message, location, actual, expected]);
-        Stmt::Throw(ThrowStmt {
+        let throw = Stmt::Throw(ThrowStmt {
             value: Some(construction),
             span: self.span(),
-        })
+        });
+        if self.pending.is_empty() {
+            return throw;
+        }
+        let mut statements = std::mem::take(&mut self.pending);
+        statements.push(throw);
+        let always = self.boolean(true);
+        self.when(always, statements)
     }
 
     /// A failure that has no values to show.
@@ -328,12 +190,13 @@ impl Checker<'_> {
             self.check_expr(&arg.value);
         }
         match name {
-            NEXT => Type::INT32,
+            NEXT | SNAPSHOT => Type::INT32,
+            BENCH_BATCH => Type::of(Base::Int(IntWidth::I64)),
             _ => Type::VOID,
         }
     }
 
-    /// `$test_returned(case, error)` reports the error's text, rendered as an
+    /// `$test_returned(kind, case, error)` reports the error's text, rendered as an
     /// assertion renders a value.
     fn rewrite_returned_error(&mut self, expr: &CallExpr) {
         let mut rewrite = Rewrite {
@@ -343,18 +206,23 @@ impl Checker<'_> {
             error: String::new(),
             synth: self.synth_at(expr.span.file),
             statements: Vec::new(),
+            pending: Vec::new(),
+            described: 0,
         };
         self.scopes.push();
-        let error = self.evaluate(&mut rewrite, &expr.args[1].value, None);
+        let error = self.evaluate(&mut rewrite, &expr.args[2].value, None);
         let shown = self.shown(&mut rewrite, &error);
+        for statement in std::mem::take(&mut rewrite.pending) {
+            self.check_rewritten(&mut rewrite, statement);
+        }
         // Rendering may branch, so it is finished before the call.
         let text = rewrite.fresh();
         let declaration = rewrite.declare(Mutability::Immutable, &text, Some("String"), shown);
         self.check_rewritten(&mut rewrite, declaration);
         let shown = rewrite.use_of(&text);
         let mut args = vec![
-            rewrite.int(protocol::RETURNED_ERROR.into()),
             expr.args[0].value.clone(),
+            expr.args[1].value.clone(),
             shown,
         ];
         for _ in 0..3 {
@@ -429,14 +297,30 @@ impl Checker<'_> {
         if let Some(written) = &operand.literal {
             return rewrite.text(written.clone());
         }
+        if self.is_composite(operand.ty.without_null()) {
+            let mut statements = std::mem::take(&mut rewrite.pending);
+            let text = self.describe(
+                rewrite,
+                operand.expr.clone(),
+                operand.ty,
+                0,
+                &mut statements,
+            );
+            rewrite.pending = statements;
+            return text;
+        }
         let ty = operand.ty.without_null();
-        if ty.is_unknown()
-            || matches!(ty.base, Base::Union(_) | Base::Object)
-            || !self.is_printable(ty)
-        {
+        if !self.has_scalar_text(ty) {
             return rewrite.text("<value>");
         }
         rewrite.interpolated(vec![InterpolatedPart::Expr(operand.expr.clone())])
+    }
+
+    pub(super) fn has_scalar_text(&self, ty: Type) -> bool {
+        !ty.is_unknown()
+            && !matches!(ty.base, Base::Union(_) | Base::Object)
+            && self.is_printable(ty)
+            && !self.holds_record(ty, &mut HashSet::new())
     }
 
     /// The rule `==` applies; a comparison over type parameters is left to
@@ -485,6 +369,7 @@ impl Checker<'_> {
         if wanted {
             equal = rewrite.not(equal);
         }
+        let difference = self.first_difference(rewrite, &actual, &expected);
         let actual = self.shown(rewrite, &actual);
         let expected = self.shown(rewrite, &expected);
         let joint = if wanted {
@@ -492,16 +377,16 @@ impl Checker<'_> {
         } else {
             ": expected a value other than "
         };
-        let failure = rewrite.fail(
-            vec![
-                InterpolatedPart::Literal(joint.into()),
-                InterpolatedPart::Expr(expected.clone()),
-                InterpolatedPart::Literal(", actual ".into()),
-                InterpolatedPart::Expr(actual.clone()),
-            ],
-            actual,
-            expected,
-        );
+        let mut detail = vec![
+            InterpolatedPart::Literal(joint.into()),
+            InterpolatedPart::Expr(expected.clone()),
+            InterpolatedPart::Literal(", actual ".into()),
+            InterpolatedPart::Expr(actual.clone()),
+        ];
+        if wanted && let Some(difference) = difference {
+            detail.push(InterpolatedPart::Expr(difference));
+        }
+        let failure = rewrite.fail(detail, actual, expected);
         let check = rewrite.when(equal, vec![failure]);
         self.check_rewritten(rewrite, check);
     }
@@ -685,24 +570,10 @@ impl Checker<'_> {
                 return;
             }
         }
-        let shown_actual = self.shown(rewrite, &actual);
-        let shown_expected = self.shown(rewrite, &expected);
-        let mismatch = |rewrite: &mut Rewrite| {
-            rewrite.fail(
-                vec![
-                    InterpolatedPart::Literal(": expected ".into()),
-                    InterpolatedPart::Expr(shown_expected.clone()),
-                    InterpolatedPart::Literal(", actual ".into()),
-                    InterpolatedPart::Expr(shown_actual.clone()),
-                ],
-                shown_actual.clone(),
-                shown_expected.clone(),
-            )
-        };
         let actual_length = rewrite.field(actual.expr.clone(), "length");
         let expected_length = rewrite.field(expected.expr.clone(), "length");
         let differ = rewrite.binary(BinaryOp::NotEq, actual_length, expected_length);
-        let failure = mismatch(rewrite);
+        let failure = self.sequence_mismatch(rewrite, &actual, &expected);
         let check = rewrite.when(differ, vec![failure]);
         self.check_rewritten(rewrite, check);
 
@@ -746,7 +617,7 @@ impl Checker<'_> {
             return;
         };
         let unequal = rewrite.not(equal);
-        let failure = mismatch(rewrite);
+        let failure = self.sequence_mismatch(rewrite, &actual, &expected);
         let test = rewrite.when(unequal, vec![failure]);
         let current = rewrite.use_of(&index);
         let one = rewrite.int(1);
@@ -760,6 +631,27 @@ impl Checker<'_> {
             span: rewrite.span(),
         });
         self.check_rewritten(rewrite, each);
+    }
+
+    fn sequence_mismatch(
+        &mut self,
+        rewrite: &mut Rewrite,
+        actual: &Operand,
+        expected: &Operand,
+    ) -> Stmt {
+        let difference = self.first_difference(rewrite, actual, expected);
+        let actual = self.shown(rewrite, actual);
+        let expected = self.shown(rewrite, expected);
+        let mut detail = vec![
+            InterpolatedPart::Literal(": expected ".into()),
+            InterpolatedPart::Expr(expected.clone()),
+            InterpolatedPart::Literal(", actual ".into()),
+            InterpolatedPart::Expr(actual.clone()),
+        ];
+        if let Some(difference) = difference {
+            detail.push(InterpolatedPart::Expr(difference));
+        }
+        rewrite.fail(detail, actual, expected)
     }
 
     fn approximately(
@@ -1192,6 +1084,104 @@ impl Checker<'_> {
         self.is_declared_by(&class.name, class.span, "std.testing", "assert")
     }
 
+    /// Hands the value's text to the runner, which compares it with the stored
+    /// one and fails the case there.
+    fn snapshot(&mut self, rewrite: &mut Rewrite, subject: &Expr) {
+        let value = self.evaluate(rewrite, subject, None);
+        let ty = value.ty.without_null();
+        if value.literal.is_none() && !ty.is_unknown() && !self.has_scalar_text(ty) {
+            let name = self.name(value.ty);
+            self.error(
+                codes::ASSERTION,
+                rewrite.call,
+                format!("`{name}` has no text to store in a snapshot"),
+                "a snapshot holds the text a value prints as",
+                None,
+            );
+            return;
+        }
+        self.uses_test_runner = true;
+        let text = rewrite.fresh();
+        let rendered = rewrite.interpolated(vec![InterpolatedPart::Expr(value.expr)]);
+        let declare = rewrite.declare(Mutability::Immutable, &text, Some("String"), rendered);
+        self.check_rewritten(rewrite, declare);
+        let value = rewrite.use_of(&text);
+        let location = rewrite.location.clone();
+        let location = rewrite.text(location);
+        let compare = rewrite.call_named(SNAPSHOT, vec![value, location]);
+        let zero = rewrite.int(0);
+        let unheard = rewrite.binary(BinaryOp::Eq, compare, zero);
+        let failure = rewrite.fail_because("snapshots are compared by `zirk test`");
+        let check = rewrite.when(unheard, vec![failure]);
+        self.check_rewritten(rewrite, check);
+    }
+
+    fn is_bench(&mut self, base: &Ident) -> bool {
+        let Some(binding) = self.scopes.lookup(&base.name) else {
+            return false;
+        };
+        let Base::Class(id) = binding.ty.base else {
+            return false;
+        };
+        let class = &self.classes[id as usize];
+        self.is_declared_by(&class.name, class.span, "std.testing", "Bench")
+    }
+
+    /// `bench.measure(body)` calls `body` in batches the runtime sizes and
+    /// times. The closure is read from a variable after a runtime call, so
+    /// every call is made and computes what `body` returns.
+    fn rewrite_measure(&mut self, expr: &CallExpr, body: &Expr) {
+        let mut rewrite = Rewrite {
+            call: expr.span,
+            title: String::new(),
+            location: String::new(),
+            error: String::new(),
+            synth: self.synth_at(expr.span.file),
+            statements: Vec::new(),
+            pending: Vec::new(),
+            described: 0,
+        };
+        self.uses_test_runner = true;
+        self.scopes.push();
+        let measured = rewrite.fresh();
+        let declare = rewrite.declare(Mutability::Mutable, &measured, None, body.clone());
+        self.check_rewritten(&mut rewrite, declare);
+        let size = rewrite.fresh();
+        let first = rewrite.call_named(BENCH_BATCH, Vec::new());
+        let declare = rewrite.declare(Mutability::Mutable, &size, None, first);
+        self.check_rewritten(&mut rewrite, declare);
+
+        let index = rewrite.fresh();
+        let zero = rewrite.int(0);
+        let declare_index = rewrite.declare(Mutability::Mutable, &index, Some("Int64"), zero);
+        let current = rewrite.use_of(&index);
+        let limit = rewrite.use_of(&size);
+        let done = rewrite.binary(BinaryOp::GtEq, current, limit);
+        let stop = rewrite.break_when(done);
+        let callee = rewrite.use_of(&measured);
+        let call = rewrite.call(callee, Vec::new());
+        let call = rewrite.call_named(KEEP, vec![call]);
+        let call = rewrite.statement(call);
+        let current = rewrite.use_of(&index);
+        let one = rewrite.int(1);
+        let next = rewrite.binary(BinaryOp::Add, current, one);
+        let step = rewrite.assign(&index, next);
+        let batch = rewrite.forever(vec![stop, call, step]);
+
+        let current = rewrite.use_of(&size);
+        let zero = rewrite.int(0);
+        let finished = rewrite.binary(BinaryOp::Eq, current, zero);
+        let stop = rewrite.break_when(finished);
+        let again = rewrite.call_named(BENCH_BATCH, Vec::new());
+        let again = rewrite.assign(&size, again);
+        let measure = rewrite.forever(vec![stop, declare_index, batch, again]);
+        self.check_rewritten(&mut rewrite, measure);
+        self.scopes.pop();
+        let statements = std::mem::take(&mut rewrite.statements);
+        let block = rewrite.block(statements);
+        self.testing_calls.insert(expr.span, block);
+    }
+
     fn is_testing_expect(&mut self, callee: &Expr) -> bool {
         let Expr::Path(name) = callee else {
             return false;
@@ -1209,7 +1199,8 @@ impl Checker<'_> {
     /// other call.
     pub(super) fn check_testing_call(&mut self, expr: &CallExpr) -> Option<Type> {
         if let Expr::Path(callee) = &*expr.callee
-            && [INIT, NEXT, EVENT, RETURNED].contains(&callee.name.as_str())
+            && [INIT, NEXT, EVENT, RETURNED, SNAPSHOT, BENCH_BATCH, KEEP]
+                .contains(&callee.name.as_str())
         {
             return Some(self.check_test_intrinsic(expr, &callee.name));
         }
@@ -1231,8 +1222,35 @@ impl Checker<'_> {
         };
         let name = field.name.name.as_str();
         match &*field.object {
+            Expr::Path(base) if name == "measure" && self.is_bench(base) => {
+                let args = Arguments::of(&expr.args);
+                if args.positional.len() == 1 && args.named.is_empty() {
+                    self.rewrite_measure(expr, args.positional[0]);
+                } else {
+                    self.error(
+                        codes::ASSERTION,
+                        expr.span,
+                        "`measure` takes the one closure it times",
+                        "write `bench.measure((): Int32 => work(input))`",
+                        None,
+                    );
+                }
+                Some(Type::VOID)
+            }
             Expr::Path(base) if self.is_testing_assert(base) => {
-                let expected = shape(name)?;
+                let Some(expected) = shape(name) else {
+                    self.error(
+                        codes::ASSERTION,
+                        field.name.span,
+                        format!("`assert` has no assertion `{name}`"),
+                        "see `std.testing` for the assertions",
+                        None,
+                    );
+                    for arg in &expr.args {
+                        self.check_expr(&arg.value);
+                    }
+                    return Some(Type::VOID);
+                };
                 let args = Arguments::of(&expr.args);
                 let title = format!("assert.{name}");
                 if self.accepts_arguments(expr, &title, &expected, &args) {
@@ -1242,6 +1260,26 @@ impl Checker<'_> {
             }
             Expr::Call(subject) if self.is_testing_expect(&subject.callee) => {
                 let title = format!("expect(...).{name}");
+                if name == "to_match_snapshot" {
+                    let subject_args = Arguments::of(&subject.args);
+                    if subject_args.positional.len() == 1 && expr.args.is_empty() {
+                        let title = format!("expect(...).{name}");
+                        let args = Arguments {
+                            positional: subject_args.positional,
+                            named: Vec::new(),
+                        };
+                        self.rewrite_assertion(expr, title, "snapshot", args);
+                    } else {
+                        self.error(
+                            codes::ASSERTION,
+                            expr.span,
+                            "`to_match_snapshot` compares the one value of `expect`",
+                            "write `expect(value).to_match_snapshot()`",
+                            None,
+                        );
+                    }
+                    return Some(Type::VOID);
+                }
                 let Some((assertion, count)) = matcher(name) else {
                     self.error(
                         codes::ASSERTION,
@@ -1356,6 +1394,8 @@ impl Checker<'_> {
             error: error.clone(),
             synth: self.synth_at(expr.span.file),
             statements: Vec::new(),
+            pending: Vec::new(),
+            described: 0,
         };
         self.scopes.push();
         let values = &args.positional;
@@ -1386,6 +1426,7 @@ impl Checker<'_> {
                 args.get("message"),
             ),
             "all" => self.all(&mut rewrite, values[0]),
+            "snapshot" => self.snapshot(&mut rewrite, values[0]),
             other => unreachable!("`{other}` has a shape and no rewrite"),
         }
         self.scopes.pop();

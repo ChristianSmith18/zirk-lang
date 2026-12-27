@@ -69,7 +69,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [x] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
-- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and tuples, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault. Collection equality arrives with `complete-standard-libraries`.
+- [x] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and tuples, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault. Collection equality arrives with `complete-standard-libraries`.
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 - [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
@@ -87,25 +87,39 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 - [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
-- [ ] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
+- [x] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
 - [ ] 8.36 Read `a < b` followed by a later `c > (d)` as two comparisons and not as type arguments; verify together with explicit type arguments on calls.
 - [ ] 8.37 Reverse an empty list or array without failing; verify natively and interpreted.
 - [ ] 8.38 Report a diagnostic, instead of a checker panic, for a method called on a value of an intersection that cannot be compiled.
 - [ ] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
+- [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
+- [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
+- [ ] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
+- [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
+- [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
+- [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
+- [ ] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
+- [ ] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
+- [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
+- [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
+- [ ] 8.50 Warn when the entry program declares `main` and never calls it.
+- [ ] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
+- [ ] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
+- [ ] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
 
 ## 9. Testing tools
 
 - [x] 9.1 Deliver `std.testing` assertions and expectations; verify with end-to-end tests of success and failure reports.
 - [x] 9.2 Deliver `zirk test` with discovery, isolation, selection, seeds, jobs, timeouts, and human, JSON, and JUnit reports; verify with fixture projects that pass, fail, crash, and time out.
-- [ ] 9.3 Deliver suites, hooks, fixtures, cases, and snapshots; verify lifecycle order, compile-time diagnostics, and that snapshots change only with the explicit flag.
-- [ ] 9.4 Deliver `@bench` and `zirk bench`; verify the JSON report and that benchmark bodies are not optimized away.
+- [x] 9.3 Deliver suites, hooks, fixtures, cases, and snapshots; verify lifecycle order, compile-time diagnostics, and that snapshots change only with the explicit flag.
+- [x] 9.4 Deliver `@bench` and `zirk bench`; verify the JSON report and that benchmark bodies are not optimized away.
 
 ## 10. Project commands
 
-- [ ] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
-- [ ] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
-- [ ] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
-- [ ] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
+- [x] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
+- [x] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
+- [x] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
+- [x] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
 
 ## 11. Standard library
 

@@ -3260,7 +3260,7 @@ mod tests {
         let published = Arc::new(AtomicU64::new(0));
         let release_owner = Arc::new(AtomicBool::new(false));
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let owner_published = Arc::clone(&published);
             let owner_release = Arc::clone(&release_owner);
             let owner_grant = Arc::clone(&grant);
@@ -3329,6 +3329,7 @@ mod tests {
             );
             1
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(1)));
     }
 
     #[test]
@@ -3353,7 +3354,7 @@ mod tests {
         let published = Arc::new(AtomicU64::new(0));
         let release_owner = Arc::new(AtomicBool::new(false));
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let owner_published = Arc::clone(&published);
             let owner_release = Arc::clone(&release_owner);
             let owner_grant = Arc::clone(&grant);
@@ -3418,6 +3419,7 @@ mod tests {
             );
             1
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(1)));
     }
 
     #[test]

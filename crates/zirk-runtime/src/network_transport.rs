@@ -660,13 +660,24 @@ impl UdpDatagramSocket {
             tokio::time::timeout(timeout, self.inner.recv_from(&mut buffer))
                 .await
                 .map_err(|_| NetworkTransportError::Timeout)?
-                .map_err(|_| NetworkTransportError::Io)
+                .map_err(|error| datagram_receive_error(&error))
         }))??;
         if length > max_bytes {
             return Err(NetworkTransportError::BufferLimitExceeded);
         }
         buffer.truncate(length);
         Ok((buffer, peer))
+    }
+}
+
+/// Unix truncates a datagram that does not fit in the buffer, so its length
+/// reveals the excess. Windows reports `WSAEMSGSIZE` instead.
+fn datagram_receive_error(error: &std::io::Error) -> NetworkTransportError {
+    const WSAEMSGSIZE: i32 = 10040;
+    if cfg!(windows) && error.raw_os_error() == Some(WSAEMSGSIZE) {
+        NetworkTransportError::BufferLimitExceeded
+    } else {
+        NetworkTransportError::Io
     }
 }
 
@@ -2045,7 +2056,7 @@ mod tests {
             .unwrap(),
         );
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::connect(peer, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(socket.send(b"hello", Duration::from_secs(1)), Ok(5));
             let mut buffer = [0; 32];
@@ -2059,6 +2070,7 @@ mod tests {
             );
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2122,7 +2134,7 @@ mod tests {
             )
             .unwrap(),
         );
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::connect(peer, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(socket.send(b"request", Duration::from_secs(1)), Ok(7));
             let mut request = [0; 32];
@@ -2135,6 +2147,7 @@ mod tests {
             );
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2162,7 +2175,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
             sender_socket.send_to(b"query", local).unwrap();
             let (message, peer) = socket.receive(32, Duration::from_secs(1)).unwrap();
@@ -2178,6 +2191,7 @@ mod tests {
             assert_eq!(peer, local);
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2200,7 +2214,7 @@ mod tests {
             )
             .unwrap(),
         );
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let mut socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(
                 socket.join_multicast(destination.ip()),
@@ -2213,6 +2227,7 @@ mod tests {
             assert!(socket.multicast_memberships.is_empty());
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
