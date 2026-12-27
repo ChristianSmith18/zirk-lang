@@ -68,7 +68,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [x] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
-- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data and on structural records, comparing contents as derived equality does, and report types without the equality capability in the checker; verify native and interpreted runs, including records that today end the native program with a segmentation fault.
+- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and arrays, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault.
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 - [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
@@ -84,6 +84,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
+- [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 
 ## 9. Testing tools
 
