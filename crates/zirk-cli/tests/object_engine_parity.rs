@@ -2195,3 +2195,142 @@ fn nested_aggregate_union_collections_match_native_and_interpreter() {
         "nested union payload\ntrue\n",
     );
 }
+
+#[test]
+fn tuple_patterns_match_identically_in_native_and_interpreter() {
+    assert_parity(
+        "tuple_patterns",
+        r#"import { stdout } from std.io;
+
+enum Shape { Dot, Pair(v: Tuple<Int32, String>), Both(v: Tuple<Int32, Int32>, flag: Boolean) }
+enum Color { Red, Green }
+enum Box<T> { Some(value: T), None }
+class Node { inmut name: String; construct(name: String) { this.name = name; } }
+
+fn make(): Tuple<Int32, String> { stdout.println("scrutinee evaluated"); return (2, "two"); }
+
+fn describe(p: Tuple<Int32, Int32>): String {
+    return match p {
+        (0, 0) => "origin",
+        (x, 0) => "x=" + x.to_string(),
+        (0, y) => "y=" + y.to_string(),
+        (x, y) => "point " + x.to_string() + " " + y.to_string(),
+    };
+}
+
+fn bools(a: Boolean, b: Boolean): Int32 {
+    match (a, b) {
+        (true, true) => { return 3; }
+        (true, false) => { return 2; }
+        (false, true) => { return 1; }
+        (false, false) => { return 0; }
+    }
+}
+
+fn shape(s: Shape): String {
+    return match s {
+        Shape.Pair((0, name)) => "zero " + name,
+        Shape.Pair((n, "x")) => "x " + n.to_string(),
+        Shape.Pair((n, name)) => name + "=" + n.to_string(),
+        Shape.Both((1, _), _) => "no",
+        Shape.Both((a, b), flag) => "both " + (a + b).to_string(),
+        Shape.Dot => "dot",
+    };
+}
+
+fn nested(v: Tuple<Tuple<Int32, Char>, Tuple<Color, Float64>>): String {
+    return match v {
+        ((1, 'a'), (Color.Red, 1.5f64)) => "exact",
+        ((n, _), (Color.Green, _)) => "green " + n.to_string(),
+        ((_, c), (_, _)) => "other " + c.to_string(),
+    };
+}
+
+fn nullable(p: Tuple<Int32?, String?>): String {
+    return match p {
+        (null, null) => "none",
+        (null, s) => "no number",
+        (5, _) => "five",
+        (n, null) => "no text",
+        (_, _) => "both",
+    };
+}
+
+fn pick(n: Int32) { if n == 0 { return null; } return (n, n + 1); }
+fn wide(p: Tuple<Int64, Duration>): Int32 {
+    return match p { (50000, 2s) => 1, (_, _) => 0 };
+}
+
+fn generic(b: Box<Tuple<Int32, String>>): String {
+    return match b {
+        Box.Some((1, s)) => "one " + s,
+        Box.Some((_, s)) => s,
+        Box.None => "none",
+    };
+}
+
+fn main(): Void {
+match make() {
+    (2, name) => stdout.println(name),
+    (n, _) => stdout.println(n),
+}
+stdout.println(describe((0, 0)));
+stdout.println(describe((4, 0)));
+stdout.println(describe((0, 5)));
+stdout.println(describe((6, 7)));
+stdout.println(bools(true, true) * 1000 + bools(true, false) * 100 + bools(false, true) * 10 + bools(false, false));
+stdout.println(shape(Shape.Pair((0, "a"))));
+stdout.println(shape(Shape.Pair((3, "x"))));
+stdout.println(shape(Shape.Pair((3, "y"))));
+stdout.println(shape(Shape.Both((1, 2), true)));
+stdout.println(shape(Shape.Both((1, 2), false)));
+stdout.println(shape(Shape.Dot));
+stdout.println(nested(((1, 'a'), (Color.Red, 1.5f64))));
+stdout.println(nested(((9, 'a'), (Color.Green, 1.5f64))));
+stdout.println(nested(((9, 'z'), (Color.Red, 1.5f64))));
+inmut ni: Int32? = null; inmut ns: String? = null; inmut five: Int32? = 5; inmut six: Int32? = 6; inmut str: String? = "s";
+stdout.println(nullable((ni, ns)));
+stdout.println(nullable((ni, str)));
+stdout.println(nullable((five, ns)));
+stdout.println(nullable((six, ns)));
+stdout.println(nullable((six, str)));
+inmut big: Int64 = 50000; inmut small: Int64 = 5;
+stdout.println(wide((big, 2s)));
+stdout.println(wide((small, 2s)));
+stdout.println(generic(Box.Some((1, "uno"))));
+stdout.println(generic(Box.Some((2, "dos"))));
+stdout.println(generic(Box.None));
+
+mut i = 0;
+mut acc = "";
+while i < 200 {
+    inmut pair = (Node("n" + i.to_string()), ("s" + i.to_string(), [i, i + 1]));
+    match pair {
+        (node, (text, values)) => {
+            inmut junk = "garbage" + i.to_string() + node.name;
+            if i == 199 { acc = node.name + text + values[1].to_string(); }
+        }
+    }
+    i += 1;
+}
+stdout.println(acc);
+inmut (da, (db, dc)) = (1, (2, 3));
+stdout.println(da + db * 10 + dc * 100);
+match pick(1) {
+    (a, b) => stdout.println(a + b),
+    null => stdout.println("null"),
+}
+match pick(0) {
+    null => stdout.println("null"),
+    (a, b) => stdout.println(a * 10 + b),
+}
+match pick(1) {
+    (2, _) => stdout.println("two"),
+    _ => stdout.println("other"),
+}
+}
+main();
+"#,
+        "scrutinee evaluated\ntwo\norigin\nx=4\ny=5\npoint 6 7\n3210\nzero a\nx 3\ny=3\nno\nno\ndot\nexact\ngreen 9\nother z\nnone\nno number\nfive\nno text\nboth\n1\n0\none uno\ndos\nnone\nn199s199200\n321\n3\nnull\nother\n",
+    );
+}

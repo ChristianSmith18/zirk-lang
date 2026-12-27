@@ -1917,6 +1917,60 @@ stdout.println(settled.length);
 }
 
 #[test]
+fn tuple_match_reports_missing_combinations_and_unreachable_arms() {
+    let cases = [
+        (
+            "match (a, b) { (true, true) => {}, (true, false) => {}, (false, true) => {} }",
+            "no arm matches: (false, false)",
+        ),
+        (
+            "match c { C.Empty => {}, C.Full((0, _)) => {}, C.Full((_, true)) => {} }",
+            "no arm matches: C.Full((_, false))",
+        ),
+        (
+            "match (a, b) { (true, _) => {}, (false, _) => {}, (_, true) => {} }",
+            "this match arm is unreachable",
+        ),
+        (
+            "match t { (0, x) => {}, (1, y) => {} }",
+            "no arm matches: (_, _)",
+        ),
+    ];
+    for (index, (body, expected)) in cases.into_iter().enumerate() {
+        let source = format!(
+            "enum C {{ Empty, Full(value: Tuple<Int32, Boolean>) }}\n\
+             fn f(a: Boolean, b: Boolean, c: C, t: Tuple<Int32, Int32>): Void {{ {body} }}\n"
+        );
+        let output = crate_of(
+            &format!("tuple_match_diagnostic_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{body}");
+        assert!(
+            output.stderr.contains(expected),
+            "{body}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn tuple_elements_may_open_blocks_of_their_own() {
+    let output = crate_of(
+        "tuple_elements_with_guards",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn pair(n: Int32): Tuple<Int32, Int32> { return (n, n + 1); }
+match pair(1) { (a, b) => stdout.println(a * 10 + b), }
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "12\n");
+}
+
+#[test]
 fn generic_free_function_is_monomorphized_and_executes() {
     let output = crate_of(
         "generic_free_function_monomorphization",
