@@ -100,6 +100,9 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
 - [ ] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
 - [ ] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
+- [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
+- [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
+- [ ] 8.50 Warn when the entry program declares `main` and never calls it.
 
 ## 9. Testing tools
 
