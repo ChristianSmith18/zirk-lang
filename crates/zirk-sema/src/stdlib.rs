@@ -44,6 +44,10 @@ const PIPELINE_MEMBERS: &[&str] = &[
     "to_array",
     "to_set",
     "to_map",
+    "fill",
+    "remove_at",
+    "splice",
+    "clear",
 ];
 
 /// Whether `source` may use the collection pipeline. A coarse textual test: a

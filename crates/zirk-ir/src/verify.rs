@@ -401,6 +401,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::SetClear(_)
             | InstKind::SetOperation { .. }
             | InstKind::ArraySlice { .. }
+            | InstKind::SliceAssign { .. }
     )
 }
 
@@ -8466,12 +8467,15 @@ fn verify_instruction(
             end,
             step,
         } => {
-            let expected = if let Some(IrType::Array(id)) = type_of(receiver) {
-                IrType::Array(id)
-            } else {
-                report(format!("{position}: ArraySlice receiver is not an Array"));
-                inst.ty
-            };
+            let expected =
+                if let Some(ty @ (IrType::Array(_) | IrType::List(_))) = type_of(receiver) {
+                    ty
+                } else {
+                    report(format!(
+                        "{position}: ArraySlice receiver is not an Array or a List"
+                    ));
+                    inst.ty
+                };
             if inst.ty != expected {
                 report(format!(
                     "{position}: ArraySlice declares {}, expected {}",
@@ -8485,6 +8489,36 @@ fn verify_instruction(
                 {
                     report(format!(
                         "{position}: ArraySlice {name} is {}, expected an integer",
+                        ty.as_str()
+                    ));
+                }
+            }
+        }
+
+        InstKind::SliceAssign {
+            receiver,
+            source,
+            start,
+            end,
+            step,
+        } => {
+            expect(inst.ty, IrType::Boolean, position, "SliceAssign", report);
+            for (name, op) in [("receiver", receiver), ("source", source)] {
+                if let Some(ty) = type_of(op)
+                    && !matches!(ty, IrType::Array(_) | IrType::List(_))
+                {
+                    report(format!(
+                        "{position}: SliceAssign {name} is {}, expected an Array or a List",
+                        ty.as_str()
+                    ));
+                }
+            }
+            for (name, op) in [("start", start), ("end", end), ("step", step)] {
+                if let Some(ty) = type_of(op)
+                    && !matches!(ty, IrType::Int(_))
+                {
+                    report(format!(
+                        "{position}: SliceAssign {name} is {}, expected an integer",
                         ty.as_str()
                     ));
                 }
@@ -10310,6 +10344,13 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
             end,
             step,
         } => vec![*receiver, *start, *end, *step],
+        InstKind::SliceAssign {
+            receiver,
+            source,
+            start,
+            end,
+            step,
+        } => vec![*receiver, *source, *start, *end, *step],
         InstKind::ScopeEnter | InstKind::ScopeEnterCollectAll => Vec::new(),
         InstKind::ScopeExit { scope }
         | InstKind::ScopeExitCollectAll { scope }

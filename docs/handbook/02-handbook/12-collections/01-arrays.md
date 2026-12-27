@@ -173,8 +173,10 @@ removed. A managed reference: assignment aliases, `clone()` separates.
 | `a.get(i)` | `Result<T, IndexOutOfBoundsError>` (or `T?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `a[i] = v` | `Void` | Checked element replacement | implemented |
 | `a[start:end:step]` | `Array<T>` | Copying slice (safe code) | implemented |
-| `a.fill(value)` | `Void` | Overwrite every element | specified |
-| `a.copy_from(source)` | `Void` | Equal-length bulk copy | specified |
+| `a.fill(value)` | `Void` | Overwrite every element | implemented |
+| `a.copy_from(source)` | `Void` | Equal-length bulk copy | implemented |
+| `a[start:end:step] = source` | — | Equal-length slice replacement | implemented |
+| `a.sort_unstable()` | `Void` | Sort without a stability guarantee | implemented |
 | `a.contains(value)` | `Boolean` | Membership | implemented |
 | `a.find(predicate)` | `T?` | First matching element | implemented |
 | `a.position(predicate)` | `UInt64?` | Index of the first matching element | implemented |

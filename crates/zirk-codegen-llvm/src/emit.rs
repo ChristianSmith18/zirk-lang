@@ -15374,29 +15374,71 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let (_, element, _) = self.array_list_element(receiver_ty);
                 let elem_size = self.byte_size_of(element);
                 let elem_align = self.byte_align_of(element);
-                let result_id = instruction.result.expect("ArraySlice produces a value").0;
-                let (offsets, count) =
-                    self.gc_offsets_for(element, &format!("zk.array.slice.offsets.{result_id}"));
                 let receiver = self.operand(*receiver).into_pointer_value();
+                let start = self.operand(*start).into_int_value();
+                let end = self.operand(*end).into_int_value();
+                let step = self.operand(*step).into_int_value();
+                let mut arguments: Vec<BasicMetadataValueEnum> = vec![
+                    receiver.into(),
+                    start.into(),
+                    end.into(),
+                    step.into(),
+                    elem_size.into(),
+                    elem_align.into(),
+                ];
+                let function = if matches!(receiver_ty, ir::IrType::List(_)) {
+                    let is_ref = self.bool_const(self.is_gc_reference(element));
+                    arguments.push(is_ref.into());
+                    self.runtime.list_slice
+                } else {
+                    let result_id = instruction.result.expect("ArraySlice produces a value").0;
+                    let (offsets, count) = self
+                        .gc_offsets_for(element, &format!("zk.array.slice.offsets.{result_id}"));
+                    arguments.push(offsets.into());
+                    arguments.push(count.into());
+                    self.runtime.array_slice_with_layout
+                };
+                self.builder
+                    .build_call(function, &arguments, "slice")
+                    .expect("slice")
+                    .try_as_basic_value()
+                    .basic()
+            }
+
+            ir::InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => {
+                let receiver_ty = self.value_types[&receiver.0];
+                let source_ty = self.value_types[&source.0];
+                let (_, element, _) = self.array_list_element(receiver_ty);
+                let elem_size = self.byte_size_of(element);
+                let receiver_is_list = self.bool_const(matches!(receiver_ty, ir::IrType::List(_)));
+                let source_is_list = self.bool_const(matches!(source_ty, ir::IrType::List(_)));
+                let receiver = self.operand(*receiver).into_pointer_value();
+                let source = self.operand(*source).into_pointer_value();
                 let start = self.operand(*start).into_int_value();
                 let end = self.operand(*end).into_int_value();
                 let step = self.operand(*step).into_int_value();
                 self.builder
                     .build_call(
-                        self.runtime.array_slice_with_layout,
+                        self.runtime.slice_assign,
                         &[
                             receiver.into(),
+                            receiver_is_list.into(),
+                            source.into(),
+                            source_is_list.into(),
                             start.into(),
                             end.into(),
                             step.into(),
                             elem_size.into(),
-                            elem_align.into(),
-                            offsets.into(),
-                            count.into(),
                         ],
-                        "",
+                        "slice_assign",
                     )
-                    .expect("array slice")
+                    .expect("slice assign")
                     .try_as_basic_value()
                     .basic()
             }

@@ -4711,11 +4711,12 @@ impl<'module> Interpreter<'module> {
                 let start = self.integer_operand(frame_index, *start)?;
                 let end = self.integer_operand(frame_index, *end)?;
                 let step = self.integer_operand(frame_index, *step)?;
-                let values = match self.heap.get(id) {
-                    Some(HeapEntry::Array(values)) => values,
+                let (values, is_list) = match self.heap.get(id) {
+                    Some(HeapEntry::Array(values)) => (values, false),
+                    Some(HeapEntry::List(values)) => (values, true),
                     _ => {
                         return Err(ExecutionFault::Internal(
-                            "ArraySlice receiver is not an array".into(),
+                            "ArraySlice receiver is not an array or a list".into(),
                         ));
                     }
                 };
@@ -4731,10 +4732,56 @@ impl<'module> Interpreter<'module> {
                     .collect::<Vec<_>>();
                 let bytes =
                     std::mem::size_of::<HeapEntry>() + sliced.len() * std::mem::size_of::<Value>();
+                let entry = if is_list {
+                    HeapEntry::List(sliced)
+                } else {
+                    HeapEntry::Array(sliced)
+                };
                 self.heap
-                    .allocate(HeapEntry::Array(sliced), bytes, self.limits)
+                    .allocate(entry, bytes, self.limits)
                     .map(|id| Some(Value::Heap(id)))
                     .map_err(ExecutionFault::Limit)
+            }
+            InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let source = self.heap_operand(frame_index, *source)?;
+                let start = self.integer_operand(frame_index, *start)?;
+                let end = self.integer_operand(frame_index, *end)?;
+                let step = self.integer_operand(frame_index, *step)?;
+                let incoming = match self.heap.get(source) {
+                    Some(HeapEntry::Array(values) | HeapEntry::List(values)) => values.clone(),
+                    _ => {
+                        return Err(ExecutionFault::Internal(
+                            "SliceAssign source is not an array or a list".into(),
+                        ));
+                    }
+                };
+                let Some(HeapEntry::Array(values) | HeapEntry::List(values)) =
+                    self.heap.get_mut(id)
+                else {
+                    return Err(ExecutionFault::Internal(
+                        "SliceAssign receiver is not an array or a list".into(),
+                    ));
+                };
+                let indexes =
+                    zirk_runtime_core::collections::slice_indices(values.len(), start, end, step)
+                        .map_err(|message| ExecutionFault::Runtime {
+                        category: "BoundsError".into(),
+                        message: message.into(),
+                    })?;
+                if indexes.len() != incoming.len() {
+                    return Ok(Some(Value::Boolean(false)));
+                }
+                for (index, value) in indexes.into_iter().zip(incoming) {
+                    values[index] = value;
+                }
+                Ok(Some(Value::Boolean(true)))
             }
             InstKind::Alloc(layout) => {
                 let fields = self
@@ -11265,6 +11312,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::SetContains { .. }
         | InstKind::SetRemove { .. }
         | InstKind::ArraySlice { .. }
+        | InstKind::SliceAssign { .. }
         | InstKind::Clone(_) => BrowserSupport::RuntimeCore,
         InstKind::Print(_)
         | InstKind::Println(_)

@@ -12727,3 +12727,35 @@ fn collections_union_literal_takes_only_members_of_the_element_type() {
         "{diagnostics}"
     );
 }
+
+#[test]
+fn collections_structural_operations_check_their_arguments_and_receiver() {
+    accepted_body(
+        "mut list: List<Int32> = [1, 2]; list.copy_from(list); list[0:1] = [3]; list.sort_unstable();",
+    );
+    for (body, code) in [
+        (
+            "mut list: List<Int32> = [1]; list.copy_from([\"a\"]);",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut list: List<Int32> = [1]; list[0:1] = 2;",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut text: String = \"ab\"; text[0:1] = \"c\";",
+            codes::INDEX_NOT_WRITABLE,
+        ),
+        (
+            "inmut::strict list: List<Int32> = [1]; list[0:1] = [2];",
+            codes::STRICT_ALIAS_VIOLATION,
+        ),
+        (
+            "inmut::strict list: List<Int32> = [1]; list.copy_from([2]);",
+            codes::MUTATING_METHOD_ON_STRICT,
+        ),
+    ] {
+        let diagnostics = rejected_body(body);
+        assert!(diagnostics.contains(code.as_str()), "{body}: {diagnostics}");
+    }
+}

@@ -623,6 +623,126 @@ pub unsafe extern "C" fn zirk_rt_list_clone(
     clone
 }
 
+/// `list[start:end:step]` — a new list holding the selected elements.
+///
+/// # Safety
+///
+/// `list` must be a live list whose elements have the given size and alignment.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_list_slice(
+    list: *mut c_void,
+    start: i64,
+    end: i64,
+    step: i64,
+    elem_size: usize,
+    elem_align: usize,
+    is_ref: bool,
+) -> *mut c_void {
+    let length = unsafe { zirk_rt_list_length(list) };
+    let indices = match zirk_runtime_core::collections::slice_indices(length, start, end, step) {
+        Ok(indices) => indices,
+        Err(message) => crate::failure::fatal(message),
+    };
+    let stored_count = unsafe { read_usize(list, LAYOUT_COUNT_OFFSET) };
+    let stored_ptr = unsafe { read_ptr(list, LAYOUT_PTR_OFFSET) };
+    let unions = unsafe { union_words(list) };
+    let slice = unsafe {
+        zirk_rt_list_new_with_union_layout(
+            elem_size,
+            elem_align,
+            stored_ptr.cast(),
+            stored_count,
+            unions.as_ptr(),
+            unions.len(),
+        )
+    };
+    if !indices.is_empty() {
+        // Nothing else refers to the new list while its buffer is allocated.
+        let mut slice_root = slice;
+        let mut roots = [&mut slice_root as *mut *mut c_void as *mut c_void];
+        unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+        unsafe { grow_buffer(slice, indices.len(), elem_size, elem_align, is_ref) };
+        crate::zirk_rt_pop_frame();
+        let source = unsafe { data_pointer(list) };
+        let target = unsafe { data_pointer(slice) };
+        for (slot, &index) in indices.iter().enumerate() {
+            unsafe {
+                std::ptr::copy_nonoverlapping(
+                    element_pointer(source, index, elem_size) as *const u8,
+                    element_pointer(target, slot, elem_size) as *mut u8,
+                    elem_size,
+                )
+            };
+        }
+        unsafe { write_usize(slice, LENGTH_OFFSET, indices.len()) };
+    }
+    slice
+}
+
+/// The first element and the length of an `Array` or a `List`.
+///
+/// # Safety
+///
+/// `collection` must be a live value of the family `is_list` names.
+unsafe fn sequence_elements(collection: *mut c_void, is_list: bool) -> (*mut u8, usize) {
+    if is_list {
+        let length = unsafe { zirk_rt_list_length(collection) };
+        if length == 0 {
+            return (std::ptr::null_mut(), 0);
+        }
+        let data = unsafe { data_pointer(collection) };
+        (unsafe { (data as *mut u8).add(HEADER_BYTES) }, length)
+    } else {
+        unsafe { crate::array::elements(collection) }
+    }
+}
+
+/// `receiver[start:end:step] = source`, as if `source` were copied first.
+/// Returns `false`, writing nothing, when the lengths differ.
+///
+/// # Safety
+///
+/// `receiver` and `source` must be live arrays or lists, as their flags say,
+/// with elements of the given size.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_slice_assign(
+    receiver: *mut c_void,
+    receiver_is_list: bool,
+    source: *mut c_void,
+    source_is_list: bool,
+    start: i64,
+    end: i64,
+    step: i64,
+    elem_size: usize,
+) -> bool {
+    let (target, length) = unsafe { sequence_elements(receiver, receiver_is_list) };
+    let (incoming, incoming_length) = unsafe { sequence_elements(source, source_is_list) };
+    let indices = match zirk_runtime_core::collections::slice_indices(length, start, end, step) {
+        Ok(indices) => indices,
+        Err(message) => crate::failure::fatal(message),
+    };
+    if indices.len() != incoming_length {
+        return false;
+    }
+    if incoming_length == 0 {
+        return true;
+    }
+    // No managed allocation happens before the elements are back in `receiver`.
+    let copy =
+        unsafe { std::slice::from_raw_parts(incoming, incoming_length.saturating_mul(elem_size)) }
+            .to_vec();
+    for (slot, index) in indices.into_iter().enumerate() {
+        unsafe {
+            std::ptr::copy_nonoverlapping(
+                copy.as_ptr().add(slot * elem_size),
+                target.add(index * elem_size),
+                elem_size,
+            )
+        };
+    }
+    true
+}
+
 /// Converts a temporary list into a fixed-size array. This is used by eager
 /// sequence transforms whose public result is `Array<T>`: the transform can
 /// grow while it evaluates, and only the final length is fixed here.

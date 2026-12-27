@@ -2352,3 +2352,21 @@ fn collections_union_literals_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_union_literals.out"),
     );
 }
+
+#[test]
+fn collections_structural_ops_match_native_and_interpreter() {
+    assert_parity(
+        "collections_structural_ops",
+        include_str!("corpus/valid/collections_structural_ops.zrk"),
+        include_str!("corpus/valid/collections_structural_ops.out"),
+    );
+}
+
+#[test]
+fn collections_generic_lists_match_native_and_interpreter() {
+    assert_parity(
+        "collections_generic_lists",
+        include_str!("corpus/valid/collections_generic_lists.zrk"),
+        include_str!("corpus/valid/collections_generic_lists.out"),
+    );
+}

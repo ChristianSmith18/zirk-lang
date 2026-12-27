@@ -3305,6 +3305,17 @@ pub enum InstKind {
         step: Operand,
     },
 
+    /// Writes `source`'s elements over the slice `receiver[start:end:step]`
+    /// of an `Array` or `List`, as if `source` were copied first. Yields
+    /// `false`, changing nothing, when the lengths differ.
+    SliceAssign {
+        receiver: Operand,
+        source: Operand,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+    },
+
     /// `transfer(source)` (roadmap Phase 4c): transfers ownership of a
     /// `TransferableResource`, returning the resource pointer in a fresh owned
     /// slot and invalidating the source binding statically.

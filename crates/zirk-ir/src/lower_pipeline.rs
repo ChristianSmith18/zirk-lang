@@ -54,6 +54,8 @@ impl FunctionLowering<'_> {
             "__zirk_version"
                 | "__zirk_fail_invalidated"
                 | "__zirk_fail_argument"
+                | "__zirk_remove_index"
+                | "__zirk_list_length"
                 | "__zirk_range_length"
                 | "__zirk_range_at"
                 | "__zirk_compare"
@@ -88,6 +90,23 @@ impl FunctionLowering<'_> {
                     .expect("an invalid argument registers its native error");
                 self.throw_native_failure(native.invalid_argument, &message, span);
                 self.emit(InstKind::Undefined, IrType::Void, span)
+            }
+            "__zirk_remove_index" => {
+                let source = self.lower_expr(&call.args[0].value);
+                let source_ty = self.type_of_operand(source);
+                let source = self.spill(source, source_ty, span);
+                let index = self.lower_expr_as(&call.args[1].value, i64_ty);
+                let receiver = self.emit(InstKind::Load(source), source_ty, span);
+                self.emit(InstKind::ListRemove { receiver, index }, IrType::Void, span)
+            }
+            "__zirk_list_length" => {
+                let source = self.lower_expr(&call.args[0].value);
+                let length = self.emit(
+                    InstKind::ListLength(source),
+                    IrType::Int(IntWidth::U64),
+                    span,
+                );
+                self.emit(InstKind::IntCast(length), i64_ty, span)
             }
             "__zirk_version" => {
                 // `Deque`, `Queue`, `Stack` and `PriorityQueue` share one

@@ -135,6 +135,16 @@ fn assign_target(value: &mut AssignTarget, file: FileId) {
             ident(&mut value.name, file);
             span(&mut value.span, file);
         }
+        AssignTarget::Slice(value) => {
+            expr(&mut value.receiver, file);
+            for part in [&mut value.start, &mut value.end, &mut value.step]
+                .into_iter()
+                .flatten()
+            {
+                expr(part, file);
+            }
+            span(&mut value.span, file);
+        }
         AssignTarget::Index(value) => {
             expr(&mut value.receiver, file);
             expr(&mut value.index, file);

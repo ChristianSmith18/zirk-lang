@@ -4149,10 +4149,11 @@ fn materialize_specialized_type(
     if let Base::Param(id) = ty.base
         && let Some(replacement) = substitution.get(&id).copied()
     {
+        // A `T` bound to a nullable argument stays nullable.
         return if ty.nullable {
             replacement.as_nullable()
         } else {
-            replacement.without_null()
+            replacement
         };
     }
 
@@ -6678,7 +6679,8 @@ impl<'a> FunctionLowering<'a> {
     /// must retain this bit before looking up the checker-interned shape.
     fn resolve_written_type_with_nullability(&self, reference: &ast::TypeRef) -> Type {
         let mut ty = self.resolve_written_type(reference);
-        ty.nullable = reference.nullable;
+        // A name may already stand for a nullable type: a `T` bound to one.
+        ty.nullable |= reference.nullable;
         ty
     }
 
@@ -9175,6 +9177,7 @@ impl<'a> FunctionLowering<'a> {
                 }
                 self.native_slice_element_type(receiver_ty)
             }
+            ast::AssignTarget::Slice(slice) => self.type_of(&slice.receiver, slice.receiver.span()),
         }
     }
 
@@ -9193,6 +9196,9 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) {
         match target {
+            ast::AssignTarget::Slice(slice) => {
+                self.lower_slice_assign(slice, None, Some(value), span);
+            }
             ast::AssignTarget::Name(name) => {
                 let slot = self.lookup_slot(&name.name);
                 let ty = self.slot_type(slot);
@@ -9293,7 +9299,13 @@ impl<'a> FunctionLowering<'a> {
                 continue;
             }
 
-            let ty = self.assign_target_type(&stmt.targets[i]);
+            // A slice takes an `Array` or a `List`, so the source keeps its
+            // own type.
+            let ty = if matches!(stmt.targets[i], ast::AssignTarget::Slice(_)) {
+                self.type_of(&stmt.values[i], stmt.values[i].span())
+            } else {
+                self.assign_target_type(&stmt.targets[i])
+            };
             let value = self.lower_expr_as(&stmt.values[i], ty);
             let slot = self.declare_slot("<multi_assign_tmp>", ty, stmt.values[i].span());
             self.emit_effect(InstKind::Store(slot, value), stmt.values[i].span());
@@ -9351,6 +9363,9 @@ impl<'a> FunctionLowering<'a> {
             // one), which is exactly the point (roadmap Phase 4a).
             ast::AssignTarget::Name(name) if name.name == "_" => {
                 self.lower_expr(&stmt.value);
+            }
+            ast::AssignTarget::Slice(slice) => {
+                self.lower_slice_assign(slice, Some(&stmt.value), None, stmt.span);
             }
             ast::AssignTarget::Name(name) => {
                 let slot = self.lookup_slot(&name.name);
@@ -29497,8 +29512,19 @@ impl<'a> FunctionLowering<'a> {
                 self.lower_sequence_reverse(receiver, receiver_ty, element_ty, span);
                 Some(self.emit(InstKind::Undefined, IrType::Void, span))
             }
-            ("sort", 0, IrType::Array(_) | IrType::List(_)) => {
+            ("sort" | "sort_unstable", 0, IrType::Array(_) | IrType::List(_)) => {
                 self.lower_sequence_sort(call, receiver, receiver_ty, element_ty, span, false);
+                Some(self.emit(InstKind::Undefined, IrType::Void, span))
+            }
+            ("copy_from", 1, IrType::Array(_) | IrType::List(_)) => {
+                let receiver_slot = self.spill(receiver, receiver_ty, span);
+                let source = self.lower_expr(&call.args[0].value);
+                let source_ty = self.type_of_operand(source);
+                let source_slot = self.spill(source, source_ty, span);
+                let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+                let source = self.emit(InstKind::Load(source_slot), source_ty, span);
+                let missing = self.const_i64(i64::MIN as i128, span);
+                self.emit_slice_assign(receiver, source, missing, missing, missing, span);
                 Some(self.emit(InstKind::Undefined, IrType::Void, span))
             }
             ("sort_by", 1, IrType::Array(_) | IrType::List(_)) => {
@@ -33017,12 +33043,13 @@ impl<'a> FunctionLowering<'a> {
             .get(&literal.span)
             .copied()
             .expect("the checker records every collection literal type");
-        match ty.base {
-            Base::Array(id) => {
+        // Inside a generic body the literal's element is the instance's.
+        match self.ir_type(ty) {
+            IrType::Array(id) => {
                 let element = self.module.array_types[id as usize];
                 self.lower_expanded_array(literal.elements.as_slice(), id, element, span)
             }
-            Base::List(id) => {
+            IrType::List(id) => {
                 let element = self.module.list_types[id as usize];
                 self.lower_expanded_list(literal.elements.as_slice(), id, element, span)
             }
@@ -37411,6 +37438,89 @@ impl<'a> FunctionLowering<'a> {
             IrType::String,
             span,
         )
+    }
+
+    /// `receiver[start:end:step] = source`. The source is either the written
+    /// expression or an operand a multi-assignment has already computed.
+    fn lower_slice_assign(
+        &mut self,
+        slice: &ast::SliceExpr,
+        source: Option<&ast::Expr>,
+        staged: Option<Operand>,
+        span: Span,
+    ) {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let staged = staged.map(|value| {
+            let ty = self.type_of_operand(value);
+            (self.spill(value, ty, span), ty)
+        });
+        let receiver = self.lower_expr(&slice.receiver);
+        let receiver_ty = self.type_of_operand(receiver);
+        let receiver_slot = self.spill(receiver, receiver_ty, span);
+        let bounds = [&slice.start, &slice.end, &slice.step].map(|part| {
+            let operand = match part {
+                Some(e) => self.lower_expr_as(e, i64_ty),
+                None => self.const_i64(i64::MIN as i128, span),
+            };
+            self.spill(operand, i64_ty, span)
+        });
+        let (source_slot, source_ty) = match (source, staged) {
+            (Some(expr), _) => {
+                let value = self.lower_expr(expr);
+                let ty = self.type_of_operand(value);
+                (self.spill(value, ty, span), ty)
+            }
+            (None, Some(staged)) => staged,
+            (None, None) => unreachable!("a slice assignment has a source"),
+        };
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let [start, end, step] = bounds.map(|slot| self.emit(InstKind::Load(slot), i64_ty, span));
+        let source = self.emit(InstKind::Load(source_slot), source_ty, span);
+        self.emit_slice_assign(receiver, source, start, end, step, span);
+    }
+
+    /// Emits the bulk write and the error for unequal lengths.
+    fn emit_slice_assign(
+        &mut self,
+        receiver: Operand,
+        source: Operand,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+        span: Span,
+    ) {
+        let written = self.emit(
+            InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: written,
+            then_block: done,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("an invalid argument registers its native error");
+        self.throw_native_failure(
+            native.invalid_argument,
+            "the replacement must have the same length as the replaced elements",
+            span,
+        );
+        if !self.is_terminated(self.current) {
+            self.terminate(Terminator::Jump(done));
+        }
+        self.current = done;
     }
 
     /// `s[i]` for `String`, returning a `Char` grapheme by copy.

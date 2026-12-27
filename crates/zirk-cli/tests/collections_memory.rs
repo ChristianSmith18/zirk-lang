@@ -32,6 +32,8 @@ main();
 
 /// Builds the pipeline over `length` elements, runs it, and returns its output
 /// and its peak resident memory in bytes.
+// The child is reaped by `wait4`, which also reports its memory.
+#[allow(clippy::zombie_processes)]
 fn run(length: u32) -> (String, u64) {
     let dir = std::env::temp_dir().join(format!(
         "zirk_collections_memory_{}_{length}",

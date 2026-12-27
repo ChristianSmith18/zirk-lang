@@ -3271,6 +3271,15 @@ fn collect_assignment_lambdas(target: &AssignTarget, targets: &mut Vec<Decorator
     match target {
         AssignTarget::Name(_) => {}
         AssignTarget::Field(value) => collect_expr_lambdas(&value.object, targets),
+        AssignTarget::Slice(value) => {
+            collect_expr_lambdas(&value.receiver, targets);
+            for part in [&value.start, &value.end, &value.step]
+                .into_iter()
+                .flatten()
+            {
+                collect_expr_lambdas(part, targets);
+            }
+        }
         AssignTarget::Index(value) => {
             collect_expr_lambdas(&value.receiver, targets);
             collect_expr_lambdas(&value.index, targets);
@@ -19668,6 +19677,7 @@ impl<'a> Checker<'a> {
             AssignTarget::Name(_) => false,
             AssignTarget::Field(f) => self.this_derived_type(ctx, &f.object, aliases).is_some(),
             AssignTarget::Index(i) => self.this_derived_type(ctx, &i.receiver, aliases).is_some(),
+            AssignTarget::Slice(s) => self.this_derived_type(ctx, &s.receiver, aliases).is_some(),
         }
     }
 
@@ -21030,6 +21040,7 @@ impl<'a> Checker<'a> {
                 .resolve(&name.name)
                 .map(|resolved| resolved.binding.ty),
             AssignTarget::Field(field) => Some(self.check_writable_field(field)),
+            AssignTarget::Slice(slice) => Some(self.check_slice(slice)),
             _ => None,
         }
     }
@@ -21055,7 +21066,7 @@ impl<'a> Checker<'a> {
                     self.scopes.binding_scope_outlives(&name.name, scope)
                 }
                 AssignTarget::Name(_) => true,
-                AssignTarget::Field(_) | AssignTarget::Index(_) => false,
+                AssignTarget::Field(_) | AssignTarget::Index(_) | AssignTarget::Slice(_) => false,
             };
             if !stays_in_region {
                 self.borrowed_view_escape(value_span, "stored outside its lexical region");
@@ -21087,6 +21098,11 @@ impl<'a> Checker<'a> {
             }
             AssignTarget::Index(index) => {
                 if let Some(path) = self.flow_path_for_expr(&index.receiver) {
+                    self.flow_state.invalidate(&path);
+                }
+            }
+            AssignTarget::Slice(slice) => {
+                if let Some(path) = self.flow_path_for_expr(&slice.receiver) {
                     self.flow_state.invalidate(&path);
                 }
             }
@@ -21186,6 +21202,11 @@ impl<'a> Checker<'a> {
                         return;
                     }
                     element
+                }
+                AssignTarget::Slice(slice) => {
+                    let receiver = target_type.unwrap_or_else(|| self.check_slice(slice));
+                    self.check_slice_replacement(slice, receiver, value, value_span);
+                    return;
                 }
                 AssignTarget::Name(_) => unreachable!("handled by the outer let-else"),
             };
@@ -27670,6 +27691,77 @@ impl<'a> Checker<'a> {
     /// `receiver[start:end:step]` (roadmap Phase 7, `String` slicing): every
     /// part is optional and integer-typed when present; the receiver decides
     /// the result — a `String` slices to a new `String`.
+    fn check_slice_replacement(
+        &mut self,
+        slice: &SliceExpr,
+        receiver: Type,
+        value: Type,
+        value_span: Span,
+    ) {
+        if receiver.is_unknown() {
+            return;
+        }
+        if !matches!(receiver.base, Base::Array(_) | Base::List(_)) {
+            let name = self.name(receiver);
+            self.error(
+                codes::INDEX_NOT_WRITABLE,
+                slice.span,
+                format!("cannot replace a slice of `{name}`"),
+                "only an `Array` or a `List` has writable slices",
+                None,
+            );
+            return;
+        }
+        if let Some((root_name, Mutability::Strict)) = self.root_binding_mutability(&slice.receiver)
+        {
+            self.error(
+                codes::STRICT_ALIAS_VIOLATION,
+                slice.span,
+                format!("cannot write through `{root_name}`"),
+                format!("`{root_name}` is `inmut::strict`; replacing a slice mutates it"),
+                Some(format!(
+                    "declare `{root_name}` with `mut` if it must change"
+                )),
+            );
+            return;
+        }
+        self.check_replacement_source(receiver, value, value_span);
+    }
+
+    /// A bulk write into an `Array` or `List` takes an `Array` or a `List` of
+    /// exactly the same element type.
+    pub(super) fn check_replacement_source(&mut self, receiver: Type, value: Type, span: Span) {
+        let element_of = |ty: Type| match ty.base {
+            Base::Array(id) => self.array_types.get(id as usize).copied(),
+            Base::List(id) => self.list_types.get(id as usize).copied(),
+            _ => None,
+        };
+        let Some(element) = element_of(receiver) else {
+            return;
+        };
+        if value.is_unknown() || (!value.nullable && element_of(value) == Some(element)) {
+            return;
+        }
+        let (found, wanted) = (self.name(value), self.name(element));
+        self.error(
+            codes::TYPE_MISMATCH,
+            span,
+            format!("expected an `Array<{wanted}>` or a `List<{wanted}>`, found `{found}`"),
+            "the replacement elements must have the receiver's element type",
+            None,
+        );
+    }
+
+    fn check_recursive_slice(&mut self, slice: &SliceExpr, name: &str, nested: bool) {
+        self.check_recursive_reference(&slice.receiver, name, nested);
+        for part in [&slice.start, &slice.end, &slice.step]
+            .into_iter()
+            .flatten()
+        {
+            self.check_recursive_reference(part, name, nested);
+        }
+    }
+
     fn check_slice(&mut self, expr: &SliceExpr) -> Type {
         let receiver = self.check_expr(&expr.receiver);
         for part in [&expr.start, &expr.end, &expr.step].into_iter().flatten() {
@@ -29282,6 +29374,9 @@ impl<'a> Checker<'a> {
                         self.check_recursive_reference(&i.receiver, name, nested);
                         self.check_recursive_reference(&i.index, name, nested);
                     }
+                    AssignTarget::Slice(slice) => {
+                        self.check_recursive_slice(slice, name, nested);
+                    }
                     AssignTarget::Name(_) => {}
                 }
                 self.check_recursive_reference(&s.value, name, nested);
@@ -29299,6 +29394,9 @@ impl<'a> Checker<'a> {
                         AssignTarget::Index(i) => {
                             self.check_recursive_reference(&i.receiver, name, nested);
                             self.check_recursive_reference(&i.index, name, nested);
+                        }
+                        AssignTarget::Slice(slice) => {
+                            self.check_recursive_slice(slice, name, nested);
                         }
                         AssignTarget::Name(_) => {}
                     }
@@ -29484,6 +29582,7 @@ impl<'a> Checker<'a> {
                     self.check_recursive_reference(&i.receiver, name, nested);
                     self.check_recursive_reference(&i.index, name, nested);
                 }
+                AssignTarget::Slice(slice) => self.check_recursive_slice(slice, name, nested),
                 AssignTarget::Name(_) => {}
             },
             Expr::Field(e) => self.check_recursive_reference(&e.object, name, nested),
@@ -33118,13 +33217,15 @@ impl<'a> Checker<'a> {
         }
         .unwrap_or(Type::UNKNOWN);
 
-        if matches!(object.base, Base::List(_))
-            && matches!(
-                field.name.name.as_str(),
-                "add" | "insert" | "remove" | "pop"
-            )
-            && let Some((root_name, Mutability::Strict)) =
-                self.root_binding_mutability(&field.object)
+        if matches!(
+            (object.base, field.name.name.as_str()),
+            (Base::List(_), "add" | "insert" | "remove" | "pop")
+                | (
+                    Base::Array(_) | Base::List(_),
+                    "copy_from" | "sort_unstable"
+                )
+        ) && let Some((root_name, Mutability::Strict)) =
+            self.root_binding_mutability(&field.object)
         {
             self.error(
                 codes::MUTATING_METHOD_ON_STRICT,
@@ -33340,19 +33441,29 @@ impl<'a> Checker<'a> {
                 }
                 Some(Type::VOID)
             }
-            "sort" => {
+            name @ ("sort" | "sort_unstable") => {
                 if !expr.args.is_empty() {
-                    self.sequence_wrong_arity(expr, "sort", 0);
+                    self.sequence_wrong_arity(expr, name, 0);
                 }
                 if !element.is_unknown() && !has_natural_order(element) {
                     self.error(
                         codes::TYPE_MISMATCH,
                         field.name.span,
-                        "`sort` requires an element type with a natural ordering",
+                        format!("`{name}` requires an element type with a natural ordering"),
                         "use `sort_by` with an explicit comparator",
                         None,
                     );
                 }
+                Some(Type::VOID)
+            }
+            "copy_from" => {
+                if expr.args.len() != 1 {
+                    self.sequence_wrong_arity(expr, "copy_from", 1);
+                    return Some(Type::VOID);
+                }
+                self.expected_type = Some(object);
+                let source = self.check_expr(&expr.args[0].value);
+                self.check_replacement_source(object, source, expr.args[0].value.span());
                 Some(Type::VOID)
             }
             "sort_by" => {
@@ -40009,7 +40120,7 @@ fn assign_target_key(target: &AssignTarget) -> Option<String> {
         // Conservative, matching this function's own doc comment: an index
         // expression is not a simple enough shape to prove two destinations
         // the same or different, so it is never reported as a duplicate.
-        AssignTarget::Index(_) => None,
+        AssignTarget::Index(_) | AssignTarget::Slice(_) => None,
     }
 }
 

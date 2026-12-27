@@ -131,6 +131,12 @@ exact length. `List` grows automatically. Only `length` is public: allocation
 capacity, reservation and shrinking remain runtime implementation details.
 `clear()` is a logical operation and makes no observable capacity promise.
 
+`copy_from(source)` and `values[start:end:step] = source` take an `Array` or a
+`List` with the receiver's element type, and behave as if the source were copied
+first. Unequal lengths raise `InvalidArgumentError` and leave the receiver
+unchanged. `remove_at` and `splice` positions may count from the end; an invalid
+position stops the program like any invalid index, before the list changes.
+
 `Map.length` and `Set.length` have type `UInt64`. `Map.set` returns `Void`;
 `Set.add` returns whether it inserted a new value. Updating a Map key preserves
 its position, while removing and reinserting it appends it to the end.

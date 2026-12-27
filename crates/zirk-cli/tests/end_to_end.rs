@@ -18248,3 +18248,27 @@ fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
     assert!(!output.status.success());
     assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
 }
+
+/// An invalid `splice` or `remove_at` position stops like any invalid index,
+/// before the list changes.
+#[test]
+fn collections_structural_positions_are_checked() {
+    for (name, call) in [
+        ("splice_start", "list.splice(3, 0, [9]);"),
+        ("splice_count", "list.splice(1, 2, [9]);"),
+        ("remove_at", "list.remove_at(2);"),
+    ] {
+        let source = format!(
+            "import {{ stdout }} from std.io;\nimport {{ List }} from std.collections;\n\
+             fn main(): Void {{ mut list: List<Int32> = [1, 2]; {call} stdout.println(\"changed\"); }}\nmain();\n"
+        );
+        let output = zirk_with_env(&source, name, &[]);
+        assert_ne!(output.status, 0, "{name}: {}", output.stdout);
+        assert!(!output.stdout.contains("changed"), "{name}");
+        assert!(
+            output.stderr.contains("index out of bounds"),
+            "{name}: {}",
+            output.stderr
+        );
+    }
+}

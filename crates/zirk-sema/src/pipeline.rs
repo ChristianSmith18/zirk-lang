@@ -209,7 +209,8 @@ impl Checker<'_> {
                 name == "iterator"
                     || (CONVERSIONS.contains(&name) && family != "map")
                     || (sequence && EAGER_METHODS.contains(&name))
-                    || (matches!(family, "array" | "list") && name == "sort_with")
+                    || (matches!(family, "array" | "list") && matches!(name, "sort_with" | "fill"))
+                    || (family == "list" && matches!(name, "remove_at" | "splice" | "clear"))
             }
             (None, None) => false,
         };
@@ -228,13 +229,47 @@ impl Checker<'_> {
                 None,
             );
         }
-        let arguments: Vec<Type> = expr
+        let mutates = matches!(name, "fill" | "remove_at" | "splice" | "clear");
+        if mutates
+            && let Some((root_name, Mutability::Strict)) =
+                self.root_binding_mutability(&field.object)
+        {
+            self.error(
+                codes::MUTATING_METHOD_ON_STRICT,
+                field.name.span,
+                format!("cannot call mutating collection method `{name}` on an `inmut::strict` reference"),
+                format!("`{root_name}` is `inmut::strict`; `{name}` mutates the referent it protects"),
+                Some(format!("declare `{root_name}` with `mut` if it must change")),
+            );
+        }
+        // A literal argument takes its type from the receiver.
+        let mut arguments: Vec<Type> = expr
             .args
             .iter()
-            .map(|argument| self.check_expr(&argument.value))
+            .enumerate()
+            .map(|(index, argument)| {
+                if matches!(argument.value, Expr::Collection(_)) {
+                    match (name, index) {
+                        ("splice", 2) => self.expected_type = Some(object),
+                        ("fill", 0) => self.expected_type = self.element_of_collection(object),
+                        _ => {}
+                    }
+                }
+                self.check_expr(&argument.value)
+            })
             .collect();
         if arguments.iter().any(|ty| ty.is_unknown()) {
             return Some(Type::UNKNOWN);
+        }
+        // `fill` takes the receiver's element type, so a value that converts
+        // to it (a union member, a non-null value) is not a second `T`.
+        if name == "fill"
+            && let Some(element) = self.element_of_collection(object)
+            && let Some(&value) = arguments.first()
+            && (element.accepts(value)
+                || matches!(self.assignable_relation(element, value), Ok(true)))
+        {
+            arguments[0] = element;
         }
 
         let element = iterator_element
@@ -250,6 +285,20 @@ impl Checker<'_> {
         }
 
         match name {
+            "splice" => {
+                if let Some(&replacement) = arguments.get(2) {
+                    self.check_replacement_source(object, replacement, expr.args[2].value.span());
+                    match replacement.base {
+                        Base::Array(_) => function.push_str("_array"),
+                        _ => function.push_str("_list"),
+                    }
+                    if !matches!(replacement.base, Base::Array(_) | Base::List(_)) {
+                        return Some(Type::UNKNOWN);
+                    }
+                } else {
+                    function.push_str("_list");
+                }
+            }
             // A collection argument where a sequence of values is expected.
             "zip" | "zip_exact" | "chain" => {
                 if let Some(&other) = arguments.first() {

@@ -173,10 +173,14 @@ Dynamically sized ordered sequence; keeps insertion order and supports eager cha
 | `l.add(value)` | `Void` | Amortized-constant append | implemented |
 | `l.insert(index, value)` | `Void` | Shifting insertion | implemented |
 | `l.remove(index)` | `T` | Removes and returns element at `index` | implemented |
-| `l.remove_at(index)` | `T` | Named form of index removal | specified |
+| `l.remove_at(index)` | `T` | Named form of index removal | implemented |
 | `l.remove(value)` | `Boolean` | Removes first equal element | implemented |
-| `l.splice(start, delete_count, replacement)` | `Void` | General splice | specified |
-| `l.clear()` | `Void` | Logical emptying; no capacity promise | specified |
+| `l.splice(start, delete_count, replacement)` | `Void` | General splice | implemented |
+| `l.clear()` | `Void` | Logical emptying; no capacity promise | implemented |
+| `l.fill(value)` | `Void` | Overwrite every element | implemented |
+| `l.copy_from(source)` | `Void` | Equal-length bulk copy | implemented |
+| `l[start:end:step] = source` | — | Equal-length slice replacement | implemented |
+| `l.sort_unstable()` | `Void` | Sort without a stability guarantee | implemented |
 | `l.get(i)` | `Result<T, IndexOutOfBoundsError>` (or `T?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `l.contains(v)` | `Boolean` | Membership | implemented |
 | `l.find(pred)` | `T?` | First matching element | implemented |
