@@ -24742,9 +24742,16 @@ impl<'a> Checker<'a> {
                     }
                 }
             };
+            // A written union element type admits each of its members; lowering
+            // injects every scalar element into the union.
+            let union_member = expected_element.is_some()
+                && matches!(item, CollectionElement::Scalar(_))
+                && matches!(element.base, Base::Union(_))
+                && matches!(self.assignable_relation(element, item_element), Ok(true));
             if element.is_unknown() {
                 element = item_element;
-            } else if !item_element.is_unknown() && !element.accepts(item_element) {
+            } else if !item_element.is_unknown() && !union_member && !element.accepts(item_element)
+            {
                 let found = self.name(item_element);
                 let wanted = self.name(element);
                 self.error(

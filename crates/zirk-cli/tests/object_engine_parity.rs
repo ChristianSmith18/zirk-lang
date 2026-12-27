@@ -2343,3 +2343,12 @@ fn collections_for_over_iterators_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_for_over_iterators.out"),
     );
 }
+
+#[test]
+fn collections_union_literals_match_native_and_interpreter() {
+    assert_parity(
+        "collections_union_literals",
+        include_str!("corpus/valid/collections_union_literals.zrk"),
+        include_str!("corpus/valid/collections_union_literals.out"),
+    );
+}

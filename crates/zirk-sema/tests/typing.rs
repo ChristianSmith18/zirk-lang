@@ -12717,3 +12717,13 @@ fn callable_unions_require_all_alternatives_and_intersections_select_one_signatu
         "intersection calls need one unique match: {ambiguous}"
     );
 }
+
+#[test]
+fn collections_union_literal_takes_only_members_of_the_element_type() {
+    accepted_body("mut list: List<String | Int32> = [\"a\", 2];");
+    let diagnostics = rejected_body("mut list: List<String | Int32> = [\"a\", true];");
+    assert!(
+        diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+        "{diagnostics}"
+    );
+}
