@@ -18474,3 +18474,122 @@ fn a_narrowed_field_cleared_by_a_task_is_tested_again() {
 
     assert_eq!(normalize(&output.stdout), "cleared\n", "{}", output.stderr);
 }
+
+#[test]
+fn a_precompiled_package_keeps_its_names_apart_from_the_programs() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_clash",
+        "",
+        "share class Label { inmut text: String; construct(text: String) { this.text = text; } show(): String { return this.text; } }\n\
+         share fn describe(): String { return \"library\"; }\n\
+         share fn labelled(): String { return Label(describe()).show(); }\n",
+        "import { labelled } from acme.pre;\n\
+         import { stdout } from std.io;\n\
+         class Label { show(): String { return \"program label\"; } }\n\
+         fn describe(): String { return \"program\"; }\n\
+         stdout.println(labelled());\n\
+         stdout.println(describe());\n\
+         stdout.println(Label().show());\n",
+    );
+
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "library\nprogram\nprogram label\n"
+    );
+}
+
+#[test]
+fn a_program_contract_named_like_a_library_contract_is_the_programs_own() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         contract JSONCodec<T> { code(): String; }\n\
+         contract EnvironmentParsable<T> { parsed(): String; }\n\
+         trait Stringifiable { label(): String; }\n\
+         class Item implements JSONCodec<Item>, EnvironmentParsable<Item>, Stringifiable {\n\
+             code(): String { return \"code\"; }\n\
+             parsed(): String { return \"parsed\"; }\n\
+             label(): String { return \"label\"; }\n\
+         }\n\
+         fn main(): Void {\n\
+             inmut item = Item();\n\
+             stdout.println(item.code());\n\
+             stdout.println(item.parsed());\n\
+             stdout.println(item.label());\n\
+         }\n\
+         main();\n",
+        "own_library_contract_names",
+        &[],
+    );
+
+    assert_eq!(
+        normalize(&output.stdout),
+        "code\nparsed\nlabel\n",
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn a_library_contract_is_recognized_beside_a_program_contract_of_its_name() {
+    let dir = workspace("library_contract_beside_own");
+    std::fs::create_dir_all(dir.join("shapes/src")).unwrap();
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::write(
+        dir.join("shapes/.zkinit"),
+        "project { name: \"acme.shapes\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shapes/src/package.zrk"),
+        "package acme.shapes;\n\
+         import { JSONCodec, JSON } from std.json;\n\
+         import { Stringifiable } from std.io;\n\
+         share class Point implements JSONCodec<Point> { inmut x: Int32; construct(x: Int32) { this.x = x; } }\n\
+         share class Tag implements Stringifiable { construct() {} #override to_string(): String { return \"a tag\"; } }\n\
+         share fn encoded(): String { try { return JSON.stringify(Point(4)); } catch JsonConversionError(_) { return \"error\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/.zkinit"),
+        "project { name: \"contracts.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.shapes: { from: \"path:../shapes\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/main.zrk"),
+        "import { encoded, Tag } from acme.shapes;\n\
+         import { stdout } from std.io;\n\
+         contract JSONCodec<T> { code(): String; }\n\
+         trait Stringifiable { label(): String; }\n\
+         stdout.println(encoded());\n\
+         stdout.println(Tag());\n",
+    )
+    .unwrap();
+    let home = workspace("library_contract_beside_own_home");
+    expect_success(&run_zirk(&dir.join("app"), &home, &["install"]));
+
+    let output = run_zirk(&dir.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"x\":4}\na tag\n"
+    );
+}
+
+#[test]
+fn a_programs_enum_named_like_a_library_enum_has_none_of_its_members() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         enum HTTPStatus { Fine }\n\
+         fn main(): Void { stdout.println(HTTPStatus.Fine.code); }\n\
+         main();\n",
+        "own_http_status",
+        &[],
+    );
+
+    assert_ne!(output.status, 0, "{}", output.stdout);
+    assert!(output.stderr.contains("error[E"), "{}", output.stderr);
+}
