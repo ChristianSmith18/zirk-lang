@@ -1134,11 +1134,15 @@ fn is_host_clock_extern(name: &str) -> bool {
     )
 }
 
+fn is_timer_signal_extern(name: &str) -> bool {
+    matches!(name, "zirk_rt_timer_epoch" | "zirk_rt_timer_wake")
+}
+
 fn is_browser_intrinsic(name: &str) -> bool {
     if is_host_clock_extern(name) {
         return false;
     }
-    if is_temporal_library_extern(name) {
+    if is_temporal_library_extern(name) || is_timer_signal_extern(name) {
         return true;
     }
     if name.starts_with("zirk_regex_")
@@ -6870,6 +6874,10 @@ impl<'module> Interpreter<'module> {
         }
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
+        }
+        // No timer wait parks here, so there is nothing to count or wake.
+        if is_timer_signal_extern(name) {
+            return self.int_result(0, ty, name);
         }
         if is_temporal_library_extern(name) {
             return self.execute_temporal_library_intrinsic(name, arguments, ty);
