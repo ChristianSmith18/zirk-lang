@@ -380,6 +380,9 @@ mod tests {
 #[derive(Debug, Default)]
 pub struct SourceMap {
     files: Vec<SourceFile>,
+    /// Packages whose manifest does not require `native.call`, so their code
+    /// may neither declare nor call native functions.
+    pub packages_without_native_call: std::collections::BTreeSet<String>,
 }
 
 impl SourceMap {

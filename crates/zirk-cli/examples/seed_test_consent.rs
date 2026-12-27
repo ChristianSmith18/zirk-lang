@@ -7,7 +7,9 @@
 use std::io::Write as _;
 use std::path::Path;
 
-use zirk_runtime_core::permission_grant::{PermissionScopes, SignedPermissionGrant};
+use zirk_runtime_core::permission_grant::{
+    APPLICATION_REQUESTER, PermissionScopes, SignedPermissionGrant,
+};
 
 fn write_private(path: &Path, contents: &[u8]) -> std::io::Result<()> {
     let mut options = std::fs::OpenOptions::new();
@@ -29,9 +31,10 @@ fn main() {
     let mut scopes = PermissionScopes::default();
     for grant in grants {
         let (capability, resource) = grant.split_once('=').expect("<capability>=<resource>");
+        let application = scopes.of_mut(APPLICATION_REQUESTER);
         let target = match capability {
-            "network.connect" => &mut scopes.network_connect,
-            "network.udp.listen" => &mut scopes.network_udp_listen,
+            "network.connect" => &mut application.network_connect,
+            "network.udp.listen" => &mut application.network_udp_listen,
             _ => panic!("unsupported test capability `{capability}`"),
         };
         target.insert(resource.to_owned());

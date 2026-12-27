@@ -51,11 +51,3 @@
 #### Scenario: Generic arguments
 - **WHEN** a program queries the type of a `List<Int32>`
 - **THEN** it reports the list kind with `Int32` as its only argument
-
-### Requirement: Calendar periods combine with dates
-
-`Period` SHALL be addable to and subtractable from dates and date-times, with day-of-month clamping documented and deterministic, and localized date text SHALL be parseable with an explicit locale and format.
-
-#### Scenario: Month end
-- **WHEN** one month is added to 31 January 2027
-- **THEN** the result is 28 February 2027

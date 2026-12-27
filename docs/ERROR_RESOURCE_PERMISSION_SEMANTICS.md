@@ -218,7 +218,7 @@ requires {
     environment.list_names;
     secrets.read;
     process.execute;
-    process.shell;
+    process.shell; native.call;
 }
 ```
 
@@ -250,8 +250,18 @@ address.
 
 The manifest accepts the finite filesystem and process identifiers. The
 compiler-owned `std.fs`/`std.path` subset enforces exact path consent; process
-APIs remain unavailable and their identifiers do not create access. Native/FFI
-capabilities remain outside this initial vocabulary.
+APIs remain unavailable and their identifiers do not create access.
+
+`native.call` covers `extern "C"` code. A package that declares or calls a
+native function without requiring it does not compile. The application's own
+native code needs no declaration. A package's native call also needs consent
+bound to that package, checked before the arguments are evaluated; denial
+throws the catchable `PermissionDeniedError`. The consent covers the package's
+native code as a whole, because native code cannot be confined further.
+
+The consumer of a precompiled package attributes the whole module to that
+package, rejects the runtime's permission entry points in it, and refuses any
+native function it brings.
 
 ## 7. User-owned consent
 
@@ -265,6 +275,16 @@ the project location or identity, lock selection, requester version/integrity,
 or dependency path invalidates the affected record. The approval record's
 scopes remain exact; a manifest edit alone never grants authority.
 
+Every saved scope names its requester: the application or one package. An
+operation is allowed only when capability, resource, and requester all match,
+so consent given to the application authorizes no package and consent given to
+one package authorizes neither the application nor another package. The
+requester is the package that wrote the running code, including closures,
+contract methods, tasks, and default arguments; standard-library code runs as
+its caller. Records that name no requester grant nothing and the next protected
+operation asks again. `local` and names starting with `std.` are reserved and
+cannot be used as dependency names.
+
 ## 8. First-use prompt and audit
 
 At the protected operation, an interactive runtime displays project, operation,
@@ -276,6 +296,14 @@ not copied into the application's manifest. No denies that operation without
 writing manifest or consent. Without a terminal, the runtime denies
 immediately, warns, and never waits for input.
 
+Prompts, warnings, history, and inspection write control, format, private-use,
+unassigned, and default-ignorable characters, and every separator but the ASCII
+space, as visible escapes such as `\n` or `\u{202e}`, so each field stays on its
+own line and nothing in it is invisible. A backslash is written `\\`, including
+in Windows paths, so real text never reads as an escape. Matching and signing
+use the real value. Look-alike letters and differently composed accents are not
+distinguished.
+
 The CLI provides:
 
 ```text
@@ -286,7 +314,8 @@ zirk permissions revoke .
 ```
 
 `inspect` and `diff` show direct/transitive requirements against exact saved
-resources. `history` verifies signed approval/revocation events and records
+resources. `inspect` also lists each requester's native functions, and `diff`
+reports those added or removed since the last signed approval. `history` verifies signed approval/revocation events and records
 requester, actor, resource, and time without secrets. `revoke` removes the
 project approval before the next protected operation. The former blanket
 `permissions approve` action is intentionally unavailable; the CLI directs
