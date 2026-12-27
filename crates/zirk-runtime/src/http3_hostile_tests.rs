@@ -505,3 +505,26 @@ fn an_expired_handler_is_answered_with_503() {
         assert_ne!(body, b"late", "{yields}");
     }
 }
+
+#[test]
+fn an_inner_coding_layer_over_the_limit_is_413() {
+    let inner_gzip = {
+        let mut stream = vec![0x1f, 0x8b, 0x08, 0, 0, 0, 0, 0, 0, 0xff];
+        for _ in 0..(MAX_HTTP_BUFFERED_BODY_BYTES / 5 + 1024) {
+            stream.extend_from_slice(&[0x00, 0x00, 0x00, 0xff, 0xff]);
+        }
+        stream.extend_from_slice(&[0x01, 0x00, 0x00, 0xff, 0xff]);
+        stream.extend_from_slice(&[0; 8]);
+        stream
+    };
+    let coded = ("content-encoding", "gzip, gzip".to_owned());
+    let (handled, answers) = statuses(
+        ServerLimits::default(),
+        vec![
+            (vec![coded], gzip(inner_gzip)),
+            (Vec::new(), b"next".to_vec()),
+        ],
+    );
+    assert_eq!(codes(&answers), [413, 200]);
+    assert_eq!(handled, 1);
+}

@@ -1052,7 +1052,8 @@ async fn serve_h3_request_stream(
     // As over HTTP/1.1, a body over the limit is read and thrown away up to the
     // fixed bound, so that the peer can read the 413.
     let mut received = 0_usize;
-    let read = tokio::time::timeout(admission.transfer_timeout, async {
+    let deadline = tokio::time::Instant::now() + admission.transfer_timeout;
+    let read = tokio::time::timeout_at(deadline, async {
         loop {
             let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, stream.recv_data())
                 .await
@@ -1077,7 +1078,13 @@ async fn serve_h3_request_stream(
         Some(super::http_runtime::HttpRuntimeError::BodyTooLarge)
     } else {
         read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
-        match decode_h3_content(&mut parts.headers, &mut body, limits.body_bytes).await {
+        let decoded = tokio::time::timeout_at(
+            deadline,
+            decode_h3_content(&mut parts.headers, &mut body, limits.body_bytes),
+        )
+        .await
+        .unwrap_or(Err(super::http_runtime::HttpRuntimeError::Timeout));
+        match decoded {
             Err(error) => Some(error),
             Ok(()) => {
                 let content_type = parts

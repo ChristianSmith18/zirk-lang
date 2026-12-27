@@ -724,6 +724,131 @@ fn map_body_reader_error(error: &io::Error) -> HttpRuntimeError {
         .map_or(HttpRuntimeError::Protocol, |source| source.0)
 }
 
+/// Decoder time shared by every layer of one body.
+struct DecoderMeter {
+    budget: Duration,
+    spent: Duration,
+    /// When the poll now running entered the decoder stack.
+    polling_since: std::time::Instant,
+}
+
+/// Reads of one layer before it lets the reactor run something else.
+const READS_BETWEEN_YIELDS: u32 = 16;
+
+/// Holds one layer of a decoder stack to the limits of the whole body. A codec
+/// can read a great deal from the layer below while it returns nothing, so the
+/// limits are checked on every read, not only on what the last codec returns.
+struct CodingLayer {
+    inner: Pin<Box<dyn AsyncRead + Send>>,
+    meter: Arc<std::sync::Mutex<DecoderMeter>>,
+    compressed_bytes: Arc<AtomicUsize>,
+    /// Bytes this layer has produced; the received body is limited where it
+    /// is read.
+    decoded: bool,
+    produced: usize,
+    reads: u32,
+    /// The last codec's output: one poll of it is one poll of the stack.
+    outermost: bool,
+}
+
+impl CodingLayer {
+    fn over_budget(&self) -> bool {
+        let meter = self.meter.lock().unwrap_or_else(|error| error.into_inner());
+        meter.spent.saturating_add(meter.polling_since.elapsed()) > meter.budget
+    }
+}
+
+impl AsyncRead for CodingLayer {
+    fn poll_read(
+        self: Pin<&mut Self>,
+        context: &mut Context<'_>,
+        output: &mut ReadBuf<'_>,
+    ) -> Poll<io::Result<()>> {
+        let this = self.get_mut();
+        if this.outermost {
+            this.meter
+                .lock()
+                .unwrap_or_else(|error| error.into_inner())
+                .polling_since = std::time::Instant::now();
+        }
+        let result = if this.over_budget() {
+            Poll::Ready(Err(body_reader_error(HttpRuntimeError::Timeout)))
+        } else if this.reads >= READS_BETWEEN_YIELDS {
+            this.reads = 0;
+            context.waker().wake_by_ref();
+            Poll::Pending
+        } else {
+            let before = output.filled().len();
+            match this.inner.as_mut().poll_read(context, output) {
+                Poll::Ready(Ok(())) => {
+                    this.reads += 1;
+                    if this.decoded {
+                        this.produced =
+                            this.produced.saturating_add(output.filled().len() - before);
+                    }
+                    let ratio_limit = this
+                        .compressed_bytes
+                        .load(Ordering::Relaxed)
+                        .max(1)
+                        .saturating_mul(HTTP_MAX_DECOMPRESSION_RATIO);
+                    if this.produced > HTTP_EXPANDED_RESPONSE_LIMIT.min(ratio_limit) {
+                        Poll::Ready(Err(body_reader_error(HttpRuntimeError::BodyTooLarge)))
+                    } else {
+                        Poll::Ready(Ok(()))
+                    }
+                }
+                other => other,
+            }
+        };
+        if this.outermost {
+            let mut meter = this.meter.lock().unwrap_or_else(|error| error.into_inner());
+            let elapsed = meter.polling_since.elapsed();
+            meter.spent = meter.spent.saturating_add(elapsed);
+        }
+        result
+    }
+}
+
+/// Builds the decoders of `codings`, listed in application order, over `input`,
+/// with a `CodingLayer` below the first codec and above each one.
+fn decoder_stack(
+    codings: Vec<ContentCoding>,
+    input: impl AsyncRead + Send + 'static,
+    compressed_bytes: Arc<AtomicUsize>,
+    budget: Duration,
+) -> Pin<Box<dyn AsyncRead + Send>> {
+    let meter = Arc::new(std::sync::Mutex::new(DecoderMeter {
+        budget,
+        spent: Duration::ZERO,
+        polling_since: std::time::Instant::now(),
+    }));
+    let layer = |inner, decoded, outermost| -> Pin<Box<dyn AsyncRead + Send>> {
+        Box::pin(CodingLayer {
+            inner,
+            meter: Arc::clone(&meter),
+            compressed_bytes: Arc::clone(&compressed_bytes),
+            decoded,
+            produced: 0,
+            reads: 0,
+            outermost,
+        })
+    };
+    let count = codings.len();
+    let mut decoder = layer(Box::pin(input), false, count == 0);
+    for (index, coding) in codings.into_iter().rev().enumerate() {
+        let input = tokio::io::BufReader::with_capacity(8 * 1024, decoder);
+        let codec: Pin<Box<dyn AsyncRead + Send>> = match coding {
+            ContentCoding::Brotli => Box::pin(BrotliDecoder::new(input)),
+            ContentCoding::Gzip => Box::pin(GzipDecoder::new(input)),
+            // HTTP's `deflate` content coding uses the zlib-wrapped format.
+            ContentCoding::Deflate => Box::pin(ZlibDecoder::new(input)),
+            ContentCoding::Identity => unreachable!("identity was filtered above"),
+        };
+        decoder = layer(codec, true, index + 1 == count);
+    }
+    decoder
+}
+
 async fn read_with_cpu_budget(
     reader: &mut Pin<Box<dyn AsyncRead + Send + '_>>,
     bytes: &mut [u8],
@@ -819,17 +944,12 @@ fn begin_decoding(
     // task's fixed 128 KiB stack.
     let worker = crate::network_future::spawn_on_reactor(async move {
         let (input, compressed_bytes) = HttpBodyReader::new(body);
-        let mut decoder: Pin<Box<dyn AsyncRead + Send>> = Box::pin(input);
-        for coding in codings.into_iter().rev() {
-            let input = tokio::io::BufReader::with_capacity(8 * 1024, decoder);
-            decoder = match coding {
-                ContentCoding::Brotli => Box::pin(BrotliDecoder::new(input)),
-                ContentCoding::Gzip => Box::pin(GzipDecoder::new(input)),
-                // HTTP's `deflate` content coding uses the zlib-wrapped format.
-                ContentCoding::Deflate => Box::pin(ZlibDecoder::new(input)),
-                ContentCoding::Identity => unreachable!("identity was filtered above"),
-            };
-        }
+        let mut decoder = decoder_stack(
+            codings,
+            input,
+            Arc::clone(&compressed_bytes),
+            HTTP_CONTENT_CODING_CPU_BUDGET,
+        );
         tokio::spawn(async move {
             let mut expanded = 0usize;
             let mut decoder_cpu_time = Duration::ZERO;
@@ -5794,6 +5914,7 @@ fn is_http2_websocket_extended_connect<B>(request: &Request<B>, expected_path: &
             .is_some_and(|protocol| protocol.as_str() == "websocket")
 }
 
+#[cfg(test)]
 pub(crate) fn serve_http2_websocket_once(
     stream: impl Into<HttpServerIo>,
     path: &str,
@@ -6167,6 +6288,7 @@ fn serve_http2_offloaded(
     handled.and(closed)
 }
 
+#[cfg(test)]
 /// Serves a fixed number of HTTP/2 streams over one TLS connection. Hyper owns
 /// framing and flow control on the reactor; completed requests move over a
 /// bounded channel and run in independently cancelable Zirk tasks on the
@@ -6884,7 +7006,8 @@ async fn parse_incoming_request(
     // A body over the limit is still read, and thrown away, up to the fixed
     // bound: closing with unread data could lose the 413.
     let mut received = 0_usize;
-    let read = tokio::time::timeout(body_timeout, async {
+    let deadline = tokio::time::Instant::now() + body_timeout;
+    let read = tokio::time::timeout_at(deadline, async {
         loop {
             let frame = tokio::time::timeout(body_idle_timeout, body.frame())
                 .await
@@ -6909,7 +7032,12 @@ async fn parse_incoming_request(
         return Err(HttpRuntimeError::BodyTooLarge);
     }
     read.map_err(|_| HttpRuntimeError::Timeout)??;
-    decode_request_content(&mut parsed, limits.body_bytes).await?;
+    tokio::time::timeout_at(
+        deadline,
+        decode_request_content(&mut parsed, limits.body_bytes),
+    )
+    .await
+    .map_err(|_| HttpRuntimeError::Timeout)??;
     let content_type = parsed
         .headers
         .get("content-type")

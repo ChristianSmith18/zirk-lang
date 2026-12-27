@@ -1113,6 +1113,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
     context: *mut c_void,
     out: *mut HttpServerServeHttp3Out,
 ) {
+    #[cfg_attr(not(feature = "http3"), allow(unused_variables))]
     let server_limits = crate::http_limits::take();
     let result: Result<usize, crate::http_runtime::HttpRuntimeError> = (|| {
         #[cfg(not(feature = "http3"))]
@@ -1509,6 +1510,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
     context: *mut c_void,
     out: *mut HttpServerServeOut,
 ) {
+    #[cfg_attr(not(feature = "http3"), allow(unused_variables))]
     let server_limits = crate::http_limits::take();
     if out.is_null() {
         return;

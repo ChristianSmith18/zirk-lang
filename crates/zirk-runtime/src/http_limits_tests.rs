@@ -681,3 +681,16 @@ fn a_cancelled_task_stops_waiting_for_a_handler() {
         assert!(observed.load(Ordering::SeqCst));
     });
 }
+
+#[test]
+fn an_inner_coding_layer_over_the_limit_is_413_in_every_protocol() {
+    let body = super::coding_tests::empty_over_the_limit();
+    let (response, seen) = answer(limits(), post("Content-Encoding: gzip, gzip\r\n", &body));
+    assert_eq!((status(&response), seen.len()), ("413", 0), "{response}");
+    let (answer, handled) = http2_answer(
+        limits(),
+        vec![("content-encoding", "gzip, gzip".to_owned())],
+        body,
+    );
+    assert_eq!((code(&answer), handled), (Some(413), 0));
+}
