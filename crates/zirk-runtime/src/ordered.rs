@@ -56,6 +56,9 @@ pub(crate) struct CollectionTextField {
     pub(crate) tag_guards: Box<[(usize, u32)]>,
 }
 
+/// Managed values that only native code holds, such as a result still being
+/// built. The collector does not see Rust locals, so anything that must survive
+/// a later allocation is kept here until it is stored or returned.
 pub(crate) struct TemporaryRoots(Vec<u64>);
 
 impl Drop for TemporaryRoots {
@@ -67,11 +70,25 @@ impl Drop for TemporaryRoots {
 }
 
 impl TemporaryRoots {
-    fn new() -> Self {
+    pub(crate) fn new() -> Self {
         Self(Vec::new())
     }
 
-    fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
+    /// Keeps `handle` alive while the returned guard lives. Null needs no root.
+    #[must_use]
+    pub(crate) fn keeping(handle: *mut std::ffi::c_void) -> Self {
+        let mut roots = Self::new();
+        roots.keep(handle);
+        roots
+    }
+
+    pub(crate) fn keep(&mut self, handle: *mut std::ffi::c_void) {
+        if !handle.is_null() && self.push(handle).is_err() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+    }
+
+    pub(crate) fn push(&mut self, handle: *mut std::ffi::c_void) -> Result<(), ()> {
         // Reserve first: once the collector returns a root id, every error
         // path must still retain the id so Drop can release it.
         self.0.try_reserve(1).map_err(|_| ())?;
@@ -229,30 +246,41 @@ impl CompositeKey {
         Ok(roots)
     }
 
-    /// Materializes a fresh key snapshot for an Array result so user mutation
-    /// of a returned String cannot change the key retained by the collection.
-    pub(crate) fn materialize(
+    /// The bytes that order keys for rendering.
+    pub(crate) fn order_bytes(&self) -> &[u8] {
+        &self.canonical
+    }
+
+    /// Writes a fresh snapshot of the key, `offset` bytes into element `index`
+    /// of `array`, so user mutation of a returned String cannot change the key
+    /// retained by the collection.
+    ///
+    /// Each new String is stored as soon as it exists, so `array` alone keeps
+    /// it: the caller roots `array`, whose layout traces the text fields.
+    ///
+    /// # Safety
+    /// `array` must be a live array with elements of `stride` bytes holding
+    /// this key at `offset`.
+    pub(crate) unsafe fn write_into(
         &self,
         fields: &[CollectionTextField],
-    ) -> Result<(Vec<u8>, TemporaryRoots), ()> {
-        let mut bytes = Vec::new();
-        bytes
-            .try_reserve_exact(self.canonical.len())
-            .map_err(|_| ())?;
-        bytes.extend_from_slice(&self.canonical);
-        let mut roots = TemporaryRoots::new();
+        array: *mut std::ffi::c_void,
+        index: usize,
+        stride: usize,
+        offset: usize,
+    ) {
+        unsafe {
+            crate::array::write_bytes_at(array, index, stride, offset, &self.canonical);
+        }
         for (field, snapshot) in fields.iter().zip(&self.text) {
             let Some(snapshot) = snapshot.as_deref() else {
                 continue;
             };
-            let handle = crate::string::alloc_owned(snapshot);
-            if !handle.is_null() {
-                roots.push(handle)?;
+            let handle = (crate::string::alloc_owned(snapshot) as usize).to_ne_bytes();
+            unsafe {
+                crate::array::write_bytes_at(array, index, stride, offset + field.offset, &handle);
             }
-            bytes[field.offset..field.offset + std::mem::size_of::<usize>()]
-                .copy_from_slice(&(handle as usize).to_ne_bytes());
         }
-        Ok((bytes, roots))
     }
 }
 
@@ -443,6 +471,105 @@ impl<'a, K, V> Iterator for OrderedIter<'a, K, V> {
         let node = self.map.nodes[index].as_ref().expect("linked node exists");
         self.next = node.next;
         Some((&node.key, &node.value))
+    }
+}
+
+/// One tagged union inside a collection element, as the collector reads it.
+pub(crate) struct UnionField<'a> {
+    pub(crate) offset: usize,
+    pub(crate) descriptor: *const usize,
+    pub(crate) present_offset: Option<usize>,
+    pub(crate) enum_guards: &'a [(usize, u32)],
+}
+
+impl UnionField<'_> {
+    /// Appends the generated metadata record of this union, for an element
+    /// that starts `base` bytes into a larger one.
+    pub(crate) fn encode(&self, base: usize, words: &mut Vec<usize>) {
+        words.push(base + self.offset);
+        words.push(self.descriptor as usize);
+        words.push(
+            self.present_offset
+                .map_or(usize::MAX, |offset| base + offset),
+        );
+        words.push(self.enum_guards.len());
+        for &(offset, tag) in self.enum_guards {
+            words.push(base + offset);
+            words.push(tag as usize);
+        }
+    }
+}
+
+/// Roots the references of values that are still only in the caller's buffers,
+/// in a shadow-stack frame of their own, which has no limit on its size.
+pub(crate) struct IncomingRoots {
+    slots: Vec<*mut std::ffi::c_void>,
+    unions: Vec<crate::collector::UnionRoot>,
+    addresses: Vec<*mut std::ffi::c_void>,
+}
+
+impl IncomingRoots {
+    pub(crate) fn new() -> Self {
+        Self {
+            slots: Vec::new(),
+            unions: Vec::new(),
+            addresses: Vec::new(),
+        }
+    }
+
+    /// Adds the references of one element.
+    ///
+    /// # Safety
+    /// `value` must hold the offsets given, and outlive the guard `enter` returns.
+    pub(crate) unsafe fn add<'a>(
+        &mut self,
+        value: *const u8,
+        reference_offsets: &[usize],
+        unions: impl Iterator<Item = UnionField<'a>>,
+    ) {
+        for &offset in reference_offsets {
+            let field = unsafe { value.add(offset) }.cast::<*mut std::ffi::c_void>();
+            self.slots.push(unsafe { field.read_unaligned() });
+        }
+        for union in unions {
+            let live = union.enum_guards.iter().all(|&(offset, tag)| unsafe {
+                value.add(offset).cast::<u32>().read_unaligned() == tag
+            });
+            if live {
+                self.unions.push(crate::collector::UnionRoot {
+                    base: unsafe { value.add(union.offset) },
+                    descriptor: union.descriptor,
+                    present: union
+                        .present_offset
+                        .map_or(std::ptr::null(), |offset| unsafe { value.add(offset) }),
+                });
+            }
+        }
+    }
+
+    /// Makes what was added visible to the collector until the guard drops.
+    pub(crate) fn enter(&mut self) -> IncomingFrame<'_> {
+        self.addresses = self
+            .slots
+            .iter_mut()
+            .map(|slot| (slot as *mut *mut std::ffi::c_void).cast())
+            .collect();
+        unsafe {
+            crate::zirk_rt_push_frame(self.addresses.as_mut_ptr(), self.addresses.len() as i64);
+            crate::collector::zirk_rt_push_union_roots(
+                self.unions.as_mut_ptr(),
+                self.unions.len() as i64,
+            );
+        }
+        IncomingFrame(std::marker::PhantomData)
+    }
+}
+
+pub(crate) struct IncomingFrame<'a>(std::marker::PhantomData<&'a mut IncomingRoots>);
+
+impl Drop for IncomingFrame<'_> {
+    fn drop(&mut self) {
+        crate::zirk_rt_pop_frame();
     }
 }
 
