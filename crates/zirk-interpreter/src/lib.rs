@@ -5543,7 +5543,7 @@ impl<'module> Interpreter<'module> {
                 let document = self.string_operand(frame_index, *document)?;
                 let parsed = zirk_runtime_core::json::validate_document(&document)
                     .ok()
-                    .and_then(|()| serde_json::from_str::<serde_json::Value>(&document).ok());
+                    .and_then(|()| zirk_runtime_core::json::parse_validated_document(&document).ok());
                 let value = if let Some(parsed) = parsed {
                     let mut budget = 100_000usize;
                     Some(Box::new(self.json_dynamic_value(
@@ -5609,11 +5609,20 @@ impl<'module> Interpreter<'module> {
                     max_container_items: limit(self, *max_container_items)?,
                     max_number_bytes: limit(self, *max_number_bytes)?,
                 };
+                // This interpreter recurses on the host stack, which holds
+                // documents up to the default depth. Deeper ones are refused
+                // rather than overflowing it.
                 let parsed = zirk_runtime_core::json::validate_document_with_limits(
-                    &document, limits,
+                    &document,
+                    zirk_runtime_core::json::JsonLimits {
+                        max_nesting_depth: limits
+                            .max_nesting_depth
+                            .min(zirk_runtime_core::json::MAX_NESTING_DEPTH),
+                        ..limits
+                    },
                 )
                 .ok()
-                .and_then(|()| serde_json::from_str::<serde_json::Value>(&document).ok());
+                .and_then(|()| zirk_runtime_core::json::parse_validated_document(&document).ok());
                 let value = if let Some(parsed) = parsed {
                     let mut budget = document.len().saturating_add(1);
                     Some(Box::new(self.json_dynamic_value(
