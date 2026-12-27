@@ -174,7 +174,7 @@ fn http_websockets() -> &'static Mutex<HashMap<u64, OwnedHttpWebSocket>> {
     HTTP_WEBSOCKETS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-/// Returns an empty list for no match; a match is encoded as an empty marker
+/// Returns an empty list for no match or an invalid pattern; a match is encoded as an empty marker
 /// followed by alternating parameter names and decoded values.
 ///
 /// # Safety
@@ -190,61 +190,50 @@ pub unsafe extern "C" fn zirk_http_route_match(
     if out.is_null() {
         return;
     }
-    let result = (|| {
-        let Some(pattern) = (unsafe { crate::string::borrow(pattern) }) else {
-            return Err(0);
-        };
-        let Some(path) = (unsafe { crate::string::borrow(path) }) else {
-            return Err(0);
-        };
-        let values = match zirk_runtime_core::http_router::match_route_pattern(
+    let values = (|| {
+        let pattern = unsafe { crate::string::borrow(pattern) }?;
+        let path = unsafe { crate::string::borrow(path) }?;
+        let matched = zirk_runtime_core::http_router::match_route_pattern(
             HttpMethod::Get,
             unsafe { pattern.as_str() },
             unsafe { path.as_str() },
-        ) {
-            Ok(Some(matched)) => {
-                let mut values = Vec::with_capacity(1 + matched.parameters.len() * 2);
-                values.push(String::new());
-                for (name, value) in matched.parameters {
-                    values.push(name);
-                    values.push(value);
-                }
-                values
-            }
-            Ok(None) | Err(_) => Vec::new(),
-        };
-        let element_size = std::mem::size_of::<*mut c_void>();
-        let element_align = std::mem::align_of::<*mut c_void>();
-        let list = unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
-        let mut rooted_list = list;
-        let mut current = std::ptr::null_mut();
-        let mut roots = [
-            (&mut rooted_list as *mut *mut c_void).cast(),
-            (&mut current as *mut *mut c_void).cast(),
-        ];
-        unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
-        for value in values {
-            current = crate::string::alloc_owned(&value);
-            unsafe {
-                crate::list::zirk_rt_list_add(
-                    rooted_list,
-                    (&current as *const *mut c_void).cast(),
-                    element_size,
-                    element_align,
-                    true,
-                )
-            };
+        )
+        .ok()??;
+        let mut values = Vec::with_capacity(1 + matched.parameters.len() * 2);
+        values.push(String::new());
+        for (name, value) in matched.parameters {
+            values.push(name);
+            values.push(value);
         }
-        crate::zirk_rt_pop_frame();
-        Ok(rooted_list)
-    })();
-    let outcome = match result {
-        Ok(value) => HttpTextOut {
-            kind: 0,
-            error: 0,
-            value,
-        },
-        Err(error) => text_failure(error),
+        Some(values)
+    })()
+    .unwrap_or_default();
+    let element_size = std::mem::size_of::<*mut c_void>();
+    let element_align = std::mem::align_of::<*mut c_void>();
+    let mut list = unsafe { crate::list::zirk_rt_list_new(element_size, element_align, true) };
+    let mut current = std::ptr::null_mut();
+    let mut roots = [
+        (&mut list as *mut *mut c_void).cast(),
+        (&mut current as *mut *mut c_void).cast(),
+    ];
+    unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+    for value in values {
+        current = crate::string::alloc_owned(&value);
+        unsafe {
+            crate::list::zirk_rt_list_add(
+                list,
+                (&current as *const *mut c_void).cast(),
+                element_size,
+                element_align,
+                true,
+            )
+        };
+    }
+    crate::zirk_rt_pop_frame();
+    let outcome = HttpTextOut {
+        kind: 0,
+        error: 0,
+        value: list,
     };
     unsafe { *out = outcome };
 }

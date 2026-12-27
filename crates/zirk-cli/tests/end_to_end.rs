@@ -951,6 +951,22 @@ fn the_channel_examples_program_runs() {
 }
 
 #[test]
+fn a_drained_channel_list_survives_collection() {
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/channel_examples.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "drained_channel_list_survives_collection",
+        "channel_examples.zrk",
+        &[],
+        &COLLECT_ALWAYS,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "6\n60\n4\n16\n");
+}
+
+#[test]
 fn the_parallel_examples_program_runs() {
     // `examples/parallel_examples.zrk` — the normative showcase for
     // `parallel-cpu-regions`.
@@ -11468,6 +11484,7 @@ fn main(): Void {{
     let run = TestCommand::new(compiler())
         .args(["run", "."])
         .current_dir(&project)
+        .envs(COLLECT_ALWAYS)
         .env("HOME", &home)
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
@@ -19250,13 +19267,18 @@ fn run_network_fixture(name: &str, permissions: &str, source: String) -> (PathBu
     (project, home)
 }
 
+/// Makes the program collect at almost every allocation, so a value the
+/// collector cannot see is lost at once instead of once in a while.
+const COLLECT_ALWAYS: [(&str, &str); 2] = [("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")];
+
 fn run_command((project, home): &(PathBuf, PathBuf)) -> TestCommand {
     let mut command = TestCommand::new(compiler());
     command
         .args(["run", "."])
         .current_dir(project)
         .env("HOME", home)
-        .env("LOCALAPPDATA", home.join("AppData/Local"));
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .envs(COLLECT_ALWAYS);
     command
 }
 
@@ -20131,6 +20153,7 @@ fn run_net_program(
     let run = TestCommand::new(compiler())
         .args(["run", "."])
         .current_dir(&project)
+        .envs(COLLECT_ALWAYS)
         .env("HOME", &home)
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
