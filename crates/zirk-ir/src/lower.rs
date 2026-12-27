@@ -6667,6 +6667,44 @@ impl<'a> FunctionLowering<'a> {
         ty
     }
 
+    /// The type the checker decided for a written `A & B`, looked up by its
+    /// members after generic substitution. An intersection that still names a
+    /// type parameter is not compilable, so it never gets here.
+    fn resolve_written_intersection(&self, reference: &ast::TypeRef) -> Type {
+        let mut first = reference.clone();
+        first.intersection_with.clear();
+        first.expression = None;
+        let members: Vec<Base> = std::iter::once(&first)
+            .chain(reference.intersection_with.iter())
+            .map(|member| self.resolve_written_type(member).base)
+            .collect();
+        let intersections = &self.checked.intersections;
+        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let same = |left: &[Base], right: &[Base]| {
+            left.len() == right.len() && left.iter().all(|base| right.contains(base))
+        };
+        let decided = self
+            .checked
+            .intersection_reductions
+            .iter()
+            .find(|(members, _)| same(members, &written))
+            .and_then(|(_, reduced)| match reduced.as_slice() {
+                [single] => Some(*single),
+                reduced => intersections
+                    .iter()
+                    .position(|candidate| {
+                        same(
+                            &zirk_sema::flatten_intersection(intersections, candidate),
+                            reduced,
+                        )
+                    })
+                    .map(|id| Base::Intersection(id as u32)),
+            });
+        Type::of(decided.unwrap_or_else(|| {
+            panic!("internal compiler error: the checker decided no type for {written:?}")
+        }))
+    }
+
     /// Resolves a written type reference the same way the checker's own
     /// `resolve_type` did, but against lowering's tables — needed because a
     /// generic class's annotation (`Box<Int32>`) names its arguments in the
@@ -6776,27 +6814,8 @@ impl<'a> FunctionLowering<'a> {
             return Type::of(Base::Shape(id as u32));
         }
 
-        // An intersection is interned by its members, in the checker's order.
         if !reference.intersection_with.is_empty() {
-            let mut first = reference.clone();
-            first.intersection_with.clear();
-            first.expression = None;
-            let members: Vec<Base> = std::iter::once(&first)
-                .chain(reference.intersection_with.iter())
-                .flat_map(|member| match self.resolve_written_type(member).base {
-                    Base::Intersection(id) => self.checked.intersections[id as usize].clone(),
-                    base => vec![base],
-                })
-                .collect();
-            let same = |candidate: &Vec<Base>| {
-                candidate.iter().all(|base| members.contains(base))
-                    && members.iter().all(|base| candidate.contains(base))
-            };
-            // None is interned when a member subsumes the others, as a class
-            // does its contracts: the first written member stands for it.
-            if let Some(id) = self.checked.intersections.iter().position(same) {
-                return Type::of(Base::Intersection(id as u32));
-            }
+            return self.resolve_written_intersection(reference);
         }
 
         // Transparent aliases can target a source union. Resolve every member

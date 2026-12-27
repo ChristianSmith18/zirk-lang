@@ -2688,3 +2688,12 @@ fn collections_map_value_layouts_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_map_value_layouts.out"),
     );
 }
+
+#[test]
+fn reduced_intersections_match_native_and_interpreter() {
+    assert_parity(
+        "reduced_intersections",
+        include_str!("corpus/valid/reduced_intersections.zrk"),
+        include_str!("corpus/valid/reduced_intersections.out"),
+    );
+}

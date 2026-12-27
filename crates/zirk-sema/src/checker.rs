@@ -600,6 +600,23 @@ fn json_codec_encode_code(
     Some(())
 }
 
+/// `members` with every nested intersection replaced by its own members,
+/// without repetitions.
+pub fn flatten_intersection(intersections: &[Vec<Base>], members: &[Base]) -> Vec<Base> {
+    let mut flat = Vec::new();
+    let mut pending: Vec<Base> = members.iter().rev().copied().collect();
+    while let Some(member) = pending.pop() {
+        match member {
+            Base::Intersection(id) => {
+                pending.extend(intersections[id as usize].iter().rev().copied())
+            }
+            member if !flat.contains(&member) => flat.push(member),
+            _ => {}
+        }
+    }
+    flat
+}
+
 pub fn substitute_alias_type_ref(
     reference: &TypeRef,
     bindings: &HashMap<String, TypeRef>,
@@ -632,6 +649,21 @@ pub fn substitute_alias_type_ref(
         .iter()
         .map(|member| substitute_alias_type_ref(member, bindings))
         .collect();
+    // The first member of a written intersection is `reference` itself, so a
+    // type parameter in that position is replaced here.
+    if !reference.intersection_with.is_empty()
+        && reference.arguments.is_empty()
+        && let Some(binding) = bindings.get(&reference.name)
+        && binding.union_with.is_empty()
+        && binding.value.is_none()
+        && binding.function.is_none()
+    {
+        result.name = binding.name.clone();
+        result.arguments = binding.arguments.clone();
+        result
+            .intersection_with
+            .extend(binding.intersection_with.iter().cloned());
+    }
     result.expression = reference
         .expression
         .as_deref()
@@ -1301,6 +1333,10 @@ pub struct CheckedProgram {
     pub union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersections, indexed by their `Base::Intersection` ids.
     pub intersections: Vec<Vec<Base>>,
+    /// What each written set of intersection members reduced to, as
+    /// `(members, reduced)` with nested intersections spelled out. Lowering
+    /// gives a written intersection the same type by looking it up here.
+    pub intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -2828,6 +2864,7 @@ struct Checker<'a> {
     union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
+    intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
     /// Map key and set element types, checked once every signature is known.
     pending_key_types: Vec<(Type, Span)>,
     /// Enums whose capability is being derived, so one that names itself
@@ -3907,6 +3944,7 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
+            intersection_reductions: Vec::new(),
             pending_key_types: Vec::new(),
             hashing_enums: Vec::new(),
             structural_types: Vec::new(),
@@ -5059,6 +5097,7 @@ impl<'a> Checker<'a> {
             unions: self.unions,
             union_aliases: self.union_aliases,
             intersections: self.intersections,
+            intersection_reductions: self.intersection_reductions,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -14247,7 +14286,7 @@ impl<'a> Checker<'a> {
         }) {
             return Type::of(Base::Never);
         }
-        self.remove_intersection_supertypes(&mut members);
+        self.reduce_intersection(&mut members);
         Self::sort_bases(&mut members);
         if let Some((property, left, right)) = self.structural_intersection_conflict(&members) {
             let left_name = self.name(left);
@@ -14474,7 +14513,7 @@ impl<'a> Checker<'a> {
         }) {
             return Type::of(Base::Never);
         }
-        self.remove_intersection_supertypes(&mut members);
+        self.reduce_intersection(&mut members);
         Self::sort_bases(&mut members);
         if let Some((property, left, right)) = self.structural_intersection_conflict(&members) {
             let left_name = self.name(left);
@@ -14587,6 +14626,18 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> bool {
         self.charge_normalization_work(budget, 1, span)
+    }
+
+    /// Removes the members another one already implies, recording the
+    /// decision for lowering.
+    fn reduce_intersection(&mut self, members: &mut Vec<Base>) {
+        let written = flatten_intersection(&self.intersections, members);
+        self.remove_intersection_supertypes(members);
+        let reduced = flatten_intersection(&self.intersections, members);
+        let decision = (written, reduced);
+        if !self.intersection_reductions.contains(&decision) {
+            self.intersection_reductions.push(decision);
+        }
     }
 
     fn remove_intersection_supertypes(&self, members: &mut Vec<Base>) {
@@ -15348,7 +15399,7 @@ impl<'a> Checker<'a> {
                 Type::of(Base::Never)
             };
         }
-        self.remove_intersection_supertypes(&mut members);
+        self.reduce_intersection(&mut members);
         Self::sort_bases(&mut members);
         match members.len() {
             0 if nullable => Type::of(Base::Null),
