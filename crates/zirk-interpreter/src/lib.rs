@@ -1206,9 +1206,9 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         "NetworkInterfacesSnapshot" => "network interface inspection",
         "NetworkIpAddressParse" => "IP address parsing",
         "NetworkTcpOriginNormalize" => "TCP endpoint normalization",
-        "HttpServerControlCreate" | "HttpServerControlRequestShutdown" => {
-            "native HTTP server lifecycle control"
-        }
+        "HttpServerControlCreate"
+        | "HttpServerControlRequestShutdown"
+        | "HttpServerApplyLimits" => "native HTTP server lifecycle control",
         name if name.starts_with("NetworkUdp") => "native UDP sockets",
         name if name.starts_with("NetworkLocal") => "native local sockets",
         name if name.starts_with("NetworkTls") => "native TLS sockets",
@@ -11384,7 +11384,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::HttpPostBytes { .. } => BrowserSupport::BoundedHost,
         InstKind::HttpServerServeOnce { .. }
         | InstKind::HttpServerControlCreate
-        | InstKind::HttpServerControlRequestShutdown { .. } => BrowserSupport::Excluded,
+        | InstKind::HttpServerControlRequestShutdown { .. }
+        | InstKind::HttpServerApplyLimits { .. } => BrowserSupport::Excluded,
         InstKind::HttpServerServeListener { .. }
         | InstKind::HttpServerServeHttp3 { .. }
         | InstKind::HttpServerWebSocketServeHttp3Once { .. } => BrowserSupport::Excluded,
@@ -12586,6 +12587,7 @@ mod tests {
             "zirk_http_server_serve_once",
             "zirk_http_server_control_create",
             "zirk_http_server_control_request_shutdown",
+            "zirk_http_server_apply_limits",
         ];
         let module = Module {
             externs: names
@@ -12918,6 +12920,13 @@ mod tests {
             InstKind::NetworkInterfacesSnapshot { enum_id: 0 },
             InstKind::HttpServerControlCreate,
             InstKind::HttpServerControlRequestShutdown { handle: value },
+            InstKind::HttpServerApplyLimits {
+                header_bytes: value,
+                header_count: value,
+                body_bytes: value,
+                multipart_parts: value,
+                handler_timeout_ms: value,
+            },
             InstKind::HttpServerWebSocketServeHttp3Once {
                 endpoint: value,
                 certificate_chain_der: value,

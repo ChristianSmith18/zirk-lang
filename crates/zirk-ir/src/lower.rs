@@ -14589,6 +14589,25 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.server.apply_limits" => {
+                            let mut values = e
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    self.lower_expr_as(&arg.value, IrType::Int(IntWidth::U64))
+                                })
+                                .collect::<Vec<_>>()
+                                .into_iter();
+                            let mut next = || values.next().expect("five server limits");
+                            let inst = InstKind::HttpServerApplyLimits {
+                                header_bytes: next(),
+                                header_count: next(),
+                                body_bytes: next(),
+                                multipart_parts: next(),
+                                handler_timeout_ms: next(),
+                            };
+                            self.emit(inst, returns, span)
+                        }
                         "std.http.server.serve_http3" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("HTTP/3 server dispatch returns a typed Result enum")
