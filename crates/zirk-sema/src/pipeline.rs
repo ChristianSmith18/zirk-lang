@@ -9,7 +9,6 @@
 use super::*;
 
 /// Source path suffix of the bundled pipeline.
-const PIPELINE_SOURCE: &str = "std/collections/pipeline.zrk";
 
 /// The lazy adapters and terminals every `Iterator<T>` offers.
 const ITERATOR_METHODS: &[&str] = &[
@@ -77,11 +76,50 @@ fn collection_family(base: Base) -> Option<&'static str> {
 
 impl Checker<'_> {
     pub(super) fn is_pipeline_source(&self, span: Span) -> bool {
-        self.sources
-            .file(span.file)
-            .name()
-            .replace('\\', "/")
-            .ends_with(PIPELINE_SOURCE)
+        // The loader's identity, not the path: a project may own a file that
+        // happens to be spelled like the bundled one.
+        self.sources.file(span.file).identity().is_some_and(|identity| {
+            identity.package == "std.collections" && identity.canonical_module_path == "pipeline"
+        })
+    }
+
+    /// While the bundled pipeline is part of a program, its `__zirk_` prefix
+    /// is taken: one diagnostic at the program's declaration.
+    pub(super) fn collides_with_pipeline_names(&mut self, name: &Ident) -> bool {
+        let collides = name.name.starts_with("__zirk_")
+            && !self.is_pipeline_source(name.span)
+            && self
+                .sources
+                .files()
+                .any(|(file, _)| self.is_pipeline_source(Span::in_file(file, 0, 0)));
+        if collides {
+            self.error(
+                codes::DUPLICATE_FUNCTION,
+                name.span,
+                format!("`{}` uses a reserved name", name.name),
+                "the collection library this program uses reserves names that start with `__zirk_`",
+                Some("pick a different name".into()),
+            );
+        }
+        collides
+    }
+
+    fn pipeline_declares(&self, function: &str) -> bool {
+        self.functions
+            .get(function)
+            .is_some_and(|signature| self.is_pipeline_source(signature.span))
+    }
+
+    /// Records a call the pipeline makes to one of its own placeholders, so
+    /// lowering replaces only those and never a program's function.
+    pub(super) fn record_pipeline_intrinsic(&mut self, call: &CallExpr) {
+        if let Expr::Path(callee) = &*call.callee
+            && callee.name.starts_with("__zirk_")
+            && self.is_pipeline_source(call.span)
+            && self.pipeline_declares(&callee.name)
+        {
+            self.pipeline_intrinsics.insert(call.span);
+        }
     }
 
     /// The element type of a value that is, or implements, `Iterator<T>`.
@@ -177,7 +215,7 @@ impl Checker<'_> {
             (None, None) => false,
         };
         // Without the bundled source in the program there is nothing to call.
-        if !known || !self.functions.contains_key("__zirk_iter_map") || name == "remainder" {
+        if !known || !self.pipeline_declares("__zirk_iter_map") || name == "remainder" {
             return None;
         }
         self.mark_suspend_unknown();

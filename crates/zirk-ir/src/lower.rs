@@ -7116,6 +7116,25 @@ impl<'a> FunctionLowering<'a> {
                     .expect("the checker interned every instantiation it type-checked");
                 return Type::of(Base::EnumInstance(instance as u32));
             }
+            if !reference.arguments.is_empty()
+                && let Some(id) = self.checked.contracts.iter().position(|c| c.name == declared)
+            {
+                let args: Vec<Type> = reference
+                    .arguments
+                    .iter()
+                    .map(|a| self.resolve_written_type_with_nullability(a))
+                    .collect();
+                if let Some(instance) = self
+                    .checked
+                    .contract_instances
+                    .iter()
+                    .position(|ci| ci.contract == id as u32 && ci.args == args)
+                {
+                    let mut ty = Type::of(Base::ContractInstance(instance as u32));
+                    ty.nullable = reference.nullable;
+                    return ty;
+                }
+            }
             if let Some(id) = self.checked.classes.iter().position(|c| c.name == declared) {
                 let class = &self.checked.classes[id];
                 let mut args: Vec<Type> = reference

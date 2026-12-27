@@ -18,7 +18,7 @@ fn __zirk_compare<T>(left: T, right: T): Int32 { return 0; }
 fn __zirk_equals<T>(left: T, right: T): Boolean { return false; }
 fn __zirk_add<T>(left: T, right: T): T { return left; }
 fn __zirk_zero<T>(seed: List<T>): T { return seed[0]; }
-fn __zirk_to_array<T>(source: List<T>): Array<T> { return __zirk_to_array<T>(source); }
+fn __zirk_to_array<T>(source: List<T>): Array<T> { return Array<T>(...source); }
 
 fn __zirk_count_argument(count: Int64): Int64 {
     if count < 0 { __zirk_fail_argument("count must not be negative"); }
@@ -871,7 +871,7 @@ fn __zirk_iter_to_set<T>(source: Iterator<T>): Set<T> {
         inmut step: Iteration<T> = source.next();
         match step {
             Iteration.Item(value) => {
-                items.add(value);
+                inmut added: Boolean = items.add(value);
             },
             Iteration.Done => { break; },
         }

@@ -1154,6 +1154,8 @@ pub struct CheckedProgram {
     /// Method calls served by the bundled collection pipeline, keyed by call
     /// span, naming the function the receiver is passed to.
     pub pipeline_calls: HashMap<Span, String>,
+    /// Calls inside the bundled pipeline that lowering replaces.
+    pub pipeline_intrinsics: HashSet<Span>,
     /// The resolved type of each `match` scrutinee, keyed by the match's span.
     ///
     /// Lowering compares against a discriminant for enums and against the value
@@ -2587,6 +2589,8 @@ struct Checker<'a> {
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
+    /// See [`CheckedProgram::pipeline_intrinsics`].
+    pipeline_intrinsics: HashSet<Span>,
     /// Generic template that owns each nested generic call. Retained through
     /// body checking so recursive type-growing specialization can be rejected
     /// after the full call graph is known.
@@ -3752,6 +3756,7 @@ impl<'a> Checker<'a> {
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             pipeline_calls: HashMap::new(),
+            pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
             module_files: HashSet::new(),
@@ -4906,6 +4911,7 @@ impl<'a> Checker<'a> {
             standard_path_calls: self.standard_path_calls,
             generic_call_substitutions: self.generic_call_substitutions,
             pipeline_calls: self.pipeline_calls,
+            pipeline_intrinsics: self.pipeline_intrinsics,
             type_params: self.type_params,
             generic_instances: self.generic_instances,
             contract_instances: self.contract_instances,
@@ -13418,6 +13424,9 @@ impl<'a> Checker<'a> {
     }
 
     fn declare_function(&mut self, f: &FnDecl) {
+        if self.collides_with_pipeline_names(&f.name) {
+            return;
+        }
         let previous_mode = std::mem::replace(&mut self.allow_generic_function_params, true);
         let type_params = self.enter_type_params(&f.type_params);
         self.allow_generic_function_params = previous_mode;
@@ -34655,6 +34664,7 @@ impl<'a> Checker<'a> {
 
     #[allow(clippy::nonminimal_bool)]
     fn check_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        self.record_pipeline_intrinsic(expr);
         if let Expr::Field(field) = &*expr.callee {
             // Member calls inspect the receiver's declared type to resolve
             // the member. Keep a Result receiver intact; only the resulting

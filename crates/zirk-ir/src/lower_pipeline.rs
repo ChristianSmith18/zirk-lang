@@ -36,8 +36,11 @@ impl FunctionLowering<'_> {
         call: &ast::CallExpr,
         span: Span,
     ) -> Option<Operand> {
-        let ast::Expr::Path(callee) = &*call.callee else {
+        if !self.checked.pipeline_intrinsics.contains(&call.span) {
             return None;
+        }
+        let ast::Expr::Path(callee) = &*call.callee else {
+            unreachable!("a pipeline intrinsic is called by name");
         };
         let name = callee.name.as_str();
         if !matches!(
@@ -51,7 +54,6 @@ impl FunctionLowering<'_> {
                 | "__zirk_equals"
                 | "__zirk_add"
                 | "__zirk_zero"
-                | "__zirk_to_array"
         ) {
             return None;
         }
@@ -84,19 +86,23 @@ impl FunctionLowering<'_> {
             "__zirk_version" => {
                 // `Deque`, `Queue`, `Stack` and `PriorityQueue` share one
                 // representation, so the written type says which counter.
-                let written = self
+                let written = *self
                     .checked
                     .expr_types
                     .get(&call.args[0].value.span())
-                    .expect("a checked argument has a type")
-                    .base;
+                    .expect("a checked argument has a type");
+                let written =
+                    substitute_specialized_type(self.checked, written, &self.type_substitution);
                 let source = self.lower_expr(&call.args[0].value);
-                let kind = match written {
+                let kind = match written.base {
                     Base::List(_) => InstKind::ListVersion(source),
                     Base::Set(_) => InstKind::SetVersion(source),
                     Base::Map(_) => InstKind::MapVersion(source),
                     Base::PriorityQueue(_) => InstKind::PriorityQueueVersion(source),
-                    _ => InstKind::DequeVersion(source),
+                    Base::Deque(_) | Base::Queue(_) | Base::Stack(_) => {
+                        InstKind::DequeVersion(source)
+                    }
+                    other => unreachable!("the pipeline versions no {other:?}"),
                 };
                 self.emit(kind, IrType::Int(IntWidth::U64), span)
             }
@@ -131,42 +137,6 @@ impl FunctionLowering<'_> {
                 } else {
                     self.emit(InstKind::IntCast(raw), element_ty, span)
                 }
-            }
-            "__zirk_to_array" => {
-                let list = self.lower_expr(&call.args[0].value);
-                let IrType::List(list_id) = self.type_of_operand(list) else {
-                    unreachable!("`__zirk_to_array` takes a list");
-                };
-                let element_ty = self.module.list_types[list_id as usize];
-                let array_id = self
-                    .module
-                    .array_types
-                    .iter()
-                    .position(|&candidate| candidate == element_ty)
-                    .expect("the checker interned the array result") as u32;
-                let size = self.const_int_at(
-                    ir_abi_size(self.module, element_ty) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                );
-                let align = self.const_int_at(
-                    ir_abi_align(self.module, element_ty) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                );
-                let managed = self.emit(
-                    InstKind::ConstBool(element_ty.is_managed_reference(self.module)),
-                    IrType::Boolean,
-                    span,
-                );
-                self.emit(
-                    InstKind::Call {
-                        callee: "zirk_rt_array_from_list".into(),
-                        args: vec![list, size, align, managed],
-                    },
-                    IrType::Array(array_id),
-                    span,
-                )
             }
             "__zirk_zero" => {
                 let element_ty = self.ir_type(
