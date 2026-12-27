@@ -337,10 +337,10 @@ connection setup. An invalid method token returns
 `HTTPError.UnsupportedMethod` because ordinary requests do not create tunnels.
 
 ```zirk
-client.get(url:)
-client.post(url:, json: command)
-client.query(url:, json: filter)
-client.request(HTTPMethod.Put, url:, json: replacement)
+client.request(HTTPMethod.Get, url, no_body, HTTPHeaders.create())
+client.request_body(HTTPMethod.Post, url, HTTPBody.Json(command))
+client.request(HTTPMethod.Put, url, replacement_bytes, headers)
+HTTP.query(url, filter_json)
 HTTP.request(HTTPMethod.Patch, url, body_bytes, headers)
 HTTP.request_named("M-SEARCH", url, body_bytes, headers)
 ```
@@ -378,17 +378,10 @@ network permission, and TLS identity. The default limit is five redirects and
 the maximum is twenty.
 
 ```zirk
-inmut filter = {
-    "published_after": "2026-01-01",
-    "tags": ["zirk", "language"],
-};
+inmut filter = "\{\"published_after\": \"2026-01-01\"\}";
 
-match HTTP.query(
-    URL("https://api.example.com/articles"),
-    json: filter,
-    timeout: 10s,
-) {
-    Ok(response) => stdout.println(response.status);
+match HTTP.query(url, filter) {
+    Ok(response) => stdout.println(response.status_code());
     Error(error) => stderr.println(error);
 }
 ```
@@ -652,21 +645,13 @@ and `HTTP.post_multipart` delegate to those validated paths. Lower-level
 `HTTP.request` and `HTTPClient.request` remain byte-buffer APIs for callers that
 need to supply explicit headers.
 
-High-level body parameters are mutually exclusive:
-
-```zirk
-client.post(url:, json: user)
-client.post(url:, text: message)
-client.post(url:, bytes: content)
-client.post(url:, form: fields)
-client.post(url:, stream: source)
-```
-
-Passing more than one is a compile-time error when statically visible and a
-typed configuration error otherwise. `json` validates and sends a JSON document; typed values can be converted explicitly with `std.json.JSONCodec<T>`;
-`text` defaults to UTF-8; `form` uses form URL encoding; and `multipart` creates
-a caller-supplied multipart boundary. Streaming bodies do not
-require their full content in memory and apply backpressure to their producer.
+The request methods have no named body parameters such as `json:` or `text:`;
+the `HTTPBody` variant names the encoding, so one request cannot carry two.
+`HTTPBody.Json` validates and sends a JSON document; typed values can be
+converted explicitly with `std.json.JSONCodec<T>`. `Text` is sent as UTF-8,
+`Form` uses form URL encoding, `Multipart` takes a caller-supplied boundary, and
+`Stream` does not require its content in memory and applies backpressure to its
+producer.
 
 A retryable request body must be replayable. Bytes, text, JSON, multipart, and
 form values are replayable. `HTTPClient.request_body_with_retries` also accepts
@@ -817,7 +802,8 @@ requests remove known credential headers and preserve ordinary headers. A
 `303` changes the method to GET, except HEAD, and drops the body and its content
 metadata. Other supported redirect statuses preserve method and body. Stream
 producers restart at chunk zero when replayed, so they must return the same
-chunk for the same index. Response history is not exposed. One-shot
+chunk for the same index. The `_with_history` methods report the followed hops
+(see [Responses and body consumption](#responses-and-body-consumption)). One-shot
 `HTTP.get_following` and QUERY helpers remain available for their respective
 methods.
 
@@ -828,9 +814,9 @@ failures for GET, HEAD, OPTIONS, TRACE, and QUERY. Asking either API to retry
 POST, PUT, PATCH, DELETE, or CONNECT fails before the request is opened. Permission,
 protocol, and cancellation errors are returned immediately, and HTTP status
 codes do not trigger retries. Explicit proxy configuration is available through
-`HTTPProxy` and `HTTPClient.create_with_proxy`. Retry delays use the current
-bounded exponential runtime policy; status-based retries and public backoff
-configuration are not available.
+`HTTPProxy` and `HTTPClient.create_with_proxy`. These two methods use the
+built-in backoff; status-based retries and configurable delays are in
+`request_with_retry_policy`.
 
 ## Cookies
 
@@ -895,24 +881,26 @@ forced HTTP/3 protocol returns `HTTPError.Protocol`.
 
 ## Query, route, and form parameters
 
-Missing values use `Option`; malformed typed values use `Result`:
+`request.query_parameters()` and `url.query_parameters()` return a `Result` with
+the decoded `HTTPQueryParameters`. A missing value is `null`; a typed read such
+as `get_int32` returns `HTTPParameter.Value`, `Absent`, or `Invalid`:
 
 ```zirk
-inmut search = request.query.get("search");
-
-match request.query.parse<Int>("page") {
-    Ok(Some(page)) => stdout.println(page);
-    Ok(None) => stdout.println("default page");
-    Error(error) => stderr.println(error);
+fn page_of(request: HTTPRequest): Int32 {
+    return match request.query_parameters() {
+        Ok(query) => match query.get_int32("page") {
+            HTTPParameter.Value(page) => page;
+            _ => 1;
+        };
+        Error(error) => 1;
+    };
 }
 ```
 
 Route parameters use `:name`, consistent with Zirk's established placeholder
-syntax. They are accessed with collection indexing:
-
-```zirk
-inmut id = request.params["id"];
-```
+syntax. The route handler receives them as `HTTPRouteParameters` and reads one
+with `parameters.get("id")` or a typed read such as
+`parameters.get_int32("id")`.
 
 `HTTPFormData.create()` builds URL-encoded form bodies. Add each name/value pair
 with `add`; duplicate names and insertion order are preserved. `add` returns a
@@ -1061,8 +1049,8 @@ seconds to drain; if streams remain, the connection is dropped and the call
 returns `HTTPError.Timeout`. It requires negotiated `h2`; it returns a protocol error
 if TLS selected HTTP/1.1. For long-lived plain or TLS service, use
 `router.serve_forever(listener)` or `router.serve_tls_forever(listener)`.
-Both admit one connection at a time until the owner task is cancelled; task
-cleanup releases the listener.
+Both accept connections until the owner task is cancelled, each on its own
+task; task cleanup releases the listener.
 
 A handler has the conceptual form:
 
@@ -1261,7 +1249,7 @@ The native preview includes a demand-driven client. `next_event()` reads only
 until one complete event is available, so consumers control backpressure:
 
 ```zirk
-match HTTPEventStream.connect(URL("https://example.com/events")) {
+match HTTPEventStream.connect(url) {
     Ok(events) => {
         loop {
             match events.next_event() {
