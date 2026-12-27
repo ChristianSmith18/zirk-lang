@@ -809,6 +809,7 @@ fn validate_query_media_range(range: &str) -> Result<(), HttpValueError> {
     Ok(())
 }
 
+#[cfg(feature = "native-http")]
 /// The wait a `Retry-After` field asks for: delta seconds, or an HTTP date
 /// relative to `now`. A date in the past is no wait.
 pub fn retry_after_delay(value: &str, now: std::time::SystemTime) -> Option<std::time::Duration> {
@@ -1321,6 +1322,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "native-http")]
     #[test]
     fn retry_after_accepts_seconds_and_dates() {
         use std::time::{Duration, UNIX_EPOCH};
