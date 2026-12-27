@@ -1,0 +1,23 @@
+import { stdout } from std.io;
+
+fn describe(value: Tuple<Int32, Boolean>): String {
+    return match value {
+        (0, true) => "zero, true";
+        (0, false) => "zero, false";
+        (number, _) => "other " + number.to_string();
+    };
+}
+
+fn main(): Void {
+    mut value = (1, "hello");
+    match value {
+        (number, text) => {
+            stdout.println(number);
+            stdout.println(text);
+        }
+    }
+    stdout.println(describe((0, true)));
+    stdout.println(describe((0, false)));
+    stdout.println(describe((7, true)));
+}
+main();

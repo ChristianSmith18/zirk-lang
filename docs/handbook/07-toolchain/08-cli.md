@@ -90,6 +90,17 @@ running the application, and `run` builds and starts it. Target selection uses
 the explicit CLI `--target`, then an application's `build_targets` list, then
 host detection; `run` always chooses the host target.
 
+## Release builds
+
+```bash
+zirk build --release app.zrk
+zirk run --release app.zrk
+```
+
+`build` and `run` accept `--release`, which runs the LLVM `default<O2>` pipeline
+over the program before emitting it. Without the option no optimization passes
+run. A release build reports the same output and failures as the default build.
+
 ## Permission commands
 
 `permissions inspect` and `diff` show the dependency requirement tree and exact

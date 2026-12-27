@@ -3737,6 +3737,9 @@ fn cache_partition(project_id: &str, manifest_digest: &str) -> [u8; 32] {
     digest.update(project_id.as_bytes());
     digest.update((manifest_digest.len() as u64).to_be_bytes());
     digest.update(manifest_digest.as_bytes());
+    // Cached responses may come from a redirect only their requester was
+    // allowed to follow.
+    digest.update(crate::permissions::active_requester().as_bytes());
     digest.finalize().into()
 }
 

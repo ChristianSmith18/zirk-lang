@@ -1,8 +1,10 @@
-project "demo-express-like-http-server"
-kind application
-entry "main.zrk"
-permissions {
-    network {
-        listen: { addresses: ["127.0.0.1:8081"]; during: runtime; }
-    }
+project {
+    name: "demo-express-like-http-server";
+    version: "0.1.0";
+    type: application;
+    entry: "main.zrk";
+}
+
+requires {
+    network.listen;
 }

@@ -13,40 +13,7 @@
 //! not pay off until we have our own optimizations.
 
 use zirk_diagnostics::Span;
-
-mod span_string_map {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::collections::HashMap;
-    use zirk_diagnostics::Span;
-
-    pub fn serialize<S>(values: &HashMap<Span, String>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut entries = values
-            .iter()
-            .map(|(span, value)| (*span, value))
-            .collect::<Vec<_>>();
-        entries.sort_by_key(|(span, _)| *span);
-        entries.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<Span, String>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let entries = Vec::<(Span, String)>::deserialize(deserializer)?;
-        let mut values = HashMap::with_capacity(entries.len());
-        for (span, value) in entries {
-            if values.insert(span, value).is_some() {
-                return Err(serde::de::Error::custom(
-                    "duplicate source span in capability requester map",
-                ));
-            }
-        }
-        Ok(values)
-    }
-}
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 /// Every integer width the IR represents (roadmap Phase 3b) — its own type,
 /// not `zirk_sema::IntWidth`, for the same reason `IrType` itself stays
@@ -648,11 +615,17 @@ pub struct ObjectConformanceRequirement {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
     pub functions: Vec<Function>,
-    /// Package identity at compiler-resolved protected API call sites. The
-    /// native backend brackets the corresponding runtime operation with this
-    /// requester so prompts identify the package that actually called it.
-    #[serde(with = "span_string_map")]
-    pub capability_requesters: std::collections::HashMap<Span, String>,
+    /// The requester each source file's code runs as: the application or a
+    /// package name. Standard-library files are absent and inherit their
+    /// caller. Empty when the program has no package code, where every
+    /// operation is the application's.
+    #[serde(default)]
+    pub source_packages: std::collections::BTreeMap<zirk_diagnostics::FileId, String>,
+    /// The requester the whole module runs as, set by whoever loads a
+    /// precompiled package. It is never read from the serialized form, so the
+    /// package cannot choose it.
+    #[serde(skip)]
+    pub requester: Option<String>,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
     /// synchronized across executor workers.
@@ -1134,6 +1107,21 @@ pub struct Function {
     /// root addresses pushed at function entry and popped before every
     /// `Terminator::Return`.
     pub gc_roots: Vec<SlotId>,
+}
+
+impl Module {
+    /// The requester written at `span`, if it has one. Compiler-made code
+    /// carries an empty span; it takes no authority of the application from
+    /// that, but a package's own file still names the package.
+    pub fn requester_at(&self, span: Span) -> Option<&str> {
+        if let Some(requester) = &self.requester {
+            return Some(requester);
+        }
+        self.source_packages
+            .get(&span.file)
+            .map(String::as_str)
+            .filter(|&package| span.start != span.end || package != APPLICATION_REQUESTER)
+    }
 }
 
 impl Function {

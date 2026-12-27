@@ -355,6 +355,12 @@ are not scanned. The private managed-blocking pool accepts Rust-owned closures
 and is not registered with the Zirk heap; it cannot safely access managed
 objects.
 
+A collection runs when an allocation would take the heap past its threshold.
+After each collection the threshold becomes twice the memory that survived, so
+marking work stays proportional to allocation, and it never drops below the
+configured minimum (1 MiB, or `ZIRK_GC_THRESHOLD` bytes). `ZIRK_GC_STRESS=1`
+keeps the threshold at that minimum for collector testing.
+
 The compiler inserts GC safepoint polls on generated CFG back-edges, including
 conditional edges and `continue`; this is a collector protocol, not a general
 cancellation poll. Cancellation is cooperative and delivered at runtime and

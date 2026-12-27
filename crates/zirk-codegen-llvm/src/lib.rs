@@ -23,10 +23,13 @@ pub use runtime::symbols;
 
 use inkwell::OptimizationLevel;
 use inkwell::module::Module;
+use inkwell::passes::PassBuilderOptions;
 use inkwell::targets::{
     CodeModel, FileType, InitializationConfig, RelocMode, Target, TargetMachine, TargetTriple,
 };
 use inkwell::values::BasicValue;
+use inkwell::values::{AsValueRef, InstructionOpcode};
+use llvm_sys::core::{LLVMBuildFreeze, LLVMGetOperand, LLVMSetOperand};
 use std::path::Path;
 use std::sync::Once;
 use zirk_diagnostics::{Diagnostic, DiagnosticResult};
@@ -57,11 +60,10 @@ pub enum Container {
     Coff,
 }
 
-/// Machine-code optimization selected when LLVM emits an object.
+/// Optimization applied when LLVM emits an object.
 ///
-/// `None` remains the compiler default and correctness oracle. Higher levels
-/// are opt-in experiments until the interpreter/native parity corpus and
-/// representative benchmarks pass; this enum does not change CLI defaults.
+/// `None` is the compiler default: no optimization passes. `zirk --release`
+/// selects `Default`, which runs the `default<O2>` pipeline.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CodegenOptimizationLevel {
     /// Emit with LLVM's unoptimized backend.
@@ -72,6 +74,18 @@ pub enum CodegenOptimizationLevel {
     Default,
     /// Ask LLVM for its highest optimization level.
     Aggressive,
+}
+
+impl CodegenOptimizationLevel {
+    /// The module pass pipeline of this level, if it runs one.
+    fn pipeline(self) -> Option<&'static str> {
+        match self {
+            Self::None => None,
+            Self::Less => Some("default<O1>"),
+            Self::Default => Some("default<O2>"),
+            Self::Aggressive => Some("default<O3>"),
+        }
+    }
 }
 
 impl From<CodegenOptimizationLevel> for OptimizationLevel {
@@ -228,9 +242,7 @@ pub fn emit_object_for_triple(
     emit_object_for_triple_with_optimization(module, triple, output, CodegenOptimizationLevel::None)
 }
 
-/// Emits an object file at an explicit LLVM machine-code optimization level.
-/// Higher levels remain experimental; callers must establish corpus parity
-/// and benchmark evidence before selecting them for release builds.
+/// Emits an object file at an explicit optimization level.
 pub fn emit_object_for_triple_with_optimization(
     module: &Module<'_>,
     triple: &str,
@@ -282,6 +294,10 @@ pub fn emit_object_for_triple_with_optimization(
         .boxed());
     }
 
+    if let Some(pipeline) = optimization.pipeline() {
+        optimize(module, &machine, pipeline)?;
+    }
+
     trace("writing object file to disk");
     machine
         .write_to_file(module, FileType::Object, output)
@@ -294,6 +310,57 @@ pub fn emit_object_for_triple_with_optimization(
             .with_help("check write permissions on the output directory")
             .boxed()
         })
+}
+
+/// Runs an LLVM pass pipeline over the module.
+///
+/// The passes fold sizes, offsets and alignments, so the module must carry the
+/// target's data layout first; LLVM's default layout differs from it.
+fn optimize(module: &Module<'_>, machine: &TargetMachine, pipeline: &str) -> DiagnosticResult<()> {
+    let failed = |cause: String| {
+        Diagnostic::error(codes::EMISSION_FAILED, "could not optimize the program")
+            .with_cause(cause)
+            .with_help("this is a compiler bug: please report it with the source that triggered it")
+            .boxed()
+    };
+    module.set_triple(&machine.get_triple());
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    // The passes may assume well-formed IR and abort the process otherwise.
+    module.verify().map_err(|error| failed(error.to_string()))?;
+    trace("running the optimization pipeline");
+    module
+        .run_passes(pipeline, machine, PassBuilderOptions::create())
+        .map_err(|error| failed(error.to_string()))?;
+    freeze_select_conditions(module);
+    Ok(())
+}
+
+/// Freezes the condition of every `select`, so that instruction selection can
+/// never branch or compute an address from an undefined value.
+///
+/// LLVM 20 may rewrite a `select` of two loads into a load from a selected
+/// address without freezing the condition (llvm-project#208611, ADR-028).
+fn freeze_select_conditions(module: &Module<'_>) {
+    let context = module.get_context();
+    let builder = context.create_builder();
+    for function in module.get_functions() {
+        for block in function.get_basic_block_iter() {
+            for instruction in block.get_instructions() {
+                if instruction.get_opcode() != InstructionOpcode::Select {
+                    continue;
+                }
+                builder.position_before(&instruction);
+                // SAFETY: operand 0 of a `select` is its condition, and the
+                // `freeze` built right before it has the same type.
+                unsafe {
+                    let condition = LLVMGetOperand(instruction.as_value_ref(), 0);
+                    let frozen =
+                        LLVMBuildFreeze(builder.as_mut_ptr(), condition, c"frozen".as_ptr());
+                    LLVMSetOperand(instruction.as_value_ref(), 0, frozen);
+                }
+            }
+        }
+    }
 }
 
 /// Emits an object file for a target from the spec.
@@ -365,6 +432,7 @@ pub fn compile_to_object_with_debug_info(
     name: &str,
     sources: &zirk_diagnostics::SourceMap,
     output: &Path,
+    optimization: CodegenOptimizationLevel,
 ) -> DiagnosticResult<()> {
     if module
         .functions
@@ -390,7 +458,7 @@ pub fn compile_to_object_with_debug_info(
     }
     let context = inkwell::context::Context::create();
     let llvm = emit_with_sources(&context, module, name, sources);
-    emit_object_for_host(&llvm, output)
+    emit_object_for_host_with_optimization(&llvm, output, optimization)
 }
 
 /// Compiles an IR module at an explicit experimental optimization level.
@@ -448,6 +516,7 @@ pub fn emit_object_for_host_with_optimization(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use llvm_sys::core::LLVMIsAFreezeInst;
 
     #[test]
     fn borrowed_view_ir_cannot_be_silently_compiled_as_an_object() {
@@ -524,6 +593,51 @@ mod tests {
             )
             .expect("build thread runtime call");
         builder.build_return(None).expect("return from caller");
+    }
+
+    #[test]
+    fn optimized_modules_keep_no_select_on_an_unfrozen_condition() {
+        let context = inkwell::context::Context::create();
+        let module = context.create_module("select_conditions");
+        let i64_type = context.i64_type();
+        let ptr = context.ptr_type(Default::default());
+        let function = module.add_function(
+            "pick",
+            i64_type.fn_type(&[context.bool_type().into(), ptr.into(), ptr.into()], false),
+            None,
+        );
+        let builder = context.create_builder();
+        builder.position_at_end(context.append_basic_block(function, "entry"));
+        let argument = |index| function.get_nth_param(index).expect("declared parameter");
+        let load = |index| {
+            builder
+                .build_load(i64_type, argument(index).into_pointer_value(), "value")
+                .expect("load")
+        };
+        let (left, right) = (load(1), load(2));
+        let picked = builder
+            .build_select(argument(0).into_int_value(), left, right, "picked")
+            .expect("select")
+            .into_int_value();
+        builder.build_return(Some(&picked)).expect("return");
+
+        let machine = target_machine(&host_triple(), CodegenOptimizationLevel::Default)
+            .expect("host target machine");
+        optimize(&module, &machine, "default<O2>").expect("optimize");
+
+        module.verify().expect("valid module after freezing");
+        let selects = function
+            .get_basic_block_iter()
+            .flat_map(|block| block.get_instructions())
+            .filter(|instruction| instruction.get_opcode() == InstructionOpcode::Select)
+            .collect::<Vec<_>>();
+        assert!(!selects.is_empty(), "the fixture lost its select");
+        for select in selects {
+            // SAFETY: operand 0 of a `select` is its condition.
+            let condition = unsafe { LLVMGetOperand(select.as_value_ref(), 0) };
+            let frozen = unsafe { !LLVMIsAFreezeInst(condition).is_null() };
+            assert!(frozen, "unfrozen condition in {select:?}");
+        }
     }
 
     #[test]

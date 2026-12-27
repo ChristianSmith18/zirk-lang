@@ -24,6 +24,7 @@ mod decorator_purity;
 pub mod decorators;
 mod flow;
 mod ide;
+pub mod isolation;
 mod scope;
 pub mod stdlib;
 pub mod type_budget;
@@ -344,4 +345,6 @@ pub mod codes {
     pub const DECORATOR_REPEATABILITY: Code = Code::new("E0495");
     /// A decorator body reaches an effectful or unclassified operation.
     pub const DECORATOR_EFFECT: Code = Code::new("E0496");
+    /// A package declares or calls native code without requiring `native.call`.
+    pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
 }

@@ -66,6 +66,7 @@ fn parallel_for_runs_each_index_once_across_gc_allocation_pressure_cycles() {
     // Force allocation pressure to cross the collector threshold immediately
     // so the region repeatedly coordinates worker safepoints with collection.
     unsafe { std::env::set_var("ZIRK_GC_THRESHOLD", "1") };
+    unsafe { std::env::set_var("ZIRK_GC_STRESS", "1") };
 
     // SAFETY: the callback is a valid no-argument runtime entrypoint and each
     // parallel region synchronously joins all callbacks before returning.

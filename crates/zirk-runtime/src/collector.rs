@@ -373,7 +373,13 @@ mod heap {
         /// `threshold` before serving a new allocation (design D3).
         pub(super) live_bytes: usize,
         /// Bytes of live allocation allowed before a collection runs.
+        /// Recomputed after each collection from what survived it.
         pub(super) threshold: usize,
+        /// The configured floor `threshold` never drops below.
+        pub(super) min_threshold: usize,
+        /// Stress mode: `threshold` stays at `min_threshold`, however much
+        /// survives a collection.
+        pub(super) fixed_threshold: bool,
         /// Exact base addresses of current allocations. Membership is checked
         /// before reading a candidate object's header.
         pub(super) allocations: super::AllocationSet,
@@ -384,7 +390,9 @@ mod heap {
             HeapState {
                 head: std::ptr::null_mut(),
                 live_bytes: 0,
-                threshold: super::default_threshold().max(1),
+                threshold: super::default_threshold(),
+                min_threshold: super::default_threshold(),
+                fixed_threshold: super::stress_mode(),
                 allocations: super::AllocationSet::default(),
             }
         }
@@ -523,10 +531,24 @@ fn heap_hard_reset() {
     });
 }
 
-/// Test-only: set the current heap's collection threshold.
+/// Test-only: pin the current heap's collection threshold.
 #[cfg(test)]
 fn set_threshold_bytes(bytes: usize) {
-    with_heap(|heap| heap.threshold = bytes.max(1));
+    with_heap(|heap| {
+        heap.threshold = bytes.max(1);
+        heap.min_threshold = bytes.max(1);
+        heap.fixed_threshold = true;
+    });
+}
+
+/// Test-only: restore the current heap's configured threshold policy.
+#[cfg(test)]
+fn reset_threshold() {
+    with_heap(|heap| {
+        heap.threshold = default_threshold();
+        heap.min_threshold = default_threshold();
+        heap.fixed_threshold = stress_mode();
+    });
 }
 
 /// 1 MiB: generous enough that an ordinary short-lived program never
@@ -541,6 +563,20 @@ fn default_threshold() -> usize {
         .ok()
         .and_then(|value| value.parse().ok())
         .unwrap_or(DEFAULT_THRESHOLD_BYTES)
+        .max(1)
+}
+
+/// `ZIRK_GC_STRESS` (any value but `0`) keeps the threshold at its configured
+/// minimum, so a small `ZIRK_GC_THRESHOLD` collects at almost every allocation.
+fn stress_mode() -> bool {
+    std::env::var_os("ZIRK_GC_STRESS").is_some_and(|value| value != "0")
+}
+
+/// The threshold that follows a collection which left `live` bytes: twice the
+/// survivors, so the work spent marking them is amortized over at least as many
+/// newly allocated bytes, and never below the configured minimum.
+fn next_threshold(minimum: usize, live: usize) -> usize {
+    minimum.max(live.saturating_mul(2))
 }
 
 #[inline]
@@ -1371,6 +1407,9 @@ fn collect_with(walk_mutator_chains: bool) {
         let (survivors, live_bytes) = sweep(heap.head, &mut heap.allocations);
         heap.head = survivors;
         heap.live_bytes = live_bytes;
+        if !heap.fixed_threshold {
+            heap.threshold = next_threshold(heap.min_threshold, live_bytes);
+        }
     });
 }
 
@@ -1819,7 +1858,7 @@ pub(crate) mod test_support {
             .clear();
         crate::object::reset_class_properties_for_tests();
         heap_hard_reset();
-        set_threshold_bytes(default_threshold());
+        reset_threshold();
     }
 }
 #[cfg(test)]
@@ -3043,6 +3082,31 @@ mod tests {
     }
 
     #[test]
+    fn the_threshold_follows_the_memory_that_survived() {
+        let _guard = reset_state();
+        with_heap(|heap| {
+            heap.min_threshold = 16;
+            heap.threshold = 16;
+            heap.fixed_threshold = false;
+        });
+        let descriptor = descriptor_with_fields(&[]);
+        let object = unsafe { synthetic_object(descriptor.as_ptr() as *const c_void, 64) };
+        let mut root_slot: *mut c_void = object;
+        let mut roots: [*mut c_void; 1] = [(&mut root_slot as *mut *mut c_void) as *mut c_void];
+        unsafe { zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+
+        collect();
+        let live = live_bytes_total();
+        assert_eq!(with_heap(|heap| heap.threshold), 2 * live);
+
+        // Once nothing survives, the threshold returns to the minimum.
+        zirk_rt_pop_frame();
+        collect();
+        assert_eq!(with_heap(|heap| heap.threshold), 16);
+        reset_threshold();
+    }
+
+    #[test]
     fn the_threshold_trigger_fires_at_the_configured_point_and_not_before() {
         let _guard = reset_state();
         set_threshold_bytes(16);
@@ -3068,7 +3132,7 @@ mod tests {
             "crossing the threshold must trigger a collection"
         );
 
-        set_threshold_bytes(default_threshold());
+        reset_threshold();
     }
 
     // --- Weak<T> (`fase-4e-weak`) -------------------------------------------
