@@ -405,6 +405,8 @@ enum Kind {
     Https,
     /// Accepts and closes: a resolver that was lost.
     Closed,
+    /// DNS over TLS answering one message per connection.
+    Once,
 }
 
 fn serve(kind: Kind, table: Table) -> Server_ {
@@ -461,7 +463,7 @@ fn serve(kind: Kind, table: Table) -> Server_ {
                     };
                     let table = Arc::clone(&table);
                     tokio::spawn(async move {
-                        if kind == Kind::Tls {
+                        if matches!(kind, Kind::Tls | Kind::Once) {
                             while let Ok(length) = stream.read_u16().await {
                                 let mut request = vec![0; usize::from(length)];
                                 if stream.read_exact(&mut request).await.is_err() {
@@ -471,6 +473,10 @@ fn serve(kind: Kind, table: Table) -> Server_ {
                                 let _ = stream.write_u16(reply.len() as u16).await;
                                 let _ = stream.write_all(&reply).await;
                                 let _ = stream.flush().await;
+                                if kind == Kind::Once {
+                                    let _ = stream.shutdown().await;
+                                    return;
+                                }
                             }
                             return;
                         }
@@ -946,7 +952,7 @@ fn a_connection_asks_the_chosen_resolver_and_still_judges_its_answers() {
         let origin = format!("tcp://{host}:80");
         let chosen = plain_resolver(&server, Policy::Off);
         let grant =
-            Arc::new(grant(std::slice::from_ref(&origin)).with_name_resolver(Arc::new(chosen)));
+            Arc::new(grant(std::slice::from_ref(&origin)).with_name_resolver(chosen.chosen()));
         let found = Arc::new(Mutex::new(None));
         let seen = Arc::clone(&found);
         let origin = NetworkOrigin::parse(&origin).unwrap();
@@ -983,7 +989,7 @@ fn an_http_request_asks_the_clients_resolver() {
     let server = serve(Kind::Datagram, plain_world());
     let chosen = plain_resolver(&server, Policy::Off);
     let origin = "http://host.example:80".to_owned();
-    let grant = Arc::new(grant(std::slice::from_ref(&origin)).with_name_resolver(Arc::new(chosen)));
+    let grant = Arc::new(grant(std::slice::from_ref(&origin)).with_name_resolver(chosen.chosen()));
     let url = Url::parse(&format!("{origin}/")).unwrap();
     crate::executor::Executor::new().run_with_root(move || {
         let mut client = HttpClientPool::new(1, HttpTimeouts::default()).unwrap();
@@ -1020,13 +1026,40 @@ fn a_revoked_name_is_not_answered_from_the_cache() {
             ..Default::default()
         },
     );
+    let _serial = crate::environment::tests::GRANT_TEST_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    crate::permissions::replace_current_scopes_for_test(approved);
     crate::executor::Executor::new().run_with_root(move || {
         let ask = || query(resolver.clone(), "host.example".to_owned(), RecordType::A);
-        crate::permissions::replace_current_scopes_for_test(approved);
         ask().unwrap();
         crate::permissions::replace_current_scopes_for_test(PermissionScopes::default());
         assert_eq!(ask(), Err(ResolveError::PermissionDenied));
         0
     });
     assert_eq!(server.seen.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn the_messages_of_a_question_share_one_connection() {
+    for kind in [Kind::Tls, Kind::Https, Kind::Once] {
+        let (table, anchors) = signed_world();
+        let server = serve(kind, table);
+        let harness = Harness::new(anchors);
+        let secure = resolver(endpoint(kind, server.address), Policy::Require);
+        assert_eq!(
+            harness
+                .ask(&secure, "www.sub.test", RecordType::A)
+                .unwrap()
+                .security,
+            Security::Secure
+        );
+        let connections = server.seen.load(Ordering::Relaxed);
+        if kind == Kind::Once {
+            // Reopened each time the server closed it.
+            assert!(connections > 1, "{connections}");
+        } else {
+            assert_eq!(connections, 1);
+        }
+    }
 }

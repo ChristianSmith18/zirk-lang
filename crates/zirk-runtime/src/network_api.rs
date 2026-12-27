@@ -1110,7 +1110,13 @@ pub unsafe extern "C" fn zirk_network_tls_upgrade_tcp(
     crate::network_cause::begin();
     // Taken first, so that an upgrade refused below leaves nothing for the
     // next one of this stream.
-    let configured = crate::tls_configuration::take_upgrade(tcp_handle);
+    // It is used only by the call that follows the preparation, which passes
+    // no protocol names; an ordinary upgrade cannot pass none.
+    let prepared_configuration = crate::tls_configuration::take_upgrade(tcp_handle);
+    let configured = prepared_configuration.filter(|_| {
+        // SAFETY: a non-null argument is a live managed array.
+        !protocols.is_null() && unsafe { crate::array::zirk_rt_array_length(protocols) } == 0
+    });
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;

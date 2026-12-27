@@ -258,8 +258,6 @@ fn shadowed_ranges(
     ranges
 }
 
-/// Rewrites the tokens of a file that imports the `Net` namespace. Other files
-/// come back unchanged.
 /// The name `import { Net } from std.net;` binds, if the module has one.
 pub(crate) fn namespace_qualifier(tokens: &[Token]) -> Option<String> {
     imports(tokens)
@@ -270,6 +268,8 @@ pub(crate) fn namespace_qualifier(tokens: &[Token]) -> Option<String> {
         .map(|(_, bound, _)| bound)
 }
 
+/// Rewrites the tokens of a file that imports the `Net` namespace. Other files
+/// come back unchanged.
 pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
     let imports = imports(&tokens);
     let Some((import, qualifier, position)) = imports.iter().find_map(|import| {
@@ -434,7 +434,8 @@ mod tests {
                 .filter_map(|line| {
                     let rest = line.strip_prefix("share ")?;
                     let (kind, rest) = rest.split_once(' ')?;
-                    matches!(kind, "class" | "enum").then(|| {
+                    assert!(matches!(kind, "class" | "enum"), "{module}: {line}");
+                    Some({
                         rest.split(|c: char| !c.is_alphanumeric() && c != '_')
                             .next()
                             .unwrap()

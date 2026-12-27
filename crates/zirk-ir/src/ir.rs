@@ -1202,6 +1202,15 @@ impl Instruction {
     }
 }
 
+/// The runtime function a [`InstKind::NetworkOperation`] calls. Each is apart
+/// so that a program links only the code it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NetworkEntry {
+    General,
+    Dns,
+    TlsConfiguration,
+}
+
 /// What an instruction does.
 #[derive(Debug, Clone, PartialEq, serde::Serialize, serde::Deserialize)]
 pub enum InstKind {
@@ -2542,6 +2551,7 @@ pub enum InstKind {
     /// Runs one `std.net` operation, returning a `Result` whose success value
     /// is a `String`.
     NetworkOperation {
+        entry: NetworkEntry,
         op: Operand,
         handle: Operand,
         text: Operand,

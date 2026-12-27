@@ -139,7 +139,7 @@ share class TLSConfiguration implements Stringifiable {
         }
 
         mut none: Array<Byte> = Array(0);
-        inmut id = match TLSConfiguration.operation_native(100, 0 as UInt64, "", none) {
+        inmut id = match TLSConfiguration.tls_configuration_native(100, 0 as UInt64, "", none) {
             Ok(number) => number;
             Error(_) => "0";
         };
@@ -148,7 +148,7 @@ share class TLSConfiguration implements Stringifiable {
         mut resume: String = "false";
         if resumption { resume = "true"; }
         inmut settings = id + "|" + lowest + "|" + highest + "|" + resume + "|" + name;
-        return match TLSConfiguration.operation_native(96, 0 as UInt64, settings, data) {
+        return match TLSConfiguration.tls_configuration_native(96, 0 as UInt64, settings, data) {
             Ok(_) => TLSConfiguration.create_ok(TLSConfiguration(settings, data));
             Error(error) => TLSConfiguration.create_error(error);
         };
@@ -157,8 +157,26 @@ share class TLSConfiguration implements Stringifiable {
     // The key material is never printed.
     #override to_string(): String { return "TLSConfiguration(<redacted>)"; }
 
-    settings(): String { return this.settings_value; }
-    data(): Array<Byte> { return this.data_value; }
+    // The settings never leave this value: it runs the native operations for
+    // `TLSStream`, `TLSListener` and `TCPStream`, which get only the outcome.
+    open_stream(socket_settings: String, endpoint: String): Result<String, TLSError> {
+        inmut text = this.settings_value + "\n" + socket_settings + "\n" + endpoint;
+        inmut data = this.data_value;
+        return TLSConfiguration.tls_configuration_native(97, 0 as UInt64, text, data);
+    }
+
+    open_listener(endpoint: String): Result<String, TLSError> {
+        inmut text = this.settings_value + "\n" + endpoint;
+        inmut data = this.data_value;
+        return TLSConfiguration.tls_configuration_native(98, 0 as UInt64, text, data);
+    }
+
+    // Applies to the upgrade of the TCP stream `handle` that follows.
+    prepare_upgrade(handle: UInt64): Result<String, TLSError> {
+        inmut text = this.settings_value;
+        inmut data = this.data_value;
+        return TLSConfiguration.operation_native(99, handle, text, data);
+    }
 
     private static version_number(version: TLSVersion): String {
         return match version {
@@ -192,6 +210,15 @@ share class TLSConfiguration implements Stringifiable {
         return Error(error);
     }
 
+    private static tls_configuration_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
+    }
+
     private static operation_native(
         op: Int32,
         handle: UInt64,
@@ -219,9 +246,7 @@ share class TLSStream implements Resource<TLSResourceError> {
             null => {}
             found => { encoded = found.encoded(); }
         };
-        inmut text = configuration.settings() + "\n" + encoded + "\n" + endpoint;
-        inmut data = configuration.data();
-        return match TLSStream.operation_native(97, 0 as UInt64, text, data) {
+        return match configuration.open_stream(encoded, endpoint) {
             Ok(number) => match UInt64.parse(number) {
                 Ok(handle) => TLSStream.connect_ok(TLSStream(handle));
                 Error(_) => TLSStream.connect_error(TLSError.Io);
@@ -269,6 +294,15 @@ share class TLSStream implements Resource<TLSResourceError> {
     }
 
     private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
+    }
+
+    private static dns_native(
         op: Int32,
         handle: UInt64,
         text: String,
@@ -327,7 +361,7 @@ share class TLSStream implements Resource<TLSResourceError> {
         };
         inmut text = settings + "\n" + encoded + "\n" + endpoint;
         inmut root = resolver.trust_root();
-        return match TLSStream.operation_native(95, 0 as UInt64, text, root) {
+        return match TLSStream.dns_native(95, 0 as UInt64, text, root) {
             Ok(number) => match UInt64.parse(number) {
                 Ok(handle) => TLSStream.connect_ok(TLSStream(handle));
                 Error(_) => TLSStream.connect_error(TLSError.Io);
@@ -538,24 +572,13 @@ share class TLSListener implements Resource<TLSResourceError> {
         endpoint: String,
         configuration: TLSConfiguration,
     ): Result<TLSListener, TLSError> {
-        inmut text = configuration.settings() + "\n" + endpoint;
-        inmut data = configuration.data();
-        return match TLSListener.operation_native(98, 0 as UInt64, text, data) {
+        return match configuration.open_listener(endpoint) {
             Ok(number) => match UInt64.parse(number) {
                 Ok(handle) => TLSListener.bind_ok(TLSListener(handle));
                 Error(_) => TLSListener.bind_error(TLSError.Io);
             };
             Error(error) => TLSListener.bind_error(error);
         };
-    }
-
-    private static operation_native(
-        op: Int32,
-        handle: UInt64,
-        text: String,
-        data: Array<Byte>,
-    ): Result<String, TLSError> {
-        return Error(TLSError.Closed);
     }
 
     static bind(

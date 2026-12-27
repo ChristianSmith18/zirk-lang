@@ -3,7 +3,8 @@
 use std::collections::{HashSet, VecDeque};
 use std::future::Future;
 use std::net::{IpAddr, SocketAddr};
-use std::sync::{Arc, Mutex};
+use std::pin::Pin;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use crate::network_options::SocketOptions;
@@ -93,6 +94,64 @@ fn validate_and_cache_dns_answers(
     Ok(())
 }
 
+/// The addresses a chosen resolver answers, as a future.
+pub(crate) type ResolvedAddresses =
+    Pin<Box<dyn Future<Output = Result<Vec<SocketAddr>, NetworkTransportError>> + Send>>;
+
+type Lookup = dyn Fn(String, u16, Arc<EffectiveNetworkGrant>) -> ResolvedAddresses + Send + Sync;
+
+/// A resolver a caller chose, holding its own way to look a host up. It is
+/// built where resolvers are implemented, so connecting links none of them.
+pub(crate) struct ChosenResolver {
+    /// What consent must cover before its server is contacted.
+    origin: Option<String>,
+    lookup: Box<Lookup>,
+}
+
+impl ChosenResolver {
+    pub(crate) fn new(
+        origin: Option<String>,
+        lookup: impl Fn(String, u16, Arc<EffectiveNetworkGrant>) -> ResolvedAddresses
+        + Send
+        + Sync
+        + 'static,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            origin,
+            lookup: Box::new(lookup),
+        })
+    }
+
+    /// `grant` with host names resolved through this resolver, whose own server
+    /// the current requester must be allowed to reach.
+    pub(crate) fn apply(
+        self: Arc<Self>,
+        grant: Arc<EffectiveNetworkGrant>,
+    ) -> Result<Arc<EffectiveNetworkGrant>, NetworkTransportError> {
+        let grant = match &self.origin {
+            Some(origin) => crate::permissions::network_grant_for("network.connect", origin)
+                .map_err(NetworkTransportError::from)?,
+            None => grant,
+        };
+        Ok(Arc::new((*grant).clone().with_name_resolver(self)))
+    }
+}
+
+/// Reads a resolver from what its Zirk value holds.
+pub(crate) type ResolverReader = fn(&str, Vec<u8>) -> Option<Arc<ChosenResolver>>;
+
+static RESOLVER_READER: OnceLock<ResolverReader> = OnceLock::new();
+
+/// Called by the typed DNS operations, so that a caller that only holds the
+/// settings of a resolver can use it without naming its implementation.
+pub(crate) fn register_resolver_reader(reader: ResolverReader) {
+    RESOLVER_READER.get_or_init(|| reader);
+}
+
+pub(crate) fn read_resolver(settings: &str, root: Vec<u8>) -> Option<Arc<ChosenResolver>> {
+    RESOLVER_READER.get()?(settings, root)
+}
+
 async fn resolve_candidates_with<F, Fut>(
     host: String,
     port: u16,
@@ -106,14 +165,13 @@ where
 {
     let chosen = grant
         .name_resolver()
-        .and_then(|resolver| resolver.downcast_ref::<crate::dns::Resolver>())
-        .cloned();
+        .and_then(|resolver| resolver.downcast_ref::<ChosenResolver>());
     let candidates = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
     } else if let Some(chosen) = chosen {
         // A chosen resolver is the only one asked, and its cache the only one
         // read: the system's answers are never used in its place.
-        crate::dns::addresses(chosen, host.clone(), port, Arc::clone(&grant)).await?
+        (chosen.lookup)(host.clone(), port, Arc::clone(&grant)).await?
     } else if let Some(cached) = cached_dns(&host, port) {
         cached
     } else {
@@ -701,7 +759,12 @@ impl UdpDatagramSocket {
     /// A datagram that reaches every host of a network leaves only from a
     /// socket that asked for it, under the separate broadcast consent.
     fn authorize_reach(&self, peer: SocketAddr) -> Result<(), NetworkTransportError> {
-        if !crate::network_interfaces::is_broadcast_destination(peer.ip()) {
+        let reaches_many = if self.options.broadcast == Some(true) {
+            crate::network_interfaces::is_broadcast_destination(peer.ip())
+        } else {
+            crate::network_interfaces::is_broadcast_destination_recent(peer.ip())
+        };
+        if !reaches_many {
             return Ok(());
         }
         if self.options.broadcast != Some(true) {
@@ -999,6 +1062,22 @@ static TLS13_CLIENT_CONFIG: std::sync::OnceLock<
 static TLS12_CLIENT_CONFIG: std::sync::OnceLock<
     Result<Arc<RustlsClientConfig>, NetworkTransportError>,
 > = std::sync::OnceLock::new();
+
+/// The platform's trust roots, loaded once. A load that finds none is tried
+/// again the next time.
+pub(crate) fn platform_roots() -> Arc<tokio_rustls::rustls::RootCertStore> {
+    static ROOTS: OnceLock<Arc<tokio_rustls::rustls::RootCertStore>> = OnceLock::new();
+    if let Some(roots) = ROOTS.get() {
+        return Arc::clone(roots);
+    }
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let roots = Arc::new(roots);
+    if roots.is_empty() {
+        return roots;
+    }
+    Arc::clone(ROOTS.get_or_init(|| roots))
+}
 
 fn client_tls_config(allow_tls12: bool) -> Result<Arc<RustlsClientConfig>, NetworkTransportError> {
     let cell = if allow_tls12 {

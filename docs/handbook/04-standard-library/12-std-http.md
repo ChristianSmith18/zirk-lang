@@ -607,8 +607,9 @@ connections.
 
 `client.use_resolver(resolver)` makes the client resolve host names through a
 `DNSResolver` of [`std.net`](11-std-net.md#encrypted-resolvers), and no other
-way, for later requests and WebSockets. It drops the client's idle connections
-and needs consent for the resolver's own origin. Its DNSSEC policy applies.
+way, for the requests and WebSockets that have not started yet, including those
+waiting for their turn. It drops the client's idle connections and needs consent
+for the resolver's own origin. Its DNSSEC policy applies.
 
 ## Request bodies
 

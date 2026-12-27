@@ -357,8 +357,11 @@ pub unsafe extern "C" fn zirk_http_value_operation(
             24 => {
                 let root = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
                     .ok_or(HTTP_BODY_TOO_LARGE)?;
+                // Registered by the typed DNS operations, which every resolver
+                // goes through before it exists: naming them here would link
+                // them into every program with an `HTTPClient`.
                 let resolver =
-                    crate::dns::Resolver::parse(&text, root).map_err(|_| HTTP_INVALID_URL)?;
+                    crate::network_transport::read_resolver(&text, root).ok_or(HTTP_INVALID_URL)?;
                 crate::http_api::set_client_resolver(handle, resolver)
                     .map(|()| String::new())
                     .map_err(|error| match error {

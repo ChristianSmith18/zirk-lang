@@ -138,16 +138,17 @@ impl Settings {
     }
 
     fn build_client(&self) -> Result<ClientConfig, NetworkTransportError> {
-        let mut roots = RootCertStore::empty();
-        if self.roots.is_empty() {
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+        let roots = if self.roots.is_empty() {
+            crate::network_transport::platform_roots()
         } else {
+            let mut roots = RootCertStore::empty();
             for root in &self.roots {
                 roots
                     .add(CertificateDer::from(root.clone()))
                     .map_err(|_| NetworkTransportError::CertificateStore)?;
             }
-        }
+            Arc::new(roots)
+        };
         if roots.is_empty() {
             return Err(NetworkTransportError::CertificateStore);
         }

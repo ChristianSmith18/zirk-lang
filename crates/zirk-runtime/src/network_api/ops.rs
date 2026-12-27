@@ -1,5 +1,6 @@
-//! `std.net` operations behind one `(operation, handle, text, data)` entry
-//! point. Error numbers are the discriminants of the Zirk enum the calling
+//! `std.net` operations behind `(operation, handle, text, data)` entry points.
+//! Typed DNS and `TLSConfiguration` have their own, so that only programs that
+//! use them link their code. Error numbers are the discriminants of the Zirk enum the calling
 //! declaration returns. Operations that take two texts receive them as one,
 //! split at the first line feed.
 
@@ -121,7 +122,7 @@ fn connect_resolved(tls: bool, text: &str, root: Vec<u8>) -> Result<String, TcpA
     let resolver = crate::dns::Resolver::parse(resolver, root).map_err(|_| invalid)?;
     if tls {
         let grant = network_connect_grant(endpoint).ok_or(denied)?;
-        let grant = crate::dns::for_connections(resolver, grant).map_err(|_| denied)?;
+        let grant = resolver.chosen().apply(grant).map_err(|_| denied)?;
         let stream = TlsClientStream::connect_with_socket_options(endpoint, grant, &settings)?;
         return register(tls_streams(), |owner| OwnedTlsStream {
             owner,
@@ -134,7 +135,7 @@ fn connect_resolved(tls: bool, text: &str, root: Vec<u8>) -> Result<String, TcpA
         .ok_or(invalid)?;
     let grant = crate::permissions::network_grant_for("network.connect", origin.as_str())
         .map_err(|_| denied)?;
-    let grant = crate::dns::for_connections(resolver, grant).map_err(|_| denied)?;
+    let grant = resolver.chosen().apply(grant).map_err(|_| denied)?;
     let stream = TcpStream::connect_origin(origin, grant, DEFAULT_NETWORK_TIMEOUT, &settings)?;
     register(streams(), |owner| OwnedTcpStream { owner, stream })
 }
@@ -332,9 +333,9 @@ fn cause_lines() -> String {
 const MAX_CONFIGURATION_BYTES: usize = 2 * 1024 * 1024;
 
 /// `TLSConfiguration`: 96 validates it, 97 connects, 98 listens and 99
-/// upgrades the TCP stream `handle`. The first line of `text` is the value's
-/// settings, followed for 97 by socket settings and an endpoint, and for 98
-/// and 99 by an address or endpoint.
+/// prepares the upgrade of the TCP stream `handle`. The first line of `text`
+/// is the value's settings, followed for 97 by socket settings and an
+/// endpoint, and for 98 by an address.
 fn configured(op: i32, handle: u64, text: &str, data: &[u8]) -> Result<String, TcpApiError> {
     let denied = transport(NetworkTransportError::PermissionDenied);
     let (value, rest) = parts(text);
@@ -402,31 +403,28 @@ fn configured(op: i32, handle: u64, text: &str, data: &[u8]) -> Result<String, T
 /// The most bytes an operation's `data` argument carries: a resolver's root.
 const MAX_DATA_BYTES: usize = 64 * 1024;
 
+/// Prepares the upgrade of the TCP stream `handle` under the configuration the
+/// other arguments hold.
+type UpgradePreparer = fn(u64, &str, &[u8]) -> Result<String, TcpApiError>;
+
+/// Set by the `TLSConfiguration` operations. `upgrade_tls_with_configuration`
+/// is a method of `TCPStream`, so naming them from here or from it would link
+/// them into every program that uses TCP.
+static UPGRADE_PREPARER: std::sync::OnceLock<UpgradePreparer> = std::sync::OnceLock::new();
+
 fn operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<String, i32> {
     match op {
+        99 => {
+            let data = super::copy_zirk_bytes_limited(data, MAX_CONFIGURATION_BYTES)
+                .map(zeroize::Zeroizing::new)
+                .map_err(tls_error_code)?;
+            let prepare = UPGRADE_PREPARER.get().ok_or(INVALID_ADDRESS)?;
+            prepare(handle, text, &data).map_err(tls_error_code)
+        }
         54 => with_tls_stream(handle, |stream| {
             Ok(matches!(stream, TlsStreamKind::Client(client) if client.resumed()).to_string())
         })
         .map_err(tls_error_code),
-        100 => {
-            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-            Ok(NEXT.fetch_add(1, Ordering::Relaxed).to_string())
-        }
-        96..=99 => {
-            let data = super::copy_zirk_bytes_limited(data, MAX_CONFIGURATION_BYTES)
-                .map(zeroize::Zeroizing::new)
-                .map_err(tls_error_code)?;
-            configured(op, handle, text, &data).map_err(tls_error_code)
-        }
-        94 | 95 => {
-            let root = super::copy_zirk_bytes_limited(data, MAX_DATA_BYTES).map_err(error_code)?;
-            let code = if op == 94 { error_code } else { tls_error_code };
-            connect_resolved(op == 95, text, root).map_err(code)
-        }
-        90..=93 => {
-            let data = super::copy_zirk_bytes_limited(data, MAX_DATA_BYTES).map_err(error_code)?;
-            crate::dns::operation(op, text, data)
-        }
         10..=29 => address_operation(op, text),
         30 => SocketOptions::parse(text)
             .map(|_| text.to_owned())
@@ -440,9 +438,84 @@ fn operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<Stri
     }
 }
 
+/// Typed DNS: 90 to 93 query, 94 and 95 connect through a chosen resolver.
+fn dns_operation(op: i32, text: &str, data: *mut c_void) -> Result<String, i32> {
+    crate::network_transport::register_resolver_reader(|settings, root| {
+        crate::dns::Resolver::parse(settings, root)
+            .ok()
+            .map(crate::dns::Resolver::chosen)
+    });
+    let data = |code: fn(TcpApiError) -> i32| {
+        super::copy_zirk_bytes_limited(data, MAX_DATA_BYTES).map_err(code)
+    };
+    match op {
+        94 => connect_resolved(false, text, data(error_code)?).map_err(error_code),
+        95 => connect_resolved(true, text, data(tls_error_code)?).map_err(tls_error_code),
+        90..=93 => crate::dns::operation(op, text, data(error_code)?),
+        _ => Err(INVALID_ADDRESS),
+    }
+}
+
+/// `TLSConfiguration`: 96 to 98 as [`configured`] says; 100 is a new value's
+/// identifier.
+fn configuration_operation(
+    op: i32,
+    handle: u64,
+    text: &str,
+    data: *mut c_void,
+) -> Result<String, i32> {
+    match op {
+        100 => {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            Ok(NEXT.fetch_add(1, Ordering::Relaxed).to_string())
+        }
+        96..=98 => {
+            UPGRADE_PREPARER
+                .get_or_init(|| |handle, text, data| configured(99, handle, text, data));
+            let data = super::copy_zirk_bytes_limited(data, MAX_CONFIGURATION_BYTES)
+                .map(zeroize::Zeroizing::new)
+                .map_err(tls_error_code)?;
+            configured(op, handle, text, &data).map_err(tls_error_code)
+        }
+        _ => Err(INVALID_ADDRESS),
+    }
+}
+
 /// Whether an operation performs I/O, and so replaces the platform cause.
 fn performs_io(op: i32) -> bool {
     matches!(op, 40..=42 | 44 | 50 | 51 | 60..=62 | 64 | 65 | 70 | 71 | 91 | 94 | 95 | 97)
+}
+
+/// Reads the text, runs `body` and writes its outcome.
+///
+/// # Safety
+/// `text` must be a live Zirk `String` and `out` writable `HttpUrlOut` storage.
+unsafe fn run(
+    op: i32,
+    text: *const c_void,
+    out: *mut HttpUrlOut,
+    body: impl FnOnce(&str) -> Result<String, i32>,
+) {
+    crate::network_cause::begin();
+    if out.is_null() {
+        return;
+    }
+    // Copied before any allocation or suspension can move the handle.
+    let text = unsafe { crate::string::borrow(text) }
+        .map(|text| unsafe { text.as_str() }.to_owned())
+        .filter(|text| text.len() <= MAX_TEXT_BYTES);
+    let outcome = match text {
+        Some(text) => body(&text),
+        None => Err(INVALID_ADDRESS),
+    };
+    if performs_io(op) {
+        crate::network_cause::settle(outcome.is_err());
+    }
+    let outcome = match outcome {
+        Ok(value) => HttpUrlOut::ok(crate::string::alloc_owned(&value)),
+        Err(error) => HttpUrlOut::error(error),
+    };
+    unsafe { out.write(outcome) };
 }
 
 /// Runs one `std.net` operation whose success value is a `String`.
@@ -458,24 +531,39 @@ pub unsafe extern "C" fn zirk_network_operation(
     data: *mut c_void,
     out: *mut HttpUrlOut,
 ) {
-    crate::network_cause::begin();
-    if out.is_null() {
-        return;
-    }
-    // Copied before any allocation or suspension can move the handle.
-    let text = unsafe { crate::string::borrow(text) }
-        .map(|text| unsafe { text.as_str() }.to_owned())
-        .filter(|text| text.len() <= MAX_TEXT_BYTES);
-    let outcome = match text {
-        Some(text) => operation(op, handle, &text, data),
-        None => Err(INVALID_ADDRESS),
+    unsafe { run(op, text, out, |text| operation(op, handle, text, data)) };
+}
+
+/// The typed DNS operations.
+///
+/// # Safety
+/// As [`zirk_network_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_network_dns_operation(
+    op: i32,
+    _handle: u64,
+    text: *const c_void,
+    data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    unsafe { run(op, text, out, |text| dns_operation(op, text, data)) };
+}
+
+/// The `TLSConfiguration` operations.
+///
+/// # Safety
+/// As [`zirk_network_operation`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_network_tls_configuration_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    unsafe {
+        run(op, text, out, |text| {
+            configuration_operation(op, handle, text, data)
+        })
     };
-    if performs_io(op) {
-        crate::network_cause::settle(outcome.is_err());
-    }
-    let outcome = match outcome {
-        Ok(value) => HttpUrlOut::ok(crate::string::alloc_owned(&value)),
-        Err(error) => HttpUrlOut::error(error),
-    };
-    unsafe { out.write(outcome) };
 }

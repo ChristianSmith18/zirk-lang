@@ -53,7 +53,7 @@ share enum DNSSECStatus {
 
 // Private bridge to the runtime's resolver.
 class DNSNative {
-    static operation_native(
+    static dns_native(
         op: Int32,
         handle: UInt64,
         text: String,
@@ -64,7 +64,7 @@ class DNSNative {
 
     static next_id(): String {
         mut data: Array<Byte> = Array(0);
-        return match DNSNative.operation_native(90, 0 as UInt64, "", data) {
+        return match DNSNative.dns_native(90, 0 as UInt64, "", data) {
             Ok(id) => id;
             Error(_) => "0";
         };
@@ -156,7 +156,7 @@ share class TXTRecord {
     // The strings joined, when together they are UTF-8.
     text(): Result<String, DNSQueryError> {
         mut data: Array<Byte> = Array(0);
-        return DNSNative.operation_native(92, 0 as UInt64, this.encoded, data);
+        return DNSNative.dns_native(92, 0 as UInt64, this.encoded, data);
     }
 }
 
@@ -383,7 +383,10 @@ share class DNSResolver {
     // one cache.
     static system(): DNSResolver {
         mut root: Array<Byte> = Array(0);
-        return DNSResolver("0", "system", "", "", "", DNSSECPolicy.Off, root);
+        inmut resolver = DNSResolver("0", "system", "", "", "", DNSSECPolicy.Off, root);
+        // Every resolver reaches the runtime before a program holds it.
+        _ = resolver.validated();
+        return resolver;
     }
 
     static over_tls(address: SocketAddress, server_name: String): Result<DNSResolver, DNSQueryError> {
@@ -453,14 +456,23 @@ share class DNSResolver {
             + "|" + this.path + "|" + level;
     }
 
-    trust_root(): Array<Byte> { return this.root; }
+    // A copy: what a holder does with it does not change this resolver.
+    trust_root(): Array<Byte> {
+        mut copy: Array<Byte> = Array(this.root.length);
+        mut index: UInt64 = 0 as UInt64;
+        for byte in this.root {
+            copy[index] = byte;
+            index += 1;
+        }
+        return copy;
+    }
 
     private validated(): Result<DNSResolver, DNSQueryError> {
         // Arguments of a native operation are computed first: a call among
         // them is rejected by the compiler's IR verifier.
         inmut settings = this.settings();
         inmut root = this.root;
-        return match DNSNative.operation_native(93, 0 as UInt64, settings, root) {
+        return match DNSNative.dns_native(93, 0 as UInt64, settings, root) {
             Ok(_) => Ok(this);
             Error(error) => Error(error);
         };
@@ -469,7 +481,7 @@ share class DNSResolver {
     private query(record_type: String, name: String): Result<String, DNSQueryError> {
         inmut request = this.settings() + "\n" + record_type + "\n" + name;
         inmut root = this.root;
-        return DNSNative.operation_native(91, 0 as UInt64, request, root);
+        return DNSNative.dns_native(91, 0 as UInt64, request, root);
     }
 
     query_a(name: String): Result<DNSAddressAnswer, DNSQueryError> {

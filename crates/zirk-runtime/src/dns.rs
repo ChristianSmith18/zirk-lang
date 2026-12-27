@@ -29,7 +29,7 @@ use tokio_rustls::rustls::ClientConfig;
 use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
 use zirk_runtime_core::network_policy::EffectiveNetworkGrant;
 
-use crate::network_transport::NetworkTransportError;
+use crate::network_transport::{ChosenResolver, NetworkTransportError};
 
 pub(crate) const MAX_RECORDS: usize = 32;
 const MAX_ALIASES: usize = 8;
@@ -290,6 +290,8 @@ struct Exchange<C> {
     /// Where `System` sends, read from the host configuration.
     name_servers: Arc<[SocketAddr]>,
     tls: Option<Arc<ClientConfig>>,
+    /// The encrypted connection the question's messages share.
+    connection: Arc<tokio::sync::Mutex<Option<Connection>>>,
     sent: Arc<AtomicUsize>,
     /// The first transport failure, which validation would otherwise hide.
     failure: Arc<Mutex<Option<ResolveError>>>,
@@ -302,6 +304,7 @@ impl<C> Clone for Exchange<C> {
             server: self.server.clone(),
             name_servers: Arc::clone(&self.name_servers),
             tls: self.tls.clone(),
+            connection: Arc::clone(&self.connection),
             sent: Arc::clone(&self.sent),
             failure: Arc::clone(&self.failure),
             provider: PhantomData,
@@ -328,18 +331,71 @@ impl<C: Clock> Exchange<C> {
             }
             #[cfg(test)]
             Server::Plain(server) => plain(*server, &request, &message).await,
-            Server::Tls { address, name } => {
-                let mut stream = self.secure_stream(*address, name).await?;
-                framed(&mut stream, &request, &message).await
+            Server::Tls { .. } | Server::Https { .. } => {
+                self.over_connection(request, &message).await
             }
-            Server::Https {
-                address,
-                name,
-                path,
-            } => {
+        }
+    }
+
+    /// Sends on the question's connection, opening it first when there is
+    /// none. A server may close an idle one: a message that fails on a reused
+    /// connection is sent once more on a new one.
+    async fn over_connection(
+        &self,
+        request: Vec<u8>,
+        message: &Message,
+    ) -> Result<DnsResponse, ResolveError> {
+        let mut held = self.connection.lock().await;
+        // Taken out while in use: an abandoned exchange leaves no half-read
+        // stream behind.
+        let mut reused = held.take();
+        loop {
+            let (mut connection, fresh) = match reused.take() {
+                Some(connection) => (connection, false),
+                None => (self.connect().await?, true),
+            };
+            let outcome = match (&mut connection, &self.server) {
+                (Connection::Tls(stream), _) => framed(stream.as_mut(), &request, message).await,
+                (
+                    Connection::Https { client, .. },
+                    Server::Https {
+                        address,
+                        name,
+                        path,
+                    },
+                ) => https(client, name, address.port(), path, request.clone(), message).await,
+                _ => Err(ResolveError::InvalidResolver),
+            };
+            match outcome {
+                Ok(response) => {
+                    *held = Some(connection);
+                    return Ok(response);
+                }
+                Err(ResolveError::Unreachable) if !fresh => {}
+                Err(error) => return Err(error),
+            }
+        }
+    }
+
+    async fn connect(&self) -> Result<Connection, ResolveError> {
+        match &self.server {
+            Server::Tls { address, name } => Ok(Connection::Tls(Box::new(
+                self.secure_stream(*address, name).await?,
+            ))),
+            Server::Https { address, name, .. } => {
                 let stream = self.secure_stream(*address, name).await?;
-                https(stream, name, address.port(), path, request, &message).await
+                let (client, connection) = h2::client::handshake(stream)
+                    .await
+                    .map_err(|_| ResolveError::Unreachable)?;
+                let driver = Driver(tokio::spawn(async move {
+                    let _ = connection.await;
+                }));
+                Ok(Connection::Https {
+                    client,
+                    _driver: driver,
+                })
             }
+            _ => Err(ResolveError::InvalidResolver),
         }
     }
 
@@ -358,6 +414,23 @@ impl<C: Clock> Exchange<C> {
             .connect(server_name, stream)
             .await
             .map_err(|_| ResolveError::Certificate)
+    }
+}
+
+enum Connection {
+    Tls(Box<tokio_rustls::client::TlsStream<tokio::net::TcpStream>>),
+    Https {
+        client: h2::client::SendRequest<bytes::Bytes>,
+        _driver: Driver,
+    },
+}
+
+/// The task that moves an HTTP/2 connection's frames, ended with it.
+struct Driver(tokio::task::JoinHandle<()>);
+
+impl Drop for Driver {
+    fn drop(&mut self) {
+        self.0.abort();
     }
 }
 
@@ -453,7 +526,7 @@ async fn framed<S: tokio::io::AsyncRead + tokio::io::AsyncWrite + Unpin>(
 
 /// RFC 8484 over HTTP/2.
 async fn https(
-    stream: tokio_rustls::client::TlsStream<tokio::net::TcpStream>,
+    client: &h2::client::SendRequest<bytes::Bytes>,
     name: &str,
     port: u16,
     path: &str,
@@ -461,37 +534,29 @@ async fn https(
     message: &Message,
 ) -> Result<DnsResponse, ResolveError> {
     let lost = |_| ResolveError::Unreachable;
-    let (mut client, connection) = h2::client::handshake(stream).await.map_err(lost)?;
-    let driver = tokio::spawn(async move {
-        let _ = connection.await;
-    });
-    let outcome = async {
-        let head = http::Request::post(format!("https://{name}:{port}{path}"))
-            .header("content-type", "application/dns-message")
-            .header("accept", "application/dns-message")
-            .body(())
-            .map_err(|_| ResolveError::InvalidResolver)?;
-        let (response, mut body) = client.send_request(head, false).map_err(lost)?;
-        body.send_data(request.into(), true).map_err(lost)?;
-        let response = response.await.map_err(lost)?;
-        if response.status() != http::StatusCode::OK {
-            return Err(ResolveError::ServerFailure);
-        }
-        let mut body = response.into_body();
-        let mut bytes = Vec::new();
-        while let Some(chunk) = body.data().await {
-            let chunk = chunk.map_err(lost)?;
-            if bytes.len() + chunk.len() > usize::from(u16::MAX) {
-                return Err(ResolveError::AnswerLimit);
-            }
-            bytes.extend_from_slice(&chunk);
-            let _ = body.flow_control().release_capacity(chunk.len());
-        }
-        response_to(bytes, message)
+    let mut client = client.clone().ready().await.map_err(lost)?;
+    let head = http::Request::post(format!("https://{name}:{port}{path}"))
+        .header("content-type", "application/dns-message")
+        .header("accept", "application/dns-message")
+        .body(())
+        .map_err(|_| ResolveError::InvalidResolver)?;
+    let (response, mut body) = client.send_request(head, false).map_err(lost)?;
+    body.send_data(request.into(), true).map_err(lost)?;
+    let response = response.await.map_err(lost)?;
+    if response.status() != http::StatusCode::OK {
+        return Err(ResolveError::ServerFailure);
     }
-    .await;
-    driver.abort();
-    outcome
+    let mut body = response.into_body();
+    let mut bytes = Vec::new();
+    while let Some(chunk) = body.data().await {
+        let chunk = chunk.map_err(lost)?;
+        if bytes.len() + chunk.len() > usize::from(u16::MAX) {
+            return Err(ResolveError::AnswerLimit);
+        }
+        bytes.extend_from_slice(&chunk);
+        let _ = body.flow_control().release_capacity(chunk.len());
+    }
+    response_to(bytes, message)
 }
 
 impl<C: Clock> DnsHandle for Exchange<C> {
@@ -933,15 +998,16 @@ fn resolver_tls(
         Server::Https { .. } => b"h2",
         _ => return Ok(None),
     };
-    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
-    match root {
-        Some(root) => roots
-            .add(CertificateDer::from(root.to_vec()))
-            .map_err(|_| ResolveError::InvalidResolver)?,
-        None => {
-            roots.add_parsable_certificates(rustls_native_certs::load_native_certs().certs);
+    let roots = match root {
+        Some(root) => {
+            let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+            roots
+                .add(CertificateDer::from(root.to_vec()))
+                .map_err(|_| ResolveError::InvalidResolver)?;
+            Arc::new(roots)
         }
-    }
+        None => crate::network_transport::platform_roots(),
+    };
     let mut config = ClientConfig::builder_with_provider(Arc::new(
         tokio_rustls::rustls::crypto::ring::default_provider(),
     ))
@@ -1032,6 +1098,7 @@ pub(crate) async fn resolve_with<C: Clock>(
                 _ => Arc::from([]),
             },
             tls: resolver_tls(resolver.root.as_deref(), &resolver.server)?,
+            connection: Arc::default(),
             sent: Arc::default(),
             failure: Arc::default(),
             provider: PhantomData,
@@ -1158,10 +1225,14 @@ pub(crate) async fn addresses(
 ) -> Result<Vec<SocketAddr>, NetworkTransportError> {
     crate::network_future::spawn_on_reactor(async move {
         let name = query_name(&host).map_err(|_| NetworkTransportError::InvalidAddress)?;
+        let ask =
+            |record_type| resolve_with(&resolver, &name, record_type, &grant, Environment::host());
+        let (six, four) =
+            futures_util::future::join(ask(RecordType::AAAA), ask(RecordType::A)).await;
         let mut addresses = Vec::new();
         let mut failure = None;
-        for record_type in [RecordType::AAAA, RecordType::A] {
-            match resolve_with(&resolver, &name, record_type, &grant, Environment::host()).await {
+        for outcome in [six, four] {
+            match outcome {
                 Ok(answer) => {
                     addresses.extend(answer.records.iter().filter_map(|record| match record {
                         Data::Address(address) => Some(SocketAddr::new(*address, port)),
@@ -1185,20 +1256,15 @@ pub(crate) async fn addresses(
     .map_err(|_| NetworkTransportError::DnsFailure)?
 }
 
-/// `grant` with host names resolved through `resolver`, whose own server the
-/// current requester must be allowed to reach.
-pub(crate) fn for_connections(
-    resolver: Resolver,
-    grant: Arc<EffectiveNetworkGrant>,
-) -> Result<Arc<EffectiveNetworkGrant>, ResolveError> {
-    let grant = match resolver.server.origin() {
-        Some(origin) => crate::permissions::network_grant_for("network.connect", &origin)
-            .map_err(|_| ResolveError::PermissionDenied)?,
-        None => grant,
-    };
-    Ok(Arc::new(
-        (*grant).clone().with_name_resolver(Arc::new(resolver)),
-    ))
+impl Resolver {
+    /// This resolver as connections and HTTP clients hold it: nothing outside
+    /// this module names how it looks a host up.
+    pub(crate) fn chosen(self) -> Arc<ChosenResolver> {
+        let origin = self.server.origin();
+        ChosenResolver::new(origin, move |host, port, grant| {
+            Box::pin(addresses(self.clone(), host, port, grant))
+        })
+    }
 }
 
 fn encode(answer: &Answer) -> String {

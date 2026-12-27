@@ -207,7 +207,11 @@ so sources such as a hosts file are not consulted.
 and by the name its certificate must cover, so reaching it needs no earlier
 lookup. `trusting(root_der)` replaces the platform's trust roots for that
 server. A failed query returns an error (`Unreachable`, `Certificate`,
-`Protocol`, `Timeout`); it is never retried another way.
+`Protocol`, `Timeout`); it is never retried another way. The messages of one
+question, including those DNSSEC validation needs, share one connection; if the
+server closes it, the program reconnects to the same server. The platform's
+trust roots are read once per process. A connection to a host name asks for its
+IPv6 and IPv4 addresses at the same time.
 
 A resolver is a value. It is passed to the code that uses it and changes nothing
 elsewhere in the program:
@@ -216,8 +220,9 @@ elsewhere in the program:
 - `TCPStream.connect_with_resolver(endpoint, resolver, options)` and
   `TLSStream.connect_with_resolver(endpoint, resolver, options)`, where
   resolution failures are reported as `DnsFailure`;
-- `HTTPClient.use_resolver(resolver)`, for every later request and WebSocket of
-  that client. The client's idle connections are dropped.
+- `HTTPClient.use_resolver(resolver)`, for every request and WebSocket of that
+  client that has not started yet, including those waiting for their turn. The
+  client's idle connections are dropped, and connections in use are not kept.
 
 Consent is needed twice: `dns://<name>` for a query, or the endpoint's own
 origin for a connection, and the server's origin, `tls://<ip>:<port>` or
@@ -575,6 +580,8 @@ at most 64 values, and only the value that received a session can resume it, so
 two identities or two sets of trust roots never share one. No early data is
 sent. `stream.resumed()` tells whether a handshake resumed a session. A
 configuration prints as `TLSConfiguration(<redacted>)`.
+What a configuration holds, the private key included, cannot be read back from
+it: it runs the connection, the listener and the upgrade itself.
 
 The TLS stream preserves backpressure, cancellation, and resource ownership. A
 failed or canceled handshake closes resources it owns. When an existing TCP

@@ -12753,7 +12753,9 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
-                        "std.net.operation" => {
+                        binding @ ("std.net.operation"
+                        | "std.net.dns_operation"
+                        | "std.net.tls_configuration_operation") => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("network operations return a typed Result enum")
                             };
@@ -12765,6 +12767,13 @@ impl<'a> FunctionLowering<'a> {
                             let data = self.lower_expr(&e.args[3].value);
                             self.emit(
                                 InstKind::NetworkOperation {
+                                    entry: match binding {
+                                        "std.net.dns_operation" => NetworkEntry::Dns,
+                                        "std.net.tls_configuration_operation" => {
+                                            NetworkEntry::TlsConfiguration
+                                        }
+                                        _ => NetworkEntry::General,
+                                    },
                                     op,
                                     handle,
                                     text,

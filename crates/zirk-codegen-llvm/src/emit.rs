@@ -12611,17 +12611,22 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 enum_id,
             }
             | ir::InstKind::NetworkOperation {
+                entry: _,
                 op,
                 handle,
                 text,
                 data,
                 enum_id,
             } => {
-                let function = if matches!(instruction.kind, ir::InstKind::NetworkOperation { .. })
-                {
-                    self.runtime.network_operation
-                } else {
-                    self.runtime.http_value_operation
+                let function = match instruction.kind {
+                    ir::InstKind::NetworkOperation { entry, .. } => match entry {
+                        ir::NetworkEntry::General => self.runtime.network_operation,
+                        ir::NetworkEntry::Dns => self.runtime.network_dns_operation,
+                        ir::NetworkEntry::TlsConfiguration => {
+                            self.runtime.network_tls_configuration_operation
+                        }
+                    },
+                    _ => self.runtime.http_value_operation,
                 };
                 let op = self.operand(*op);
                 let handle = self.operand(*handle);

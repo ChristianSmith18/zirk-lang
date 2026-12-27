@@ -85,21 +85,62 @@ pub(crate) fn is_directed_broadcast(
 /// broadcast address, or the broadcast address of a network this host is on.
 /// The interfaces are read for this decision only and never exposed.
 pub(crate) fn is_broadcast_destination(address: IpAddr) -> bool {
+    broadcast_destination(address, || Some(host_networks()?.into()))
+}
+
+/// Like [`is_broadcast_destination`], with a reading of the interfaces up to a
+/// second old. Only for a socket the operating system does not let broadcast,
+/// where the answer chooses the error and not what may be sent.
+pub(crate) fn is_broadcast_destination_recent(address: IpAddr) -> bool {
+    broadcast_destination(address, recent_host_networks)
+}
+
+type Networks = std::sync::Arc<[(std::net::Ipv4Addr, u8)]>;
+
+fn broadcast_destination(address: IpAddr, networks: impl FnOnce() -> Option<Networks>) -> bool {
     let IpAddr::V4(address) = address else {
         return false;
     };
     if address.is_broadcast() {
         return true;
     }
-    let networks = if_addrs::get_if_addrs()
-        .unwrap_or_default()
-        .into_iter()
-        .filter_map(|interface| match interface.addr {
-            if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
-            if_addrs::IfAddr::V6(_) => None,
-        })
-        .collect::<Vec<_>>();
-    is_directed_broadcast(address, &networks)
+    // A broadcast address has every host bit set, and a network that has one
+    // has at least two host bits.
+    if address.octets()[3] & 3 != 3 {
+        return false;
+    }
+    networks().is_some_and(|networks| is_directed_broadcast(address, &networks))
+}
+
+fn host_networks() -> Option<Vec<(std::net::Ipv4Addr, u8)>> {
+    let interfaces = if_addrs::get_if_addrs().ok()?;
+    Some(
+        interfaces
+            .into_iter()
+            .filter_map(|interface| match interface.addr {
+                if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
+                if_addrs::IfAddr::V6(_) => None,
+            })
+            .collect(),
+    )
+}
+
+/// A failed reading is not kept.
+fn recent_host_networks() -> Option<Networks> {
+    const FRESH_FOR: std::time::Duration = std::time::Duration::from_secs(1);
+    static RECENT: std::sync::Mutex<Option<(std::time::Instant, Networks)>> =
+        std::sync::Mutex::new(None);
+    let mut recent = RECENT
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    if let Some((read, networks)) = &*recent
+        && read.elapsed() < FRESH_FOR
+    {
+        return Some(std::sync::Arc::clone(networks));
+    }
+    let networks: Networks = host_networks()?.into();
+    *recent = Some((std::time::Instant::now(), std::sync::Arc::clone(&networks)));
+    Some(networks)
 }
 
 /// Reads a stable, bounded snapshot. Any record that cannot be represented

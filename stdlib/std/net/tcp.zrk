@@ -94,7 +94,7 @@ share class TCPStream implements Resource<TCPResourceError> {
         };
         inmut text = settings + "\n" + encoded + "\n" + endpoint;
         inmut root = resolver.trust_root();
-        return match TCPStream.operation_native(94, 0 as UInt64, text, root) {
+        return match TCPStream.dns_native(94, 0 as UInt64, text, root) {
             Ok(number) => match UInt64.parse(number) {
                 Ok(handle) => TCPStream.stream_ok(TCPStream(handle));
                 Error(_) => TCPStream.stream_error(TCPError.Io);
@@ -151,10 +151,8 @@ share class TCPStream implements Resource<TCPResourceError> {
         endpoint: String,
         configuration: TLSConfiguration,
     ): Result<TLSStream, TLSError> {
-        inmut settings = configuration.settings();
-        inmut data = configuration.data();
         inmut handle = this.handle;
-        return match TCPStream.configuration_native(99, handle, settings, data) {
+        return match configuration.prepare_upgrade(handle) {
             Ok(_) => this.upgrade_prepared(endpoint);
             Error(error) => TCPStream.upgrade_refused(error);
         };
@@ -170,13 +168,13 @@ share class TCPStream implements Resource<TCPResourceError> {
         return Error(error);
     }
 
-    private static configuration_native(
+    private static dns_native(
         op: Int32,
         handle: UInt64,
         text: String,
         data: Array<Byte>,
-    ): Result<String, TLSError> {
-        return Error(TLSError.Closed);
+    ): Result<String, TCPError> {
+        return Error(TCPError.Closed);
     }
 
     read(max_bytes: UInt64): TCPReadResult<Array<Byte>> {
