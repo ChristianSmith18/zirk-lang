@@ -26,6 +26,20 @@ fn normalize(value: String | Int32): String {
 Code must narrow a union before using operations unavailable on every member.
 `T?` is shorthand for `T | Null`.
 
+A value of a union, or a nullable value, widens into any union that holds all of
+its alternatives. A value that is not itself an alternative goes to the one that
+accepts it: an alternative of its own type first, then a numeric alternative of
+the same family, then the alternative that every other accepting alternative
+also accepts. When none of these settles it, the compiler reports the ambiguity;
+the order in which the alternatives are written never decides. Convert with `as`
+to name the alternative.
+
+Printing or interpolating a union prints the alternative it holds, so every
+alternative must have a text form. A record has none, also inside a tuple, a
+collection, an enum payload or a class field. `==`, `contains` and `remove`
+compare the alternative held and then its content, and require every
+alternative to define equality.
+
 Before narrowing, only members and operators valid for every alternative with a compatible result are available. `String | Int32` therefore has `to_string()`, but not native `+`. Narrow with `match`, a type pattern, or proven flow analysis; Zirk does not select an alternative dynamically to rescue an invalid operator.
 
 Prefer an enum when alternatives form one owned closed domain with meaningful case names or payloads. Use a union when existing types themselves are the alternatives.

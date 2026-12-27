@@ -1,0 +1,27 @@
+// A nullable value goes into a union that includes null.
+import { stdout } from std.io;
+
+type Maybe = String | Boolean | Null;
+
+fn show(value: Maybe): Void {
+    if value == null { stdout.println("nothing"); } else { stdout.println("something"); }
+}
+fn text(present: Boolean): String? { if present { return "a"; } return null; }
+
+fn main(): Void {
+    inmut absent: String? = text(false);
+    inmut present: String? = text(true);
+    inmut first: String | Boolean | null = present;
+    inmut second: Maybe = absent;
+    show(first);
+    show(second);
+    show(present);
+    show(absent);
+    show(true);
+    show(null);
+    inmut small: Int32 | String | Null = 7;
+    inmut wide: Int32 | String | Boolean | Null = small;
+    stdout.println(wide);
+}
+
+main();

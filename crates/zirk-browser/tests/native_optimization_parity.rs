@@ -38,11 +38,17 @@ fn native_failure_category(stderr: &str) -> &'static str {
 }
 
 fn temporary_root() -> PathBuf {
+    // Tests start at the same instant, so the clock alone repeats.
+    static NEXT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    let next = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let nonce = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .expect("system clock")
         .as_nanos();
-    std::env::temp_dir().join(format!("zirk-native-parity-{}-{nonce}", std::process::id()))
+    std::env::temp_dir().join(format!(
+        "zirk-native-parity-{}-{nonce}-{next}",
+        std::process::id()
+    ))
 }
 
 fn expose_runtime_to_the_driver() -> Option<PathBuf> {

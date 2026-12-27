@@ -16,6 +16,7 @@ mod carry;
 #[path = "lower_equality.rs"]
 mod equality;
 mod temporal_library;
+mod unions;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
@@ -5555,6 +5556,13 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
             key.extend_from_slice(&id.to_be_bytes());
             return key;
         }
+        Base::Tuple(_) | Base::Intersection(_) | Base::EnumInstance(_) | Base::Contract(_) => {
+            let mut key = vec![60];
+            key.extend_from_slice(
+                describe(Type::of(member), &TypeNamesResolver(checked)).as_bytes(),
+            );
+            return key;
+        }
         _ => unreachable!("checker rejects unsupported union alternatives: {member:?}"),
     };
     let mut key = vec![group];
@@ -6252,10 +6260,11 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
 /// reference's type expression keeps.
 fn first_written_member(reference: &ast::TypeRef) -> ast::TypeRef {
     let mut first = reference.clone();
-    if first.intersection_with.is_empty() {
-        first.union_with.clear();
-    } else {
+    // `&` binds closer than `|`, so a union's first member keeps its `&`.
+    if first.union_with.is_empty() {
         first.intersection_with.clear();
+    } else {
+        first.union_with.clear();
     }
     let mut expression = reference.expression.as_deref();
     while let Some(
@@ -6774,6 +6783,14 @@ impl<'a> FunctionLowering<'a> {
     /// (roadmap task 11.1). A bare `Box` without arguments is the ordinary,
     /// unspecialized class it always was.
     fn resolve_written_type(&self, reference: &ast::TypeRef) -> Type {
+        // `Null` is the absent member of a union, not a declaration.
+        if reference.name == "Null"
+            && reference.arguments.is_empty()
+            && reference.union_with.is_empty()
+            && reference.intersection_with.is_empty()
+        {
+            return Type::of(Base::Null);
+        }
         // In `1 | 2` the reference holds the first literal and `union_with`
         // the rest, which the union arm below reads.
         if reference.union_with.is_empty()
@@ -6811,6 +6828,10 @@ impl<'a> FunctionLowering<'a> {
                     .position(|candidate| *candidate == canonical)
                     .expect("the checker interned every temporal singleton it type-checked");
                 return Type::of(Base::Singleton(id as u32));
+            }
+            // `null` in a union is the ordinary nullable bit, not a literal.
+            if let ast::TypeValue::Null(_) = value {
+                return Type::of(Base::Null);
             }
             let expression = match value {
                 ast::TypeValue::Int(value) => ast::Expr::Int(value.clone()),
@@ -6879,7 +6900,7 @@ impl<'a> FunctionLowering<'a> {
             return Type::of(Base::Shape(id as u32));
         }
 
-        if !reference.intersection_with.is_empty() {
+        if !reference.intersection_with.is_empty() && reference.union_with.is_empty() {
             return self.resolve_written_intersection(reference);
         }
 
@@ -7526,27 +7547,22 @@ impl<'a> FunctionLowering<'a> {
                 }
                 return value;
             }
+            // Another union, or a nullable value: the member it holds is
+            // only known when it runs.
+            if matches!(actual.base, Base::Union(_))
+                || (actual.nullable && actual.base != Base::Null)
+            {
+                let value = self.lower_expr(expr);
+                return self.widen_into_union(value, actual, expected, expr.span());
+            }
             if matches!(actual.base, Base::Null) {
                 // The nullable conversion below creates the absent union
                 // value with its explicit present flag.
             } else {
                 let members = &self.checked.unions[union_id as usize];
                 let actual_member = actual.without_null().base;
-                let exact_member = members.iter().find(|member| **member == actual_member);
-                // Union normalization may soundly absorb a numeric source
-                // type into a wider alternative (for example Int128 into
-                // Decimal). Materialize that widening before injecting the
-                // payload; matching only identical bases leaves an invalid
-                // scalar in the union's physical slot.
-                let numeric_member = members.iter().find(|member| {
-                    let numeric =
-                        |base| matches!(base, Base::Int(_) | Base::Float(_) | Base::Decimal);
-                    numeric(**member)
-                        && numeric(actual_member)
-                        && Type::of(**member).accepts(actual.without_null())
-                });
-                if let Some(member) = exact_member.or(numeric_member) {
-                    let canonical = union_member_canonical_key(*member, self.checked);
+                if let Some(member) = self.member_holding(union_id, members, actual_member) {
+                    let canonical = union_member_canonical_key(member, self.checked);
                     let layout = &self.module.union_types[union_id as usize];
                     let Some(variant) = layout
                         .canonical_alternatives
@@ -11898,7 +11914,9 @@ impl<'a> FunctionLowering<'a> {
                 if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
                     && !matches!(&*e.right, ast::Expr::Null(_))
                     && !matches!(&*e.left, ast::Expr::Null(_))
-                    && self.value_equality_type(&e.left).is_some() =>
+                    && self
+                        .value_equality_type(&e.left)
+                        .is_some_and(|ty| self.compares_with(ty, &e.right)) =>
             {
                 let ty = self.value_equality_type(&e.left).expect("checked above");
                 self.lower_value_equality(e, ty, span)
@@ -30171,21 +30189,6 @@ impl<'a> FunctionLowering<'a> {
                     ))
                 } else {
                     let needle = self.lower_expr_as(&call.args[0].value, element_ty);
-                    // Unions have no `==` to call; the runtime compares them.
-                    if matches!(
-                        element_ty,
-                        IrType::Union(_) | IrType::Nullable(Nullable::Union(_))
-                    ) {
-                        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                        return Some(self.emit(
-                            InstKind::ListRemoveValue {
-                                receiver,
-                                value: needle,
-                            },
-                            IrType::Boolean,
-                            span,
-                        ));
-                    }
                     Some(self.lower_sequence_remove_value(
                         receiver_slot,
                         receiver_ty,
@@ -39239,6 +39242,10 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_enum_to_string(operand, enum_id, span);
         }
 
+        if matches!(ty, IrType::Union(_)) {
+            return self.lower_union_to_string(operand, span);
+        }
+
         if let IrType::Value(id) = ty {
             let fields: Vec<(u32, String, zirk_sema::Type)> = self.checked.tuple_types[id as usize]
                 .elements
@@ -39918,6 +39925,11 @@ impl<'a> FunctionLowering<'a> {
                 span,
             ),
             zirk_sema::Base::Enum(enum_id) => self.lower_enum_to_string(operand, enum_id, span),
+            zirk_sema::Base::Union(_)
+                if matches!(self.type_of_operand(operand), IrType::Union(_)) =>
+            {
+                self.lower_union_to_string(operand, span)
+            }
             zirk_sema::Base::Range(id) => {
                 let element = self.checked.range_types[id as usize];
                 self.lower_range_to_string(operand, element, span)

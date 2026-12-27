@@ -1,0 +1,50 @@
+// Which member holds a value several could: the class's own contract, the
+// base of a subclass, its own enum instantiation, or a number's family.
+import { stdout } from std.io;
+
+contract A { a(): String; }
+contract B { b(): String; }
+class OnlyB implements B { b(): String { return "OnlyB.b"; } }
+class Root implements B { b(): String { return "Root.b"; } }
+class Leaf extends Root { }
+class Both implements A, B {
+    a(): String { return "Both.a"; }
+    b(): String { return "Both.b"; }
+}
+class Animal { public name(): String { return "animal"; } }
+class Dog extends Animal { }
+
+enum Box<T> { Empty, Full(value: T) }
+
+fn contracts(value: A | B): Void {
+    if value is A { stdout.println("A " + value.a()); }
+    else if value is B { stdout.println("B " + value.b()); }
+}
+fn inter(value:(A & B) | Int32): Void {
+    if value is Int32 { stdout.println("number"); } else { stdout.println("both"); }
+}
+fn base(value: Animal | Int32): Void {
+    if value is Animal { stdout.println(value.name()); }
+}
+fn show(value: Box<Int32> | Box<String>): Void { stdout.println(value); }
+fn number(value: Int64 | Float64): Void {
+    if value is Int64 { stdout.println("int {value}"); } else { stdout.println("float {value}"); }
+}
+fn other(value: Float64 | Int64): Void {
+    if value is Int64 { stdout.println("int {value}"); } else { stdout.println("float {value}"); }
+}
+
+fn main(): Void {
+    contracts(OnlyB());
+    contracts(Leaf());
+    inter(Both());
+    inter(1);
+    base(Dog());
+    show(Box.Full("two"));
+    show(Box.Full(2));
+    inmut small: Int32 = 3;
+    number(small);
+    other(small);
+}
+
+main();

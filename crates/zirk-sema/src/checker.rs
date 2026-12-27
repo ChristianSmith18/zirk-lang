@@ -1216,6 +1216,8 @@ pub struct CheckedProgram {
     /// Reads typed as the base type of a literal they are known to hold, and
     /// that literal. A union tells its alternatives apart by the literal.
     pub narrowed_literals: HashMap<Span, Type>,
+    /// The member of a union (by its id) that holds each type assigned to it.
+    pub union_choices: HashMap<(u32, Base), Base>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -2642,6 +2644,9 @@ struct Checker<'a> {
     decorator_application_groups: Vec<crate::decorators::DecoratorApplicationGroup>,
     const_functions: HashMap<String, crate::const_eval::ConstFunction>,
     relation_memo: RefCell<HashMap<(Type, Type), bool>>,
+    /// The member of a union that holds each type found assignable to it, or
+    /// `None` when several hold it and none more closely than the others.
+    union_choices: RefCell<HashMap<(u32, Base), Option<Base>>>,
     conditional_memo: RefCell<HashMap<(Type, String, bool), Type>>,
     template_memo: RefCell<HashMap<String, Type>>,
     open_template_patterns: HashMap<Span, OpenTemplatePattern>,
@@ -2748,7 +2753,7 @@ struct Checker<'a> {
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
     /// `==`/`!=` sites over type parameters, checked per instantiation.
-    equality_obligations: Vec<(Span, Type)>,
+    obligations: Vec<(Span, Type, equality::Need)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
@@ -3881,6 +3886,7 @@ impl<'a> Checker<'a> {
             decorator_application_groups: Vec::new(),
             const_functions: HashMap::new(),
             relation_memo: RefCell::new(HashMap::new()),
+            union_choices: RefCell::new(HashMap::new()),
             conditional_memo: RefCell::new(HashMap::new()),
             template_memo: RefCell::new(HashMap::new()),
             open_template_patterns: HashMap::new(),
@@ -3954,7 +3960,7 @@ impl<'a> Checker<'a> {
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
-            equality_obligations: Vec::new(),
+            obligations: Vec::new(),
             pipeline_calls: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
@@ -5083,7 +5089,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        self.check_generic_equality();
+        self.check_generic_obligations();
 
         let type_map = self.build_type_map(program);
         let semantic_index = self.build_semantic_index(program, &type_map);
@@ -5113,6 +5119,12 @@ impl<'a> Checker<'a> {
             mutex_view_lambdas: self.mutex_view_lambdas,
             refined_reads: self.refined_reads,
             narrowed_literals: self.narrowed_literals,
+            union_choices: self
+                .union_choices
+                .into_inner()
+                .into_iter()
+                .filter_map(|(key, member)| Some((key, member?)))
+                .collect(),
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -7622,7 +7634,13 @@ impl<'a> Checker<'a> {
     /// method itself, `fn to_string(): String`, checked structurally rather
     /// than through a registered contract — the same shape `native_arithmetic`'s
     /// reserved-method dispatch (`_add`, `_subtract`, …) already uses.
-    fn is_printable(&self, ty: Type) -> bool {
+    /// Whether `ty` has a text form: its own kind has one, and so does
+    /// everything that form would print.
+    pub(super) fn is_printable(&self, ty: Type) -> bool {
+        self.has_text_form(ty) && !self.holds_record(ty, &mut HashSet::new())
+    }
+
+    fn has_text_form(&self, ty: Type) -> bool {
         match ty.base {
             Base::Int(_)
             | Base::Boolean
@@ -7679,7 +7697,12 @@ impl<'a> Checker<'a> {
             | Base::NativeSliceMut(_)
             | Base::Dependent(_)
             | Base::Pin(_)
-            | Base::Instance(_) => true,
+            | Base::Instance(_)
+            | Base::Singleton(_) => true,
+            // A union prints the member it holds.
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|&member| self.is_printable(Type::of(member))),
             // A value reached through a contract that itself declares
             // `to_string()` — every implementer supplies one (either its own
             // or the contract's default body), so the dispatch table always
@@ -7706,13 +7729,17 @@ impl<'a> Checker<'a> {
     /// `universal-to-string-and-multiline-strings`: a nullable receiver is
     /// printable whenever its present form is — an absent value renders
     /// `<Null>` — so the check looks through the `?` and only `Void`,
-    /// `Never`, a `Union` and an unconstrained `Param` still fail here.
+    /// `Never`, a union with a member that has no text form and an
+    /// unconstrained `Param` still fail here.
     fn require_printable(&mut self, ty: Type, span: Span) {
         if ty.is_unknown() {
             return;
         }
         let ty = if ty.nullable { ty.without_null() } else { ty };
         if self.is_printable(ty) {
+            if self.mentions_type_param(ty, &mut HashSet::new()) {
+                self.obligations.push((span, ty, equality::Need::Text));
+            }
             return;
         }
 
@@ -12424,6 +12451,65 @@ impl<'a> Checker<'a> {
         Ok(result)
     }
 
+    /// Which of the union members that accept `source` holds it: `source`
+    /// itself; else, for a number, one of its own family; else the member the
+    /// others also accept, such as the nearest base class. `None` when no
+    /// single member is the closest, whatever order they are written in.
+    fn holding_member(
+        &self,
+        candidates: &[Base],
+        source: Base,
+        budget: &mut crate::type_budget::TypeComputationBudget,
+        active: &mut HashSet<(Type, Type)>,
+    ) -> Result<Option<Base>, crate::type_budget::BudgetExceeded> {
+        if candidates.contains(&source) {
+            return Ok(Some(source));
+        }
+        let value_base = match source {
+            Base::Singleton(id) => self
+                .singleton_values
+                .get(id as usize)
+                .and_then(|value| Type::from_name(&value.type_identity))
+                .map_or(source, |ty| ty.base),
+            _ => source,
+        };
+        if candidates.contains(&value_base) {
+            return Ok(Some(value_base));
+        }
+        let family: Vec<Base> = candidates
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                matches!(
+                    (candidate, value_base),
+                    (Base::Int(_), Base::Int(_)) | (Base::Float(_), Base::Float(_))
+                )
+            })
+            .collect();
+        let candidates = if family.is_empty() {
+            candidates
+        } else {
+            &family
+        };
+        let mut closest = Vec::new();
+        'candidate: for &candidate in candidates {
+            for &other in candidates {
+                if other != candidate
+                    && !self.assignable_relation_inner(
+                        Type::of(other),
+                        Type::of(candidate),
+                        budget,
+                        active,
+                    )?
+                {
+                    continue 'candidate;
+                }
+            }
+            closest.push(candidate);
+        }
+        Ok((closest.len() == 1).then(|| closest[0]))
+    }
+
     fn assignable_relation_inner_body(
         &self,
         expected: Type,
@@ -12569,15 +12655,23 @@ impl<'a> Checker<'a> {
             let Some(members) = self.unions.get(id as usize) else {
                 return Ok(false);
             };
+            let mut candidates = Vec::new();
             for &member in members {
                 let mut member_type = Type::of(member);
                 member_type.nullable = expected.nullable;
                 member_type.borrowed_scope = expected.borrowed_scope();
                 if self.assignable_relation_inner(member_type, actual, budget, active)? {
-                    return Ok(true);
+                    candidates.push(member);
                 }
             }
-            return Ok(false);
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+            let choice = self.holding_member(&candidates, actual.base, budget, active)?;
+            self.union_choices
+                .borrow_mut()
+                .insert((id, actual.base), choice);
+            return Ok(choice.is_some());
         }
 
         if let Base::Shape(expected_id) = expected.base {
@@ -14461,6 +14555,17 @@ impl<'a> Checker<'a> {
                 nullable = true;
                 continue;
             }
+            // `null` written in a union is the same member.
+            if matches!(
+                expression,
+                TypeExpr::Value {
+                    value: TypeValue::Null(_),
+                    ..
+                }
+            ) {
+                nullable = true;
+                continue;
+            }
             let resolved = self.resolve_type_expression(expression);
             if resolved.nullable {
                 nullable = true;
@@ -15137,7 +15242,9 @@ impl<'a> Checker<'a> {
         let mut nullable = false;
         let mut bases: Vec<Base> = Vec::new();
         for atom in atoms {
-            if atom.name == "Null" && atom.arguments.is_empty() && !atom.nullable {
+            if matches!(atom.value, Some(TypeValue::Null(_)))
+                || (atom.name == "Null" && atom.arguments.is_empty() && !atom.nullable)
+            {
                 nullable = true;
                 continue;
             }
@@ -15323,7 +15430,11 @@ impl<'a> Checker<'a> {
                 | Base::Map(_)
                 | Base::Set(_)
                 | Base::Union(_)
-                | Base::Class(_) => true,
+                | Base::Class(_)
+                | Base::Contract(_)
+                | Base::Tuple(_)
+                | Base::Intersection(_)
+                | Base::EnumInstance(_) => true,
                 // Generic signatures are checked before substitution. Keep
                 // the symbolic parameter in the union so specialization can
                 // re-run this capability check with concrete alternatives.
@@ -16573,7 +16684,7 @@ impl<'a> Checker<'a> {
         let value = self.resolve_type(&reference.arguments[1]);
         if !key.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && self.collection_hash_eq(key).is_none()
+            && !self.require_hashable(key, reference.arguments[0].span)
         {
             let found = self.name(key);
             let component = self.unhashable_component(key);
@@ -16602,7 +16713,7 @@ impl<'a> Checker<'a> {
         }
         if !value.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && !self.is_map_storage_value(value)
+            && !self.require_map_value(value, reference.arguments[1].span)
         {
             let found = self.name(value);
             self.error(
@@ -16633,7 +16744,7 @@ impl<'a> Checker<'a> {
         let element = self.resolve_type(&reference.arguments[0]);
         if !element.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && self.collection_hash_eq(element).is_none()
+            && !self.require_hashable(element, reference.arguments[0].span)
         {
             let found = self.name(element);
             let component = self.unhashable_component(element);
@@ -32838,17 +32949,11 @@ impl<'a> Checker<'a> {
                 let key = self.check_expr(&pair.elements[0]);
                 let value = self.check_expr(&pair.elements[1]);
                 // No written type has checked these.
-                if !key.is_unknown()
-                    && !matches!(key.base, Base::Param(_))
-                    && self.collection_hash_eq(key).is_none()
-                {
+                if !key.is_unknown() && !self.require_hashable(key, pair.elements[0].span()) {
                     self.reject_inferred_key("Map", "key", key, pair.elements[0].span());
                     return Type::UNKNOWN;
                 }
-                if !value.is_unknown()
-                    && !matches!(value.base, Base::Param(_))
-                    && !self.is_map_storage_value(value)
-                {
+                if !value.is_unknown() && !self.require_map_value(value, pair.elements[1].span()) {
                     let found = self.name(value);
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -32928,8 +33033,7 @@ impl<'a> Checker<'a> {
             if element.is_unknown() {
                 return Type::UNKNOWN;
             }
-            if !matches!(element.base, Base::Param(_)) && self.collection_hash_eq(element).is_none()
-            {
+            if !self.require_hashable(element, first.value.span()) {
                 self.reject_inferred_key("Set", "element", element, first.value.span());
                 return Type::UNKNOWN;
             }
@@ -40912,7 +41016,22 @@ impl<'a> Checker<'a> {
         }
         match self.assignable_relation(expected, actual) {
             Ok(true) => return,
-            Ok(false) => {}
+            Ok(false) => {
+                if let Base::Union(id) = expected.base
+                    && self.union_choices.borrow().get(&(id, actual.base)) == Some(&None)
+                {
+                    let value = self.name(actual);
+                    let union = self.name(expected);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        span,
+                        format!("`{value}` fits more than one member of `{union}`"),
+                        "no member holds it more closely than the others",
+                        Some("convert it with `as` to the member you mean".into()),
+                    );
+                    return;
+                }
+            }
             Err(limit) => {
                 self.error(
                     codes::TYPE_COMPUTATION_LIMIT,
