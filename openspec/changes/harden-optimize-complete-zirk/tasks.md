@@ -122,6 +122,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
 - [ ] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
 - [ ] 8.67 Trace the member a union holds wherever a value is stored, including channels, and copy it in a deep clone; verify while every allocation collects.
+- [ ] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
+- [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
 
 ## 9. Testing tools
 
