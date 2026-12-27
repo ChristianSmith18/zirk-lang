@@ -1,0 +1,77 @@
+// Iterator terminals, including their empty and failing cases.
+import { stdout } from std.io;
+import { List, Map } from std.collections;
+
+fn empty(): Iterator<Int32> {
+    mut list: List<Int32> = [];
+    return list.iterator();
+}
+
+fn numbers(): Iterator<Int32> {
+    mut list: List<Int32> = [1, 2, 3, 4];
+    return list.iterator();
+}
+
+fn join(values: List<Int32>): String {
+    mut text: String = "";
+    for value in values {
+        text = text + value.to_string() + " ";
+    }
+    return text;
+}
+
+fn main(): Void {
+    stdout.println(match numbers().reduce((a: Int32, b: Int32): Int32 => a + b) {
+        Result.Ok(total) => total.to_string(),
+        Result.Error(error) => "empty",
+    });
+    stdout.println(match empty().reduce((a: Int32, b: Int32): Int32 => a + b) {
+        Result.Ok(total) => total.to_string(),
+        Result.Error(error) => "empty",
+    });
+    mut letters: List<String> = ["a", "b"];
+    stdout.println(match numbers().zip_exact(letters.iterator()) {
+        Result.Ok(pairs) => "ok",
+        Result.Error(error) => "unequal",
+    });
+    mut same: List<Int32> = [9, 8, 7, 6];
+    stdout.println(match numbers().zip_exact(same.iterator()) {
+        Result.Ok(pairs) => pairs.length.to_string(),
+        Result.Error(error) => "unequal",
+    });
+    inmut split = numbers().partition((n: Int32): Boolean => n % 2 == 0);
+    stdout.println(join(split[0]) + "| " + join(split[1]));
+    inmut grouped: Map<Int32, List<Int32>> = numbers().group_by((n: Int32): Int32 => n % 2);
+    for entry in grouped {
+        stdout.println(entry[0].to_string() + ": " + join(entry[1]));
+    }
+    stdout.println((numbers().find((n: Int32): Boolean => n > 2) ?? -1).to_string());
+    stdout.println((numbers().position((n: Int32): Boolean => n > 2) ?? 99).to_string());
+    stdout.println(numbers().contains(3).to_string());
+    stdout.println(numbers().any((n: Int32): Boolean => n > 3).to_string());
+    stdout.println(numbers().all((n: Int32): Boolean => n > 3).to_string());
+    stdout.println(empty().all((n: Int32): Boolean => false).to_string());
+    mut total: List<Int32> = [0];
+    numbers().for_each((n: Int32): Void => {
+        total.add(n);
+    });
+    stdout.println(join(total));
+    stdout.println(numbers().count().to_string());
+    stdout.println((numbers().min() ?? -1).to_string());
+    stdout.println((numbers().max() ?? -1).to_string());
+    stdout.println(numbers().sum().to_string());
+    stdout.println(empty().sum().to_string());
+    stdout.println((empty().min() ?? -1).to_string());
+    stdout.println((numbers().first() ?? -1).to_string());
+    stdout.println((numbers().last() ?? -1).to_string());
+    stdout.println((numbers().nth(2) ?? -1).to_string());
+    stdout.println((numbers().nth(9) ?? -1).to_string());
+    stdout.println((empty().first() ?? -1).to_string());
+    inmut collected: List<Int32> = numbers().collect();
+    stdout.println(join(collected));
+
+    // Adapters hold constant state over a long source.
+    stdout.println((0..200000).to_list().iterator().map((n: Int32): Int32 => n % 3)
+        .filter((n: Int32): Boolean => n == 1).count().to_string());
+}
+main();

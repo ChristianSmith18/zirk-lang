@@ -1,0 +1,73 @@
+// sort_with is stable, works in place, and survives a failing comparator.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Item {
+    public mut key: Int32;
+    public mut tag: String;
+    public construct(key: Int32, tag: String) {
+        this.key = key;
+        this.tag = tag;
+    }
+}
+
+fn join(values: List<Int32>): String {
+    mut text: String = "";
+    for value in values {
+        text = text + value.to_string() + " ";
+    }
+    return text;
+}
+
+fn tags(items: List<Item>): String {
+    mut text: String = "";
+    for item in items {
+        text = text + item.key.to_string() + item.tag + " ";
+    }
+    return text;
+}
+
+fn main(): Void {
+    mut items: List<Item> = [
+        Item(2, "a"), Item(1, "b"), Item(2, "c"), Item(1, "d"), Item(2, "e"),
+    ];
+    items.sort_with((left: Item, right: Item): Int32 => left.key - right.key);
+    stdout.println(tags(items));
+
+    mut array: Array<Int32> = [3, 1, 2];
+    array.sort_with((left: Int32, right: Int32): Int32 => right - left);
+    for value in array {
+        stdout.println(value.to_string());
+    }
+
+    // A comparator that throws leaves every element in place once.
+    mut numbers: List<Int32> = [5, 3, 1, 4, 2];
+    mut calls: List<Int32> = [];
+    try {
+        numbers.sort_with((left: Int32, right: Int32): Int32 => {
+            calls.add(1);
+            if calls.length > 3 {
+                inmut broken: Int32 = 1 / (left - left);
+                return broken;
+            }
+            return left - right;
+        });
+    } catch DivisionByZeroError(error) {
+        stdout.println("comparator failed");
+    }
+    stdout.println(join(numbers));
+
+    // A comparator with no consistent order still keeps every element.
+    mut shuffled: List<Int32> = [1, 2, 3, 4, 5, 6, 7];
+    shuffled.sort_with((left: Int32, right: Int32): Int32 => -1);
+    mut sum: Int32 = 0;
+    for value in shuffled {
+        sum = sum + value;
+    }
+    stdout.println(shuffled.length.to_string() + " " + sum.to_string());
+
+    mut empty: List<Int32> = [];
+    empty.sort_with((left: Int32, right: Int32): Int32 => left - right);
+    stdout.println(empty.length.to_string());
+}
+main();

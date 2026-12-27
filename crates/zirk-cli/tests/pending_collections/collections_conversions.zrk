@@ -1,0 +1,70 @@
+// to_list, to_array, to_set and to_map across the families.
+import { stdout } from std.io;
+import { List, Set, Map, Deque, Queue, Stack } from std.collections;
+
+fn join(values: List<Int32>): String {
+    mut text: String = "";
+    for value in values {
+        text = text + value.to_string() + " ";
+    }
+    return text;
+}
+
+fn join_set(values: Set<Int32>): String {
+    mut text: String = "";
+    for value in values {
+        text = text + value.to_string() + " ";
+    }
+    return text;
+}
+
+fn join_map(values: Map<String, Int32>): String {
+    mut text: String = "";
+    for entry in values {
+        text = text + entry[0] + "=" + entry[1].to_string() + " ";
+    }
+    return text;
+}
+
+fn main(): Void {
+    mut list: List<Int32> = [3, 1, 3];
+    stdout.println(join_set(list.to_set()));
+    mut copy: List<Int32> = list.to_list();
+    inmut array: Array<Int32> = list.to_array();
+    list.add(9);
+    stdout.println(join(copy));
+    stdout.println(array.length.to_string());
+    stdout.println(join(array.to_list()));
+    stdout.println(join_set(array.to_set()));
+    stdout.println(join((2..6).to_list()));
+    stdout.println((2..6).to_array().length.to_string());
+    stdout.println(join_set((0..3).to_set()));
+
+    mut set: Set<Int32> = [8, 7].to_set();
+    stdout.println(join(set.to_list()));
+    stdout.println(set.to_array().length.to_string());
+
+    mut deque: Deque<Int32> = Deque();
+    deque.push_back(1);
+    deque.push_front(2);
+    stdout.println(join(deque.to_list()));
+    stdout.println(join_set(deque.to_set()));
+
+    mut queue: Queue<Int32> = Queue();
+    queue.enqueue(4);
+    queue.enqueue(5);
+    stdout.println(join(queue.to_list()));
+
+    mut stack: Stack<Int32> = Stack();
+    stack.push(6);
+    stack.push(7);
+    stdout.println(join(stack.to_list()));
+
+    mut pairs: List<Tuple<String, Int32>> = [("a", 1), ("b", 2), ("a", 3)];
+    mut map: Map<String, Int32> = pairs.to_map();
+    pairs.add(("c", 4));
+    stdout.println(join_map(map));
+    stdout.println(join_map(pairs.iterator().to_map()));
+    stdout.println(join(list.iterator().map((n: Int32): Int32 => n * 2).to_list()));
+}
+main();

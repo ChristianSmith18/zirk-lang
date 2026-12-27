@@ -1,0 +1,31 @@
+flat array: 1 10 2 20
+flat list: 1 1 2 2 3 3
+flat range: 1 2 3
+take beyond: 1 2 3
+skip beyond:
+take: 1 2
+skip: 3
+take none:
+array take: 1
+array skip: 2
+range take: 0 1 2
+range skip: 3 6 9
+negative take
+negative skip
+negative range skip
+true
+any saw: 1 2
+false
+all saw: 1 2 3
+4
+find saw: 1 2 3 4
+2
+true
+false
+1,1
+2,2
+3,3
+0;1
+1;2
+receiver: 1 2 3
+array receiver: 1 2

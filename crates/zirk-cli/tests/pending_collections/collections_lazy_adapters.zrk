@@ -1,0 +1,105 @@
+// The lazy adapter catalog: deferred, single pass, Done for good.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn join(values: Iterator<Int32>): String {
+    mut text: String = "";
+    for value in values.to_list() {
+        text = text + value.to_string() + " ";
+    }
+    return text;
+}
+
+fn groups(values: Iterator<List<Int32>>): String {
+    mut text: String = "";
+    for group in values.to_list() {
+        text = text + "[";
+        for value in group {
+            text = text + value.to_string();
+        }
+        text = text + "]";
+    }
+    return text;
+}
+
+fn numbers(): List<Int32> {
+    mut list: List<Int32> = [1, 2, 3, 4, 5];
+    return list;
+}
+
+fn main(): Void {
+    mut list: List<Int32> = numbers();
+    mut ran: List<Int32> = [];
+    inmut pipeline: Iterator<Int32> = list.iterator().map((n: Int32): Int32 => {
+        ran.add(n);
+        return n * 10;
+    }).take(2);
+    stdout.println("ran " + ran.length.to_string());
+    inmut first: Iteration<Int32> = pipeline.next();
+    stdout.println("ran " + ran.length.to_string());
+
+    // Exhaustion is permanent.
+    inmut second: Iteration<Int32> = pipeline.next();
+    inmut third: Iteration<Int32> = pipeline.next();
+    inmut fourth: Iteration<Int32> = pipeline.next();
+    stdout.println(join(pipeline));
+    stdout.println("ran " + ran.length.to_string());
+
+    stdout.println(join(numbers().iterator().filter((n: Int32): Boolean => n % 2 == 1)));
+    for pair in numbers().iterator().enumerate().take(2).to_list() {
+        stdout.println(pair[0].to_string() + ":" + pair[1].to_string());
+    }
+    mut short: List<Int32> = [7, 8];
+    for pair in numbers().iterator().zip(short.iterator()).to_list() {
+        stdout.println(pair[0].to_string() + "," + pair[1].to_string());
+    }
+    stdout.println(join(short.iterator().chain(numbers().iterator())));
+    mut nested: List<List<Int32>> = [];
+    nested.add(numbers());
+    nested.add(short);
+    stdout.println(join(nested.iterator().flatten()));
+    stdout.println(join(short.iterator().flat_map((n: Int32): List<Int32> => {
+        mut twice: List<Int32> = [n, n];
+        return twice;
+    })));
+    stdout.println(join(numbers().iterator().skip(3)));
+    stdout.println(join(numbers().iterator().take_while((n: Int32): Boolean => n < 3)));
+    stdout.println(join(numbers().iterator().skip_while((n: Int32): Boolean => n < 3)));
+    stdout.println(groups(numbers().iterator().chunks(2)));
+    stdout.println(groups(numbers().iterator().windows(3)));
+    stdout.println(groups(short.iterator().windows(3)));
+
+    inmut exact = numbers().iterator().chunks_exact(2);
+    mut whole: Int32 = 0;
+    for group in exact {
+        whole = whole + 1;
+    }
+    stdout.println(whole.to_string());
+    for value in exact.remainder() {
+        stdout.println("left over " + value.to_string());
+    }
+
+    mut observed: List<Int32> = [];
+    inmut inspected: Iterator<Int32> = numbers().iterator().inspect((n: Int32): Void => {
+        observed.add(n);
+    });
+    stdout.println("observed " + observed.length.to_string());
+    stdout.println(join(inspected));
+    stdout.println("observed " + observed.length.to_string());
+
+    // A source that changes under a live pipeline is reported.
+    mut growing: List<Int32> = [1, 2];
+    inmut live: Iterator<Int32> = growing.iterator().map((n: Int32): Int32 => n);
+    growing.add(3);
+    try {
+        stdout.println(join(live));
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("invalidated");
+    }
+    try {
+        stdout.println(groups(numbers().iterator().chunks(0)));
+    } catch InvalidArgumentError(error) {
+        stdout.println("empty chunk size");
+    }
+}
+main();
