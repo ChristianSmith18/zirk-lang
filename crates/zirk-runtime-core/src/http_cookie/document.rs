@@ -564,6 +564,37 @@ mod tests {
                 CookieError::InvalidPrefix,
             ),
             (
+                document(1, &[good.replace("\"name\":\"b\"", "\"name\":\"b c\"")]),
+                CookieError::InvalidSyntax,
+            ),
+            (
+                document(1, &[entry("a.test", true, "x y", false)]),
+                CookieError::InvalidSyntax,
+            ),
+            (
+                document(1, &[entry("a.test", true, &"v".repeat(4096), false)]),
+                CookieError::TooLarge,
+            ),
+            (
+                document(1, &[good.replace("\"path\":\"/\"", "\"path\":\"x\"")]),
+                CookieError::InvalidSyntax,
+            ),
+            (
+                document(1, &[good.replace("\"path\":\"/\"", "\"path\":\"/a;b\"")]),
+                CookieError::InvalidSyntax,
+            ),
+            (
+                document(1, &[good.replace(
+                    "\"path\":\"/\"",
+                    &format!("\"path\":\"/{}\"", "p".repeat(1024)),
+                )]),
+                CookieError::InvalidSyntax,
+            ),
+            (
+                document(1, &[entry(".a.test", false, "1", false)]),
+                CookieError::InvalidDomain,
+            ),
+            (
                 document(1, &[good.replace("\"path\"", "\"extra\":1,\"path\"")]),
                 CookieError::InvalidDocument,
             ),
