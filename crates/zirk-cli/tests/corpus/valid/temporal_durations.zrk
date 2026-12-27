@@ -29,7 +29,18 @@ fn localized(value: Duration, locale: String): Void {
 }
 
 fn main(): Void {
-    stdout.println(Duration(weeks: 1, days: 2, hours: 3, minutes: 4, seconds: 5, milliseconds: 6, microseconds: 7, nanoseconds: 8).to_iso_string());
+    stdout.println(
+        Duration(
+        weeks: 1,
+        days: 2,
+        hours: 3,
+        minutes: 4,
+        seconds: 5,
+        milliseconds: 6,
+        microseconds: 7,
+        nanoseconds: 8,
+    ).to_iso_string(),
+    );
     stdout.println(Duration(minutes: -30, hours: 1));
     stdout.println(Duration());
     try {

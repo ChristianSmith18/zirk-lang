@@ -2062,6 +2062,17 @@ impl<'module> Interpreter<'module> {
 
             if let Some(instruction) = instruction {
                 self.frames[frame_index].instruction += 1;
+                // The preflight sees only the calls reachable from `main`
+                // directly; a `Clock` value reads the host through methods.
+                if let InstKind::Call { callee, .. } = &instruction.kind
+                    && is_host_clock_extern(callee)
+                {
+                    return ExecutionResult::CapabilityFailure(CapabilityFailure {
+                        code: "ZB002".into(),
+                        message: "reading the host clock is unavailable in the browser; use a ManualClock".into(),
+                        span: Some(instruction.span),
+                    });
+                }
                 #[cfg(feature = "http")]
                 match self.browser_http_convenience_request(frame_index, &instruction.kind) {
                     Ok(Some((request, enum_id, response_class_id))) => {

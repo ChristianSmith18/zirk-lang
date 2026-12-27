@@ -16,7 +16,7 @@ fn wrap<T>(value: T): Pair<T> {
 }
 
 class Factory {
-    construct() {}
+    construct() { }
     make<T>(value: T): Pair<T> {
         return Pair<T>(value, 2);
     }

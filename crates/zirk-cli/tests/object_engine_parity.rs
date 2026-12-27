@@ -2195,3 +2195,31 @@ fn nested_aggregate_union_collections_match_native_and_interpreter() {
         "nested union payload\ntrue\n",
     );
 }
+
+#[test]
+fn temporal_library_programs_match_native_and_interpreter() {
+    for (name, program, expected) in [
+        (
+            "temporal_period_arithmetic",
+            include_str!("corpus/valid/temporal_period_arithmetic.zrk"),
+            include_str!("corpus/valid/temporal_period_arithmetic.out"),
+        ),
+        (
+            "temporal_durations",
+            include_str!("corpus/valid/temporal_durations.zrk"),
+            include_str!("corpus/valid/temporal_durations.out"),
+        ),
+        (
+            "temporal_clocks",
+            include_str!("corpus/valid/temporal_clocks.zrk"),
+            include_str!("corpus/valid/temporal_clocks.out"),
+        ),
+        (
+            "generic_class_built_in_generic_code",
+            include_str!("corpus/valid/generic_class_built_in_generic_code.zrk"),
+            include_str!("corpus/valid/generic_class_built_in_generic_code.out"),
+        ),
+    ] {
+        assert_parity(name, program, &expected.replace("\r\n", "\n"));
+    }
+}

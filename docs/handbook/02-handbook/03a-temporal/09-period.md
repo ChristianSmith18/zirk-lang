@@ -21,8 +21,8 @@ main();
 ```
 
 The currently delivered immutable value surface supports construction,
-component access, strict ISO parsing, and canonical ISO formatting. Applying a
-period directly to `Date` or `DateTime`, scaling/composing periods, and
+component access, strict ISO parsing, canonical ISO formatting, and addition to
+and subtraction from `Date` and `DateTime`. Scaling and composing periods and
 converting one to an exact duration are not yet available. Calendar shifts can
 be applied through `TimeShift.calendar(...)` to a `ZonedDateTime`.
 

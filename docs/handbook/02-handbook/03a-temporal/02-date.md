@@ -91,7 +91,8 @@ A proleptic Gregorian calendar date with no time, offset, or zone.
 | `d.is_between(start, end)` | `Boolean` | Inclusive range test | implemented |
 | `d.is_weekday()` / `d.is_weekend()` | `Boolean` | Weekday classification | implemented |
 | `d.month_name(locale?)` | `String` | Standalone localized month name | not implemented; use `format_locale(locale, style)` for localized date output |
-| `d.add(period)` / `d - period` | `Date` | Calendar arithmetic | not implemented |
+| `d + period` / `d - period` | `Date` | Calendar arithmetic with month-end clamping | implemented |
+| `d.add(period)` | `Date` | Named form of `d + period` | not implemented |
 | `d.add_strict(period)` | `Result<Date, TemporalError>` | Rejects a clamped/absent target day | not implemented |
 | `d - other` | `Int64` | Exact day difference | implemented |
 | `d + int` / `d - int` | `Date` | Day-step arithmetic | implemented |

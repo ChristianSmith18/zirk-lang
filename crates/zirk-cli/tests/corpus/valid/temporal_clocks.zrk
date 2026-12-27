@@ -16,10 +16,8 @@ class Fixed extends Clock {
         super();
         this.at = at;
     }
-    #override
-    now(): Instant { return this.at; }
-    #override
-    utc_offset(at: Instant): Duration { return -(2h); }
+    #override now(): Instant { return this.at; }
+    #override utc_offset(at: Instant): Duration { return -(2h); }
 }
 
 fn main(): Void {

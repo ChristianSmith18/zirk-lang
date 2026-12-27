@@ -17515,3 +17515,33 @@ fn main(): Void {
     );
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
 }
+
+#[test]
+fn temporal_library_corpus_programs_run_natively() {
+    for name in [
+        "temporal_period_arithmetic",
+        "temporal_durations",
+        "temporal_clocks",
+        "temporal_monotonic_clock",
+        "generic_class_built_in_generic_code",
+        "duration_negation_as_argument",
+    ] {
+        let source = corpus("valid").join(format!("{name}.zrk"));
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            name,
+            &format!("{name}.zrk"),
+            &[],
+            &[("ZIRK_GC_THRESHOLD", "1")],
+        );
+        assert_eq!(
+            output.status, 0,
+            "{name}\nstdout:\n{}\nstderr:\n{}",
+            output.stdout, output.stderr
+        );
+        let expected = std::fs::read_to_string(corpus("valid").join(format!("{name}.out")))
+            .expect("the program has an expected output");
+        assert_eq!(normalize(&output.stdout), normalize(&expected), "{name}");
+    }
+}

@@ -4,9 +4,9 @@ import { Clock, Measurement, MonotonicInstant } from std.time;
 fn main(): Void {
     mut previous = Clock.monotonic.now();
     mut ordered = true;
-    for i in 0..1000 {
+    for i in 0 .. 1000 {
         inmut current = Clock.monotonic.now();
-        ordered = ordered && current >= previous && (current - previous) >= 0s;
+        ordered = ordered && current >= previous &&(current - previous) >= 0s;
         previous = current;
     }
     stdout.println(ordered);

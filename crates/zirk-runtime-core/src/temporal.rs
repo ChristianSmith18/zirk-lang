@@ -570,3 +570,31 @@ mod checked_wide_arithmetic_tests {
         assert!((1..=53).contains(&date_week_of_year(first_year_day)));
     }
 }
+
+#[cfg(test)]
+mod period_tests {
+    use super::*;
+
+    fn day(year: i32, month: u8, day: u8) -> i64 {
+        days_from_civil(year, month.into(), day.into())
+    }
+
+    #[test]
+    fn months_clamp_and_apply_before_days() {
+        let add = |from, period, negate| add_period_days(from, period, negate);
+        assert_eq!(
+            add(day(2028, 1, 31), [0, 1, 0, 0], false),
+            Some(day(2028, 2, 29))
+        );
+        assert_eq!(
+            add(day(2028, 2, 29), [1, 0, 0, 0], true),
+            Some(day(2027, 2, 28))
+        );
+        assert_eq!(
+            add(day(2028, 1, 31), [0, 1, 0, 1], false),
+            Some(day(2028, 3, 1))
+        );
+        assert_eq!(add(day(2026, 1, 1), [i32::MAX, 0, 0, 0], false), None);
+        assert_eq!(add(day(2026, 1, 1), [i32::MIN, 0, 0, 0], true), None);
+    }
+}

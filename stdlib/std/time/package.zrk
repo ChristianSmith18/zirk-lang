@@ -21,7 +21,7 @@ share class Clock {
     // The host's monotonic clock, for measuring elapsed time.
     static inmut monotonic: MonotonicClock = MonotonicClock();
 
-    construct() {}
+    construct() { }
 
     now(): Instant {
         return Instant.now();
@@ -45,13 +45,11 @@ share class ManualClock extends Clock {
         this.zone = zone;
     }
 
-    #override
-    now(): Instant {
+    #override now(): Instant {
         return this.current;
     }
 
-    #override
-    utc_offset(at: Instant): Duration {
+    #override utc_offset(at: Instant): Duration {
         match this.zone {
             null => { return 0s; }
             zone => { return 1s * zone.offset_seconds_at(at); }
@@ -120,7 +118,7 @@ share class Measurement<T> {
 }
 
 share class MonotonicClock {
-    construct() {}
+    construct() { }
 
     now(): MonotonicInstant {
         return MonotonicInstant();

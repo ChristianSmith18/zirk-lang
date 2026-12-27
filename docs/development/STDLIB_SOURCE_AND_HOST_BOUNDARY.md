@@ -236,3 +236,13 @@ The API is inspectable as bundled Zirk source, but the implementation is not yet
 Browser execution supports buffered outbound HTTP through the additive asynchronous `BrowserApi.runWithFetch` operation. The host injects a Fetch function, normalized origin allowlist, request/response byte ceilings, and optional abort signal for that invocation; the interpreter suspends at a request and resumes the same execution after Fetch completes. Existing synchronous `check`, `format`, and `run` stay default-deny. Browser tests exercise the WASM-to-Node Fetch adapter, while browser-enforced CORS against live origins remains a separate runtime evidence requirement. TCP, UDP, TLS streams, local IPC, interface inspection, HTTP/3 host control, listeners, streaming bodies, and WebSocket remain unavailable to browser execution.
 
 To make the embedded standard library directly inspectable after installation, a future installer can optionally materialize the exact versioned `.zrk` source tree beside the compiler and report its source revision. The compiler should continue resolving imports from its verified bundle so users do not have to install or configure a separate library directory.
+
+## `std.time`
+
+`stdlib/std/time/package.zrk` holds `Clock`, `ManualClock`, `MonotonicClock`,
+`MonotonicInstant`, and `Measurement` as ordinary source. The only host binding
+it adds is `zirk_rt_monotonic_nanos`, which backs the private `now_native`
+placeholders; `Clock` otherwise uses the existing current-time operations. The
+browser interpreter denies every host clock read, direct or through a `Clock`
+value. Civil arithmetic, `Duration` parsing, and localization live in
+`zirk-runtime-core` and are shared by both engines.

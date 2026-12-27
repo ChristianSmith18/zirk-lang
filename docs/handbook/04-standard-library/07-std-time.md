@@ -38,18 +38,56 @@ inmut current = DateTime.now_local();
 ```
 
 `Time` is only a time-of-day value, so it does not silently guess a zone.
+Each of these constructors, and `Time.now_utc` and `DateTime.now_utc`, also
+accepts a `Clock` argument.
 `Instant.now()` is available in native execution. Browser interpretation
 denies host-clock access. `Date.today()`, `Time.now_local()`, and
 `DateTime.now_local()` use the native host clock and local zone.
 
-`Clock.monotonic` produces monotonic instants for elapsed measurement, timeout
-and benchmarks; wall-clock corrections cannot make it run backward.
+## Clocks
+
+A `Clock` is a source of wall-clock time: `now()` returns an `Instant`, and
+`utc_offset(at)` returns how far its local civil time is ahead of UTC.
+`Clock.system` reads the host. `ManualClock(start, zone)` starts at an instant
+and changes only through `set` and `advance`; its local zone is UTC unless one
+is given, so it never reads the host, and it works in the browser. A program can
+also extend `Clock`.
 
 ```zirk
-inmut measurement: Measurement<Report> = Clock.monotonic.measure(fn() {
-    build_report()
-});
-println(measurement.elapsed);
+import { stdout } from std.io;
+import { ManualClock } from std.time;
+
+fn main(): Void {
+    match Instant.parse("2026-12-31T23:30:00Z") {
+        Ok(start) => {
+            inmut clock = ManualClock(start);
+            clock.advance(1h);
+            stdout.println(Instant.now(clock)); // 2027-01-01T00:30:00+00:00
+            stdout.println(Date.today(clock)); // 2027-01-01
+        }
+        Error(_) => { stdout.println("invalid instant"); }
+    };
+}
+main();
+```
+
+`Clock.monotonic` produces `MonotonicInstant` readings for elapsed measurement,
+timeouts and benchmarks; wall-clock corrections cannot make it run backward.
+Readings can be compared and subtracted from each other, giving a `Duration`,
+and cannot be mixed with `Instant`. `measure` runs a callback and returns a
+`Measurement<T>` with its `value` and `elapsed` time; an exception from the
+callback reaches the caller.
+
+```zirk
+import { stdout } from std.io;
+import { Clock, Measurement } from std.time;
+
+fn main(): Void {
+    inmut measured: Measurement<Int32> = Clock.monotonic.measure((): Int32 => 41 + 1);
+    stdout.println(measured.value);
+    stdout.println(measured.elapsed >= 0s);
+}
+main();
 ```
 
 ## Instants, zones and parsing
@@ -108,8 +146,9 @@ non-negative duration. Overflow, ambiguous local time and nonexistent DST time
 are typed failures resolved through explicit policies.
 
 `std.time` exports the canonical aliases `Instant`, `Duration`, `Period`,
-`TimeShift`, `TimeZone`, and `ZonedDateTime`. Existing unqualified built-in
-spellings remain supported.
+`TimeShift`, `TimeZone`, and `ZonedDateTime`, and the classes `Clock`,
+`ManualClock`, `MonotonicClock`, `MonotonicInstant`, and `Measurement`.
+Existing unqualified built-in spellings remain supported.
 
 ## Timers
 

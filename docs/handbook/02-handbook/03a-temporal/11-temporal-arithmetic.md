@@ -25,8 +25,21 @@ exact `Duration` with explicit DST policies.
 
 ## Calendar movement
 
-`Period` is currently a calendar-component value. Direct arithmetic such as
-`date + Period.months(1)` is not available. For zoned calendar movement, use:
+`Date ± Period` and `DateTime ± Period` apply years and months first, clamping
+the day to the last one of the target month, and then weeks and days:
+
+```zirk
+import { stdout } from std.io;
+import { Date, Period } from std.time;
+
+fn main(): Void {
+    stdout.println(Date(2028, 1, 31) + Period.months(1)); // 2028-02-29
+    stdout.println(Date(2028, 2, 29) - Period.years(1)); // 2027-02-28
+}
+main();
+```
+
+For zoned calendar movement, use:
 
 ```zirk
 import { stdout } from std.io;
@@ -59,8 +72,7 @@ use their local same-context components and should not be mistaken for a zoned
 elapsed measurement.
 
 Arithmetic returns new immutable values. Overflow and unresolved DST outcomes
-are controlled errors. Direct `Period` arithmetic and `add_strict()` remain
-unavailable.
+are controlled errors. `add_strict()` remains unavailable.
 
 ---
 

@@ -2857,3 +2857,18 @@ fn a_program_with_zrk_extension_still_works() {
         "`zirk check hello.zrk` must not produce diagnostics, got: {stderr}"
     );
 }
+
+#[test]
+fn clock_readings_and_duration_components_reject_mixed_values() {
+    let path = corpus("invalid").join("clock_values_mixed.zrk");
+    let (success, _, stderr) = zirk_check(&path, "clock_values_mixed");
+    assert!(!success, "mixing clock values must be rejected");
+    for expected in [
+        "`-` is not available on Instant and MonotonicInstant",
+        "incompatible types",
+        "`<` on `MonotonicInstant` does not accept Instant",
+        "`Duration` takes named components",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+}

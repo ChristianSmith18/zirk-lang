@@ -561,3 +561,78 @@ mod tests {
         assert_eq!(format(i64::MIN), "-9223372036.854775808s");
     }
 }
+
+#[cfg(test)]
+mod library_tests {
+    use super::*;
+
+    const HOUR: i64 = 3_600_000_000_000;
+    const MINUTE: i64 = 60_000_000_000;
+    const SECOND: i64 = 1_000_000_000;
+
+    #[test]
+    fn components_sum_and_overflow() {
+        assert_eq!(
+            from_components([0, 0, 1, -30, 0, 0, 0, 0]),
+            Some(30 * MINUTE)
+        );
+        assert_eq!(from_components([i64::MAX, 0, 0, 0, 0, 0, 0, 0]), None);
+        assert_eq!(
+            from_components([0, 0, 0, 0, 0, 0, 0, i64::MIN]),
+            Some(i64::MIN)
+        );
+    }
+
+    #[test]
+    fn parses_compact_and_iso_forms_and_rejects_calendar_units() {
+        assert_eq!(parse("1h30m"), Ok(HOUR + 30 * MINUTE));
+        assert_eq!(parse("-1h 30m"), Ok(-(HOUR + 30 * MINUTE)));
+        assert_eq!(parse("+1.5s"), Ok(SECOND + SECOND / 2));
+        assert_eq!(parse("PT1,5M"), Ok(90 * SECOND));
+        assert_eq!(parse("-PT0.5S"), Ok(-SECOND / 2));
+        for text in [
+            "P1M", "P1Y", "1mo", "1y", "30m1h", "1h1h", "PT", "P", "", "-",
+        ] {
+            assert_eq!(parse(text), Err(ParseDurationError::Syntax), "{text}");
+        }
+        assert_eq!(parse("9999999999999w"), Err(ParseDurationError::Range));
+    }
+
+    #[test]
+    fn rendered_forms_round_trip_at_the_limits() {
+        for value in [0, 1, -1, 90 * SECOND, i64::MAX, i64::MIN] {
+            assert_eq!(parse(&format(value)), Ok(value), "{}", format(value));
+        }
+    }
+
+    #[test]
+    fn localized_text_follows_each_locales_plural_rules() {
+        let value = HOUR + 2 * MINUTE;
+        for (locale, expected) in [
+            ("en", "1 hour, 2 minutes"),
+            ("es", "1 hora y 2 minutos"),
+            ("fr", "1\u{a0}heure et 2 minutes"),
+            ("ru", "1 час 2 минуты"),
+            ("ar", "ساعة ودقيقتان"),
+        ] {
+            assert_eq!(
+                humanize_locale(value, locale, 0).as_deref(),
+                Ok(expected),
+                "{locale}"
+            );
+        }
+        assert_eq!(
+            humanize_locale(5 * HOUR + 5 * MINUTE, "ru", 0).as_deref(),
+            Ok("5 часов 5 минут")
+        );
+        assert_eq!(
+            humanize_locale(value, "es", 1).as_deref(),
+            Ok("1 hora"),
+            "max_units limits the parts"
+        );
+        for locale in ["qqq", "not a tag", ""] {
+            assert!(humanize_locale(value, locale, 0).is_err(), "{locale}");
+        }
+        assert_eq!(humanize(value, 0), "1h 2m");
+    }
+}
