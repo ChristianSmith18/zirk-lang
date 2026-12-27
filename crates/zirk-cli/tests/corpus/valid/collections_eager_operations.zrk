@@ -89,6 +89,12 @@ fn main(): Void {
     for pair in (0..5).zip(array) {
         stdout.println(pair[0].to_string() + ";" + pair[1].to_string());
     }
+    for pair in array.zip(five) {
+        stdout.println(pair[0].to_string() + "|" + pair[1].to_string());
+    }
+    stdout.println((0..3).any((n: Int32): Boolean => n == 2).to_string());
+    stdout.println((0..3).all((n: Int32): Boolean => n < 2).to_string());
+    stdout.println(((0..10:3).position((n: Int32): Boolean => n == 6) ?? 99).to_string());
     show("receiver", list);
     show_array("array receiver", array);
 }

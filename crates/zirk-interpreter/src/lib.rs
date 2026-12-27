@@ -3860,7 +3860,12 @@ impl<'module> Interpreter<'module> {
                             "ArrayNew references missing element type {element_id}"
                         ))
                     })?;
-                let default = self.default_value(element)?;
+                // A tuple or other aggregate has no default: every slot is
+                // written by the initializer that follows.
+                let default = match element {
+                    IrType::Value(_) => Value::Undefined,
+                    _ => self.default_value(element)?,
+                };
                 let bytes = std::mem::size_of::<HeapEntry>()
                     .checked_add(capacity.saturating_mul(std::mem::size_of::<Value>()))
                     .ok_or(ExecutionFault::Limit(LimitFailure::Heap))?;

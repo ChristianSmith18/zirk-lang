@@ -27,5 +27,10 @@ false
 3,3
 0;1
 1;2
+1|1
+2|2
+true
+false
+2
 receiver: 1 2 3
 array receiver: 1 2

@@ -2232,3 +2232,12 @@ fn collections_inherited_iterator_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_inherited_iterator.out"),
     );
 }
+
+#[test]
+fn collections_eager_operations_match_native_and_interpreter() {
+    assert_parity(
+        "collections_eager_operations",
+        include_str!("corpus/valid/collections_eager_operations.zrk"),
+        include_str!("corpus/valid/collections_eager_operations.out"),
+    );
+}
