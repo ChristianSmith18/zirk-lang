@@ -220,6 +220,8 @@ pub fn limited(
         .args(&config.prefix)
         .arg(program)
         .args(args)
+        // A linker that is killed cannot remove its own temporary files.
+        .env("TMPDIR", scratch)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::inherit());

@@ -217,6 +217,21 @@ fn eventually(what: &str, mut ready: impl FnMut() -> bool) {
     }
 }
 
+/// Every file and directory below `root`.
+fn files_below(root: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        for entry in std::fs::read_dir(directory).into_iter().flatten().flatten() {
+            if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+                pending.push(entry.path());
+            }
+            found.push(entry.path());
+        }
+    }
+    found
+}
+
 fn interrupted_run(signal: libc::c_int) {
     // Every temporary file and compiled program of this run is below `root`.
     let root = std::env::temp_dir().join(format!(
@@ -243,9 +258,18 @@ fn interrupted_run(signal: libc::c_int) {
     let status = child.wait().expect("wait for the tool");
     assert!(!status.success());
     eventually("end of every process", || running(&marker).is_empty());
-    eventually("removal of temporary files", || {
-        std::fs::read_dir(&root).is_ok_and(|mut entries| entries.next().is_none())
-    });
+    let started = Instant::now();
+    loop {
+        let left = files_below(&root);
+        if left.is_empty() {
+            break;
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(60),
+            "left behind: {left:?}"
+        );
+        std::thread::sleep(Duration::from_millis(20));
+    }
     std::fs::remove_dir(&root).expect("remove the temporary root");
 }
 
