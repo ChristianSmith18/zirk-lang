@@ -1,0 +1,12 @@
+import { println } from std.io::stdout;
+import { read_line } from std.io::stdin;
+import { Map } from std.collections;
+
+inmut counts: Map<String, Int32> = Map();
+inmut line = read_line() ?? "";
+for word in line.split(" ") {
+    counts.set(word, (counts.get(word) ?? 0) + 1);
+}
+for word in counts.keys() {
+    println("{word}: {counts.get(word) ?? 0}");
+}

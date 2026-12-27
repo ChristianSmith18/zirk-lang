@@ -88,6 +88,26 @@ CI covers `linux-x86_64`, `linux-aarch64`, `macos-aarch64`, and `windows-x86_64`
 
 Working on your machine is not evidence that it works on Linux or Windows: that's what CI is for.
 
+### Differential testing
+
+`crates/zirk-fuzz` is an unpublished developer tool. It generates Zirk programs from a seed, runs each in the interpreter, the default build, and the release build, and reports any disagreement, refusal, or crash, reduced to a smaller program. macOS and Linux only.
+
+```sh
+cargo build -p zirk-fuzz -p zirk-runtime          # the runtime is linked into the builds
+./target/debug/zirk-fuzz generate --seed 7         # print one program
+./target/debug/zirk-fuzz accept --count 100        # ask the checker only
+./target/debug/zirk-fuzz run program.zrk           # compare one program
+./target/debug/zirk-fuzz campaign --count 20 --out build/fuzz
+./target/debug/zirk-fuzz reduce --seed 7 small.zrk
+./target/debug/zirk-fuzz faults --count 5          # planted faults
+```
+
+Every child process runs under its own time, memory, and output limits (`--run-seconds`, `--run-mb`, `--output-kb`, `--compile-seconds`, `--compile-mb`), one program at a time unless `--jobs` says otherwise. Memory is sampled every few milliseconds over the whole process tree, so it is not a hard kernel limit; a run whose memory cannot be read is stopped and ends the campaign. `--prefix "command args"` wraps every child in another runner; the value is split at spaces.
+
+Constructs with an already reported compiler defect are left out. The list is `crates/zirk-fuzz/src/defects.rs`: delete a line once its defect is fixed, or pass `--allow <name>` to generate it now. A change that alters the program a seed gives must raise `GENERATOR_VERSION`.
+
+`cargo test -p zirk-fuzz` runs a small fixed set and needs the runtime built first. Campaigns are run by hand.
+
 ## What comes with every feature
 
 `ZIRK_SPEC_FINAL.md` section 8 requires every feature to ship with grammar, typing rules, observable semantics, diagnostics, valid and invalid examples, and conformance tests.

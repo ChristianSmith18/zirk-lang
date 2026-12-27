@@ -1,0 +1,15 @@
+import { println } from std.io::stdout;
+
+fn capital(country: String): String? {
+    if country == "Chile" {
+        return "Santiago";
+    }
+    if country == "Peru" {
+        return "Lima";
+    }
+    return null;
+}
+
+println(capital("Chile") ?? "unknown");
+println(capital("Peru") ?? "unknown");
+println(capital("Narnia") ?? "unknown");

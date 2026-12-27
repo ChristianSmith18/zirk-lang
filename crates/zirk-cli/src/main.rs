@@ -39,6 +39,8 @@ fn dispatch(args: &[String]) -> i32 {
         Some("openapi") => openapi(&args[1..]),
         #[cfg(feature = "backend")]
         Some("generate") => generate(&args[1..]),
+        Some("info") => zirk_cli::query::info(&args[1..]),
+        Some("api") => zirk_cli::query::api(&args[1..]),
         Some("format") => format(&args[1..]),
         Some("migrate") => migrate(&args[1..]),
         Some("init") => init(&args[1..]),
@@ -1601,6 +1603,8 @@ fn help() {
     println!();
     println!("Subcommands:");
     println!("  check <file>       validate the frontend only");
+    println!("  info FILE:LINE:COLUMN [--references]  describe the symbol at a source position");
+    println!("  api <target> [name]  list the public API of a file, project, or std package");
     println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
     println!("  doc [project]      write the API page to build/doc (--all, --out)");
     println!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");

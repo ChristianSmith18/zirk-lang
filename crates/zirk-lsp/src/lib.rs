@@ -5410,17 +5410,52 @@ mod tests {
         let frontend = analysis.frontend.unwrap();
         let semantics = &frontend.checked.semantic_index;
         let declaration = source.find("Value(number)").unwrap() as u32 + "Value(".len() as u32;
-        let pattern = semantics
-            .reference_at_position(FileId::ENTRY, declaration)
-            .expect("pattern binding is explicitly recorded");
-        assert_eq!(pattern.role, zirk_sema::ReferenceRole::PatternBinding);
-        let symbol = semantics.symbol(pattern.target).unwrap();
+        let pattern = semantics.reference_at_position(FileId::ENTRY, declaration);
+        assert!(pattern.is_none(), "a binding is not a use of itself");
+        let symbol = semantics
+            .symbol_at_position(FileId::ENTRY, declaration)
+            .expect("the pattern declares a symbol");
         assert_eq!(symbol.name, "number");
         let use_offset = source.find("=> number").unwrap() as u32 + "=> ".len() as u32;
         let use_reference = semantics
             .reference_at_position(FileId::ENTRY, use_offset)
             .expect("pattern use resolves back to its binding");
         assert_eq!(use_reference.target, symbol.id);
+    }
+
+    #[test]
+    fn file_level_declarations_resolve_without_generated_symbols() {
+        let source = "class Point { construct(x: Int32) {} }\n\nmut total = 1;\ntotal = 2;\ninmut p = Point(total);\n";
+        let path = scratch("semantic-file-level").join("top.zrk");
+        let analysis = analyze(&path, source);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let frontend = analysis.frontend.unwrap();
+        let semantics = &frontend.checked.semantic_index;
+        assert!(
+            semantics
+                .symbols()
+                .iter()
+                .all(|symbol| !symbol.name.starts_with('$'))
+        );
+        let snapshot = zirk_ide::IdeSnapshot::new(0, &frontend.sources, semantics);
+        let at = |line, character| zirk_ide::Position { line, character };
+        assert!(snapshot.symbol_at(FileId::ENTRY, at(1, 0)).is_none());
+        for (position, name, uses) in [
+            (at(2, 4), "total", 2),
+            (at(4, 6), "p", 0),
+            (at(0, 6), "Point", 1),
+        ] {
+            let symbol = snapshot.symbol_at(FileId::ENTRY, position).unwrap();
+            assert_eq!(symbol.name, name);
+            let definition = snapshot.definition(FileId::ENTRY, position).unwrap();
+            assert_eq!(definition.span, symbol.selection_span);
+            let references = snapshot.references(FileId::ENTRY, position, false);
+            assert_eq!(references.len(), uses, "{name}");
+        }
     }
 
     #[test]

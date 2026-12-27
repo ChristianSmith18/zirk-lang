@@ -58,7 +58,6 @@ pub enum ReferenceRole {
     MemberRead,
     MemberCall,
     Import,
-    PatternBinding,
     TypeUse,
 }
 
@@ -117,7 +116,12 @@ pub(crate) struct UnresolvedSemanticReference {
 #[derive(Debug, Clone, Default)]
 pub struct SemanticIndex {
     snapshot_id: u64,
+    /// Declarations first, then the explicit constructors, which only serve
+    /// as reference targets (see [`Self::symbols`]).
     symbols: Vec<SemanticSymbol>,
+    listed: usize,
+    /// Each explicit constructor and the class it builds.
+    constructors: HashMap<SymbolId, SymbolId>,
     expression_types: Vec<(Span, String)>,
     references: Vec<SemanticReference>,
     symbol_at_span: HashMap<Span, SymbolId>,
@@ -128,6 +132,7 @@ impl SemanticIndex {
     pub(crate) fn from_facts(
         mut declarations: Vec<SemanticSymbolData>,
         unresolved_references: Vec<UnresolvedSemanticReference>,
+        constructor_declarations: Vec<(SemanticSymbolData, Span)>,
         mut expression_types: Vec<(Span, String)>,
     ) -> Self {
         declarations.sort_by_key(|declaration| {
@@ -143,9 +148,14 @@ impl SemanticIndex {
             left.selection_span == right.selection_span && left.kind == right.kind
         });
 
+        let listed = declarations.len();
+        let (constructor_declarations, class_spans): (Vec<_>, Vec<_>) =
+            constructor_declarations.into_iter().unzip();
+
         let mut symbol_at_span = HashMap::new();
         let symbols: Vec<_> = declarations
             .into_iter()
+            .chain(constructor_declarations)
             .enumerate()
             .map(|(index, declaration)| {
                 let id = SymbolId(index as u32);
@@ -163,6 +173,12 @@ impl SemanticIndex {
                     is_standard_library: declaration.is_standard_library,
                 }
             })
+            .collect();
+
+        let constructors = class_spans
+            .into_iter()
+            .zip(&symbols[listed..])
+            .filter_map(|(class, constructor)| Some((constructor.id, *symbol_at_span.get(&class)?)))
             .collect();
 
         let mut references = Vec::new();
@@ -187,6 +203,8 @@ impl SemanticIndex {
         Self {
             snapshot_id: NEXT_SNAPSHOT_ID.fetch_add(1, Ordering::Relaxed),
             symbols,
+            listed,
+            constructors,
             expression_types,
             references,
             symbol_at_span,
@@ -200,8 +218,15 @@ impl SemanticIndex {
         self.snapshot_id
     }
 
+    /// Every declaration. Constructors are not among them: they are reached
+    /// only through [`Self::symbol`], from a reference that calls one.
     pub fn symbols(&self) -> &[SemanticSymbol] {
-        &self.symbols
+        &self.symbols[..self.listed]
+    }
+
+    /// The class an explicit constructor builds, `None` for any other symbol.
+    pub fn constructed_class(&self, id: SymbolId) -> Option<SymbolId> {
+        self.constructors.get(&id).copied()
     }
 
     /// Checked type at a source position, preferring the narrowest expression fact.
@@ -243,6 +268,8 @@ impl SemanticIndex {
     pub fn rename_references_to(&self, id: SymbolId) -> impl Iterator<Item = &SemanticReference> {
         self.references.iter().filter(move |reference| {
             reference.rename_target == Some(id)
+                || (reference.rename_target.is_none()
+                    && self.constructed_class(reference.target) == Some(id))
                 || (reference.target == id
                     && reference
                         .rename_target
@@ -255,7 +282,7 @@ impl SemanticIndex {
         file: zirk_diagnostics::FileId,
         offset: u32,
     ) -> Option<&SemanticSymbol> {
-        self.symbols
+        self.symbols()
             .iter()
             .filter(|symbol| {
                 symbol.selection_span.file == file

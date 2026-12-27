@@ -1,0 +1,7 @@
+{
+  "stdin": "the cat the dog cat the\n",
+  "stdout": "the: 3\ncat: 2\ndog: 1\n",
+  "sourceContains": [
+    "read_line"
+  ]
+}

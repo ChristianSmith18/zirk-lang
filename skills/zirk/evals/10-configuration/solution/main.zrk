@@ -1,0 +1,8 @@
+import { println } from std.io::stdout;
+import { Env } from std.environment;
+
+inmut port = Env.get("APP_PORT") ?? "8080";
+inmut workers = Env.get("APP_WORKERS") ?? "4";
+println("port {port}");
+println("workers {workers}");
+println("started");

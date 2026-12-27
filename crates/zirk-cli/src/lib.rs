@@ -23,6 +23,7 @@ mod manifest_parser;
 pub mod modules;
 pub mod packages;
 pub mod project;
+pub mod query;
 pub mod registry;
 mod registry_http;
 pub mod scaffold;
