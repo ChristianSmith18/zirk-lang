@@ -2370,3 +2370,12 @@ fn collections_generic_lists_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_generic_lists.out"),
     );
 }
+
+#[test]
+fn collections_map_set_members_match_native_and_interpreter() {
+    assert_parity(
+        "collections_map_set_members",
+        include_str!("corpus/valid/collections_map_set_members.zrk"),
+        include_str!("corpus/valid/collections_map_set_members.out"),
+    );
+}

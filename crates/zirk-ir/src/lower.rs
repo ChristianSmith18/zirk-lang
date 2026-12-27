@@ -32411,8 +32411,24 @@ impl<'a> FunctionLowering<'a> {
                 }
                 Some(self.emit(InstKind::Load(map_slot), IrType::Map(id), span))
             }
-            ("Set", Base::Set(id)) if call.args.is_empty() => {
-                Some(self.emit(InstKind::SetNew { set_id: id }, IrType::Set(id), span))
+            ("Set", Base::Set(id)) => {
+                let set = self.emit(InstKind::SetNew { set_id: id }, IrType::Set(id), span);
+                let set_slot = self.spill(set, IrType::Set(id), span);
+                let element_ty = self.module.set_types[id as usize];
+                for argument in &call.args {
+                    let at = argument.value.span();
+                    let value = self.lower_expr_as(&argument.value, element_ty);
+                    let value_slot = self.spill(value, element_ty, at);
+                    let receiver = self.emit(InstKind::Load(set_slot), IrType::Set(id), at);
+                    let value = self.emit(InstKind::Load(value_slot), element_ty, at);
+                    let status = self.emit(
+                        InstKind::SetAdd { receiver, value },
+                        IrType::Int(IntWidth::I32),
+                        at,
+                    );
+                    self.lower_collection_allocation_check(status, at);
+                }
+                Some(self.emit(InstKind::Load(set_slot), IrType::Set(id), span))
             }
             ("Channel", Base::Channel(id)) if call.args.len() <= 1 => {
                 let capacity = if let Some(argument) = call.args.first() {
@@ -36776,6 +36792,7 @@ impl<'a> FunctionLowering<'a> {
         match receiver_ty {
             IrType::NativeSlice(id) => self.module.native_slice_types[id as usize],
             IrType::NativeSliceMut(id) => self.module.native_slice_mut_types[id as usize],
+            IrType::Map(id) => self.module.map_types[id as usize].1,
             _ => unreachable!(
                 "the checker only accepts a NativeSlice/NativeSliceMut receiver for indexing"
             ),
@@ -37287,6 +37304,47 @@ impl<'a> FunctionLowering<'a> {
         self.current = cont;
     }
 
+    /// `map[key]`: the value, or a catchable `LookupError`.
+    fn lower_map_index_read(
+        &mut self,
+        map_slot: SlotId,
+        map_id: u32,
+        key: &ast::Expr,
+        span: Span,
+    ) -> Operand {
+        let map_ty = IrType::Map(map_id);
+        let (key_ty, value_ty) = self.module.map_types[map_id as usize];
+        let key = self.lower_expr_as(key, key_ty);
+        let key_slot = self.spill(key, key_ty, span);
+        let receiver = self.emit(InstKind::Load(map_slot), map_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        let present = self.emit(
+            InstKind::MapContainsKey { receiver, key },
+            IrType::Boolean,
+            span,
+        );
+        let found = self.new_block();
+        let missing = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: present,
+            then_block: found,
+            else_block: missing,
+        });
+        self.current = missing;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a map lookup registers LookupError");
+        self.throw_native_failure(native.lookup_error, "map key not found", span);
+        if !self.is_terminated(self.current) {
+            self.terminate(Terminator::Jump(found));
+        }
+        self.current = found;
+        let receiver = self.emit(InstKind::Load(map_slot), map_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        self.emit(InstKind::MapGet { receiver, key }, value_ty, span)
+    }
+
     /// `receiver[index]` read (design D5).
     ///
     /// `receiver` is spilled immediately after it is lowered, before
@@ -37297,6 +37355,9 @@ impl<'a> FunctionLowering<'a> {
         let receiver_ty = self.type_of_operand(receiver);
         let receiver_slot = self.spill(receiver, receiver_ty, span);
 
+        if let IrType::Map(id) = receiver_ty {
+            return self.lower_map_index_read(receiver_slot, id, &expr.index, span);
+        }
         if receiver_ty == IrType::String {
             return self.lower_string_index_read(receiver_slot, &expr.index, span);
         }

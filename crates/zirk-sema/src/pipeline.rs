@@ -207,7 +207,14 @@ impl Checker<'_> {
             (None, Some(family)) => {
                 let sequence = matches!(family, "array" | "list" | "range");
                 name == "iterator"
-                    || (CONVERSIONS.contains(&name) && family != "map")
+                    || (CONVERSIONS.contains(&name)
+                        && (family != "map" || matches!(name, "to_list" | "to_array")))
+                    || (family == "set" && matches!(name, "filter" | "map" | "clone"))
+                    || (family == "map"
+                        && matches!(
+                            name,
+                            "filter" | "map_values" | "get_or_insert_with" | "clone"
+                        ))
                     || (sequence && EAGER_METHODS.contains(&name))
                     || (matches!(family, "array" | "list") && matches!(name, "sort_with" | "fill"))
                     || (family == "list" && matches!(name, "remove_at" | "splice" | "clear"))

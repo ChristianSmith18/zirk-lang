@@ -50,7 +50,7 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
 | `Set()` | `Set<T>` | Empty set construction | implemented |
-| `Set(e0, e1, …)` | `Set<T>` | Construction from values | specified |
+| `Set(e0, e1, …)` | `Set<T>` | Construction from values | implemented |
 | `s.add(value)` | `Boolean` | `true` when newly inserted | implemented |
 | `s.remove(value)` | `Boolean` | `true` when present | implemented |
 | `s.contains(value)` | `Boolean` | Membership | implemented |
@@ -60,12 +60,12 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 | `s.difference(other)` | `Set<T>` | Set difference | implemented |
 | `s.symmetric_difference(other)` | `Set<T>` | Symmetric difference | implemented |
 | `s.is_subset_of(other)` / `is_superset_of(other)` / `is_disjoint(other)` | `Boolean` | Relation queries | implemented |
-| `s.filter(fn)` | `Set<T>` | Eager selection | specified |
-| `s.map(fn)` | `List<U>` | Eager transform (returns `List` because `U` may not be hashable) | specified |
+| `s.filter(fn)` | `Set<T>` | Eager selection | implemented |
+| `s.map(fn)` | `List<U>` | Eager transform (returns `List` because `U` may not be hashable) | implemented |
 | `s.to_list()` | `List<T>` | Materializes as a list | implemented |
 | `s.to_array()` | `Array<T>` | Materializes as an array | implemented |
 | `for value in s` | `T` per iteration | Insertion-order snapshot | implemented |
-| `s.clone()` | `Set<T>` | Independent set | specified |
+| `s.clone()` | `Set<T>` | Independent set | implemented |
 | `s.to_string()` | `String` | Rendering | implemented |
 
 Mutable class elements use identity, so changing their fields does not change

@@ -48,6 +48,11 @@ const PIPELINE_MEMBERS: &[&str] = &[
     "remove_at",
     "splice",
     "clear",
+    "filter",
+    "map",
+    "map_values",
+    "get_or_insert_with",
+    "clone",
 ];
 
 /// Whether `source` may use the collection pipeline. A coarse textual test: a

@@ -12759,3 +12759,27 @@ fn collections_structural_operations_check_their_arguments_and_receiver() {
         assert!(diagnostics.contains(code.as_str()), "{body}: {diagnostics}");
     }
 }
+
+#[test]
+fn collections_map_and_set_members_check_keys_and_values() {
+    accepted_body(
+        "inmut set: Set<Int32> = Set(1, 2); mut map: Map<String, Int32> = Map((\"a\", 1)); inmut value: Int32 = map[\"a\"];",
+    );
+    for (body, code) in [
+        (
+            "inmut set: Set<Int32> = Set(1, \"a\");",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut map: Map<String, Int32> = Map((\"a\", 1)); inmut value: Int32 = map[1];",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut map: Map<String, Int32> = Map((\"a\", 1)); map[\"a\"] = 2;",
+            codes::INDEX_NOT_WRITABLE,
+        ),
+    ] {
+        let diagnostics = rejected_body(body);
+        assert!(diagnostics.contains(code.as_str()), "{body}: {diagnostics}");
+    }
+}

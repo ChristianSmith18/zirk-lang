@@ -21182,7 +21182,11 @@ impl<'a> Checker<'a> {
                             index.span,
                             format!("cannot write through `{name}`"),
                             "this receiver's indexing entry is read-only",
-                            Some("use a NativeSliceMut<T> to write through an index".into()),
+                            Some(if matches!(receiver_ty.base, Base::Map(_)) {
+                                "write a map entry with `set(key, value)`".into()
+                            } else {
+                                "use a NativeSliceMut<T> to write through an index".into()
+                            }),
                         );
                         return;
                     }
@@ -27626,6 +27630,18 @@ impl<'a> Checker<'a> {
             return (receiver, Type::DYNAMIC, true);
         }
 
+        // `map[key]` reads a value; an absent key raises `LookupError`.
+        if let Base::Map(id) = receiver.base {
+            let Some(map) = self.map_types.get(id as usize).cloned() else {
+                return (receiver, Type::UNKNOWN, false);
+            };
+            if !index.is_unknown() && !map.key.accepts(index) {
+                self.expect_assignable(map.key, index, expr.index.span(), "the key");
+            }
+            let value = self.borrowed_projection(receiver, map.value);
+            return (receiver, value, false);
+        }
+
         if !index.is_unknown() && !matches!(index.base, Base::Int(_)) || index.nullable {
             let found = self.name(index);
             self.error(
@@ -31967,6 +31983,32 @@ impl<'a> Checker<'a> {
     /// `Set<T>()` is a built-in constructor; the element type comes from the
     /// surrounding expected type.
     fn check_set_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // `Set(3, 1, 3)` takes its element type from the first value.
+        if expected.is_none()
+            && let [first, rest @ ..] = expr.args.as_slice()
+        {
+            let element = self.check_set_value(first, Type::UNKNOWN);
+            for argument in rest {
+                self.check_set_value(argument, element);
+            }
+            if element.is_unknown() {
+                return Type::UNKNOWN;
+            }
+            if !matches!(element.base, Base::Param(_)) && self.collection_hash_eq(element).is_none()
+            {
+                let found = self.name(element);
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    first.value.span(),
+                    format!("`Set` cannot use `{found}` as its element type"),
+                    "a `Set` element must have a coherent Hash and Equal implementation",
+                    None,
+                );
+                return Type::UNKNOWN;
+            }
+            let id = self.intern_set_type(element);
+            return Type::of(Base::Set(id));
+        }
         let Some(expected) = expected else {
             self.error(
                 codes::UNKNOWN_TYPE,
@@ -31997,17 +32039,8 @@ impl<'a> Checker<'a> {
             return expected;
         };
 
-        if !expr.args.is_empty() {
-            self.error(
-                codes::WRONG_ARGUMENT_COUNT,
-                expr.span,
-                "`Set<T>()` takes no arguments",
-                format!("received {}", expr.args.len()),
-                None,
-            );
-            for arg in &expr.args {
-                self.check_expr(&arg.value);
-            }
+        for argument in &expr.args {
+            self.check_set_value(argument, element);
         }
 
         if element.is_unknown() {
@@ -32015,6 +32048,27 @@ impl<'a> Checker<'a> {
         }
         let id = self.intern_set_type(element);
         Type::of(Base::Set(id))
+    }
+
+    /// One value of `Set(...)`; returns its type.
+    fn check_set_value(&mut self, argument: &Arg, element: Type) -> Type {
+        if argument.name.is_some() || argument.is_spread {
+            self.error(
+                codes::WRONG_ARGUMENT_COUNT,
+                argument.span,
+                "a `Set` value is positional and written on its own",
+                "named and spread values are not supported",
+                None,
+            );
+        }
+        if !element.is_unknown() {
+            self.expected_type = Some(element);
+        }
+        let actual = self.check_expr(&argument.value);
+        if !element.is_unknown() && !actual.is_unknown() {
+            self.expect_assignable(element, actual, argument.value.span(), "the set value");
+        }
+        actual
     }
 
     /// Gives removed Result extraction helpers a targeted migration
