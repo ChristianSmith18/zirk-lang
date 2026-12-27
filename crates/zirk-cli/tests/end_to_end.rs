@@ -275,6 +275,95 @@ fn zirk_with_runtime_env(
     }
 }
 
+fn run_stack_program(name: &str, program: &str) -> Output {
+    let dir = workspace(name);
+    let source = dir.join("stack.zrk");
+    write_entry(&source, program).expect("write the program");
+    let output = TestCommand::new(compiler())
+        .args(["run", "stack.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    Output {
+        status: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn unbounded_root_recursion_is_reported_as_stack_exhaustion() {
+    let output = run_stack_program(
+        "root_stack_exhaustion",
+        "fn down(n: Int64): Int64 { return down(n + 1) + 1; }\ninmut depth = down(0);\n",
+    );
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert!(
+        output.stderr.contains("stack overflow") && output.stderr.contains("StackOverflowError"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn stack_exhaustion_is_catchable_on_every_stack_and_kind_of_call() {
+    let output = run_stack_program(
+        "catchable_stack_exhaustion",
+        r#"import { stdout } from std.io;
+
+fn down(n: Int64): Int64 { return down(n + 1) + 1; }
+fn guarded(): String {
+    try { return "{down(0)}"; } catch StackOverflowError(e) { return e.code(); }
+}
+class Node { construct() { mut next: Node = Node(); } }
+class Base {
+    construct() { }
+    deep(): Int64 { return 1; }
+}
+class Child extends Base {
+    construct() { super(); }
+    #override
+    deep(): Int64 { return super.deep() + this.deep(); }
+}
+class Text {
+    #override
+    to_string(): String { return "{this}x"; }
+}
+class Each { walk(): Void { this.walk(); } }
+
+try { stdout.println("{down(0)}"); } catch StackOverflowError(e) { stdout.println("root {e.code()}"); }
+try { mut node: Node = Node(); } catch StackOverflowError(e) { stdout.println("constructor {e.code()}"); }
+try { stdout.println("{Child().deep()}"); } catch RuntimeError(e) { stdout.println("super {e.code()}"); }
+try { stdout.println("{Text()}"); } catch StackOverflowError(e) { stdout.println("to_string {e.code()}"); }
+try { mut each: Each? = Each(); each?.walk(); } catch StackOverflowError(e) { stdout.println("safe {e.code()}"); }
+
+inmut::strict items: List<Int32> = [1, 2];
+mut tasks = Concurrent.each(items, (item: Int32): String => guarded());
+for code in tasks { stdout.println("task {code}"); }
+mut workers = items.parallel.map((item: Int32): String => guarded()).collect();
+for code in workers { stdout.println("worker {code}"); }
+try { mut value = Thread.run((): Int64 => down(0)); } catch StackOverflowError(e) { stdout.println("thread {e.code()}"); }
+"#,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    let expected: String = [
+        "root",
+        "constructor",
+        "super",
+        "to_string",
+        "safe",
+        "task",
+        "task",
+        "worker",
+        "worker",
+        "thread",
+    ]
+    .iter()
+    .map(|label| format!("{label} E_STACK_OVERFLOW\n"))
+    .collect();
+    assert_eq!(normalize(&output.stdout), expected);
+}
+
 #[test]
 fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
     let source = corpus("valid").join("background_error_handler_receives_throwable.zrk");

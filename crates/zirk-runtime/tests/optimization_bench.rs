@@ -78,6 +78,8 @@ mod scalar;
 mod services;
 #[path = "../src/set.rs"]
 mod set;
+#[path = "../src/stack_limit.rs"]
+mod stack_limit;
 #[path = "../src/string.rs"]
 mod string;
 #[path = "../src/sync_mutex.rs"]

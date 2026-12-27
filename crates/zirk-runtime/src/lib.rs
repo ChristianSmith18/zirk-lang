@@ -105,6 +105,7 @@ mod resource;
 mod scalar;
 pub mod services;
 mod set;
+mod stack_limit;
 mod string;
 #[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
 mod sync_mutex;

@@ -1414,6 +1414,8 @@ pub enum InstKind {
     /// `phase-4c-resources`) — consulted before a resource `close()` action.
     /// Produces `IrType::Boolean`.
     IsCancelled,
+    /// Whether the running stack is too deep for another activation.
+    StackExhausted,
     /// Temporarily suppresses cancellation delivery while generated cleanup
     /// code runs. Enter/exit are paired by cancellation lowering.
     CancelShieldEnter,

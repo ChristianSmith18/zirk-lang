@@ -9210,6 +9210,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 call.try_as_basic_value().basic()
             }
 
+            ir::InstKind::StackExhausted => {
+                let call = self
+                    .builder
+                    .build_call(self.runtime.stack_exhausted, &[], "stack_exhausted")
+                    .expect("query the remaining stack");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::IsCancelled => {
                 let call = self
                     .builder

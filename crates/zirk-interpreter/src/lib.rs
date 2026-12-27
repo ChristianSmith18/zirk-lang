@@ -6146,6 +6146,9 @@ impl<'module> Interpreter<'module> {
             InstKind::PrintlnStderr(operand) => {
                 self.emit_output(frame_index, *operand, true, OutputDestination::Stderr, host)
             }
+            // Recursion here is bounded by `InterpreterLimits::call_depth`,
+            // not by the host stack.
+            InstKind::StackExhausted => Ok(Some(Value::Boolean(false))),
             InstKind::IsCancelled => Ok(Some(Value::Boolean(
                 self.cancellation_shield_depth == 0 && host.is_cancelled(),
             ))),
@@ -11166,6 +11169,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::FlushStdout { .. }
         | InstKind::FlushStderr { .. }
         | InstKind::IsCancelled
+        | InstKind::StackExhausted
         | InstKind::CancelShieldEnter
         | InstKind::CancelShieldExit => BrowserSupport::BoundedHost,
         InstKind::MutexAcquire { .. } | InstKind::MutexRelease { .. } => BrowserSupport::Excluded,

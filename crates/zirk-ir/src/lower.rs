@@ -3122,6 +3122,7 @@ fn synthesize_native_failure_bodies<'a>(
         (native.service_capacity_error, "E_SERVICE_CAPACITY"),
         (native.service_lifecycle_error, "E_SERVICE_LIFECYCLE"),
         (native.invalid_argument, "E_INVALID_ARGUMENT"),
+        (native.stack_overflow, "E_STACK_OVERFLOW"),
     ];
 
     for (class_id, code) in classes {
@@ -7873,6 +7874,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = cancelled_entry;
         self.terminate(Terminator::Cancel);
         self.current = body_entry;
+        self.lower_stack_check(function.span);
 
         let has_unmaterialized_decorator_member = self
             .checked
@@ -7978,6 +7980,7 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
 
         self.current_class = Some(id);
+        self.lower_stack_check(constructor.span);
         let this = self.declare_slot("this", IrType::Object(id), class.name.span);
         self.initialize_defaults(this, id, class.name.span);
 
@@ -8118,6 +8121,7 @@ impl<'a> FunctionLowering<'a> {
         let entry = self.new_block();
         self.current = entry;
         self.scopes.push(HashMap::new());
+        self.lower_stack_check(method.span);
 
         let this = self.declare_slot("this", IrType::Contract(id), contract.name.span);
 
@@ -8329,6 +8333,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = entry;
         self.scopes.push(HashMap::new());
         self.current_class = Some(id);
+        self.lower_stack_check(method.span);
 
         // A record's method receives `this` by value too
         // (roadmap task 11.5): there is nothing to point at.
@@ -20151,6 +20156,7 @@ impl<'a> FunctionLowering<'a> {
         let entry = inner.new_block();
         inner.current = entry;
         inner.scopes.push(HashMap::new());
+        inner.lower_stack_check(expr.span);
 
         let slots: Vec<SlotId> = params
             .iter()
@@ -21716,7 +21722,8 @@ impl<'a> FunctionLowering<'a> {
             let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
             let mut args = vec![receiver];
             args.extend(self.lower_args_for_params(call, &method.params));
-            return Some(self.emit(InstKind::Call { callee: name, args }, returns, span));
+            let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
+            return Some(self.lower_throws_check(result, returns, span));
         }
 
         let base = self.enclosing_base()?;
@@ -21732,7 +21739,8 @@ impl<'a> FunctionLowering<'a> {
             let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
             let mut args = vec![receiver];
             args.extend(self.lower_args_for_params(call, &method.params));
-            return Some(self.emit(InstKind::Call { callee: name, args }, returns, span));
+            let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
+            return Some(self.lower_throws_check(result, returns, span));
         }
 
         if !matches!(&*call.callee, ast::Expr::Super(_)) {
@@ -21752,13 +21760,15 @@ impl<'a> FunctionLowering<'a> {
         args.extend(self.lower_args_for_params(call, &params));
 
         let name = self.checked.classes[base as usize].name.clone();
-        self.emit_effect(
+        let called = self.emit(
             InstKind::Call {
                 callee: constructor_symbol(&name, index),
                 args,
             },
+            IrType::Void,
             span,
         );
+        self.lower_throws_check(called, IrType::Void, span);
 
         // `super(...)` produces nothing: it is run for its effect on `this`.
         Some(self.emit(InstKind::ConstBool(false), IrType::Boolean, span))
@@ -22021,6 +22031,27 @@ impl<'a> FunctionLowering<'a> {
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
         self.lower_pending_exception_dispatch(span);
+    }
+
+    /// Raises `StackOverflowError` when the running stack cannot take this
+    /// activation. Lowered at the entry of every body written in source, the
+    /// only functions that can form a recursive cycle; no lexical scope is
+    /// active yet, so the throw returns straight to the caller.
+    fn lower_stack_check(&mut self, span: Span) {
+        let Some(native) = self.checked.native_exceptions else {
+            return;
+        };
+        let exhausted = self.emit(InstKind::StackExhausted, IrType::Boolean, span);
+        let overflow = self.new_block();
+        let body = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: exhausted,
+            then_block: overflow,
+            else_block: body,
+        });
+        self.current = overflow;
+        self.throw_native_failure(native.stack_overflow, "stack exhausted", span);
+        self.current = body;
     }
 
     fn lower_collection_allocation_check(&mut self, status: Operand, span: Span) {
@@ -24664,6 +24695,8 @@ impl<'a> FunctionLowering<'a> {
             return true;
         }
         match ty.base {
+            // Rendering through a contract calls the implementation.
+            zirk_sema::Base::Contract(_) | zirk_sema::Base::ContractInstance(_) => true,
             zirk_sema::Base::Array(_)
             | zirk_sema::Base::List(_)
             | zirk_sema::Base::Deque(_)
@@ -24701,8 +24734,8 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// The `Class`/`Instance` arm of `Self::render_opens_blocks`: a declared
-    /// `to_string` is a plain call that opens nothing in the caller; only
-    /// the default field-by-field render can branch.
+    /// `to_string` is a call, which branches on a pending exception; the
+    /// default field-by-field render branches when one of its fields does.
     fn class_render_opens_blocks(
         &self,
         class_id: u32,
@@ -24710,7 +24743,10 @@ impl<'a> FunctionLowering<'a> {
         seen: &mut HashSet<u32>,
     ) -> bool {
         let class = &self.checked.classes[class_id as usize];
-        if class.method("to_string").is_some() || !seen.insert(class_id) {
+        if class.method("to_string").is_some() {
+            return true;
+        }
+        if !seen.insert(class_id) {
             return false;
         }
         class.fields.iter().any(|f| {
@@ -32800,7 +32836,7 @@ impl<'a> FunctionLowering<'a> {
         // The default constructor is semantic sugar only: no AST member or
         // constructor symbol exists for it, so allocation is its whole body.
         if self.checked.classes[id as usize].constructors.is_empty() {
-            let object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
+            let mut object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
             // A synthesized subclass constructor delegates to a written
             // zero-argument base constructor.  An implicit base has no
             // symbol; its defaults are handled by the allocation path below.
@@ -32811,13 +32847,18 @@ impl<'a> FunctionLowering<'a> {
                     .position(|params| params.is_empty())
             {
                 let name = self.module.objects[base as usize].name.clone();
-                self.emit_effect(
+                let slot = self.spill(object, IrType::Object(id), span);
+                let argument = self.emit(InstKind::Load(slot), IrType::Object(id), span);
+                let call = self.emit(
                     InstKind::Call {
                         callee: constructor_symbol(&name, index),
-                        args: vec![object],
+                        args: vec![argument],
                     },
+                    IrType::Void,
                     span,
                 );
+                self.lower_throws_check(call, IrType::Void, span);
+                object = self.emit(InstKind::Load(slot), IrType::Object(id), span);
             }
             let fields: Vec<(IrType, Option<ast::Expr>)> = self.module.objects[id as usize]
                 .fields
@@ -32863,11 +32904,6 @@ impl<'a> FunctionLowering<'a> {
             .and_then(|c| c.constructors.get(index))
             .cloned()
             .expect("the checker resolved the constructor");
-        let constructor_declares_throws = self.checked.classes[id as usize]
-            .constructor_throws
-            .get(index)
-            .is_some_and(|throws| !throws.is_empty());
-
         // Arguments are lowered first, so any branch introduced by them (e.g.
         // integer arithmetic overflow checks) is finished before the object is
         // allocated. The object and the `Call` to the constructor are then
@@ -32903,16 +32939,9 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
 
-        // Constructors that declare `throws` (including generated decorator
-        // validation effects) route through the lexical catch/cleanup
-        // dispatcher. Non-throwing constructors keep their original straight
-        // line lowering, so their callers' journal and collection scopes are
-        // not split by an unnecessary pending-exception probe.
-        if constructor_declares_throws {
-            self.lower_throws_check(object, IrType::Object(id), span)
-        } else {
-            object
-        }
+        // Any constructor can raise: `throws` effects, native checks, or
+        // stack exhaustion on entry.
+        self.lower_throws_check(object, IrType::Object(id), span)
     }
 
     /// Lowers an open object literal, preserving source order and applying
@@ -35290,6 +35319,8 @@ impl<'a> FunctionLowering<'a> {
             args.push(self.lower_expr_as(&arg.value, ty));
         }
 
+        // The universal rendering checks inside its own lowering.
+        let runs_method = !matches!(dispatch, SafeDispatch::ToString);
         let value = match dispatch {
             SafeDispatch::Object {
                 name,
@@ -35337,6 +35368,11 @@ impl<'a> FunctionLowering<'a> {
                     None => self.lower_to_string(unwrapped, unwrapped_ty, span),
                 }
             }
+        };
+        let value = if runs_method {
+            self.lower_throws_check(value, returns, span)
+        } else {
+            value
         };
         if let Some(result) = result {
             let IrType::Nullable(base) = result_type else {
@@ -37801,7 +37837,7 @@ impl<'a> FunctionLowering<'a> {
             if let Some(method) = self.checked.classes[id as usize].method("to_string") {
                 let name = class_body_symbol(self.checked, id, method);
                 let virtual_index = method.overridden.then_some(method.index as u32);
-                return match virtual_index {
+                let result = match virtual_index {
                     Some(index) => self.emit(
                         InstKind::CallVirtual {
                             object: operand,
@@ -37820,6 +37856,7 @@ impl<'a> FunctionLowering<'a> {
                         span,
                     ),
                 };
+                return self.lower_throws_check(result, IrType::String, span);
             }
 
             // Same default for classes without their own `to_string` — the
@@ -37851,7 +37888,7 @@ impl<'a> FunctionLowering<'a> {
             && let Some(method) = self.checked.contracts[id as usize].method("to_string")
         {
             let index = method.index as u32;
-            return self.emit(
+            let result = self.emit(
                 InstKind::CallContract {
                     object: operand,
                     contract: id,
@@ -37951,6 +37988,7 @@ impl<'a> FunctionLowering<'a> {
                 IrType::String,
                 span,
             );
+            return self.lower_throws_check(result, IrType::String, span);
         }
         // An `IrType`-only caller (`lower_tuple_method_call`'s operand-typed
         // dispatch) has no semantic `Type` to unwrap into — the inner

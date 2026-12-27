@@ -489,6 +489,8 @@ pub mod symbols {
     /// Whether an active cancellation token is set (roadmap Phase 4c,
     /// `phase-4c-resources`, design D5) — consulted before resource close.
     pub const IS_CANCELLED: &str = "zirk_rt_is_cancelled";
+    /// Consulted on entry to every function lowered from source.
+    pub const STACK_EXHAUSTED: &str = "zirk_rt_stack_exhausted";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
     pub const CANCEL_SHIELD_EXIT: &str = "zirk_rt_cancel_shield_exit";
     /// Closes a group of acquired resources right-to-left (roadmap Phase 4c,
@@ -1015,6 +1017,8 @@ pub struct Runtime<'ctx> {
     /// `zirk_rt_is_cancelled` (roadmap Phase 4c, `phase-4c-resources`,
     /// design D5) — checked before resource close.
     pub is_cancelled: FunctionValue<'ctx>,
+    /// `zirk_rt_stack_exhausted`: the function-entry stack check.
+    pub stack_exhausted: FunctionValue<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
     pub cancel_shield_exit: FunctionValue<'ctx>,
     /// `zirk_rt_resource_close_group` (roadmap Phase 4c,
@@ -2719,6 +2723,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context.bool_type().fn_type(&[], false),
         external,
     );
+    let stack_exhausted = module.add_function(
+        symbols::STACK_EXHAUSTED,
+        context.bool_type().fn_type(&[], false),
+        external,
+    );
     let cancel_shield_enter = module.add_function(
         symbols::CANCEL_SHIELD_ENTER,
         void.fn_type(&[], false),
@@ -4138,6 +4147,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         journal_rollback,
         native_slice_validate,
         is_cancelled,
+        stack_exhausted,
         cancel_shield_enter,
         cancel_shield_exit,
         resource_close_group,

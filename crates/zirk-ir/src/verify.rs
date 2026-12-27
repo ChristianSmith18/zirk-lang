@@ -201,6 +201,34 @@ fn mutex_callback_functions(module: &Module) -> HashSet<String> {
         .collect()
 }
 
+/// The blocks that raise `StackOverflowError` at a function's entry. They
+/// allocate, but only on an activation that is abandoned without touching a
+/// borrowed payload, so they do not make the function effectful.
+fn stack_overflow_blocks(function: &Function) -> HashSet<BlockId> {
+    function
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let Some(Terminator::Branch {
+                condition,
+                then_block,
+                ..
+            }) = &block.terminator
+            else {
+                return None;
+            };
+            block
+                .instructions
+                .iter()
+                .any(|inst| {
+                    inst.result == Some(condition.0)
+                        && matches!(inst.kind, InstKind::StackExhausted)
+                })
+                .then_some(*then_block)
+        })
+        .collect()
+}
+
 /// Whether an instruction may cross a scheduler, host-blocking, shared-runtime,
 /// or GC/safepoint boundary while a BorrowedView is live. Direct calls to
 /// module functions are handled by `direct_call_effects` below.
@@ -418,7 +446,13 @@ fn direct_call_effects(module: &Module) -> HashMap<String, bool> {
 
     for function in &module.functions {
         let mut effectful = false;
-        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let raising = stack_overflow_blocks(function);
+        for instruction in function
+            .blocks
+            .iter()
+            .filter(|block| !raising.contains(&block.id))
+            .flat_map(|block| &block.instructions)
+        {
             match &instruction.kind {
                 InstKind::Call { callee, .. } if function_names.contains(callee.as_str()) => {
                     callers
@@ -1095,6 +1129,7 @@ fn verify_function(
     let mut values: HashMap<ValueId, (BlockId, IrType)> = HashMap::new();
     let mut borrow_regions = HashSet::new();
 
+    let raising = stack_overflow_blocks(function);
     for block in &function.blocks {
         let mut defined_here: Vec<ValueId> = Vec::new();
         let mut open_borrows: HashMap<ValueId, u32> = HashMap::new();
@@ -1207,6 +1242,7 @@ fn verify_function(
             }
 
             if (!open_borrows.is_empty() || has_borrowed_param)
+                && !raising.contains(&block.id)
                 && may_suspend_or_spawn(&inst.kind, direct_effects)
             {
                 report(format!(
@@ -2088,6 +2124,9 @@ fn verify_instruction(
             );
         }
 
+        InstKind::StackExhausted => {
+            expect(inst.ty, IrType::Boolean, position, "StackExhausted", report);
+        }
         InstKind::IsCancelled => {
             expect(inst.ty, IrType::Boolean, position, "IsCancelled", report);
         }
@@ -9512,6 +9551,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::StackTrace(exception) | InstKind::Suppressed(exception) => vec![*exception],
         InstKind::HasPendingException
         | InstKind::IsCancelled
+        | InstKind::StackExhausted
         | InstKind::CancelShieldEnter
         | InstKind::CancelShieldExit
         | InstKind::TakePendingException => Vec::new(),

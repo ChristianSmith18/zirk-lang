@@ -2039,6 +2039,7 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    pub stack_overflow: u32,
 }
 
 /// What the checker learned about one lambda.
@@ -4804,6 +4805,7 @@ impl<'a> Checker<'a> {
                     native.service_capacity_error,
                     native.service_lifecycle_error,
                     native.invalid_argument,
+                    native.stack_overflow,
                 ]
                 .into_iter()
                 .filter_map(|id| {
@@ -8347,6 +8349,8 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        // Raised on function entry when the running stack is nearly spent.
+        let stack_overflow = register_native_failure(&mut self.classes, "StackOverflowError");
 
         self.native_exceptions = Some(NativeExceptions {
             error,
@@ -8400,6 +8404,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            stack_overflow,
         });
     }
 
