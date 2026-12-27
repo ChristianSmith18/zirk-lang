@@ -101,7 +101,7 @@ impl Pty {
                 &mut terminal,
                 std::ptr::null_mut(),
                 std::ptr::null_mut(),
-                &mut size,
+                &raw mut size,
             )
         };
         assert_eq!(status, 0, "openpty");

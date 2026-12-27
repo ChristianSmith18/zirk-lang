@@ -1,6 +1,9 @@
 //! `std.path` lexical operations and `std.fs` single-file operations,
 //! including their suspending forms and their authority.
 
+// The link tests are for Unix, so Windows leaves some helpers unused.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 #[path = "../../zirk-runtime/src/private_storage.rs"]
 mod private_storage;
 
