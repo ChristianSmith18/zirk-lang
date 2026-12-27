@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -698,6 +698,7 @@ impl Executor {
                         return;
                     }
                     tcb.cancel_requested = true;
+                    ZIRK_RT_CANCEL_REQUESTED.store(1, Ordering::Release);
                     (
                         tcb.state == TaskState::Suspended,
                         tcb.wait == WaitReason::AwaitingAny,
@@ -2467,6 +2468,11 @@ pub fn try_sleep(delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
 pub fn check_cancelled() {
     let _ = current_task_is_cancelled();
 }
+
+/// Becomes nonzero with the first cancellation request of the process and
+/// stays so. Generated code asks about its own task only after that.
+#[unsafe(no_mangle)]
+pub static ZIRK_RT_CANCEL_REQUESTED: AtomicU64 = AtomicU64::new(0);
 
 /// Whether the currently running task has a deliverable cancellation request.
 /// This is a side-effect-free query for generated cleanup code; it does not

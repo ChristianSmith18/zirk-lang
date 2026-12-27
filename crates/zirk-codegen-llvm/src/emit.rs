@@ -21,9 +21,9 @@ use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue,
-    InstructionOpcode, IntValue, PointerValue,
+    GlobalValue, InstructionOpcode, IntValue, PointerValue,
 };
-use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
+use inkwell::{AddressSpace, AtomicOrdering, FloatPredicate, IntPredicate};
 use llvm_sys::core::LLVMSetIsNewDbgInfoFormat;
 use llvm_sys::debuginfo::LLVMDIBuilderInsertDeclareRecordBefore;
 use std::collections::HashMap;
@@ -314,6 +314,9 @@ fn emit_inner<'ctx>(
             &module.values,
             &module.enums,
         );
+        if function.name.starts_with("raise$") {
+            keep_out_of_line(context, declared);
+        }
         functions.insert(function.name.clone(), declared);
     }
 
@@ -671,6 +674,7 @@ fn emit_inner<'ctx>(
             current_instruction: 0,
             requester: None,
             caller_requester: None,
+            has_gc_frame: false,
             blocks: HashMap::new(),
         }
         .emit(function, functions[&function.name]);
@@ -1788,6 +1792,18 @@ fn weak_cell_struct_type<'ctx>(context: &'ctx Context) -> inkwell::types::Struct
     )
 }
 
+/// Keeps the body of a failure path out of the functions that can take it:
+/// inlined, its temporaries would be roots of every caller again.
+fn keep_out_of_line<'ctx>(context: &'ctx Context, function: FunctionValue<'ctx>) {
+    for name in ["noinline", "cold"] {
+        let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+        function.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            context.create_enum_attribute(kind, 0),
+        );
+    }
+}
+
 /// Marks a generated function as needing an unwind table.
 ///
 /// The runtime propagates a cancelled branch (`CancelledError`) and a branch's
@@ -2051,6 +2067,8 @@ struct FunctionEmitter<'ctx, 'a> {
     module: &'a ir::Module,
     runtime: &'a runtime::Runtime<'ctx>,
     functions: &'a HashMap<String, FunctionValue<'ctx>>,
+    /// Whether the function being emitted pushed a shadow-stack frame.
+    has_gc_frame: bool,
     strings: &'a [PointerValue<'ctx>],
     project_global_handles: &'a [PointerValue<'ctx>],
     /// The type descriptor of each class, by layout id.
@@ -2339,7 +2357,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
         let ptr_type = self.context.ptr_type(AddressSpace::default());
         let i64_type = self.context.i64_type();
-        if root_addrs.is_empty() {
+        // A function that roots nothing has no frame for the collector to read.
+        self.has_gc_frame = !root_addrs.is_empty() || !union_roots.is_empty();
+        if root_addrs.is_empty() && self.has_gc_frame {
             self.builder
                 .build_call(
                     self.runtime.push_frame,
@@ -2350,7 +2370,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     "",
                 )
                 .expect("push an empty gc frame");
-        } else {
+        } else if !root_addrs.is_empty() {
             let array_ty = ptr_type.array_type(root_addrs.len() as u32);
             let array = self.entry_alloca(array_ty, "gc_roots");
             for (index, addr) in root_addrs.iter().enumerate() {
@@ -9181,13 +9201,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
 
-            ir::InstKind::HasPendingException => {
-                let call = self
-                    .builder
-                    .build_call(self.runtime.has_pending_exception, &[], "has_pending")
-                    .expect("query the pending exception");
-                call.try_as_basic_value().basic()
-            }
+            ir::InstKind::HasPendingException => Some(
+                self.flag_guarded_query(
+                    self.runtime.pending_threads,
+                    self.runtime.has_pending_exception,
+                )
+                .into(),
+            ),
 
             ir::InstKind::StackExhausted => {
                 let call = self
@@ -9197,13 +9217,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 call.try_as_basic_value().basic()
             }
 
-            ir::InstKind::IsCancelled => {
-                let call = self
-                    .builder
-                    .build_call(self.runtime.is_cancelled, &[], "is_cancelled")
-                    .expect("query the cancellation token");
-                call.try_as_basic_value().basic()
-            }
+            ir::InstKind::IsCancelled => Some(
+                self.flag_guarded_query(self.runtime.cancel_requested, self.runtime.is_cancelled)
+                    .into(),
+            ),
             ir::InstKind::CancelShieldEnter => {
                 self.builder
                     .build_call(self.runtime.cancel_shield_enter, &[], "")
@@ -19324,13 +19341,73 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("forget the journal handle");
     }
 
+    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
+    /// which the generated code reads itself.
+    fn flag_guarded_query(
+        &self,
+        flag: GlobalValue<'ctx>,
+        query: FunctionValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let before = self
+            .builder
+            .get_insert_block()
+            .expect("a query is emitted inside a block");
+        let function = before.get_parent().expect("a block has a function");
+        let ask = self.context.append_basic_block(function, "flag.ask");
+        let done = self.context.append_basic_block(function, "flag.done");
+        let word = self.context.i64_type();
+        let value = self
+            .builder
+            .build_load(word, flag.as_pointer_value(), "flag")
+            .expect("read the runtime flag")
+            .into_int_value();
+        value
+            .as_instruction()
+            .expect("a load is an instruction")
+            .set_atomic_ordering(AtomicOrdering::Monotonic)
+            .expect("an atomic load");
+        let set = self
+            .builder
+            .build_int_compare(IntPredicate::NE, value, word.const_zero(), "flag.set")
+            .expect("compare the runtime flag");
+        self.builder
+            .build_conditional_branch(set, ask, done)
+            .expect("branch on the runtime flag");
+
+        self.builder.position_at_end(ask);
+        let answer = self
+            .builder
+            .build_call(query, &[], "flag.answer")
+            .expect("ask the runtime")
+            .try_as_basic_value()
+            .basic()
+            .expect("the query returns a boolean")
+            .into_int_value();
+        self.builder
+            .build_unconditional_branch(done)
+            .expect("rejoin after the query");
+
+        self.builder.position_at_end(done);
+        let result = self
+            .builder
+            .build_phi(self.context.bool_type(), "flag.result")
+            .expect("merge the answer");
+        result.add_incoming(&[
+            (&self.context.bool_type().const_zero(), before),
+            (&answer, ask),
+        ]);
+        result.as_basic_value().into_int_value()
+    }
+
     fn pop_gc_frame(&self) {
         if let Some(caller) = self.caller_requester {
             self.swap_requester(caller);
         }
-        self.builder
-            .build_call(self.runtime.pop_frame, &[], "")
-            .expect("pop the gc frame");
+        if self.has_gc_frame {
+            self.builder
+                .build_call(self.runtime.pop_frame, &[], "")
+                .expect("pop the gc frame");
+        }
     }
 
     fn emit_terminator(&mut self, terminator: &ir::Terminator) {

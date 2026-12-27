@@ -637,6 +637,10 @@ pub struct Module {
     /// Only lowering reads or fills this.
     #[serde(skip)]
     pub equality_functions: EqualityFunctions,
+    /// The functions raising a native failure that lowering has asked for, by
+    /// class and message. Only lowering reads or fills this.
+    #[serde(skip)]
+    pub native_raisers: std::collections::BTreeMap<(u32, String), String>,
     pub functions: Vec<Function>,
     /// The requester each source file's code runs as: the application or a
     /// package name. Standard-library files are absent and inherit their

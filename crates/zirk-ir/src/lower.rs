@@ -2985,6 +2985,18 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         module.functions.extend(lifted);
     }
 
+    for ((class_id, message), name) in std::mem::take(&mut module.native_raisers) {
+        let lowering = FunctionLowering::new(
+            &mut module,
+            checked,
+            &declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let function = lowering.run_native_raiser(name, class_id, &message, Span::empty(0));
+        module.functions.push(function);
+    }
+
     // Types interned mid-lowering (an inferred sequence result's `List<T>`,
     // say, when no `List<T>` type ever appeared in checked source) missed the
     // `zirk_rt_array_from_list` registration above — declare the conversions
@@ -22968,10 +22980,58 @@ impl<'a> FunctionLowering<'a> {
     /// [`Self::lower_throw`] takes for an explicit `throw expr;`, just with
     /// the exception built by [`Self::build_native_failure`] instead of
     /// lowered from a source expression.
+    /// The failure is built and thrown by a function of its own, so the caller
+    /// holds no reference for it and registers no root for a path it may never
+    /// take.
     fn throw_native_failure(&mut self, class_id: u32, message: &str, span: Span) {
+        // Named after what it raises, not after who asked first: the order
+        // bodies are lowered in does not reach the module.
+        let callee = self
+            .module
+            .native_raisers
+            .entry((class_id, message.to_string()))
+            .or_insert_with(|| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                message.hash(&mut hasher);
+                format!("raise${class_id}${:016x}", hasher.finish())
+            })
+            .clone();
+        self.emit_effect(
+            InstKind::Call {
+                callee,
+                args: Vec::new(),
+            },
+            span,
+        );
+        self.lower_pending_exception_dispatch(span);
+    }
+
+    /// The body of a function [`Self::throw_native_failure`] calls.
+    fn run_native_raiser(
+        mut self,
+        name: String,
+        class_id: u32,
+        message: &str,
+        span: Span,
+    ) -> Function {
+        self.return_type = IrType::Void;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
-        self.lower_pending_exception_dispatch(span);
+        self.terminate(Terminator::Return(None));
+        self.scopes.pop();
+        Function {
+            name,
+            params: Vec::new(),
+            return_type: IrType::Void,
+            gc_roots: gc_roots_of(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        }
     }
 
     /// Raises `StackOverflowError` when the running stack cannot take this
@@ -23969,8 +24029,7 @@ impl<'a> FunctionLowering<'a> {
 
         self.emit_effect(InstKind::Throw(exception), span);
         if self.cancellation_cleanup_depth > 0 {
-            let throwable_ty = IrType::Object(self.throwable_object_id());
-            let _ = self.emit(InstKind::TakePendingException, throwable_ty, span);
+            self.emit_effect(InstKind::TakePendingException, span);
             return;
         }
         // Dispatches to a local `catch` that covers it, or — finding
@@ -24132,8 +24191,7 @@ impl<'a> FunctionLowering<'a> {
                 else_block: continue_block,
             });
             self.current = discard_block;
-            let throwable_ty = IrType::Object(self.throwable_object_id());
-            let _ = self.emit(InstKind::TakePendingException, throwable_ty, span);
+            self.emit_effect(InstKind::TakePendingException, span);
             self.terminate(Terminator::Jump(continue_block));
             self.current = continue_block;
             return match holder {
@@ -24168,8 +24226,7 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = discard_block;
-        let throwable_ty = IrType::Object(self.throwable_object_id());
-        let _ = self.emit(InstKind::TakePendingException, throwable_ty, span);
+        self.emit_effect(InstKind::TakePendingException, span);
         self.terminate(Terminator::Jump(cleanup_block));
 
         self.current = cleanup_block;
@@ -24218,6 +24275,16 @@ impl<'a> FunctionLowering<'a> {
     /// running each frame's own `finally` on the way past it, the same as a
     /// normal exit from that `try` would (design D2).
     fn lower_pending_exception_dispatch(&mut self, span: Span) {
+        // With nothing to run on the way out, the exception stays pending and
+        // the function returns: taking it would need a root. A watch scope to
+        // close counts, because the pending slot itself is not one.
+        if self.try_stack.is_empty()
+            && self.unsafe_stack.is_empty()
+            && self.watch_scopes.iter().all(|scope| scope.is_empty())
+        {
+            self.return_after_throw(span);
+            return;
+        }
         let throwable_id = self.throwable_object_id();
         let throwable_ty = IrType::Object(throwable_id);
         let taken = self.emit(InstKind::TakePendingException, throwable_ty, span);
@@ -24338,6 +24405,11 @@ impl<'a> FunctionLowering<'a> {
         self.close_watch_scopes_from(0, span);
         let exception = self.emit(InstKind::Load(holder), throwable_ty, span);
         self.emit_effect(InstKind::Throw(exception), span);
+        self.return_after_throw(span);
+    }
+
+    /// Returns a placeholder to a caller that will find the exception pending.
+    fn return_after_throw(&mut self, span: Span) {
         let placeholder = self
             .default_value(self.return_type, span)
             .unwrap_or_else(|| self.emit(InstKind::Undefined, self.return_type, span));

@@ -1496,6 +1496,8 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
     let pending = std::cell::RefCell::new(Vec::new());
     let mut enqueue = |object| enqueue_candidate(&pending, allocations, object);
 
+    crate::exceptions::visit_pending(&mut enqueue);
+
     // The bootstrap chain (roots held before task 0, or with no task running).
     BOOTSTRAP_FRAMES.with(|frames| {
         for frame in frames.borrow().iter() {

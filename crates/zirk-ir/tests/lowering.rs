@@ -489,10 +489,10 @@ fn a_string_literal_goes_into_the_module_table() {
     // synthesized whether or not a program ever names an `abstract class` —
     // so every module's string table starts with those, regardless of
     // what the program itself writes. The message of the entry stack check
-    // comes with the first source function.
+    // comes with the function raising it, lowered after the program's own.
     assert_eq!(
         module.strings,
-        native_failure_codes_then(["stack exhausted", "hola"])
+        native_failure_codes_then(["hola", "stack exhausted"])
     );
 }
 
@@ -4477,12 +4477,11 @@ fn temporal_construction_lowers_to_validated_runtime_calls() {
         calls.iter().any(|c| c == "zirk_rt_datetime_new"),
         "{calls:?}"
     );
-    // The invalid branch throws the native failure classes.
+    // The invalid branch throws the native failure classes, each from the
+    // function raising it.
     assert!(
-        instructions(main)
-            .iter()
-            .any(|k| matches!(k, InstKind::Throw(_))),
-        "the invalid branch throws"
+        calls.iter().any(|c| c.starts_with("raise$")),
+        "the invalid branch raises: {calls:?}"
     );
 }
 

@@ -117,10 +117,8 @@ fn typed_union_injection_crosses_function_parameter_and_return_abi() {
         .split("\n}")
         .next()
         .expect("function body is terminated");
-    // The one allocation is the `StackOverflowError` of the entry stack check.
     assert!(
-        widen.matches("call ptr @zirk_rt_alloc").count() == 1
-            && widen.contains("@zk.type.StackOverflowError"),
+        !widen.contains("call ptr @zirk_rt_alloc"),
         "injecting and transporting this union must not allocate a managed wrapper: {widen}"
     );
 }
@@ -1412,7 +1410,7 @@ fn function_body<'a>(ir: &'a str, symbol: &str) -> &'a str {
 
 #[test]
 fn function_entry_pushes_exactly_one_gc_frame() {
-    let ir = llvm_ir("fn main(): Void { }");
+    let ir = llvm_ir("fn main(): Void { mut text: String = \"a\"; }");
     let body = function_body(&ir, "zk_main");
     assert_eq!(
         body.matches("call void @zirk_rt_push_frame").count(),
@@ -1422,9 +1420,25 @@ fn function_entry_pushes_exactly_one_gc_frame() {
 }
 
 #[test]
+fn a_function_with_no_managed_value_pushes_no_gc_frame() {
+    let ir = llvm_ir(
+        "fn fib(n: Int64): Int64 {
+             if n < 2 { return n; }
+             return fib(n - 1) + fib(n - 2);
+         }
+         fn main(): Void { }",
+    );
+    let body = function_body(&ir, "zk_fib");
+    for symbol in ["zirk_rt_push_frame", "zirk_rt_pop_frame"] {
+        assert!(!body.contains(symbol), "nothing to root:\n{body}");
+    }
+}
+
+#[test]
 fn every_return_path_pops_its_own_gc_frame() {
     let ir = llvm_ir(
         "fn classify(n: Int32): Int32 {
+             mut text: String = \"a\";
              if (n < 0) { return -1; }
              if (n == 0) { return 0; }
              return 1;
@@ -1457,12 +1471,11 @@ fn a_reference_typed_local_is_pushed_as_a_gc_root() {
     // `Alloc` result the moment it is produced — before the constructor call
     // that follows it, so a collection triggered by anything the constructor
     // itself might allocate can never collect the object being constructed.
-    // The other eleven root the errors of the entry stack check and of the
-    // check after the constructor call.
+    // Failure paths add none: each builds its error in a function of its own.
     assert!(
-        body.contains("call void @zirk_rt_push_frame(ptr %gc_roots, i64 13)"),
+        body.contains("call void @zirk_rt_push_frame(ptr %gc_roots, i64 4)"),
         "a function with a named reference local plus its own D4 synthetic \
-         spill must root both, next to the error paths:\n{body}"
+         spill must root both:\n{body}"
     );
     assert!(
         body.contains("<gc_root>"),

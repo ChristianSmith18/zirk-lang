@@ -10,7 +10,7 @@
 use inkwell::AddressSpace;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
-use inkwell::values::FunctionValue;
+use inkwell::values::{FunctionValue, GlobalValue};
 
 /// Names of the runtime symbols, in one place so codegen and tests agree.
 pub mod symbols {
@@ -507,6 +507,10 @@ pub mod symbols {
     /// Whether an active cancellation token is set (roadmap Phase 4c,
     /// `phase-4c-resources`, design D5) — consulted before resource close.
     pub const IS_CANCELLED: &str = "zirk_rt_is_cancelled";
+    /// Zero while no thread has an exception pending.
+    pub const PENDING_THREADS: &str = "ZIRK_RT_PENDING_THREADS";
+    /// Zero until a task is asked to cancel.
+    pub const CANCEL_REQUESTED: &str = "ZIRK_RT_CANCEL_REQUESTED";
     /// Consulted on entry to every function lowered from source.
     pub const STACK_EXHAUSTED: &str = "zirk_rt_stack_exhausted";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
@@ -1061,6 +1065,10 @@ pub struct Runtime<'ctx> {
     /// `zirk_rt_is_cancelled` (roadmap Phase 4c, `phase-4c-resources`,
     /// design D5) — checked before resource close.
     pub is_cancelled: FunctionValue<'ctx>,
+    /// Read before calling [`Self::has_pending_exception`].
+    pub pending_threads: GlobalValue<'ctx>,
+    /// Read before calling [`Self::is_cancelled`].
+    pub cancel_requested: GlobalValue<'ctx>,
     /// `zirk_rt_stack_exhausted`: the function-entry stack check.
     pub stack_exhausted: FunctionValue<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
@@ -2905,6 +2913,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context.bool_type().fn_type(&[], false),
         external,
     );
+    let pending_threads = module.add_global(context.i64_type(), None, symbols::PENDING_THREADS);
+    let cancel_requested = module.add_global(context.i64_type(), None, symbols::CANCEL_REQUESTED);
     let stack_exhausted = module.add_function(
         symbols::STACK_EXHAUSTED,
         context.bool_type().fn_type(&[], false),
@@ -4391,6 +4401,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         journal_rollback,
         native_slice_validate,
         is_cancelled,
+        pending_threads,
+        cancel_requested,
         stack_exhausted,
         cancel_shield_enter,
         cancel_shield_exit,
