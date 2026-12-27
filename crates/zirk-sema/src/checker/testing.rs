@@ -316,10 +316,11 @@ impl Checker<'_> {
         rewrite.interpolated(vec![InterpolatedPart::Expr(operand.expr.clone())])
     }
 
-    fn has_scalar_text(&self, ty: Type) -> bool {
+    pub(super) fn has_scalar_text(&self, ty: Type) -> bool {
         !ty.is_unknown()
             && !matches!(ty.base, Base::Union(_) | Base::Object)
             && self.is_printable(ty)
+            && !self.holds_record(ty, &mut HashSet::new())
     }
 
     /// The rule `==` applies; a comparison over type parameters is left to
@@ -1090,7 +1091,7 @@ impl Checker<'_> {
         let ty = value.ty.without_null();
         if value.literal.is_none()
             && !ty.is_unknown()
-            && (matches!(ty.base, Base::Union(_) | Base::Object) || !self.is_printable(ty))
+            && !self.has_scalar_text(ty)
         {
             let name = self.name(value.ty);
             self.error(

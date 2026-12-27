@@ -64,7 +64,14 @@ pub fn install_project(root: &Path, update: bool) -> Result<Lockfile, ProjectErr
         ))
     })?;
     let manifest = project::read_manifest(&root.join(".zkinit"))?;
-    let lock = resolve_project(&root, &manifest, update)?.lock;
+    let resolution = resolve_project(&root, &manifest, update)?;
+    for warning in &resolution.warnings {
+        eprintln!(
+            "warning: {}",
+            zirk_runtime_core::display::escape_display(warning)
+        );
+    }
+    let lock = resolution.lock;
     let lock_path = root.join("zirk.lock");
     let encoded = project::format_lockfile(&lock);
     if !lock_path.exists() || fs::read_to_string(&lock_path).ok().as_deref() != Some(&encoded) {
@@ -77,6 +84,8 @@ pub fn install_project(root: &Path, update: bool) -> Result<Lockfile, ProjectErr
 pub(crate) struct Resolution {
     pub lock: Lockfile,
     pub requires: BTreeMap<String, BTreeSet<project::Capability>>,
+    /// For the caller to show.
+    pub warnings: Vec<String>,
 }
 
 /// Resolves `manifest` as the manifest of the project at `root`, keeping the
@@ -106,14 +115,12 @@ pub(crate) fn resolve_project(
     };
 
     resolver.resolve_dependencies(root, manifest, true)?;
-    for warning in resolver.warnings {
-        eprintln!("warning: {warning}");
-    }
     Ok(Resolution {
         lock: Lockfile {
             packages: resolver.new_lock,
         },
         requires: resolver.requires,
+        warnings: resolver.warnings,
     })
 }
 

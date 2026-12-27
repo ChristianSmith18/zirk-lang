@@ -12,8 +12,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::manifest_edit;
-use crate::packages::resolve_project;
+use crate::packages::{Resolution, resolve_project};
 use crate::project::{self, ProjectManifest};
+use zirk_runtime_core::display::escape_display;
 
 /// Where an added dependency comes from.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -47,6 +48,8 @@ pub struct Applied {
     /// Each capability the dependencies now require and did not before, with
     /// the packages that ask for it.
     pub introduced: BTreeMap<&'static str, BTreeSet<String>>,
+    /// What resolving the new graph warns about, ready for a terminal.
+    pub warnings: Vec<String>,
 }
 
 fn section(development: bool) -> &'static str {
@@ -130,6 +133,53 @@ fn edit(source: &str, manifest: &ProjectManifest, change: &Change) -> Result<Str
     }
 }
 
+/// Whether `new` is `old` with exactly the dependency of `change` added or
+/// removed, everything else included.
+fn is_only(change: &Change, old: &ProjectManifest, new: &ProjectManifest) -> bool {
+    let mut expected = old.clone();
+    // Positions move with the edit.
+    expected.spans = new.spans.clone();
+    match change {
+        Change::Add(added) => {
+            // What the written line means on its own.
+            let Ok(line) = member(added) else {
+                return false;
+            };
+            let alone = format!(
+                "project {{ name: \"a\"; version: \"0.1.0\"; type: application; entry: \"a.zrk\"; }}\ndependencies {{ {line} }}\n"
+            );
+            let Some(dependency) = project::parse_manifest(&alone)
+                .ok()
+                .and_then(|mut alone| alone.dependencies.remove(&added.name))
+            else {
+                return false;
+            };
+            let dependencies = if added.development {
+                &mut expected.dev_dependencies
+            } else {
+                &mut expected.dependencies
+            };
+            if dependencies
+                .insert(added.name.clone(), dependency)
+                .is_some()
+            {
+                return false;
+            }
+        }
+        Change::Remove { name, development } => {
+            let dependencies = if *development {
+                &mut expected.dev_dependencies
+            } else {
+                &mut expected.dependencies
+            };
+            if dependencies.remove(name).is_none() {
+                return false;
+            }
+        }
+    }
+    expected == *new
+}
+
 /// The content of a file the command may replace; `None` if it is not there.
 fn read(path: &Path) -> Result<Option<String>, String> {
     match path.symlink_metadata() {
@@ -148,20 +198,22 @@ struct Staged(PathBuf);
 impl Staged {
     fn write(path: &Path, content: &str) -> Result<Self, String> {
         let name = path.file_name().unwrap_or_default().to_string_lossy();
-        let staged = Self(path.with_file_name(format!(".{name}.{}.tmp", std::process::id())));
+        let aside = path.with_file_name(format!(".{name}.{}.tmp", std::process::id()));
+        let failed = |error| format!("could not write beside `{}`: {error}", path.display());
+        let mut file = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&aside)
+            .map_err(failed)?;
+        let staged = Self(aside);
         let written = (|| {
-            let _ = std::fs::remove_file(&staged.0);
-            let mut file = std::fs::OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&staged.0)?;
             if let Ok(metadata) = path.metadata() {
                 file.set_permissions(metadata.permissions())?;
             }
             file.write_all(content.as_bytes())?;
             file.sync_all()
         })();
-        written.map_err(|error| format!("could not write beside `{}`: {error}", path.display()))?;
+        written.map_err(failed)?;
         Ok(staged)
     }
 }
@@ -218,6 +270,42 @@ fn commit(manifest: (&Path, &str, &str), lock: (&Path, Option<&str>, &str)) -> R
     Ok(())
 }
 
+/// What to tell the user about the new graph. The old one only says which
+/// capabilities were already required; its warnings are not repeated.
+fn summary(
+    old_manifest: &ProjectManifest,
+    before: BTreeMap<String, BTreeSet<project::Capability>>,
+    after: &Resolution,
+) -> Applied {
+    let known = before
+        .values()
+        .flatten()
+        .chain(&old_manifest.requires)
+        .copied()
+        .collect::<BTreeSet<_>>();
+    let mut introduced = BTreeMap::<&'static str, BTreeSet<String>>::new();
+    for (package, requires) in &after.requires {
+        for capability in requires
+            .iter()
+            .filter(|capability| !known.contains(capability))
+        {
+            introduced
+                .entry(capability.as_str())
+                .or_default()
+                .insert(package.clone());
+        }
+    }
+    Applied {
+        locked: after.lock.packages.len(),
+        introduced,
+        warnings: after
+            .warnings
+            .iter()
+            .map(|warning| escape_display(warning).into_owned())
+            .collect(),
+    }
+}
+
 /// Applies `change` to the project of `start`.
 pub fn apply(start: &Path, change: &Change) -> Result<Applied, String> {
     let manifest_path = project::discover(start)
@@ -237,31 +325,16 @@ pub fn apply(start: &Path, change: &Change) -> Result<Applied, String> {
     let new_source = edit(&old_source, &old_manifest, change)?;
     let new_manifest = project::parse_manifest(&new_source)
         .map_err(|error| format!("the edited `.zkinit` would be invalid: {error}"))?;
+    if !is_only(change, &old_manifest, &new_manifest) {
+        return Err("editing `.zkinit` would change more than this dependency".into());
+    }
 
     // What was required before, as far as it can still be resolved.
     let before = resolve_project(&root, &old_manifest, false)
         .map(|resolved| resolved.requires)
         .unwrap_or_default();
     let after = resolve_project(&root, &new_manifest, false).map_err(|error| error.to_string())?;
-
-    let known = before
-        .values()
-        .flatten()
-        .chain(&old_manifest.requires)
-        .copied()
-        .collect::<BTreeSet<_>>();
-    let mut introduced = BTreeMap::<&'static str, BTreeSet<String>>::new();
-    for (package, requires) in &after.requires {
-        for capability in requires
-            .iter()
-            .filter(|capability| !known.contains(capability))
-        {
-            introduced
-                .entry(capability.as_str())
-                .or_default()
-                .insert(package.clone());
-        }
-    }
+    let applied = summary(&old_manifest, before, &after);
 
     commit(
         (&manifest_path, &old_source, &new_source),
@@ -271,8 +344,63 @@ pub fn apply(start: &Path, change: &Change) -> Result<Applied, String> {
             &project::format_lockfile(&after.lock),
         ),
     )?;
-    Ok(Applied {
-        locked: after.lock.packages.len(),
-        introduced,
-    })
+    Ok(applied)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const OLD: &str = "project { name: \"a\"; version: \"0.1.0\"; type: application; entry: \"a.zrk\"; }\ndependencies { one: \"1\"; }\n";
+
+    fn parse(source: &str) -> ProjectManifest {
+        project::parse_manifest(source).expect("valid manifest")
+    }
+
+    #[test]
+    fn an_edit_that_changes_anything_else_is_refused() {
+        let add = Change::Add(Added {
+            name: "two".into(),
+            version: Some("^2".into()),
+            revision: None,
+            source: Source::Registry("default".into()),
+            development: false,
+        });
+        let remove = Change::Remove {
+            name: "one".into(),
+            development: false,
+        };
+        let old = parse(OLD);
+        let added = OLD.replace("one: \"1\";", "one: \"1\"; two: \"^2\";");
+        assert!(is_only(&add, &old, &parse(&added)));
+        assert!(is_only(
+            &remove,
+            &old,
+            &parse(&OLD.replace("one: \"1\";", ""))
+        ));
+        for wrong in [
+            OLD.to_string(),
+            added.replace("one: \"1\";", ""),
+            added.replace("\"^2\"", "\"^3\""),
+            added.replace("0.1.0", "0.2.0"),
+            format!("{added}source \"other\";\n"),
+        ] {
+            assert!(!is_only(&add, &old, &parse(&wrong)), "{wrong}");
+        }
+        assert!(!is_only(&remove, &old, &old));
+    }
+
+    #[test]
+    fn warnings_are_those_of_the_new_graph_and_safe_to_print() {
+        let after = Resolution {
+            lock: project::Lockfile {
+                packages: BTreeMap::new(),
+            },
+            requires: BTreeMap::new(),
+            warnings: vec!["yanked \u{1b}[2J\nforged".into()],
+        };
+        let applied = summary(&parse(OLD), BTreeMap::new(), &after);
+        assert_eq!(applied.warnings.len(), 1);
+        assert!(!applied.warnings[0].chars().any(char::is_control));
+    }
 }

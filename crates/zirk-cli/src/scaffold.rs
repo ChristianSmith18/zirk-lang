@@ -89,9 +89,12 @@ pub fn create(parent: &Path, name: &str) -> Result<PathBuf, String> {
             .map_err(|error| error.to_string())?;
     }
 
-    let unfinished = Unfinished(parent.join(format!(".zirk-new-{}", std::process::id())));
+    let aside = parent.join(format!(".zirk-new-{}", std::process::id()));
+    std::fs::create_dir(&aside)
+        .map_err(|error| format!("could not create `{}`: {error}", aside.display()))?;
+    // Only a directory created here is ours to remove.
+    let unfinished = Unfinished(aside);
     let written = (|| {
-        std::fs::create_dir(&unfinished.0)?;
         std::fs::create_dir(unfinished.0.join("src"))?;
         std::fs::write(unfinished.0.join(".zkinit"), &manifest)?;
         for (path, content) in FILES {
@@ -108,4 +111,26 @@ pub fn create(parent: &Path, name: &str) -> Result<PathBuf, String> {
     std::fs::rename(&unfinished.0, &target)
         .map_err(|error| format!("could not create `{name}`: {error}"))?;
     Ok(target)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_directory_that_was_already_there_is_left_alone() {
+        let parent = std::env::temp_dir().join(format!("zirk-scaffold-{}", std::process::id()));
+        let other = parent.join(format!(".zirk-new-{}", std::process::id()));
+        std::fs::create_dir_all(&other).expect("create");
+        std::fs::write(other.join("keep"), "kept").expect("write");
+
+        create(&parent, "hello").expect_err("the directory aside is taken");
+
+        assert_eq!(
+            std::fs::read_to_string(other.join("keep")).expect("kept"),
+            "kept"
+        );
+        assert!(!parent.join("hello").exists());
+        let _ = std::fs::remove_dir_all(parent);
+    }
 }

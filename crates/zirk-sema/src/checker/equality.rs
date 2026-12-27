@@ -134,7 +134,7 @@ impl Checker<'_> {
     }
 
     /// The types `ty` is built from.
-    fn parts(&self, ty: Type) -> Vec<Type> {
+    pub(super) fn parts(&self, ty: Type) -> Vec<Type> {
         match ty.base {
             Base::Instance(id) => self.generic_instances[id as usize].args.clone(),
             Base::EnumInstance(id) => self.enum_instances[id as usize].args.clone(),

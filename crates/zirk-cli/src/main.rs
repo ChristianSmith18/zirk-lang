@@ -236,6 +236,9 @@ fn change(change: &zirk_cli::dependencies::Change) -> i32 {
                 escape_display(name),
                 applied.locked
             );
+            for warning in &applied.warnings {
+                eprintln!("warning: {warning}");
+            }
             if !applied.introduced.is_empty() {
                 println!("The dependencies now require new capabilities:");
                 for (capability, packages) in &applied.introduced {

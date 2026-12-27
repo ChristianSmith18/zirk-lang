@@ -222,6 +222,52 @@ fn a_failed_equality_shows_what_the_values_hold() {
 }
 
 #[test]
+fn describing_an_enum_does_not_import_it() {
+    let shapes = "share enum Shape { Empty, Dot(x: Int32) }\n\
+                  share fn dot(): Shape { return Shape.Dot(1); }\n";
+    let uses = "import { assert, AssertionError } from std.testing;\n\
+                import { stdout } from std.io;\n\
+                import { dot } from \"./shapes\";\n\
+                try { assert.is_null(dot()); }\n\
+                catch AssertionError(e) { stdout.println(e.actual()); }\n";
+    let directory = fixture(
+        "enum-import",
+        &[
+            ("shapes.zrk", shapes),
+            ("main.zrk", uses),
+            ("later.zrk", &format!("{uses}inmut other = Shape.Empty;\n")),
+        ],
+    );
+
+    let report = run(&directory.join("main.zrk"));
+    assert!(report.contains("Dot(x: 1)"), "{report}");
+
+    let (accepted, errors) = check(&directory, "later.zrk");
+    assert!(!accepted, "`Shape` was never imported:\n{errors}");
+    assert!(errors.contains("Shape"), "{errors}");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn a_snapshot_of_a_value_without_text_is_a_compile_error() {
+    let directory = fixture(
+        "snapshot-record",
+        &[(
+            "a.spec.zrk",
+            "import { expect } from std.testing;\n\
+             type P = { x: Int32 };\n\
+             enum E { D(at: P) }\n\
+             @test\n\
+             fn s(): Void { inmut p: P = { x: 1 }; expect(E.D(p)).to_match_snapshot(); }\n",
+        )],
+    );
+    let (accepted, errors) = check(&directory, "a.spec.zrk");
+    assert!(!accepted);
+    assert!(errors.contains("has no text to store in a snapshot"), "{errors}");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
 fn assertions_that_cannot_work_are_compile_errors() {
     let directory = fixture(
         "rejected",

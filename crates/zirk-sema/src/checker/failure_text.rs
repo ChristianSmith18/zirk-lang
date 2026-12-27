@@ -5,6 +5,8 @@
 //! text is built by statements of the assertion rewrite that run only when the
 //! assertion fails. It is not a `to_string` of the type.
 
+use std::collections::HashSet;
+
 use super::testing::{Operand, Rewrite};
 use super::*;
 
@@ -38,6 +40,43 @@ impl Checker<'_> {
             .variants
             .iter()
             .any(|variant| !variant.associated.is_empty())
+    }
+
+    /// Whether the default text of a value would have to print a record, which
+    /// it cannot yet (task 8.45).
+    pub(super) fn holds_record(&self, ty: Type, seen: &mut HashSet<Base>) -> bool {
+        if !seen.insert(ty.base) {
+            return false;
+        }
+        let members: Vec<Type> = match ty.base {
+            Base::Shape(_) => return true,
+            Base::Class(id) => {
+                let class = &self.classes[id as usize];
+                if class.method("to_string").is_some() {
+                    return false;
+                }
+                class.fields.iter().map(|field| field.ty).collect()
+            }
+            Base::Enum(id) => self.fields_of(id),
+            Base::EnumInstance(id) => {
+                let instance = &self.enum_instances[id as usize];
+                let mut members = self.fields_of(instance.enum_id);
+                members.extend(instance.args.iter().copied());
+                members
+            }
+            _ => self.parts(ty),
+        };
+        members
+            .into_iter()
+            .any(|member| self.holds_record(member, seen))
+    }
+
+    fn fields_of(&self, id: u32) -> Vec<Type> {
+        self.enums[id as usize]
+            .variants
+            .iter()
+            .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+            .collect()
     }
 
     /// A `String` expression with the content of `value`, after the
@@ -80,7 +119,7 @@ impl Checker<'_> {
             return rewrite.text("<redacted>");
         }
         if !self.is_composite(ty) {
-            if !matches!(ty.base, Base::Union(_) | Base::Object) && self.is_printable(ty) {
+            if self.has_scalar_text(ty) {
                 return rewrite.interpolated(vec![InterpolatedPart::Expr(value)]);
             }
             return rewrite.text("<value>");
@@ -273,17 +312,13 @@ impl Checker<'_> {
         let declared = item.name.clone();
         let substitution: HashMap<u32, Type> = item.type_params.iter().copied().zip(args).collect();
         let variants = item.variants.clone();
-        // A pattern names the enum as this file does, which may not import it.
-        let file = rewrite.call.file;
-        let imports = self.imported.entry(file).or_default();
-        let name = match imports.iter().find(|(_, original)| **original == declared) {
-            Some((local, _)) => local.clone(),
-            None if !imports.contains_key(&declared) => {
-                imports.insert(declared.clone(), declared.clone());
-                declared.clone()
-            }
-            None => return rewrite.text("<value>"),
-        };
+        // A pattern names its enum, which the file may not import. The name it
+        // is given here cannot be written in source.
+        let name = format!("$failure_enum{id}");
+        self.imported
+            .entry(rewrite.call.file)
+            .or_default()
+            .insert(name.clone(), declared);
 
         let text = rewrite.fresh();
         let unknown = rewrite.text("<value>");
