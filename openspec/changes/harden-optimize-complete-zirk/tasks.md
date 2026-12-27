@@ -67,6 +67,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [ ] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
 - [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, comparing the variant and its fields as derived equality does, and report enums without the equality capability in the checker; verify native and interpreted runs.
+- [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 
 ## 9. Testing tools
 
