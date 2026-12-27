@@ -58,7 +58,7 @@ result:
 - `Link`: `create`, `is_link`, `read_target`.
 - `Temporary`: `file`, `directory`, and `close` on the returned path.
 
-Unix targets also provide `lock_shared_async`, `lock_exclusive_async`, and
+Native targets also provide `lock_shared_async`, `lock_exclusive_async`, and
 `FileWatcher.next_async`.
 
 These methods retain the same typed `Result`, path authorization, and size
@@ -182,6 +182,45 @@ when it has to copy.
 `File.remove(path)` removes one non-directory entry and needs write authority.
 It removes a link, not its target.
 
+## Windows behavior
+
+Locks, watchers, temporary files and directories, moves without replacement,
+and `Path.same_file` use the same operations, permissions, bounds, and errors
+as on Unix. **This Windows behavior is type-checked for
+`x86_64-pc-windows-msvc` but has not been run yet.**
+
+- **Paths.** A component that Windows would rewrite or reinterpret is
+  `InvalidPath`: a device name such as `NUL` or `COM1`, with or without an
+  extension; a `:` (alternate data stream); a trailing dot or space; and the
+  characters `< > " | ? *`. Device namespaces such as `\\.\` are rejected.
+  Names that are not valid Unicode are `InvalidPath`.
+- **Locks.** A lock covers one byte far past the file content, so it does not
+  block reads or writes. It conflicts with other `std.fs` locks and with any
+  program that locks a range including that byte. The waiting forms poll.
+- **Watchers.** One watch covers the whole tree of a recursive watcher and does
+  not look through junctions or symbolic links. It needs no `Overflow` when a
+  directory is created, removed, or renamed; `Overflow` means changes were
+  lost. A rename is reported as two `Renamed` events, old name then new. Event
+  paths use `\`. Removing the watched directory reports `Closed`.
+- **Temporaries.** Each one is created with an access list that admits only the
+  current user. `close` removes read-only entries and removes junctions and
+  links without entering them. The directory that holds a temporary cannot be
+  renamed or deleted while the temporary is open.
+- **Moves.** A move with `replace: false` is one rename that fails if the
+  destination exists. `Directory.move` with `replace: true` cannot replace an
+  existing directory.
+
+`FileError.Unsupported` remains only where the filesystem in use cannot give
+the guarantee:
+
+| Operation | Filesystem |
+| --- | --- |
+| `Temporary.file`, `Temporary.directory` | a volume without access control lists, such as FAT32 or exFAT |
+| locks, watchers, moves without replacement | a filesystem or network server that does not implement the host call |
+
+On every target, `Directory.copy` returns `Unsupported` for a tree that
+contains a symbolic link or a special file.
+
 ## Errors and support boundary
 
 `FileError` distinguishes invalid path/options, missing path, denied permission,
@@ -207,26 +246,26 @@ The implementation support matrix is:
 | Capability | macOS ARM64 | Linux x86_64 | Linux ARM64 | Windows x86_64 | Browser |
 | --- | --- | --- | --- | --- | --- |
 | Bounded directory operations, links, metadata | Implemented | Implemented | Implemented | Implemented; 10 focused native filesystem E2Es passed in [Actions run 40260247485](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40260247485) | Unsupported |
-| Single-file copy, move, remove | Implemented | Implemented | Implemented | Implemented, not natively tested; `replace: false` moves use a hard link | Unsupported |
-| `Path.same_file` | Implemented | Implemented | Implemented | `PathError.Unsupported` | Unsupported |
-| Temporary files and directories | Implemented | Implemented | Implemented | `FileError.Unsupported` | Unsupported |
-| Synchronous advisory file locks | Implemented | Implemented | Implemented | `FileError.Unsupported` | Unsupported |
-| No-replace directory move | Implemented | Implemented | Implemented | `FileError.Unsupported` | Unsupported |
-| Directory watchers | Implemented; create/close E2E passed | Native Actions run [40259785377](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40259785377): 25 filesystem runtime tests and 20 filesystem CLI E2Es passed | Runtime and watcher E2E passed in ARM64 container | `FileError.Unsupported` | Unsupported |
+| Single-file copy, move, remove | Implemented | Implemented | Implemented | Implemented; type-checked, not yet run | Unsupported |
+| `Path.same_file` | Implemented | Implemented | Implemented | Type-checked, not yet run | Unsupported |
+| Temporary files and directories | Implemented | Implemented | Implemented | Type-checked, not yet run | Unsupported |
+| Synchronous advisory file locks | Implemented | Implemented | Implemented | Type-checked, not yet run | Unsupported |
+| No-replace directory move | Implemented | Implemented | Implemented | Type-checked, not yet run | Unsupported |
+| Directory watchers | Implemented; create/close E2E passed | Native Actions run [40259785377](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40259785377): 25 filesystem runtime tests and 20 filesystem CLI E2Es passed | Runtime and watcher E2E passed in ARM64 container | Type-checked, not yet run | Unsupported |
 | Async file and directory iteration | Implemented; E2E covers sibling progress, typed errors, open/read/write/append | Native Actions run [40259785377](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40259785377): 25 filesystem runtime tests and 20 filesystem CLI E2Es passed | Runtime suite and 20 filesystem CLI E2E tests passed in ARM64 container | Focused native run [40260247485](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40260247485): 10 filesystem CLI E2Es (including async iteration) and 12 Windows runtime tests passed | Unsupported |
-| Async advisory-lock and watcher waits | Implemented; contention and watcher E2E passed | Native Actions run [40259785377](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40259785377): 25 filesystem runtime tests and 20 filesystem CLI E2Es passed | Runtime suite and async lock/watcher E2E tests passed in ARM64 container | `FileError.Unsupported`; MSVC target/test compilation passed | Unsupported |
+| Async advisory-lock and watcher waits | Implemented; contention and watcher E2E passed | Native Actions run [40259785377](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40259785377): 25 filesystem runtime tests and 20 filesystem CLI E2Es passed | Runtime suite and async lock/watcher E2E tests passed in ARM64 container | Type-checked, not yet run | Unsupported |
 
 Watcher creation, recursive-symlink containment, denied consent, bounded
 overflow, and close have focused macOS ARM64 tests. Linux ARM64 runtime and CLI
 E2E results come from an ARM64 container. Native Linux x86_64 conformance in
 Actions run [40259785377](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40259785377)
 passed 25 filesystem runtime tests and 20 filesystem CLI E2Es.
-Windows x86_64 `zirk-runtime` cross-compiles for the GNU and MSVC targets,
-including test-target compilation and typed unsupported lock and watcher paths.
-Native focused conformance also passes in [Actions run
+Windows x86_64 `zirk-runtime` and its tests type-check for the MSVC target.
+An earlier native focused run, made before Windows had locks, watchers,
+temporaries, or no-replace moves, passed in [Actions run
 40260247485](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40260247485):
 10 filesystem CLI E2Es and 12 Windows runtime tests, including Windows path
-grant matching, reparse-point checks, and documented unsupported outcomes. The
+grant matching, reparse-point checks, and the outcomes then unsupported. The
 full Windows workspace suite was not part of that focused run. Browser
 preflight rejects reachable filesystem effects before execution and is covered
 by focused browser tests.
