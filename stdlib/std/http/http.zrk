@@ -1156,12 +1156,451 @@ share class URLBuilder {
     private static build_error(): Result<URL, HTTPError> { return Error(HTTPError.InvalidUrl); }
 }
 
+// Errors of cookie values and cookie jars. No variant carries cookie text.
+share enum HTTPCookieError {
+    InvalidName,
+    InvalidValue,
+    InvalidDomain,
+    PublicSuffix,
+    InsecureOrigin,
+    InvalidPrefix,
+    InvalidPath,
+    TooLarge,
+    InvalidDocument,
+    UnsupportedVersion,
+    JarClosed,
+    JarLimit,
+}
+
+share enum HTTPSameSite {
+    Strict,
+    Lax,
+    None,
+}
+
+// Errors of creating a client that presents a certificate.
+share enum HTTPIdentityError {
+    InvalidCertificate,
+    InvalidPrivateKey,
+    KeyMismatch,
+    InvalidOrigin,
+    TooLarge,
+    ClientClosed,
+    PermissionDenied,
+    Cancelled,
+    Transport,
+    InvalidConfiguration,
+}
+
+// Bindings to the runtime's jar and client operations.
+class HTTPValueNative {
+    static cookie_operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, HTTPCookieError> {
+        return Error(HTTPCookieError.JarClosed);
+    }
+
+    static attach_operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, HTTPError> {
+        return Error(HTTPError.Transport);
+    }
+
+    static identity_operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, HTTPIdentityError> {
+        return Error(HTTPIdentityError.Transport);
+    }
+
+    static cookie(op: Int32, handle: UInt64, text: String): Result<String, HTTPCookieError> {
+        mut data: Array<Byte> = Array(0);
+        return HTTPValueNative.cookie_operation_native(op, handle, text, data);
+    }
+
+    // A one-byte string holding a control character used as a separator.
+    static separator(code: Int32): String {
+        mut bytes: Array<Byte> = Array(1);
+        bytes[0] = code as Byte;
+        return HTTPText.slice(bytes, 0, 1);
+    }
+}
+
+// One validated cookie. A null domain keeps the cookie on the host that set
+// it; a null path uses that request's default path; a null expiry makes a
+// session cookie. No rendering includes the value.
+share class Cookie {
+    private inmut name_value: String;
+    private inmut secret_value: String;
+    private inmut domain_value: String?;
+    private inmut path_value: String?;
+    private inmut expiry_value: Instant?;
+    private inmut secure_value: Boolean;
+    private inmut http_only_value: Boolean;
+    private inmut same_site_value: HTTPSameSite;
+
+    private construct(
+        name: String,
+        value: String,
+        domain: String?,
+        path: String?,
+        expires_at: Instant?,
+        secure: Boolean,
+        http_only: Boolean,
+        same_site: HTTPSameSite,
+    ) {
+        this.name_value = name;
+        this.secret_value = value;
+        this.domain_value = domain;
+        this.path_value = path;
+        this.expiry_value = expires_at;
+        this.secure_value = secure;
+        this.http_only_value = http_only;
+        this.same_site_value = same_site;
+    }
+
+    static create(
+        name: String,
+        value: String,
+        domain: String? = null,
+        path: String? = null,
+        expires_at: Instant? = null,
+        secure: Boolean = false,
+        http_only: Boolean = false,
+        same_site: HTTPSameSite = HTTPSameSite.Lax,
+    ): Result<Cookie, HTTPCookieError> {
+        if ! Cookie.valid_name(name) { return Cookie.failure(HTTPCookieError.InvalidName); }
+        if ! Cookie.valid_value(value) { return Cookie.failure(HTTPCookieError.InvalidValue); }
+        if name.bytes().length + value.bytes().length > 4096 {
+            return Cookie.failure(HTTPCookieError.TooLarge);
+        }
+        mut domain_text: String = domain ?? "";
+        mut host: String? = null;
+        if domain != null {
+            mut bytes = HTTPText.bytes_of(domain_text);
+            mut start: UInt64 = 0;
+            if bytes.length > 0 && bytes[0] == 46 as Byte { start = 1; }
+            mut stripped = HTTPText.slice(bytes, start, bytes.length);
+            if ! Cookie.valid_domain(stripped) {
+                return Cookie.failure(HTTPCookieError.InvalidDomain);
+            }
+            host = stripped;
+        }
+        mut path_text: String = path ?? "/";
+        if ! Cookie.valid_path(path_text) { return Cookie.failure(HTTPCookieError.InvalidPath); }
+        if same_site == HTTPSameSite.None && ! secure {
+            return Cookie.failure(HTTPCookieError.InsecureOrigin);
+        }
+        mut lower: String = name.to_lowercase();
+        if lower.starts_with("__secure-") && ! secure {
+            return Cookie.failure(HTTPCookieError.InvalidPrefix);
+        }
+        mut stated_path: String = path ?? "";
+        if lower.starts_with("__host-") && (! secure || domain_text != "" || stated_path != "/") {
+            return Cookie.failure(HTTPCookieError.InvalidPrefix);
+        }
+        return Ok<Cookie, HTTPCookieError>(
+            Cookie(name, value, host, path, expires_at, secure, http_only, same_site),
+        );
+    }
+
+    name(): String { return this.name_value; }
+    value(): String { return this.secret_value; }
+    domain(): String? { return this.domain_value; }
+    path(): String? { return this.path_value; }
+    expires_at(): Instant? { return this.expiry_value; }
+    secure(): Boolean { return this.secure_value; }
+    http_only(): Boolean { return this.http_only_value; }
+    same_site(): HTTPSameSite { return this.same_site_value; }
+
+    #override to_string(): String { return "Cookie({this.name_value}=<redacted>)"; }
+
+    // The fields in the order the runtime reads them.
+    encoded_fields(): String {
+        mut separator = HTTPValueNative.separator(31);
+        mut domain: String = this.domain_value ?? "";
+        mut path: String = this.path_value ?? "";
+        mut seconds: String = this.expiry_seconds();
+        mut secure: String = "0";
+        if this.secure_value { secure = "1"; }
+        mut http_only: String = "0";
+        if this.http_only_value { http_only = "1"; }
+        mut same_site: String = match this.same_site_value {
+            HTTPSameSite.Strict => "Strict";
+            HTTPSameSite.Lax => "Lax";
+            HTTPSameSite.None => "None";
+        };
+        mut fields: String = "{this.name_value}{separator}{this.secret_value}{separator}{domain}";
+        fields = "{fields}{separator}{path}{separator}{seconds}{separator}{secure}";
+        return "{fields}{separator}{http_only}{separator}{same_site}";
+    }
+
+    // The expiry as Unix seconds, or "" for a session cookie.
+    private expiry_seconds(): String {
+        mut origin: Int64 = 0;
+        mut text: String = "";
+        match Instant.from_unix_seconds(origin) {
+            Ok(epoch) => {
+                mut expiry: Instant? = this.expiry_value;
+                mut at: Instant = expiry ?? epoch;
+                if this.expiry_value != null {
+                    mut seconds: Int64 = at.unix_seconds;
+                    text = "{seconds}";
+                }
+            }
+            Error(_) => {}
+        };
+        return text;
+    }
+
+    private static failure(error: HTTPCookieError): Result<Cookie, HTTPCookieError> {
+        return Error(error);
+    }
+
+    private static valid_name(name: String): Boolean {
+        mut bytes = name.bytes();
+        if bytes.length == 0 { return false; }
+        for byte in bytes {
+            mut code = byte as Int32;
+            mut letter = (code >= 65 && code <= 90) || (code >= 97 && code <= 122)
+            || (code >= 48 && code <= 57);
+            mut punctuation = code == 33 || (code >= 35 && code <= 39) || code == 42
+            || code == 43 || code == 45 || code == 46 || code == 94 || code == 95
+            || code == 96 || code == 124 || code == 126;
+            if ! letter && ! punctuation { return false; }
+        }
+        return true;
+    }
+
+    // Visible ASCII without space, quote, comma, semicolon, or backslash,
+    // optionally enclosed in one pair of quotes.
+    private static valid_value(value: String): Boolean {
+        mut bytes = HTTPText.bytes_of(value);
+        mut start: UInt64 = 0;
+        mut end = bytes.length;
+        if end >= 2 && bytes[0] == 34 as Byte && bytes[end - 1] == 34 as Byte {
+            start = 1;
+            end = end - 1;
+        }
+        mut index = start;
+        while index < end {
+            mut code = bytes[index] as Int32;
+            if code < 33 || code > 126 || code == 34 || code == 44 || code == 59 || code == 92 {
+                return false;
+            }
+            index += 1;
+        }
+        return true;
+    }
+
+    private static valid_domain(domain: String): Boolean {
+        if domain == "" || HTTPText.has_control(domain) || domain.bytes().length > 253 {
+            return false;
+        }
+        for byte in domain.bytes() {
+            mut code = byte as Int32;
+            // space " # % , / ; ? @ \
+            if code == 32 || code == 34 || code == 35 || code == 37 || code == 44 || code == 47
+            || code == 59 || code == 63 || code == 64 || code == 92 {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    private static valid_path(path: String): Boolean {
+        mut bytes = HTTPText.bytes_of(path);
+        if bytes.length == 0 || bytes.length > 1024 || bytes[0] != 47 as Byte { return false; }
+        if bytes[bytes.length - 1] == 32 as Byte || HTTPText.has_control(path) { return false; }
+        return HTTPText.find(bytes, 59, 0) == bytes.length;
+    }
+}
+
+// What a jar holds for one cookie, without its value.
+share class HTTPCookieMetadata {
+    private inmut name_value: String;
+    private inmut domain_value: String;
+    private inmut host_only_value: Boolean;
+    private inmut path_value: String;
+    private inmut secure_value: Boolean;
+    private inmut http_only_value: Boolean;
+    private inmut same_site_value: HTTPSameSite;
+    private inmut expiry_value: Instant?;
+
+    private construct(
+        name: String,
+        domain: String,
+        host_only: Boolean,
+        path: String,
+        secure: Boolean,
+        http_only: Boolean,
+        same_site: HTTPSameSite,
+        expires_at: Instant?,
+    ) {
+        this.name_value = name;
+        this.domain_value = domain;
+        this.host_only_value = host_only;
+        this.path_value = path;
+        this.secure_value = secure;
+        this.http_only_value = http_only;
+        this.same_site_value = same_site;
+        this.expiry_value = expires_at;
+    }
+
+    name(): String { return this.name_value; }
+    domain(): String { return this.domain_value; }
+    host_only(): Boolean { return this.host_only_value; }
+    path(): String { return this.path_value; }
+    secure(): Boolean { return this.secure_value; }
+    http_only(): Boolean { return this.http_only_value; }
+    same_site(): HTTPSameSite { return this.same_site_value; }
+    expires_at(): Instant? { return this.expiry_value; }
+
+    static from_record(line: String): HTTPCookieMetadata {
+        mut separator: String = HTTPValueNative.separator(31);
+        mut fields = line.split(separator);
+        mut same_site: HTTPSameSite = HTTPSameSite.Lax;
+        if fields[6] == "Strict" { same_site = HTTPSameSite.Strict; }
+        if fields[6] == "None" { same_site = HTTPSameSite.None; }
+        mut expires_at: Instant? = null;
+        match Int64.parse(fields[7]) {
+            Ok(seconds) => {
+                match Instant.from_unix_seconds(seconds) {
+                    Ok(instant) => { expires_at = instant; }
+                    Error(_) => {}
+                };
+            }
+            Error(_) => {}
+        };
+        return HTTPCookieMetadata(
+            fields[0], fields[1], fields[2] == "1", fields[3], fields[4] == "1", fields[5] == "1",
+            same_site, expires_at,
+        );
+    }
+}
+
+// Caller-owned cookie storage. The library never writes it anywhere: export
+// returns a document that holds the cookie values, for the caller to keep.
+// Cookies added or imported follow the rules of received cookies.
+share class CookieJar {
+    private inmut handle: UInt64;
+
+    private construct(handle: UInt64) { this.handle = handle; }
+
+    static create(): Result<CookieJar, HTTPCookieError> {
+        return match HTTPValueNative.cookie(1, 0, "") {
+            Ok(text) => match UInt64.parse(text) {
+                Ok(handle) => CookieJar.created(CookieJar(handle));
+                Error(_) => CookieJar.create_error(HTTPCookieError.JarClosed);
+            };
+            Error(error) => CookieJar.create_error(error);
+        };
+    }
+
+    // The runtime's identifier of this jar; it grants nothing by itself.
+    id(): UInt64 { return this.handle; }
+
+    // Stores `cookie` as if a response from `origin` had set it.
+    add(origin: URL, cookie: Cookie): Result<Void, HTTPCookieError> {
+        mut text = "{origin.as_string()}{HTTPValueNative.separator(30)}{cookie.encoded_fields()}";
+        return CookieJar.done(HTTPValueNative.cookie(3, this.handle, text));
+    }
+
+    // Removes the cookie with exactly this domain, name, and path.
+    remove(domain: String, name: String, path: String = "/"): Result<Boolean, HTTPCookieError> {
+        mut separator = HTTPValueNative.separator(31);
+        if HTTPText.has_control(domain) || HTTPText.has_control(name) || HTTPText.has_control(path) {
+            return CookieJar.removed(false);
+        }
+        mut text = "{domain}{separator}{name}{separator}{path}";
+        return match HTTPValueNative.cookie(4, this.handle, text) {
+            Ok(removed) => CookieJar.removed(removed == "1");
+            Error(error) => CookieJar.remove_error(error);
+        };
+    }
+
+    clear(): Result<Void, HTTPCookieError> {
+        return CookieJar.done(HTTPValueNative.cookie(5, this.handle, ""));
+    }
+
+    // Unexpired cookies in the order they were first stored, without values.
+    cookies(): Result<List<HTTPCookieMetadata>, HTTPCookieError> {
+        return match HTTPValueNative.cookie(6, this.handle, "") {
+            Error(error) => CookieJar.list_error(error);
+            Ok(records) => {
+                mut cookies: List<HTTPCookieMetadata> = List();
+                if records != "" {
+                    mut separator: String = HTTPValueNative.separator(30);
+                    for line in records.split(separator) {
+                        cookies.add(HTTPCookieMetadata.from_record(line));
+                    }
+                }
+                CookieJar.listed(cookies);
+            }
+        };
+    }
+
+    export_document(include_session: Boolean = false): Result<String, HTTPCookieError> {
+        mut mode: String = "";
+        if include_session { mode = "session"; }
+        return HTTPValueNative.cookie(7, this.handle, mode);
+    }
+
+    // Adds the unexpired cookies of an exported document and returns how many.
+    // One invalid entry rejects the document and leaves the jar unchanged.
+    import_document(document: String): Result<UInt64, HTTPCookieError> {
+        return match HTTPValueNative.cookie(8, this.handle, document) {
+            Ok(text) => match UInt64.parse(text) {
+                Ok(count) => CookieJar.counted(count);
+                Error(_) => CookieJar.count_error(HTTPCookieError.InvalidDocument);
+            };
+            Error(error) => CookieJar.count_error(error);
+        };
+    }
+
+    // Releases the jar. A client it was attached to keeps using its cookies.
+    close(): Result<Void, HTTPCookieError> {
+        return CookieJar.done(HTTPValueNative.cookie(2, this.handle, ""));
+    }
+
+    #override to_string(): String { return "CookieJar(<redacted>)"; }
+
+    private static done(result: Result<String, HTTPCookieError>): Result<Void, HTTPCookieError> {
+        return match result {
+            Ok(_) => Ok<Void, HTTPCookieError>(CookieJar.unit());
+            Error(error) => Error<Void, HTTPCookieError>(error);
+        };
+    }
+
+    private static unit(): Void { return; }
+    private static created(jar: CookieJar): Result<CookieJar, HTTPCookieError> { return Ok(jar); }
+    private static create_error(error: HTTPCookieError): Result<CookieJar, HTTPCookieError> { return Error(error); }
+    private static removed(value: Boolean): Result<Boolean, HTTPCookieError> { return Ok(value); }
+    private static remove_error(error: HTTPCookieError): Result<Boolean, HTTPCookieError> { return Error(error); }
+    private static listed(cookies: List<HTTPCookieMetadata>): Result<List<HTTPCookieMetadata>, HTTPCookieError> {
+        return Ok(cookies);
+    }
+    private static list_error(error: HTTPCookieError): Result<List<HTTPCookieMetadata>, HTTPCookieError> {
+        return Error(error);
+    }
+    private static counted(value: UInt64): Result<UInt64, HTTPCookieError> { return Ok(value); }
+    private static count_error(error: HTTPCookieError): Result<UInt64, HTTPCookieError> { return Error(error); }
+}
+
 // A deliberately small first public response surface. The opaque response
 // body remains a managed Byte array and status_code preserves extension codes.
 share class HTTPResponse {
     private inmut status_code_value: Int32;
     private mut body_value: Array<Byte>;
-    private inmut header_data: Array<Byte>;
+    private mut header_data: Array<Byte>;
     private mut body_consumed: Boolean;
     // Nonzero only when this response body is produced by a registered
     // owner-task callback for server-side streaming.
@@ -1497,6 +1936,51 @@ share class HTTPResponse {
 
     private static body_bytes_error(error: HTTPError): Result<Array<Byte>, HTTPError> {
         return Error<Array<Byte>, HTTPError>(error);
+    }
+
+    // Appends one `Set-Cookie` field; the value is marked as sensitive.
+    set_cookie(cookie: Cookie): Result<Void, HTTPCookieError> {
+        return match HTTPValueNative.cookie(9, 0, cookie.encoded_fields()) {
+            Error(error) => HTTPResponse.cookie_error(error);
+            Ok(field) => this.append_cookie_field(field);
+        };
+    }
+
+    private append_cookie_field(field: String): Result<Void, HTTPCookieError> {
+        mut existing = this.header_data;
+        mut count: UInt64 = existing[0] as UInt64 + existing[1] as UInt64 * 256;
+        mut name = HTTPText.bytes_of("set-cookie");
+        mut value = HTTPText.bytes_of(field);
+        mut size: UInt64 = existing.length + 6 + name.length + value.length;
+        if count >= 256 || size > 65536 { return HTTPResponse.cookie_error(HTTPCookieError.TooLarge); }
+        count += 1;
+        mut encoded: Array<Byte> = Array(size);
+        mut index: UInt64 = 0;
+        while index < existing.length {
+            encoded[index] = existing[index];
+            index += 1;
+        }
+        encoded[0] = (count % 256) as Byte;
+        encoded[1] = (count / 256) as Byte;
+        mut cursor = existing.length;
+        // Bit 15 of the name length marks a sensitive field.
+        encoded[cursor] = name.length as Byte;
+        encoded[cursor + 1] = 128 as Byte;
+        encoded[cursor + 2] = (value.length % 256) as Byte;
+        encoded[cursor + 3] = ((value.length / 256) % 256) as Byte;
+        encoded[cursor + 4] = 0 as Byte;
+        encoded[cursor + 5] = 0 as Byte;
+        cursor += 6;
+        for byte in name { encoded[cursor] = byte; cursor += 1; }
+        for byte in value { encoded[cursor] = byte; cursor += 1; }
+        this.header_data = encoded;
+        return Ok<Void, HTTPCookieError>(HTTPResponse.no_value());
+    }
+
+    private static no_value(): Void { return; }
+
+    private static cookie_error(error: HTTPCookieError): Result<Void, HTTPCookieError> {
+        return Error(error);
     }
 
     // Header names are case-insensitive; the result keeps every repeated
@@ -2078,6 +2562,50 @@ share class HTTPRequest {
 
     header_values(name: String): Result<List<String>, HTTPError> {
         return HTTPRequest.request_header_values_native(this.header_data, name);
+    }
+
+    // The cookies the client sent, in order. Only name and value travel in a
+    // request; malformed pairs are skipped and at most 256 are read.
+    cookies(): List<Cookie> {
+        mut cookies: List<Cookie> = List();
+        match this.header_values("cookie") {
+            Ok(fields) => {
+                for field in fields {
+                    for pair in field.split(";") {
+                        if cookies.length < 256 {
+                            _ = HTTPRequest.add_cookie_pair(cookies, pair.trim());
+                        }
+                    }
+                }
+            }
+            Error(_) => {}
+        };
+        return cookies;
+    }
+
+    // The value of the first request cookie with this name.
+    cookie(name: String): String? {
+        for candidate in this.cookies() {
+            if candidate.name() == name { return candidate.value(); }
+        }
+        return null;
+    }
+
+    private static add_cookie_pair(cookies: List<Cookie>, pair: String): Boolean {
+        mut bytes = HTTPText.bytes_of(pair);
+        mut equals = HTTPText.find(bytes, 61, 0);
+        if equals >= bytes.length { return false; }
+        mut name = HTTPText.slice(bytes, 0, equals);
+        mut value = HTTPText.slice(bytes, equals + 1, bytes.length);
+        // A prefixed name arrives without the attributes it was set with.
+        mut secure = name.to_lowercase().starts_with("__");
+        mut path: String? = null;
+        if secure { path = "/"; }
+        match Cookie.create(name, value, path: path, secure: secure) {
+            Ok(cookie) => { cookies.add(cookie); }
+            Error(_) => {}
+        };
+        return true;
     }
 
     private static request_header_values_native(
@@ -5709,6 +6237,142 @@ share class HTTPClient {
     // Creates an isolated, memory-only cookie store owned by this client.
     enable_cookies(): Result<Void, HTTPError> {
         return HTTPClient.enable_cookies_native(this.handle);
+    }
+
+    // Replaces the client's cookie store with a caller-owned jar: requests
+    // send its matching cookies and responses update it.
+    attach_cookie_jar(jar: CookieJar): Result<Void, HTTPError> {
+        mut data: Array<Byte> = Array(0);
+        mut jar_id: UInt64 = jar.id();
+        mut jar_text: String = "{jar_id}";
+        return match HTTPValueNative.attach_operation_native(20, this.handle, jar_text, data) {
+            Ok(_) => HTTPClient.action_ok();
+            Error(error) => HTTPClient.action_error(error);
+        };
+    }
+
+    // Creates a client that presents a certificate, and only to the listed
+    // exact `https://host[:port]` origins. An empty `roots` uses the platform
+    // trust store.
+    static create_with_identity(
+        certificate_chain_der: Array<Array<Byte >>,
+        private_key_der: Array<Byte>,
+        origins: List<String>,
+        options: HTTPClientOptions,
+        roots: Array<Array<Byte >>,
+    ): Result<HTTPClient, HTTPIdentityError> {
+        mut created: Result<HTTPClient, HTTPError> = HTTPClient.create_error(HTTPError.Protocol);
+        if roots.length == 0 {
+            created = HTTPClient.create_with_options(options);
+        } else {
+            created = HTTPClient.create_with_options_and_trust_roots(options, roots);
+        }
+        return HTTPClient.apply_identity(created, certificate_chain_der, private_key_der, origins);
+    }
+
+    // The same, through a proxy. The proxy receives the certificate only when
+    // its own origin is listed.
+    static create_with_identity_and_proxy(
+        certificate_chain_der: Array<Array<Byte >>,
+        private_key_der: Array<Byte>,
+        origins: List<String>,
+        options: HTTPClientOptions,
+        proxy: HTTPProxy,
+        roots: Array<Array<Byte >>,
+    ): Result<HTTPClient, HTTPIdentityError> {
+        mut created: Result<HTTPClient, HTTPError> = HTTPClient.create_error(HTTPError.Protocol);
+        if roots.length == 0 {
+            created = HTTPClient.create_with_options_and_proxy(options, proxy);
+        } else {
+            created = HTTPClient.create_with_options_and_proxy_and_trust_roots(options, proxy, roots);
+        }
+        return HTTPClient.apply_identity(created, certificate_chain_der, private_key_der, origins);
+    }
+
+    private static apply_identity(
+        created: Result<HTTPClient, HTTPError>,
+        certificate_chain_der: Array<Array<Byte >>,
+        private_key_der: Array<Byte>,
+        origins: List<String>,
+    ): Result<HTTPClient, HTTPIdentityError> {
+        return match created {
+            Error(error) => match error {
+                HTTPError.PermissionDenied => HTTPClient.identity_error(HTTPIdentityError.PermissionDenied);
+                HTTPError.Cancelled => HTTPClient.identity_error(HTTPIdentityError.Cancelled);
+                HTTPError.Transport => HTTPClient.identity_error(HTTPIdentityError.Transport);
+                _ => HTTPClient.identity_error(HTTPIdentityError.InvalidConfiguration);
+            };
+            Ok(client) => client.present_identity(certificate_chain_der, private_key_der, origins);
+        };
+    }
+
+    private present_identity(
+        certificate_chain_der: Array<Array<Byte >>,
+        private_key_der: Array<Byte>,
+        origins: List<String>,
+    ): Result<HTTPClient, HTTPIdentityError> {
+        mut list: String = "";
+        mut separator: String = "";
+        for origin in origins {
+            if HTTPText.has_control(origin) {
+                _ = this.close();
+                return HTTPClient.identity_error(HTTPIdentityError.InvalidOrigin);
+            }
+            list = "{list}{separator}{origin}";
+            separator = "\n";
+        }
+        mut size: UInt64 = 8 + private_key_der.length;
+        for certificate in certificate_chain_der { size += 4 + certificate.length; }
+        if size > 2097152 {
+            _ = this.close();
+            return HTTPClient.identity_error(HTTPIdentityError.TooLarge);
+        }
+        mut data: Array<Byte> = Array(size);
+        mut cursor = HTTPClient.write_length(data, 0, certificate_chain_der.length);
+        for certificate in certificate_chain_der {
+            cursor = HTTPClient.write_block(data, cursor, certificate);
+        }
+        _ = HTTPClient.write_block(data, cursor, private_key_der);
+        mut outcome: Result<String, HTTPIdentityError> = HTTPValueNative.identity_operation_native(21, this.handle, list, data);
+        // The framed copy of the key does not outlive the call.
+        mut index: UInt64 = 0;
+        while index < data.length {
+            data[index] = 0 as Byte;
+            index += 1;
+        }
+        return match outcome {
+            Ok(_) => HTTPClient.identity_ok(this);
+            Error(error) => {
+                _ = this.close();
+                HTTPClient.identity_error(error);
+            }
+        };
+    }
+
+    private static write_length(data: Array<Byte>, cursor: UInt64, length: UInt64): UInt64 {
+        data[cursor] = (length % 256) as Byte;
+        data[cursor + 1] = ((length / 256) % 256) as Byte;
+        data[cursor + 2] = ((length / 65536) % 256) as Byte;
+        data[cursor + 3] = ((length / 16777216) % 256) as Byte;
+        return cursor + 4;
+    }
+
+    private static write_block(data: Array<Byte>, cursor: UInt64, block: Array<Byte>): UInt64 {
+        mut offset = HTTPClient.write_length(data, cursor, block.length);
+        mut index: UInt64 = 0;
+        while index < block.length {
+            data[offset + index] = block[index];
+            index += 1;
+        }
+        return offset + block.length;
+    }
+
+    private static identity_ok(client: HTTPClient): Result<HTTPClient, HTTPIdentityError> {
+        return Ok(client);
+    }
+
+    private static identity_error(error: HTTPIdentityError): Result<HTTPClient, HTTPIdentityError> {
+        return Error(error);
     }
 
     // Clears cookie values from this client's memory-only store.

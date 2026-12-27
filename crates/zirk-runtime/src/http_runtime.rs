@@ -4,13 +4,13 @@
 //! stack-heavy HTTP/2 client state machine runs on the native reactor thread
 //! and returns data through bounded channels; it never calls generated code.
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::task::{Context, Poll};
 #[cfg(feature = "http3")]
@@ -1869,6 +1869,7 @@ impl HttpReusableConnection {
         grant: Arc<EffectiveNetworkGrant>,
         timeouts: HttpTimeouts,
         tls_config: Option<Arc<crate::network_transport::RustlsClientConfig>>,
+        proxy_tls_config: Option<Arc<crate::network_transport::RustlsClientConfig>>,
         proxy: Option<&HttpProxy>,
         protocol_preference: HttpProtocolPreference,
     ) -> Result<Self, HttpRuntimeError> {
@@ -1921,8 +1922,13 @@ impl HttpReusableConnection {
                 )?)),
             };
         }
-        Ok(Self::Http1(Http1ReusableConnection::connect(
-            url, grant, timeouts, tls_config, proxy,
+        Ok(Self::Http1(Http1ReusableConnection::connect_with_proxy_tls(
+            url,
+            grant,
+            timeouts,
+            tls_config,
+            proxy_tls_config,
+            proxy,
         )?))
     }
 }
@@ -1933,6 +1939,19 @@ impl Http1ReusableConnection {
         grant: Arc<EffectiveNetworkGrant>,
         timeouts: HttpTimeouts,
         tls_config: Option<Arc<crate::network_transport::RustlsClientConfig>>,
+        proxy: Option<&HttpProxy>,
+    ) -> Result<Self, HttpRuntimeError> {
+        Self::connect_with_proxy_tls(url, grant, timeouts, tls_config.clone(), tls_config, proxy)
+    }
+
+    /// Like [`Self::connect`], with separate TLS settings for the destination
+    /// and the proxy so a destination identity is never shown to the proxy.
+    fn connect_with_proxy_tls(
+        url: &zirk_runtime_core::http_values::Url,
+        grant: Arc<EffectiveNetworkGrant>,
+        timeouts: HttpTimeouts,
+        tls_config: Option<Arc<crate::network_transport::RustlsClientConfig>>,
+        proxy_tls_config: Option<Arc<crate::network_transport::RustlsClientConfig>>,
         proxy: Option<&HttpProxy>,
     ) -> Result<Self, HttpRuntimeError> {
         if timeouts.connect.is_zero() || timeouts.response_headers.is_zero() {
@@ -1957,7 +1976,7 @@ impl Http1ReusableConnection {
                     _ => HttpRuntimeError::InvalidRequest,
                 })?;
             if proxy.as_str().starts_with("https://") {
-                let proxy_tls_config = tls_config.clone().unwrap_or_else(|| {
+                let proxy_tls_config = proxy_tls_config.unwrap_or_else(|| {
                     crate::network_transport::client_tls_config_for_http()
                         .expect("system TLS roots are initialized for HTTP clients")
                 });
@@ -2518,7 +2537,21 @@ pub struct HttpClientPool {
     http3_connections: HashMap<String, (Arc<crate::http3_transport::Http3ClientSession>, u64)>,
     #[cfg(feature = "http3")]
     http3_unavailable_until: HashMap<String, Instant>,
-    cookies: Option<CookieJar>,
+    cookies: Option<SharedCookieJar>,
+    identity: Option<PoolIdentity>,
+}
+
+/// A cookie jar a client shares with the caller that owns it.
+pub(crate) type SharedCookieJar = Arc<Mutex<CookieJar>>;
+
+/// A client certificate and the only origins that may receive it. Both
+/// configurations keep the pool's server verification and use their own
+/// session cache, so no resumable session crosses an identity boundary.
+struct PoolIdentity {
+    origins: HashSet<String>,
+    tcp: Arc<crate::network_transport::RustlsClientConfig>,
+    #[cfg(feature = "http3")]
+    http3: Arc<crate::network_transport::RustlsClientConfig>,
 }
 
 impl HttpClientPool {
@@ -2586,6 +2619,7 @@ impl HttpClientPool {
             #[cfg(feature = "http3")]
             http3_unavailable_until: HashMap::new(),
             cookies: None,
+            identity: None,
         })
     }
 
@@ -2653,13 +2687,118 @@ impl HttpClientPool {
 
     /// Enables an isolated, memory-only cookie jar for this client instance.
     pub fn enable_cookies(&mut self) {
-        self.cookies.get_or_insert_with(CookieJar::new);
+        self.cookies
+            .get_or_insert_with(|| Arc::new(Mutex::new(CookieJar::new())));
+    }
+
+    /// Replaces the client's cookie store with a caller-owned jar.
+    pub(crate) fn attach_cookie_jar(&mut self, jar: SharedCookieJar) {
+        self.cookies = Some(jar);
+    }
+
+    /// Presents `resolver`'s certificate to `origins` and to nothing else.
+    /// Idle connections are dropped so none predates the identity.
+    pub(crate) fn set_client_identity(
+        &mut self,
+        origins: HashSet<String>,
+        resolver: Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>,
+    ) -> Result<(), HttpRuntimeError> {
+        let with_identity = |base: Arc<crate::network_transport::RustlsClientConfig>| {
+            let mut config = (*base).clone();
+            config.client_auth_cert_resolver = Arc::clone(&resolver);
+            config.resumption = tokio_rustls::rustls::client::Resumption::in_memory_sessions(32);
+            Arc::new(config)
+        };
+        let base = match &self.tls_config {
+            Some(config) => Arc::clone(config),
+            None => crate::network_transport::client_tls_config_for_http()?,
+        };
+        #[cfg(feature = "http3")]
+        let http3 = match &self.tls_config {
+            Some(config) => Arc::clone(config),
+            None => crate::network_transport::client_tls_config_for_http3()?,
+        };
+        self.identity = Some(PoolIdentity {
+            origins,
+            tcp: with_identity(base),
+            #[cfg(feature = "http3")]
+            http3: with_identity(http3),
+        });
+        self.connections.clear();
+        #[cfg(feature = "http3")]
+        self.http3_connections.clear();
+        Ok(())
+    }
+
+    /// The TLS configuration for a connection to `origin`.
+    fn tls_config_for(
+        &self,
+        origin: &str,
+    ) -> Option<Arc<crate::network_transport::RustlsClientConfig>> {
+        match &self.identity {
+            Some(identity) if identity.origins.contains(origin) => Some(Arc::clone(&identity.tcp)),
+            _ => self.tls_config.clone(),
+        }
+    }
+
+    #[cfg(feature = "http3")]
+    fn http3_tls_config_for(
+        &self,
+        origin: &str,
+    ) -> Option<Arc<crate::network_transport::RustlsClientConfig>> {
+        match &self.identity {
+            Some(identity) if identity.origins.contains(origin) => {
+                Some(Arc::clone(&identity.http3))
+            }
+            _ => self.tls_config.clone(),
+        }
+    }
+
+    fn proxy_tls_config(&self) -> Option<Arc<crate::network_transport::RustlsClientConfig>> {
+        match &self.proxy {
+            Some(proxy) => self.tls_config_for(&proxy.origin()),
+            None => self.tls_config.clone(),
+        }
+    }
+
+    /// Adds the jar's cookies unless the caller wrote a `cookie` field.
+    fn add_jar_cookies(
+        &self,
+        request: &mut HttpRequestValues,
+        now: SystemTime,
+    ) -> Result<(), HttpRuntimeError> {
+        let Some(jar) = &self.cookies else {
+            return Ok(());
+        };
+        if request.headers.get("cookie").is_some() {
+            return Ok(());
+        }
+        let header = jar
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .cookie_header(
+                &request.url,
+                Some(&request.url),
+                false,
+                request.method.is_safe(),
+                now,
+            );
+        if let Some(header) = header {
+            request
+                .headers
+                .insert("cookie", header.as_str().as_bytes())
+                .map_err(|_| HttpRuntimeError::InvalidRequest)?;
+        }
+        Ok(())
     }
 
     /// Removes the client cookie jar and zeroizes stored cookie values.
     pub fn clear_cookies(&mut self) {
-        if let Some(cookies) = &mut self.cookies {
-            cookies.clear();
+        if let Some(cookies) = &self.cookies {
+            cookies
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clear();
         }
     }
 
@@ -2700,7 +2839,8 @@ impl HttpClientPool {
             &request.url,
             Arc::clone(&grant),
             self.timeouts,
-            self.tls_config.clone(),
+            self.tls_config_for(&origin),
+            self.proxy_tls_config(),
             self.proxy.as_ref(),
             self.protocol,
         )?;
@@ -2758,21 +2898,7 @@ impl HttpClientPool {
             });
         }
         let now = SystemTime::now();
-        if let Some(cookies) = &mut self.cookies
-            && request.headers.get("cookie").is_none()
-            && let Some(cookie_header) = cookies.cookie_header(
-                &request.url,
-                Some(&request.url),
-                false,
-                request.method.is_safe(),
-                now,
-            )
-        {
-            request
-                .headers
-                .insert("cookie", cookie_header.as_str().as_bytes())
-                .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        }
+        self.add_jar_cookies(&mut request, now)?;
         let timeouts = self.timeouts;
         if self.protocol == HttpProtocolPreference::Http3 {
             #[cfg(feature = "http3")]
@@ -2840,7 +2966,8 @@ impl HttpClientPool {
             &request.url,
             Arc::clone(&grant),
             timeouts,
-            self.tls_config.clone(),
+            self.tls_config_for(&origin),
+            self.proxy_tls_config(),
             self.proxy.as_ref(),
             self.protocol,
         )?;
@@ -2884,21 +3011,7 @@ impl HttpClientPool {
                 }
                 _ => HttpRuntimeError::InvalidRequest,
             })?;
-        if let Some(cookies) = &mut self.cookies
-            && request.headers.get("cookie").is_none()
-            && let Some(cookie_header) = cookies.cookie_header(
-                &request.url,
-                Some(&request.url),
-                false,
-                request.method.is_safe(),
-                SystemTime::now(),
-            )
-        {
-            request
-                .headers
-                .insert("cookie", cookie_header.as_str().as_bytes())
-                .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        }
+        self.add_jar_cookies(request, SystemTime::now())?;
         let origin = request.url.origin();
         if automatic {
             let now = Instant::now();
@@ -2935,7 +3048,7 @@ impl HttpClientPool {
             parsed_origin,
             Arc::clone(grant),
             self.timeouts.connect,
-            self.tls_config.clone(),
+            self.http3_tls_config_for(&origin),
         ) {
             Ok(session) => session,
             Err(error)
@@ -3137,21 +3250,7 @@ impl HttpClientPool {
                     _ => HttpRuntimeError::InvalidRequest,
                 })?;
         }
-        if let Some(cookies) = &mut self.cookies
-            && request.headers.get("cookie").is_none()
-            && let Some(cookie_header) = cookies.cookie_header(
-                &request.url,
-                Some(&request.url),
-                false,
-                request.method.is_safe(),
-                SystemTime::now(),
-            )
-        {
-            request
-                .headers
-                .insert("cookie", cookie_header.as_str().as_bytes())
-                .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        }
+        self.add_jar_cookies(&mut request, SystemTime::now())?;
         #[cfg(feature = "http3")]
         if self.protocol == HttpProtocolPreference::Http3
             || (self.protocol == HttpProtocolPreference::Auto
@@ -3193,7 +3292,8 @@ impl HttpClientPool {
                 &request.url,
                 Arc::clone(&grant),
                 timeouts,
-                self.tls_config.clone(),
+                self.tls_config_for(&origin),
+                self.proxy_tls_config(),
                 self.proxy.as_ref(),
                 self.protocol,
             )?,
@@ -3254,21 +3354,7 @@ impl HttpClientPool {
         else {
             return Ok(None);
         };
-        if let Some(cookies) = &mut self.cookies
-            && request.headers.get("cookie").is_none()
-            && let Some(cookie_header) = cookies.cookie_header(
-                &request.url,
-                Some(&request.url),
-                false,
-                request.method.is_safe(),
-                SystemTime::now(),
-            )
-        {
-            request
-                .headers
-                .insert("cookie", cookie_header.as_str().as_bytes())
-                .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-        }
+        self.add_jar_cookies(request, SystemTime::now())?;
         self.sequence = self.sequence.wrapping_add(1).max(1);
         if let Some((_, last_used)) = self.connections.get_mut(&origin) {
             *last_used = self.sequence;
@@ -3314,9 +3400,10 @@ impl HttpClientPool {
         request_url: &zirk_runtime_core::http_values::Url,
         now: SystemTime,
     ) {
-        let Some(jar) = &mut self.cookies else {
+        let Some(jar) = &self.cookies else {
             return;
         };
+        let mut jar = jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         for value in headers.get_all("set-cookie").into_iter().flatten() {
             let _ = jar.store_set_cookie(request_url, value.as_bytes(), now);
         }
@@ -6745,9 +6832,9 @@ mod tests {
             let mut client = HttpClientPool::new(1, timeouts).unwrap();
             assert!(client.cookies.is_none());
             client.enable_cookies();
-            assert!(client.cookies.as_ref().is_some_and(CookieJar::is_empty));
+            assert!(client.cookies.as_ref().is_some_and(|jar| jar.lock().unwrap().is_empty()));
             client.clear_cookies();
-            assert!(client.cookies.as_ref().is_some_and(CookieJar::is_empty));
+            assert!(client.cookies.as_ref().is_some_and(|jar| jar.lock().unwrap().is_empty()));
             client.close();
             0
         });

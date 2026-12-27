@@ -64,6 +64,7 @@ mod filesystem;
 mod http3_transport;
 pub mod http_api;
 pub mod http_runtime;
+mod http_value_api;
 pub mod local_transport;
 mod priority_queue;
 // The cooperative executor (`ADR-017`): `zirk_rt_run_main` drives it, and

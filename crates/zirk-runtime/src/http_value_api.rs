@@ -1,0 +1,317 @@
+//! Operations on caller-owned cookie jars and on a client's cookie store and
+//! TLS identity, behind one `(operation, handle, text, data)` entry point.
+//!
+//! Cookie values, private keys, and documents are never written to
+//! diagnostics. Error numbers are the discriminants of the Zirk enum the
+//! calling declaration returns.
+
+use std::collections::{HashMap, HashSet};
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::SystemTime;
+
+use zeroize::Zeroizing;
+use zirk_runtime_core::http_cookie::{
+    CookieError, CookieFields, CookieJar, SameSite, serialize_set_cookie,
+};
+use zirk_runtime_core::http_values::Url;
+
+use crate::http_api::HttpUrlOut;
+use crate::http_runtime::SharedCookieJar;
+
+const MAX_COOKIE_JARS: usize = 256;
+const MAX_IDENTITY_ORIGINS: usize = 32;
+const MAX_TEXT_BYTES: usize = 4 * 1024 * 1024;
+const MAX_DATA_BYTES: usize = 2 * 1024 * 1024;
+/// Separates the fields of one cookie, which cannot contain control text.
+const FIELD: char = '\u{1f}';
+const RECORD: char = '\u{1e}';
+
+// `HTTPCookieError` discriminants.
+const INVALID_NAME_OR_VALUE: i32 = 1;
+const INVALID_DOMAIN: i32 = 2;
+const PUBLIC_SUFFIX: i32 = 3;
+const INSECURE_ORIGIN: i32 = 4;
+const INVALID_PREFIX: i32 = 5;
+const INVALID_PATH: i32 = 6;
+const TOO_LARGE: i32 = 7;
+const INVALID_DOCUMENT: i32 = 8;
+const UNSUPPORTED_VERSION: i32 = 9;
+const JAR_CLOSED: i32 = 10;
+const JAR_LIMIT: i32 = 11;
+
+// `HTTPIdentityError` discriminants.
+const INVALID_CERTIFICATE: i32 = 0;
+const INVALID_PRIVATE_KEY: i32 = 1;
+const KEY_MISMATCH: i32 = 2;
+const INVALID_ORIGIN: i32 = 3;
+const IDENTITY_TOO_LARGE: i32 = 4;
+const IDENTITY_CLIENT_CLOSED: i32 = 5;
+const IDENTITY_PERMISSION_DENIED: i32 = 6;
+const IDENTITY_CANCELLED: i32 = 7;
+const IDENTITY_TRANSPORT: i32 = 8;
+
+// `HTTPError` discriminants.
+const HTTP_PERMISSION_DENIED: i32 = 1;
+const HTTP_TRANSPORT: i32 = 2;
+const HTTP_CANCELLED: i32 = 7;
+
+static JARS: OnceLock<Mutex<HashMap<u64, SharedCookieJar>>> = OnceLock::new();
+static NEXT_JAR: AtomicU64 = AtomicU64::new(1);
+
+fn jars() -> std::sync::MutexGuard<'static, HashMap<u64, SharedCookieJar>> {
+    JARS.get_or_init(Mutex::default)
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn jar(handle: u64) -> Result<SharedCookieJar, i32> {
+    jars().get(&handle).cloned().ok_or(JAR_CLOSED)
+}
+
+fn with_jar<T>(handle: u64, use_jar: impl FnOnce(&mut CookieJar) -> T) -> Result<T, i32> {
+    let jar = jar(handle)?;
+    let mut jar = jar.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    Ok(use_jar(&mut jar))
+}
+
+fn cookie_error(error: CookieError) -> i32 {
+    match error {
+        CookieError::InvalidSyntax => INVALID_NAME_OR_VALUE,
+        CookieError::InvalidDomain => INVALID_DOMAIN,
+        CookieError::PublicSuffix => PUBLIC_SUFFIX,
+        CookieError::InvalidOrigin | CookieError::SecureOverlay => INSECURE_ORIGIN,
+        CookieError::InvalidPrefix => INVALID_PREFIX,
+        CookieError::TooLarge => TOO_LARGE,
+        CookieError::InvalidDocument => INVALID_DOCUMENT,
+        CookieError::UnsupportedVersion => UNSUPPORTED_VERSION,
+    }
+}
+
+/// Fields in order: name, value, domain, path, expiry seconds, secure,
+/// HTTP-only, same-site. An empty domain, path, or expiry is absent.
+fn cookie_fields(text: &str) -> Result<CookieFields<'_>, i32> {
+    let fields: Vec<&str> = text.split(FIELD).collect();
+    let [name, value, domain, path, expires, secure, http_only, same_site] = fields[..] else {
+        return Err(INVALID_NAME_OR_VALUE);
+    };
+    Ok(CookieFields {
+        name,
+        value,
+        domain: (!domain.is_empty()).then_some(domain),
+        path: (!path.is_empty()).then_some(path),
+        expires: if expires.is_empty() {
+            None
+        } else {
+            Some(expires.parse().map_err(|_| INVALID_NAME_OR_VALUE)?)
+        },
+        secure: secure == "1",
+        http_only: http_only == "1",
+        same_site: Some(match same_site {
+            "Strict" => SameSite::Strict,
+            "None" => SameSite::None,
+            _ => SameSite::Lax,
+        }),
+    })
+}
+
+fn cookie_operation(op: i32, handle: u64, text: &str) -> Result<String, i32> {
+    let now = SystemTime::now();
+    match op {
+        1 => {
+            let mut jars = jars();
+            if jars.len() >= MAX_COOKIE_JARS {
+                return Err(JAR_LIMIT);
+            }
+            let handle = NEXT_JAR.fetch_add(1, Ordering::Relaxed);
+            jars.insert(handle, SharedCookieJar::default());
+            Ok(handle.to_string())
+        }
+        2 => {
+            jars().remove(&handle);
+            Ok(String::new())
+        }
+        3 => {
+            let (origin, fields) = text.split_once(RECORD).ok_or(INVALID_DOMAIN)?;
+            let origin = Url::parse(origin).map_err(|_| INVALID_DOMAIN)?;
+            let fields = cookie_fields(fields)?;
+            with_jar(handle, |jar| jar.insert(&origin, &fields, now))?
+                .map(|()| String::new())
+                .map_err(cookie_error)
+        }
+        4 => {
+            let fields: Vec<&str> = text.split(FIELD).collect();
+            let [domain, name, path] = fields[..] else {
+                return Err(INVALID_NAME_OR_VALUE);
+            };
+            with_jar(handle, |jar| jar.remove(domain, name, path))
+                .map(|removed| if removed { "1" } else { "0" }.to_owned())
+        }
+        5 => with_jar(handle, CookieJar::clear).map(|()| String::new()),
+        6 => with_jar(handle, |jar| {
+            jar.metadata(now)
+                .into_iter()
+                .map(|cookie| {
+                    [
+                        cookie.name,
+                        cookie.domain,
+                        u8::from(cookie.host_only).to_string(),
+                        cookie.path,
+                        u8::from(cookie.secure).to_string(),
+                        u8::from(cookie.http_only).to_string(),
+                        format!("{:?}", cookie.same_site),
+                        cookie
+                            .expires
+                            .map(|expires| expires.to_string())
+                            .unwrap_or_default(),
+                    ]
+                    .join("\u{1f}")
+                })
+                .collect::<Vec<_>>()
+                .join("\u{1e}")
+        }),
+        7 => with_jar(handle, |jar| jar.export(text == "session", now).to_string()),
+        8 => with_jar(handle, |jar| jar.import(text, now))?
+            .map(|restored| restored.to_string())
+            .map_err(cookie_error),
+        9 => serialize_set_cookie(&cookie_fields(text)?)
+            .map(|field| field.to_string())
+            .map_err(|error| match error {
+                CookieError::InvalidSyntax => INVALID_PATH,
+                other => cookie_error(other),
+            }),
+        _ => Err(JAR_CLOSED),
+    }
+}
+
+/// Reads `count, (length, bytes)*` followed by `length, key`.
+fn decode_identity(data: &[u8]) -> Option<(Vec<Vec<u8>>, &[u8])> {
+    fn number(data: &[u8], offset: &mut usize) -> Option<usize> {
+        let bytes = data.get(*offset..*offset + 4)?;
+        *offset += 4;
+        usize::try_from(u32::from_le_bytes(bytes.try_into().ok()?)).ok()
+    }
+    fn block<'a>(data: &'a [u8], offset: &mut usize) -> Option<&'a [u8]> {
+        let length = number(data, offset)?;
+        let bytes = data.get(*offset..offset.checked_add(length)?)?;
+        *offset += length;
+        Some(bytes)
+    }
+    let mut offset = 0;
+    let count = number(data, &mut offset)?;
+    if count > 64 {
+        return None;
+    }
+    let chain = (0..count)
+        .map(|_| block(data, &mut offset).map(<[u8]>::to_vec))
+        .collect::<Option<Vec<_>>>()?;
+    let key = block(data, &mut offset)?;
+    (offset == data.len()).then_some((chain, key))
+}
+
+/// Accepts `https://host[:port]`, with nothing after the authority.
+fn identity_origin(text: &str) -> Option<String> {
+    let url = Url::parse(text).ok()?;
+    let exact = url.scheme() == "https"
+        && url.path() == "/"
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && !text.contains(['*', '?', '#', '@', '\\'])
+        && text
+            .split_once("://")
+            .is_some_and(|(_, rest)| rest.trim_end_matches('/').find('/').is_none());
+    exact.then(|| url.origin())
+}
+
+fn set_identity(handle: u64, origins: &str, data: &[u8]) -> Result<String, i32> {
+    use crate::network_transport::ClientIdentityError;
+
+    let origins: HashSet<String> = origins
+        .split('\n')
+        .map(|origin| identity_origin(origin).ok_or(INVALID_ORIGIN))
+        .collect::<Result<_, _>>()?;
+    if origins.len() > MAX_IDENTITY_ORIGINS {
+        return Err(IDENTITY_TOO_LARGE);
+    }
+    let (chain, key) = decode_identity(data).ok_or(IDENTITY_TOO_LARGE)?;
+    let resolver = crate::network_transport::client_identity_resolver(chain, key).map_err(
+        |error| match error {
+            ClientIdentityError::InvalidCertificate => INVALID_CERTIFICATE,
+            ClientIdentityError::InvalidPrivateKey => INVALID_PRIVATE_KEY,
+            ClientIdentityError::KeyMismatch => KEY_MISMATCH,
+            ClientIdentityError::TooLarge => IDENTITY_TOO_LARGE,
+        },
+    )?;
+    crate::http_api::with_client_pool(handle, |pool| {
+        pool.set_client_identity(origins, resolver)
+    })
+    .map_err(|error| match error {
+        1 => IDENTITY_PERMISSION_DENIED,
+        7 => IDENTITY_CANCELLED,
+        _ => IDENTITY_CLIENT_CLOSED,
+    })?
+    .map_err(|_| IDENTITY_TRANSPORT)?;
+    Ok(String::new())
+}
+
+fn attach_jar(client: u64, jar_handle: &str) -> Result<String, i32> {
+    let jar = jar_handle
+        .parse()
+        .ok()
+        .and_then(|handle| jar(handle).ok())
+        .ok_or(HTTP_TRANSPORT)?;
+    crate::http_api::with_client_pool(client, |pool| pool.attach_cookie_jar(Arc::clone(&jar)))
+        .map_err(|error| match error {
+            1 => HTTP_PERMISSION_DENIED,
+            7 => HTTP_CANCELLED,
+            _ => HTTP_TRANSPORT,
+        })?;
+    Ok(String::new())
+}
+
+/// Runs one jar or client operation. Operations 1–9 use jars and report
+/// `HTTPCookieError`; 20 attaches a jar and reports `HTTPError`; 21 sets a
+/// client identity and reports `HTTPIdentityError`.
+///
+/// # Safety
+/// `text` must be a live Zirk `String`, `data` a live `Array<Byte>`, and `out`
+/// writable `HttpUrlOut` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_http_value_operation(
+    op: i32,
+    handle: u64,
+    text: *const c_void,
+    data: *mut c_void,
+    out: *mut HttpUrlOut,
+) {
+    if out.is_null() {
+        return;
+    }
+    let outcome = (|| {
+        let text = unsafe { crate::string::borrow(text) }.ok_or(0)?;
+        // Copied before any allocation or suspension can move the handle.
+        let text = Zeroizing::new(unsafe { text.as_str() }.to_owned());
+        if text.len() > MAX_TEXT_BYTES {
+            return Err(TOO_LARGE);
+        }
+        match op {
+            20 => attach_jar(handle, &text),
+            21 => {
+                let data = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
+                    .map(Zeroizing::new)
+                    .ok_or(IDENTITY_TOO_LARGE)?;
+                set_identity(handle, &text, &data)
+            }
+            _ => cookie_operation(op, handle, &text),
+        }
+    })();
+    let outcome = match outcome {
+        Ok(value) => {
+            let value = Zeroizing::new(value);
+            HttpUrlOut::ok(crate::string::alloc_owned(&value))
+        }
+        Err(error) => HttpUrlOut::error(error),
+    };
+    unsafe { out.write(outcome) };
+}
