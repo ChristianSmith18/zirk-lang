@@ -934,7 +934,8 @@ impl UdpDatagramSocket {
             return Err(NetworkTransportError::BufferLimitExceeded);
         }
         self.required_size.set(0);
-        // Room for any datagram, so an oversized one reports its true size.
+        // Room for any datagram, so an oversized one reports its true size and
+        // Windows never refuses it with `WSAEMSGSIZE`.
         let mut buffer = vec![0; MAX_UDP_IPV6_DATAGRAM_BYTES + 1];
         let timeout = self.options.read_timeout.unwrap_or(timeout);
         let (length, peer) = map_wait(crate::network_future::block_on_current(async {
@@ -2646,7 +2647,7 @@ mod tests {
             .unwrap(),
         );
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::connect(peer, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(socket.send(b"hello", Duration::from_secs(1)), Ok(5));
             let mut buffer = [0; 32];
@@ -2660,6 +2661,7 @@ mod tests {
             );
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2751,7 +2753,7 @@ mod tests {
             )
             .unwrap(),
         );
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::connect(peer, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(socket.send(b"request", Duration::from_secs(1)), Ok(7));
             let mut request = [0; 32];
@@ -2764,6 +2766,7 @@ mod tests {
             );
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2791,7 +2794,7 @@ mod tests {
             .set_read_timeout(Some(Duration::from_secs(1)))
             .unwrap();
 
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
             sender_socket.send_to(b"query", local).unwrap();
             let (message, peer) = socket.receive(32, Duration::from_secs(1)).unwrap();
@@ -2807,6 +2810,7 @@ mod tests {
             assert_eq!(peer, local);
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]
@@ -2829,7 +2833,7 @@ mod tests {
             )
             .unwrap(),
         );
-        Executor::new().run_with_root(move || {
+        let outcome = Executor::new().run_with_root(move || {
             let mut socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
             assert_eq!(
                 socket.join_multicast(destination.ip()),
@@ -2842,6 +2846,7 @@ mod tests {
             assert!(socket.multicast_memberships.is_empty());
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     /// Written past the test harness's capture, so a skip is always seen.

@@ -92,10 +92,8 @@ impl FunctionLowering<'_> {
         ty: Type,
         span: Span,
     ) -> Operand {
-        // Held whatever the right operand is: the comparison consumes both.
-        let held = self.lower_and_hold(&expr.left, true);
+        let left = self.lower_expr(&expr.left);
         let right = self.lower_expr_as(&expr.right, self.ir_type(ty));
-        let left = self.reload(held, expr.left.span());
         let result = self.emit_equals(ty, left, right, span);
         if expr.op == ast::BinaryOp::NotEq {
             return self.emit(
@@ -184,39 +182,48 @@ impl FunctionLowering<'_> {
         substitution.hash(&mut hasher);
         let name = format!("equals${:016x}", hasher.finish());
         // Recorded before building, so a recursive type calls itself.
-        if !self.module.equality_functions.insert(name.clone()) {
-            return name;
+        let functions = &mut self.module.equality_functions;
+        if functions.requested.insert(name.clone()) {
+            functions.pending.push(PendingEquality {
+                name: name.clone(),
+                ty,
+                ir,
+                substitution: self.type_substitution.clone(),
+                span,
+            });
         }
-        let mut inner = FunctionLowering::new(
-            self.module,
-            self.checked,
-            self.declarations,
-            self.instance_base,
-            self.enum_instance_base,
-        );
-        inner.return_type = IrType::Boolean;
-        inner.type_substitution = self.type_substitution.clone();
-        let entry = inner.new_block();
-        inner.current = entry;
-        inner.scopes.push(HashMap::new());
-        let left = inner.declare_slot("<equals.left>", ir, span);
-        let right = inner.declare_slot("<equals.right>", ir, span);
-        inner.lower_equality_body(ty, ir, left, right, span);
-        inner.scopes.pop();
-        let nested = std::mem::take(&mut inner.lifted);
+        name
+    }
+
+    /// The function `pending` asked for, and the lambdas lifted from its body.
+    pub(super) fn run_equality(mut self, pending: PendingEquality) -> (Function, Vec<Function>) {
+        let PendingEquality {
+            name,
+            ty,
+            ir,
+            substitution,
+            span,
+        } = pending;
+        self.return_type = IrType::Boolean;
+        self.type_substitution = substitution;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        let left = self.declare_slot("<equals.left>", ir, span);
+        let right = self.declare_slot("<equals.right>", ir, span);
+        self.lower_equality_body(ty, ir, left, right, span);
+        self.scopes.pop();
         let function = Function {
-            name: name.clone(),
+            name,
             params: vec![left, right],
             return_type: IrType::Boolean,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
-            slots: inner.slots,
-            blocks: inner.blocks,
+            gc_roots: gc_roots_of(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
             entry,
             span,
         };
-        self.lifted.extend(nested);
-        self.lifted.push(function);
-        name
+        (function, self.lifted)
     }
 
     fn lower_equality_body(

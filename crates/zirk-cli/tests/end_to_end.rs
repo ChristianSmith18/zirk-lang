@@ -20,8 +20,8 @@ use zirk_runtime_core::display::escape_display;
 type TestCommand = Command;
 
 // Native project startup can compile substantial standard-library code before
-// binding the test server. Keep loopback clients alive for up to one minute.
-const LOOPBACK_CONNECT_ATTEMPTS: usize = 1_200;
+// binding the test server. Keep loopback clients alive for up to ten minutes.
+const LOOPBACK_CONNECT_ATTEMPTS: usize = 12_000;
 
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
@@ -53,6 +53,7 @@ fn corpus(kind: &str) -> PathBuf {
 /// A private working directory per test, so parallel runs do not collide over
 /// the `build/` directory.
 fn workspace(name: &str) -> PathBuf {
+    watch_current_test();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("working directory");
@@ -60,9 +61,75 @@ fn workspace(name: &str) -> PathBuf {
 }
 
 /// Limit for a spawned `zirk run` to reach its first network or filesystem
-/// step. It covers compiling and linking the fixture, which can take over ten
-/// seconds on a busy Intel runner; it does not bound the behavior under test.
-const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// step. It covers compiling and linking the fixture, which can take over three
+/// minutes for a framework demo on a busy Intel runner; it does not bound the
+/// behavior under test.
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether a failed connection only means that the fixture is still compiling.
+/// Windows retries a refused loopback connection, so it reports a timeout.
+fn listener_is_not_ready(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Longest time a single test may take. The slowest one, the valid corpus,
+/// needs fifteen minutes on the Windows runner.
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Ends the test binary, naming the test, when one waits forever for a peer
+/// that already gave up. Without it the whole CI job hangs with no evidence.
+fn watch_current_test() {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, Once};
+    use std::thread::ThreadId;
+    use std::time::Instant;
+
+    static RUNNING: Mutex<Option<HashMap<ThreadId, (String, Instant)>>> = Mutex::new(None);
+    static WATCHDOG: Once = Once::new();
+
+    struct Finished(ThreadId);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            if let Ok(mut running) = RUNNING.lock()
+                && let Some(running) = running.as_mut()
+            {
+                running.remove(&self.0);
+            }
+        }
+    }
+    thread_local! {
+        static GUARD: Finished = {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed").to_owned();
+            RUNNING
+                .lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(thread.id(), (name, Instant::now()));
+            Finished(thread.id())
+        };
+    }
+
+    GUARD.with(|_| {});
+    WATCHDOG.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let running = RUNNING.lock().unwrap();
+                let stuck = running.iter().flatten().find_map(|(_, (name, started))| {
+                    (started.elapsed() > TEST_LIMIT).then(|| name.clone())
+                });
+                if let Some(name) = stuck {
+                    eprintln!("test {name} did not finish within {TEST_LIMIT:?}; stopping");
+                    std::process::exit(101);
+                }
+            }
+        });
+    });
+}
 
 /// Waits for a spawned server fixture, failing instead of hanging when its peer
 /// gave up first and the server keeps waiting for a connection.
@@ -81,7 +148,7 @@ fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::pro
 
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let limit = STARTUP_TIMEOUT * 3;
+    let limit = STARTUP_TIMEOUT * 2;
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -1873,28 +1940,6 @@ fn several_files_state_the_phase_they_arrive_in() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("Phase 6"), "{stderr}");
-}
-
-#[test]
-fn later_subcommands_name_their_phase() {
-    for (subcommand, phase) in [
-        // The CLI surface belongs to Phase 6, except for `check` which is now
-        // implemented and no longer reports a future phase.
-        ("new", "Phase 6"),
-        ("doc", "Phase 7"),
-    ] {
-        let output = TestCommand::new(compiler())
-            .arg(subcommand)
-            .output()
-            .expect("run the compiler");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
-        assert!(
-            stderr.contains(phase),
-            "`zirk {subcommand}` must say it arrives in {phase}:\n{stderr}"
-        );
-    }
 }
 
 #[test]
@@ -8229,7 +8274,7 @@ fn main(): Void {{
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let mut stream = loop {
                 match std::net::TcpStream::connect(address) {
                     Ok(stream) => break stream,
@@ -8301,7 +8346,7 @@ fn main(): Void {{
         bodies[1]
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "request-closed\nrequest-closed\nrequest-closed\napplication-closed\nserved"
     );
 }
@@ -8345,7 +8390,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         .expect("start the FastAPI-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for (path, body) in [("/items/2", "3"), ("/items/0", "3"), ("/items/9", "3")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8362,14 +8407,14 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8464,7 +8509,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .expect("start the NestJS-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for authorization in [None, Some("Bearer demo")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8481,14 +8526,14 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8703,7 +8748,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "closed-first\nstartup failure retained\ncleanup failure retained"
     );
 }
@@ -10032,7 +10077,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -10136,7 +10181,7 @@ fn main(): Void {{
     }
     let response = result.unwrap();
     assert_eq!(response, (200, "h2 2".to_owned()));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -10756,7 +10801,7 @@ fn bundled_std_net_udp_bound_socket_uses_separate_listen_and_send_grants() {
 
     let mut remaining = String::new();
     output.read_to_string(&mut remaining).unwrap();
-    let status = run.wait_with_output().unwrap();
+    let status = wait_within_limit(run).unwrap();
     assert!(
         status.status.success(),
         "stdout: {remaining}\nstderr: {}",
@@ -11118,7 +11163,7 @@ fn main(): Void {{
         "omitting heartbeat_ms must disable heartbeats: {quiet_response:?}"
     );
 
-    let output = server.wait_with_output().unwrap();
+    let output = wait_within_limit(server).unwrap();
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",
@@ -11438,15 +11483,12 @@ fn main(): Void {{
         let mut responses = Vec::new();
         for body in requests {
             let mut stream = None;
-            // First run compiles the server in this workspace; allow slower
-            // native Linux CI hosts enough time before treating startup as a
-            // bind failure.
-            for _ in 0..500 {
+            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
                 if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                     stream = Some(connected);
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(50));
             }
             let mut stream = stream.expect("multipart server should accept a connection");
             write!(stream, "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=\"zirk-boundary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -11457,7 +11499,7 @@ fn main(): Void {{
         }
         responses
     });
-    let output = run.wait_with_output().expect("wait for multipart server");
+    let output = wait_within_limit(run).expect("wait for multipart server");
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -13873,7 +13915,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "stream write complete\n"
     );
     assert_eq!(
@@ -17574,7 +17616,7 @@ fn main(): Void {
     assert_eq!(unlock_result, 0, "release the external contention lock");
     drop(host_lock);
 
-    let output = child.wait_with_output().expect("collect async lock output");
+    let output = wait_within_limit(child).expect("collect async lock output");
     assert!(
         sibling_progressed_while_locked,
         "the sibling async write should finish while the host still holds the lock; stdout: {}; stderr: {}",

@@ -919,7 +919,7 @@ mod tests {
         static SIBLING_TICKS: AtomicUsize = AtomicUsize::new(0);
         SIBLING_TICKS.store(0, Ordering::SeqCst);
 
-        crate::executor::Executor::new().run_with_root(|| {
+        let outcome = crate::executor::Executor::new().run_with_root(|| {
             crate::executor::spawn(|| {
                 for _ in 0..5 {
                     SIBLING_TICKS.fetch_add(1, Ordering::SeqCst);
@@ -938,6 +938,7 @@ mod tests {
             let _ = run_region(CoreBudget::All, chunks).unwrap();
             0
         });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
         assert!(
             SIBLING_TICKS.load(Ordering::SeqCst) >= 1,
             "the sibling I/O branch made no progress during the parallel region"

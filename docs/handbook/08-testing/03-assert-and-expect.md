@@ -1,13 +1,13 @@
 # `assert` and `expect`
 
-Assertions cover equality, identity, truth, nullability, results, exceptions, collections, and approximate decimals. Failures show source location, actual and expected values, and a useful diff.
+Assertions cover equality, identity, truth, nullability, results, exceptions, collections, and approximate decimals. Failures show source location and actual and expected values; diffs are planned.
 
 Use one assertion vocabulary consistently; helper APIs should preserve the original source span.
 
 ```zirk
 assert.equal(actual, expected);
 assert.identical(first, alias);
-assert.approx(measured, expected, tolerance: 0.001);
+assert.approx(measured, 1.0, tolerance: 0.001);
 assert.is_ok(result);
 expect(users).to_contain(expected_user);
 expect((): Void => { load(); }).to_throw<LoadError>();

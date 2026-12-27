@@ -175,6 +175,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("std_net_namespace", "IP address parsing"),
     ("mutex_map_values", "type Mutex"),
     ("temporal_timers", "timers"),
+    ("values_survive_a_channel_send", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {

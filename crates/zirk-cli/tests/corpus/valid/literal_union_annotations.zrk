@@ -1,0 +1,20 @@
+// A union of literals written in place is the same union in a parameter, a
+// local and a field.
+import { stdout } from std.io;
+
+class Holder { public inmut n: 1 | 2; public construct(n: 1 | 2) { this.n = n; } }
+
+fn literal(n: 1 | 2): Int32 { return 10; }
+
+fn main(): Void {
+    inmut one: 1 | 2 = 1;
+    mut word: "a" | "b" = "a";
+    word = "b";
+    inmut holder = Holder(one);
+    stdout.println(literal(one));
+    stdout.println(literal(holder.n));
+    stdout.println(literal(2));
+    if word == "b" { stdout.println("b"); }
+}
+
+main();

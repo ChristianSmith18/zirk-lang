@@ -9244,6 +9244,31 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
 
+            ir::InstKind::Keep(operand) => {
+                // Empty assembly that is told it may read the value and
+                // any memory.
+                let value = self.operand(*operand);
+                let slot = self.entry_alloca(value.get_type(), "keep");
+                self.builder.build_store(slot, value).expect("kept value");
+                let signature = self.context.void_type().fn_type(
+                    &[self.context.ptr_type(AddressSpace::default()).into()],
+                    false,
+                );
+                let barrier = self.context.create_inline_asm(
+                    signature,
+                    String::new(),
+                    "r,~{memory}".to_string(),
+                    true,
+                    false,
+                    None,
+                    false,
+                );
+                self.builder
+                    .build_indirect_call(signature, barrier, &[slot.into()], "")
+                    .expect("optimization barrier");
+                None
+            }
+
             ir::InstKind::Store(slot, operand) => {
                 let store = self
                     .builder

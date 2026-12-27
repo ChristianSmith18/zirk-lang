@@ -101,7 +101,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | `std.http` | **Native preview:** bounded clients/servers, HTTP/1.1, HTTP/2 and optional HTTP/3, URLs, headers, streaming bodies, cookies, SSE, multipart, middleware, and WebSocket paths; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
 | `std.json` | **Partial package:** strict JSON and JSON5 parsing, bounded parse/stringify, manual `JSONCodec<T>`, JSON Pointer/JSONPath, pretty and canonical output, Draft 2020-12 validation, incremental text reader, and pull writer backed by bounded output streaming; generated codecs pass native/interpreter cases on all five hosts and emit for all nine target triples in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962); `std.json::stream` adds source and sink contracts with file adapters | none by itself |
 | `std.crypto` | **Specified, not implemented:** CSPRNG, hashes, passwords/KDF, MAC, AEAD, signatures and KEM | providers/storage/network only |
-| `std.testing` | **Specified, not implemented:** assertions, suites, fixtures, snapshots and benchmarks | only effects used by test |
+| `std.testing` | **Implemented:** assertions, suites, hooks, fixtures, cases, snapshots and benchmarks (Unix hosts) | only effects used by test |
 | `std.reflect` | **Specified, not implemented:** safe `Type` identity and `TypeKind` | none |
 | `std.system` | **Specified, not implemented:** `System`, `Platform`, `Signals` and immediate exit | sensitive queries where scoped |
 | `std.environment` | `Environment` / preferred `Env`; typed reads, redacted secrets, and permission-filtered names in lexicographic order | environment and secrets |
