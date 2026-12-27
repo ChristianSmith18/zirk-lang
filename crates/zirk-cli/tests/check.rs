@@ -2854,3 +2854,88 @@ fn a_program_with_zrk_extension_still_works() {
         "`zirk check hello.zrk` must not produce diagnostics, got: {stderr}"
     );
 }
+
+/// An application depending on `acme.native`, whose manifest and source the
+/// caller chooses, plus the application's own `extern` declaration.
+fn native_package_check(name: &str, requires: &str, package_source: &str) -> (bool, String) {
+    let dir = workspace(name);
+    std::fs::create_dir_all(dir.join("src")).unwrap();
+    std::fs::create_dir_all(dir.join("vendor/native/src")).unwrap();
+    std::fs::write(
+        dir.join(".zkinit"),
+        "project { name: \"native.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.native: { from: \"path:vendor/native\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("src/main.zrk"),
+        "import { magnitude } from acme.native;\nextern \"C\" fn labs(n: Int64): Int64;\nfn main(): Void { mut value = magnitude(); _ = value; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("vendor/native/.zkinit"),
+        format!(
+            "project {{ name: \"acme.native\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n{requires}"
+        ),
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("vendor/native/src/package.zrk"),
+        format!("package acme.native;\n{package_source}"),
+    )
+    .unwrap();
+    lock_local_dependency(&dir, "acme.native", "vendor/native");
+    let output = Command::new(compiler())
+        .args(["check", "."])
+        .current_dir(&dir)
+        .output()
+        .expect("check a project with native code");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stderr).into_owned(),
+    )
+}
+
+const DECLARING_PACKAGE: &str = "extern \"C\" fn abs(n: Int32): Int32;\nshare fn magnitude(): Int32 { unsafe { commit { return abs(-7); } } }\n";
+
+#[test]
+fn a_package_with_native_code_must_require_native_call() {
+    let (success, stderr) = native_package_check("native_undeclared", "", DECLARING_PACKAGE);
+    assert!(!success);
+    let declaration = "error[E0514]: package `acme.native` declares native function `abs` without requiring `native.call`";
+    assert!(stderr.contains(declaration), "{stderr}");
+    assert!(
+        stderr.contains("add `requires { native.call; }` to the package's `.zkinit`"),
+        "{stderr}"
+    );
+    assert!(
+        stderr.contains("package `acme.native` calls native function `abs`"),
+        "{stderr}"
+    );
+    assert!(
+        !stderr.contains("`labs`"),
+        "the application is not a package: {stderr}"
+    );
+
+    let (success, stderr) = native_package_check(
+        "native_declared",
+        "requires { native.call; }\n",
+        DECLARING_PACKAGE,
+    );
+    assert!(success, "{stderr}");
+}
+
+#[test]
+fn a_package_calling_the_applications_native_function_must_require_native_call() {
+    let (success, stderr) = native_package_check(
+        "native_borrowed",
+        "",
+        "share fn magnitude(): Int64 { unsafe { commit { return labs(-7); } } }\n",
+    );
+    assert!(!success);
+    assert!(
+        stderr.contains(
+            "package `acme.native` calls native function `labs` without requiring `native.call`"
+        ),
+        "{stderr}"
+    );
+}

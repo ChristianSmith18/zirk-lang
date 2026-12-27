@@ -32,6 +32,7 @@ pub enum Capability {
     SecretsRead,
     ProcessExecute,
     ProcessShell,
+    NativeCall,
 }
 
 impl Capability {
@@ -52,6 +53,7 @@ impl Capability {
             "secrets.read" => Self::SecretsRead,
             "process.execute" => Self::ProcessExecute,
             "process.shell" => Self::ProcessShell,
+            "native.call" => Self::NativeCall,
             _ => return None,
         })
     }
@@ -73,6 +75,7 @@ impl Capability {
             Self::SecretsRead => "secrets.read",
             Self::ProcessExecute => "process.execute",
             Self::ProcessShell => "process.shell",
+            Self::NativeCall => "native.call",
         }
     }
 }

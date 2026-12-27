@@ -284,11 +284,22 @@ fn load_with_project(
                 return None;
             }
         };
+    let mut sources = SourceMap::new();
+    sources.packages_without_native_call = resolved_package_roots
+        .iter()
+        .filter(|(_, entry)| !requires_native_call(entry))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if manifest.kind == project::ProjectKind::Package
+        && !manifest.requires.contains(&project::Capability::NativeCall)
+    {
+        sources.packages_without_native_call.insert("local".into());
+    }
     let mut package_roots = standard_package_roots();
     package_roots.extend(resolved_package_roots);
     let local_root = absolute_normalize(root);
     let mut loader = Loader {
-        sources: SourceMap::new(),
+        sources,
         units: Vec::new(),
         by_path: HashMap::new(),
         loading_stack: Vec::new(),
@@ -410,6 +421,17 @@ fn standard_package_roots() -> HashMap<String, PathBuf> {
         )
     })
     .collect()
+}
+
+/// Whether the manifest of the package entered through `entry` requires
+/// `native.call`.
+fn requires_native_call(entry: &Path) -> bool {
+    entry
+        .ancestors()
+        .map(|directory| directory.join(".zkinit"))
+        .find(|manifest| manifest.is_file())
+        .and_then(|manifest| project::read_manifest(&manifest).ok())
+        .is_some_and(|manifest| manifest.requires.contains(&project::Capability::NativeCall))
 }
 
 /// Bundled source stays available to the browser/WASM frontend without a

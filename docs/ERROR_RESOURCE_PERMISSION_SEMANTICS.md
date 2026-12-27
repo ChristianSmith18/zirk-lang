@@ -218,7 +218,7 @@ requires {
     environment.list_names;
     secrets.read;
     process.execute;
-    process.shell;
+    process.shell; native.call;
 }
 ```
 
@@ -250,8 +250,11 @@ address.
 
 The manifest accepts the finite filesystem and process identifiers. The
 compiler-owned `std.fs`/`std.path` subset enforces exact path consent; process
-APIs remain unavailable and their identifiers do not create access. Native/FFI
-capabilities remain outside this initial vocabulary.
+APIs remain unavailable and their identifiers do not create access.
+
+`native.call` covers `extern "C"` code. A package that declares or calls a
+native function without requiring it does not compile. The application's own
+native code needs no declaration.
 
 ## 7. User-owned consent
 

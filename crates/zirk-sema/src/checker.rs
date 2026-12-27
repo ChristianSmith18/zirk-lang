@@ -13476,6 +13476,36 @@ impl<'a> Checker<'a> {
 
         self.externs
             .insert(f.name.name.clone(), ExternSignature { params, returns });
+        self.require_native_call(f.name.span, &f.name.name, "declares");
+    }
+
+    /// Rejects native code written by a package whose manifest does not say
+    /// that it uses any.
+    fn require_native_call(&mut self, span: Span, function: &str, verb: &str) {
+        let Some(package) = self
+            .sources
+            .file(span.file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .or_else(|| Some(APPLICATION_REQUESTER.into()))
+            .filter(|package| self.sources.packages_without_native_call.contains(package))
+        else {
+            return;
+        };
+        let package = if package == APPLICATION_REQUESTER {
+            "this package".to_owned()
+        } else {
+            format!("package `{package}`")
+        };
+        self.error(
+            codes::NATIVE_CALL_UNDECLARED,
+            span,
+            format!(
+                "{package} {verb} native function `{function}` without requiring `native.call`"
+            ),
+            "native code can do anything the process can, so a package must announce it",
+            Some("add `requires { native.call; }` to the package's `.zkinit`".into()),
+        );
     }
 
     /// Resolves one parameter, applying the rule that `name?: T` is nullable.
@@ -37283,6 +37313,7 @@ impl<'a> Checker<'a> {
             // irreversible, so it needs both `unsafe` and a nested `commit`,
             // with no purity inference.
             if let Some(signature) = self.externs.get(&declared).cloned() {
+                self.require_native_call(expr.span, &declared, "calls");
                 self.mark_suspend_unknown();
                 if self.parallel_depth > 0 {
                     self.parallel_calls.push((expr.span, None));
