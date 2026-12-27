@@ -1,19 +1,16 @@
 # `std.testing`
 
-The `std.testing` module provides direct and fluent assertions. Compile-time
-discovered tests, typed fixtures, explicit snapshots, and benchmark
-declarations are planned. The planned `zirk test` runner executes unit and end-to-end
-workloads without adding private access, permissions, mutable global
-environment, or release-binary code.
+The `std.testing` module provides direct and fluent assertions. The compiler
+discovers tests, suites, hooks, typed fixtures and benchmarks; `zirk test` runs
+the tests and `zirk bench` the benchmarks, without adding private access,
+permissions, mutable global environment, or release-binary code.
 
 Tests use the same language, type system, visibility, resource, task, and
 permission rules as ordinary source files. Testing APIs improve observation and
 reporting; they do not weaken the program being tested.
 
-> **Implementation status:** `assert`, `expect`, `AssertionError`, the placement
-> rules of the testing decorators, and `zirk test` for `@test` and `@e2e`
-> functions are implemented. Suites, hooks, fixtures, cases, snapshots and
-> benchmarks describe the planned 1.x contract. The dedicated
+> **Implementation status:** everything on this page is implemented unless it
+> is marked as planned. Both runners need a Unix host. The dedicated
 > [Testing](../08-testing/README.md) unit owns runner behavior and benchmark
 > methodology in greater depth.
 
@@ -31,7 +28,8 @@ not retained runtime annotations.
 
 - `@test` is valid only in files ending in `.spec.zrk`;
 - `@e2e` is valid in `test/*.e2e.zrk`;
-- `@bench` is valid in runner-recognized benchmark files;
+- `@bench` is valid in files ending in `.bench.zrk`;
+- suites, hooks and fixtures are valid in any of these files;
 - using one outside its context is a compile-time diagnostic.
 
 Test declarations and generated runner registries are excluded from release
@@ -72,11 +70,12 @@ stored or passed, and `expect(x)` must be followed by a matcher.
 
 A test can return any of:
 
-```zirk
+```text
 Void
 Result<Void, E>
-// Concurrent work is owned by the test scope.
 ```
+
+A test that returns something other than `Void` writes its return type.
 
 `AssertionError` implements `Throwable` and needs no `throws` clause. It is not a
 `RuntimeError`, so code under test that catches `RuntimeError` cannot hide a
@@ -101,12 +100,12 @@ assert.identical(first, second); // `is`
 assert.not_identical(first, second);
 assert.is_true(condition);
 assert.is_false(condition);
-assert.is_null(value);
-assert.is_not_null(value);
-assert.contains(collection, value);
+assert.is_null(optional);
+assert.is_not_null(optional);
+assert.contains(collection, 2);
 assert.empty(collection);
-assert.length(collection, expected);
-assert.sequence_equal(actual, expected);
+assert.length(collection, 2);
+assert.sequence_equal(collection, [1, 2]);
 ```
 
 Equality is the type's ordinary `==`, and identity is `is`. A type without
@@ -178,14 +177,15 @@ All decorator arguments are optional:
 fn creates_user() { }
 ```
 
-The function name is the default display name. Tags are normalized, stable
-filtering labels rather than permissions or runtime attributes. Timeout is a
-`Duration` and bounds the whole case, including fixtures and cleanup according
-to the documented cleanup grace policy.
+The function name is the default display name. Tags are stable filtering labels
+rather than permissions or runtime attributes. `timeout:` is a `Duration`
+literal and bounds the whole case, including its fixtures and cleanup.
 
 ## Suites
 
-`@suite` is Zirk's compile-time equivalent of a `describe` group:
+`@suite` is Zirk's compile-time equivalent of a `describe` group. It is a
+top-level class without a base class that can be constructed without
+arguments:
 
 ```zirk
 @suite(name: "UserService")
@@ -205,78 +205,107 @@ compiler discovers suite membership, validates hooks, and emits a typed runner
 registry without executing a `describe` function at startup. Reports use paths
 such as `UserService > creates an active user`.
 
-Suites do not grant test methods access to private production declarations. A
-suite may manage its own private test state under ordinary class visibility.
+The cases of a suite run one after another on one object of the class, so
+fields set by a hook or a case are seen by the later ones. Test methods and
+hooks are public instance methods. Suites do not grant access to private
+production declarations.
 
 ## Parameterized cases
 
-Cases bind tuples to typed parameters in declaration order:
+Cases bind tuples to typed parameters in declaration order; with a single
+parameter each case is the value itself:
 
 ```zirk
 @test(cases: [
     (2, 2, 4),
     (3, 4, 7),
 ])
-fn adds(left: Int, right: Int, expected: Int) {
+fn adds(left: Int32, right: Int32, expected: Int32) {
     assert.equal(left + right, expected);
 }
 ```
 
-Arity and types are checked during compilation. Each case receives its own
-report identity and cleanup cycle. A failing case does not hide the remaining
-case identities, and filtering can select the owning test without changing the
-case data.
+`cases:` is an array literal. Arity and types are checked during compilation.
+Each case is isolated, with its own result and cleanup, and is named by its
+text, as in `adds (3, 4, 7)`; repeated texts are numbered (` #2`). A failing
+case does not hide the others.
 
 ## Hooks and cleanup
 
-Supported suite hooks are:
+The hooks of a suite are methods without parameters:
 
 ```zirk
-@before_all
-fn start_suite() { }
+@suite
+class Server {
+    @before_all start_suite() { }
 
-@before_each
-fn prepare() { }
+    @before_each prepare() { }
 
-@after_each
-fn cleanup() { }
+    @test responds() { }
 
-@after_all
-fn stop_suite() { }
+    @after_each cleanup() { }
+
+    @after_all stop_suite() { }
+}
 ```
 
-Setup runs outer-to-inner and cleanup unwinds inner-to-outer. `after_each` runs
-when the case succeeds, fails, throws, or is canceled; `after_all` runs after
-the suite's attempted cases. A test failure and cleanup failure are both
-preserved using the standard primary/suppressed or resource-failure rules.
+A suite has at most one hook of each kind. A hook returns `Void` or
+`Result<Void, E>`, and writes its return type when it is not `Void`.
 
-Hooks can return the same supported outcome families as tests. Duplicate hooks,
-invalid signatures, ambiguous ordering, and lifecycle cycles are compile-time
-errors.
+- `@before_all` runs once before the first case. When it fails, throws, crashes
+  or times out, every case of the suite is reported as failed with that reason
+  and none of them runs.
+- `@before_each` and `@after_each` run around every case. `@after_each` runs
+  whether the case passed, failed or threw.
+- `@after_all` runs after the cases. Its failure is reported as an error of the
+  test file, which fails the run.
+- A failure of the test is the primary one; failures of cleanup are added to it,
+  and fail a case that had otherwise passed.
+
+A crash or a timeout ends the process, so no cleanup runs in it. The program is
+started again for the remaining cases, and `@before_all` of their suite runs
+again on a new object. Do not rely on `@after_all` to remove something that
+outlives the process.
 
 ## Typed fixtures
 
-Fixtures are explicit typed producers:
+Fixtures are explicit typed producers, declared in the file that uses them:
 
 ```zirk
+class TestDatabase {
+    mut users: Int32;
+
+    construct() { this.users = 0; }
+
+    add_user(): Int32 {
+        this.users = this.users + 1;
+        return this.users;
+    }
+}
+
 @fixture
-fn database(): Result<TestDatabase, FixtureError> {
-    return TestDatabase.create();
+fn database(): TestDatabase {
+    return TestDatabase();
 }
 
 @test
 fn creates_user(database: TestDatabase) {
-    assert.is_ok(database.create_user("Ada"));
+    assert.equal(database.add_user(), 1);
 }
 ```
 
-The runner resolves a fixture by compatible type and visible name. Ambiguity,
-missing fixtures, incompatible scopes, and dependency cycles are diagnosed
-during compilation. Fixtures can depend on other fixtures through parameters.
+A parameter gets the fixture whose return type is written like its own, or
+`Result` of that type and an error. When several fixtures produce the type, the
+one named like the parameter is used. A missing, ambiguous or circular fixture
+is a compile error. Fixtures can depend on other fixtures through their
+parameters. Parameters of a test with `cases:` come from the cases, not from
+fixtures.
 
-A fixture returning a managed resource transfers ownership to the case or suite
-scope selected by its declaration. Cleanup is automatic and bounded. Fixture
-values do not become ambient globals and cannot escape their lifetime.
+Every case gets its own fixtures, and each is created once per case even when
+several others need it; there is no suite-wide fixture. A fixture whose class
+declares that it implements `Resource` is closed when the case ends, whether it
+passed or not, in the reverse order of creation. A fixture that returns `Error`
+fails the case.
 
 ## Fakes, spies, and replacement
 
@@ -292,34 +321,46 @@ operation in place.
 
 ## Snapshots
 
-When the testing runner is implemented, snapshots are intended to be explicit
-assertions:
+A snapshot compares the text of a value with a stored file:
 
 ```zirk
-expect(rendered).to_match_snapshot();
+@test
+fn renders_greeting() {
+    mut rendered = "Hello, Ada";
+    expect(rendered).to_match_snapshot();
+}
 ```
 
-The target default run compares but never rewrites snapshot files. Updates
-require:
+The file is `snapshots/<test file name>/<case>.snap` beside the test file, where
+`<case>` is the function name, `Suite.name` in a suite, and `name[n]` for the
+`n`th of parameterized cases. Further snapshots of one case are
+`<case>.2.snap` and so on. A file holds exactly the text of the value.
+
+A run compares and never writes: a missing or different snapshot fails the
+case. The rest of the case still runs, and the report shows the stored and the
+actual value. Only this writes them:
 
 ```text
 zirk test --update-snapshots
 ```
 
-The target runner displays additions, removals, and modifications before
-writing. Snapshot storage is deterministic and associated with source identity
-and case name. Secret redaction, filesystem permissions, and release-code
-isolation are requirements for that future runner; they are not implemented or
-verified today.
+The report names each file it wrote or updated. A case whose name would not be
+a plain file name (a path separator, `..`, a leading dot), and a snapshot
+reached through a symbolic link, are refused. Snapshots of removed cases are
+not deleted. A secret is stored as `<redacted>`. Differences are not shown line
+by line yet.
 
 ## End-to-end tests
 
 E2E declarations exercise public application boundaries:
 
 ```zirk
-@e2e(name: "serves the health endpoint", tags: ["http"])
-fn serves_health_endpoint(): Result<Void, TestError> {
-    // Start through documented public APIs and verify the observable boundary.
+import { assert } from std.testing;
+import { Environment } from std.environment;
+
+@e2e(name: "starts without an undeclared variable", tags: ["config"])
+fn starts_without_configuration(): Void {
+    assert.is_error(Environment.get_int32("APP_PORT"));
 }
 ```
 
@@ -360,19 +401,36 @@ other ecosystems. Every format escapes text from the program under test. Secret
 values are redacted where the program renders them; what a test prints itself is
 reported as written.
 
-`--update-snapshots` is planned with snapshots.
+`--update-snapshots` writes the snapshots that are missing or differ.
 
 ## Benchmarks
 
 `@bench` declarations run only through `zirk bench`, not ordinary tests or
-release startup. They use warmup, multiple samples, optimization-aware
-dead-code prevention, statistical summaries, and machine-readable output. A
-benchmark result records target, toolchain, profile, hardware context, input,
-sample count, variance, and seed where relevant.
+release startup:
+
+```zirk
+import { Bench } from std.testing;
+
+fn sum_to(limit: Int32): Int64 {
+    mut total: Int64 = 0;
+    mut i = 0;
+    while i < limit {
+        total = total + i;
+        i = i + 1;
+    }
+    return total;
+}
+
+@bench
+fn sums(bench: Bench): Void {
+    mut limit = 1000;
+    bench.measure((): Int64 => sum_to(limit));
+}
+```
 
 Testing and benchmarking remain distinct: assertions answer correctness;
-benchmarks measure evidence under a recorded environment. Benchmark details are
-deepened in the dedicated testing unit.
+benchmarks measure evidence under a recorded environment. See
+[Benchmarks](../08-testing/07-benchmarks.md).
 
 ## Visibility, permissions, and isolation
 
@@ -390,8 +448,7 @@ failure remain separate report and exit categories.
 
 A failure shows the source location, the expected and actual values, the test's
 name, what it printed, the operations it was refused, and the seed when one was
-given. Output is bounded and truncation is marked. Suite paths, structured
-diffs and fixture context are planned.
+given. Output is bounded and truncation is marked. Structured diffs are planned.
 
 ---
 

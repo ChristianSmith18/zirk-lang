@@ -6,20 +6,18 @@ Isolate temporary state and report reproducible setup, command, output, and tear
 
 ```zirk
 import { assert } from std.testing;
-import { HTTP } from std.http;
+import { Environment } from std.environment;
 
-@e2e
-fn serves_health(): Result<Void, TestError> {
-    mut response = HTTP.get(test_server.url("/health"), timeout: 2s);
-    assert.is_ok(response);
-    return Ok();
+@e2e(name: "starts without an undeclared variable")
+fn starts_without_configuration(): Void {
+    assert.is_error(Environment.get_int32("APP_PORT"));
 }
 ```
 
-The runner allocates unique temporary directories and ports through fixtures;
-tests must not guess fixed global paths or ports. A failed setup prevents the
-body from running. Teardown always runs, and teardown failure is preserved
-alongside a body failure rather than replacing it.
+A failed setup prevents the body from running. Cleanup still runs after a
+failure, and a cleanup failure is added to the body's rather than replacing it.
+Runner-allocated temporary directories and ports are planned: until then a test
+creates its own and must not guess fixed global paths or ports.
 
 E2E permissions are a reviewed test profile, not ambient developer authority.
 They remain bounded to temporary paths, loopback endpoints, approved child

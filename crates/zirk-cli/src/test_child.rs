@@ -15,7 +15,8 @@ use std::time::{Duration, Instant};
 use zirk_runtime_core::test_protocol::{self as protocol, Decoder, Record};
 use zirk_sema::testing::TestCase;
 
-use crate::test_report::{CaseReport, Failure, Status};
+use crate::test_report::{CaseReport, Failure, Samples, Status};
+use crate::test_snapshot::{self, Snapshots};
 
 /// What one case may run for when it declares no timeout, and what the program
 /// may spend between cases.
@@ -78,6 +79,8 @@ pub struct FileRun<'a> {
     pub executable: &'a Path,
     pub cases: &'a [TestCase],
     pub interrupted: &'a AtomicBool,
+    pub suites: &'a [String],
+    pub snapshots: Option<&'a Snapshots<'a>>,
 }
 
 pub struct FileOutcome {
@@ -90,6 +93,64 @@ struct Running {
     case: u32,
     started: Instant,
     captured: Captured,
+    /// The failure of the test itself, which is the primary one.
+    failure: Option<(Status, Failure)>,
+    /// What releasing what it used failed with.
+    cleanup: Vec<String>,
+    snapshot: String,
+    snapshots: u32,
+    notes: Vec<String>,
+    samples: Option<Samples>,
+}
+
+impl Running {
+    fn new(case: u32) -> Self {
+        Self {
+            case,
+            started: Instant::now(),
+            captured: Captured::default(),
+            failure: None,
+            cleanup: Vec::new(),
+            snapshot: String::new(),
+            snapshots: 0,
+            notes: Vec::new(),
+            samples: None,
+        }
+    }
+
+    /// Only the first failure of the test itself is kept as such.
+    fn fail(&mut self, status: Status, failure: Failure) {
+        if self.failure.is_none() {
+            self.failure = Some((status, failure));
+        }
+    }
+
+    /// The status and failure the case ends with, the failures of cleanup
+    /// after the test's own.
+    fn outcome(&mut self) -> (Status, Option<Failure>) {
+        let cleanup = std::mem::take(&mut self.cleanup);
+        let (status, mut failure) = match self.failure.take() {
+            Some((status, failure)) => (status, Some(failure)),
+            None if cleanup.is_empty() => (Status::Passed, None),
+            None => (Status::Failed, None),
+        };
+        for message in cleanup {
+            let message = format!("cleanup failed: {message}");
+            let failure = failure.get_or_insert_with(Failure::default);
+            if !failure.message.is_empty() {
+                failure.message.push('\n');
+            }
+            failure.message.push_str(&message);
+        }
+        (status, failure)
+    }
+}
+
+/// The suite whose `before_all` or `after_all` is running.
+#[derive(Clone, Copy)]
+enum Phase {
+    Setup(u32),
+    Teardown(u32),
 }
 
 /// Where one launch of the program stands.
@@ -100,6 +161,11 @@ struct Launch<'a> {
     running: Option<Running>,
     /// Output written outside any case.
     between: Captured,
+    suites: &'a [String],
+    snapshots: Option<&'a Snapshots<'a>>,
+    phase: Option<Phase>,
+    /// What went wrong outside every case.
+    errors: &'a mut Vec<String>,
     finished: usize,
     deadline: Instant,
 }
@@ -128,55 +194,151 @@ impl Launch<'_> {
                     .map_or(DEFAULT_TIMEOUT, |nanos| {
                         Duration::from_nanos(nanos.max(0) as u64)
                     });
-                let now = Instant::now();
-                self.deadline = now + timeout;
-                self.running = Some(Running {
-                    case: record.case,
-                    started: now,
-                    captured: Captured::default(),
-                });
+                let running = Running::new(record.case);
+                self.deadline = running.started + timeout;
+                self.running = Some(running);
+            }
+            protocol::SETUP_BEGIN
+            | protocol::SETUP_END
+            | protocol::SETUP_FAILED
+            | protocol::TEARDOWN_BEGIN
+            | protocol::TEARDOWN_END
+            | protocol::TEARDOWN_FAILED => {
+                let suite = self
+                    .cases
+                    .get(record.case as usize)
+                    .and_then(|case| case.suite);
+                let Some(suite) = suite.filter(|_| self.running.is_none()) else {
+                    return false;
+                };
+                self.deadline = Instant::now() + DEFAULT_TIMEOUT;
+                match record.kind {
+                    protocol::SETUP_BEGIN => {
+                        self.between = Captured::default();
+                        self.phase = Some(Phase::Setup(suite));
+                    }
+                    protocol::TEARDOWN_BEGIN => self.phase = Some(Phase::Teardown(suite)),
+                    protocol::SETUP_END | protocol::TEARDOWN_END => self.phase = None,
+                    protocol::SETUP_FAILED => {
+                        self.phase = None;
+                        self.fail_suite(suite, Status::Failed, &thrown(&first, &second));
+                    }
+                    _ => {
+                        let failed = thrown(&first, &second);
+                        self.errors.push(format!(
+                            "`@after_all` of suite `{}` failed: {failed}",
+                            self.suites[suite as usize]
+                        ));
+                    }
+                }
             }
             kind => {
-                if self
+                let denied = self.ended_by(match kind {
+                    protocol::THREW => second == "E_PERMISSION_DENIED",
+                    // The standard error types name the refusal so.
+                    protocol::RETURNED_ERROR => first.contains("PermissionDenied"),
+                    _ => false,
+                });
+                let cases = self.cases;
+                let snapshots = self.snapshots;
+                let Some(running) = self
                     .running
-                    .as_ref()
-                    .is_none_or(|running| running.case != record.case)
-                {
+                    .as_mut()
+                    .filter(|running| running.case == record.case)
+                else {
                     return false;
-                }
-                let (status, failure) = match kind {
-                    protocol::PASSED => (Status::Passed, None),
-                    protocol::ASSERTION_FAILED => (
+                };
+                match kind {
+                    protocol::ENDED => {
+                        let (status, failure) = running.outcome();
+                        self.finish(status, failure);
+                        self.deadline = Instant::now() + DEFAULT_TIMEOUT;
+                    }
+                    protocol::ASSERTION_FAILED => running.fail(
                         Status::Failed,
-                        Some(Failure {
+                        Failure {
                             message: first,
                             location: second,
                             actual: third,
                             expected: fourth,
-                        }),
+                        },
                     ),
-                    protocol::THREW => (
-                        self.ended_by(second == "E_PERMISSION_DENIED"),
-                        Some(Failure {
-                            message: format!("uncaught {second}: {first}"),
+                    protocol::THREW | protocol::RETURNED_ERROR => running.fail(
+                        denied,
+                        Failure {
+                            message: thrown(&first, &second),
                             ..Failure::default()
-                        }),
+                        },
                     ),
-                    protocol::RETURNED_ERROR => (
-                        // The standard error types name the refusal so.
-                        self.ended_by(first.contains("PermissionDenied")),
-                        Some(Failure {
-                            message: format!("returned Error: {first}"),
-                            ..Failure::default()
-                        }),
-                    ),
+                    protocol::CLEANUP_FAILED => running.cleanup.push(thrown(&first, &second)),
+                    protocol::SNAPSHOT_PART => {
+                        // One byte past the limit is enough to refuse it.
+                        if running.snapshot.len() <= test_snapshot::SIZE_LIMIT {
+                            running.snapshot.push_str(&first);
+                        }
+                    }
+                    protocol::SNAPSHOT => {
+                        let actual = std::mem::take(&mut running.snapshot);
+                        running.snapshots += 1;
+                        let Some(snapshots) = snapshots else {
+                            return false;
+                        };
+                        let name = &cases[record.case as usize].snapshot;
+                        compare(snapshots, name, actual, second, running);
+                    }
+                    protocol::SAMPLES => {
+                        let Some(samples) = Samples::parse(&first, &second) else {
+                            return false;
+                        };
+                        if running.samples.replace(samples).is_some() {
+                            running.fail(
+                                Status::Failed,
+                                Failure {
+                                    message: "a benchmark calls `measure` once".into(),
+                                    ..Failure::default()
+                                },
+                            );
+                        }
+                    }
                     _ => return false,
-                };
-                self.finish(status, failure);
-                self.deadline = Instant::now() + DEFAULT_TIMEOUT;
+                }
             }
         }
         true
+    }
+
+    /// Reports every case of `suite` that has not run as ended by `reason`.
+    fn fail_suite(&mut self, suite: u32, status: Status, reason: &str) {
+        let failed = self
+            .pending
+            .iter()
+            .copied()
+            .filter(|&case| self.cases[case as usize].suite == Some(suite))
+            .collect::<Vec<_>>();
+        for case in failed {
+            let mut captured = Captured::default();
+            captured.stdout.clone_from(&self.between.stdout);
+            captured.stderr.clone_from(&self.between.stderr);
+            captured.denials.clone_from(&self.between.denials);
+            self.reports.insert(
+                case,
+                report(
+                    &self.cases[case as usize],
+                    status,
+                    Duration::ZERO,
+                    Some(Failure {
+                        message: format!(
+                            "`@before_all` of suite `{}` failed: {reason}",
+                            self.suites[suite as usize]
+                        ),
+                        ..Failure::default()
+                    }),
+                    captured,
+                ),
+            );
+            self.pending.retain(|&pending| pending != case);
+            self.finished += 1;
+        }
     }
 
     /// The status of a case that ended with an error: a denial is what ended
@@ -199,17 +361,56 @@ impl Launch<'_> {
         };
         self.pending.retain(|&case| case != running.case);
         self.finished += 1;
-        self.reports.insert(
-            running.case,
-            report(
-                &self.cases[running.case as usize],
-                status,
-                running.started.elapsed(),
-                failure,
-                running.captured,
-            ),
+        let mut report = report(
+            &self.cases[running.case as usize],
+            status,
+            running.started.elapsed(),
+            failure,
+            running.captured,
         );
+        report.notes = running.notes;
+        report.samples = running.samples;
+        self.reports.insert(running.case, report);
     }
+}
+
+/// What a thrown or returned value is reported as: a returned one has no code.
+fn thrown(message: &str, code: &str) -> String {
+    if code.is_empty() {
+        format!("returned Error: {message}")
+    } else {
+        format!("uncaught {code}: {message}")
+    }
+}
+
+fn compare(
+    snapshots: &Snapshots<'_>,
+    name: &str,
+    actual: String,
+    location: String,
+    running: &mut Running,
+) {
+    let (message, expected) = match snapshots.check(name, running.snapshots, &actual) {
+        test_snapshot::Outcome::Matches => return,
+        test_snapshot::Outcome::Written(path, existed) => {
+            let done = if existed { "updated" } else { "written" };
+            running.notes.push(format!("snapshot {done}: {path}"));
+            return;
+        }
+        test_snapshot::Outcome::Differs(stored) => {
+            ("the value differs from its snapshot".to_string(), stored)
+        }
+        test_snapshot::Outcome::Refused(reason) => (reason, String::new()),
+    };
+    running.fail(
+        Status::Failed,
+        Failure {
+            message: format!("{message} ({location})"),
+            location,
+            actual,
+            expected,
+        },
+    );
 }
 
 fn report(
@@ -229,6 +430,8 @@ fn report(
         denials_omitted: captured.denials_omitted,
         stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
+        notes: Vec::new(),
+        samples: None,
     }
 }
 
@@ -237,7 +440,7 @@ fn report(
 pub fn run_file(run: &FileRun<'_>, order: Vec<u32>) -> Result<FileOutcome, String> {
     let mut pending: VecDeque<u32> = order.into();
     let mut reports = BTreeMap::new();
-    let mut error = None;
+    let mut errors = Vec::new();
     while !pending.is_empty() && !run.interrupted.load(Ordering::Relaxed) {
         let mut launch = Launch {
             cases: run.cases,
@@ -245,6 +448,10 @@ pub fn run_file(run: &FileRun<'_>, order: Vec<u32>) -> Result<FileOutcome, Strin
             reports: &mut reports,
             running: None,
             between: Captured::default(),
+            suites: run.suites,
+            snapshots: run.snapshots,
+            phase: None,
+            errors: &mut errors,
             finished: 0,
             deadline: Instant::now() + DEFAULT_TIMEOUT,
         };
@@ -257,13 +464,35 @@ pub fn run_file(run: &FileRun<'_>, order: Vec<u32>) -> Result<FileOutcome, Strin
                 _ => Status::Crashed,
             };
             let message = how.message();
-            launch.finish(
+            running.fail(
                 outcome,
-                Some(Failure {
-                    message,
+                Failure {
+                    message: message.clone(),
                     ..Failure::default()
-                }),
+                },
             );
+            // How the program ended outranks what the test had reported.
+            let (_, failure) = running.outcome();
+            let failure = failure.map(|mut failure| {
+                if failure.message != message {
+                    failure.message = format!("{message}\n{}", failure.message);
+                }
+                failure
+            });
+            launch.finish(outcome, failure);
+        } else if let Some(phase) = launch.phase {
+            let outcome = match &how {
+                Fault::TimedOut => Status::TimedOut,
+                _ => Status::Crashed,
+            };
+            match phase {
+                Phase::Setup(suite) => launch.fail_suite(suite, outcome, &how.message()),
+                Phase::Teardown(suite) => launch.errors.push(format!(
+                    "{} in `@after_all` of suite `{}`",
+                    how.message(),
+                    run.suites[suite as usize]
+                )),
+            }
         } else if !launch.pending.is_empty() {
             if launch.finished == 0 {
                 // Starting again would end the same way.
@@ -286,15 +515,20 @@ pub fn run_file(run: &FileRun<'_>, order: Vec<u32>) -> Result<FileOutcome, Strin
                         ),
                     );
                 }
+            } else {
+                launch
+                    .errors
+                    .push(format!("{} between two cases", how.message()));
             }
         } else if !matches!(how, Fault::Exited(0)) {
-            error = Some(format!(
+            launch.errors.push(format!(
                 "{} after its cases\n{}",
                 how.message(),
                 String::from_utf8_lossy(&launch.between.stderr)
             ));
         }
     }
+    let error = (!errors.is_empty()).then(|| errors.join("\n"));
     Ok(FileOutcome {
         cases: reports,
         error,
@@ -462,8 +696,8 @@ mod tests {
     fn case(timeout: Duration) -> TestCase {
         TestCase {
             name: "case".into(),
-            tags: Vec::new(),
             timeout_nanos: Some(timeout.as_nanos() as i64),
+            ..TestCase::default()
         }
     }
 
@@ -483,6 +717,8 @@ mod tests {
                 executable: Path::new("/bin/bash"),
                 cases: &cases,
                 interrupted: &interrupted,
+                suites: &[],
+                snapshots: None,
             },
             vec![0],
         )
@@ -527,10 +763,10 @@ mod tests {
     #[test]
     fn bytes_that_are_not_a_record_fail_the_case_and_nothing_else() {
         let started = protocol::encode(protocol::STARTED, 0, ["", "", "", ""]);
-        let passed = protocol::encode(protocol::PASSED, 0, ["", "", "", ""]);
+        let passed = protocol::encode(protocol::ENDED, 0, ["", "", "", ""]);
         for broken in [
             u32::MAX.to_le_bytes().to_vec(),
-            protocol::encode(protocol::PASSED, 7, ["", "", "", ""]),
+            protocol::encode(protocol::ENDED, 7, ["", "", "", ""]),
             passed[..passed.len() - 1].to_vec(),
         ] {
             let script = format!("{}{}", send(&started), send(&broken));
@@ -574,9 +810,10 @@ mod tests {
             ),
         ] {
             let script = format!(
-                "{}{denial}{}",
+                "{}{denial}{}{}",
                 record(protocol::STARTED, "", ""),
-                record(kind, first, second)
+                record(kind, first, second),
+                record(protocol::ENDED, "", "")
             );
             let report = run(script, Duration::from_secs(20));
             assert_eq!(report.status, expected, "{kind} {first} {second}");
@@ -590,7 +827,7 @@ mod tests {
             "{}for i in {{1..250}}; do {}done\n{}",
             record(protocol::STARTED, "", ""),
             record(protocol::DENIED, "environment.read", "HOME"),
-            record(protocol::PASSED, "", "")
+            record(protocol::ENDED, "", "")
         );
         let report = run(script, Duration::from_secs(20));
         assert_eq!(report.status, Status::Passed);

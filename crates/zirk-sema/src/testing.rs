@@ -1,9 +1,11 @@
 //! The compile-time side of `std.testing` that tools share with the checker:
 //! which files hold tests and what the testing decorators declare.
 
+mod plan;
 mod registry;
 
-pub(crate) use registry::{EVENT, INIT, NEXT, RETURNED};
+pub(crate) use plan::{Bound, bind_fixtures, case_arguments};
+pub(crate) use registry::{BENCH_BATCH, EVENT, INIT, NEXT, RETURNED, SNAPSHOT};
 pub use registry::{TestCase, TestRegistry, append_test_registry};
 
 use std::path::Path;

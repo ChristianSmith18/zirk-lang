@@ -11,8 +11,8 @@
 //!
 //! Phase 1 implements `build` and `run` over a single file. `check` is now
 //! available as a frontend-only validation pass. The rest of the subcommands of
-//! `ZIRK_COMPILER_SPEC.md` section 9 — `test`, `bench`, `format`, `lint` —
-//! arrive in later phases, and each says so when invoked.
+//! `ZIRK_COMPILER_SPEC.md` section 9 — `format`, `lint` — arrive in later
+//! phases, and each says so when invoked.
 
 use std::io::IsTerminal;
 #[cfg(feature = "backend")]
@@ -85,9 +85,10 @@ fn dispatch(args: &[String]) -> i32 {
         }
 
         Some("test") => test(&args[1..]),
+        Some("bench") => bench(&args[1..]),
 
         // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
-        Some(later @ ("bench" | "lint" | "new" | "doc")) => {
+        Some(later @ ("lint" | "new" | "doc")) => {
             let phase = match later {
                 "new" => Phase::SIX,
                 "lint" => Phase::NINE,
@@ -1093,6 +1094,21 @@ fn color_choice(args: &[String]) -> Option<String> {
 }
 
 #[cfg(all(feature = "backend", unix))]
+fn bench(args: &[String]) -> i32 {
+    zirk_cli::bench_command::run(args)
+}
+
+#[cfg(not(all(feature = "backend", unix)))]
+fn bench(_args: &[String]) -> i32 {
+    fail(
+        codes::NOT_IMPLEMENTED,
+        "`zirk bench` is not available in this build",
+        "benchmarks need the compiler backend and a Unix host",
+        None,
+    )
+}
+
+#[cfg(all(feature = "backend", unix))]
 fn test(args: &[String]) -> i32 {
     zirk_cli::test_command::run(args)
 }
@@ -1354,6 +1370,8 @@ fn help() {
     }
     #[cfg(all(feature = "backend", unix))]
     println!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
+    #[cfg(all(feature = "backend", unix))]
+    println!("  bench              measure the project's `.bench.zrk` files, optimized");
     println!();
     println!("Options:");
     println!("      --json         emit diagnostics in structured form");
