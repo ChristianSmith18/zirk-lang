@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use crate::codes;
 use zirk_ast::*;
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, Span};
-use zirk_lexer::{DurationUnit, Keyword, StrPart, Token, TokenKind, tokenize};
+use zirk_lexer::{DurationUnit, Keyword, StrPart, Token, TokenKind, tokenize_fragment};
 
 /// Parses a sequence of tokens into a program.
 ///
@@ -5852,7 +5852,7 @@ impl<'a> Parser<'a> {
                     span: inner_span,
                 } => {
                     let sub_source = SourceFile::new("<interpolation>", text);
-                    let mut sub_tokens: Vec<Token> = tokenize(&sub_source, self.sink)
+                    let mut sub_tokens: Vec<Token> = tokenize_fragment(&sub_source, self.sink)
                         .into_iter()
                         .map(|t| Token {
                             kind: t.kind,

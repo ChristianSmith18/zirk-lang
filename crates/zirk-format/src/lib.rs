@@ -1317,6 +1317,22 @@ mod tests {
     }
 
     #[test]
+    fn rejects_bidirectional_controls_and_keeps_their_escapes() {
+        for source in [
+            "// \u{202E}\nfn main(): Void { }\n",
+            "// zirk-compiler: fmt off\n// \u{2066}\n",
+        ] {
+            let error = format("test.zrk", source).unwrap_err();
+            assert!(error.contains("E0214"), "{error}");
+        }
+        let source = "fn main(): Void { mut s = \"\\u{202E} {1}\"; mut c = '\\u{41}'; }\n";
+        let formatted = format("test.zrk", source).unwrap();
+        assert!(formatted.contains(r#""\u{202E} {1}""#), "{formatted}");
+        assert!(formatted.contains(r"'\u{41}'"), "{formatted}");
+        assert_eq!(format("test.zrk", &formatted).unwrap(), formatted);
+    }
+
+    #[test]
     fn directives_preserve_disabled_bytes_and_warn_for_orphan_on() {
         let source = "// zirk-compiler: fmt off\nfn main(): Void {\t}\n// zirk-compiler: fmt on\n";
         let result = format_with_warnings("directives.zrk", source).unwrap();

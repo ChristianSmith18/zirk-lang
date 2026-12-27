@@ -193,7 +193,7 @@
           "patterns": [
             {
               "name": "constant.character.escape.zirk",
-              "match": "\\\\(n|t|r|0|\\\\|'|\\{|\\})"
+              "match": "\\\\(n|t|r|0|u\\{[0-9a-fA-F]{1,6}\\}|\\\\|'|\\{|\\})"
             },
             {
               "name": "source.zirk",
@@ -230,7 +230,7 @@
         },
         {
           "name": "constant.character.zirk",
-          "match": "'([^'\\\\]|\\\\(n|t|r|\\\\|'))'"
+          "match": "'([^'\\\\]|\\\\(n|t|r|\\\\|'|u\\{[0-9a-fA-F]{1,6}\\}))'"
         },
         {
           "name": "string.quoted.double.zirk",
@@ -239,7 +239,7 @@
           "patterns": [
             {
               "name": "constant.character.escape.zirk",
-              "match": "\\\\(n|t|r|0|\\\\|\"|\\{|\\})"
+              "match": "\\\\(n|t|r|0|u\\{[0-9a-fA-F]{1,6}\\}|\\\\|\"|\\{|\\})"
             },
             {
               "name": "source.zirk",

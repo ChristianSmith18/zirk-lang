@@ -2304,6 +2304,25 @@ mod tests {
     }
 
     #[test]
+    fn source_text_safety_diagnostics_reach_the_browser() {
+        // A bidirectional control stops analysis, so the two names that differ
+        // by a Cyrillic letter are a separate program.
+        for (source, expected) in [
+            ("// \u{202E}\nfn main(): Void {}", &["E0214"][..]),
+            (
+                "fn main(): Void { mut pay = 1; mut p\u{0430}y = 2; }",
+                &["W0215", "W0497"][..],
+            ),
+        ] {
+            let (_, sink) = check_source(source, "client.zrk");
+            let codes: Vec<&str> = sink.diagnostics().iter().map(|d| d.code.as_str()).collect();
+            for code in expected {
+                assert!(codes.contains(code), "{codes:?}");
+            }
+        }
+    }
+
+    #[test]
     fn package_graph_rejects_unknown_schema_before_frontend_import() {
         let graph = crate::contract::PackageGraph {
             schema_version: 2,

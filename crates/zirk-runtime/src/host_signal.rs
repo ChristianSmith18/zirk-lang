@@ -256,6 +256,7 @@ impl CliShutdownWatchdog {
                         let grace =
                             Duration::from_nanos(SHUTDOWN_GRACE_NANOS.load(Ordering::Acquire));
                         if started.elapsed() >= grace {
+                            flush_within(Duration::from_millis(100));
                             hard_exit_124();
                         }
                     }
@@ -283,6 +284,19 @@ impl Drop for CliShutdownWatchdog {
         if let Some(thread) = self.thread.take() {
             let _ = thread.join();
         }
+    }
+}
+
+/// Tries to deliver buffered output, without letting a reader that stopped
+/// reading postpone the deadline.
+fn flush_within(limit: Duration) {
+    let (done, wait) = std::sync::mpsc::sync_channel(1);
+    let flush = move || {
+        let _ = crate::io::flush_stdout();
+        let _ = done.send(());
+    };
+    if std::thread::Builder::new().spawn(flush).is_ok() {
+        let _ = wait.recv_timeout(limit);
     }
 }
 

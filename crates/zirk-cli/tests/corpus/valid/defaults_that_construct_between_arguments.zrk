@@ -1,0 +1,28 @@
+// A default value that constructs an object comes after arguments already
+// computed, for a function, a method and a constructor.
+import { stdout } from std.io;
+
+class Label {
+    value: String;
+    construct(value: String) { this.value = value; }
+}
+
+fn join(left: Label, right: Label = Label("default")): String {
+    return left.value + " " + right.value;
+}
+
+class Printer {
+    prefix: String;
+    construct(prefix: String, suffix: Label = Label("!")) {
+        this.prefix = prefix + suffix.value;
+    }
+    join(left: Label, right: Label = Label("method")): String {
+        return this.prefix + " " + left.value + " " + right.value;
+    }
+}
+
+fn main(): Void {
+    stdout.println(join(Label("function")));
+    inmut printer: Printer = Printer("built");
+    stdout.println(printer.join(Label("left")));
+}

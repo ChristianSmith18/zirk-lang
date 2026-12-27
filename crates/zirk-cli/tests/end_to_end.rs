@@ -296,6 +296,95 @@ fn zirk_with_runtime_env(
     }
 }
 
+fn run_stack_program(name: &str, program: &str) -> Output {
+    let dir = workspace(name);
+    let source = dir.join("stack.zrk");
+    write_entry(&source, program).expect("write the program");
+    let output = TestCommand::new(compiler())
+        .args(["run", "stack.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    Output {
+        status: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn unbounded_root_recursion_is_reported_as_stack_exhaustion() {
+    let output = run_stack_program(
+        "root_stack_exhaustion",
+        "fn down(n: Int64): Int64 { return down(n + 1) + 1; }\ninmut depth = down(0);\n",
+    );
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert!(
+        output.stderr.contains("stack overflow") && output.stderr.contains("StackOverflowError"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn stack_exhaustion_is_catchable_on_every_stack_and_kind_of_call() {
+    let output = run_stack_program(
+        "catchable_stack_exhaustion",
+        r#"import { stdout } from std.io;
+
+fn down(n: Int64): Int64 { return down(n + 1) + 1; }
+fn guarded(): String {
+    try { return "{down(0)}"; } catch StackOverflowError(e) { return e.code(); }
+}
+class Node { construct() { mut next: Node = Node(); } }
+class Base {
+    construct() { }
+    deep(): Int64 { return 1; }
+}
+class Child extends Base {
+    construct() { super(); }
+    #override
+    deep(): Int64 { return super.deep() + this.deep(); }
+}
+class Text {
+    #override
+    to_string(): String { return "{this}x"; }
+}
+class Each { walk(): Void { this.walk(); } }
+
+try { stdout.println("{down(0)}"); } catch StackOverflowError(e) { stdout.println("root {e.code()}"); }
+try { mut node: Node = Node(); } catch StackOverflowError(e) { stdout.println("constructor {e.code()}"); }
+try { stdout.println("{Child().deep()}"); } catch RuntimeError(e) { stdout.println("super {e.code()}"); }
+try { stdout.println("{Text()}"); } catch StackOverflowError(e) { stdout.println("to_string {e.code()}"); }
+try { mut each: Each? = Each(); each?.walk(); } catch StackOverflowError(e) { stdout.println("safe {e.code()}"); }
+
+inmut::strict items: List<Int32> = [1, 2];
+mut tasks = Concurrent.each(items, (item: Int32): String => guarded());
+for code in tasks { stdout.println("task {code}"); }
+mut workers = items.parallel.map((item: Int32): String => guarded()).collect();
+for code in workers { stdout.println("worker {code}"); }
+try { mut value = Thread.run((): Int64 => down(0)); } catch StackOverflowError(e) { stdout.println("thread {e.code()}"); }
+"#,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    let expected: String = [
+        "root",
+        "constructor",
+        "super",
+        "to_string",
+        "safe",
+        "task",
+        "task",
+        "worker",
+        "worker",
+        "thread",
+    ]
+    .iter()
+    .map(|label| format!("{label} E_STACK_OVERFLOW\n"))
+    .collect();
+    assert_eq!(normalize(&output.stdout), expected);
+}
+
 #[test]
 fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
     let source = corpus("valid").join("background_error_handler_receives_throwable.zrk");
@@ -3053,6 +3142,68 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
             .contains("requires { environment.read; }")
     );
     assert!(!approval_security_directory(&home).exists());
+}
+
+#[test]
+fn a_dependency_stack_overflow_leaves_the_application_as_requester() {
+    let project = workspace("permission_requester_after_overflow");
+    let home = workspace("permission_requester_after_overflow_home");
+    let toolchain_path = std::env::var_os("PATH").expect("test toolchain PATH");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("vendor/deep/src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project { name: \"permission.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.deep: { from: \"path:vendor/deep\"; version: \"^1.0\"; } }\nrequires { environment.read; }\n",
+    )
+    .unwrap();
+    write_entry(
+        project.join("src/main.zrk"),
+        "import { dive } from acme.deep;\nimport { Env } from std.environment;\nimport { stdout } from std.io;\ntry { _ = dive(0); } catch StackOverflowError(_) { stdout.println(\"overflow caught\"); }\nmut value = Env.get(\"APPLICATION_VALUE\");\n_ = value;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("vendor/deep/.zkinit"),
+        "project { name: \"acme.deep\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("vendor/deep/src/package.zrk"),
+        "package acme.deep;\nshare fn dive(depth: Int32): Int32 { return dive(depth + 1) + 1; }\n",
+    )
+    .unwrap();
+
+    let install = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock local dependency");
+    assert!(
+        install.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env_clear()
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", &toolchain_path)
+        .output()
+        .expect("run without consent");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("overflow caught"), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("requested by permission.consumer (application)")
+            && !stderr.contains("requested by acme.deep"),
+        "the application's operation is not attributed to it: {stderr}"
+    );
 }
 
 #[test]
@@ -8813,6 +8964,379 @@ fn main(): Void {{
         std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
         "serve_tls_and_close must release the TLS listener after one connection"
     );
+}
+
+#[test]
+fn json_accepts_its_full_nesting_depth_inside_a_task() {
+    let output = run_stack_program(
+        "json_depth_in_task",
+        r#"
+import { JSON, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+fn work(depth: Int32): Void {
+    try {
+        inmut value: Dynamic = JSON.parse("[" * depth + "1" + "]" * depth);
+        stdout.println(JSON.stringify(value).length);
+        stdout.println(JSON.canonicalize(value).length);
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+// The deepest limits a caller may select.
+fn work_at_hard_limit(depth: Int32): Void {
+    inmut limits = JSONLimits(16777216, 512, 16777216, 1000000, 4096);
+    try {
+        inmut text = "[" * depth + "1" + "]" * depth;
+        inmut value: Dynamic = JSON.parse_with_limits(text, limits);
+        stdout.println(JSON.stringify_with_limits(value, limits).length);
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+fn branch(): Void {
+    work(128);
+    work(129);
+    work_at_hard_limit(512);
+    work_at_hard_limit(513);
+}
+
+fn main(): Void {
+    concurrent {
+        inmut job = spawn branch();
+        _ = job;
+    }
+}
+main();
+"#,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "257\n257\nE_JSON_CONVERSION\n1025\nE_JSON_CONVERSION\n"
+    );
+}
+
+/// Runs `source` as a project allowed to listen on one loopback port.
+fn spawn_listening_fixture(name: &str, port: u16, source: &str) -> std::process::Child {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"{}\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nlisten: {{ addresses: [\"127.0.0.1:{port}\"]; during: runtime; }}\n}}\n}}\n",
+            name.replace('_', ".")
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    seed_exact_test_consent(&project, &home);
+    TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start compiled Zirk HTTP server")
+}
+
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn connect_to_fixture(port: u16) -> std::net::TcpStream {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let stream = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => break stream,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => panic!("could not connect to the fixture: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    stream
+}
+
+fn send_get(stream: &mut std::net::TcpStream) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+}
+
+/// Everything the server sends before it closes the connection.
+fn read_until_closed(stream: &mut std::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("the server did not close the connection: {error}"),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn fixture_stdout(child: std::process::Child) -> String {
+    let output = wait_within_limit(child).unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    normalize(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[test]
+fn bundled_http_server_isolates_idle_and_malformed_connections() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_many(listener, 4, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_isolation", port, &source);
+
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut malformed = connect_to_fixture(port);
+    malformed.write_all(b"not a request\r\n\r\n").unwrap();
+    for _ in 0..2 {
+        let mut client = connect_to_fixture(port);
+        send_get(&mut client);
+        let response = read_until_closed(&mut client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "requests waited for the idle peer: {:?}",
+        opened.elapsed()
+    );
+    read_until_closed(&mut malformed);
+    // The default header deadline releases the idle connection.
+    read_until_closed(&mut idle);
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(20),
+        "the idle peer was held for {:?}",
+        opened.elapsed()
+    );
+
+    assert_eq!(fixture_stdout(child), "served 4\n");
+}
+
+#[test]
+fn bundled_http_server_handler_limit_of_one_serves_one_request_at_a_time() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer, HTTPServerControl, HTTPServerOptions }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{
+    stdout.println("start");
+    Timer.sleep(200ms);
+    stdout.println("end");
+    return HTTPResponse.from_text(200, "ok");
+}}
+fn main(): Void {{
+    match HTTPServerOptions.create(max_requests: 3, max_handler_tasks: 1, header_timeout_ms: 1500) {{
+        Error(_) => stdout.println("options failed");
+        Ok(options) => {{
+            match HTTPServerControl.create() {{
+                Error(_) => stdout.println("control failed");
+                Ok(control) => serve(control, options);
+            }}
+        }}
+    }}
+}}
+fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_until_shutdown(listener, control, options, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_one_handler", port, &source);
+
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut first = connect_to_fixture(port);
+    let mut second = connect_to_fixture(port);
+    send_get(&mut first);
+    send_get(&mut second);
+    for client in [&mut first, &mut second] {
+        let response = read_until_closed(client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    read_until_closed(&mut idle);
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "the configured header deadline was not applied: {:?}",
+        opened.elapsed()
+    );
+
+    assert_eq!(fixture_stdout(child), "start\nend\nstart\nend\nserved 3\n");
+}
+
+#[test]
+fn bundled_http_server_connection_limit_of_one_serves_peers_one_at_a_time() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer, HTTPServerControl, HTTPServerOptions }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    match HTTPServerOptions.create(max_connections: 1, max_requests: 3, header_timeout_ms: 1500) {{
+        Error(_) => stdout.println("options failed");
+        Ok(options) => {{
+            match HTTPServerControl.create() {{
+                Error(_) => stdout.println("control failed");
+                Ok(control) => serve(control, options);
+            }}
+        }}
+    }}
+}}
+fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_until_shutdown(listener, control, options, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_one_connection", port, &source);
+
+    // The idle peer holds the only slot until its header deadline.
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut clients = [connect_to_fixture(port), connect_to_fixture(port)];
+    clients.iter_mut().for_each(send_get);
+    for client in &mut clients {
+        let response = read_until_closed(client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    assert!(
+        opened.elapsed() >= std::time::Duration::from_millis(1400),
+        "a second connection was open beside the first: {:?}",
+        opened.elapsed()
+    );
+    read_until_closed(&mut idle);
+
+    assert_eq!(fixture_stdout(child), "served 3\n");
+}
+
+#[test]
+fn bundled_https_server_completes_handshakes_independently() {
+    let port = free_loopback_port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let byte_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    mut cert: Array<Byte> = [{certificate}];
+    mut key: Array<Byte> = [{private_key}];
+    mut chain: Array<Array<Byte>> = [cert];
+    match HTTPServer.bind_tls("tcp://127.0.0.1:{port}", chain, key) {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_tls_many_connections(listener, 3, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#,
+        certificate = byte_literal(certificate),
+        private_key = byte_literal(private_key),
+    );
+    let child = spawn_listening_fixture("https_server_isolation", port, &source);
+
+    // One peer never starts its handshake and one sends something else.
+    let idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut plaintext = connect_to_fixture(port);
+    send_get(&mut plaintext);
+
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+            root.to_vec(),
+        ))
+        .unwrap();
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
+    let connection = tokio_rustls::rustls::ClientConnection::new(config, name).unwrap();
+    let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, connect_to_fixture(port));
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut status = [0; 17];
+    tls.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200 OK\r\n");
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "the request waited for the other handshakes: {:?}",
+        opened.elapsed()
+    );
+    drop(tls);
+    drop(idle);
+
+    assert_eq!(fixture_stdout(child), "served 3\n");
 }
 
 #[test]

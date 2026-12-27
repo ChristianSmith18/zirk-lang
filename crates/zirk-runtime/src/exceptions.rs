@@ -83,6 +83,7 @@ pub unsafe extern "C" fn zirk_rt_throw(exception: *const c_void) {
     // records it only for an opted-in task throwing inside cancellation
     // cleanup (cancel requested + cancellation shield active).
     crate::executor::capture_cancel_cleanup_throw(exception);
+    crate::stack_limit::note_throw(exception);
     PENDING.with(|cell| cell.set(exception));
 }
 
@@ -199,6 +200,9 @@ pub unsafe extern "C" fn zirk_rt_set_suppressed(
 /// makes, for the same reason (rich diagnostics are a separate piece).
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_uncaught_exception() -> ! {
+    if crate::stack_limit::is_stack_overflow(PENDING.with(|cell| cell.get())) {
+        crate::failure::fatal("stack overflow: a `StackOverflowError` escaped `main` uncaught")
+    }
     crate::failure::fatal("an exception escaped `main` uncaught")
 }
 
