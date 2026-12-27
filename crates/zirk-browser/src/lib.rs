@@ -4064,4 +4064,122 @@ fn main(): Void {
         assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
         assert!(frontend.is_some());
     }
+
+    #[test]
+    fn browser_output_and_trace_hold_no_part_of_a_secret() {
+        let source = r#"import { stdout } from std.io;
+import { SecretString } from std.environment;
+import { JSON } from std.json;
+class Holder { inmut token: SecretString; construct(token: SecretString) { this.token = token; } }
+fn main(): Void {
+    inmut secret: SecretString = SecretString("PAY" + "LOAD").with_prefix("Bearer ");
+    stdout.println(secret);
+    stdout.println("v {secret}");
+    stdout.println(Holder(secret));
+    mut list: List<SecretString> = List();
+    list.add(secret);
+    stdout.println(list);
+    inmut captured = (): String => "c {secret}";
+    stdout.println(captured());
+    inmut open: Object = secret;
+    try {
+        inmut read: String = open.__secret_payload as String;
+        stdout.println(read);
+    } catch RuntimeError(_) {
+        stdout.println("absent");
+    }
+    inmut holder: Object = Holder(secret);
+    try {
+        stdout.println(JSON.stringify(open));
+        stdout.println(JSON.stringify(holder));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+main();
+"#;
+        let response = run(Request {
+            api_version: API_VERSION,
+            trace: Some(Default::default()),
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "secret-editor.zrk".into(),
+            limits: None,
+        });
+        assert!(response.failure.is_none(), "{response:?}");
+        let produced = serde_json::to_string(&response).expect("serialize the response");
+        for payload in ["PAYLOAD", "Bearer "] {
+            assert!(!produced.contains(payload), "{produced}");
+        }
+        // Serializing the secret itself writes the marker as a JSON string.
+        let written = serde_json::to_string(&response.output).expect("serialize the output");
+        assert!(written.contains(r#"\"<redacted>\""#), "{written}");
+        assert!(produced.contains("absent"), "{produced}");
+    }
+
+    /// Takes a debugger snapshot after every interpreter instruction, so each
+    /// frame, including the secret's constructor and methods, is inspected.
+    #[test]
+    fn no_debugger_snapshot_shows_any_part_of_a_secret() {
+        let source = r#"import { SecretString } from std.environment;
+class Holder { inmut token: SecretString; construct(token: SecretString) { this.token = token; } }
+fn main(): Void {
+    inmut secret: SecretString = SecretString("PAY" + "LOAD");
+    inmut derived: SecretString = secret.with_prefix("Bearer ");
+    inmut holder: Holder = Holder(derived);
+    mut list: List<Holder> = List();
+    list.add(holder);
+    inmut maybe: SecretString? = derived;
+    inmut dynamic: Dynamic = derived;
+    inmut pair = (derived, 1);
+}
+main();
+"#;
+        let (frontend, diagnostics) = check_source(source, "browser-secret-debug.zrk");
+        assert!(
+            !diagnostics.has_errors(),
+            "source diagnostics: {:?}",
+            diagnostics.diagnostics()
+        );
+        let frontend = frontend.expect("valid secret fixture");
+        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let module = zirk_ir::lower(&frontend.program, &frontend.checked);
+        let mut interpreter = zirk_interpreter::Interpreter::new(
+            &module,
+            zirk_interpreter::InterpreterLimits::default(),
+        )
+        .expect("verified browser fixture");
+        interpreter.set_bundled_standard_sources(standard_sources);
+        let mut host = zirk_interpreter::CapturedHost::default();
+        interpreter
+            .prepare_main_for_debug(&host)
+            .expect("the fixture can be debugged");
+        let mut secret_frames = 0;
+        for _ in 0..20_000 {
+            let result = interpreter.run_main_with_host_slice(&mut host, 1);
+            let Some(snapshot) = interpreter.debug_snapshot(16, 512, 8) else {
+                break;
+            };
+            for frame in &snapshot.frames {
+                if !frame.function.starts_with("SecretString$") {
+                    continue;
+                }
+                secret_frames += 1;
+                for local in &frame.locals {
+                    assert!(!local.available || local.value == "<redacted>", "{local:?}");
+                }
+            }
+            // Only a secret holds the prefixed text; the parts are the
+            // program's own strings.
+            let rendered = format!("{snapshot:?}");
+            assert!(!rendered.contains("Bearer PAYLOAD"), "{rendered}");
+            if !matches!(result, zirk_interpreter::ExecutionResult::Yielded) {
+                break;
+            }
+        }
+        assert!(
+            secret_frames > 0,
+            "no snapshot reached a secret's own frame"
+        );
+    }
 }

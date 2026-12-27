@@ -14,10 +14,11 @@ use std::collections::{HashMap, HashSet};
 
 use zirk_diagnostics::{FileId, Span};
 use zirk_ir::{
-    BinaryOp, BlockId, FloatWidth, InstKind, IntWidth, IrType, Module, Nullable, Operand,
-    Terminator, UnaryOp, ValueId, verify,
+    BinaryOp, BlockId, FloatWidth, InstKind, IntWidth, IrType, Module, Nullable, ObjectLayout,
+    Operand, Terminator, UnaryOp, ValueId, verify,
 };
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
+use zirk_runtime_core::display::REDACTED;
 
 mod temporal_library;
 use temporal_library::is_temporal_library_extern;
@@ -1522,12 +1523,24 @@ impl<'module> Interpreter<'module> {
                 continue;
             };
             let mut locals = Vec::new();
+            let secret_frame = self.is_secret_frame(&function.name);
             for (index, slot) in function.slots.iter().enumerate() {
                 if remaining == 0 {
                     truncated = true;
                     break;
                 }
                 let value = frame.slots.get(index).and_then(Option::as_ref);
+                if secret_frame && value.is_some() {
+                    remaining -= 1;
+                    locals.push(DebugVariable {
+                        name: slot.name.clone(),
+                        type_name: self.debug_type_name(slot.ty),
+                        value: REDACTED.into(),
+                        available: true,
+                        children: Vec::new(),
+                    });
+                    continue;
+                }
                 locals.push(self.debug_variable(
                     slot.name.clone(),
                     slot.ty,
@@ -1594,7 +1607,7 @@ impl<'module> Interpreter<'module> {
             return DebugVariable {
                 name,
                 type_name,
-                value: "<redacted>".into(),
+                value: REDACTED.into(),
                 available: true,
                 children: Vec::new(),
             };
@@ -1631,27 +1644,36 @@ impl<'module> Interpreter<'module> {
         }
     }
 
-    /// SecretString payloads are deliberately hidden from debugger snapshots,
-    /// including when the value is held through a derived class or aggregate.
+    /// Secret payloads are hidden from debugger snapshots, including when the
+    /// value is held through a derived class, a nullable, or a `Dynamic`.
     fn is_secret_debug_value(&self, value: &Value) -> bool {
-        let Value::Heap(id) = value else {
-            return false;
-        };
-        let Some(HeapEntry::Object { layout, .. }) = self.heap.get(*id) else {
-            return false;
-        };
+        match value {
+            Value::Nullable(Some(inner)) => self.is_secret_debug_value(inner),
+            Value::Heap(id) => match self.heap.get(*id) {
+                Some(HeapEntry::DynamicValue { value, .. }) => self.is_secret_debug_value(value),
+                Some(HeapEntry::Object { layout, .. }) => self.is_secret_layout(*layout),
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+
+    fn is_secret_layout(&self, layout: u32) -> bool {
         self.module
             .objects
-            .get(*layout as usize)
-            .is_some_and(|object| {
-                object.name == "SecretString"
-                    || object.ancestors.iter().any(|ancestor| {
-                        self.module
-                            .objects
-                            .get(*ancestor as usize)
-                            .is_some_and(|base| base.name == "SecretString")
-                    })
-            })
+            .get(layout as usize)
+            .is_some_and(ObjectLayout::is_secret)
+    }
+
+    /// The constructor and methods of a secret class hold the payload in plain
+    /// locals, so a debugger shows none of their values.
+    fn is_secret_frame(&self, function: &str) -> bool {
+        self.module.objects.iter().any(|object| {
+            object.is_secret()
+                && function
+                    .strip_prefix(object.name.as_str())
+                    .is_some_and(|rest| rest.starts_with('$'))
+        })
     }
 
     #[allow(clippy::too_many_arguments)] // Recursive debug traversal threads shared output and safety limits.
@@ -4852,6 +4874,7 @@ impl<'module> Interpreter<'module> {
                                     self.module.objects[*layout as usize]
                                         .fields
                                         .get(field_index)
+                                        .filter(|field| !field.is_concealed())
                                         .zip(fields.get(field_index))
                                 }),
                             _ => None,
@@ -4963,7 +4986,11 @@ impl<'module> Interpreter<'module> {
                         .module
                         .objects
                         .get(*layout as usize)
-                        .and_then(|layout| layout.field_index(&key))
+                        .and_then(|layout| {
+                            layout
+                                .field_index(&key)
+                                .filter(|index| !layout.fields[*index].is_concealed())
+                        })
                         .map(|index| (*layout, index)),
                     _ => None,
                 };
@@ -5069,7 +5096,11 @@ impl<'module> Interpreter<'module> {
                     Some(HeapEntry::Object { layout, fields, .. }) => {
                         let layout = self.module.objects.get(*layout as usize)?;
                         let index = layout.field_index(&key)?;
-                        let field_type = layout.fields.get(index)?.ty;
+                        let field = layout.fields.get(index)?;
+                        if field.is_concealed() {
+                            return None;
+                        }
+                        let field_type = field.ty;
                         let field_value = fields.get(index)?.clone();
                         let id = self
                             .heap
@@ -9252,27 +9283,13 @@ impl<'module> Interpreter<'module> {
         Some(*state.object_ids.entry(id).or_insert(next))
     }
 
-    /// SecretString's private payload must not appear in an execution trace.
-    /// Check the ancestor layouts too, because a derived class retains the
-    /// base field's index and can otherwise expose it through FieldWrite.
+    /// A secret payload must not appear in an execution trace.
     fn is_secret_trace_field(&self, layout: u32, field_index: usize) -> bool {
         self.module
             .objects
             .get(layout as usize)
-            .is_some_and(|object| {
-                object.ancestors.iter().any(|ancestor| {
-                    self.module
-                        .objects
-                        .get(*ancestor as usize)
-                        .is_some_and(|base| {
-                            base.name == "SecretString"
-                                && base
-                                    .fields
-                                    .get(field_index)
-                                    .is_some_and(|field| field.name == "value")
-                        })
-                })
-            })
+            .and_then(|object| object.fields.get(field_index))
+            .is_some_and(|field| field.is_concealed())
     }
 
     fn trace_record(&mut self, kind: TraceEventKind) {
@@ -9584,6 +9601,9 @@ impl<'module> Interpreter<'module> {
                 }
                 HeapEntry::DynamicValue { value, .. } => {
                     self.json_value(value, active, depth + 1, budget, limits)
+                }
+                HeapEntry::Object { layout, .. } if self.is_secret_layout(*layout) => {
+                    Ok(serde_json::Value::String(REDACTED.to_owned()))
                 }
                 HeapEntry::DynamicObject { properties, .. }
                 | HeapEntry::Object { properties, .. } => {
@@ -11519,7 +11539,7 @@ mod tests {
         let layout = |name: &str, ancestors: Vec<u32>| ObjectLayout {
             name: name.into(),
             fields: vec![ObjectField {
-                name: "value".into(),
+                name: "__secret_payload".into(),
                 ty: IrType::String,
             }],
             contracts: Vec::new(),
@@ -11532,7 +11552,13 @@ mod tests {
             objects: vec![
                 layout("SecretString", vec![0]),
                 layout("DerivedSecret", vec![1, 0]),
-                layout("OrdinaryValue", vec![2]),
+                ObjectLayout {
+                    fields: vec![ObjectField {
+                        name: "value".into(),
+                        ty: IrType::String,
+                    }],
+                    ..layout("OrdinaryValue", vec![2])
+                },
             ],
             ..Module::default()
         };

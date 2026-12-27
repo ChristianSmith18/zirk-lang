@@ -490,10 +490,12 @@ fn emit_inner<'ctx>(
                         .expect("class instance fields are sized")
                         .into(),
                 );
-                fields.push(
-                    word.const_int(u64::from(field.ty.dynamic_tag().unwrap_or(0)), false)
-                        .into(),
-                );
+                let tag = if field.is_concealed() {
+                    zirk_runtime_core::display::CONCEALED_FIELD_TAG
+                } else {
+                    field.ty.dynamic_tag().unwrap_or(0)
+                };
+                fields.push(word.const_int(u64::from(tag), false).into());
                 fields.push(word.const_int(reference_paths.len() as u64, false).into());
                 for path in &reference_paths {
                     let reference_offset = const_field_offset(context, struct_type, path);

@@ -13665,8 +13665,8 @@ impl<'a> FunctionLowering<'a> {
                                 [credentials_class_id as usize]
                                 .fields
                                 .iter()
-                                .position(|field| field.name == "value")
-                                .expect("bundled SecretString exposes its private value field")
+                                .position(crate::ir::ObjectField::is_concealed)
+                                .expect("bundled SecretString declares its payload field")
                                 as u32;
                             let proxy_credentials = self.emit(
                                 InstKind::LoadField {
@@ -13976,8 +13976,8 @@ impl<'a> FunctionLowering<'a> {
                             let value_index = secret_layout
                                 .fields
                                 .iter()
-                                .position(|field| field.name == "value")
-                                .expect("bundled SecretString exposes its private value field")
+                                .position(crate::ir::ObjectField::is_concealed)
+                                .expect("bundled SecretString declares its payload field")
                                 as u32;
                             let secret_value = self.emit(
                                 InstKind::LoadField {

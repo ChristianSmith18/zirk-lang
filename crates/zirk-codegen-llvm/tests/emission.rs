@@ -3116,3 +3116,33 @@ fn borrowed_value_field_projection_emits_typed_gep_access() {
         "typed field store is emitted:\n{text}"
     );
 }
+
+/// Native debug information gives objects and strings opaque types, so a
+/// debugger reading it has no member through which to show a secret payload.
+#[test]
+fn native_debug_information_describes_no_object_members() {
+    let source_text = "class Holder { token: String; construct(token: String) { this.token = token; } }\n\
+         fn main(): Void { inmut holder: Holder = Holder(\"x\"); inmut text = holder.token; }";
+    let mut sources = SourceMap::new();
+    sources.add(SourceFile::new("debug.zrk", source_text));
+    let source = sources.entry().clone();
+    let mut sink = DiagnosticSink::new();
+    let tokens = tokenize(&source, &mut sink);
+    let program = parse(&source, &tokens, &mut sink);
+    let checked = check(&mut sources, &program, &mut sink);
+    assert!(!sink.has_errors(), "{}", sink.render(RenderStyle::Human));
+    let ir = lower(&program, &checked);
+
+    let context = Context::create();
+    let module = emit_with_sources(&context, &ir, "secret_debug_info", &sources);
+    verify_llvm_module(&module);
+    let text = module.print_to_string().to_string();
+    assert!(text.contains(r#"name: "holder""#), "{text}");
+    for tag in [
+        "DW_TAG_member",
+        "DICompositeType",
+        "DIDerivedType(tag: DW_TAG_pointer",
+    ] {
+        assert!(!text.contains(tag), "debug information gained `{tag}`");
+    }
+}
