@@ -70,10 +70,10 @@ the same number of graphemes on both sides, preserving sequence length:
 
 ```zirk
 mut text = "hola";
-text[0] = 'H';       // valid
-text[0:2] = "ca";   // valid
-text[1:3] = "i";    // slice length mismatch
-text[0] = "Hello";  // expected Char
+text[0] = 'H'; // valid
+text[0:2] = "ca"; // valid
+text[1:3] = "i"; // slice length mismatch
+text[0] = "Hello"; // expected Char
 ```
 
 ## Concatenation and conversion
