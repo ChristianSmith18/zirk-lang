@@ -1016,8 +1016,14 @@ fn check_generated_component_templates(
     let package_root = root.to_string_lossy().into_owned();
     let generated_written_path = generated_file_name.clone();
     generated_file.set_identity(zirk_diagnostics::SourceIdentity {
-        // Generated components are application code.
-        package: "local".into(),
+        // Generated components belong to the project that generates them. In
+        // an application that is the application's requester; a package
+        // publishes them under its own name.
+        package: if project.manifest.kind == crate::project::ProjectKind::Application {
+            "local".into()
+        } else {
+            project.manifest.name.clone()
+        },
         canonical_module_path: module_path,
         written_path: generated_written_path,
         package_root,
