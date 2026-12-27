@@ -11,7 +11,9 @@ use std::rc::Rc;
 
 use super::*;
 use crate::synth::Synth;
-use crate::testing::{BENCH_BATCH, EVENT, INIT, NEXT, RETURNED, SNAPSHOT, is_testing_decorator};
+use crate::testing::{
+    BENCH_BATCH, EVENT, INIT, KEEP, NEXT, RETURNED, SNAPSHOT, is_testing_decorator,
+};
 use zirk_ast::DecoratorApplication;
 
 impl Checker<'_> {
@@ -81,9 +83,9 @@ const NO_EQUALITY: &str = "`==` has nothing to compare in this type";
 
 /// The statements one `std.testing` call expands to, with what they need to be
 /// built: fresh spans and names inside the call.
-struct Rewrite {
+pub(super) struct Rewrite {
     /// The whole call, which diagnostics about it point at.
-    call: Span,
+    pub(super) call: Span,
     /// The assertion as the user wrote it, for failure messages.
     title: String,
     location: String,
@@ -91,16 +93,21 @@ struct Rewrite {
     error: String,
     synth: Synth,
     statements: Vec<Stmt>,
+    /// What builds the text of the values the next failure shows. It runs
+    /// only when the assertion fails.
+    pub(super) pending: Vec<Stmt>,
+    /// How many composite values this assertion has described.
+    pub(super) described: usize,
 }
 
 /// An argument of an assertion after it has been evaluated once.
 #[derive(Clone)]
-struct Operand {
-    expr: Expr,
-    ty: Type,
+pub(super) struct Operand {
+    pub(super) expr: Expr,
+    pub(super) ty: Type,
     /// The source text of a literal, which is used as written so that it keeps
     /// taking its type from what it is compared with.
-    literal: Option<String>,
+    pub(super) literal: Option<String>,
 }
 
 impl std::ops::Deref for Rewrite {
@@ -134,10 +141,17 @@ impl Rewrite {
         let error = self.error.clone();
         let callee = self.path(&error);
         let construction = self.call(callee, vec![message, location, actual, expected]);
-        Stmt::Throw(ThrowStmt {
+        let throw = Stmt::Throw(ThrowStmt {
             value: Some(construction),
             span: self.span(),
-        })
+        });
+        if self.pending.is_empty() {
+            return throw;
+        }
+        let mut statements = std::mem::take(&mut self.pending);
+        statements.push(throw);
+        let always = self.boolean(true);
+        self.when(always, statements)
     }
 
     /// A failure that has no values to show.
@@ -192,10 +206,15 @@ impl Checker<'_> {
             error: String::new(),
             synth: self.synth_at(expr.span.file),
             statements: Vec::new(),
+            pending: Vec::new(),
+            described: 0,
         };
         self.scopes.push();
         let error = self.evaluate(&mut rewrite, &expr.args[2].value, None);
         let shown = self.shown(&mut rewrite, &error);
+        for statement in std::mem::take(&mut rewrite.pending) {
+            self.check_rewritten(&mut rewrite, statement);
+        }
         // Rendering may branch, so it is finished before the call.
         let text = rewrite.fresh();
         let declaration = rewrite.declare(Mutability::Immutable, &text, Some("String"), shown);
@@ -278,14 +297,30 @@ impl Checker<'_> {
         if let Some(written) = &operand.literal {
             return rewrite.text(written.clone());
         }
+        if self.is_composite(operand.ty.without_null()) {
+            let mut statements = std::mem::take(&mut rewrite.pending);
+            let text = self.describe(
+                rewrite,
+                operand.expr.clone(),
+                operand.ty,
+                0,
+                &mut statements,
+            );
+            rewrite.pending = statements;
+            return text;
+        }
         let ty = operand.ty.without_null();
-        if ty.is_unknown()
-            || matches!(ty.base, Base::Union(_) | Base::Object)
-            || !self.is_printable(ty)
-        {
+        if !self.has_scalar_text(ty) {
             return rewrite.text("<value>");
         }
         rewrite.interpolated(vec![InterpolatedPart::Expr(operand.expr.clone())])
+    }
+
+    pub(super) fn has_scalar_text(&self, ty: Type) -> bool {
+        !ty.is_unknown()
+            && !matches!(ty.base, Base::Union(_) | Base::Object)
+            && self.is_printable(ty)
+            && !self.holds_record(ty, &mut HashSet::new())
     }
 
     /// The rule `==` applies; a comparison over type parameters is left to
@@ -334,6 +369,7 @@ impl Checker<'_> {
         if wanted {
             equal = rewrite.not(equal);
         }
+        let difference = self.first_difference(rewrite, &actual, &expected);
         let actual = self.shown(rewrite, &actual);
         let expected = self.shown(rewrite, &expected);
         let joint = if wanted {
@@ -341,16 +377,16 @@ impl Checker<'_> {
         } else {
             ": expected a value other than "
         };
-        let failure = rewrite.fail(
-            vec![
-                InterpolatedPart::Literal(joint.into()),
-                InterpolatedPart::Expr(expected.clone()),
-                InterpolatedPart::Literal(", actual ".into()),
-                InterpolatedPart::Expr(actual.clone()),
-            ],
-            actual,
-            expected,
-        );
+        let mut detail = vec![
+            InterpolatedPart::Literal(joint.into()),
+            InterpolatedPart::Expr(expected.clone()),
+            InterpolatedPart::Literal(", actual ".into()),
+            InterpolatedPart::Expr(actual.clone()),
+        ];
+        if wanted && let Some(difference) = difference {
+            detail.push(InterpolatedPart::Expr(difference));
+        }
+        let failure = rewrite.fail(detail, actual, expected);
         let check = rewrite.when(equal, vec![failure]);
         self.check_rewritten(rewrite, check);
     }
@@ -534,24 +570,10 @@ impl Checker<'_> {
                 return;
             }
         }
-        let shown_actual = self.shown(rewrite, &actual);
-        let shown_expected = self.shown(rewrite, &expected);
-        let mismatch = |rewrite: &mut Rewrite| {
-            rewrite.fail(
-                vec![
-                    InterpolatedPart::Literal(": expected ".into()),
-                    InterpolatedPart::Expr(shown_expected.clone()),
-                    InterpolatedPart::Literal(", actual ".into()),
-                    InterpolatedPart::Expr(shown_actual.clone()),
-                ],
-                shown_actual.clone(),
-                shown_expected.clone(),
-            )
-        };
         let actual_length = rewrite.field(actual.expr.clone(), "length");
         let expected_length = rewrite.field(expected.expr.clone(), "length");
         let differ = rewrite.binary(BinaryOp::NotEq, actual_length, expected_length);
-        let failure = mismatch(rewrite);
+        let failure = self.sequence_mismatch(rewrite, &actual, &expected);
         let check = rewrite.when(differ, vec![failure]);
         self.check_rewritten(rewrite, check);
 
@@ -595,7 +617,7 @@ impl Checker<'_> {
             return;
         };
         let unequal = rewrite.not(equal);
-        let failure = mismatch(rewrite);
+        let failure = self.sequence_mismatch(rewrite, &actual, &expected);
         let test = rewrite.when(unequal, vec![failure]);
         let current = rewrite.use_of(&index);
         let one = rewrite.int(1);
@@ -609,6 +631,27 @@ impl Checker<'_> {
             span: rewrite.span(),
         });
         self.check_rewritten(rewrite, each);
+    }
+
+    fn sequence_mismatch(
+        &mut self,
+        rewrite: &mut Rewrite,
+        actual: &Operand,
+        expected: &Operand,
+    ) -> Stmt {
+        let difference = self.first_difference(rewrite, actual, expected);
+        let actual = self.shown(rewrite, actual);
+        let expected = self.shown(rewrite, expected);
+        let mut detail = vec![
+            InterpolatedPart::Literal(": expected ".into()),
+            InterpolatedPart::Expr(expected.clone()),
+            InterpolatedPart::Literal(", actual ".into()),
+            InterpolatedPart::Expr(actual.clone()),
+        ];
+        if let Some(difference) = difference {
+            detail.push(InterpolatedPart::Expr(difference));
+        }
+        rewrite.fail(detail, actual, expected)
     }
 
     fn approximately(
@@ -1046,10 +1089,7 @@ impl Checker<'_> {
     fn snapshot(&mut self, rewrite: &mut Rewrite, subject: &Expr) {
         let value = self.evaluate(rewrite, subject, None);
         let ty = value.ty.without_null();
-        if value.literal.is_none()
-            && !ty.is_unknown()
-            && (matches!(ty.base, Base::Union(_) | Base::Object) || !self.is_printable(ty))
-        {
+        if value.literal.is_none() && !ty.is_unknown() && !self.has_scalar_text(ty) {
             let name = self.name(value.ty);
             self.error(
                 codes::ASSERTION,
@@ -1098,6 +1138,8 @@ impl Checker<'_> {
             error: String::new(),
             synth: self.synth_at(expr.span.file),
             statements: Vec::new(),
+            pending: Vec::new(),
+            described: 0,
         };
         self.uses_test_runner = true;
         self.scopes.push();
@@ -1118,6 +1160,7 @@ impl Checker<'_> {
         let stop = rewrite.break_when(done);
         let callee = rewrite.use_of(&measured);
         let call = rewrite.call(callee, Vec::new());
+        let call = rewrite.call_named(KEEP, vec![call]);
         let call = rewrite.statement(call);
         let current = rewrite.use_of(&index);
         let one = rewrite.int(1);
@@ -1156,7 +1199,8 @@ impl Checker<'_> {
     /// other call.
     pub(super) fn check_testing_call(&mut self, expr: &CallExpr) -> Option<Type> {
         if let Expr::Path(callee) = &*expr.callee
-            && [INIT, NEXT, EVENT, RETURNED, SNAPSHOT, BENCH_BATCH].contains(&callee.name.as_str())
+            && [INIT, NEXT, EVENT, RETURNED, SNAPSHOT, BENCH_BATCH, KEEP]
+                .contains(&callee.name.as_str())
         {
             return Some(self.check_test_intrinsic(expr, &callee.name));
         }
@@ -1194,7 +1238,19 @@ impl Checker<'_> {
                 Some(Type::VOID)
             }
             Expr::Path(base) if self.is_testing_assert(base) => {
-                let expected = shape(name)?;
+                let Some(expected) = shape(name) else {
+                    self.error(
+                        codes::ASSERTION,
+                        field.name.span,
+                        format!("`assert` has no assertion `{name}`"),
+                        "see `std.testing` for the assertions",
+                        None,
+                    );
+                    for arg in &expr.args {
+                        self.check_expr(&arg.value);
+                    }
+                    return Some(Type::VOID);
+                };
                 let args = Arguments::of(&expr.args);
                 let title = format!("assert.{name}");
                 if self.accepts_arguments(expr, &title, &expected, &args) {
@@ -1338,6 +1394,8 @@ impl Checker<'_> {
             error: error.clone(),
             synth: self.synth_at(expr.span.file),
             statements: Vec::new(),
+            pending: Vec::new(),
+            described: 0,
         };
         self.scopes.push();
         let values = &args.positional;

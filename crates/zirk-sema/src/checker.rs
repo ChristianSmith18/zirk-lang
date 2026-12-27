@@ -25,6 +25,7 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
 mod equality;
+mod failure_text;
 mod testing;
 mod testing_declarations;
 mod tuple_match;

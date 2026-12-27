@@ -1517,6 +1517,9 @@ pub enum InstKind {
     /// escape hatch codegen already reaches for elsewhere when a value is
     /// built field-by-field and momentarily incomplete.
     Undefined,
+    /// A use of a value that the optimizer cannot see into, so that the work
+    /// computing it stays: what a benchmark measures.
+    Keep(Operand),
     /// `catch Type(name)`'s own runtime test (roadmap Phase 4b): whether
     /// `object`'s actual class is `target_class` or one of its ancestors —
     /// [`InstKind::CheckedCast`]'s own question, but answered rather than

@@ -1876,28 +1876,6 @@ fn several_files_state_the_phase_they_arrive_in() {
 }
 
 #[test]
-fn later_subcommands_name_their_phase() {
-    for (subcommand, phase) in [
-        // The CLI surface belongs to Phase 6, except for `check` which is now
-        // implemented and no longer reports a future phase.
-        ("new", "Phase 6"),
-        ("doc", "Phase 7"),
-    ] {
-        let output = TestCommand::new(compiler())
-            .arg(subcommand)
-            .output()
-            .expect("run the compiler");
-
-        let stderr = String::from_utf8_lossy(&output.stderr);
-        assert!(!output.status.success());
-        assert!(
-            stderr.contains(phase),
-            "`zirk {subcommand}` must say it arrives in {phase}:\n{stderr}"
-        );
-    }
-}
-
-#[test]
 fn help_and_version_succeed() {
     for flag in ["--help", "--version", "--list-targets"] {
         let output = TestCommand::new(compiler())

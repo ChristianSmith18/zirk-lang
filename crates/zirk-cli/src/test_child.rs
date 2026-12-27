@@ -28,6 +28,8 @@ const OUTPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_TRUNCATED: &str = "\n[output truncated]\n";
 /// How many refused operations of a case are kept.
 const DENIAL_LIMIT: usize = 100;
+/// Cleanup failures of a case, its notes, and the errors of a file.
+const MESSAGE_LIMIT: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stream {
@@ -89,6 +91,32 @@ pub struct FileOutcome {
     pub error: Option<String>,
 }
 
+/// Messages a test program can make the runner keep, so their number is
+/// limited as that of denials is.
+#[derive(Default)]
+struct Bounded {
+    entries: Vec<String>,
+    omitted: u64,
+}
+
+impl Bounded {
+    fn push(&mut self, entry: String) {
+        if self.entries.len() < MESSAGE_LIMIT {
+            self.entries.push(entry);
+        } else {
+            self.omitted += 1;
+        }
+    }
+
+    fn into_entries(mut self, what: &str) -> Vec<String> {
+        if self.omitted > 0 {
+            self.entries
+                .push(format!("{} more {what} not listed", self.omitted));
+        }
+        self.entries
+    }
+}
+
 struct Running {
     case: u32,
     started: Instant,
@@ -96,10 +124,10 @@ struct Running {
     /// The failure of the test itself, which is the primary one.
     failure: Option<(Status, Failure)>,
     /// What releasing what it used failed with.
-    cleanup: Vec<String>,
+    cleanup: Bounded,
     snapshot: String,
     snapshots: u32,
-    notes: Vec<String>,
+    notes: Bounded,
     samples: Option<Samples>,
 }
 
@@ -110,10 +138,10 @@ impl Running {
             started: Instant::now(),
             captured: Captured::default(),
             failure: None,
-            cleanup: Vec::new(),
+            cleanup: Bounded::default(),
             snapshot: String::new(),
             snapshots: 0,
-            notes: Vec::new(),
+            notes: Bounded::default(),
             samples: None,
         }
     }
@@ -128,7 +156,7 @@ impl Running {
     /// The status and failure the case ends with, the failures of cleanup
     /// after the test's own.
     fn outcome(&mut self) -> (Status, Option<Failure>) {
-        let cleanup = std::mem::take(&mut self.cleanup);
+        let cleanup = std::mem::take(&mut self.cleanup).into_entries("cleanup failures");
         let (status, mut failure) = match self.failure.take() {
             Some((status, failure)) => (status, Some(failure)),
             None if cleanup.is_empty() => (Status::Passed, None),
@@ -165,7 +193,7 @@ struct Launch<'a> {
     snapshots: Option<&'a Snapshots<'a>>,
     phase: Option<Phase>,
     /// What went wrong outside every case.
-    errors: &'a mut Vec<String>,
+    errors: &'a mut Bounded,
     finished: usize,
     deadline: Instant,
 }
@@ -368,7 +396,7 @@ impl Launch<'_> {
             failure,
             running.captured,
         );
-        report.notes = running.notes;
+        report.notes = running.notes.into_entries("notes");
         report.samples = running.samples;
         self.reports.insert(running.case, report);
     }
@@ -440,7 +468,7 @@ fn report(
 pub fn run_file(run: &FileRun<'_>, order: Vec<u32>) -> Result<FileOutcome, String> {
     let mut pending: VecDeque<u32> = order.into();
     let mut reports = BTreeMap::new();
-    let mut errors = Vec::new();
+    let mut errors = Bounded::default();
     while !pending.is_empty() && !run.interrupted.load(Ordering::Relaxed) {
         let mut launch = Launch {
             cases: run.cases,
@@ -528,6 +556,7 @@ pub fn run_file(run: &FileRun<'_>, order: Vec<u32>) -> Result<FileOutcome, Strin
             ));
         }
     }
+    let errors = errors.into_entries("errors");
     let error = (!errors.is_empty()).then(|| errors.join("\n"));
     Ok(FileOutcome {
         cases: reports,
@@ -833,5 +862,16 @@ mod tests {
         assert_eq!(report.status, Status::Passed);
         assert_eq!(report.denials.len(), DENIAL_LIMIT);
         assert_eq!(report.denials_omitted, 250 - DENIAL_LIMIT as u64);
+    }
+
+    #[test]
+    fn messages_a_program_can_repeat_are_limited() {
+        let mut messages = Bounded::default();
+        for number in 0..250 {
+            messages.push(number.to_string());
+        }
+        let entries = messages.into_entries("notes");
+        assert_eq!(entries.len(), MESSAGE_LIMIT + 1);
+        assert_eq!(entries[MESSAGE_LIMIT], "150 more notes not listed");
     }
 }

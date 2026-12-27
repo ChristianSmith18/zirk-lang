@@ -19,6 +19,7 @@
 
 use crate::color::Style;
 use crate::{Color, Diagnostic, Severity};
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 /// Requested output form.
@@ -28,6 +29,23 @@ pub enum RenderStyle {
     Human,
     /// Structured format for tooling (`--json`).
     Json,
+}
+
+/// Whether `c` could drive a terminal or reorder what it shows.
+fn is_unsafe_to_show(c: char) -> bool {
+    c.is_control() || crate::is_bidi_control(c)
+}
+
+/// Text on its way to a terminal: what is unsafe to show becomes `U+FFFD`, one
+/// character wide, so columns stay. Tabs stay, and so do line breaks where the
+/// text may have several `lines`.
+fn inert(text: &str, lines: bool) -> Cow<'_, str> {
+    let hidden = |c: char| is_unsafe_to_show(c) && c != '\t' && !(lines && c == '\n');
+    if text.contains(hidden) {
+        Cow::Owned(text.replace(hidden, "\u{FFFD}"))
+    } else {
+        Cow::Borrowed(text)
+    }
 }
 
 pub(crate) fn human(diagnostic: &Diagnostic, color: Color) -> String {
@@ -44,7 +62,7 @@ pub(crate) fn human(diagnostic: &Diagnostic, color: Color) -> String {
         "{}[{}]: {}",
         diagnostic.severity.as_str(),
         diagnostic.code,
-        diagnostic.message
+        inert(&diagnostic.message, true)
     );
     let _ = writeln!(out, "{}", color.paint(severity_style, &header));
 
@@ -58,7 +76,12 @@ pub(crate) fn human(diagnostic: &Diagnostic, color: Color) -> String {
     let bar = color.paint(Style::Gutter, "|");
 
     if let Some(location) = &diagnostic.location {
-        let where_ = format!("{}:{}:{}", location.file, location.line, location.column);
+        let where_ = format!(
+            "{}:{}:{}",
+            inert(&location.file, false),
+            location.line,
+            location.column
+        );
         let _ = writeln!(out, "{pad} {}", color.paint(Style::Location, &where_));
 
         // The snippet is optional: without source, the diagnostic keeps its
@@ -67,14 +90,17 @@ pub(crate) fn human(diagnostic: &Diagnostic, color: Color) -> String {
             let _ = writeln!(out, "{pad} {bar}");
 
             let number = color.paint(Style::Gutter, &location.line.to_string());
-            let line = highlight(&snippet.line_text, location.column, snippet.width, color);
+            // The carriage return of a CRLF line ending is not part of the line.
+            let text = snippet.line_text.trim_end_matches('\r');
+            let text = inert(text, false);
+            let line = highlight(&text, location.column, snippet.width, color);
             let _ = writeln!(out, "{number} {bar} {line}");
 
             let offset = " ".repeat(location.column.saturating_sub(1) as usize);
             let marker = color.paint(Style::Marker, &"^".repeat(snippet.width as usize));
             match &snippet.label {
                 Some(label) => {
-                    let label = color.paint(Style::Marker, label);
+                    let label = color.paint(Style::Marker, &inert(label, false));
                     let _ = writeln!(out, "{pad} {bar} {offset}{marker} {label}");
                 }
                 None => {
@@ -88,18 +114,27 @@ pub(crate) fn human(diagnostic: &Diagnostic, color: Color) -> String {
     if let Some(cause) = &diagnostic.cause {
         let _ = writeln!(
             out,
-            "{pad} {} {cause}",
-            color.paint(Style::Cause, "= cause:")
+            "{pad} {} {}",
+            color.paint(Style::Cause, "= cause:"),
+            inert(cause, true)
         );
     }
     if let Some(help) = &diagnostic.help {
-        let _ = writeln!(out, "{pad} {} {help}", color.paint(Style::Help, "= help:"));
+        let _ = writeln!(
+            out,
+            "{pad} {} {}",
+            color.paint(Style::Help, "= help:"),
+            inert(help, true)
+        );
     }
     for related in &diagnostic.related {
         let _ = writeln!(
             out,
             "{pad} = related: {} ({}:{}:{})",
-            related.message, related.location.file, related.location.line, related.location.column
+            inert(&related.message, true),
+            inert(&related.location.file, false),
+            related.location.line,
+            related.location.column
         );
     }
 
@@ -259,7 +294,8 @@ fn sort_key(d: &Diagnostic) -> (bool, String, u32, u32) {
     }
 }
 
-/// Serializes a string as a JSON literal, escaping what RFC 8259 requires.
+/// Serializes a string as a JSON literal, escaping what RFC 8259 requires and
+/// what would be unsafe to show, so the value is the same.
 fn quote(value: &str) -> String {
     let mut out = String::with_capacity(value.len() + 2);
     out.push('"');
@@ -270,7 +306,7 @@ fn quote(value: &str) -> String {
             '\n' => out.push_str("\\n"),
             '\r' => out.push_str("\\r"),
             '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
+            c if is_unsafe_to_show(c) => {
                 let _ = write!(out, "\\u{:04x}", c as u32);
             }
             c => out.push(c),
@@ -283,6 +319,39 @@ fn quote(value: &str) -> String {
 #[cfg(test)]
 mod tests {
     use crate::{Code, Color, Diagnostic, DiagnosticSink, Location, RenderStyle, Snippet};
+
+    #[test]
+    fn no_text_of_a_diagnostic_drives_the_terminal() {
+        let hostile = "a\u{1b}[2J\u{9b}\u{7f}\u{202e}b";
+        let mut diagnostic = Diagnostic::error(Code::new("E1234"), hostile)
+            .at(Location::new(hostile, 1, 3))
+            .with_snippet(Snippet::new(format!("\t{hostile}\r"), 1).with_label(hostile))
+            .with_cause(format!("first\n{hostile}"))
+            .with_help(hostile);
+        diagnostic.related.push(crate::RelatedLocation {
+            message: hostile.into(),
+            location: Location::new(hostile, 1, 1),
+            snippet: Some(Snippet::new(hostile, 1)),
+        });
+
+        let human = diagnostic.render();
+        assert!(
+            !human
+                .chars()
+                .any(|c| c != '\n' && c != '\t' && super::is_unsafe_to_show(c)),
+            "{human:?}"
+        );
+        assert!(human.contains("first\n"), "{human:?}");
+        // One for one, so the marker stays under its character.
+        assert!(
+            human.contains("\ta\u{FFFD}[2J\u{FFFD}\u{FFFD}\u{FFFD}b\n"),
+            "{human:?}"
+        );
+
+        let json = diagnostic.render_json();
+        assert!(!json.chars().any(super::is_unsafe_to_show), "{json:?}");
+        assert!(json.contains("a\\u001b[2J\\u009b\\u007f\\u202eb"), "{json}");
+    }
 
     fn complete_diagnostic() -> Diagnostic {
         Diagnostic::error(Code::new("E1234"), "precise description")

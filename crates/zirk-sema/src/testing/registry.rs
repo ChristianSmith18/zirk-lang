@@ -21,6 +21,8 @@ pub(crate) const RETURNED: &str = "$test_returned";
 pub(crate) const SNAPSHOT: &str = "$test_snapshot";
 /// `$test_bench_batch()`.
 pub(crate) const BENCH_BATCH: &str = "$test_bench_batch";
+/// A use of a value that the optimizer cannot see into.
+pub(crate) const KEEP: &str = "$test_keep";
 
 /// Longest source text of a parameter tuple that a case is named with.
 const CASE_NAME_LIMIT: usize = 60;

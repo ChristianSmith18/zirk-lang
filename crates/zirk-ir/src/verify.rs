@@ -2016,6 +2016,7 @@ fn verify_instruction(
             }
         }
         InstKind::SafepointPoll => expect(inst.ty, IrType::Void, position, "SafepointPoll", report),
+        InstKind::Keep(_) => expect(inst.ty, IrType::Void, position, "Keep", report),
         InstKind::ConstInt(_) => {
             if !matches!(inst.ty, IrType::Int(_) | IrType::Enum(_)) {
                 report(format!(
@@ -9716,6 +9717,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         | InstKind::SafepointPoll => Vec::new(),
         InstKind::FatalError(message) => vec![*message],
         InstKind::Throw(exception) => vec![*exception],
+        InstKind::Keep(value) => vec![*value],
         InstKind::SetSuppressed {
             exception,
             suppressed,
