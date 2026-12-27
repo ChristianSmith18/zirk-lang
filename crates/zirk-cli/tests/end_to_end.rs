@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use zirk_runtime_core::display::escape_display;
 
 type TestCommand = Command;
 
@@ -17331,11 +17332,11 @@ fn main(): Void {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains(&format!(
         "attempted but denied filesystem.read for {}",
-        input.canonicalize().unwrap().display()
+        escape_display(&input.canonicalize().unwrap().display().to_string())
     )));
     assert!(stderr.contains(&format!(
         "attempted but denied filesystem.write for {}",
-        approved_input.canonicalize().unwrap().display()
+        escape_display(&approved_input.canonicalize().unwrap().display().to_string())
     )));
     assert!(stderr.contains("requested by std.fs.denied.fixture (application)"));
     assert_eq!(std::fs::read_to_string(input).unwrap(), "private input");
@@ -17429,11 +17430,11 @@ fn main(): Void {
     let unapproved_metadata_scope = project.canonicalize().unwrap().join("src/unapproved.txt");
     assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
         "attempted but denied filesystem.metadata for {}",
-        unapproved_metadata_scope.display()
+        escape_display(&unapproved_metadata_scope.display().to_string())
     )));
     assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
         "attempted but denied filesystem.read for {}",
-        input.canonicalize().unwrap().display()
+        escape_display(&input.canonicalize().unwrap().display().to_string())
     )));
 }
 

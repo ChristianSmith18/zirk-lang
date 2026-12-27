@@ -3,32 +3,56 @@
 
 use std::borrow::Cow;
 
-/// Characters that would let a value leave its own line, drive the terminal, or
-/// reorder the text around it: C0 and C1 controls, DEL, the line and paragraph
-/// separators, and the bidirectional controls.
+use unicode_general_category::{GeneralCategory, get_general_category};
+
+/// Characters that would let a value leave its own line, drive the terminal,
+/// reorder the text around it, or be there without being seen: every control,
+/// format, separator, private-use, and unassigned character but the ASCII
+/// space, plus the other default-ignorable code points.
 fn is_unsafe_to_display(character: char) -> bool {
-    character.is_control()
-        || matches!(
-            character,
-            '\u{061c}'
-                | '\u{200e}'
-                | '\u{200f}'
-                | '\u{2028}'
-                | '\u{2029}'
-                | '\u{202a}'..='\u{202e}'
-                | '\u{2066}'..='\u{2069}'
-        )
+    if character == ' ' || character.is_ascii_graphic() {
+        return false;
+    }
+    matches!(
+        get_general_category(character),
+        GeneralCategory::Control
+            | GeneralCategory::Format
+            | GeneralCategory::LineSeparator
+            | GeneralCategory::ParagraphSeparator
+            | GeneralCategory::SpaceSeparator
+            | GeneralCategory::PrivateUse
+            | GeneralCategory::Unassigned
+    ) || is_default_ignorable_outside_those_categories(character)
 }
 
-/// `text` with every such character written as a visible escape. Only for
+/// The assigned `Default_Ignorable_Code_Point` characters that are letters or
+/// marks. The unassigned and format ones are covered by their category.
+fn is_default_ignorable_outside_those_categories(character: char) -> bool {
+    matches!(
+        character,
+        '\u{034f}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180d}'
+            | '\u{180f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{ffa0}'
+            | '\u{e0100}'..='\u{e01ef}'
+    )
+}
+
+/// `text` with every such character written as a visible escape, and every
+/// backslash doubled so that no real text reads like an escape. Only for
 /// display: matching and signing keep the real value.
 pub fn escape_display(text: &str) -> Cow<'_, str> {
-    if !text.contains(is_unsafe_to_display) {
+    let needs_escape = |character| character == '\\' || is_unsafe_to_display(character);
+    if !text.contains(needs_escape) {
         return Cow::Borrowed(text);
     }
     let mut escaped = String::with_capacity(text.len());
     for character in text.chars() {
-        if is_unsafe_to_display(character) {
+        if needs_escape(character) {
             escaped.extend(character.escape_default());
         } else {
             escaped.push(character);
@@ -42,23 +66,72 @@ mod tests {
     use super::*;
 
     #[test]
-    fn controls_separators_and_bidi_characters_become_visible() {
-        assert_eq!(
-            escape_display("a\nb\r\tc\0\u{1b}[2J\u{7f}\u{9b}"),
-            r"a\nb\r\tc\u{0}\u{1b}[2J\u{7f}\u{9b}"
-        );
-        for character in [
-            '\u{061c}', '\u{200e}', '\u{200f}', '\u{2028}', '\u{2029}', '\u{202a}', '\u{202e}',
-            '\u{2066}', '\u{2069}',
+    fn invisible_and_line_breaking_characters_become_visible() {
+        for (text, shown) in [
+            // Controls.
+            ("\n", r"\n"),
+            ("\r", r"\r"),
+            ("\t", r"\t"),
+            ("\0", r"\u{0}"),
+            ("\u{1b}[2J", r"\u{1b}[2J"),
+            ("\u{7f}", r"\u{7f}"),
+            ("\u{9b}", r"\u{9b}"),
+            // Format characters, bidirectional controls among them.
+            ("\u{ad}", r"\u{ad}"),
+            ("\u{61c}", r"\u{61c}"),
+            ("\u{200b}", r"\u{200b}"),
+            ("\u{200d}", r"\u{200d}"),
+            ("\u{200f}", r"\u{200f}"),
+            ("\u{202e}", r"\u{202e}"),
+            ("\u{2060}", r"\u{2060}"),
+            ("\u{2066}", r"\u{2066}"),
+            ("\u{feff}", r"\u{feff}"),
+            ("\u{e0041}", r"\u{e0041}"),
+            // Line, paragraph, and non-ASCII space separators.
+            ("\u{2028}", r"\u{2028}"),
+            ("\u{2029}", r"\u{2029}"),
+            ("\u{a0}", r"\u{a0}"),
+            ("\u{2003}", r"\u{2003}"),
+            ("\u{3000}", r"\u{3000}"),
+            // Private use and unassigned.
+            ("\u{e000}", r"\u{e000}"),
+            ("\u{10fffd}", r"\u{10fffd}"),
+            ("\u{378}", r"\u{378}"),
+            ("\u{2065}", r"\u{2065}"),
+            ("\u{fff0}", r"\u{fff0}"),
+            ("\u{e0000}", r"\u{e0000}"),
+            ("\u{e0fff}", r"\u{e0fff}"),
+            // Default-ignorable letters and marks.
+            ("\u{34f}", r"\u{34f}"),
+            ("\u{115f}", r"\u{115f}"),
+            ("\u{1160}", r"\u{1160}"),
+            ("\u{17b4}", r"\u{17b4}"),
+            ("\u{17b5}", r"\u{17b5}"),
+            ("\u{180b}", r"\u{180b}"),
+            ("\u{180f}", r"\u{180f}"),
+            ("\u{3164}", r"\u{3164}"),
+            ("\u{fe00}", r"\u{fe00}"),
+            ("\u{fe0f}", r"\u{fe0f}"),
+            ("\u{ffa0}", r"\u{ffa0}"),
+            ("\u{e0100}", r"\u{e0100}"),
+            // A backslash cannot pass for the start of an escape.
+            (r"\u{202e}", r"\\u{202e}"),
+            (r"a\nb", r"a\\nb"),
+            (r"C:\data", r"C:\\data"),
         ] {
-            assert_eq!(
-                escape_display(&character.to_string()),
-                format!("\\u{{{:x}}}", u32::from(character))
-            );
+            assert_eq!(escape_display(text), shown, "{text:?}");
         }
-        assert_eq!(
-            escape_display(r"C:\data\café 文.txt"),
-            r"C:\data\café 文.txt"
-        );
+    }
+
+    #[test]
+    fn ordinary_text_is_left_alone() {
+        for text in [
+            "acme.alpha 1.0.0 [sha256:0f] via app -> acme.alpha",
+            "/srv/données/café 文件.txt",
+            "Ünïcode – “quotes” 🚀",
+            "cafe\u{301}",
+        ] {
+            assert!(matches!(escape_display(text), Cow::Borrowed(_)), "{text:?}");
+        }
     }
 }

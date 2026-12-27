@@ -29,8 +29,9 @@ operation.
 each package. `diff` reports the native functions added or removed since the
 last signed approval; with no approval yet, every one is reported as added.
 
-Control, separator, and bidirectional characters in any value these commands or
-the prompt display appear as visible escapes such as `\n` or `\u{202e}`.
+Invisible, control, and separator characters in any value these commands or the
+prompt display appear as visible escapes such as `\n` or `\u{202e}`, and a
+backslash appears as `\\`.
 
 ## First use
 

@@ -292,10 +292,13 @@ not copied into the application's manifest. No denies that operation without
 writing manifest or consent. Without a terminal, the runtime denies
 immediately, warns, and never waits for input.
 
-Prompts, warnings, history, and inspection show control characters, line and
-paragraph separators, and bidirectional controls in any displayed value as
-visible escapes such as `\n` or `\u{202e}`, so each field stays on its own line.
-Matching and signing use the real value.
+Prompts, warnings, history, and inspection write control, format, private-use,
+unassigned, and default-ignorable characters, and every separator but the ASCII
+space, as visible escapes such as `\n` or `\u{202e}`, so each field stays on its
+own line and nothing in it is invisible. A backslash is written `\\`, including
+in Windows paths, so real text never reads as an escape. Matching and signing
+use the real value. Look-alike letters and differently composed accents are not
+distinguished.
 
 The CLI provides:
 
