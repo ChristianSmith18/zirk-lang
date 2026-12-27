@@ -52,7 +52,7 @@ impl FunctionLowering<'_> {
     pub(super) fn lower_testing_call(&mut self, call: &ast::CallExpr) -> Operand {
         let span = call.span;
         if let Some(function) = intrinsic(&call.callee) {
-            let args = self.lower_held_args(&call.args, &function.params);
+            let args = self.lower_typed_args(&call.args, &function.params);
             let kind = InstKind::Call {
                 callee: function.name,
                 args,

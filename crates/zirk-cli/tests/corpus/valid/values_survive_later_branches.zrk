@@ -1,0 +1,42 @@
+// A value computed before a part that branches is still there afterwards.
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Handle { value: Int32; construct(value: Int32) { this.value = value; } }
+class Reader { static size(h: Handle): Result<Int32, String> { return Ok(h.value); } }
+enum Pair { Two(label: String, count: Int32) }
+
+fn open(ok: Boolean): Result<Handle, String> {
+    if ok { return Ok(Handle(3)); }
+    return Error("closed");
+}
+
+fn read(ok: Boolean): Result<Int32, String> {
+    return match open(ok) { Ok(h) => Reader.size(h); Error(e) => Error(e); };
+}
+
+fn show(result: Result<Int32, String>): Void {
+    match result { Ok(n) => stdout.println(n); Error(e) => stdout.println(e); };
+}
+
+fn main(): Void {
+    mut n: Int32 = 0;
+
+    // The right operand can throw.
+    try { stdout.println(2 as UInt64 == JSON.stringify(1).bytes().length as UInt64); }
+    catch JsonConversionError(_) { stdout.println("failed"); }
+
+    // A match arm calls while the matched value is still needed.
+    show(read(true));
+    show(read(false));
+
+    // Arguments after the receiver or an earlier argument.
+    mut xs: List<Int32> = [1];
+    xs.insert(0, n + 1);
+    stdout.println(xs.length);
+    stdout.println("abc".substring(n + 0, n + 1));
+    match Pair.Two("a", n + 1) { Pair.Two(label, count) => stdout.println("{label} {count}"); };
+    stdout.println("a-a".replace("a", "{n + 1}"));
+}
+
+main();

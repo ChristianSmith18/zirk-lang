@@ -167,6 +167,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "unsafe_rollback_after_calls_and_exits",
         "`unsafe` journal blocks",
     ),
+    ("values_survive_a_channel_send", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {

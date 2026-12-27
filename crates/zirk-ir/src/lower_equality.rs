@@ -92,10 +92,8 @@ impl FunctionLowering<'_> {
         ty: Type,
         span: Span,
     ) -> Operand {
-        // Held whatever the right operand is: the comparison consumes both.
-        let held = self.lower_and_hold(&expr.left, true);
+        let left = self.lower_expr(&expr.left);
         let right = self.lower_expr_as(&expr.right, self.ir_type(ty));
-        let left = self.reload(held, expr.left.span());
         let result = self.emit_equals(ty, left, right, span);
         if expr.op == ast::BinaryOp::NotEq {
             return self.emit(
