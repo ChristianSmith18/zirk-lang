@@ -21,15 +21,37 @@ use crate::types::{
     Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use unicode_segmentation::UnicodeSegmentation;
 use zirk_ast::*;
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceMap, Span};
+use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+/// The permission requester of each source file (see
+/// [`CheckedProgram::source_packages`]).
+fn source_packages(sources: &SourceMap) -> BTreeMap<FileId, String> {
+    let packages: BTreeMap<FileId, String> = sources
+        .files()
+        .filter_map(|(id, file)| {
+            let package = file
+                .identity()
+                .map_or(APPLICATION_REQUESTER, |identity| &identity.package);
+            (!package.starts_with("std.")).then(|| (id, package.to_owned()))
+        })
+        .collect();
+    if packages
+        .values()
+        .all(|package| package == APPLICATION_REQUESTER)
+    {
+        return BTreeMap::new();
+    }
+    packages
+}
 
 fn json_codec_type_source(reference: &TypeRef) -> Option<String> {
     if reference.expression.is_some()
@@ -857,8 +879,11 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         "std.net.local.connect" => &["network.local.connect"],
         "std.net.local.bind" => &["network.local.listen"],
         "std.net.interfaces.snapshot" => &["network.inspect.interfaces"],
-        "std.path.Path.absolute" => &["filesystem.read"],
-        "std.path.Path.canonicalize" => &["filesystem.metadata"],
+        "std.path.Path.absolute" | "std.path.Path.absolute_async" => &["filesystem.read"],
+        "std.path.Path.canonicalize"
+        | "std.path.Path.canonicalize_async"
+        | "std.path.Path.same_file"
+        | "std.path.Path.same_file_async" => &["filesystem.metadata"],
         "std.fs.File.read_bytes"
         | "std.fs.File.read_text"
         | "std.fs.File.read_bytes_handle"
@@ -872,7 +897,9 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.Directory.entries_async"
         | "std.fs.Directory.walk"
         | "std.fs.Directory.walk_async"
-        | "std.fs.Directory.is_empty" => &["filesystem.read"],
+        | "std.fs.Directory.is_empty"
+        | "std.fs.Directory.is_empty_async"
+        | "std.fs.File.read_line_async" => &["filesystem.read"],
         "std.fs.File.metadata"
         | "std.fs.File.metadata_for"
         | "std.fs.File.exists"
@@ -880,7 +907,13 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.Link.is_link"
         | "std.fs.Link.read_target"
         | "std.fs.FileWatcher.next"
-        | "std.fs.FileWatcher.next_async" => &["filesystem.metadata"],
+        | "std.fs.FileWatcher.next_async"
+        | "std.fs.File.metadata_async"
+        | "std.fs.File.metadata_for_async"
+        | "std.fs.File.exists_async"
+        | "std.fs.Directory.size_async"
+        | "std.fs.Link.is_link_async"
+        | "std.fs.Link.read_target_async" => &["filesystem.metadata"],
         "std.fs.File.write_bytes"
         | "std.fs.File.write_text"
         | "std.fs.File.write_bytes_async"
@@ -902,14 +935,34 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.Temporary.file"
         | "std.fs.Temporary.directory"
         | "std.fs.TemporaryPath.close"
-        | "std.fs.File.set_readonly" => &["filesystem.write"],
-        "std.fs.Directory.copy" | "std.fs.Directory.move" => {
-            &["filesystem.read", "filesystem.write"]
-        }
+        | "std.fs.File.set_readonly"
+        | "std.fs.File.set_readonly_async"
+        | "std.fs.File.remove"
+        | "std.fs.File.remove_async"
+        | "std.fs.File.write_bytes_atomic_async"
+        | "std.fs.File.write_text_atomic_async"
+        | "std.fs.Directory.create_async"
+        | "std.fs.Directory.create_all_async"
+        | "std.fs.Directory.remove_async"
+        | "std.fs.Directory.remove_all_async"
+        | "std.fs.Link.create_async"
+        | "std.fs.Temporary.file_async"
+        | "std.fs.Temporary.directory_async"
+        | "std.fs.TemporaryPath.close_async" => &["filesystem.write"],
+        "std.fs.Directory.copy"
+        | "std.fs.Directory.move"
+        | "std.fs.Directory.copy_async"
+        | "std.fs.Directory.move_async"
+        | "std.fs.File.copy"
+        | "std.fs.File.copy_async"
+        | "std.fs.File.move"
+        | "std.fs.File.move_async" => &["filesystem.read", "filesystem.write"],
         "std.fs.File.lock" | "std.fs.File.lock_async" | "std.fs.File.unlock" => {
             &["filesystem.read", "filesystem.write"]
         }
-        "std.fs.Directory.watch" => &["filesystem.read", "filesystem.metadata"],
+        "std.fs.Directory.watch" | "std.fs.Directory.watch_async" => {
+            &["filesystem.read", "filesystem.metadata"]
+        }
         // The selected mode is runtime data; the native boundary checks only
         // the read/write effects requested by this OpenOptions value.
         "std.fs.File.open" | "std.fs.File.open_async" => &["filesystem.read", "filesystem.write"],
@@ -1135,10 +1188,13 @@ pub struct CheckedProgram {
     /// standard API call. This uses source spans and canonical API bindings,
     /// never short-name matching.
     pub protected_api_effects: HashMap<Span, String>,
-    /// Package that owns each user call site which reaches a protected API.
-    /// Standard-library implementation frames are omitted so the nearest
-    /// application or dependency call site remains the runtime requester.
-    pub protected_api_requesters: HashMap<Span, String>,
+    /// The permission requester of each source file: the application or a
+    /// package name. Standard-library files are absent. Empty when no file
+    /// belongs to a package.
+    pub source_packages: BTreeMap<FileId, String>,
+    /// Each native call a package is responsible for, by call span, with the
+    /// package whose consent it needs before it runs.
+    pub native_consent_calls: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -2047,6 +2103,9 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    /// Raised when consent for a protected operation that has no `Result` to
+    /// carry the denial, a package's native call, is missing.
+    pub permission_denied: u32,
 }
 
 /// What the checker learned about one lambda.
@@ -2502,7 +2561,6 @@ struct Checker<'a> {
     current_function: Option<Span>,
     direct_function_calls: HashMap<Span, HashSet<Span>>,
     capability_function_calls: HashMap<Span, HashSet<Span>>,
-    direct_function_call_sites: HashMap<Span, Span>,
     /// Method metadata keeps the identifier span for diagnostics and editor
     /// references, while callable summaries are keyed by the full body span.
     /// Calls must bridge those two identities before entering either graph.
@@ -2586,7 +2644,6 @@ struct Checker<'a> {
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
     protected_api_effects: HashMap<Span, String>,
-    protected_api_requesters: HashMap<Span, String>,
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
@@ -2820,6 +2877,10 @@ struct Checker<'a> {
     set_types: Vec<Type>,
     /// See [`CheckedProgram::externs`].
     externs: HashMap<String, ExternSignature>,
+    /// The file that declares each entry of `externs`.
+    extern_files: HashMap<String, FileId>,
+    /// See [`CheckedProgram::native_consent_calls`].
+    native_consent_calls: HashMap<Span, String>,
     /// Id of the language's own `Clone` contract, minted by
     /// [`Self::register_native_clone_contract`] (roadmap Phase 4e,
     /// `fase-4e-clone`, design D1) — unlike `Iterable`/`Resource`, it
@@ -3698,7 +3759,6 @@ impl<'a> Checker<'a> {
             current_function: None,
             direct_function_calls: HashMap::new(),
             capability_function_calls: HashMap::new(),
-            direct_function_call_sites: HashMap::new(),
             callable_span_by_declaration: HashMap::new(),
             local_suspend_seeds: HashMap::new(),
             callable_spans: HashSet::new(),
@@ -3753,7 +3813,6 @@ impl<'a> Checker<'a> {
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
             protected_api_effects: HashMap::new(),
-            protected_api_requesters: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             generic_call_owners: HashMap::new(),
@@ -3827,6 +3886,8 @@ impl<'a> Checker<'a> {
             map_types: Vec::new(),
             set_types: Vec::new(),
             externs: HashMap::new(),
+            extern_files: HashMap::new(),
+            native_consent_calls: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
             expr_types: HashMap::new(),
@@ -4192,18 +4253,6 @@ impl<'a> Checker<'a> {
         if !capabilities.is_empty() {
             self.protected_api_effects
                 .insert(span, capabilities.join(","));
-            let requester = self.sources.file(span.file).identity().map(|identity| {
-                if identity.package.starts_with("std.") {
-                    None
-                } else {
-                    Some(identity.package.clone())
-                }
-            });
-            if let Some(Some(requester)) = requester {
-                self.protected_api_requesters.insert(span, requester);
-            } else if self.sources.file(span.file).identity().is_none() {
-                self.protected_api_requesters.insert(span, "local".into());
-            }
             if let Some(function) = self.current_function {
                 self.protected_effect_seeds
                     .entry(function)
@@ -4227,6 +4276,10 @@ impl<'a> Checker<'a> {
             | "std.environment.Environment.list_names"
             | "std.path.Path.absolute"
             | "std.path.Path.canonicalize"
+            | "std.path.Path.same_file"
+            | "std.fs.File.copy"
+            | "std.fs.File.move"
+            | "std.fs.File.remove"
             | "std.fs.File.read_bytes"
             | "std.fs.File.read_text"
             | "std.fs.File.write_bytes"
@@ -4262,6 +4315,34 @@ impl<'a> Checker<'a> {
             | "std.fs.Directory.walk_async"
             | "std.fs.DirectoryWalker.next_entry_async"
             | "std.fs.FileWatcher.next_async"
+            | "std.path.Path.absolute_async"
+            | "std.path.Path.canonicalize_async"
+            | "std.path.Path.same_file_async"
+            | "std.fs.File.copy_async"
+            | "std.fs.File.move_async"
+            | "std.fs.File.remove_async"
+            | "std.fs.File.exists_async"
+            | "std.fs.File.metadata_for_async"
+            | "std.fs.File.set_readonly_async"
+            | "std.fs.File.write_bytes_atomic_async"
+            | "std.fs.File.write_text_atomic_async"
+            | "std.fs.File.metadata_async"
+            | "std.fs.File.read_line_async"
+            | "std.fs.Directory.create_async"
+            | "std.fs.Directory.create_all_async"
+            | "std.fs.Directory.is_empty_async"
+            | "std.fs.Directory.size_async"
+            | "std.fs.Directory.copy_async"
+            | "std.fs.Directory.move_async"
+            | "std.fs.Directory.remove_async"
+            | "std.fs.Directory.remove_all_async"
+            | "std.fs.Directory.watch_async"
+            | "std.fs.Link.is_link_async"
+            | "std.fs.Link.read_target_async"
+            | "std.fs.Link.create_async"
+            | "std.fs.Temporary.file_async"
+            | "std.fs.Temporary.directory_async"
+            | "std.fs.TemporaryPath.close_async"
             | "std.net.udp.connect"
             | "std.net.udp.bind" => self.mark_may_suspend(),
             "std.net.udp.send"
@@ -4397,7 +4478,6 @@ impl<'a> Checker<'a> {
             .get(&target)
             .copied()
             .unwrap_or(target);
-        self.direct_function_call_sites.insert(call_span, target);
         if self.parallel_depth > 0 {
             self.parallel_calls.push((call_span, Some(target)));
         }
@@ -4745,25 +4825,6 @@ impl<'a> Checker<'a> {
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
-        for (call_span, target) in &self.direct_function_call_sites {
-            if callable_capability_effects
-                .get(target)
-                .is_none_or(|effects| effects.is_empty())
-            {
-                continue;
-            }
-            let Some(identity) = self.sources.file(call_span.file).identity() else {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| "local".into());
-                continue;
-            };
-            if !identity.package.starts_with("std.") {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| identity.package.clone());
-            }
-        }
         self.validate_parallel_call_effects(&suspend_summaries);
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries);
@@ -4903,7 +4964,7 @@ impl<'a> Checker<'a> {
             standard_network_calls: self.standard_network_calls,
             standard_http_calls: self.standard_http_calls,
             protected_api_effects: self.protected_api_effects,
-            protected_api_requesters: self.protected_api_requesters,
+            source_packages: source_packages(self.sources),
             callable_capability_effects,
             standard_json_calls: self.standard_json_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,
@@ -4941,6 +5002,7 @@ impl<'a> Checker<'a> {
             map_types: self.map_types,
             set_types: self.set_types,
             externs: self.externs,
+            native_consent_calls: self.native_consent_calls,
             expr_types: self.expr_types,
             result_projections: self.result_projections,
             type_map,
@@ -8364,6 +8426,7 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
             error,
@@ -8417,6 +8480,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            permission_denied,
         });
     }
 
@@ -13507,6 +13571,62 @@ impl<'a> Checker<'a> {
 
         self.externs
             .insert(f.name.name.clone(), ExternSignature { params, returns });
+        self.extern_files
+            .insert(f.name.name.clone(), f.name.span.file);
+        self.require_native_call(f.name.span, &f.name.name, "declares");
+    }
+
+    /// The package that wrote `file`, when it is neither the application nor
+    /// the standard library.
+    fn dependency_package(&self, file: FileId) -> Option<String> {
+        self.sources
+            .file(file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .filter(|package| package != APPLICATION_REQUESTER && !package.starts_with("std."))
+    }
+
+    /// A native call needs the consent of the package that declared the
+    /// function, so re-exporting it changes nothing, or else of the package
+    /// that calls it.
+    fn record_native_call(&mut self, function: &str, call: Span) {
+        let package = self
+            .extern_files
+            .get(function)
+            .and_then(|&file| self.dependency_package(file))
+            .or_else(|| self.dependency_package(call.file));
+        if let Some(package) = package {
+            self.native_consent_calls.insert(call, package);
+        }
+    }
+
+    /// Rejects native code written by a package whose manifest does not say
+    /// that it uses any.
+    fn require_native_call(&mut self, span: Span, function: &str, verb: &str) {
+        let Some(package) = self
+            .sources
+            .file(span.file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .or_else(|| Some(APPLICATION_REQUESTER.into()))
+            .filter(|package| self.sources.packages_without_native_call.contains(package))
+        else {
+            return;
+        };
+        let package = if package == APPLICATION_REQUESTER {
+            "this package".to_owned()
+        } else {
+            format!("package `{package}`")
+        };
+        self.error(
+            codes::NATIVE_CALL_UNDECLARED,
+            span,
+            format!(
+                "{package} {verb} native function `{function}` without requiring `native.call`"
+            ),
+            "native code can do anything the process can, so a package must announce it",
+            Some("add `requires { native.call; }` to the package's `.zkinit`".into()),
+        );
     }
 
     /// Resolves one parameter, applying the rule that `name?: T` is nullable.
@@ -37348,6 +37468,8 @@ impl<'a> Checker<'a> {
             // irreversible, so it needs both `unsafe` and a nested `commit`,
             // with no purity inference.
             if let Some(signature) = self.externs.get(&declared).cloned() {
+                self.require_native_call(expr.span, &declared, "calls");
+                self.record_native_call(&declared, expr.span);
                 self.mark_suspend_unknown();
                 if self.parallel_depth > 0 {
                     self.parallel_calls.push((expr.span, None));

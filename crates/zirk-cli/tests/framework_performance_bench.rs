@@ -330,7 +330,7 @@ fn connect(address: std::net::SocketAddr) -> std::net::TcpStream {
 }
 
 fn seed_exact_listen_consent(project: &Path, home: &Path, address: &str) {
-    use zirk_runtime_core::permission_grant::{PermissionScopes, SignedPermissionGrant};
+    use zirk_runtime_core::permission_grant::SignedPermissionGrant;
 
     let runtime = zirk_cli::approvals::runtime_environment_for_path(project)
         .expect("project runtime identity")
@@ -340,10 +340,10 @@ fn seed_exact_listen_consent(project: &Path, home: &Path, address: &str) {
     fs::create_dir_all(&approvals).expect("create approval directory");
     let key = [0x5a; 32];
     fs::write(security.join("permissions.key"), key).expect("write test key");
-    let scopes = PermissionScopes {
+    let scopes = application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
         network_listen: [address.to_owned()].into(),
-        ..PermissionScopes::default()
-    };
+        ..Default::default()
+    });
     let signed = SignedPermissionGrant::sign(
         runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
         runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
@@ -378,4 +378,14 @@ fn print_samples(name: &str, samples: &[Duration]) {
         sorted[sorted.len() / 2].as_nanos(),
         sorted.last().unwrap().as_nanos()
     );
+}
+
+/// Consent given to the application's own code.
+fn application_scopes(
+    resources: zirk_runtime_core::permission_grant::ResourceScopes,
+) -> zirk_runtime_core::permission_grant::PermissionScopes {
+    zirk_runtime_core::permission_grant::PermissionScopes {
+        requesters: [("local".to_owned(), resources)].into(),
+        ..Default::default()
+    }
 }

@@ -28,10 +28,10 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 3. Paths and files (wave 1, `lib/files`)
 
-- [ ] 3.1 Add `stem`, `extension`, `with_name`, `with_stem`, `with_extension`, and `PathStyle`; verify hidden files, compound extensions, roots, trailing separators, and Windows paths on another target.
-- [ ] 3.2 Add `Path.same_file`; verify hard links, symbolic links, absence, and denial of either path.
-- [ ] 3.3 Add `File.copy`, `File.move`, and `File.remove`; verify existing destinations, self-copy through a link, interruption, cross-device moves, and both authorities.
-- [ ] 3.4 Add the missing `_async` counterparts; verify sibling progress, cancellation before start, and equal results and authority.
+- [x] 3.1 Add `stem`, `extension`, `with_name`, `with_stem`, `with_extension`, and `PathStyle`; verify hidden files, compound extensions, roots, trailing separators, and Windows paths on another target.
+- [x] 3.2 Add `Path.same_file`; verify hard links, symbolic links, absence, and denial of either path.
+- [x] 3.3 Add `File.copy`, `File.move`, and `File.remove`; verify existing destinations, self-copy through a link, interruption, cross-device moves, and both authorities.
+- [x] 3.4 Add the missing `_async` counterparts; verify sibling progress, cancellation before start, and equal results and authority.
 - [ ] 3.5 Preserve native paths that are not Unicode through one codec; verify iteration, opening, watching, exact authorization, escaped prompts, and round trips in a Linux container.
 
 ## 4. HTTP values (wave 1, `lib/http`)
@@ -81,6 +81,7 @@ Every implementation task includes a test that fails without the change, in nati
 ## 9. Key and value compositions (wave 2, `lib/keys`)
 
 - [ ] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions; verify generated nested combinations in both engines and collector stress.
+- [ ] 9.3 Keep every distinct element of a set, and every key of a map, whose type is a union that mixes text and numbers; verify 40 strings with 40 integers, lookup, removal, and iteration in both engines.
 - [ ] 9.2 Close the remaining `Map` value layouts; verify each previously rejected layout, or a diagnostic that names the component.
 
 ## 10. Windows (wave 3, `lib/windows`)

@@ -6,13 +6,10 @@
 
 use std::ffi::c_void;
 
-use std::sync::{OnceLock, RwLock};
 use zeroize::Zeroizing;
 pub use zirk_runtime_core::environment::{
     EffectiveEnvironmentGrant, EnvironmentValueError, MAX_ENVIRONMENT_VALUE_BYTES,
 };
-
-static EFFECTIVE_GRANT: OnceLock<RwLock<Option<EffectiveEnvironmentGrant>>> = OnceLock::new();
 
 /// Uses the platform's process-environment name comparison semantics for both
 /// scope checks and host lookups.
@@ -38,37 +35,17 @@ fn environment_names_equal(left: &str, right: &str) -> bool {
     left == right
 }
 
-fn grant_lock() -> &'static RwLock<Option<EffectiveEnvironmentGrant>> {
-    EFFECTIVE_GRANT.get_or_init(|| RwLock::new(None))
-}
-
-/// Installs or replaces the grant after the trusted launcher has authenticated
-/// the external approval record. Replacing it takes effect before the next
-/// synchronous environment operation.
-pub fn install_effective_grant(grant: EffectiveEnvironmentGrant) {
-    *grant_lock()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(grant);
-}
-
-/// Revokes the process environment grant before the next lookup.
-pub fn revoke_effective_grant() {
-    *grant_lock()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
-}
-
+/// The environment authority of the requester whose operation is running. It
+/// is rebuilt for every operation, so it never outlives or crosses requesters.
 fn with_effective_grant<T>(
     operation: impl FnOnce(&EffectiveEnvironmentGrant) -> Result<T, EnvironmentValueError>,
 ) -> Result<T, EnvironmentValueError> {
-    ensure_process_grant();
-    let guard = grant_lock()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.as_ref() {
-        Some(grant) => operation(grant),
-        None => Err(EnvironmentValueError::PermissionDenied),
-    }
+    let scopes = crate::permissions::current_requester_scopes();
+    operation(&EffectiveEnvironmentGrant::from_verified_scopes(
+        scopes.environment_read,
+        scopes.environment_secrets,
+        scopes.environment_list_names,
+    ))
 }
 
 /// Reads one authorized environment variable without changing process state.
@@ -192,31 +169,6 @@ pub fn list_names(grant: &EffectiveEnvironmentGrant) -> Result<Vec<String>, Envi
         names.retain(|name| !name.to_ascii_uppercase().starts_with("ZIRK_RUNTIME_"));
         names
     })
-}
-
-fn with_effective_grant_for_names<T>(
-    operation: impl FnOnce(&EffectiveEnvironmentGrant) -> Result<T, EnvironmentValueError>,
-) -> Result<T, EnvironmentValueError> {
-    ensure_process_grant();
-    let guard = grant_lock()
-        .read()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    match guard.as_ref() {
-        Some(grant) => operation(grant),
-        None => Err(EnvironmentValueError::PermissionDenied),
-    }
-}
-
-fn ensure_process_grant() {
-    let scopes = crate::permissions::current_scopes();
-    *grant_lock()
-        .write()
-        .unwrap_or_else(std::sync::PoisonError::into_inner) =
-        Some(EffectiveEnvironmentGrant::from_verified_scopes(
-            scopes.environment_read,
-            scopes.environment_secrets,
-            scopes.environment_list_names,
-        ));
 }
 
 /// Stable result shape shared with generated code for environment reads.
@@ -391,7 +343,7 @@ pub unsafe extern "C" fn zirk_environment_list_names(out: *mut EnvironmentReadOu
         };
         return;
     }
-    let result = with_effective_grant_for_names(list_names);
+    let result = with_effective_grant(list_names);
     let outcome = match result {
         Ok(names) => {
             let element_size = std::mem::size_of::<*mut c_void>();
@@ -433,19 +385,20 @@ pub unsafe extern "C" fn zirk_environment_list_names(out: *mut EnvironmentReadOu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
-    use zirk_runtime_core::permission_grant::PermissionScopes;
+    use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, PermissionScopes};
 
-    static GRANT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static GRANT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn install_runtime_permission_scope(capability: &str, resource: &str) {
         let mut scopes = PermissionScopes::default();
+        let application = scopes.of_mut(APPLICATION_REQUESTER);
         match capability {
             "environment.read" => {
-                scopes.environment_read.insert(resource.to_owned());
+                application.environment_read.insert(resource.to_owned());
             }
-            "environment.list_names" => scopes.environment_list_names = true,
+            "environment.list_names" => application.environment_list_names = true,
             _ => panic!("unsupported test capability {capability}"),
         }
         crate::permissions::replace_current_scopes_for_test(scopes);
@@ -553,7 +506,6 @@ mod tests {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
         crate::permissions::replace_current_scopes_for_test(PermissionScopes::default());
-        revoke_effective_grant();
         let name = crate::string::alloc_owned("ZIRK_TEST_ENVIRONMENT_UNGRANTED");
         let mut out = EnvironmentReadOut {
             kind: -1,
@@ -614,14 +566,10 @@ mod tests {
             .expect("the test runner supplies a UTF-8 environment entry");
         let absent = format!("ZIRK_TEST_ABSENT_{}", std::process::id());
         let mut runtime_scopes = PermissionScopes::default();
-        runtime_scopes.environment_read.insert(present.clone());
-        runtime_scopes.environment_read.insert(absent.clone());
+        let application = runtime_scopes.of_mut(APPLICATION_REQUESTER);
+        application.environment_read.insert(present.clone());
+        application.environment_read.insert(absent.clone());
         crate::permissions::replace_current_scopes_for_test(runtime_scopes);
-        install_effective_grant(EffectiveEnvironmentGrant::from_verified_scopes(
-            [present.clone(), absent.clone()],
-            std::iter::empty(),
-            false,
-        ));
         let outcome = crate::executor::Executor::new().run_with_root(move || {
             for (name, expected) in [(present, 1), (absent, 0)] {
                 let name_handle = crate::string::alloc_owned(&name);
@@ -638,7 +586,6 @@ mod tests {
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
-        revoke_effective_grant();
         crate::permissions::replace_current_scopes_for_test(PermissionScopes::default());
     }
 
@@ -683,11 +630,6 @@ mod tests {
             .find_map(|(name, value)| Some((name.into_string().ok()?, value.into_string().ok()?)))
             .expect("the test runner supplies a UTF-8 environment entry");
         install_runtime_permission_scope("environment.list_names", "all environment names");
-        install_effective_grant(EffectiveEnvironmentGrant::from_verified_scopes(
-            [name.clone()],
-            std::iter::empty(),
-            false,
-        ));
         let outcome = crate::executor::Executor::new().run_with_root(move || {
             let mut out = EnvironmentReadOut {
                 kind: -1,
@@ -718,7 +660,6 @@ mod tests {
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
-        revoke_effective_grant();
         crate::permissions::replace_current_scopes_for_test(PermissionScopes::default());
     }
 }

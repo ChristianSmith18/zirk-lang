@@ -13,6 +13,7 @@ pub mod binary_float;
 pub mod char;
 pub mod collections;
 pub mod decimal;
+pub mod display;
 pub mod duration;
 pub mod environment;
 #[cfg(feature = "native-http")]

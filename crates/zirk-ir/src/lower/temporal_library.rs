@@ -674,3 +674,17 @@ impl FunctionLowering<'_> {
         self.call_runtime("zirk_rt_period_scale_value", args, i128ty, span)
     }
 }
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn every_declared_symbol_is_a_known_runtime_extern() {
+        for symbol in super::externs() {
+            assert!(
+                crate::runtime_externs::is_runtime_extern(&symbol.name),
+                "`{}` is missing from RUNTIME_EXTERNS",
+                symbol.name
+            );
+        }
+    }
+}
