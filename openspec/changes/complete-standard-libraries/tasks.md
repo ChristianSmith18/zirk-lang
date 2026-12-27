@@ -80,7 +80,8 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 9. Key and value compositions (wave 2, `lib/keys`)
 
-- [ ] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions; verify generated nested combinations in both engines and collector stress.
+- [ ] 9.1 Compute key admission recursively by capability and admit intersections and structural compositions, rejecting records at any depth (D4); verify generated nested combinations in both engines and collector stress.
+  Delivered: admission, rejection and generated combinations in both engines. Not ticked: a union with a tuple, intersection or generic-enum member does not compile yet, and widening a union or a nullable value into a larger union fails in the compiler, so those combinations are not covered. Collector stress: pending.
 - [x] 9.3 Keep every distinct element of a set, and every key of a map, whose type is a union that mixes text and numbers; verify 40 strings with 40 integers, lookup, removal, and iteration in both engines.
 - [x] 9.2 Close the remaining `Map` value layouts; verify each previously rejected layout, or a diagnostic that names the component.
 

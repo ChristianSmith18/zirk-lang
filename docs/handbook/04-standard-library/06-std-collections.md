@@ -51,8 +51,8 @@ insertion order.
 
 > **Sequence availability:** `Array<T>`, `List<T>` and `Range<T>` have eager
 > `map`, `filter`, `for_each`, `reduce`, `sum`, `count`, `collect`, `contains`,
-> `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, `zip`, and
-> nullable `first`/`last`; arrays and lists also have `reverse`, `sort`,
+> `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position` and `zip`;
+> arrays and lists also have nullable `first`/`last`, `reverse`, `sort`,
 > `sort_by` and `sort_with` (`List<T>` also has `pop`). `Array`, `List`, `Set`,
 > `Range`, `Deque`, `Queue` and `Stack` convert with `to_list`, `to_array` and
 > `to_set`, and with `to_map` when the elements are two-element tuples.
@@ -155,7 +155,11 @@ for `String` and `Char`; nullable Decimal and the tested union key/element
 layouts use recursive capabilities. An intersection of class and contract
 references is matched by object identity, as each of its members is. A
 composition with a part that has no canonical Hash/Equal is rejected, and the
-diagnostic names that part. A key class that declares `_equals` with a
+diagnostic names that part. A record is never a key or element, alone or
+inside another type: it can be changed through another alias even when the
+declared type shows only immutable properties, so its content is not stable.
+Use a tuple of the values that identify it. This applies to `Map`, `Set`,
+`to_set`, `to_map` and `get_or_insert_with`. A key class that declares `_equals` with a
 signature `==` could not call is rejected. Set union, intersection,
 difference and symmetric difference preserve deterministic result order
 without mutating their inputs.

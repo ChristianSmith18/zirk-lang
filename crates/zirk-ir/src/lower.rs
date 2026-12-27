@@ -30155,6 +30155,27 @@ impl<'a> FunctionLowering<'a> {
             ("sum", 0, IrType::Array(_) | IrType::List(_)) => {
                 Some(self.lower_sequence_sum(receiver, receiver_ty, element_ty, span))
             }
+            ("is_empty", 0, IrType::Array(_) | IrType::List(_)) => {
+                let length = self.emit(
+                    if matches!(receiver_ty, IrType::Array(_)) {
+                        InstKind::ArrayLength(receiver)
+                    } else {
+                        InstKind::ListLength(receiver)
+                    },
+                    IrType::Int(IntWidth::U64),
+                    span,
+                );
+                let zero = self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::U64), span);
+                Some(self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: length,
+                        right: zero,
+                    },
+                    IrType::Boolean,
+                    span,
+                ))
+            }
             ("count", 0, IrType::Array(_) | IrType::List(_)) => {
                 let length = self.emit(
                     if matches!(receiver_ty, IrType::Array(_)) {
@@ -30243,24 +30264,34 @@ impl<'a> FunctionLowering<'a> {
             ("remove", 1, IrType::List(_)) => {
                 let receiver_ty = self.value_types[&receiver.0];
                 let element_ty = self.array_list_element_type(receiver_ty);
-                // The checked type of an integer argument: a call or a tuple has
-                // no IR type before it is lowered.
-                let integer = self
-                    .checked
-                    .expr_types
-                    .get(&call.args[0].value.span())
-                    .map(|ty| {
-                        substitute_specialized_type(self.checked, *ty, &self.type_substitution)
-                    })
-                    .filter(|ty| matches!(ty.base, Base::Int(_)) && !ty.nullable);
-                let receiver_slot = self.spill(receiver, receiver_ty, span);
                 // An integer of another type than the elements is a position,
-                // also when a nullable or union element could hold it.
-                let is_index = integer.is_some_and(|ty| self.ir_type(ty) != element_ty);
+                // also when a nullable or union element could hold it. The
+                // types are the checked ones, before any specialization, so
+                // the choice matches the result type the checker gave.
+                let is_index = {
+                    let checked_type =
+                        |expr: &ast::Expr| self.checked.expr_types.get(&expr.span()).copied();
+                    let element = match &*call.callee {
+                        ast::Expr::Field(field) => checked_type(&field.object),
+                        _ => None,
+                    }
+                    .and_then(|ty| match ty.base {
+                        Base::List(id) => self.checked.list_types.get(id as usize).copied(),
+                        _ => None,
+                    });
+                    checked_type(&call.args[0].value).is_some_and(|ty| {
+                        matches!(ty.base, Base::Int(_)) && !ty.nullable && Some(ty) != element
+                    })
+                };
+                let receiver_slot = self.spill(receiver, receiver_ty, span);
                 if is_index {
-                    let index = self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::I64));
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(InstKind::ListRemove { receiver, index }, IrType::Void, span))
+                    Some(self.lower_sequence_remove_at(
+                        receiver_slot,
+                        receiver_ty,
+                        element_ty,
+                        &call.args[0].value,
+                        span,
+                    ))
                 } else {
                     let needle = self.lower_expr_as(&call.args[0].value, element_ty);
                     // Unions have no `==` to call; the runtime compares them.
@@ -32140,6 +32171,30 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), IrType::Boolean, span)
+    }
+
+    /// `list.remove(index)`: removes the element at `index` and returns it.
+    fn lower_sequence_remove_at(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        element_ty: IrType,
+        index_expr: &ast::Expr,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::I64);
+        let index = self.lower_expr_as(index_expr, index_ty);
+        let index_slot = self.spill(index, index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+        let element = self.sequence_load(receiver, index, element_ty, span);
+        // The slot keeps a reference element rooted while the list lets go of
+        // it, which may move its buffer.
+        let removed = self.spill(element, element_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+        self.emit_effect(InstKind::ListRemove { receiver, index }, span);
+        self.emit(InstKind::Load(removed), element_ty, span)
     }
 
     /// `list.remove(value)`: removes the first element that is `==` to

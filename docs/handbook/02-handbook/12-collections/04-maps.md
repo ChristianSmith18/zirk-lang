@@ -36,6 +36,9 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 > contract references are matched by the values they hold, including text. A
 > composition with a part that has no canonical equality and hashing, such as a
 > callable or a record, is rejected with a diagnostic that names that part.
+> A record is not a key even inside a tuple, enum, union or nullable: it can be
+> changed through another alias, also when the declared type shows only
+> immutable properties. Use a tuple of the values that identify it.
 > Values may also be collections, ranges, callables, temporal values, `Regex`,
 > `Channel`, `Mutex`, and `Weak`. For collections other than `List`, `Set`, and
 > `Map`, and for the other kinds just listed, read an entry with `m[k]` or match

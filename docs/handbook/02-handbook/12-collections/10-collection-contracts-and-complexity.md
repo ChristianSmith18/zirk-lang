@@ -4,7 +4,7 @@ Choose a collection by its invariant, not only its literal syntax.
 
 | Family | Shape | Order | Structural mutation | Equality | Typical access |
 |---|---|---|---|---|---|
-| `Array<T>` | contiguous dynamic reference | insertion order | supported | ordered elements | index O(1) |
+| `Array<T>` | contiguous fixed-length reference | index order | element only | ordered elements | index O(1) |
 | `T[N]` | fixed-size contiguous reference | index order | element only | ordered elements | index O(1) |
 | `List<T>` | growable reference sequence | insertion order | supported | ordered elements | index O(1) |
 | `Map<K,V>` | key/value reference container | stable documented iteration | supported | mappings | average lookup O(1) |
@@ -22,18 +22,17 @@ than undefined behavior.
 
 ## Core APIs
 
-`Array` and `List` provide `length`, `capacity` where meaningful, `get`,
-`append`, `insert`, `remove_at`, `contains`, `clear`, `clone`,
-iteration, and sequence conversion. Fixed arrays expose `length`, checked
-indexing, element replacement, `clone`, iteration, and conversion, but reject
-append, removal, and resizing.
+`Array` and `List` provide `length`, checked indexing, `get`, `contains`,
+`clone`, iteration and sequence conversion. `List` also provides `add`,
+`insert`, `remove`, `remove_at`, `splice` and `clear`. Arrays, including `T[N]`,
+replace elements but reject insertion, removal and resizing.
 
-`Map` provides checked `[]`, `get`, `get_or_insert_with`,
-`contains_key`, `insert`, `remove`, `keys`, `values`, `entries`, `length`,
-`clear`, and `clone`. Keys satisfy equality and hashing contracts. A default or
-factory is evaluated only when the key is absent.
+`Map` provides checked `[]`, `get`, `get_or_insert_with`, `contains_key`,
+`set`, `remove`, `keys`, `values`, `entries`, `length`, `clear`, and `clone`.
+Keys satisfy equality and hashing contracts. A factory is evaluated only when
+the key is absent.
 
-`Set` provides `contains`, `insert`, `remove`, `union`, `intersection`,
+`Set` provides `contains`, `add`, `remove`, `union`, `intersection`,
 `difference`, `symmetric_difference`, subset/superset tests, `length`, `clear`,
 iteration, and `clone`. Mathematical operations require compatible element
 types and their equality/hash contracts.
