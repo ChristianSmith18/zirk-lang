@@ -1,0 +1,100 @@
+import { stdout } from std.io;
+import { CalendarUnit, Gap, Overlap, Period, TimeShift, TimeZone, Weekday, ZonedDateTime } from std.time;
+
+fn name(day: Weekday): String {
+    return match day {
+        Weekday.Monday => "monday";
+        Weekday.Tuesday => "tuesday";
+        Weekday.Wednesday => "wednesday";
+        Weekday.Thursday => "thursday";
+        Weekday.Friday => "friday";
+        Weekday.Saturday => "saturday";
+        Weekday.Sunday => "sunday";
+    };
+}
+
+fn units(date: Date, unit: CalendarUnit): Void {
+    match date.start_of(unit) {
+        Ok(value) => { stdout.println(value); }
+        Error(_) => { stdout.println("not a date unit"); }
+    };
+}
+
+fn resolve(local: DateTime, zone: TimeZone, overlap: Overlap, gap: Gap): Void {
+    match local.in_zone(zone, overlap, gap) {
+        Ok(value) => { stdout.println("{value.local_datetime} {value.offset_seconds}"); }
+        Error(error) => { stdout.println(error.message()); }
+    };
+}
+
+fn main(): Void {
+    for day in 1 .. 8 {
+        stdout.println(name(Date(2026, 6, day).weekday));
+    }
+    stdout.println(name(DateTime(Date(2026, 6, 7), Time(1, 0)).weekday));
+
+    inmut date = Date(2026, 8, 15);
+    units(date, CalendarUnit.Year);
+    units(date, CalendarUnit.Month);
+    units(date, CalendarUnit.Week);
+    units(date, CalendarUnit.Day);
+    units(date, CalendarUnit.Hour);
+    match Time(13, 14, 15).end_of(CalendarUnit.Hour) {
+        Ok(value) => { stdout.println(value); }
+        Error(_) => { }
+    };
+
+    match TimeZone.parse("America/New_York") {
+        Ok(zone) => {
+            inmut skipped = DateTime(Date(2024, 3, 10), Time(2, 30));
+            inmut repeated = DateTime(Date(2024, 11, 3), Time(1, 30));
+            resolve(skipped, zone, Overlap.Reject, Gap.Reject);
+            resolve(skipped, zone, Overlap.Reject, Gap.Forward);
+            resolve(skipped, zone, Overlap.Reject, Gap.Backward);
+            resolve(repeated, zone, Overlap.Reject, Gap.Reject);
+            resolve(repeated, zone, Overlap.Earlier, Gap.Reject);
+            resolve(repeated, zone, Overlap.Later, Gap.Reject);
+            match repeated.format_locale_in_zone(
+                "America/New_York",
+                "en",
+                "short",
+                Overlap.Later,
+                Gap.Reject,
+            ) {
+                Ok(typed) => {
+                    match repeated.format_locale_in_zone(
+                        "America/New_York",
+                        "en",
+                        "short",
+                        "later",
+                        "reject",
+                    ) {
+                        Ok(text) => { stdout.println(typed == text); }
+                        Error(_) => { }
+                    };
+                }
+                Error(_) => { stdout.println("unresolved"); }
+            };
+        }
+        Error(_) => { }
+    };
+    match ZonedDateTime.parse("2024-03-09T02:30:00-05:00[America/New_York]") {
+        Ok(start) => {
+            match start.add(Period.days(1), Overlap.Reject, Gap.Forward) {
+                Ok(value) => { stdout.println(value.local_datetime); }
+                Error(_) => { stdout.println("unresolved"); }
+            };
+            match TimeShift.calendar(Period.days(1), 0s, Overlap.Reject, Gap.Forward) {
+                Ok(shift) => {
+                    match shift.apply_to(start) {
+                        Ok(value) => { stdout.println(value.local_datetime); }
+                        Error(_) => { stdout.println("unresolved"); }
+                    };
+                }
+                Error(_) => { stdout.println("policy"); }
+            };
+        }
+        Error(_) => { }
+    };
+}
+main();

@@ -16,14 +16,14 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 2. Time (wave 1, `lib/time`)
 
-- [ ] 2.1 Add `Date` and `DateTime` plus or minus `Period`; verify month ends, leap years, order of application, and range errors.
-- [ ] 2.2 Add `Clock`, `MonotonicInstant`, `Measurement`, and `ManualClock`, and the optional clock on current-value constructors; verify monotonicity, rejected mixing, manual advance, and browser denial of ambient clocks.
-- [ ] 2.3 Add named `Duration` construction and `Duration.parse`; verify round trips, signs, rejected calendar units, and overflow.
-- [ ] 2.4 Localize durations from bundled data; verify plural rules in at least `en`, `es`, `fr`, `ru`, and `ar`, an unsupported locale, and unchanged default output.
-- [ ] 2.5 Deliver the remaining `Duration` and `Period` members: `min`, `max`, `clamp`, remainder, `Period` addition, subtraction, negation, scaling, and exact length in a calendar context; verify signs, zero divisors, and overflow.
-- [ ] 2.6 Add pattern parsing to `Date`, `Time`, and `DateTime`, and `month_name`, `add`, `add_strict`, `at`, `to_datetime`, and `today(zone)` to `Date`; verify round trips with `format`, trailing input, repeated fields, and a clamped day.
-- [ ] 2.7 Add `TimeZone.UTC`, fallible `TimeZone.system()`, `Instant.utc()`, and the `ZonedDateTime` members for current time, component replacement, `Period` arithmetic, and formatting; verify overlaps, gaps, and a host without a valid zone.
-- [ ] 2.8 Add typed weekday, unit, overlap, and gap values accepted beside the current strings; verify equal results for both forms.
+- [x] 2.1 Add `Date` and `DateTime` plus or minus `Period`; verify month ends, leap years, order of application, and range errors.
+- [x] 2.2 Add `Clock`, `MonotonicInstant`, `Measurement`, and `ManualClock`, and the optional clock on current-value constructors; verify monotonicity, rejected mixing, manual advance, and browser denial of ambient clocks.
+- [x] 2.3 Add named `Duration` construction and `Duration.parse`; verify round trips, signs, rejected calendar units, and overflow.
+- [x] 2.4 Localize durations from bundled data; verify plural rules in at least `en`, `es`, `fr`, `ru`, and `ar`, an unsupported locale, and unchanged default output.
+- [x] 2.5 Deliver the remaining `Duration` and `Period` members: `min`, `max`, `clamp`, remainder, `Period` addition, subtraction, negation, scaling, and exact length in a calendar context; verify signs, zero divisors, and overflow.
+- [x] 2.6 Add pattern parsing to `Date`, `Time`, and `DateTime`, and `month_name`, `add`, `add_strict`, `at`, `to_datetime`, and `today(zone)` to `Date`; verify round trips with `format`, trailing input, repeated fields, and a clamped day.
+- [x] 2.7 Add `TimeZone.UTC`, fallible `TimeZone.system()`, `Instant.utc()`, and the `ZonedDateTime` members for current time, component replacement, `Period` arithmetic, and formatting; verify overlaps, gaps, and a host without a valid zone.
+- [x] 2.8 Add typed weekday, unit, overlap, and gap values accepted beside the current strings; verify equal results for both forms.
 - [ ] 2.9 (wave 2) Add timer and ticker resources; verify both policies, missed counts, cancellation, close while waiting, and a manual clock.
 
 ## 3. Paths and files (wave 1, `lib/files`)

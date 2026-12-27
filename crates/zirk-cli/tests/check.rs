@@ -2855,6 +2855,34 @@ fn a_program_with_zrk_extension_still_works() {
     );
 }
 
+#[test]
+fn clock_readings_and_duration_components_reject_mixed_values() {
+    let path = corpus("invalid").join("clock_values_mixed.zrk");
+    let (success, _, stderr) = zirk_check(&path, "clock_values_mixed");
+    assert!(!success, "mixing clock values must be rejected");
+    for expected in [
+        "`-` is not available on Instant and MonotonicInstant",
+        "incompatible types",
+        "`<` on `MonotonicInstant` does not accept Instant",
+        "`Duration` takes named components",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+}
+
+#[test]
+fn temporal_library_members_reject_wrong_arguments() {
+    let path = corpus("invalid").join("temporal_members_misused.zrk");
+    let (success, _, stderr) = zirk_check(&path, "temporal_members_misused");
+    assert!(!success, "misused temporal members must be rejected");
+    for line in [5, 6, 7, 8, 9, 10, 11, 12] {
+        assert!(
+            stderr.contains(&format!("temporal_members_misused.zrk:{line}:")),
+            "missing a diagnostic on line {line}:\n{stderr}"
+        );
+    }
+}
+
 /// An application depending on `acme.native`, whose manifest and source the
 /// caller chooses, plus the application's own `extern` declaration.
 fn native_package_check(name: &str, requires: &str, package_source: &str) -> (bool, String) {

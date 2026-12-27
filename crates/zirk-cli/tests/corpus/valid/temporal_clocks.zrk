@@ -1,0 +1,44 @@
+import { stdout } from std.io;
+import { Clock, ManualClock, Measurement, MonotonicInstant } from std.time;
+
+fn read(clock: Clock): Void {
+    stdout.println(Instant.now(clock));
+    stdout.println(Date.today(clock));
+    stdout.println(Time.now_local(clock));
+    stdout.println(Time.now_utc(clock));
+    stdout.println(DateTime.now_local(clock));
+    stdout.println(DateTime.now_utc(clock));
+}
+
+class Fixed extends Clock {
+    private inmut at: Instant;
+    construct(at: Instant) {
+        super();
+        this.at = at;
+    }
+    #override now(): Instant { return this.at; }
+    #override utc_offset(at: Instant): Duration { return -(2h); }
+}
+
+fn main(): Void {
+    match Instant.parse("2026-12-31T23:30:00Z") {
+        Ok(start) => {
+            inmut clock = ManualClock(start);
+            stdout.println(Instant.now(clock) == Instant.now(clock));
+            read(clock);
+            clock.advance(1h);
+            stdout.println(Instant.now(clock));
+            clock.advance(-(2h));
+            stdout.println(Instant.now(clock));
+            clock.set(start);
+            stdout.println(Instant.now(clock) == start);
+            read(Fixed(start));
+            match TimeZone.parse("+02:00") {
+                Ok(zone) => { read(ManualClock(start, zone)); }
+                Error(_) => { stdout.println("zone"); }
+            };
+        }
+        Error(_) => { stdout.println("parse"); }
+    };
+}
+main();

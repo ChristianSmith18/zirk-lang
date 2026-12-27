@@ -1,0 +1,14 @@
+import { Gap, Overlap, Period, TimeZone } from std.time;
+
+fn main(): Void {
+    inmut date = Date(2026, 8, 15);
+    inmut wrong_unit = date.start_of(Gap.Reject);
+    DateTime(date, Time(1, 0)).in_zone(TimeZone.UTC, Gap.Reject, Overlap.Reject);
+    inmut ordered = Period.days(1) < Period.days(2);
+    inmut fractional = Period.days(1) * 1.5;
+    inmut untyped: Int32 = date.weekday;
+    inmut pattern = Date.parse("15/08/2026", 1);
+    inmut bounds = 1s.clamp(0s);
+    inmut added = date.add(1s);
+}
+main();

@@ -70,8 +70,13 @@ instant. Applying the clock form produced by `Time ± Duration` returns
 | `local.in_zone(zone, overlap, gap)` | `Result<ZonedDateTime, LocaleError>` | Implemented; concrete DST/zone/range error subtypes |
 | `shift.apply_to(zoned)` | `Result<ZonedDateTime, TimeShiftError>` | Applies calendar period, DST resolution, then exact duration |
 
-`now`, local component replacement, period-aware DST outcome types, and direct
-zoned formatting remain pending.
+| `ZonedDateTime.now(zone)` / `now(zone, clock)` | `ZonedDateTime` | Implemented; the current instant in `zone` |
+| `value.with_date(date, overlap, gap)` / `with_time(time, overlap, gap)` | `Result<ZonedDateTime, LocaleError>` | Implemented; replaces local fields and resolves them again |
+| `value.add(period, overlap, gap)` / `subtract(period, overlap, gap)` | `Result<ZonedDateTime, LocaleError>` | Implemented; keeps the local clock time across zone changes |
+| `value.format(pattern)` | `String` | Implemented; pattern formatting of the local fields |
+| `value.format_locale(locale, style)` | `Result<String, LocaleError>` | Implemented; localized, with the zone name |
+
+Period-aware DST outcome types remain pending.
 Native/interpreter local parity covers parsing, offset validation, projection,
 zone changes, overlap selection, gap shifting, and rejection behavior. The
 named temporal host cases passed on all five native hosts in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962).

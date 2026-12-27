@@ -46,8 +46,13 @@ chrono = { version = "=0.4.45", default-features = false, features = ["std"] }
 chrono-tz = "=0.10.4"
 icu_datetime = { version = "=2.4.0", default-features = false, features = ["compiled_data", "unstable_chrono_0_4"] }
 icu_datetime_data = { version = "=2.4.0" }
+# Duration unit names, from the same ICU4X 2.4 / CLDR 49 release as the
+# civil formatter. The crate is ICU4X's pre-release component set.
+icu_experimental = { version = "=0.7.0", default-features = false, features = ["compiled_data"] }
 icu_locale_core = { version = "=2.4.0", default-features = false, features = ["alloc"] }
-icu_provider = { version = "=2.4.0", features = ["alloc", "baked"] }
+# `logging` routes ICU's expected data-fallback notices to the `log` facade, which
+# has no subscriber here, instead of debug builds printing them to stderr.
+icu_provider = { version = "=2.4.0", features = ["alloc", "baked", "logging"] }
 icu_locale_fallback = { version = "=2.4.0", features = ["compiled_data"] }
 zerovec = "0.11.5"
 regex = { version = "1.13.1", default-features = false, features = ["std", "unicode"] }

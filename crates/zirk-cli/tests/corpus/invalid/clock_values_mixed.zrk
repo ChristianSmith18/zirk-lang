@@ -1,0 +1,10 @@
+import { Clock } from std.time;
+
+fn main(): Void {
+    inmut difference = Instant.now() - Clock.monotonic.now();
+    inmut wrong_argument = Instant.now(Clock.monotonic);
+    inmut ordered = Clock.monotonic.now() < Instant.now();
+    inmut positional = Duration(1, 2);
+    inmut calendar = Duration(years: 1);
+}
+main();
