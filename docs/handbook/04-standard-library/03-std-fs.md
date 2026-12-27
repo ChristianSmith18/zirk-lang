@@ -56,7 +56,8 @@ result:
 - `Directory`: `entries`, `walk`, `create`, `create_all`, `is_empty`, `size`,
   `copy`, `move`, `remove`, `remove_all`, `watch`, and `next_entry`.
 - `Link`: `create`, `is_link`, `read_target`.
-- `Temporary`: `file`, `directory`, and `close` on the returned path.
+- `Temporary`: `file`, `directory`, and `close` on the returned path. Only the
+  current user can access what it creates.
 
 Native targets also provide `lock_shared_async`, `lock_exclusive_async`, and
 `FileWatcher.next_async`.
@@ -194,6 +195,10 @@ as on Unix. **This Windows behavior is type-checked for
   extension; a `:` (alternate data stream); a trailing dot or space; and the
   characters `< > " | ? *`. Device namespaces such as `\\.\` are rejected.
   Names that are not valid Unicode are `InvalidPath`.
+- **Network shares.** Looking up a path on a share contacts its server, so a
+  share that is not the current directory's and that no filesystem approval
+  covers needs metadata approval first. Pipe, mailslot, and `IPC$` shares are
+  `InvalidPath`.
 - **Locks.** A lock covers one byte far past the file content, so it does not
   block reads or writes. It conflicts with other `std.fs` locks and with any
   program that locks a range including that byte. The waiting forms poll.
@@ -201,7 +206,8 @@ as on Unix. **This Windows behavior is type-checked for
   not look through junctions or symbolic links. It needs no `Overflow` when a
   directory is created, removed, or renamed; `Overflow` means changes were
   lost. A rename is reported as two `Renamed` events, old name then new. Event
-  paths use `\`. Removing the watched directory reports `Closed`.
+  paths use `\`. Removing or moving the watched directory
+  reports `Closed`.
 - **Temporaries.** Each one is created with an access list that admits only the
   current user. `close` removes read-only entries and removes junctions and
   links without entering them. The directory that holds a temporary cannot be

@@ -635,3 +635,48 @@ fn removing_a_tree_removes_junctions_without_following_them() {
     assert!(!sandbox.root.join("link").exists());
     assert_eq!(std::fs::read(outside.join("keep")).unwrap(), b"x");
 }
+
+#[test]
+fn device_namespaces_and_pipes_are_not_files() {
+    for path in [
+        "//?/GLOBALROOT/Device",
+        r"\\?/PhysicalDrive0",
+        r"/\?\NUL",
+        r"\\.\PhysicalDrive0",
+        r"\\localhost\pipe\x",
+        r"\\?\UNC\localhost\PIPE\x",
+    ] {
+        let result = lexical_absolute(Path::new(path));
+        assert!(matches!(result, Err(FsError::InvalidPath)), "{path}");
+    }
+}
+
+#[test]
+fn an_unapproved_share_is_refused_before_it_is_contacted() {
+    let _sandbox = Sandbox::new("share");
+    // Looking the name up would report it as missing instead.
+    let path = r"\\zirk-test.invalid\share\file";
+    assert!(matches!(
+        resolve_path(path, true),
+        Err(FsError::PermissionDenied)
+    ));
+    assert!(matches!(
+        resolve_target_entry(path),
+        Err(FsError::PermissionDenied)
+    ));
+}
+
+#[test]
+fn a_watcher_ends_when_its_directory_is_moved_away() {
+    let (sandbox, watcher) = watched("watch-moved", true, 64);
+    let moved = sandbox.root.join("elsewhere");
+    std::fs::rename(sandbox.root.join("watched"), &moved).unwrap();
+    std::fs::create_dir(sandbox.root.join("watched")).unwrap();
+    std::fs::write(moved.join("private.txt"), "x").unwrap();
+    let events = events_until(watcher, |events| events.iter().any(|event| event == "x"));
+    assert!(
+        !events.iter().any(|event| event.contains("private")),
+        "{events:?}"
+    );
+    watcher_close(&[watcher as i64]).unwrap();
+}

@@ -1049,6 +1049,40 @@ fn directory_watch(parent_path: &str, recursive: bool, capacity: u32) -> Result<
     Ok(handle)
 }
 
+/// The watch thread's side of a watcher's queue. When the thread ends, the
+/// queue is disconnected first and waiters are woken after it, so they see the
+/// closure even if there was no room to queue it.
+#[cfg(windows)]
+struct WatcherFeed {
+    sender: mpsc::SyncSender<WatcherRecord>,
+    overflow: Arc<AtomicBool>,
+    waiters: WakeWaitersOnDrop,
+}
+
+#[cfg(windows)]
+struct WakeWaitersOnDrop(Arc<Mutex<HashSet<(u64, crate::task::TaskId)>>>);
+
+#[cfg(windows)]
+impl Drop for WakeWaitersOnDrop {
+    fn drop(&mut self) {
+        notify_watcher_waiters(&self.0);
+    }
+}
+
+#[cfg(windows)]
+impl WatcherFeed {
+    /// Queues a record, or marks the overflow when there is none.
+    fn publish(&self, record: Option<WatcherRecord>) {
+        match record {
+            Some(record) => {
+                let _ = enqueue_watcher_record(&self.sender, &self.overflow, record);
+            }
+            None => self.overflow.store(true, Ordering::Release),
+        }
+        notify_watcher_waiters(&self.waiters.0);
+    }
+}
+
 /// One watch on the authorized directory handle. The system reports the whole
 /// subtree for a recursive watch and never looks through a junction or a
 /// symbolic link, so no per-directory registration is needed.
@@ -1068,32 +1102,35 @@ fn directory_watch(parent_path: &str, recursive: bool, capacity: u32) -> Result<
     let root = host_path(&root_text)?;
     let (sender, receiver) = mpsc::sync_channel::<WatcherRecord>(capacity as usize);
     let overflow = Arc::new(AtomicBool::new(false));
-    let callback_overflow = Arc::clone(&overflow);
     let callback_root = root.clone();
     let async_waiters = Arc::new(Mutex::new(HashSet::new()));
-    let callback_waiters = Arc::clone(&async_waiters);
+    let feed = WatcherFeed {
+        sender,
+        overflow: Arc::clone(&overflow),
+        waiters: WakeWaitersOnDrop(Arc::clone(&async_waiters)),
+    };
     authorize_operation("filesystem.metadata", &root_text, "directory.watch", extent)?;
-    let watch = win32::DirectoryWatch::start(&root_directory, recursive, move |notice| {
-        let record = match notice {
-            win32::Notice::Change(marker, name) => {
-                let path = callback_root.join(name);
-                let Some(path) = watcher_event_path(&callback_root, &path, marker) else {
-                    return;
-                };
-                Some(watcher_record_from_kind(marker, path))
-            }
-            win32::Notice::Overflow => None,
-            win32::Notice::Gone => Some(WatcherRecord::Closed),
-            win32::Notice::Failed(error) => Some(WatcherRecord::Error(error)),
-        };
-        match record {
-            Some(record) => {
-                let _ = enqueue_watcher_record(&sender, &callback_overflow, record);
-            }
-            None => callback_overflow.store(true, Ordering::Release),
-        }
-        notify_watcher_waiters(&callback_waiters);
-    })?;
+    let watched_root = root.clone();
+    // A renamed directory takes its handle with it, out of the approval.
+    let in_place = move |directory: &std::os::windows::io::OwnedHandle| {
+        windows_handle_matches_path(directory, &watched_root).unwrap_or(false)
+    };
+    let watch =
+        win32::DirectoryWatch::start(&root_directory, recursive, in_place, move |notice| {
+            let record = match notice {
+                win32::Notice::Change(marker, name) => {
+                    let path = callback_root.join(name);
+                    let Some(path) = watcher_event_path(&callback_root, &path, marker) else {
+                        return;
+                    };
+                    Some(watcher_record_from_kind(marker, path))
+                }
+                win32::Notice::Overflow => None,
+                win32::Notice::Gone => Some(WatcherRecord::Closed),
+                win32::Notice::Failed(error) => Some(WatcherRecord::Error(error)),
+            };
+            feed.publish(record);
+        })?;
     // The pinned handle denies deletion; the watch keeps its own, which
     // does not, so removing the directory is reported as closure.
     drop(root_directory);
@@ -2780,6 +2817,37 @@ fn cleanup_temporary_resource(resource: &TemporaryResource) -> Result<(), FsErro
     }
 }
 
+/// Creates `name` below `parent`, failing when it exists. On Unix only the
+/// current user can use it.
+#[cfg(not(windows))]
+fn create_temporary_object(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    is_directory: bool,
+) -> io::Result<TemporaryObject> {
+    if is_directory {
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut builder = cap_std::fs::DirBuilder::new();
+        #[cfg(unix)]
+        {
+            use cap_std::fs::DirBuilderExt;
+            builder.mode(0o700);
+        }
+        parent.create_dir_with(name, &builder)?;
+        return parent
+            .open_dir_nofollow(name)
+            .map(TemporaryObject::Directory);
+    }
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use cap_std::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
+    }
+    parent.open_with(name, &options).map(TemporaryObject::File)
+}
+
 fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsError> {
     let operation = if is_directory {
         "temporary.directory"
@@ -2829,27 +2897,10 @@ fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsErro
             };
         #[cfg(not(windows))]
         let (object, identity) = {
-            let object = if is_directory {
-                match parent.create_dir(&name) {
-                    Ok(()) => {
-                        TemporaryObject::Directory(parent.open_dir_nofollow(&name).map_err(map_io)?)
-                    }
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(map_io(error)),
-                }
-            } else {
-                let mut options = OpenOptions::new();
-                options.read(true).write(true).create_new(true);
-                #[cfg(unix)]
-                {
-                    use cap_std::fs::OpenOptionsExt;
-                    options.custom_flags(libc::O_NOFOLLOW);
-                }
-                match parent.open_with(&name, &options) {
-                    Ok(file) => TemporaryObject::File(file),
-                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
-                    Err(error) => return Err(map_io(error)),
-                }
+            let object = match create_temporary_object(&parent, &name, is_directory) {
+                Ok(object) => object,
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(error) => return Err(map_io(error)),
             };
             let metadata = match &object {
                 TemporaryObject::File(file) => file.metadata().map_err(map_io)?,
@@ -2969,13 +3020,15 @@ fn check_windows_path(path: &HostPath) -> Result<(), FsError> {
     }
     for component in path.components() {
         let plain = match component {
-            Component::Prefix(prefix) => matches!(
-                prefix.kind(),
-                Prefix::Disk(_)
-                    | Prefix::VerbatimDisk(_)
-                    | Prefix::UNC(..)
-                    | Prefix::VerbatimUNC(..)
-            ),
+            Component::Prefix(prefix) => match prefix.kind() {
+                Prefix::Disk(_) | Prefix::VerbatimDisk(_) => true,
+                // `//?/` and `//./` parse as a share of a server so named.
+                Prefix::UNC(server, share) | Prefix::VerbatimUNC(server, share) => server
+                    .to_str()
+                    .zip(share.to_str())
+                    .is_some_and(|(server, share)| paths::windows_share_is_plain(server, share)),
+                _ => false,
+            },
             Component::Normal(name) => name.to_str().is_some_and(paths::windows_component_is_plain),
             _ => true,
         };
@@ -3010,8 +3063,26 @@ fn normalize_host_path(path: &HostPath) -> PathBuf {
     }
 }
 
-fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError> {
+/// The absolute spelling of a path that is about to be looked up. Looking up
+/// a network path already contacts its server, so a share that is neither the
+/// current directory's nor covered by an approval needs consent first.
+fn requested_path(path: &str) -> Result<PathBuf, FsError> {
     let requested = lexical_absolute(&host_path(path)?)?;
+    #[cfg(windows)]
+    if let Some(share) = requested.to_str().and_then(paths::windows_network_share) {
+        let on_share = |path: &str| paths::windows_network_share(path).as_ref() == Some(&share);
+        let current = std::env::current_dir()
+            .ok()
+            .is_some_and(|current| current.to_str().is_some_and(on_share));
+        if !current && !crate::permissions::any_filesystem_approval(on_share) {
+            authorize("filesystem.metadata", &path_scope(&requested)?)?;
+        }
+    }
+    Ok(requested)
+}
+
+fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError> {
+    let requested = requested_path(path)?;
     let (canonical, metadata) = match std::fs::canonicalize(&requested) {
         Ok(canonical) => {
             let metadata = std::fs::metadata(&canonical).map_err(map_io)?;
@@ -3233,7 +3304,7 @@ fn authorize_operation(
 /// directory entry itself. This lets directory and link operations reject a
 /// final symlink instead of silently authorizing its target.
 fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
-    let requested = lexical_absolute(&host_path(path)?)?;
+    let requested = requested_path(path)?;
     let name = requested
         .file_name()
         .ok_or(FsError::InvalidPath)?
@@ -3252,7 +3323,7 @@ fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
 }
 
 fn create_directories(path: &str) -> Result<(), FsError> {
-    let requested = lexical_absolute(&host_path(path)?)?;
+    let requested = requested_path(path)?;
     let mut existing = requested.clone();
     let metadata = loop {
         match std::fs::symlink_metadata(&existing) {
@@ -3327,7 +3398,7 @@ fn open_authorized_directory(
     operation: &'static str,
     extent: FilesystemScopeExtent,
 ) -> Result<(String, Dir), FsError> {
-    let requested = lexical_absolute(&host_path(path)?)?;
+    let requested = requested_path(path)?;
     if requested.parent().is_none() {
         let canonical = std::fs::canonicalize(&requested).map_err(map_io)?;
         let scope = path_scope(&canonical)?;
@@ -3397,7 +3468,7 @@ fn resolve_authorized(
             // An absent path has no physical identity yet. Authorize its
             // normalized absolute spelling before returning absence so an
             // unapproved caller cannot use NotFound as an existence oracle.
-            let requested = lexical_absolute(&host_path(path)?)?;
+            let requested = requested_path(path)?;
             let scope = path_scope(&requested)?;
             authorize(capability, &scope)?;
             Err(FsError::NotFound)
@@ -3919,7 +3990,7 @@ fn file_exists(path: &str) -> Result<bool, FsError> {
             resolved
         }
         Err(FsError::NotFound) => {
-            let requested = lexical_absolute(&host_path(path)?)?;
+            let requested = requested_path(path)?;
             let scope = path_scope(&requested)?;
             authorize("filesystem.metadata", &scope)?;
             return Ok(false);
@@ -4540,6 +4611,23 @@ mod tests {
             resolve_path(target.to_str().unwrap(), false).err(),
             Some(FsError::NotFound)
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_temporary_is_created_for_the_current_user_only() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let directory = scratch("temporary-mode");
+        let parent = Dir::open_ambient_dir(&directory, ambient_authority()).unwrap();
+        for (name, is_directory, expected) in [("file", false, 0o600), ("folder", true, 0o700)] {
+            create_temporary_object(&parent, name.as_ref(), is_directory).unwrap();
+            let mode = fs::metadata(directory.join(name))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, expected, "{name}");
+        }
     }
 
     #[cfg(unix)]

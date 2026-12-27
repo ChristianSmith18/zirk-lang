@@ -401,7 +401,7 @@ mod identity {
     use std::os::unix::fs::MetadataExt as _;
 
     use super::super::{
-        FsError, authorize, host_path, lexical_absolute, map_io, open_verified_parent, path_scope,
+        FsError, authorize, map_io, open_verified_parent, path_scope, requested_path,
     };
     use super::{Dir, HostPath, io};
 
@@ -460,7 +460,7 @@ mod identity {
     /// Follows links, authorizes metadata for the canonical result (or for
     /// the requested spelling when it does not exist), then pins the object.
     pub(super) fn open(path: &str) -> Result<Object, FsError> {
-        let requested = lexical_absolute(&host_path(path)?)?;
+        let requested = requested_path(path)?;
         let canonical = match std::fs::canonicalize(HostPath::new(&requested)) {
             Ok(canonical) => canonical,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -485,8 +485,8 @@ mod identity {
 #[cfg(windows)]
 mod identity {
     use super::super::{
-        FsError, authorize, host_path, lexical_absolute, map_io, open_directory_chain,
-        open_verified_parent, path_scope, win32,
+        FsError, authorize, map_io, open_directory_chain, open_verified_parent, path_scope,
+        requested_path, win32,
     };
     use super::io;
 
@@ -500,7 +500,7 @@ mod identity {
     /// Follows links, authorizes metadata for the canonical result (or for
     /// the requested spelling when it does not exist), then opens the object.
     pub(super) fn open(path: &str) -> Result<Object, FsError> {
-        let requested = lexical_absolute(&host_path(path)?)?;
+        let requested = requested_path(path)?;
         let canonical = match std::fs::canonicalize(&requested) {
             Ok(canonical) => canonical,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {

@@ -668,7 +668,7 @@ pub(super) enum Notice {
     Change(char, std::path::PathBuf),
     /// Changes were lost; the consumer must rescan.
     Overflow,
-    /// The watched directory no longer exists.
+    /// The watched directory no longer exists at its approved path.
     Gone,
     Failed(FsError),
 }
@@ -690,6 +690,7 @@ impl DirectoryWatch {
     pub(super) fn start(
         directory: &Dir,
         recursive: bool,
+        in_place: impl Fn(&OwnedHandle) -> bool + Send + 'static,
         mut notify: impl FnMut(Notice) + Send + 'static,
     ) -> Result<Self, FsError> {
         let handle = reopen(
@@ -704,7 +705,8 @@ impl DirectoryWatch {
         let worker = std::thread::Builder::new()
             .name("zirk-fs-watch".to_owned())
             .spawn(move || {
-                watch(&handle, &stopped, &completed, recursive, ready, &mut notify);
+                let events = [&*stopped, &completed];
+                watch(&handle, events, recursive, ready, &in_place, &mut notify);
             })
             .map_err(map_io)?;
         let watch = Self {
@@ -728,10 +730,10 @@ impl Drop for DirectoryWatch {
 
 fn watch(
     directory: &OwnedHandle,
-    stop: &OwnedHandle,
-    completed: &OwnedHandle,
+    [stop, completed]: [&OwnedHandle; 2],
     recursive: bool,
     ready: mpsc::SyncSender<Result<(), FsError>>,
+    in_place: &dyn Fn(&OwnedHandle) -> bool,
     notify: &mut dyn FnMut(Notice),
 ) {
     const FILTER: u32 = FILE_NOTIFY_CHANGE_FILE_NAME
@@ -798,6 +800,10 @@ fn watch(
                 Some(ERROR_ACCESS_DENIED) => notify(Notice::Gone),
                 _ => notify(Notice::Failed(error_from(error))),
             }
+            return;
+        }
+        if !in_place(directory) {
+            notify(Notice::Gone);
             return;
         }
         // SAFETY: the kernel wrote `length` bytes into `buffer` and no request

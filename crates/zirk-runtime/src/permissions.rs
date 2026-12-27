@@ -145,6 +145,27 @@ pub(crate) fn current_requester_scopes() -> ResourceScopes {
     current_scopes().of(&active_requester())
 }
 
+/// Whether the active requester holds a filesystem approval whose resource
+/// satisfies `matches`.
+#[cfg(windows)]
+pub(crate) fn any_filesystem_approval(matches: impl Fn(&str) -> bool) -> bool {
+    let requester = active_requester();
+    let scopes = current_scopes();
+    let own = scopes.of(&requester);
+    [
+        &own.filesystem_read,
+        &own.filesystem_write,
+        &own.filesystem_metadata,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|resource| matches(resource))
+        || scopes
+            .filesystem_operations
+            .iter()
+            .any(|scope| scope.requester == requester && matches(&scope.resource))
+}
+
 #[cfg(test)]
 pub(crate) fn replace_current_scopes_for_test(scopes: PermissionScopes) {
     let live = LIVE_SCOPES.get_or_init(|| RwLock::new(PermissionScopes::default()));
