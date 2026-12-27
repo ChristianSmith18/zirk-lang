@@ -443,6 +443,7 @@ fn standard_package_roots() -> HashMap<String, PathBuf> {
         "fs",
         "collections",
         "time",
+        "testing",
     ]
     .into_iter()
     .map(|package| {
@@ -511,6 +512,7 @@ fn standard_source(path: &Path) -> Option<&'static str> {
             Some(include_str!("../../../stdlib/std/collections/package.zrk"))
         }
         "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
+        "testing/package.zrk" => Some(include_str!("../../../stdlib/std/testing/package.zrk")),
         _ => None,
     }
 }

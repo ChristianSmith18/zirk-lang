@@ -15,6 +15,8 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
+mod testing;
+
 use zirk_sema::{
     AssociatedFieldInfo, Base, Capture, CheckedProgram, ClassType, EnumType, EnumVariantInfo,
     FieldInfo, FloatWidth as SemaFloatWidth, FnType, IntWidth as SemaIntWidth, MethodInfo,
@@ -11506,6 +11508,10 @@ impl<'a> FunctionLowering<'a> {
                 }
 
                 self.emit_checked_binary(op, left, right, operand_type, span)
+            }
+
+            ast::Expr::Call(e) if self.checked.testing_calls.contains_key(&e.span) => {
+                self.lower_testing_call(e.span)
             }
 
             ast::Expr::Call(e)

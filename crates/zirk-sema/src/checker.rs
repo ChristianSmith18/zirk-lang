@@ -24,6 +24,7 @@ use crate::types::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod testing;
 mod tuple_match;
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -1149,6 +1150,9 @@ pub struct CheckedProgram {
     /// provenance, not name matching: lowering must never infer a host effect
     /// from a user package's similarly named declaration.
     pub standard_stream_calls: HashMap<Span, String>,
+    /// `std.testing` calls, keyed by call span, as the statements that carry
+    /// each one out.
+    pub testing_calls: HashMap<Span, Block>,
     /// Compiler-owned `std.environment` static calls resolved from the
     /// bundled class declaration and exact signature.
     pub standard_environment_calls: HashMap<Span, String>,
@@ -2607,6 +2611,7 @@ struct Checker<'a> {
     native_stringifiable: Option<u32>,
     /// Provenance selected for each checked stream call.
     standard_stream_calls: HashMap<Span, String>,
+    testing_calls: HashMap<Span, Block>,
     standard_environment_calls: HashMap<Span, String>,
     standard_network_calls: HashMap<Span, String>,
     standard_http_calls: HashMap<Span, String>,
@@ -3778,6 +3783,7 @@ impl<'a> Checker<'a> {
             standard_stream_source_modules: HashMap::new(),
             native_stringifiable: None,
             standard_stream_calls: HashMap::new(),
+            testing_calls: HashMap::new(),
             standard_environment_calls: HashMap::new(),
             standard_network_calls: HashMap::new(),
             standard_http_calls: HashMap::new(),
@@ -4619,6 +4625,7 @@ impl<'a> Checker<'a> {
         if !decorator_expansion {
             self.reject_unexpanded_decorators(program);
         }
+        self.check_testing_declarations(program);
 
         self.register_const_functions(program);
         self.register_native_iteration_contracts();
@@ -4903,6 +4910,7 @@ impl<'a> Checker<'a> {
             parallel_adapter_accesses: self.parallel_adapter_accesses,
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
+            testing_calls: self.testing_calls,
             standard_environment_calls: self.standard_environment_calls,
             standard_network_calls: self.standard_network_calls,
             standard_http_calls: self.standard_http_calls,
@@ -5095,6 +5103,11 @@ impl<'a> Checker<'a> {
                     .get(&resolved_name)
                     .cloned()
                     .unwrap_or_default();
+                if candidates.is_empty()
+                    && crate::testing::is_testing_decorator(program, &application)
+                {
+                    continue;
+                }
                 if candidates.is_empty() {
                     self.error(
                         codes::UNKNOWN_DECORATOR,
@@ -5605,6 +5618,9 @@ impl<'a> Checker<'a> {
                 .iter()
                 .map(|declaration| declaration.span),
         );
+        for testing in self.testing_decorator_spans(program) {
+            spans.remove(&testing);
+        }
         for span in spans {
             self.error(
                 codes::DECORATOR_NOT_EXPANDED,
@@ -22408,7 +22424,7 @@ impl<'a> Checker<'a> {
             }
         };
 
-        if !thrown.is_unknown() {
+        if !thrown.is_unknown() && !self.is_assertion_error(thrown) {
             self.pending_throws.push(thrown);
         }
     }
@@ -34898,6 +34914,9 @@ impl<'a> Checker<'a> {
 
     #[allow(clippy::nonminimal_bool)]
     fn check_call(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        if let Some(ty) = self.check_testing_call(expr) {
+            return ty;
+        }
         if let Expr::Field(field) = &*expr.callee {
             // Member calls inspect the receiver's declared type to resolve
             // the member. Keep a Result receiver intact; only the resulting
