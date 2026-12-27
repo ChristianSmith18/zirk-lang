@@ -3145,6 +3145,68 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
 }
 
 #[test]
+fn a_dependency_stack_overflow_leaves_the_application_as_requester() {
+    let project = workspace("permission_requester_after_overflow");
+    let home = workspace("permission_requester_after_overflow_home");
+    let toolchain_path = std::env::var_os("PATH").expect("test toolchain PATH");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("vendor/deep/src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project { name: \"permission.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.deep: { from: \"path:vendor/deep\"; version: \"^1.0\"; } }\nrequires { environment.read; }\n",
+    )
+    .unwrap();
+    write_entry(
+        project.join("src/main.zrk"),
+        "import { dive } from acme.deep;\nimport { Env } from std.environment;\nimport { stdout } from std.io;\ntry { _ = dive(0); } catch StackOverflowError(_) { stdout.println(\"overflow caught\"); }\nmut value = Env.get(\"APPLICATION_VALUE\");\n_ = value;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("vendor/deep/.zkinit"),
+        "project { name: \"acme.deep\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("vendor/deep/src/package.zrk"),
+        "package acme.deep;\nshare fn dive(depth: Int32): Int32 { return dive(depth + 1) + 1; }\n",
+    )
+    .unwrap();
+
+    let install = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock local dependency");
+    assert!(
+        install.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env_clear()
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", &toolchain_path)
+        .output()
+        .expect("run without consent");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("overflow caught"), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("requested by permission.consumer (application)")
+            && !stderr.contains("requested by acme.deep"),
+        "the application's operation is not attributed to it: {stderr}"
+    );
+}
+
+#[test]
 fn compiled_secret_http_sink_rejects_plaintext_before_connecting() {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     listener.set_nonblocking(true).unwrap();
