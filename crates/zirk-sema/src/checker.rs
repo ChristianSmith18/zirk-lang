@@ -26741,6 +26741,10 @@ impl<'a> Checker<'a> {
             }
 
             let (ty, arm_returns) = match &arm.body {
+                // The arm of a statement is itself a statement.
+                ArmBody::Expr(Expr::Match(nested)) if !as_value => {
+                    (Type::VOID, self.check_match_statement(nested))
+                }
                 ArmBody::Expr(e) => {
                     // A value-producing match first joins its arm values, then
                     // the match expression itself is projected if its caller

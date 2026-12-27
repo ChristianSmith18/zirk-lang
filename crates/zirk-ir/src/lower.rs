@@ -10437,6 +10437,8 @@ impl<'a> FunctionLowering<'a> {
             then_block: ascending,
             else_block: descending,
         });
+        // Both directions share one back edge, and so one safepoint poll.
+        let again = self.new_block();
         for (block, is_ascending) in [(ascending, true), (descending, false)] {
             self.current = block;
             let load = |this: &mut Self, slot| this.emit(InstKind::Load(slot), element, span);
@@ -10483,8 +10485,10 @@ impl<'a> FunctionLowering<'a> {
             let amount = load(self, amount);
             let next = binary(self, step_op, current, amount, element);
             self.emit_effect(InstKind::Store(binding, next), span);
-            self.terminate(Terminator::Jump(header));
+            self.terminate(Terminator::Jump(again));
         }
+        self.current = again;
+        self.terminate(Terminator::Jump(header));
     }
 
     /// The range words are `i64`; a `UInt64` bound is stored biased so that

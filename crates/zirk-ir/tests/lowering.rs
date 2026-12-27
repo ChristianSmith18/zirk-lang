@@ -295,7 +295,7 @@ fn stack_overflow_blocks(function: &Function) -> std::collections::HashSet<Block
 /// `synthesize_native_failure_bodies` lowers their bodies — every module's
 /// string table starts with these, whether or not the program itself ever
 /// names one of the classes or triggers a native check.
-const NATIVE_FAILURE_CODES: [&str; 49] = [
+const NATIVE_FAILURE_CODES: [&str; 52] = [
     "E_DIVISION_BY_ZERO",
     "E_INVALID_SHIFT",
     "E_INVALID_REPEAT",
@@ -329,6 +329,10 @@ const NATIVE_FAILURE_CODES: [&str; 49] = [
     "E_ALLOCATION",
     "E_EMPTY_COLLECTION",
     "E_ITERATOR_INVALIDATED",
+    // `complete-standard-libraries`: read-only views and lazy sequences.
+    "E_VIEW_INVALIDATED",
+    "E_EMPTY_ITERATION",
+    "E_UNEQUAL_LENGTH",
     // `date-and-time-types`: the errors the `Date`/`Time` constructors
     // throw.
     "E_INVALID_DATE",
