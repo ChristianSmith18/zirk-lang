@@ -93,8 +93,8 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 9. Testing tools
 
-- [ ] 9.1 Deliver `std.testing` assertions and expectations; verify with end-to-end tests of success and failure reports.
-- [ ] 9.2 Deliver `zirk test` with discovery, isolation, selection, seeds, jobs, timeouts, and human, JSON, and JUnit reports; verify with fixture projects that pass, fail, crash, and time out.
+- [x] 9.1 Deliver `std.testing` assertions and expectations; verify with end-to-end tests of success and failure reports.
+- [x] 9.2 Deliver `zirk test` with discovery, isolation, selection, seeds, jobs, timeouts, and human, JSON, and JUnit reports; verify with fixture projects that pass, fail, crash, and time out.
 - [ ] 9.3 Deliver suites, hooks, fixtures, cases, and snapshots; verify lifecycle order, compile-time diagnostics, and that snapshots change only with the explicit flag.
 - [ ] 9.4 Deliver `@bench` and `zirk bench`; verify the JSON report and that benchmark bodies are not optimized away.
 

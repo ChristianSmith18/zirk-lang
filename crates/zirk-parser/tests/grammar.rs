@@ -3569,6 +3569,17 @@ fn standard_io_sources_are_ordinary_package_and_module_declarations() {
         .filter(|function| function.shared)
         .map(|function| function.name.name.as_str())
         .collect();
-    assert_eq!(shared, ["print", "println", "flush"]);
+    assert_eq!(
+        shared,
+        [
+            "print",
+            "println",
+            "flush",
+            "print_async",
+            "println_async",
+            "write_async",
+            "flush_async"
+        ]
+    );
     assert_eq!(stdout.functions[1].name.name, "println");
 }
