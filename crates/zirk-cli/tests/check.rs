@@ -247,7 +247,7 @@ fn source_package_clients_import_generated_public_members_and_reject_stale_lock_
         "client must import the generated public member:\n{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "0\n");
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim_end(), "0");
 
     std::fs::write(&api_path, api_source.replace("\"Int32\"", "\"String\""))
         .expect("change package output without refreshing the lock");

@@ -250,6 +250,7 @@ fn run_route_batches(
         .args(["run", "."])
         .current_dir(project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::null())
         .stderr(Stdio::piped())
         .spawn()
