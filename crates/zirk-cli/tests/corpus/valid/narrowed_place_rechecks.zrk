@@ -1,0 +1,87 @@
+import { stdout } from std.io;
+
+class Box {
+    mut text: String?;
+    mut next: Box?;
+    construct(text: String?) { this.text = text; this.next = null; }
+    wipe(): Void { this.text = null; }
+}
+
+fn clear(box: Box): Void { box.text = null; }
+
+fn read(value: String): Void { stdout.println("read {value}"); }
+
+fn by_call(box: Box, alias: Box): Void {
+    if box.text != null {
+        clear(alias);
+        try { read(box.text); } catch InvalidCastError(_) { stdout.println("by call"); }
+    }
+}
+
+fn by_method(box: Box, alias: Box): Void {
+    if box.text != null {
+        alias.wipe();
+        try { read(box.text); } catch InvalidCastError(_) { stdout.println("by method"); }
+    }
+}
+
+fn by_write(box: Box, alias: Box): Void {
+    if box.text != null {
+        alias.text = null;
+        stdout.println(box.text == null);
+        try {
+            mut value: String = box.text;
+            read(value);
+        } catch InvalidCastError(_) {
+            stdout.println("by write");
+        }
+    }
+}
+
+fn by_replacing_the_owner(box: Box): Void {
+    mut other: Box = box;
+    if box.next != null {
+        other.next = null;
+        try { read(box.next.text ?? "-"); } catch InvalidCastError(_) { stdout.println("by owner"); }
+    }
+}
+
+fn by_the_next_iteration(): Void {
+    mut value: String? = "first";
+    if value != null {
+        mut i = 0;
+        try {
+            while i < 2 {
+                read(value);
+                value = null;
+                i += 1;
+            }
+        } catch InvalidCastError(_) {
+            stdout.println("by loop");
+        }
+    }
+}
+
+fn pair(first: String, second: String): Void { stdout.println("{first} {second}"); }
+
+fn still_present(box: Box): Void {
+    inmut fixed: String? = "fixed";
+    if box.text != null && fixed != null {
+        stdout.println(fixed.length);
+        mut held: String = box.text;
+        pair(held, "read-only");
+    }
+}
+
+fn main(): Void {
+    mut box: Box = Box("one");
+    by_call(box, box);
+    box.text = "two";
+    by_method(box, box);
+    box.text = "three";
+    by_write(box, box);
+    box.next = Box("tail");
+    by_replacing_the_owner(box);
+    by_the_next_iteration();
+    still_present(Box("kept"));
+}
