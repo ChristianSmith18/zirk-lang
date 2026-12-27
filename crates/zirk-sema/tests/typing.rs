@@ -12940,10 +12940,10 @@ fn equality_reached_through_an_expanding_generic_is_rejected() {
 
 #[test]
 fn equality_looks_at_every_member_of_a_wide_enum() {
-    let records: String = (0..300)
+    let records: String = (0..1000)
         .map(|index| format!("type Part{index} = {{ part{index}: Int32 }};\n"))
         .collect();
-    let variants: Vec<String> = (0..300)
+    let variants: Vec<String> = (0..1000)
         .map(|index| format!("V{index}(value: Part{index})"))
         .collect();
     let program = |last: &str| {
@@ -12957,4 +12957,21 @@ fn equality_looks_at_every_member_of_a_wide_enum() {
     accepted(&program(""));
     let errors = rejected(&program(", Run(queue: PriorityQueue<Int32>)"));
     assert!(errors.contains("does not define equality"), "{errors}");
+}
+
+/// A finite set of types far larger than the program that names it.
+#[test]
+fn equality_of_an_enum_that_permutes_its_arguments_is_rejected() {
+    let errors = rejected(
+        "enum Turn<A, B, C, D, E, F, G, H> {\n\
+             End(value: A),\n\
+             Swap(next: Turn<B, A, C, D, E, F, G, H>),\n\
+             Rotate(next: Turn<B, C, D, E, F, G, H, A>),\n\
+         }\n\
+         fn same(a: Turn<Int8, Int16, Int32, Int64, UInt8, UInt16, UInt32, UInt64>): Boolean {\n\
+             return a == a;\n\
+         }\n\
+         fn main(): Void { }",
+    );
+    assert!(errors.contains("cannot tell whether"), "{errors}");
 }

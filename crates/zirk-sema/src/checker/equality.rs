@@ -17,6 +17,9 @@ use super::*;
 /// with many members side by side stays within both.
 const TYPE_DEPTH_LIMIT: usize = 64;
 const TYPE_SIZE_LIMIT: usize = 4096;
+/// How many types one comparison may look into. Arguments permuted or rotated
+/// stay shallow and still name more types than any program writes.
+const TYPE_VISIT_LIMIT: usize = 16_384;
 /// How many comparisons over type parameters one program may add up to, which
 /// only a generic expanding its type arguments in several ways can exceed.
 const OBLIGATION_LIMIT: usize = 10_000;
@@ -52,7 +55,7 @@ impl Checker<'_> {
             self.equality_obligations.push((span, ty));
             return;
         }
-        if let Some(lack) = self.lacks_equality(ty, &mut Vec::new(), Compared::Operand) {
+        if let Some(lack) = self.lacks_equality(ty, Compared::Operand) {
             let culprit = match lack {
                 Lack::Equality(culprit) => culprit,
                 Lack::Expansion => return self.equality_too_large(span),
@@ -123,7 +126,7 @@ impl Checker<'_> {
                 let culprit = if rejected || solved.admits_null() {
                     Some(solved)
                 } else {
-                    match self.lacks_equality(solved, &mut Vec::new(), Compared::Operand) {
+                    match self.lacks_equality(solved, Compared::Operand) {
                         Some(Lack::Equality(culprit)) => Some(culprit),
                         Some(Lack::Expansion) => {
                             self.equality_too_large(*span);
@@ -227,103 +230,114 @@ impl Checker<'_> {
     }
 
     /// Why `ty` cannot be compared, if it cannot.
-    pub(super) fn lacks_equality(
-        &mut self,
-        ty: Type,
-        seen: &mut Vec<(Type, bool)>,
-        place: Compared,
-    ) -> Option<Lack> {
-        let ty = ty.without_null();
-        let visit = (ty, place == Compared::Element);
-        if seen.contains(&visit) {
-            return None;
+    pub(super) fn lacks_equality(&mut self, root: Type, place: Compared) -> Option<Lack> {
+        // A list of what is left to look into, not recursion: the program
+        // decides how long the chain of types is.
+        let mut pending = vec![(root, place)];
+        let mut seen = HashSet::new();
+        while let Some((ty, place)) = pending.pop() {
+            let ty = ty.without_null();
+            if !seen.insert((ty, place == Compared::Element)) {
+                continue;
+            }
+            if seen.len() > TYPE_VISIT_LIMIT || self.expands_too_far(ty) {
+                return Some(Lack::Expansion);
+            }
+            let (members, place): (Vec<Type>, Compared) = match ty.base {
+                Base::Class(id) if self.is_secret(id) => return Some(Lack::Equality(ty)),
+                // As an operand these have their own rules.
+                Base::Class(id) => {
+                    let class = &self.classes[id as usize];
+                    let lacks = place == Compared::Element
+                        && class.kind == ClassKind::Class
+                        && class.method("_equals").is_none();
+                    if lacks {
+                        return Some(Lack::Equality(ty));
+                    }
+                    continue;
+                }
+                Base::Instance(id) => {
+                    let class = self.generic_instances[id as usize].class;
+                    let lacks = place == Compared::Element
+                        && self.classes[class as usize].method("_equals").is_none();
+                    if lacks {
+                        return Some(Lack::Equality(ty));
+                    }
+                    continue;
+                }
+                Base::Contract(_) | Base::ContractInstance(_) | Base::Dynamic => {
+                    if place == Compared::Element {
+                        return Some(Lack::Equality(ty));
+                    }
+                    continue;
+                }
+                Base::Object if place != Compared::Member => return Some(Lack::Equality(ty)),
+                Base::Object => continue,
+                Base::Function(_)
+                | Base::Job(_)
+                | Base::Channel(_)
+                | Base::Atomic(_)
+                | Base::Mutex(_)
+                | Base::PriorityQueue(_) => return Some(Lack::Equality(ty)),
+                Base::Union(id) => {
+                    let literal = self.unions[id as usize]
+                        .iter()
+                        .all(|member| matches!(member, Base::Singleton(_)));
+                    if !literal {
+                        return Some(Lack::Equality(ty));
+                    }
+                    continue;
+                }
+                Base::Array(id) => (vec![self.array_types[id as usize]], Compared::Element),
+                Base::List(id) | Base::Deque(id) | Base::Queue(id) | Base::Stack(id) => {
+                    (vec![self.list_types[id as usize]], Compared::Element)
+                }
+                Base::Set(id) => (vec![self.set_types[id as usize]], Compared::Element),
+                Base::Map(id) => (vec![self.map_types[id as usize].value], Compared::Element),
+                Base::Tuple(id) => (
+                    self.tuple_types[id as usize].elements.clone(),
+                    Compared::Member,
+                ),
+                Base::Shape(id) => (
+                    self.structural_types[id as usize]
+                        .properties
+                        .iter()
+                        .map(|property| property.ty)
+                        .collect(),
+                    Compared::Member,
+                ),
+                Base::Enum(id) => (
+                    self.enums[id as usize]
+                        .variants
+                        .iter()
+                        .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                        .collect(),
+                    Compared::Member,
+                ),
+                Base::EnumInstance(id) => {
+                    let instance = self.enum_instances[id as usize].clone();
+                    let item = &self.enums[instance.enum_id as usize];
+                    let substitution: HashMap<u32, Type> = item
+                        .type_params
+                        .iter()
+                        .copied()
+                        .zip(instance.args)
+                        .collect();
+                    let fields: Vec<Type> = item
+                        .variants
+                        .iter()
+                        .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                        .collect();
+                    let fields = fields
+                        .into_iter()
+                        .map(|field| self.substitute(field, &substitution))
+                        .collect();
+                    (fields, Compared::Member)
+                }
+                _ => continue,
+            };
+            pending.extend(members.into_iter().rev().map(|member| (member, place)));
         }
-        seen.push(visit);
-        if self.expands_too_far(ty) {
-            return Some(Lack::Expansion);
-        }
-        let (members, place): (Vec<Type>, Compared) = match ty.base {
-            Base::Class(id) if self.is_secret(id) => return Some(Lack::Equality(ty)),
-            // As an operand these have their own rules.
-            Base::Class(id) => {
-                let class = &self.classes[id as usize];
-                let lacks = place == Compared::Element
-                    && class.kind == ClassKind::Class
-                    && class.method("_equals").is_none();
-                return lacks.then_some(Lack::Equality(ty));
-            }
-            Base::Instance(id) => {
-                let class = self.generic_instances[id as usize].class;
-                let lacks = place == Compared::Element
-                    && self.classes[class as usize].method("_equals").is_none();
-                return lacks.then_some(Lack::Equality(ty));
-            }
-            Base::Contract(_) | Base::ContractInstance(_) | Base::Dynamic => {
-                return (place == Compared::Element).then_some(Lack::Equality(ty));
-            }
-            Base::Object => return (place != Compared::Member).then_some(Lack::Equality(ty)),
-            Base::Function(_)
-            | Base::Job(_)
-            | Base::Channel(_)
-            | Base::Atomic(_)
-            | Base::Mutex(_)
-            | Base::PriorityQueue(_) => return Some(Lack::Equality(ty)),
-            Base::Union(id) => {
-                let literal = self.unions[id as usize]
-                    .iter()
-                    .all(|member| matches!(member, Base::Singleton(_)));
-                return (!literal).then_some(Lack::Equality(ty));
-            }
-            Base::Array(id) => (vec![self.array_types[id as usize]], Compared::Element),
-            Base::List(id) | Base::Deque(id) | Base::Queue(id) | Base::Stack(id) => {
-                (vec![self.list_types[id as usize]], Compared::Element)
-            }
-            Base::Set(id) => (vec![self.set_types[id as usize]], Compared::Element),
-            Base::Map(id) => (vec![self.map_types[id as usize].value], Compared::Element),
-            Base::Tuple(id) => (
-                self.tuple_types[id as usize].elements.clone(),
-                Compared::Member,
-            ),
-            Base::Shape(id) => (
-                self.structural_types[id as usize]
-                    .properties
-                    .iter()
-                    .map(|property| property.ty)
-                    .collect(),
-                Compared::Member,
-            ),
-            Base::Enum(id) => (
-                self.enums[id as usize]
-                    .variants
-                    .iter()
-                    .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
-                    .collect(),
-                Compared::Member,
-            ),
-            Base::EnumInstance(id) => {
-                let instance = self.enum_instances[id as usize].clone();
-                let item = &self.enums[instance.enum_id as usize];
-                let substitution: HashMap<u32, Type> = item
-                    .type_params
-                    .iter()
-                    .copied()
-                    .zip(instance.args)
-                    .collect();
-                let fields: Vec<Type> = item
-                    .variants
-                    .iter()
-                    .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
-                    .collect();
-                let fields = fields
-                    .into_iter()
-                    .map(|field| self.substitute(field, &substitution))
-                    .collect();
-                (fields, Compared::Member)
-            }
-            _ => return None,
-        };
-        members
-            .into_iter()
-            .find_map(|member| self.lacks_equality(member, seen, place))
+        None
     }
 }
