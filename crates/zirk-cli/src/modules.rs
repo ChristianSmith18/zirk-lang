@@ -26,7 +26,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
-use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for};
+use zirk_sema::isolation::{
+    IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
+};
 
 /// The parsed files of one crate.
 pub struct Crate {
@@ -678,6 +680,7 @@ impl Loader<'_> {
                 &renames,
             );
         }
+        settle_private_imports(&mut program.imports);
         let derives_json_codec = program.classes.iter().any(|class| {
             class.implements.iter().any(|implemented| {
                 implemented.name == "JSONCodec"

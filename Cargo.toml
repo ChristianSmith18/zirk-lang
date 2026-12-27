@@ -66,6 +66,10 @@ base64 = "0.22.1"
 zeroize = { version = "1.9", default-features = false, features = ["alloc"] }
 hmac = "0.12"
 ring = "0.17.14"
+# DNS messages, DNSSEC validation and the host's resolver configuration.
+resolv-conf = "0.7.6"
+ipconfig = { version = "0.3.5", default-features = false }
+hickory-net = { version = "0.26.4", default-features = false, features = ["tokio", "dnssec-ring"] }
 getrandom = "0.2.17"
 wasm-bindgen = "0.2.128"
 wasm-bindgen-futures = "0.4.55"

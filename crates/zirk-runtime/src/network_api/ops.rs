@@ -110,6 +110,35 @@ fn tcp_connect(text: &str, scoped: bool) -> Result<String, TcpApiError> {
     register(streams(), |owner| OwnedTcpStream { owner, stream })
 }
 
+/// Connects to a host name resolved by the given resolver. `text` holds the
+/// resolver's settings, the socket settings and the endpoint, a line each.
+fn connect_resolved(tls: bool, text: &str, root: Vec<u8>) -> Result<String, TcpApiError> {
+    let invalid = transport(NetworkTransportError::InvalidAddress);
+    let denied = transport(NetworkTransportError::PermissionDenied);
+    let (resolver, rest) = parts(text);
+    let (settings, endpoint) = parts(rest);
+    let settings = options(settings)?;
+    let resolver = crate::dns::Resolver::parse(resolver, root).map_err(|_| invalid)?;
+    if tls {
+        let grant = network_connect_grant(endpoint).ok_or(denied)?;
+        let grant = crate::dns::for_connections(resolver, grant).map_err(|_| denied)?;
+        let stream = TlsClientStream::connect_with_socket_options(endpoint, grant, &settings)?;
+        return register(tls_streams(), |owner| OwnedTlsStream {
+            owner,
+            stream: TlsStreamKind::Client(stream),
+        });
+    }
+    let origin = NetworkOrigin::parse(endpoint)
+        .ok()
+        .filter(|origin| origin.scheme() == "tcp" && origin.interface().is_none())
+        .ok_or(invalid)?;
+    let grant = crate::permissions::network_grant_for("network.connect", origin.as_str())
+        .map_err(|_| denied)?;
+    let grant = crate::dns::for_connections(resolver, grant).map_err(|_| denied)?;
+    let stream = TcpStream::connect_origin(origin, grant, DEFAULT_NETWORK_TIMEOUT, &settings)?;
+    register(streams(), |owner| OwnedTcpStream { owner, stream })
+}
+
 fn tcp_listen(text: &str) -> Result<String, TcpApiError> {
     let (settings, endpoint) = parts(text);
     let settings = options(settings)?;
@@ -299,8 +328,105 @@ fn cause_lines() -> String {
         .join("\n")
 }
 
-fn operation(op: i32, handle: u64, text: &str) -> Result<String, i32> {
+/// Roots, chain and key of one `TLSConfiguration`, framed.
+const MAX_CONFIGURATION_BYTES: usize = 2 * 1024 * 1024;
+
+/// `TLSConfiguration`: 96 validates it, 97 connects, 98 listens and 99
+/// upgrades the TCP stream `handle`. The first line of `text` is the value's
+/// settings, followed for 97 by socket settings and an endpoint, and for 98
+/// and 99 by an address or endpoint.
+fn configured(op: i32, handle: u64, text: &str, data: &[u8]) -> Result<String, TcpApiError> {
+    let denied = transport(NetworkTransportError::PermissionDenied);
+    let (value, rest) = parts(text);
+    let value = crate::tls_configuration::Settings::parse(value, data).map_err(transport)?;
+    let opened = |stream| {
+        register(tls_streams(), |owner| OwnedTlsStream {
+            owner,
+            stream: TlsStreamKind::Client(stream),
+        })
+    };
     match op {
+        96 => {
+            value.client()?;
+            if !value.chain.is_empty() && value.roots.is_empty() {
+                // Also valid as a listener's identity.
+                value.server()?;
+            }
+            Ok(String::new())
+        }
+        97 => {
+            let (settings, endpoint) = parts(rest);
+            let settings = options(settings)?;
+            let config = value.client()?;
+            let grant = network_connect_grant(endpoint).ok_or(denied)?;
+            let stream = TlsClientStream::connect_configured(
+                endpoint,
+                grant,
+                config,
+                value.server_name.clone(),
+                &settings,
+            )?;
+            opened(stream)
+        }
+        98 => {
+            let invalid = transport(NetworkTransportError::InvalidAddress);
+            let origin = NetworkOrigin::parse(rest)
+                .ok()
+                .filter(|origin| origin.scheme() == "tcp" && origin.interface().is_none())
+                .ok_or(invalid)?;
+            let host = origin.host().trim_start_matches('[').trim_end_matches(']');
+            let ip: IpAddr = host.parse().map_err(|_| invalid)?;
+            let address = std::net::SocketAddr::new(ip, origin.port());
+            let grant =
+                crate::permissions::network_grant_for("network.listen", &address.to_string())
+                    .map_err(|_| denied)?;
+            let listener = TlsListener::bind(address, &grant, value.server()?)?;
+            register(tls_listeners(), |owner| OwnedTlsListener {
+                owner,
+                listener: Some(listener),
+            })
+        }
+        // 99: used by the upgrade of `handle` that follows.
+        _ => {
+            // Owned by the calling task, or the upgrade cannot happen.
+            with_stream(handle, |_| Ok(()))?;
+            crate::tls_configuration::prepare_upgrade(
+                handle,
+                (value.client()?, value.server_name.clone()),
+            );
+            Ok(String::new())
+        }
+    }
+}
+
+/// The most bytes an operation's `data` argument carries: a resolver's root.
+const MAX_DATA_BYTES: usize = 64 * 1024;
+
+fn operation(op: i32, handle: u64, text: &str, data: *mut c_void) -> Result<String, i32> {
+    match op {
+        54 => with_tls_stream(handle, |stream| {
+            Ok(matches!(stream, TlsStreamKind::Client(client) if client.resumed()).to_string())
+        })
+        .map_err(tls_error_code),
+        100 => {
+            static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+            Ok(NEXT.fetch_add(1, Ordering::Relaxed).to_string())
+        }
+        96..=99 => {
+            let data = super::copy_zirk_bytes_limited(data, MAX_CONFIGURATION_BYTES)
+                .map(zeroize::Zeroizing::new)
+                .map_err(tls_error_code)?;
+            configured(op, handle, text, &data).map_err(tls_error_code)
+        }
+        94 | 95 => {
+            let root = super::copy_zirk_bytes_limited(data, MAX_DATA_BYTES).map_err(error_code)?;
+            let code = if op == 94 { error_code } else { tls_error_code };
+            connect_resolved(op == 95, text, root).map_err(code)
+        }
+        90..=93 => {
+            let data = super::copy_zirk_bytes_limited(data, MAX_DATA_BYTES).map_err(error_code)?;
+            crate::dns::operation(op, text, data)
+        }
         10..=29 => address_operation(op, text),
         30 => SocketOptions::parse(text)
             .map(|_| text.to_owned())
@@ -316,7 +442,7 @@ fn operation(op: i32, handle: u64, text: &str) -> Result<String, i32> {
 
 /// Whether an operation performs I/O, and so replaces the platform cause.
 fn performs_io(op: i32) -> bool {
-    matches!(op, 40..=42 | 44 | 50 | 51 | 60..=62 | 64 | 65 | 70 | 71)
+    matches!(op, 40..=42 | 44 | 50 | 51 | 60..=62 | 64 | 65 | 70 | 71 | 91 | 94 | 95 | 97)
 }
 
 /// Runs one `std.net` operation whose success value is a `String`.
@@ -329,9 +455,10 @@ pub unsafe extern "C" fn zirk_network_operation(
     op: i32,
     handle: u64,
     text: *const c_void,
-    _data: *mut c_void,
+    data: *mut c_void,
     out: *mut HttpUrlOut,
 ) {
+    crate::network_cause::begin();
     if out.is_null() {
         return;
     }
@@ -340,7 +467,7 @@ pub unsafe extern "C" fn zirk_network_operation(
         .map(|text| unsafe { text.as_str() }.to_owned())
         .filter(|text| text.len() <= MAX_TEXT_BYTES);
     let outcome = match text {
-        Some(text) => operation(op, handle, &text),
+        Some(text) => operation(op, handle, &text, data),
         None => Err(INVALID_ADDRESS),
     };
     if performs_io(op) {

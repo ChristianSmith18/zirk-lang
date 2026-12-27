@@ -1,7 +1,10 @@
+// `Stringifiable` exists only when std.io is loaded, which `#override` needs.
+import { Stringifiable } from std.io;
 import { HostPortAddress, Port, ScopedIPv6Address, SocketAddress } from std.net::address;
 import { NetworkCause } from std.net::cause;
+import { DNSResolver } from std.net::dns;
 import { TCPListenerOptions, TCPOptions } from std.net::options;
-import { TLSError, TLSStream } from std.net::tls;
+import { TLSConfiguration, TLSError, TLSStream } from std.net::tls;
 
 share enum TCPError {
     InvalidAddress,
@@ -27,17 +30,25 @@ share enum TCPReadResult<T> {
 
 // The endpoint is a canonical `tcp://host:port` origin. Its exact scope must
 // be present in the application's approved `network.connect.origins` grant.
-share class TCPResourceError implements Error {
+share class TCPResourceError implements Error, Stringifiable {
     private inmut reason: TCPError;
+    // The platform cause as it was when this error was made.
+    private inmut platform: NetworkCause?;
 
-    construct(reason: TCPError) { this.reason = reason; }
+    construct(reason: TCPError) {
+        this.reason = reason;
+        this.platform = NetworkCause.last();
+    }
+
+    // The captured cause is read through `cause`, not printed.
+    #override to_string(): String { return "TCPResourceError(reason: " + this.reason.to_string() + ")"; }
 
     message(): String { return this.reason.to_string(); }
 
     code(): String { return "TCP_RESOURCE"; }
 
     cause(): Error? {
-        match NetworkCause.last() {
+        match this.platform {
             null => { return null; }
             found => { return found; }
         };
@@ -67,6 +78,31 @@ share class TCPStream implements Resource<TCPResourceError> {
     }
 
     // Like `connect`, with timeouts and socket settings.
+    // Resolves the host name through `resolver` and no other way. Its server
+    // needs consent besides the endpoint's own. `connect` of `options` sets
+    // the time limit.
+    static connect_with_resolver(
+        endpoint: String,
+        resolver: DNSResolver,
+        options: TCPOptions? = null,
+    ): Result<TCPStream, TCPError> {
+        inmut settings = resolver.settings();
+        mut encoded: String = "";
+        match options {
+            null => {}
+            found => { encoded = found.encoded(); }
+        };
+        inmut text = settings + "\n" + encoded + "\n" + endpoint;
+        inmut root = resolver.trust_root();
+        return match TCPStream.operation_native(94, 0 as UInt64, text, root) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TCPStream.stream_ok(TCPStream(handle));
+                Error(_) => TCPStream.stream_error(TCPError.Io);
+            };
+            Error(error) => TCPStream.stream_error(error);
+        };
+    }
+
     static connect_with_options(
         endpoint: String,
         options: TCPOptions,
@@ -108,6 +144,39 @@ share class TCPStream implements Resource<TCPResourceError> {
             allow_tls12,
             protocols,
         );
+    }
+
+    // The same upgrade under a `TLSConfiguration`.
+    upgrade_tls_with_configuration(
+        endpoint: String,
+        configuration: TLSConfiguration,
+    ): Result<TLSStream, TLSError> {
+        inmut settings = configuration.settings();
+        inmut data = configuration.data();
+        inmut handle = this.handle;
+        return match TCPStream.configuration_native(99, handle, settings, data) {
+            Ok(_) => this.upgrade_prepared(endpoint);
+            Error(error) => TCPStream.upgrade_refused(error);
+        };
+    }
+
+    private upgrade_prepared(endpoint: String): Result<TLSStream, TLSError> {
+        mut roots: Array<Array<Byte>> = Array(0);
+        mut protocols: Array<String> = Array(0);
+        return this.upgrade_tls(endpoint, roots, false, protocols);
+    }
+
+    private static upgrade_refused(error: TLSError): Result<TLSStream, TLSError> {
+        return Error(error);
+    }
+
+    private static configuration_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
     }
 
     read(max_bytes: UInt64): TCPReadResult<Array<Byte>> {

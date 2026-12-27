@@ -441,6 +441,7 @@ fn request_udp_send_grant(
 /// `value` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_ip_address_parse(value: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(value) = (unsafe { crate::string::borrow(value) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -469,6 +470,7 @@ pub unsafe extern "C" fn zirk_network_tcp_origin_normalize(
     port: u16,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(host) = (unsafe { crate::string::borrow(host) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -697,6 +699,7 @@ fn remove_owned_tls_stream(
 /// `endpoint` is a live Zirk String and `out` is writable NetworkOut storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_connect(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -814,6 +817,7 @@ pub unsafe extern "C" fn zirk_network_tls_connect_with_roots(
     allow_tls12: bool,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -877,6 +881,7 @@ pub unsafe extern "C" fn zirk_network_tls_connect_with_alpn(
     protocols: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -950,6 +955,7 @@ pub unsafe extern "C" fn zirk_network_tls_connect_with_client_identity(
     protocols: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -1055,6 +1061,7 @@ pub unsafe extern "C" fn zirk_network_tls_upgrade_tcp(
     protocols: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -1084,14 +1091,24 @@ pub unsafe extern "C" fn zirk_network_tls_upgrade_tcp(
             return;
         }
     };
-    let prepared = match TlsClientStream::prepare_tcp_upgrade(
-        unsafe { endpoint.as_str() },
-        peer,
-        &grant,
-        roots_der,
-        allow_tls12,
-        protocols,
-    ) {
+    let prepared = match crate::tls_configuration::take_upgrade(tcp_handle) {
+        Some((config, server_name)) => TlsClientStream::prepare_configured_upgrade(
+            unsafe { endpoint.as_str() },
+            peer,
+            &grant,
+            config,
+            server_name,
+        ),
+        None => TlsClientStream::prepare_tcp_upgrade(
+            unsafe { endpoint.as_str() },
+            peer,
+            &grant,
+            roots_der,
+            allow_tls12,
+            protocols,
+        ),
+    };
+    let prepared = match prepared {
         Ok(prepared) => prepared,
         Err(error) => {
             unsafe { set_out(out, empty_out(1, tls_error_code(error.into()))) };
@@ -1192,6 +1209,7 @@ pub unsafe extern "C" fn zirk_network_tls_listen(
     allow_tls12: bool,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     unsafe {
         tls_listener_bind(
             endpoint,
@@ -1219,6 +1237,7 @@ pub unsafe extern "C" fn zirk_network_tls_listen_http(
     allow_tls12: bool,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     unsafe {
         tls_listener_bind(
             endpoint,
@@ -1246,6 +1265,7 @@ pub unsafe extern "C" fn zirk_network_tls_listen_with_client_auth(
     allow_tls12: bool,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     unsafe {
         tls_listener_bind(
             endpoint,
@@ -1383,6 +1403,7 @@ unsafe fn tls_listener_bind(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_accept(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let listener = {
         let mut registry = tls_listeners()
@@ -1455,6 +1476,7 @@ pub unsafe extern "C" fn zirk_network_tls_accept_until_shutdown(
     control_handle: u64,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let shutdown = crate::http_api::http_server_control_shutdown_receiver(control_handle);
     let listener = {
@@ -1528,6 +1550,7 @@ pub unsafe extern "C" fn zirk_network_tls_accept_until_shutdown(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_close_listener(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let result = {
         let mut registry = tls_listeners()
@@ -1551,6 +1574,7 @@ pub unsafe extern "C" fn zirk_network_tls_close_listener(handle: u64, out: *mut 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_tls_listener_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     !tls_listeners()
         .lock()
@@ -1565,6 +1589,7 @@ pub extern "C" fn zirk_network_tls_listener_is_closed(handle: u64) -> bool {
 /// `out` must point to writable NetworkOut storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_read(handle: u64, max_bytes: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let max_bytes = usize::try_from(max_bytes).unwrap_or(usize::MAX);
     let result = with_tls_stream(handle, |stream| stream.read(max_bytes));
     let outcome = match result {
@@ -1590,6 +1615,7 @@ pub unsafe extern "C" fn zirk_network_tls_write_all(
     bytes: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result = copy_zirk_bytes(bytes)
         .and_then(|bytes| with_tls_stream(handle, |stream| stream.write_all(&bytes)));
     let outcome = match result {
@@ -1605,6 +1631,7 @@ pub unsafe extern "C" fn zirk_network_tls_write_all(
 /// `out` must point to writable NetworkOut storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_shutdown(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_tls_stream(handle, TlsStreamKind::shutdown);
     let outcome = match result {
         Ok(()) => empty_out(0, 0),
@@ -1619,6 +1646,7 @@ pub unsafe extern "C" fn zirk_network_tls_shutdown(handle: u64, out: *mut Networ
 /// `out` must point to writable NetworkOut storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_close(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let result = {
         remove_owned_tls_stream(tls_streams(), handle, owner).and_then(|removed| {
@@ -1638,6 +1666,7 @@ pub unsafe extern "C" fn zirk_network_tls_close(handle: u64, out: *mut NetworkOu
 
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_tls_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     !tls_streams()
         .lock()
@@ -1657,6 +1686,7 @@ pub extern "C" fn zirk_network_tls_is_closed(handle: u64) -> bool {
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_peer_address(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_tls_stream(handle, |stream| Ok(stream.peer_address().to_string()));
     let outcome = match result {
         Ok(address) => NetworkOut {
@@ -1676,6 +1706,7 @@ pub unsafe extern "C" fn zirk_network_tls_peer_address(handle: u64, out: *mut Ne
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tls_negotiated_alpn(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_tls_stream(handle, |stream| Ok(stream.negotiated_alpn()));
     let outcome = match result {
         Ok(Some(protocol)) => NetworkOut {
@@ -1705,6 +1736,7 @@ pub unsafe extern "C" fn zirk_network_tls_peer_certificate_sha256(
     handle: u64,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result = with_tls_stream(handle, |stream| Ok(stream.peer_certificate_sha256()));
     let outcome = match result {
         Ok(Some(fingerprint)) => NetworkOut {
@@ -1730,6 +1762,7 @@ pub unsafe extern "C" fn zirk_network_tls_peer_certificate_sha256(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_peer_address(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_stream(handle, |stream| Ok(stream.peer_address().to_string()));
     let outcome = match result {
         Ok(address) => NetworkOut {
@@ -1765,6 +1798,7 @@ fn empty_out(kind: i32, error: i32) -> NetworkOut {
 /// `endpoint` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_udp_connect(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -1819,6 +1853,7 @@ pub unsafe extern "C" fn zirk_network_udp_connect(endpoint: *const c_void, out: 
 /// `endpoint` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_udp_bind(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -1878,6 +1913,7 @@ pub unsafe extern "C" fn zirk_network_udp_send(
     bytes: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result =
         copy_zirk_bytes_limited(bytes, crate::network_transport::MAX_UDP_IPV6_DATAGRAM_BYTES)
             .and_then(|bytes| {
@@ -1913,6 +1949,7 @@ pub unsafe extern "C" fn zirk_network_udp_send_to(
     endpoint: *const c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -1963,6 +2000,7 @@ pub unsafe extern "C" fn zirk_network_udp_send_broadcast(
     endpoint: *const c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2013,6 +2051,7 @@ pub unsafe extern "C" fn zirk_network_udp_send_multicast(
     endpoint: *const c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2062,6 +2101,7 @@ pub unsafe extern "C" fn zirk_network_udp_join_multicast(
     group: *const c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(group) = (unsafe { crate::string::borrow(group) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2106,6 +2146,7 @@ pub unsafe extern "C" fn zirk_network_udp_leave_multicast(
     group: *const c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(group) = (unsafe { crate::string::borrow(group) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2131,6 +2172,7 @@ pub unsafe extern "C" fn zirk_network_udp_leave_multicast(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_udp_local_address(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_udp_socket(handle, |socket| socket.local_address());
     let outcome = match result {
         Ok(address) => NetworkOut {
@@ -2154,6 +2196,7 @@ pub unsafe extern "C" fn zirk_network_udp_receive(
     max_bytes: u64,
     out: *mut NetworkDatagramOut,
 ) {
+    crate::network_cause::begin();
     let result = usize::try_from(max_bytes)
         .map_err(|_| TcpApiError::Transport(NetworkTransportError::BufferLimitExceeded))
         .and_then(|max_bytes| {
@@ -2182,6 +2225,7 @@ pub unsafe extern "C" fn zirk_network_udp_receive(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_udp_close(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let result = {
         let mut registry = udp_sockets()
@@ -2206,6 +2250,7 @@ pub unsafe extern "C" fn zirk_network_udp_close(handle: u64, out: *mut NetworkOu
 /// Reports whether the current task owns a live UDP socket handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_udp_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     udp_sockets()
         .lock()
@@ -2220,6 +2265,7 @@ pub extern "C" fn zirk_network_udp_is_closed(handle: u64) -> bool {
 /// `endpoint` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_local_connect(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2273,6 +2319,7 @@ pub unsafe extern "C" fn zirk_network_local_bind(
     remove_stale: bool,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2323,6 +2370,7 @@ pub unsafe extern "C" fn zirk_network_local_bind(
 /// `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_local_accept(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_local_listener_mut(handle, |listener| {
         listener.accept(crate::network_transport::DEFAULT_NETWORK_TIMEOUT)
     });
@@ -2364,6 +2412,7 @@ pub unsafe extern "C" fn zirk_network_local_read(
     max_bytes: u64,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result = usize::try_from(max_bytes)
         .map_err(|_| TcpApiError::Transport(NetworkTransportError::BufferLimitExceeded))
         .and_then(|max_bytes| with_local_stream_mut(handle, |stream| stream.read(max_bytes)));
@@ -2390,6 +2439,7 @@ pub unsafe extern "C" fn zirk_network_local_write(
     bytes: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result = copy_zirk_bytes_limited(bytes, crate::network_transport::MAX_TCP_WRITE_BYTES)
         .and_then(|bytes| with_local_stream_mut(handle, |stream| stream.write(&bytes)));
     let outcome = match result {
@@ -2414,6 +2464,7 @@ pub unsafe extern "C" fn zirk_network_local_write_all(
     bytes: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result = copy_zirk_bytes_limited(bytes, crate::network_transport::MAX_TCP_WRITE_BYTES)
         .and_then(|bytes| with_local_stream_mut(handle, |stream| stream.write_all(&bytes)));
     let outcome = match result {
@@ -2429,6 +2480,7 @@ pub unsafe extern "C" fn zirk_network_local_write_all(
 /// `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_local_shutdown(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let outcome = match with_local_stream_mut(handle, LocalStream::shutdown) {
         Ok(()) => empty_out(0, 0),
         Err(error) => empty_out(1, local_error_code(error)),
@@ -2442,6 +2494,7 @@ pub unsafe extern "C" fn zirk_network_local_shutdown(handle: u64, out: *mut Netw
 /// `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_local_close_stream(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = remove_owned_local_handle(local_streams(), handle);
     let outcome = match result {
         Ok(()) => empty_out(0, 0),
@@ -2456,6 +2509,7 @@ pub unsafe extern "C" fn zirk_network_local_close_stream(handle: u64, out: *mut 
 /// `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_local_close_listener(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = remove_owned_local_handle(local_listeners(), handle);
     let outcome = match result {
         Ok(()) => empty_out(0, 0),
@@ -2504,6 +2558,7 @@ impl LocalHandleOwner for OwnedLocalListener {
 /// Reports whether the current task owns a live local stream.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_local_stream_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     local_streams()
         .lock()
@@ -2515,6 +2570,7 @@ pub extern "C" fn zirk_network_local_stream_is_closed(handle: u64) -> bool {
 /// Reports whether the current task owns a live local listener.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_local_listener_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     local_listeners()
         .lock()
@@ -2530,6 +2586,7 @@ pub extern "C" fn zirk_network_local_listener_is_closed(handle: u64) -> bool {
 /// `endpoint` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_dns_resolve(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2591,6 +2648,7 @@ pub unsafe extern "C" fn zirk_network_dns_resolve(endpoint: *const c_void, out: 
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_interfaces_snapshot(out: *mut NetworkOut) {
+    crate::network_cause::begin();
     if !crate::permissions::request_resource("network.inspect_interfaces", "network interfaces") {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2686,6 +2744,7 @@ pub unsafe extern "C" fn zirk_network_interfaces_snapshot(out: *mut NetworkOut) 
 /// `endpoint` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_connect(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2743,6 +2802,7 @@ pub unsafe extern "C" fn zirk_network_tcp_connect(endpoint: *const c_void, out: 
 /// `endpoint` is a live Zirk String and `out` is writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_listen(endpoint: *const c_void, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
@@ -2802,6 +2862,7 @@ pub unsafe extern "C" fn zirk_network_tcp_listen(endpoint: *const c_void, out: *
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_accept(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let listener = {
         let mut registry = listeners()
@@ -2871,6 +2932,7 @@ pub unsafe extern "C" fn zirk_network_tcp_accept_until_shutdown(
     control_handle: u64,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let shutdown = crate::http_api::http_server_control_shutdown_receiver(control_handle);
     let listener = {
@@ -2941,6 +3003,7 @@ pub unsafe extern "C" fn zirk_network_tcp_accept_until_shutdown(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_close_listener(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let result = {
         let mut registry = listeners()
@@ -2965,6 +3028,7 @@ pub unsafe extern "C" fn zirk_network_tcp_close_listener(handle: u64, out: *mut 
 /// Reports whether this task owns an open listener with `handle`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_tcp_listener_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     !listeners()
         .lock()
@@ -2979,6 +3043,7 @@ pub extern "C" fn zirk_network_tcp_listener_is_closed(handle: u64) -> bool {
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_read(handle: u64, max_bytes: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = usize::try_from(max_bytes)
         .map_err(|_| TcpApiError::Transport(NetworkTransportError::BufferLimitExceeded))
         .and_then(|max_bytes| with_stream(handle, |stream| stream.read(max_bytes)));
@@ -3029,6 +3094,7 @@ pub unsafe extern "C" fn zirk_network_tcp_write(
     bytes: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result =
         copy_zirk_bytes(bytes).and_then(|bytes| with_stream(handle, |stream| stream.write(&bytes)));
     let outcome = match result {
@@ -3053,6 +3119,7 @@ pub unsafe extern "C" fn zirk_network_tcp_write_all(
     bytes: *mut c_void,
     out: *mut NetworkOut,
 ) {
+    crate::network_cause::begin();
     let result = copy_zirk_bytes(bytes)
         .and_then(|bytes| with_stream(handle, |stream| stream.write_all(&bytes)));
     let outcome = match result {
@@ -3068,6 +3135,7 @@ pub unsafe extern "C" fn zirk_network_tcp_write_all(
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_shutdown(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let result = with_stream(handle, TcpStream::shutdown);
     let outcome = match result {
         Ok(()) => empty_out(0, 0),
@@ -3082,6 +3150,7 @@ pub unsafe extern "C" fn zirk_network_tcp_shutdown(handle: u64, out: *mut Networ
 /// `out` must point to writable `NetworkOut` storage.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_network_tcp_close(handle: u64, out: *mut NetworkOut) {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let result = {
         let mut registry = streams()
@@ -3106,6 +3175,7 @@ pub unsafe extern "C" fn zirk_network_tcp_close(handle: u64, out: *mut NetworkOu
 /// An absent handle or a handle owned by another task is reported as closed.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_network_tcp_is_closed(handle: u64) -> bool {
+    crate::network_cause::begin();
     let owner = crate::executor::current_task();
     let registry = streams()
         .lock()

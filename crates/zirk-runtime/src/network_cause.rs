@@ -9,20 +9,6 @@ use std::sync::{Mutex, OnceLock};
 use crate::network_transport::NetworkTransportError;
 use crate::task::TaskId;
 
-/// A task, or the thread itself for work outside any task.
-#[derive(Clone, Copy, PartialEq, Eq, Hash)]
-enum Owner {
-    Task(TaskId),
-    Thread(std::thread::ThreadId),
-}
-
-fn owner() -> Owner {
-    match crate::executor::try_current_task() {
-        Some(task) => Owner::Task(task),
-        None => Owner::Thread(std::thread::current().id()),
-    }
-}
-
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct PlatformCause {
     pub category: &'static str,
@@ -40,12 +26,25 @@ struct Causes {
 
 const MAX_CAUSES: usize = 16;
 
-fn causes() -> std::sync::MutexGuard<'static, HashMap<Owner, Causes>> {
-    static CAUSES: OnceLock<Mutex<HashMap<Owner, Causes>>> = OnceLock::new();
+/// Entries of tasks, freed when the task exits.
+fn tasks() -> std::sync::MutexGuard<'static, HashMap<TaskId, Causes>> {
+    static CAUSES: OnceLock<Mutex<HashMap<TaskId, Causes>>> = OnceLock::new();
     CAUSES
         .get_or_init(Mutex::default)
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+thread_local! {
+    /// The single entry of work outside any task, freed with its thread.
+    static OUTSIDE_TASKS: std::cell::RefCell<Causes> = std::cell::RefCell::default();
+}
+
+fn with_causes<R>(action: impl FnOnce(&mut Causes) -> R) -> R {
+    match crate::executor::try_current_task() {
+        Some(task) => action(tasks().entry(task).or_default()),
+        None => OUTSIDE_TASKS.with_borrow_mut(action),
+    }
 }
 
 fn category(kind: ErrorKind) -> &'static str {
@@ -68,44 +67,41 @@ fn category(kind: ErrorKind) -> &'static str {
     }
 }
 
+/// Starts a `std.net` operation: what other users of the transport recorded on
+/// this task is not part of it.
+pub(crate) fn begin() {
+    with_causes(|causes| causes.pending.clear());
+}
+
 /// Notes one operating-system failure and returns the transport error for it.
 pub(crate) fn io(error: std::io::Error) -> NetworkTransportError {
     let cause = PlatformCause {
         category: category(error.kind()),
         code: error.raw_os_error().unwrap_or(0),
     };
-    let mut causes = causes();
-    let pending = &mut causes.entry(owner()).or_default().pending;
-    if pending.len() < MAX_CAUSES {
-        pending.push(cause);
-    }
+    with_causes(|causes| {
+        if causes.pending.len() < MAX_CAUSES {
+            causes.pending.push(cause);
+        }
+    });
     NetworkTransportError::Io
 }
 
 /// Ends the current operation: a failure publishes what it recorded, and a
 /// success leaves nothing to report.
 pub(crate) fn settle(failed: bool) {
-    let task = owner();
-    let mut causes = causes();
-    let Some(entry) = causes.get_mut(&task) else {
-        return;
-    };
-    let pending = std::mem::take(&mut entry.pending);
-    entry.last = if failed { pending } else { Vec::new() };
-    if entry.last.is_empty() {
-        causes.remove(&task);
-    }
+    with_causes(|causes| {
+        let pending = std::mem::take(&mut causes.pending);
+        causes.last = if failed { pending } else { Vec::new() };
+    });
 }
 
 pub(crate) fn last() -> Vec<PlatformCause> {
-    causes()
-        .get(&owner())
-        .map(|entry| entry.last.clone())
-        .unwrap_or_default()
+    with_causes(|causes| causes.last.clone())
 }
 
 pub(crate) fn forget(task: TaskId) {
-    causes().remove(&Owner::Task(task));
+    tasks().remove(&task);
 }
 
 #[cfg(test)]
@@ -126,5 +122,21 @@ mod tests {
         );
         settle(false);
         assert!(last().is_empty());
+    }
+
+    #[test]
+    fn an_operation_does_not_inherit_what_other_users_of_the_transport_recorded() {
+        // An HTTP request fails on the same task and never settles.
+        io(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
+        begin();
+        io(std::io::Error::from_raw_os_error(libc::EADDRINUSE));
+        settle(true);
+        assert_eq!(
+            last(),
+            vec![PlatformCause {
+                category: "address_in_use",
+                code: libc::EADDRINUSE
+            }]
+        );
     }
 }

@@ -1,5 +1,7 @@
 package std.net.dns;
 
+import { IPAddress, Port, SocketAddress } from std.net::address;
+
 share enum DNSError {
     InvalidAddress,
     PermissionDenied,
@@ -14,12 +16,547 @@ share enum DNSError {
     Timeout,
 }
 
+// Failures of typed queries. A name without records of the asked type is not
+// one of them: it answers with an empty list.
+share enum DNSQueryError {
+    InvalidName,
+    PermissionDenied,
+    NameNotFound,
+    ServerFailure,
+    AliasLimit,
+    AnswerLimit,
+    Timeout,
+    Cancelled,
+    CapacityExceeded,
+    Unreachable,
+    Certificate,
+    Protocol,
+    Bogus,
+    NotSecure,
+    InvalidResolver,
+}
+
+// How much local DNSSEC validation a resolver performs. `Bogus` is an error
+// under `Report` and `Require`; `Require` also refuses anything not `Secure`.
+share enum DNSSECPolicy {
+    Off,
+    Report,
+    Require,
+}
+
+share enum DNSSECStatus {
+    Unchecked,
+    Secure,
+    Insecure,
+    Indeterminate,
+}
+
+// Private bridge to the runtime's resolver.
+class DNSNative {
+    static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, DNSQueryError> {
+        return Error(DNSQueryError.PermissionDenied);
+    }
+
+    static next_id(): String {
+        mut data: Array<Byte> = Array(0);
+        return match DNSNative.operation_native(90, 0 as UInt64, "", data) {
+            Ok(id) => id;
+            Error(_) => "0";
+        };
+    }
+
+    static status(field: String): DNSSECStatus {
+        return match field {
+            "1" => DNSSECStatus.Secure;
+            "2" => DNSSECStatus.Insecure;
+            "3" => DNSSECStatus.Indeterminate;
+            _ => DNSSECStatus.Unchecked;
+        };
+    }
+
+    static number16(field: String): UInt16 {
+        return match UInt16.parse(field) {
+            Ok(value) => value;
+            Error(_) => 0 as UInt16;
+        };
+    }
+
+    static number32(field: String): UInt32 {
+        return match UInt32.parse(field) {
+            Ok(value) => value;
+            Error(_) => 0 as UInt32;
+        };
+    }
+}
+
+share class MXRecord {
+    private inmut preference_value: UInt16;
+    private inmut exchange_value: String;
+
+    construct(preference: UInt16, exchange: String) {
+        this.preference_value = preference;
+        this.exchange_value = exchange;
+    }
+
+    preference(): UInt16 { return this.preference_value; }
+    exchange(): String { return this.exchange_value; }
+}
+
+share class SRVRecord {
+    private inmut priority_value: UInt16;
+    private inmut weight_value: UInt16;
+    private inmut port_value: UInt16;
+    private inmut target_value: String;
+
+    construct(priority: UInt16, weight: UInt16, port: UInt16, target: String) {
+        this.priority_value = priority;
+        this.weight_value = weight;
+        this.port_value = port;
+        this.target_value = target;
+    }
+
+    priority(): UInt16 { return this.priority_value; }
+    weight(): UInt16 { return this.weight_value; }
+    port(): UInt16 { return this.port_value; }
+    target(): String { return this.target_value; }
+}
+
+// The character strings of one TXT record, which need not be text.
+share class TXTRecord {
+    private inmut encoded: String;
+
+    construct(encoded: String) { this.encoded = encoded; }
+
+    strings(): List<Array<Byte>> {
+        mut strings: List<Array<Byte>> = [];
+        for field in this.encoded.split(" ") {
+            mut numbers: List<String> = [];
+            if field != "-" {
+                for number in field.split(".") { numbers.add(number); }
+            }
+            mut bytes: Array<Byte> = Array(numbers.length);
+            mut index: UInt64 = 0 as UInt64;
+            for number in numbers {
+                bytes[index] = match UInt8.parse(number) {
+                    Ok(value) => value;
+                    Error(_) => 0 as UInt8;
+                };
+                index += 1 as UInt64;
+            }
+            strings.add(bytes);
+        }
+        return strings;
+    }
+
+    // The strings joined, when together they are UTF-8.
+    text(): Result<String, DNSQueryError> {
+        mut data: Array<Byte> = Array(0);
+        return DNSNative.operation_native(92, 0 as UInt64, this.encoded, data);
+    }
+}
+
+share class DNSAddressAnswer {
+    private inmut record_values: List<IPAddress>;
+    private inmut status_value: DNSSECStatus;
+    private inmut ttl_value: UInt32;
+
+    private construct(records: List<IPAddress>, status: DNSSECStatus, ttl: UInt32) {
+        this.record_values = records;
+        this.status_value = status;
+        this.ttl_value = ttl;
+    }
+
+    // Empty when the name exists without records of the asked type.
+    records(): List<IPAddress> { return this.record_values; }
+    dnssec(): DNSSECStatus { return this.status_value; }
+    // Seconds the answer may still be reused.
+    ttl(): UInt32 { return this.ttl_value; }
+
+    static decode(lines: String): DNSAddressAnswer {
+        mut records: List<IPAddress> = [];
+        mut status: DNSSECStatus = DNSSECStatus.Unchecked;
+        mut ttl: UInt32 = 0 as UInt32;
+        mut first: Boolean = true;
+        for line in lines.split("\n") {
+            if first {
+                mut head = line.split(" ");
+                status = DNSNative.status(head[0]);
+                ttl = DNSNative.number32(head[1]);
+                first = false;
+            } else {
+                match IPAddress.parse(line) {
+                    Ok(address) => { records.add(address); }
+                    Error(_) => {}
+                }
+            }
+        }
+        return DNSAddressAnswer(records, status, ttl);
+    }
+}
+
+share class DNSNameAnswer {
+    private inmut record_values: List<String>;
+    private inmut status_value: DNSSECStatus;
+    private inmut ttl_value: UInt32;
+
+    private construct(records: List<String>, status: DNSSECStatus, ttl: UInt32) {
+        this.record_values = records;
+        this.status_value = status;
+        this.ttl_value = ttl;
+    }
+
+    // Empty when the name exists without records of the asked type.
+    records(): List<String> { return this.record_values; }
+    dnssec(): DNSSECStatus { return this.status_value; }
+    // Seconds the answer may still be reused.
+    ttl(): UInt32 { return this.ttl_value; }
+
+    static decode(lines: String): DNSNameAnswer {
+        mut records: List<String> = [];
+        mut status: DNSSECStatus = DNSSECStatus.Unchecked;
+        mut ttl: UInt32 = 0 as UInt32;
+        mut first: Boolean = true;
+        for line in lines.split("\n") {
+            if first {
+                mut head = line.split(" ");
+                status = DNSNative.status(head[0]);
+                ttl = DNSNative.number32(head[1]);
+                first = false;
+            } else {
+                records.add(line);
+            }
+        }
+        return DNSNameAnswer(records, status, ttl);
+    }
+}
+
+share class DNSMXAnswer {
+    private inmut record_values: List<MXRecord>;
+    private inmut status_value: DNSSECStatus;
+    private inmut ttl_value: UInt32;
+
+    private construct(records: List<MXRecord>, status: DNSSECStatus, ttl: UInt32) {
+        this.record_values = records;
+        this.status_value = status;
+        this.ttl_value = ttl;
+    }
+
+    // Empty when the name exists without records of the asked type.
+    records(): List<MXRecord> { return this.record_values; }
+    dnssec(): DNSSECStatus { return this.status_value; }
+    // Seconds the answer may still be reused.
+    ttl(): UInt32 { return this.ttl_value; }
+
+    static decode(lines: String): DNSMXAnswer {
+        mut records: List<MXRecord> = [];
+        mut status: DNSSECStatus = DNSSECStatus.Unchecked;
+        mut ttl: UInt32 = 0 as UInt32;
+        mut first: Boolean = true;
+        for line in lines.split("\n") {
+            if first {
+                mut head = line.split(" ");
+                status = DNSNative.status(head[0]);
+                ttl = DNSNative.number32(head[1]);
+                first = false;
+            } else {
+                mut fields = line.split(" ");
+                records.add(MXRecord(DNSNative.number16(fields[0]), fields[1]));
+            }
+        }
+        return DNSMXAnswer(records, status, ttl);
+    }
+}
+
+share class DNSTXTAnswer {
+    private inmut record_values: List<TXTRecord>;
+    private inmut status_value: DNSSECStatus;
+    private inmut ttl_value: UInt32;
+
+    private construct(records: List<TXTRecord>, status: DNSSECStatus, ttl: UInt32) {
+        this.record_values = records;
+        this.status_value = status;
+        this.ttl_value = ttl;
+    }
+
+    // Empty when the name exists without records of the asked type.
+    records(): List<TXTRecord> { return this.record_values; }
+    dnssec(): DNSSECStatus { return this.status_value; }
+    // Seconds the answer may still be reused.
+    ttl(): UInt32 { return this.ttl_value; }
+
+    static decode(lines: String): DNSTXTAnswer {
+        mut records: List<TXTRecord> = [];
+        mut status: DNSSECStatus = DNSSECStatus.Unchecked;
+        mut ttl: UInt32 = 0 as UInt32;
+        mut first: Boolean = true;
+        for line in lines.split("\n") {
+            if first {
+                mut head = line.split(" ");
+                status = DNSNative.status(head[0]);
+                ttl = DNSNative.number32(head[1]);
+                first = false;
+            } else {
+                records.add(TXTRecord(line));
+            }
+        }
+        return DNSTXTAnswer(records, status, ttl);
+    }
+}
+
+share class DNSSRVAnswer {
+    private inmut record_values: List<SRVRecord>;
+    private inmut status_value: DNSSECStatus;
+    private inmut ttl_value: UInt32;
+
+    private construct(records: List<SRVRecord>, status: DNSSECStatus, ttl: UInt32) {
+        this.record_values = records;
+        this.status_value = status;
+        this.ttl_value = ttl;
+    }
+
+    // Empty when the name exists without records of the asked type.
+    records(): List<SRVRecord> { return this.record_values; }
+    dnssec(): DNSSECStatus { return this.status_value; }
+    // Seconds the answer may still be reused.
+    ttl(): UInt32 { return this.ttl_value; }
+
+    static decode(lines: String): DNSSRVAnswer {
+        mut records: List<SRVRecord> = [];
+        mut status: DNSSECStatus = DNSSECStatus.Unchecked;
+        mut ttl: UInt32 = 0 as UInt32;
+        mut first: Boolean = true;
+        for line in lines.split("\n") {
+            if first {
+                mut head = line.split(" ");
+                status = DNSNative.status(head[0]);
+                ttl = DNSNative.number32(head[1]);
+                first = false;
+            } else {
+                mut fields = line.split(" ");
+                records.add(SRVRecord(
+                    DNSNative.number16(fields[0]),
+                    DNSNative.number16(fields[1]),
+                    DNSNative.number16(fields[2]),
+                    fields[3],
+                ));
+            }
+        }
+        return DNSSRVAnswer(records, status, ttl);
+    }
+}
+
+// A resolver and its cache. An encrypted resolver is named by its address and
+// certificate name, and never falls back to another transport or server.
+share class DNSResolver {
+    private inmut id: String;
+    private inmut kind: String;
+    private inmut address: String;
+    private inmut server_name: String;
+    private inmut path: String;
+    private inmut policy: DNSSECPolicy;
+    private inmut root: Array<Byte>;
+
+    private construct(
+        id: String,
+        kind: String,
+        address: String,
+        server_name: String,
+        path: String,
+        policy: DNSSECPolicy,
+        root: Array<Byte>,
+    ) {
+        this.id = id;
+        this.kind = kind;
+        this.address = address;
+        this.server_name = server_name;
+        this.path = path;
+        this.policy = policy;
+        this.root = root;
+    }
+
+    // The host's configured name servers. Values from separate calls share
+    // one cache.
+    static system(): DNSResolver {
+        mut root: Array<Byte> = Array(0);
+        return DNSResolver("0", "system", "", "", "", DNSSECPolicy.Off, root);
+    }
+
+    static over_tls(address: SocketAddress, server_name: String): Result<DNSResolver, DNSQueryError> {
+        mut root: Array<Byte> = Array(0);
+        return DNSResolver(
+            DNSNative.next_id(),
+            "tls",
+            address.as_tcp_origin(),
+            server_name,
+            "",
+            DNSSECPolicy.Off,
+            root,
+        ).validated();
+    }
+
+    static over_https(
+        address: SocketAddress,
+        server_name: String,
+        path: String = "/dns-query",
+    ): Result<DNSResolver, DNSQueryError> {
+        mut root: Array<Byte> = Array(0);
+        return DNSResolver(
+            DNSNative.next_id(),
+            "https",
+            address.as_tcp_origin(),
+            server_name,
+            path,
+            DNSSECPolicy.Off,
+            root,
+        ).validated();
+    }
+
+    // The same server under another policy, with its own cache.
+    with_dnssec(policy: DNSSECPolicy): DNSResolver {
+        return DNSResolver(
+            DNSNative.next_id(),
+            this.kind,
+            this.address,
+            this.server_name,
+            this.path,
+            policy,
+            this.root,
+        );
+    }
+
+    // Accepts the server's certificate only under this DER root.
+    trusting(root: Array<Byte>): DNSResolver {
+        return DNSResolver(
+            DNSNative.next_id(),
+            this.kind,
+            this.address,
+            this.server_name,
+            this.path,
+            this.policy,
+            root,
+        );
+    }
+
+    // The resolver as the runtime reads it.
+    settings(): String {
+        inmut level = match this.policy {
+            DNSSECPolicy.Off => "off";
+            DNSSECPolicy.Report => "report";
+            DNSSECPolicy.Require => "require";
+        };
+        return this.id + "|" + this.kind + "|" + this.address + "|" + this.server_name
+            + "|" + this.path + "|" + level;
+    }
+
+    trust_root(): Array<Byte> { return this.root; }
+
+    private validated(): Result<DNSResolver, DNSQueryError> {
+        // Arguments of a native operation are computed first: a call among
+        // them is rejected by the compiler's IR verifier.
+        inmut settings = this.settings();
+        inmut root = this.root;
+        return match DNSNative.operation_native(93, 0 as UInt64, settings, root) {
+            Ok(_) => Ok(this);
+            Error(error) => Error(error);
+        };
+    }
+
+    private query(record_type: String, name: String): Result<String, DNSQueryError> {
+        inmut request = this.settings() + "\n" + record_type + "\n" + name;
+        inmut root = this.root;
+        return DNSNative.operation_native(91, 0 as UInt64, request, root);
+    }
+
+    query_a(name: String): Result<DNSAddressAnswer, DNSQueryError> {
+        return match this.query("a", name) {
+            Ok(lines) => Ok(DNSAddressAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+
+    query_aaaa(name: String): Result<DNSAddressAnswer, DNSQueryError> {
+        return match this.query("aaaa", name) {
+            Ok(lines) => Ok(DNSAddressAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+
+    query_cname(name: String): Result<DNSNameAnswer, DNSQueryError> {
+        return match this.query("cname", name) {
+            Ok(lines) => Ok(DNSNameAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+
+    query_mx(name: String): Result<DNSMXAnswer, DNSQueryError> {
+        return match this.query("mx", name) {
+            Ok(lines) => Ok(DNSMXAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+
+    query_txt(name: String): Result<DNSTXTAnswer, DNSQueryError> {
+        return match this.query("txt", name) {
+            Ok(lines) => Ok(DNSTXTAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+
+    query_srv(name: String): Result<DNSSRVAnswer, DNSQueryError> {
+        return match this.query("srv", name) {
+            Ok(lines) => Ok(DNSSRVAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+
+    // The `PTR` names of an address.
+    reverse(address: IPAddress): Result<DNSNameAnswer, DNSQueryError> {
+        return match this.query("ptr", address.as_string()) {
+            Ok(lines) => Ok(DNSNameAnswer.decode(lines));
+            Error(error) => Error(error);
+        };
+    }
+}
+
 // Resolution is scoped to an exact approved origin, so a DNS query cannot be
 // used to inspect arbitrary host state. Every returned address is validated
 // against the same grant used for a later connection.
 share class DNS {
     static resolve(origin: String): Result<List<String>, DNSError> {
         return DNS.resolve_native(origin);
+    }
+
+    static query_a(name: String): Result<DNSAddressAnswer, DNSQueryError> {
+        return DNSResolver.system().query_a(name);
+    }
+
+    static query_aaaa(name: String): Result<DNSAddressAnswer, DNSQueryError> {
+        return DNSResolver.system().query_aaaa(name);
+    }
+
+    static query_cname(name: String): Result<DNSNameAnswer, DNSQueryError> {
+        return DNSResolver.system().query_cname(name);
+    }
+
+    static query_mx(name: String): Result<DNSMXAnswer, DNSQueryError> {
+        return DNSResolver.system().query_mx(name);
+    }
+
+    static query_txt(name: String): Result<DNSTXTAnswer, DNSQueryError> {
+        return DNSResolver.system().query_txt(name);
+    }
+
+    static query_srv(name: String): Result<DNSSRVAnswer, DNSQueryError> {
+        return DNSResolver.system().query_srv(name);
+    }
+
+    static reverse(address: IPAddress): Result<DNSNameAnswer, DNSQueryError> {
+        return DNSResolver.system().reverse(address);
     }
 
     private static resolve_native(origin: String): Result<List<String>, DNSError> {

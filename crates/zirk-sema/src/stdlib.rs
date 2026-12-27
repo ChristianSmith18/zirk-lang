@@ -289,7 +289,7 @@ pub fn compiler_binding_for_environment_member(module: &str, name: &str) -> Opti
 /// while checking their compiler-bundled `std.net` source module, by full
 /// package provenance rather than by short name alone.
 pub fn compiler_binding_for_network_member(module: &str, name: &str) -> Option<&'static str> {
-    if name == "operation_native" {
+    if name == "operation_native" || name == "configuration_native" {
         return Some("std.net.operation");
     }
     if module == "interfaces" {

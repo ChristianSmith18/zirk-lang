@@ -49,7 +49,7 @@ permissions.
 > snapshots. The `std.net::dns` module exposes
 > `DNS.resolve(origin)`, which requires an exact approved `tcp://`, `http://`,
 > or `https://` origin and returns a bounded `List<String>` of validated IP
-> literals. It uses the host resolver for address records only. The
+> literals. Typed records and encrypted resolvers go through `DNSResolver`. The
 > `std.net::tls` preview exposes authenticated `TLSStream` client connections
 > with system trust roots or explicit DER roots, TLS 1.3 defaults, and opt-in
 > TLS 1.2. `TLSListener` exposes a server listener with explicit DER identity
@@ -97,7 +97,9 @@ match Net.IPAddress.parse("127.0.0.1") {
 
 `Net.X` reaches every public declaration of the package, and `Net.TLS.X` also
 reaches the TLS ones. `Net` can be renamed with `import { Net -> Network }`.
-The namespace is resolved per file.
+The namespace is resolved per file. A name reached through `Net` does not
+collide with a declaration of the same name in the program: `Net.Port` and a
+program's own `Port` are different types, and messages call each by its name.
 
 Use `IPv4` and `IPv6` with a lowercase `v`. Other networking acronyms remain
 uppercase: `DNS`, `TCP`, `UDP`, and `TLS`.
@@ -139,17 +141,112 @@ match NetworkPrefix.parse("10.0.0.0/8") {
 }
 ```
 
-`HostName.parse` and `HostPortAddress.parse` normalize domain names with IDNA
-and reject a name whose last label is numeric, so a malformed IPv4 literal is
-never taken for a host name. `IPAddress` and `HostPortAddress` reject IPv6 zone
+`HostName.parse` and `HostPortAddress.parse` normalize domain names with IDNA.
+The validation is an approximation of IDNA2008, not the registry's full table:
+
+1. One trailing dot is removed, and input over 1024 bytes is refused.
+2. UTS 46 compatibility mapping (case folding, width) and its strict checks
+   apply, with STD3 rules and DNS length limits.
+3. Every character of the resulting labels must be a lowercase, other, or
+   modifier letter, a nonspacing or spacing mark, a decimal digit, the hyphen,
+   or one of U+00B7, U+0375, U+05F3, U+05F4, U+06FD, U+06FE, U+0F0B, U+200C,
+   U+200D, U+3007, U+30FB.
+4. The ASCII form is at most 253 bytes, and its last label is not numeric, so a
+   malformed IPv4 literal is never taken for a host name.
+
+The contextual rules of RFC 5892 are those UTS 46 checks; symbols that IDNA2008
+allows or forbids one by one are not looked up in its derived property table. `IPAddress` and `HostPortAddress` reject IPv6 zone
 identifiers: only `ScopedIPv6Address` expresses an interface.
 
 ## DNS
 
-The target DNS contract includes configurable record types and resolver
-security metadata. The current preview uses the operating system resolver for
-address records only; custom DNS-over-TLS, DNS-over-HTTPS, reverse lookup, and
-DNSSEC reporting are not exposed.
+`DNS.resolve(origin)` asks the operating system for the addresses a connection
+would use. Typed records, encrypted resolvers, and DNSSEC go through a
+`DNSResolver`.
+
+### Records
+
+```zirk
+import { DNS } from std.net::dns;
+import { stdout } from std.io;
+
+fn main(): Void {
+    match DNS.query_mx("example.com") {
+        Ok(answer) => {
+            for record in answer.records() {
+                stdout.println(record.exchange());
+            }
+        }
+        Error(error) => stdout.println(error);
+    };
+}
+```
+
+| Query | Answer | Record |
+| --- | --- | --- |
+| `query_a(name)`, `query_aaaa(name)` | `DNSAddressAnswer` | `IPAddress` |
+| `query_cname(name)`, `reverse(address)` | `DNSNameAnswer` | `String` |
+| `query_mx(name)` | `DNSMXAnswer` | `MXRecord`: `preference()`, `exchange()` |
+| `query_txt(name)` | `DNSTXTAnswer` | `TXTRecord`: `strings()` as bytes, `text()` |
+| `query_srv(name)` | `DNSSRVAnswer` | `SRVRecord`: `priority()`, `weight()`, `port()`, `target()` |
+
+Each is a method of a resolver, and a static method of `DNS` that uses the
+system resolver. An answer also gives `ttl()`, the seconds it may still be
+reused, and `dnssec()`. A name that does not exist is `NameNotFound`; a name
+that exists without the asked type gives an empty list. Aliases are followed for
+at most 8 steps (`AliasLimit`, also for a loop), and an answer is limited to 32
+records and 32 KiB (`AnswerLimit`). A query takes at most 10 seconds, and is
+cancelled with its task. Record queries through `DNS.query_*` send DNS messages
+to the servers configured on the host; they are not the host's own lookup call,
+so sources such as a hosts file are not consulted.
+
+### Encrypted resolvers
+
+`DNSResolver.over_tls(address, server_name)` and
+`DNSResolver.over_https(address, server_name, path)` name a server by IP address
+and by the name its certificate must cover, so reaching it needs no earlier
+lookup. `trusting(root_der)` replaces the platform's trust roots for that
+server. A failed query returns an error (`Unreachable`, `Certificate`,
+`Protocol`, `Timeout`); it is never retried another way.
+
+A resolver is a value. It is passed to the code that uses it and changes nothing
+elsewhere in the program:
+
+- `resolver.query_*(...)` and `resolver.reverse(address)`;
+- `TCPStream.connect_with_resolver(endpoint, resolver, options)` and
+  `TLSStream.connect_with_resolver(endpoint, resolver, options)`, where
+  resolution failures are reported as `DnsFailure`;
+- `HTTPClient.use_resolver(resolver)`, for every later request and WebSocket of
+  that client. The client's idle connections are dropped.
+
+Consent is needed twice: `dns://<name>` for a query, or the endpoint's own
+origin for a connection, and the server's origin, `tls://<ip>:<port>` or
+`https://<ip>:<port>`, under `network.connect`. Addresses a chosen resolver
+returns to a connection obey the same address policy as the system's.
+
+### DNSSEC
+
+`resolver.with_dnssec(policy)` validates in the program, from the bundled root
+trust anchor. A resolver's own claim of validation is ignored.
+
+| `DNSSECPolicy` | Effect |
+| --- | --- |
+| `Off` (default) | No validation; `dnssec()` is `Unchecked`. |
+| `Report` | `dnssec()` is `Secure`, `Insecure`, or `Indeterminate`; a `Bogus` answer is an error. |
+| `Require` | Only `Secure` answers are returned; `Insecure` and `Indeterminate` are `NotSecure`. |
+
+`Insecure` means the chain proves that the zone is not signed; `Indeterminate`
+means no conclusion could be reached. Chain depth, signatures per record set,
+and NSEC3 iterations are bounded.
+
+### Cache
+
+Each resolver value keeps its own answers, separate by policy, for their TTL and
+at most one hour; absence is kept for the zone's negative lifetime and at most
+five minutes. The cache holds at most 256 entries and 1 MiB. Consent is checked
+before the cache is read, so revoking it stops a cached name too.
+
+### Addresses for connections
 
 ```zirk
 match DNS.resolve("https://example.com:443") {
@@ -379,9 +476,13 @@ Datagram size, queue depth, and multicast membership are bounded resources.
 
 | Operation | Requires |
 | --- | --- |
-| `send_broadcast(bytes, "udp://255.255.255.255:port")` | A socket configured with `broadcast: true`, and consent for that destination. |
+| `send_broadcast(bytes, "udp://255.255.255.255:port")`, or the broadcast address of one of the host's networks | A socket configured with `broadcast: true`, consent for that destination, and broadcast consent for it. |
 | `join_multicast(group)` / `leave_multicast(group)` | Consent `udp-multicast://group`; the host picks the interface. |
 | `join_multicast_on(group, interface)` / `leave_multicast_on` | Consent `udp-multicast://group%interface`. |
+
+This changes earlier behavior: `send_broadcast` now requires the `broadcast`
+option. A network's own broadcast address, such as `192.168.1.255` on a `/24`,
+is treated the same as the limited one by every send operation.
 
 Without the option, sending to a broadcast address returns
 `AddressNotAllowed` and sends nothing. Multicast datagrams stay on the local
@@ -449,7 +550,31 @@ validated peer leaf certificate through
 `TLSPeerCertificateFingerprint.Sha256(value)`, or reports
 `TLSPeerCertificateFingerprint.Unavailable` when no peer certificate is
 available for that TLS role. Both methods retain TLS failures in `Error`.
-Session resumption and TLS key logging are not part of the current preview.
+TLS key logging is not available.
+
+### `TLSConfiguration`
+
+`TLSConfiguration.create(...)` gathers the settings in one immutable value and
+validates them. Every parameter is optional:
+
+| Parameter | Meaning |
+| --- | --- |
+| `roots` | DER trust roots; the platform store when absent. A listener given roots requires a client certificate. |
+| `certificate_chain`, `private_key` | The identity, both or neither. A listener requires it. |
+| `protocols` | ALPN identifiers, in order. |
+| `server_name` | The name a client sends and verifies instead of the endpoint's host. |
+| `min_protocol`, `max_protocol` | `TLSVersion.Tls13` by default; `TLSVersion.Tls12` must be chosen. |
+| `resumption` | Off by default. |
+
+It is accepted by `TLSStream.connect_with_configuration`,
+`TLSListener.bind_with_configuration`, and
+`tcp.upgrade_tls_with_configuration`. The older methods are unchanged.
+
+With resumption, sessions are kept in memory, at most 32 for each value and for
+at most 64 values, and only the value that received a session can resume it, so
+two identities or two sets of trust roots never share one. No early data is
+sent. `stream.resumed()` tells whether a handshake resumed a session. A
+configuration prints as `TLSConfiguration(<redacted>)`.
 
 The TLS stream preserves backpressure, cancellation, and resource ownership. A
 failed or canceled handshake closes resources it owns. When an existing TCP

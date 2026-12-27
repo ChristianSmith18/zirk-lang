@@ -104,8 +104,16 @@ where
     F: FnOnce(String, u16) -> Fut,
     Fut: Future<Output = Result<Vec<SocketAddr>, NetworkTransportError>>,
 {
+    let chosen = grant
+        .name_resolver()
+        .and_then(|resolver| resolver.downcast_ref::<crate::dns::Resolver>())
+        .cloned();
     let candidates = if let Ok(ip) = host.parse::<IpAddr>() {
         vec![SocketAddr::new(ip, port)]
+    } else if let Some(chosen) = chosen {
+        // A chosen resolver is the only one asked, and its cache the only one
+        // read: the system's answers are never used in its place.
+        crate::dns::addresses(chosen, host.clone(), port, Arc::clone(&grant)).await?
     } else if let Some(cached) = cached_dns(&host, port) {
         cached
     } else {
@@ -626,6 +634,7 @@ impl UdpDatagramSocket {
         self.grant
             .authorize_udp_send(peer)
             .map_err(NetworkTransportError::from)?;
+        self.authorize_reach(peer)?;
         let timeout = self.options.write_timeout.unwrap_or(timeout);
         let written = map_wait(crate::network_future::block_on_current(async {
             tokio::time::timeout(timeout, self.inner.send(bytes))
@@ -637,6 +646,20 @@ impl UdpDatagramSocket {
             return Err(NetworkTransportError::Io);
         }
         Ok(written)
+    }
+
+    /// A datagram that reaches every host of a network leaves only from a
+    /// socket that asked for it, under the separate broadcast consent.
+    fn authorize_reach(&self, peer: SocketAddr) -> Result<(), NetworkTransportError> {
+        if !crate::network_interfaces::is_broadcast_destination(peer.ip()) {
+            return Ok(());
+        }
+        if self.options.broadcast != Some(true) {
+            return Err(NetworkTransportError::AddressNotAllowed);
+        }
+        self.grant
+            .authorize_udp_broadcast(peer)
+            .map_err(NetworkTransportError::from)
     }
 
     pub fn send_to(
@@ -656,7 +679,7 @@ impl UdpDatagramSocket {
         destination: SocketAddr,
         timeout: Duration,
     ) -> Result<usize, NetworkTransportError> {
-        if !matches!(destination.ip(), IpAddr::V4(address) if address.is_broadcast()) {
+        if !crate::network_interfaces::is_broadcast_destination(destination.ip()) {
             return Err(NetworkTransportError::InvalidAddress);
         }
         self.grant
@@ -775,12 +798,7 @@ impl UdpDatagramSocket {
         self.grant
             .authorize_udp_send(peer)
             .map_err(NetworkTransportError::from)?;
-        // A broadcast datagram leaves only from a socket that asked for it.
-        if matches!(peer.ip(), IpAddr::V4(address) if address.is_broadcast())
-            && self.options.broadcast != Some(true)
-        {
-            return Err(NetworkTransportError::AddressNotAllowed);
-        }
+        self.authorize_reach(peer)?;
         let timeout = self.options.write_timeout.unwrap_or(timeout);
         let written = map_wait(crate::network_future::block_on_current(async {
             tokio::time::timeout(timeout, self.inner.send_to(bytes, peer))
@@ -1616,26 +1634,31 @@ impl TlsClientStream {
         grant: Arc<EffectiveNetworkGrant>,
         options: &SocketOptions,
     ) -> Result<Self, NetworkTransportError> {
+        Self::connect_configured(url, grant, client_tls_config(false)?, None, options)
+    }
+
+    /// Connects to `url` with a ready configuration. `server_name`, when given,
+    /// is sent and verified in place of the URL's host.
+    pub(crate) fn connect_configured(
+        url: &str,
+        grant: Arc<EffectiveNetworkGrant>,
+        config: Arc<RustlsClientConfig>,
+        server_name: Option<tokio_rustls::rustls::pki_types::ServerName<'static>>,
+        options: &SocketOptions,
+    ) -> Result<Self, NetworkTransportError> {
         let url = Url::parse(url).map_err(|_| NetworkTransportError::InvalidAddress)?;
         if url.scheme() != "https" {
             return Err(NetworkTransportError::UnsupportedTransport);
         }
-        let host = url
-            .host()
-            .trim_start_matches('[')
-            .trim_end_matches(']')
-            .to_owned();
-        let server_name = if let Ok(ip) = host.parse::<IpAddr>() {
-            tokio_rustls::rustls::pki_types::ServerName::IpAddress(ip.into())
-        } else {
-            tokio_rustls::rustls::pki_types::ServerName::try_from(host)
-                .map_err(|_| NetworkTransportError::InvalidServerName)?
+        let server_name = match server_name {
+            Some(name) => name,
+            None => server_name_of(&url)?,
         };
         let origin = NetworkOrigin::parse(&url.origin()).map_err(NetworkTransportError::from)?;
         let connect_timeout = options.connect_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
         let handshake_timeout = options.handshake_timeout.unwrap_or(DEFAULT_NETWORK_TIMEOUT);
         let (stream, peer) = connect_raw(origin, grant, true, connect_timeout, options.clone())?;
-        let connector = tokio_rustls::TlsConnector::from(client_tls_config(false)?);
+        let connector = tokio_rustls::TlsConnector::from(config);
         let inner = map_wait(crate::network_future::block_on_current(async move {
             crate::network_future::spawn_on_reactor(async move {
                 tokio::time::timeout(handshake_timeout, connector.connect(server_name, stream))
@@ -1650,6 +1673,39 @@ impl TlsClientStream {
             inner,
             peer,
             io: StreamIo::new(options),
+        })
+    }
+
+    /// Whether the handshake resumed an earlier session.
+    pub(crate) fn resumed(&self) -> bool {
+        self.inner.get_ref().1.handshake_kind()
+            == Some(tokio_rustls::rustls::HandshakeKind::Resumed)
+    }
+
+    /// [`Self::prepare_tcp_upgrade`] with a ready configuration.
+    pub(crate) fn prepare_configured_upgrade(
+        endpoint: &str,
+        peer: SocketAddr,
+        grant: &EffectiveNetworkGrant,
+        config: Arc<RustlsClientConfig>,
+        server_name: Option<tokio_rustls::rustls::pki_types::ServerName<'static>>,
+    ) -> Result<PreparedTlsClient, NetworkTransportError> {
+        let url = Url::parse(endpoint).map_err(|_| NetworkTransportError::InvalidAddress)?;
+        if url.scheme() != "https" {
+            return Err(NetworkTransportError::UnsupportedTransport);
+        }
+        let server_name = match server_name {
+            Some(name) => name,
+            None => server_name_of(&url)?,
+        };
+        let origin = NetworkOrigin::parse(&url.origin()).map_err(NetworkTransportError::from)?;
+        grant
+            .authorize_connect(origin.as_str(), peer)
+            .map_err(NetworkTransportError::from)?;
+        Ok(PreparedTlsClient {
+            server_name,
+            config,
+            timeout: DEFAULT_NETWORK_TIMEOUT,
         })
     }
 
@@ -1770,6 +1826,23 @@ impl TlsClientStream {
     }
 }
 
+/// The name a certificate must cover to be the URL's host.
+fn server_name_of(
+    url: &Url,
+) -> Result<tokio_rustls::rustls::pki_types::ServerName<'static>, NetworkTransportError> {
+    let host = url
+        .host()
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    Ok(if let Ok(ip) = host.parse::<IpAddr>() {
+        tokio_rustls::rustls::pki_types::ServerName::IpAddress(ip.into())
+    } else {
+        tokio_rustls::rustls::pki_types::ServerName::try_from(host)
+            .map_err(|_| NetworkTransportError::InvalidServerName)?
+    })
+}
+
 pub(crate) fn validate_tls_alpn_protocols(
     protocols: &[Vec<u8>],
 ) -> Result<(), NetworkTransportError> {
@@ -1803,6 +1876,19 @@ pub(crate) fn validate_tls_alpn_protocols(
 pub struct TlsServerConfig(Arc<tokio_rustls::rustls::ServerConfig>);
 
 impl TlsServerConfig {
+    /// Neither stored sessions nor tickets: every connection handshakes anew.
+    pub(crate) fn without_resumption(mut self) -> Self {
+        let config = Arc::make_mut(&mut self.0);
+        config.session_storage = Arc::new(tokio_rustls::rustls::server::NoServerSessionStorage {});
+        config.send_tls13_tickets = 0;
+        self
+    }
+
+    #[cfg(test)]
+    pub(crate) fn rustls(&self) -> Arc<tokio_rustls::rustls::ServerConfig> {
+        Arc::clone(&self.0)
+    }
+
     pub fn from_der(
         certificate_chain: Vec<Vec<u8>>,
         private_key: Vec<u8>,
@@ -1847,6 +1933,52 @@ impl TlsServerConfig {
     /// against the caller's explicit DER trust roots. Empty roots are rejected
     /// so mutual authentication cannot be configured accidentally without a
     /// client trust policy.
+    /// A server identity under the given protocol versions. Trust roots, when
+    /// there are any, are required of every client's certificate.
+    pub(crate) fn with_versions(
+        certificate_chain: Vec<Vec<u8>>,
+        private_key: Vec<u8>,
+        client_roots_der: &[Vec<u8>],
+        versions: &[&'static tokio_rustls::rustls::SupportedProtocolVersion],
+    ) -> Result<Self, NetworkTransportError> {
+        use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+        use tokio_rustls::rustls::{RootCertStore, server::WebPkiClientVerifier};
+
+        let private_key = zeroize::Zeroizing::new(private_key);
+        if certificate_chain.is_empty() || private_key.is_empty() {
+            return Err(NetworkTransportError::InvalidServerIdentity);
+        }
+        let certificates: Vec<_> = certificate_chain
+            .into_iter()
+            .map(CertificateDer::from)
+            .collect();
+        let key = PrivateKeyDer::try_from(private_key.to_vec())
+            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
+        let provider = Arc::new(tokio_rustls::rustls::crypto::ring::default_provider());
+        let builder =
+            tokio_rustls::rustls::ServerConfig::builder_with_provider(Arc::clone(&provider))
+                .with_protocol_versions(versions)
+                .map_err(|_| NetworkTransportError::InvalidTlsConfiguration)?;
+        let builder = if client_roots_der.is_empty() {
+            builder.with_no_client_auth()
+        } else {
+            let mut roots = RootCertStore::empty();
+            for root in client_roots_der {
+                roots
+                    .add(CertificateDer::from(root.clone()))
+                    .map_err(|_| NetworkTransportError::CertificateStore)?;
+            }
+            let verifier = WebPkiClientVerifier::builder_with_provider(Arc::new(roots), provider)
+                .build()
+                .map_err(|_| NetworkTransportError::CertificateStore)?;
+            builder.with_client_cert_verifier(verifier)
+        };
+        let config = builder
+            .with_single_cert(certificates, key)
+            .map_err(|_| NetworkTransportError::InvalidServerIdentity)?;
+        Ok(Self(Arc::new(config)))
+    }
+
     pub fn from_der_with_client_auth(
         certificate_chain: Vec<Vec<u8>>,
         private_key: Vec<u8>,
@@ -2496,6 +2628,242 @@ mod tests {
             assert!(socket.multicast_memberships.is_empty());
             0
         });
+    }
+
+    /// Written past the test harness's capture, so a skip is always seen.
+    fn skipped(reason: &str) {
+        use std::io::Write;
+        let _ = writeln!(std::io::stderr(), "SKIPPED: {reason}");
+    }
+
+    fn loopback_grant(address: SocketAddr, scheme: &str) -> (String, Arc<EffectiveNetworkGrant>) {
+        let origin = format!("{scheme}://127.0.0.1:{}", address.port());
+        let grant = EffectiveNetworkGrant::from_verified_scopes([origin.clone()], [])
+            .expect("loopback grant");
+        (origin, Arc::new(grant))
+    }
+
+    /// Writes until the peer's refusal to read fills every buffer on the way.
+    fn write_until_it_times_out(
+        mut write_all: impl FnMut(&[u8]) -> Result<(), NetworkTransportError>,
+    ) {
+        let block = vec![0; MAX_TCP_WRITE_BYTES];
+        let outcome = (0..256)
+            .find_map(|_| write_all(&block).err())
+            .expect("an unread stream stops accepting bytes");
+        assert_eq!(outcome, NetworkTransportError::Timeout);
+    }
+
+    #[test]
+    fn a_tcp_write_to_a_peer_that_does_not_read_times_out() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (origin, grant) = loopback_grant(listener.local_addr().unwrap(), "tcp");
+        let (done, keep_open) = std::sync::mpsc::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let socket = listener.accept().unwrap();
+            let _ = keep_open.recv();
+            drop(socket);
+        });
+        let outcome = Executor::new().run_with_root(move || {
+            let mut stream = TcpStream::connect(&origin, grant).unwrap();
+            stream
+                .configure(&SocketOptions::parse("write=100;").unwrap())
+                .unwrap();
+            write_until_it_times_out(|bytes| stream.write_all(bytes));
+            assert!(stream.io().accepted() < MAX_TCP_WRITE_BYTES);
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_tls_write_to_a_peer_that_does_not_read_times_out() {
+        let server_config = TlsServerConfig::from_der(
+            vec![include_bytes!("../testdata/tls-loopback-cert.der").to_vec()],
+            include_bytes!("../testdata/tls-loopback-key.der").to_vec(),
+            false,
+        )
+        .unwrap();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let (origin, grant) = loopback_grant(reserved.local_addr().unwrap(), "https");
+        reserved.set_nonblocking(true).unwrap();
+        let (done, keep_open) = tokio::sync::oneshot::channel::<()>();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let listener = tokio::net::TcpListener::from_std(reserved).unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&server_config.0));
+                let stream = acceptor.accept(socket).await.unwrap();
+                let _ = keep_open.await;
+                drop(stream);
+            });
+        });
+        let outcome = Executor::new().run_with_root(move || {
+            let mut stream = TlsClientStream::connect_with_trust_roots(
+                &origin,
+                grant,
+                vec![include_bytes!("../testdata/tls-loopback-root.der").to_vec()],
+                false,
+            )
+            .unwrap();
+            stream
+                .configure(&SocketOptions::parse("write=100;").unwrap())
+                .unwrap();
+            write_until_it_times_out(|bytes| stream.write_all(bytes));
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+        done.send(()).unwrap();
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_connection_that_is_never_answered_obeys_the_connect_timeout() {
+        // A listener that accepts nothing and whose queue is full drops
+        // further connection requests.
+        let listener = socket2::Socket::new(
+            socket2::Domain::IPV4,
+            socket2::Type::STREAM,
+            Some(socket2::Protocol::TCP),
+        )
+        .unwrap();
+        listener
+            .bind(&SocketAddr::from(([127, 0, 0, 1], 0)).into())
+            .unwrap();
+        listener.listen(1).unwrap();
+        let address = listener.local_addr().unwrap().as_socket().unwrap();
+        let mut queued = Vec::new();
+        while queued.len() < 512 {
+            match std::net::TcpStream::connect_timeout(&address, Duration::from_millis(100)) {
+                Ok(stream) => queued.push(stream),
+                Err(_) => break,
+            }
+        }
+        if queued.len() == 512 {
+            skipped("this host keeps accepting with a full listen queue");
+            return;
+        }
+        let (origin, grant) = loopback_grant(address, "tcp");
+        let outcome = Executor::new().run_with_root(move || {
+            let started = Instant::now();
+            let result = TcpStream::connect_origin(
+                NetworkOrigin::parse(&origin).unwrap(),
+                grant,
+                DEFAULT_NETWORK_TIMEOUT,
+                &SocketOptions::parse("connect=200;").unwrap(),
+            );
+            assert_eq!(result.err(), Some(NetworkTransportError::Timeout));
+            assert!(started.elapsed() < Duration::from_secs(5));
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    /// Loopback never makes a datagram send wait, so what can be checked is
+    /// that the option is held and a send under it still completes.
+    #[test]
+    fn a_udp_write_timeout_is_applied_to_sends() {
+        let receiver = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let destination = receiver.local_addr().unwrap();
+        let reservation = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+        let local = reservation.local_addr().unwrap();
+        drop(reservation);
+        let grant = Arc::new(
+            EffectiveNetworkGrant::from_verified_datagram_scopes(
+                std::iter::empty(),
+                std::iter::empty(),
+                [format!("udp://{destination}")],
+                [local.to_string()],
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+                false,
+            )
+            .unwrap(),
+        );
+        let outcome = Executor::new().run_with_root(move || {
+            let mut socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
+            socket
+                .configure(&SocketOptions::parse("write=750;").unwrap())
+                .unwrap();
+            assert_eq!(
+                socket.options.write_timeout,
+                Some(Duration::from_millis(750))
+            );
+            assert_eq!(
+                socket.send_to(b"ping", destination, Duration::from_secs(1)),
+                Ok(4)
+            );
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn an_approved_membership_on_a_named_interface_is_joined_and_left() {
+        let Some(interface) = if_addrs::get_if_addrs()
+            .unwrap_or_default()
+            .into_iter()
+            .find_map(|interface| match interface.ip() {
+                IpAddr::V4(v4)
+                    if interface.oper_status == if_addrs::IfOperStatus::Up
+                        && !interface.is_loopback()
+                        && !interface.is_p2p =>
+                {
+                    Some(MulticastInterface {
+                        index: crate::network_interfaces::interface_index(&interface.name),
+                        name: interface.name,
+                        v4,
+                    })
+                }
+                _ => None,
+            })
+        else {
+            skipped("this host has no interface that can join a multicast group");
+            return;
+        };
+        let reservation = std::net::UdpSocket::bind("0.0.0.0:0").unwrap();
+        let local = reservation.local_addr().unwrap();
+        drop(reservation);
+        let group: IpAddr = "239.1.2.3".parse().unwrap();
+        let grant = Arc::new(
+            EffectiveNetworkGrant::from_verified_datagram_scopes(
+                std::iter::empty(),
+                std::iter::empty(),
+                std::iter::empty(),
+                [local.to_string()],
+                std::iter::empty(),
+                [format!("{group}%{}", interface.name)],
+                std::iter::empty(),
+                std::iter::empty(),
+                false,
+            )
+            .unwrap(),
+        );
+        let outcome = Executor::new().run_with_root(move || {
+            let mut socket = UdpDatagramSocket::bind(local, grant, Duration::from_secs(1)).unwrap();
+            // Consent for the named interface is not consent for the default.
+            assert_eq!(
+                socket.join_multicast(group),
+                Err(NetworkTransportError::PermissionDenied)
+            );
+            assert_eq!(socket.join_multicast_on(group, Some(&interface)), Ok(()));
+            assert_eq!(socket.leave_multicast_on(group, Some(&interface)), Ok(()));
+            assert!(socket.multicast_memberships.is_empty());
+            assert_eq!(
+                socket.leave_multicast_on(group, Some(&interface)),
+                Err(NetworkTransportError::InvalidAddress)
+            );
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
     }
 
     #[test]

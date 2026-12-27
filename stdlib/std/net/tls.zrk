@@ -1,6 +1,9 @@
 package std.net.tls;
 
+// `Stringifiable` exists only when std.io is loaded, which `#override` needs.
+import { Stringifiable } from std.io;
 import { NetworkCause } from std.net::cause;
+import { DNSResolver } from std.net::dns;
 import { TLSOptions } from std.net::options;
 
 share enum TLSError {
@@ -40,15 +43,23 @@ share enum TLSPeerCertificateFingerprint {
     Sha256(value: String),
 }
 
-share class TLSResourceError implements Error {
+share class TLSResourceError implements Error, Stringifiable {
     private inmut reason: TLSError;
+    // The platform cause as it was when this error was made.
+    private inmut platform: NetworkCause?;
 
-    construct(reason: TLSError) { this.reason = reason; }
+    construct(reason: TLSError) {
+        this.reason = reason;
+        this.platform = NetworkCause.last();
+    }
+
+    // The captured cause is read through `cause`, not printed.
+    #override to_string(): String { return "TLSResourceError(reason: " + this.reason.to_string() + ")"; }
 
     message(): String { return this.reason.to_string(); }
     code(): String { return "TLS_RESOURCE"; }
     cause(): Error? {
-        match NetworkCause.last() {
+        match this.platform {
             null => { return null; }
             found => { return found; }
         };
@@ -57,10 +68,175 @@ share class TLSResourceError implements Error {
 
 // TLS 1.3, system trust roots, SNI, and hostname/certificate validation are
 // the defaults. TLS 1.2 is enabled only by explicitly passing allow_tls12.
+// TLS settings as one immutable, validated value: protocol bounds, trust
+// roots, identity, protocol names, the server name to verify, and session
+// resumption. Each value keeps its own sessions, in memory.
+share enum TLSVersion {
+    Tls12,
+    Tls13,
+}
+
+share class TLSConfiguration implements Stringifiable {
+    private inmut settings_value: String;
+    private inmut data_value: Array<Byte>;
+
+    private construct(settings: String, data: Array<Byte>) {
+        this.settings_value = settings;
+        this.data_value = data;
+    }
+
+    // Without `roots` the platform trust store is used. An identity is a
+    // certificate chain and its key; a listener requires one, and requires a
+    // certificate of every client when it is also given `roots`. An empty
+    // array means the setting is absent.
+    static create(
+        roots: Array<Array<Byte>> = Array(0),
+        certificate_chain: Array<Array<Byte>> = Array(0),
+        private_key: Array<Byte> = Array(0),
+        protocols: Array<String> = Array(0),
+        server_name: String? = null,
+        min_protocol: TLSVersion = TLSVersion.Tls13,
+        max_protocol: TLSVersion = TLSVersion.Tls13,
+        resumption: Boolean = false,
+    ): Result<TLSConfiguration, TLSError> {
+        mut name: String = "";
+        match server_name {
+            null => {}
+            found => {
+                if found == "" || found.contains("|") || found.contains("\n") {
+                    return TLSConfiguration.create_error(TLSError.InvalidServerName);
+                }
+                name = found;
+            }
+        };
+
+        mut size: UInt64 = 16 as UInt64;
+        for block in roots { size += 4 + block.length; }
+        for block in certificate_chain { size += 4 + block.length; }
+        size += private_key.length;
+        for protocol in protocols { size += 4 + protocol.bytes().length; }
+        if size > 2097152 {
+            return TLSConfiguration.create_error(TLSError.BufferLimitExceeded);
+        }
+        mut data: Array<Byte> = Array(size);
+        mut cursor = TLSConfiguration.write_length(data, 0 as UInt64, roots.length);
+        for block in roots {
+            cursor = TLSConfiguration.write_block(data, cursor, block);
+        }
+        cursor = TLSConfiguration.write_length(data, cursor, certificate_chain.length);
+        for block in certificate_chain {
+            cursor = TLSConfiguration.write_block(data, cursor, block);
+        }
+        cursor = TLSConfiguration.write_block(data, cursor, private_key);
+        cursor = TLSConfiguration.write_length(data, cursor, protocols.length);
+        for protocol in protocols {
+            inmut name_bytes = protocol.bytes();
+            cursor = TLSConfiguration.write_length(data, cursor, name_bytes.length);
+            for byte in name_bytes {
+                data[cursor] = byte;
+                cursor += 1;
+            }
+        }
+
+        mut none: Array<Byte> = Array(0);
+        inmut id = match TLSConfiguration.operation_native(100, 0 as UInt64, "", none) {
+            Ok(number) => number;
+            Error(_) => "0";
+        };
+        inmut lowest = TLSConfiguration.version_number(min_protocol);
+        inmut highest = TLSConfiguration.version_number(max_protocol);
+        mut resume: String = "false";
+        if resumption { resume = "true"; }
+        inmut settings = id + "|" + lowest + "|" + highest + "|" + resume + "|" + name;
+        return match TLSConfiguration.operation_native(96, 0 as UInt64, settings, data) {
+            Ok(_) => TLSConfiguration.create_ok(TLSConfiguration(settings, data));
+            Error(error) => TLSConfiguration.create_error(error);
+        };
+    }
+
+    // The key material is never printed.
+    #override to_string(): String { return "TLSConfiguration(<redacted>)"; }
+
+    settings(): String { return this.settings_value; }
+    data(): Array<Byte> { return this.data_value; }
+
+    private static version_number(version: TLSVersion): String {
+        return match version {
+            TLSVersion.Tls12 => "12";
+            TLSVersion.Tls13 => "13";
+        };
+    }
+
+    private static write_length(data: Array<Byte>, cursor: UInt64, length: UInt64): UInt64 {
+        data[cursor] = (length % 256) as Byte;
+        data[cursor + 1] = ((length / 256) % 256) as Byte;
+        data[cursor + 2] = ((length / 65536) % 256) as Byte;
+        data[cursor + 3] = ((length / 16777216) % 256) as Byte;
+        return cursor + 4;
+    }
+
+    private static write_block(data: Array<Byte>, cursor: UInt64, block: Array<Byte>): UInt64 {
+        mut position = TLSConfiguration.write_length(data, cursor, block.length);
+        for byte in block {
+            data[position] = byte;
+            position += 1;
+        }
+        return position;
+    }
+
+    private static create_ok(value: TLSConfiguration): Result<TLSConfiguration, TLSError> {
+        return Ok(value);
+    }
+
+    private static create_error(error: TLSError): Result<TLSConfiguration, TLSError> {
+        return Error(error);
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
+    }
+}
+
 share class TLSStream implements Resource<TLSResourceError> {
     private inmut handle: UInt64;
 
     private construct(handle: UInt64) { this.handle = handle; }
+
+    // Connects with the settings of `configuration`; `options` sets the socket
+    // and time limits.
+    static connect_with_configuration(
+        endpoint: String,
+        configuration: TLSConfiguration,
+        options: TLSOptions? = null,
+    ): Result<TLSStream, TLSError> {
+        mut encoded: String = "";
+        match options {
+            null => {}
+            found => { encoded = found.encoded(); }
+        };
+        inmut text = configuration.settings() + "\n" + encoded + "\n" + endpoint;
+        inmut data = configuration.data();
+        return match TLSStream.operation_native(97, 0 as UInt64, text, data) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TLSStream.connect_ok(TLSStream(handle));
+                Error(_) => TLSStream.connect_error(TLSError.Io);
+            };
+            Error(error) => TLSStream.connect_error(error);
+        };
+    }
+
+    // Whether the handshake resumed an earlier session of its configuration.
+    resumed(): Boolean {
+        return match TLSStream.run(54, this.handle, "") {
+            Ok(text) => text == "true";
+            Error(_) => false;
+        };
+    }
 
     static connect(endpoint: String): Result<TLSStream, TLSError> {
         return match TLSStream.connect_native(endpoint) {
@@ -135,6 +311,31 @@ share class TLSStream implements Resource<TLSResourceError> {
     }
 
     // Empty roots select the platform trust store. TLS 1.2 is opt-in.
+    // Resolves the host name through `resolver` and no other way. Its server
+    // needs consent besides the endpoint's own. `connect` of `options` sets
+    // the time limit.
+    static connect_with_resolver(
+        endpoint: String,
+        resolver: DNSResolver,
+        options: TLSOptions? = null,
+    ): Result<TLSStream, TLSError> {
+        inmut settings = resolver.settings();
+        mut encoded: String = "";
+        match options {
+            null => {}
+            found => { encoded = found.encoded(); }
+        };
+        inmut text = settings + "\n" + encoded + "\n" + endpoint;
+        inmut root = resolver.trust_root();
+        return match TLSStream.operation_native(95, 0 as UInt64, text, root) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TLSStream.connect_ok(TLSStream(handle));
+                Error(_) => TLSStream.connect_error(TLSError.Io);
+            };
+            Error(error) => TLSStream.connect_error(error);
+        };
+    }
+
     static connect_with_options(
         endpoint: String,
         roots_der: Array<Array<Byte>>,
@@ -331,6 +532,31 @@ share class TLSListener implements Resource<TLSResourceError> {
     private inmut handle: UInt64;
 
     private construct(handle: UInt64) { this.handle = handle; }
+
+    // Listens with the settings of `configuration`, which must hold an identity.
+    static bind_with_configuration(
+        endpoint: String,
+        configuration: TLSConfiguration,
+    ): Result<TLSListener, TLSError> {
+        inmut text = configuration.settings() + "\n" + endpoint;
+        inmut data = configuration.data();
+        return match TLSListener.operation_native(98, 0 as UInt64, text, data) {
+            Ok(number) => match UInt64.parse(number) {
+                Ok(handle) => TLSListener.bind_ok(TLSListener(handle));
+                Error(_) => TLSListener.bind_error(TLSError.Io);
+            };
+            Error(error) => TLSListener.bind_error(error);
+        };
+    }
+
+    private static operation_native(
+        op: Int32,
+        handle: UInt64,
+        text: String,
+        data: Array<Byte>,
+    ): Result<String, TLSError> {
+        return Error(TLSError.Closed);
+    }
 
     static bind(
         endpoint: String,

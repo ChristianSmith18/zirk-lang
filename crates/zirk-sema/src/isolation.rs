@@ -5,7 +5,7 @@
 //! package (`std_http$HTTPHeaders`). `$` cannot be written in source.
 
 use std::collections::{HashMap, HashSet};
-use zirk_ast::{ImportDecl, ImportSource, Program};
+use zirk_ast::{ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{DiagnosticSink, SourceMap};
 use zirk_lexer::{Keyword, Token, TokenKind};
 use zirk_parser::Renames;
@@ -25,6 +25,32 @@ fn import_package(import: &ImportDecl) -> Option<&str> {
 fn package_of<'a>(sources: &'a SourceMap, program: &Program) -> &'a str {
     let identity = sources.file(program.span.file).identity();
     identity.map_or("local", |identity| identity.package.as_str())
+}
+
+/// Whether an import leaves the name itself free: its alias cannot be written
+/// in source, or repeats the name once [`settle_private_imports`] ran.
+fn is_private(imported: &ImportName) -> bool {
+    imported
+        .alias
+        .as_ref()
+        .is_some_and(|alias| alias.name.contains('$') || alias.name == imported.name.name)
+}
+
+/// After a file was read with [`renames_for`], imports each privately bound
+/// declaration under the name the file's uses of it now carry. Its alias stays,
+/// equal to the name, so the import still reads as private.
+pub fn settle_private_imports(imports: &mut [ImportDecl]) {
+    for imported in imports.iter_mut().flat_map(|import| &mut import.names) {
+        if let Some(alias) = &imported.alias
+            && alias.name.contains('$')
+        {
+            imported.name = alias.clone();
+        }
+    }
+}
+
+fn qualified(package: &str, name: &str) -> String {
+    format!("{}${name}", package.replace('.', "_"))
 }
 
 /// Chooses which side of each clash is renamed. A type is renamed in the
@@ -77,17 +103,21 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
                     && packages.contains_key(user)
                     && program.imports.iter().any(|import| {
                         import_package(import) == Some(package)
-                            && import.names.iter().any(|imported| {
-                                imported.name.name == *name
-                                    || (is_function
-                                        && is_module_member(
-                                            sources,
-                                            programs,
-                                            package,
-                                            &imported.name.name,
-                                            name,
-                                        ))
-                            })
+                            && import
+                                .names
+                                .iter()
+                                .filter(|i| !is_private(i))
+                                .any(|imported| {
+                                    imported.name.name == *name
+                                        || (is_function
+                                            && is_module_member(
+                                                sources,
+                                                programs,
+                                                package,
+                                                &imported.name.name,
+                                                name,
+                                            ))
+                                })
                     })
             });
             if !keeps_its_name && !imported_beside_its_own {
@@ -176,12 +206,8 @@ fn declares_a_member_or_binding(after: &[Token]) -> bool {
 /// declarations of its own package and those it imports.
 pub fn renames_for(isolated: &IsolatedNames, package: &str, imports: &[ImportDecl]) -> Renames {
     let mut renames = Renames::new();
-    let mut rename = |from: &str, name: &str| {
-        let to = format!("{}${name}", from.replace('.', "_"));
-        renames.insert(name.to_owned(), to);
-    };
     for name in isolated.get(package).into_iter().flatten() {
-        rename(package, name);
+        renames.insert(name.to_owned(), qualified(package, name));
     }
     for import in imports {
         let Some(from) = import_package(import) else {
@@ -189,8 +215,18 @@ pub fn renames_for(isolated: &IsolatedNames, package: &str, imports: &[ImportDec
         };
         for imported in &import.names {
             let name = &imported.name.name;
-            if isolated.get(from).is_some_and(|names| names.contains(name)) {
-                rename(from, name);
+            let isolated_name = isolated.get(from).is_some_and(|names| names.contains(name));
+            // A privately bound import leaves the file's own uses of the name
+            // alone: only its alias is read as the library's declaration.
+            if let Some(alias) = imported.alias.as_ref().filter(|_| is_private(imported)) {
+                let target = if isolated_name {
+                    qualified(from, name)
+                } else {
+                    name.clone()
+                };
+                renames.insert(alias.name.clone(), target);
+            } else if isolated_name {
+                renames.insert(name.to_owned(), qualified(from, name));
             }
         }
     }

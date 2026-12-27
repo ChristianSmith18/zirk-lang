@@ -24,7 +24,25 @@ const MEMBERS: &[(&str, &[&str])] = &[
         ],
     ),
     ("cause", &["NetworkCause"]),
-    ("dns", &["DNS", "DNSError"]),
+    (
+        "dns",
+        &[
+            "DNS",
+            "DNSAddressAnswer",
+            "DNSError",
+            "DNSMXAnswer",
+            "DNSNameAnswer",
+            "DNSQueryError",
+            "DNSResolver",
+            "DNSSECPolicy",
+            "DNSSECStatus",
+            "DNSSRVAnswer",
+            "DNSTXTAnswer",
+            "MXRecord",
+            "SRVRecord",
+            "TXTRecord",
+        ],
+    ),
     (
         "interfaces",
         &[
@@ -69,6 +87,7 @@ const MEMBERS: &[(&str, &[&str])] = &[
     (
         "tls",
         &[
+            "TLSConfiguration",
             "TLSError",
             "TLSListener",
             "TLSNegotiatedALPN",
@@ -76,6 +95,7 @@ const MEMBERS: &[(&str, &[&str])] = &[
             "TLSReadResult",
             "TLSResourceError",
             "TLSStream",
+            "TLSVersion",
         ],
     ),
     (
@@ -174,8 +194,82 @@ fn imports(tokens: &[Token]) -> Vec<Import> {
     found
 }
 
+/// `$` cannot be written in source, and diagnostics show what follows it.
+fn private_alias(qualifier: &str, name: &str) -> String {
+    format!("{qualifier}${name}")
+}
+
+/// Where the qualifier means a local value instead of the namespace: from each
+/// place that binds it to the end of the block that binding lives in.
+fn shadowed_ranges(
+    tokens: &[Token],
+    qualifier: &str,
+    import: std::ops::Range<usize>,
+) -> Vec<std::ops::Range<usize>> {
+    let kind = |at: usize| tokens.get(at).map(|token| &token.kind);
+    let mut ranges = Vec::new();
+    for at in 0..tokens.len() {
+        // The namespace is only ever written before a `.`.
+        if import.contains(&at)
+            || identifier(tokens.get(at)) != Some(qualifier)
+            || is_dot(tokens.get(at + 1))
+            || (at > 0 && is_dot(tokens.get(at - 1)))
+        {
+            continue;
+        }
+        // Inside parentheses it is a parameter or a pattern binding, which
+        // covers the block or the expression that follows.
+        let mut depth = 0i32;
+        let in_parentheses = tokens[..at].iter().rev().any(|token| match token.kind {
+            TokenKind::RParen => {
+                depth += 1;
+                false
+            }
+            TokenKind::LParen if depth == 0 => true,
+            TokenKind::LParen => {
+                depth -= 1;
+                false
+            }
+            _ => false,
+        });
+        let (mut braces, mut parens, mut entered) = (0i32, 0i32, false);
+        let mut end = at;
+        while end < tokens.len() {
+            match kind(end) {
+                Some(TokenKind::LBrace) => {
+                    braces += 1;
+                    entered = true;
+                }
+                Some(TokenKind::RBrace) => {
+                    braces -= 1;
+                    if braces < 0 || (in_parentheses && entered && braces == 0) {
+                        break;
+                    }
+                }
+                Some(TokenKind::LParen) => parens += 1,
+                Some(TokenKind::RParen) => parens -= 1,
+                Some(TokenKind::Semicolon) if in_parentheses && braces == 0 && parens <= 0 => break,
+                _ => {}
+            }
+            end += 1;
+        }
+        ranges.push(at..end);
+    }
+    ranges
+}
+
 /// Rewrites the tokens of a file that imports the `Net` namespace. Other files
 /// come back unchanged.
+/// The name `import { Net } from std.net;` binds, if the module has one.
+pub(crate) fn namespace_qualifier(tokens: &[Token]) -> Option<String> {
+    imports(tokens)
+        .into_iter()
+        .filter(|import| import.package == "std.net")
+        .flat_map(|import| import.names)
+        .find(|(name, _, _)| name == "Net")
+        .map(|(_, bound, _)| bound)
+}
+
 pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
     let imports = imports(&tokens);
     let Some((import, qualifier, position)) = imports.iter().find_map(|import| {
@@ -195,12 +289,7 @@ pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
             .find(|(_, members)| members.contains(&name))
             .map(|(module, _)| *module)
     };
-    let already = imports
-        .iter()
-        .filter(|import| import.package.starts_with("std.net"))
-        .flat_map(|import| import.names.iter().map(|(_, bound, _)| bound.clone()))
-        .collect::<Vec<_>>();
-
+    let shadowed = shadowed_ranges(&tokens, &qualifier, import.start..import.end);
     let mut body = Vec::with_capacity(tokens.len());
     let mut used: Vec<(&str, String)> = Vec::new();
     let mut index = 0;
@@ -211,7 +300,8 @@ pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
         }
         let qualified = identifier(tokens.get(index)) == Some(&qualifier)
             && is_dot(tokens.get(index + 1))
-            && !(index > 0 && is_dot(tokens.get(index - 1)));
+            && !(index > 0 && is_dot(tokens.get(index - 1)))
+            && !shadowed.iter().any(|range| range.contains(&index));
         if !qualified {
             body.push(tokens[index].clone());
             index += 1;
@@ -225,12 +315,16 @@ pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
         let name = identifier(tokens.get(member));
         match name.and_then(|name| module_of(name).map(|module| (name, module))) {
             Some((name, module)) if submodule.is_none_or(|(_, expected)| *expected == module) => {
-                if !already.iter().any(|bound| bound == name)
-                    && !used.iter().any(|(_, seen)| seen == name)
-                {
+                if !used.iter().any(|(_, seen)| seen == name) {
                     used.push((module, name.to_owned()));
                 }
-                index = member;
+                // Bound under a name source cannot spell, so the program may
+                // declare or import the same one.
+                body.push(Token {
+                    kind: TokenKind::Identifier(private_alias(&qualifier, name)),
+                    span: tokens[member].span,
+                });
+                index = member + 1;
             }
             // Left as written, so the checker reports the unknown name.
             _ => {
@@ -281,7 +375,7 @@ pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
         let names = used
             .iter()
             .filter(|(used_module, _)| used_module == module)
-            .map(|(_, used)| (used.clone(), used.clone()))
+            .map(|(_, used)| (used.clone(), private_alias(&qualifier, used)))
             .collect::<Vec<_>>();
         if !names.is_empty() {
             statement(&names, Some(module));
@@ -294,6 +388,41 @@ pub fn expand_std_net_namespace(tokens: Vec<Token>) -> Vec<Token> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn expanded(source: &str) -> String {
+        let mut sink = zirk_diagnostics::DiagnosticSink::new();
+        let mut sources = zirk_diagnostics::SourceMap::new();
+        let file = sources.add(zirk_diagnostics::SourceFile::new("test.zrk", source));
+        let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
+        expand_std_net_namespace(tokens)
+            .iter()
+            .filter_map(|token| identifier(Some(token)).map(str::to_owned))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
+    #[test]
+    fn a_member_is_imported_under_a_name_the_program_cannot_declare() {
+        assert_eq!(
+            expanded("import { Net } from std.net; class Port {} inmut p = Net.Port;"),
+            "Port Net$Port std net address Port p Net$Port"
+        );
+    }
+
+    #[test]
+    fn a_local_named_like_the_namespace_is_left_alone() {
+        for source in [
+            "fn f(Net: Holder): Void { Net.Port; }",
+            "fn f(): Void { mut Net = Holder(); Net.Port; }",
+            "fn f(): Void { for Net in all { Net.Port; } }",
+        ] {
+            let source = format!("import {{ Net }} from std.net; {source}");
+            assert!(!expanded(&source).contains('$'), "{source}");
+        }
+        let after = "import { Net } from std.net; fn f(Net: Holder): Void { Net.Port; }\n\
+                     fn g(): Void { Net.Port; }";
+        assert_eq!(expanded(after).matches("Net$Port").count(), 2);
+    }
 
     #[test]
     fn the_table_lists_every_shared_declaration() {

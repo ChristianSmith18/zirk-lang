@@ -5272,7 +5272,7 @@ fn http_method_property_value(variant: &str, property: &str) -> bool {
 /// that suffix is a compiler detail that must never surface in rendered
 /// output (`universal-to-string-and-multiline-strings`).
 fn surface_name(interned: &str) -> &str {
-    interned.split("$local$").next().unwrap_or(interned)
+    ast::declared_name(interned.split("$local$").next().unwrap_or(interned))
 }
 
 /// Converts a frontend type into an IR type.

@@ -302,7 +302,7 @@ fn open_websocket(client: u64, text: &str) -> Result<String, i32> {
 /// The error for a text that cannot be read, in the enum `op` reports.
 fn unreadable_text(op: i32) -> i32 {
     match op {
-        20 | 22 | 23 => HTTP_INVALID_TEXT,
+        20 | 22..=24 => HTTP_INVALID_TEXT,
         21 => INVALID_ORIGIN,
         8 => INVALID_DOCUMENT,
         _ => INVALID_NAME_OR_VALUE,
@@ -315,7 +315,7 @@ fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
         return Ok(());
     }
     Err(match op {
-        20 | 22 | 23 => HTTP_BODY_TOO_LARGE,
+        20 | 22..=24 => HTTP_BODY_TOO_LARGE,
         21 => IDENTITY_TOO_LARGE,
         _ => TOO_LARGE,
     })
@@ -354,6 +354,18 @@ pub unsafe extern "C" fn zirk_http_value_operation(
                 set_identity(handle, &text, &data)
             }
             22 => open_websocket(handle, &text),
+            24 => {
+                let root = unsafe { crate::array::copy_byte_array(data, MAX_DATA_BYTES) }
+                    .ok_or(HTTP_BODY_TOO_LARGE)?;
+                let resolver =
+                    crate::dns::Resolver::parse(&text, root).map_err(|_| HTTP_INVALID_URL)?;
+                crate::http_api::set_client_resolver(handle, resolver)
+                    .map(|()| String::new())
+                    .map_err(|error| match error {
+                        1 => HTTP_PERMISSION_DENIED,
+                        _ => HTTP_TRANSPORT,
+                    })
+            }
             // Empty when the field is absent or unreadable.
             23 => Ok(zirk_runtime_core::http_values::retry_after_delay(
                 &text,

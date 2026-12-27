@@ -69,6 +69,39 @@ impl NetworkInterfaceStatus {
     }
 }
 
+/// Whether `address` is the broadcast address of one of `networks`, each an
+/// interface address with its prefix length. `/31` and `/32` networks have no
+/// broadcast address.
+pub(crate) fn is_directed_broadcast(
+    address: std::net::Ipv4Addr,
+    networks: &[(std::net::Ipv4Addr, u8)],
+) -> bool {
+    networks.iter().any(|&(host, prefix)| {
+        (1..31).contains(&prefix) && u32::from(address) == u32::from(host) | (u32::MAX >> prefix)
+    })
+}
+
+/// Whether a datagram to `address` reaches more than one host: the limited
+/// broadcast address, or the broadcast address of a network this host is on.
+/// The interfaces are read for this decision only and never exposed.
+pub(crate) fn is_broadcast_destination(address: IpAddr) -> bool {
+    let IpAddr::V4(address) = address else {
+        return false;
+    };
+    if address.is_broadcast() {
+        return true;
+    }
+    let networks = if_addrs::get_if_addrs()
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|interface| match interface.addr {
+            if_addrs::IfAddr::V4(v4) => Some((v4.ip, v4.prefixlen)),
+            if_addrs::IfAddr::V6(_) => None,
+        })
+        .collect::<Vec<_>>();
+    is_directed_broadcast(address, &networks)
+}
+
 /// Reads a stable, bounded snapshot. Any record that cannot be represented
 /// within the public bounds fails the whole operation instead of returning a
 /// silently truncated or partial view.
@@ -144,6 +177,24 @@ fn snapshot_network_interfaces_with(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_networks_broadcast_address_is_told_apart_from_its_hosts() {
+        let networks = [
+            ("192.168.1.20".parse().unwrap(), 24),
+            ("10.4.0.9".parse().unwrap(), 14),
+            ("172.16.0.1".parse().unwrap(), 31),
+            ("203.0.113.7".parse().unwrap(), 32),
+        ];
+        let broadcast = |text: &str| is_directed_broadcast(text.parse().unwrap(), &networks);
+        assert!(broadcast("192.168.1.255"));
+        assert!(broadcast("10.7.255.255"));
+        assert!(!broadcast("192.168.1.254"));
+        assert!(!broadcast("192.168.2.255"));
+        assert!(!broadcast("10.4.255.255"));
+        assert!(!broadcast("172.16.0.1"));
+        assert!(!broadcast("203.0.113.7"));
+    }
 
     fn grant(inspect_interfaces: bool) -> EffectiveNetworkGrant {
         EffectiveNetworkGrant::from_verified_network_scopes(

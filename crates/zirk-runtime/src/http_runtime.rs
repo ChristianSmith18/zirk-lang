@@ -2698,6 +2698,13 @@ impl HttpClientPool {
         self.cookies = Some(jar);
     }
 
+    /// Forgets every idle connection.
+    pub(crate) fn drop_connections(&mut self) {
+        self.connections.clear();
+        #[cfg(feature = "http3")]
+        self.http3_connections.clear();
+    }
+
     /// Presents `resolver`'s certificate to `origins` and to nothing else.
     /// Idle connections are dropped so none predates the identity.
     pub(crate) fn set_client_identity(

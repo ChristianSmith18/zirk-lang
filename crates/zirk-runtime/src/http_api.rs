@@ -35,7 +35,27 @@ struct OwnedHttpClient {
     request_slots: crate::sync_primitives::CooperativeSemaphore,
     close_gate: crate::sync_primitives::CooperativeSemaphore,
     pool: Mutex<crate::http_runtime::HttpClientPool>,
+    /// Chosen with `use_resolver`; the system's resolver otherwise.
+    resolver: Mutex<Option<crate::dns::Resolver>>,
     closed: AtomicBool,
+}
+
+impl OwnedHttpClient {
+    /// `grant` with host names resolved as this client was told to.
+    fn resolved(
+        &self,
+        grant: Arc<zirk_runtime_core::network_policy::EffectiveNetworkGrant>,
+    ) -> Result<Arc<zirk_runtime_core::network_policy::EffectiveNetworkGrant>, i32> {
+        let chosen = self
+            .resolver
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone();
+        match chosen {
+            Some(resolver) => crate::dns::for_connections(resolver, grant).map_err(|_| 1),
+            None => Ok(grant),
+        }
+    }
 }
 
 enum PreparedHttpClientRequest {
@@ -2634,6 +2654,7 @@ fn create_http_client_config_with_timeouts_and_protocol(
                 gate,
                 request_slots,
                 close_gate,
+                resolver: Mutex::new(None),
                 pool: Mutex::new(pool),
                 closed: AtomicBool::new(false),
             }),
@@ -2689,6 +2710,18 @@ unsafe fn copy_http_trust_roots(roots: *mut c_void) -> Option<Vec<Vec<u8>>> {
 /// Runs `change` on an open client's pool, serialized with its requests.
 /// Errors are `0` closed or unknown, `1` owned by another project, `7`
 /// cancelled.
+/// Resolves the client's host names through `resolver` from now on. Idle
+/// connections are dropped so none predates the choice.
+pub(crate) fn set_client_resolver(handle: u64, resolver: crate::dns::Resolver) -> Result<(), i32> {
+    with_client_pool(handle, |pool| pool.drop_connections())?;
+    let client = client_by_handle(handle).ok_or(0)?;
+    *client
+        .resolver
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(resolver);
+    Ok(())
+}
+
 pub(crate) fn with_client_pool<T>(
     handle: u64,
     change: impl FnOnce(&mut crate::http_runtime::HttpClientPool) -> T,
@@ -2862,6 +2895,7 @@ pub unsafe extern "C" fn zirk_http_client_request(
             client.proxy_origin.as_deref(),
         )
         .map_err(|_| 1)?;
+        let grant = client.resolved(grant)?;
         if client.closed.load(Ordering::Acquire) {
             return Err(0);
         }
@@ -3067,6 +3101,7 @@ pub unsafe extern "C" fn zirk_http_client_request_stream(
             client.proxy_origin.as_deref(),
         )
         .map_err(|_| 1)?;
+        let grant = client.resolved(grant)?;
         if client.closed.load(Ordering::Acquire) {
             return Err(0);
         }
@@ -3354,6 +3389,7 @@ pub(crate) fn connect_client_websocket(
             _ => 0,
         },
     )?;
+    let grant = client_by_handle(client).ok_or(2)?.resolved(grant)?;
     // The pool is released before the handshake suspends this task.
     let (tls, timeouts) = with_client_pool(client, |pool| pool.websocket_settings(&url.origin()))
         .map_err(|error| match error {
@@ -5061,6 +5097,7 @@ mod tests {
             gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
             request_slots: crate::sync_primitives::CooperativeSemaphore::new(8, 8).unwrap(),
             close_gate: crate::sync_primitives::CooperativeSemaphore::new(1, 1).unwrap(),
+            resolver: Mutex::new(None),
             pool: Mutex::new(
                 crate::http_runtime::HttpClientPool::new_shared(
                     1,

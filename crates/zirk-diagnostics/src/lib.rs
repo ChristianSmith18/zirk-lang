@@ -32,6 +32,24 @@ pub use source::{FileId, SourceFile, SourceIdentity, SourceMap, Span};
 /// It is a label rather than a number because the roadmap has `3b` and `7b`:
 /// they were inserted between existing phases without renumbering the ones
 /// that follow, which had been stable since the roadmap was written.
+/// Drops the qualifier of every `owner$Name` in `text`.
+pub fn written_names(text: &str) -> String {
+    let word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut out = String::with_capacity(text.len());
+    let mut rest = text;
+    while let Some(at) = rest.find('$') {
+        let (before, after) = (&rest[..at], &rest[at + 1..]);
+        if after.starts_with(word) && before.ends_with(word) {
+            out.push_str(before.trim_end_matches(word));
+        } else {
+            out.push_str(&rest[..=at]);
+        }
+        rest = after;
+    }
+    out.push_str(rest);
+    out
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Phase(&'static str);
 
@@ -324,6 +342,21 @@ impl DiagnosticSink {
     pub fn emit(&mut self, mut diagnostic: Diagnostic) {
         if self.warnings_as_errors && diagnostic.severity == Severity::Warning {
             diagnostic.severity = Severity::Error;
+        }
+
+        // A loader may read a declaration under a qualified name, `owner$Name`;
+        // what a person reads is the name as written.
+        for text in [
+            Some(&mut diagnostic.message),
+            diagnostic.cause.as_mut(),
+            diagnostic.help.as_mut(),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if text.contains('$') {
+                *text = written_names(text);
+            }
         }
 
         if self.diagnostics.len() >= MAX_DIAGNOSTICS {

@@ -550,7 +550,7 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
 }
 
 fn is_ipv4_broadcast(address: std::net::SocketAddr) -> bool {
-    matches!(address.ip(), std::net::IpAddr::V4(address) if address.is_broadcast())
+    crate::network_interfaces::is_broadcast_destination(address.ip())
 }
 
 fn operation_description(capability: &str) -> &'static str {

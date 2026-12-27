@@ -226,9 +226,48 @@ pub struct EffectiveNetworkGrant {
     local_connect_endpoints: BTreeSet<String>,
     local_listen_endpoints: BTreeSet<String>,
     inspect_interfaces: bool,
+    name_resolver: Option<NameResolver>,
 }
 
+/// The resolver a host chose for the connections made under a grant. It names
+/// no authority: every address it answers is authorized like any other.
+#[derive(Clone)]
+pub struct NameResolver(std::sync::Arc<dyn std::any::Any + Send + Sync>);
+
+impl NameResolver {
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl std::fmt::Debug for NameResolver {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("NameResolver")
+    }
+}
+
+impl PartialEq for NameResolver {
+    fn eq(&self, other: &Self) -> bool {
+        std::sync::Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for NameResolver {}
+
 impl EffectiveNetworkGrant {
+    /// The same authority, resolving host names through `resolver`.
+    pub fn with_name_resolver(
+        mut self,
+        resolver: std::sync::Arc<dyn std::any::Any + Send + Sync>,
+    ) -> Self {
+        self.name_resolver = Some(NameResolver(resolver));
+        self
+    }
+
+    pub fn name_resolver(&self) -> Option<&NameResolver> {
+        self.name_resolver.as_ref()
+    }
+
     /// Creates a policy object from scopes that have already passed approval
     /// verification in the trusted host.
     pub fn from_verified_scopes(
@@ -343,7 +382,9 @@ impl EffectiveNetworkGrant {
                     .parse::<SocketAddr>()
                     .map_err(|_| NetworkPolicyError::AddressNotAllowed)?;
                 if address.port() == 0
-                    || !matches!(address.ip(), IpAddr::V4(ip) if ip.is_broadcast())
+                    // A network's own broadcast address depends on the
+                    // host's interfaces, which the transport reads.
+                    || !address.is_ipv4()
                     || destination != format!("udp://{address}")
                 {
                     return Err(NetworkPolicyError::AddressNotAllowed);
@@ -386,6 +427,7 @@ impl EffectiveNetworkGrant {
             local_connect_endpoints,
             local_listen_endpoints,
             inspect_interfaces,
+            name_resolver: None,
         })
     }
 

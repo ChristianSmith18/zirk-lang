@@ -85,6 +85,7 @@ mod map;
 mod memory;
 // Bounded native-work pool foundation; it accepts Rust-owned jobs only and is
 // not yet the launcher for managed Zirk `Thread.run` closures.
+mod dns;
 #[allow(dead_code)]
 mod managed_blocking;
 mod native_slice;
@@ -100,6 +101,7 @@ mod network_values;
 mod object;
 mod ordered;
 pub mod permissions;
+mod tls_configuration;
 // The `parallel` CPU-region worker pool (`ADR-019`, `parallel-cpu-regions`).
 // Staged at pool size 1 until the stop-the-world safepoint collector lands;
 // the C-ABI surface (`zirk_rt_pool_submit` / `_join` / `zirk_rt_safepoint_poll`)

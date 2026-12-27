@@ -19418,6 +19418,13 @@ fn report(): Void {{
     }};
 }}
 
+fn show(error: Net.TCPResourceError): Void {{
+    match error.cause() {{
+        null => stdout.println("no cause");
+        cause => stdout.println(cause.message());
+    }};
+}}
+
 fn main(): Void {{
     report();
     match Net.TCPStream.connect("tcp://127.0.0.1:{closed}") {{
@@ -19425,13 +19432,21 @@ fn main(): Void {{
         Error(error) => stdout.println(error);
     }};
     report();
+    // An error keeps the cause it was made with.
+    inmut held = Net.TCPResourceError(Net.TCPError.Io);
+    match Net.IPAddress.parse("127.0.0.1") {{
+        Ok(_) => report();
+        Error(error) => stdout.println(error);
+    }};
+    show(held);
+    show(Net.TCPResourceError(Net.TCPError.Io));
 }}
 "#
         ),
     );
     assert_eq!(
         stdout,
-        "no cause\nIo\nconnection_refused\ntrue\nconnection_refused\n"
+        "no cause\nIo\nconnection_refused\ntrue\nconnection_refused\nno cause\nconnection_refused\nno cause\n"
     );
 }
 
@@ -19843,5 +19858,235 @@ fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() 
         output.stderr.contains("E0421"),
         "stderr:\n{}",
         output.stderr
+    );
+}
+
+// Nothing is sent to a resolver, or to a destination, without consent for both
+// the name and the resolver's own server.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_dns_needs_consent_for_the_name_and_for_the_resolver() {
+    let resolver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    resolver.set_nonblocking(true).unwrap();
+    let port = resolver.local_addr().unwrap().port();
+    let (stdout, _) = run_net_program(
+        "std_net_dns_consent",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://allowed.test".to_owned(),
+                "tcp://allowed.test:80".to_owned(),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSResolver, DNSSECPolicy }} from std.net::dns;
+import {{ SocketAddress, IPAddress }} from std.net::address;
+import {{ TCPStream }} from std.net::tcp;
+import {{ HTTPClient }} from std.http;
+import {{ stdout }} from std.io;
+
+fn ask(resolver: DNSResolver, name: String): Void {{
+    match resolver.query_a(name) {{
+        Ok(_) => stdout.println("answered");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn run(address: IPAddress): Void {{
+    match DNSResolver.over_tls(SocketAddress(address, {port} as UInt16), "resolver.test") {{
+        Error(error) => stdout.println(error);
+        Ok(resolver) => {{
+            ask(resolver, "blocked.test");
+            ask(resolver, "allowed.test");
+            ask(resolver.with_dnssec(DNSSECPolicy.Require), "allowed.test");
+            match TCPStream.connect_with_resolver("tcp://allowed.test:80", resolver) {{
+                Ok(_) => stdout.println("connected");
+                Error(error) => stdout.println(error);
+            }};
+            match HTTPClient.create() {{
+                Ok(client) => match client.use_resolver(resolver) {{
+                    Ok(_) => stdout.println("chosen");
+                    Error(error) => stdout.println(error);
+                }};
+                Error(error) => stdout.println(error);
+            }};
+        }}
+    }};
+}}
+
+fn main(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => run(address);
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "PermissionDenied\nPermissionDenied\nPermissionDenied\nPermissionDenied\nchosen\n"
+    );
+    assert!(resolver.accept().is_err(), "nothing reached the resolver");
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_an_unreachable_encrypted_resolver_has_no_fallback() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (stdout, _) = run_net_program(
+        "std_net_dns_unreachable",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://allowed.test".to_owned(),
+                format!("tls://127.0.0.1:{closed}"),
+                format!("https://127.0.0.1:{closed}"),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSResolver }} from std.net::dns;
+import {{ SocketAddress, IPAddress }} from std.net::address;
+import {{ stdout }} from std.io;
+
+fn ask(resolver: DNSResolver): Void {{
+    match resolver.query_a("allowed.test") {{
+        Ok(_) => stdout.println("answered");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn run(address: IPAddress): Void {{
+    inmut server = SocketAddress(address, {closed} as UInt16);
+    match DNSResolver.over_tls(server, "resolver.test") {{
+        Ok(resolver) => ask(resolver);
+        Error(error) => stdout.println(error);
+    }};
+    match DNSResolver.over_https(server, "resolver.test") {{
+        Ok(resolver) => ask(resolver);
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn main(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => run(address);
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "Unreachable\nUnreachable\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_tls_configuration_keeps_its_sessions_to_itself() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("https://127.0.0.1:{port}");
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    certificate.to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(private_key.to_vec())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            let connection = tokio_rustls::rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+            let mut request = [0; 4];
+            // A client that refuses the certificate ends the handshake here.
+            if std::io::Read::read_exact(&mut tls, &mut request).is_ok() {
+                let _ = std::io::Write::write_all(&mut tls, b"pong");
+                tls.conn.send_close_notify();
+                let _ = tls.conn.complete_io(&mut tls.sock);
+            }
+        }
+    });
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der")
+        .iter()
+        .map(|byte| format!("{byte} as Byte"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (stdout, _) = run_net_program(
+        "std_net_tls_configuration",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [origin.clone()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TLSConfiguration, TLSStream }} from std.net::tls;
+import {{ stdout }} from std.io;
+
+fn use_once(configuration: TLSConfiguration): Void {{
+    match TLSStream.connect_with_configuration("{origin}", configuration) {{
+        Error(error) => stdout.println(error);
+        Ok(stream) => {{
+            mut request: Array<Byte> = [112 as Byte, 105 as Byte, 110 as Byte, 103 as Byte];
+            _ = stream.write_all(request);
+            _ = stream.read(4);
+            stdout.println(stream.resumed());
+        }}
+    }};
+}}
+
+fn twice(configuration: TLSConfiguration): Void {{
+    use_once(configuration);
+    use_once(configuration);
+}}
+
+fn main(): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    match TLSConfiguration.create(roots: roots, resumption: true) {{
+        Ok(configuration) => {{
+            stdout.println(configuration);
+            twice(configuration);
+        }}
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(roots: roots, resumption: true) {{
+        Ok(configuration) => use_once(configuration);
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(roots: roots) {{
+        Ok(configuration) => twice(configuration);
+        Error(error) => stdout.println(error);
+    }};
+    // The name given is the one verified.
+    match TLSConfiguration.create(roots: roots, server_name: "other.test") {{
+        Ok(configuration) => use_once(configuration);
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(server_name: "not a name") {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(certificate_chain: roots) {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "TLSConfiguration(<redacted>)\nfalse\ntrue\nfalse\nfalse\nfalse\nTlsHandshake\nInvalidServerName\nInvalidConfiguration\n"
     );
 }

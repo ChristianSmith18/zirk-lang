@@ -1,5 +1,7 @@
 package std.net.local;
 
+// `Stringifiable` exists only when std.io is loaded, which `#override` needs.
+import { Stringifiable } from std.io;
 import { NetworkCause } from std.net::cause;
 import { LocalOptions } from std.net::options;
 
@@ -31,14 +33,22 @@ share enum LocalStaleEndpointPolicy {
     RemoveStaleSocket,
 }
 
-share class LocalResourceError implements Error {
+share class LocalResourceError implements Error, Stringifiable {
     private inmut reason: LocalError;
+    // The platform cause as it was when this error was made.
+    private inmut platform: NetworkCause?;
 
-    construct(reason: LocalError) { this.reason = reason; }
+    construct(reason: LocalError) {
+        this.reason = reason;
+        this.platform = NetworkCause.last();
+    }
+
+    // The captured cause is read through `cause`, not printed.
+    #override to_string(): String { return "LocalResourceError(reason: " + this.reason.to_string() + ")"; }
     message(): String { return this.reason.to_string(); }
     code(): String { return "LOCAL_RESOURCE"; }
     cause(): Error? {
-        match NetworkCause.last() {
+        match this.platform {
             null => { return null; }
             found => { return found; }
         };
