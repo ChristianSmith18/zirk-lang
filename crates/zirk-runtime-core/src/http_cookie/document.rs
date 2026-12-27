@@ -4,6 +4,7 @@
 //! `Set-Cookie` field and stored by the same code as a received one, so the
 //! domain, public-suffix, prefix, security, and size rules cannot diverge.
 
+use std::collections::HashSet;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -227,14 +228,26 @@ impl CookieJar {
         if parsed.cookies.len() > MAX_COOKIES {
             return Err(CookieError::TooLarge);
         }
+        self.prune_expired(now);
         let mut staged = self.clone();
         let mut restored = 0;
+        let mut scopes = HashSet::new();
         for cookie in &parsed.cookies {
             if cookie
                 .expires
                 .is_some_and(|expires| expires <= unix_seconds(now))
             {
                 continue;
+            }
+            // A jar holds one cookie per scope, so a repeated one is not a
+            // document this jar wrote.
+            if !scopes.insert((&cookie.name, &cookie.domain, &cookie.path)) {
+                return Err(CookieError::InvalidDocument);
+            }
+            // The document is not a secure origin with respect to the cookies
+            // this jar already holds.
+            if !cookie.secure && self.overlays_secure(&cookie.name, &cookie.domain, &cookie.path) {
+                return Err(CookieError::SecureOverlay);
             }
             staged.restore(cookie, now)?;
             restored += 1;
@@ -394,6 +407,117 @@ mod tests {
         let later = UNIX_EPOCH + Duration::from_secs(2_000_000_601);
         assert_eq!(CookieJar::new().import(&persistent, later), Ok(0));
         assert!(!format!("{restored:?}").contains("v6"));
+    }
+
+    #[test]
+    fn every_received_path_survives_a_round_trip() {
+        let mut jar = CookieJar::new();
+        let site = url("https://example.com/");
+        for path in ["/a\tb", "/a\u{85}b"] {
+            assert_eq!(
+                jar.store_set_cookie(&site, format!("c=1; Path={path}").as_bytes(), now()),
+                Err(CookieError::InvalidSyntax)
+            );
+        }
+        let deep = url(&format!("https://example.com/{}/page", "d".repeat(1100)));
+        assert_eq!(
+            jar.store_set_cookie(&deep, b"long=1", now()),
+            Err(CookieError::TooLarge)
+        );
+        let edge = url(&format!("https://example.com/{}/page", "d".repeat(1023)));
+        jar.store_set_cookie(&edge, b"edge=1; Max-Age=60", now())
+            .unwrap();
+        let exported = jar.export(true, now());
+        assert_eq!(CookieJar::new().import(&exported, now()), Ok(1));
+    }
+
+    #[test]
+    fn imported_cookies_leave_secure_cookies_alone() {
+        let secure = CookieFields {
+            secure: true,
+            ..fields("a", "good")
+        };
+        let mut donor = CookieJar::new();
+        donor
+            .insert(&url("https://example.com/"), &fields("a", "evil"), now())
+            .unwrap();
+        let plain = donor.export(true, now());
+
+        let mut jar = CookieJar::new();
+        jar.insert(&url("https://example.com/"), &secure, now())
+            .unwrap();
+        let before = jar.export(true, now());
+        assert_eq!(jar.import(&plain, now()), Err(CookieError::SecureOverlay));
+        assert_eq!(jar.export(true, now()).as_str(), before.as_str());
+
+        // One scope twice in a document is rejected in either order.
+        let strong = before.as_str();
+        let entry = |document: &str| {
+            let start = document.find('[').unwrap() + 1;
+            document[start..document.rfind(']').unwrap()].to_owned()
+        };
+        for pair in [[strong, plain.as_str()], [plain.as_str(), strong]] {
+            let document = format!(
+                "{{\"format\":\"zirk-cookie-jar\",\"version\":1,\"cookies\":[{},{}]}}",
+                entry(pair[0]),
+                entry(pair[1])
+            );
+            assert_eq!(
+                CookieJar::new().import(&document, now()),
+                Err(CookieError::InvalidDocument)
+            );
+        }
+
+        // A secure origin may write both scopes, so its export restores.
+        let mut both = CookieJar::new();
+        both.insert(&url("https://example.com/"), &secure, now())
+            .unwrap();
+        let narrower = CookieFields {
+            path: Some("/x"),
+            ..fields("a", "2")
+        };
+        both.insert(&url("https://example.com/"), &narrower, now())
+            .unwrap();
+        let exported = both.export(true, now());
+        assert_eq!(CookieJar::new().import(&exported, now()), Ok(2));
+    }
+
+    #[test]
+    fn imported_prefixed_cookies_obey_their_prefix() {
+        let document = |name: &str, host_only: bool, path: &str, secure: bool| {
+            format!(
+                "{{\"format\":\"zirk-cookie-jar\",\"version\":1,\"cookies\":[\
+                 {{\"name\":\"{name}\",\"value\":\"1\",\"domain\":\"example.com\",\
+                 \"host_only\":{host_only},\"path\":\"{path}\",\"secure\":{secure},\
+                 \"http_only\":false,\"same_site\":\"Lax\",\"expires\":null}}]}}"
+            )
+        };
+        for (bad, error) in [
+            (
+                document("__Secure-a", true, "/", false),
+                CookieError::InvalidPrefix,
+            ),
+            (
+                document("__Host-a", true, "/", false),
+                CookieError::InvalidPrefix,
+            ),
+            (
+                document("__Host-a", false, "/", true),
+                CookieError::InvalidPrefix,
+            ),
+            (
+                document("__Host-a", true, "/x", true),
+                CookieError::InvalidPrefix,
+            ),
+        ] {
+            assert_eq!(CookieJar::new().import(&bad, now()), Err(error), "{bad}");
+        }
+        for good in [
+            document("__Secure-a", false, "/x", true),
+            document("__Host-a", true, "/", true),
+        ] {
+            assert_eq!(CookieJar::new().import(&good, now()), Ok(1), "{good}");
+        }
     }
 
     #[test]

@@ -298,6 +298,13 @@ impl CookieJar {
             }
         }
 
+        // The exported document applies the same bounds to a stored path.
+        if path.len() > MAX_COOKIE_ATTRIBUTE_VALUE_BYTES {
+            return Err(CookieError::TooLarge);
+        }
+        if path.chars().any(char::is_control) {
+            return Err(CookieError::InvalidSyntax);
+        }
         if secure && !secure_origin {
             return Err(CookieError::InvalidOrigin);
         }
@@ -320,16 +327,7 @@ impl CookieJar {
         }
 
         self.prune_expired(now);
-        if !secure_origin
-            && !secure
-            && self.cookies.iter().any(|existing| {
-                existing.secure
-                    && existing.name == name
-                    && (domain_matches(&existing.domain, &domain)
-                        || domain_matches(&domain, &existing.domain))
-                    && path_matches(&path, &existing.path)
-            })
-        {
+        if !secure_origin && !secure && self.overlays_secure(name, &domain, &path) {
             return Err(CookieError::SecureOverlay);
         }
         if let Some(max_age) = max_age {
@@ -482,6 +480,17 @@ impl CookieJar {
             self.cookies[index].last_access = sequence;
         }
         (!header.is_empty()).then_some(CookieHeader(header))
+    }
+
+    /// Whether a cookie with this scope would shadow a stored `Secure` one.
+    fn overlays_secure(&self, name: &str, domain: &str, path: &str) -> bool {
+        self.cookies.iter().any(|existing| {
+            existing.secure
+                && existing.name == name
+                && (domain_matches(&existing.domain, domain)
+                    || domain_matches(domain, &existing.domain))
+                && path_matches(path, &existing.path)
+        })
     }
 
     fn prune_expired(&mut self, now: SystemTime) {
