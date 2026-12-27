@@ -2,11 +2,11 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 1. Consent and native code
 
-- [ ] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
-- [ ] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
-- [ ] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
-- [ ] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
-- [ ] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
+- [x] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
+- [x] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
+- [x] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
+- [x] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
+- [x] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
 
 ## 2. Source text safety
 
