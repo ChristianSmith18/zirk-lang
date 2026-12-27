@@ -3648,6 +3648,7 @@ dependencies = [
  "zirk-decorators",
  "zirk-diagnostics",
  "zirk-format",
+ "zirk-ide",
  "zirk-interpreter",
  "zirk-ir",
  "zirk-lexer",
@@ -3716,6 +3717,18 @@ dependencies = [
  "zirk-diagnostics",
  "zirk-lexer",
  "zirk-parser",
+]
+
+[[package]]
+name = "zirk-fuzz"
+version = "0.0.0"
+dependencies = [
+ "libc",
+ "zirk-ast",
+ "zirk-cli",
+ "zirk-diagnostics",
+ "zirk-interpreter",
+ "zirk-ir",
 ]
 
 [[package]]

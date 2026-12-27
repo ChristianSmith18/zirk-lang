@@ -1,0 +1,4 @@
+mut n: Int32 = 0;
+while true {
+    n = (n + 1) % 100;
+}

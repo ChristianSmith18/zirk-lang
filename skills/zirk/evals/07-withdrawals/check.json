@@ -1,0 +1,7 @@
+{
+  "stdout": "70\nrejected: 100\n20\n",
+  "sourceContains": [
+    "throws",
+    "catch"
+  ]
+}

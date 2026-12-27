@@ -1,0 +1,8 @@
+import { List } from std.collections;
+
+inmut kept: List<String> = List();
+mut n: Int32 = 0;
+while true {
+    n = (n + 1) % 100;
+    kept.add("padding padding padding padding padding padding {n}");
+}

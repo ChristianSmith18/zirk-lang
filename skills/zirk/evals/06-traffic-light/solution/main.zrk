@@ -1,0 +1,25 @@
+import { println } from std.io::stdout;
+
+enum Light { Red, Yellow, Green }
+
+fn next(light: Light): Light {
+    return match light {
+        Light.Red => Light.Green,
+        Light.Green => Light.Yellow,
+        Light.Yellow => Light.Red,
+    };
+}
+
+fn name(light: Light): String {
+    return match light {
+        Light.Red => "red",
+        Light.Yellow => "yellow",
+        Light.Green => "green",
+    };
+}
+
+mut light = Light.Red;
+for i in 0..5 {
+    println(name(light));
+    light = next(light);
+}
