@@ -7233,11 +7233,6 @@ impl<'a> FunctionLowering<'a> {
     /// the IR performs implicitly: this is where the widening becomes an
     /// instruction.
     fn lower_expr_as(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
-        if let ast::Expr::Call(call) = expr
-            && self.checked.first_plans.contains_key(&call.span)
-        {
-            return self.lower_concurrent_first(call, call.span);
-        }
         if let Some(union_id) = self.union_id_for_ir_type(expected)
             && let Some(actual) = self.checked.expr_types.get(&expr.span()).copied()
         {
@@ -37590,6 +37585,12 @@ impl<'a> FunctionLowering<'a> {
             ast::Expr::Call(e) if self.checked.concurrent_each_plans.contains_key(&e.span) => {
                 let _ = self.lower_concurrent_each(e, expr.span());
             }
+            ast::Expr::Call(e) if self.checked.first_plans.contains_key(&e.span) => {
+                let _ = self.lower_concurrent_first(e, expr.span());
+            }
+            ast::Expr::Call(e) if self.checked.settled_plans.contains_key(&e.span) => {
+                let _ = self.lower_concurrent_settled(e, expr.span());
+            }
             ast::Expr::Call(e) if self.is_concurrent_protect_call(e) => {
                 self.lower_concurrent_protect_call(e, expr.span());
             }
@@ -39814,7 +39815,8 @@ impl<'a> FunctionLowering<'a> {
         {
             return false;
         }
-        if self.checked.settled_plans.contains_key(&call.span)
+        if self.checked.first_plans.contains_key(&call.span)
+            || self.checked.settled_plans.contains_key(&call.span)
             || self.checked.concurrent_each_plans.contains_key(&call.span)
             || self.is_atomic_call(call)
         {

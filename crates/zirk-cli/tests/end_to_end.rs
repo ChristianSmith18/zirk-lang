@@ -1885,6 +1885,38 @@ fn crate_of_with_input(name: &str, source: &str, input: &[u8]) -> Output {
 }
 
 #[test]
+fn concurrent_of_terminals_compile_with_inferred_bindings_in_every_position() {
+    let output = crate_of(
+        "concurrent_of_inferred_terminals",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn show(value: Int32): Void { stdout.println(value); }
+inmut first = Concurrent.of((): Int32 => 1, (): Int32 => 1).first();
+stdout.println(first);
+inmut bounded = Concurrent.of((): Int32 => 2, (): Int32 => 2).within(5s).first();
+stdout.println(bounded + 1);
+inmut nullable: Int32? = Concurrent.of((): Int32 => 4, (): Int32 => 4).first();
+stdout.println(nullable ?? 0);
+stdout.println(Concurrent.of((): String => "a", (): String => "a").first());
+show(Concurrent.of((): Int32 => 5, (): Int32 => 5).first());
+Concurrent.of((): Int32 => 6, (): Int32 => 6).first();
+Concurrent.of((): Int32 => 7, (): Int32 => 7).settled();
+inmut outcomes = Concurrent.of((): Int32 => 8, (): Int32 => 8).settled();
+stdout.println(outcomes.length);
+inmut::strict values: List<Int32> = [1, 2, 3];
+inmut mapped = Concurrent.each(values, (value: Int32): Int32 => value * 2);
+stdout.println(mapped[2]);
+inmut settled = Concurrent.each_settled(values, (value: Int32): Int32 => value);
+stdout.println(settled.length);
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "1\n3\n4\na\n5\n2\n6\n3\n");
+}
+
+#[test]
 fn generic_free_function_is_monomorphized_and_executes() {
     let output = crate_of(
         "generic_free_function_monomorphization",
