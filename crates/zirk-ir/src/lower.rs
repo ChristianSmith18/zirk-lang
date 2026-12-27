@@ -6700,13 +6700,17 @@ impl<'a> FunctionLowering<'a> {
     /// (roadmap task 11.1). A bare `Box` without arguments is the ordinary,
     /// unspecialized class it always was.
     fn resolve_written_type(&self, reference: &ast::TypeRef) -> Type {
-        if let Some(value) = reference.value.as_ref().or({
-            if let Some(ast::TypeExpr::Value { value, .. }) = reference.expression.as_deref() {
-                Some(value)
-            } else {
-                None
-            }
-        }) {
+        // In `1 | 2` the reference holds the first literal and `union_with`
+        // the rest, which the union arm below reads.
+        if reference.union_with.is_empty()
+            && let Some(value) = reference.value.as_ref().or({
+                if let Some(ast::TypeExpr::Value { value, .. }) = reference.expression.as_deref() {
+                    Some(value)
+                } else {
+                    None
+                }
+            })
+        {
             if let ast::TypeValue::Temporal { kind, text } = value {
                 let constant = match kind {
                     ast::TemporalType::Date => zirk_runtime_core::temporal::parse_date_text(text)
@@ -42797,7 +42801,7 @@ fn narrows_to(present: IrType, narrowed: IrType) -> bool {
     present == narrowed || (reference(present) && reference(narrowed))
 }
 
-fn is_reference(ty: IrType) -> bool {
+pub(crate) fn is_reference(ty: IrType) -> bool {
     matches!(
         ty,
         IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny

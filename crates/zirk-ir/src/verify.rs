@@ -9,6 +9,7 @@
 //! invariants of the *representation*.
 
 use crate::ir::*;
+use crate::lower::is_reference;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 
 /// A violation of the IR invariants.
@@ -3766,6 +3767,27 @@ fn verify_instruction(
                         args.len(),
                         target.params.len()
                     ));
+                }
+                // References are all one pointer, so a subclass or an
+                // implementation passes where its base is declared, and so
+                // are function values of compatible signatures.
+                for (index, (argument, slot)) in args.iter().zip(&target.params).enumerate() {
+                    let Some(expected) = target.slots.get(slot.0 as usize).map(|slot| slot.ty)
+                    else {
+                        continue;
+                    };
+                    if let Some(actual) = type_of(argument)
+                        && actual != expected
+                        && !(is_reference(actual) && is_reference(expected))
+                        && !matches!(
+                            (actual, expected),
+                            (IrType::Callable(_), IrType::Callable(_))
+                        )
+                    {
+                        report(format!(
+                            "{position}: argument {index} of `{callee}` is {actual:?}, expected {expected:?}"
+                        ));
+                    }
                 }
                 expect(inst.ty, target.return_type, position, "Call", report);
             }

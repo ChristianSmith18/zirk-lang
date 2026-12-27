@@ -3227,3 +3227,44 @@ fn set_new_with_the_wrong_declared_type_is_rejected() {
     let errors = errors_of(&module);
     assert!(errors.iter().any(|e| e.contains("SetNew")), "{errors:?}");
 }
+
+#[test]
+fn verifier_rejects_a_call_argument_of_another_type() {
+    let mut module = module_with(
+        vec![Block {
+            id: BlockId(0),
+            instructions: vec![
+                value(0, InstKind::ConstBool(true), IrType::Boolean),
+                Instruction {
+                    result: None,
+                    kind: InstKind::Call {
+                        callee: "g".into(),
+                        args: vec![Operand(ValueId(0))],
+                    },
+                    ty: IrType::Void,
+                    span: S,
+                },
+            ],
+            terminator: Some(Terminator::Return(None)),
+        }],
+        IrType::Void,
+        Vec::new(),
+    );
+    let mut callee = module.functions[0].clone();
+    callee.name = "g".into();
+    callee.slots = vec![Slot {
+        name: "n".into(),
+        ty: IrType::Int(IntWidth::I32),
+        span: S,
+    }];
+    callee.params = vec![SlotId(0)];
+    callee.blocks[0].instructions.clear();
+    module.functions.push(callee);
+    let errors = errors_of(&module);
+    assert!(
+        errors
+            .iter()
+            .any(|error| error.contains("argument 0 of `g`")),
+        "{errors:?}"
+    );
+}
