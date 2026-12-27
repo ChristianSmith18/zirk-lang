@@ -33,6 +33,14 @@ A package that forms, moves, casts, reads, writes, or slices a `Pointer<T>` SHAL
 - **WHEN** an application depends on a precompiled package that contains one
 - **THEN** the build refuses it, with or without `native.call`
 
+### Requirement: Dependency code keeps its package's authority
+
+Code that a dependency wrote SHALL run with that package's requester wherever the compiler places it, including decorator wrappers and generated members, trait defaults, inherited field initializers, and generated codecs. Trait default bodies, and the parameter defaults of a signature without a body, SHALL be checked like any other code, so no operation escapes its declaration or consent by being written there. A function of the application that a dependency calls runs as the application. An `extern` declaration SHALL NOT take a name that begins with `zirk_`, which is reserved for the runtime.
+
+#### Scenario: Wrapper reads in an application function
+- **WHEN** a decorator of a dependency reads a resource from a wrapper around an application function
+- **THEN** the read is decided with the dependency's consent
+
 ### Requirement: Consent is bound to its requester
 
 Every saved scope SHALL record the identity of the requester it was approved for, and a protected operation SHALL match an approval only when capability, resource, and requester all match. Consent given to the application SHALL NOT authorize a dependency, and consent given to one dependency SHALL NOT authorize another. A saved approval that does not identify its requester SHALL grant nothing.

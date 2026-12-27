@@ -20360,6 +20360,14 @@ share fn in_generic<T>(value: T): T {
     unsafe { mut p = Pointer.from(x); p.write(2); }
     return value;
 }
+share trait Peeking {
+    from_trait(): Int32 {
+        mut x = 13;
+        mut seen = 0;
+        unsafe { seen = Pointer.from(x).read(); }
+        return seen;
+    }
+}
 share class Reader {
     public inherited(): Int32 {
         mut x = 5;
@@ -20386,9 +20394,10 @@ share fn dec Peeked() {
     }
 }
 "#;
-    let app = r#"import { peek, poke, recast, in_closure, in_generic, Reader, Peeked } from acme.alpha;
+    let app = r#"import { peek, poke, recast, in_closure, in_generic, Reader, Peeked, Peeking } from acme.alpha;
 import { stdout } from std.io;
 class App extends Reader {}
+class Peeker implements Peeking {}
 @Peeked()
 fn decorated(): String { return "decorated ran"; }
 try { stdout.println(peek()); } catch PermissionDeniedError(_) { stdout.println("read denied"); }
@@ -20399,6 +20408,8 @@ try { stdout.println(closure()); } catch PermissionDeniedError(_) { stdout.print
 try { stdout.println(in_generic(6)); } catch PermissionDeniedError(_) { stdout.println("generic denied"); }
 try { stdout.println(App().inherited()); } catch PermissionDeniedError(_) { stdout.println("method denied"); }
 try { stdout.println(decorated()); } catch PermissionDeniedError(_) { stdout.println("decorator denied"); }
+inmut peeker: Peeker = Peeker();
+try { stdout.println(peeker.from_trait()); } catch PermissionDeniedError(_) { stdout.println("trait denied"); }
 fn own(): Void {
     mut y = 12;
     unsafe { stdout.println(Pointer.from(y).read()); }
@@ -20435,6 +20446,7 @@ fn a_dependency_memory_operation_never_runs_without_consent() {
          generic denied\n\
          method denied\n\
          decorator denied\n\
+         trait denied\n\
          12\n"
     );
     assert!(
@@ -20457,7 +20469,7 @@ fn an_approved_dependency_memory_operation_runs() {
     );
     assert_eq!(
         String::from_utf8_lossy(&output.stdout),
-        "41\n7\n103\n41\n6\n5\ndecorated ran\n12\n"
+        "41\n7\n103\n41\n6\n5\ndecorated ran\n13\n12\n"
     );
 }
 
@@ -20482,4 +20494,116 @@ fn a_precompiled_package_cannot_bring_unsafe_memory_operations() {
         *manifest = manifest.replace("native.call;", "");
     });
     refused("uses unsafe memory operations without requiring `native.call`");
+}
+
+/// Code a dependency wrote that ends up inside the application's functions and
+/// objects: the wrappers its decorators generate, a trait default, and
+/// a field initializer of a class the application extends.
+fn inherited_code_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"import { Env } from std.environment;
+fn answer_here(value: String?): String { return value ?? "denied"; }
+share trait Reporting {
+    from_trait(): String { return answer_here(Env.get("SHARED_VALUE")); }
+}
+share class Base {
+    public initial: String = answer_here(Env.get("SHARED_VALUE"));
+    construct() {}
+}
+share fn dec Traced() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    After(result, transform) => { transform(result + " " + (match Env.get("SHARED_VALUE") { Ok(value) => value, Error(_) => "denied" })); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+share fn dec Surrounded() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { mut seen = match Env.get("SHARED_VALUE") { Ok(value) => value, Error(_) => "denied" }; return seen + " " + next(); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+share fn dec Prefixed() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return (match Env.get("SHARED_VALUE") { Ok(value) => value, Error(_) => "denied" }) + " " + next(); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+"#;
+    let app = r#"import { Reporting, Base, Traced, Surrounded, Prefixed } from acme.alpha;
+import { Env } from std.environment;
+import { stdout } from std.io;
+fn answer(value: String?): String { return value ?? "denied"; }
+fn own(): String { return answer(Env.get("SHARED_VALUE")); }
+class App implements Reporting {}
+class Child extends Base {
+    construct() { super(); }
+}
+@Traced()
+fn traced(): String { return "traced " + own(); }
+@Surrounded()
+fn surrounded(): String { return "surrounded " + own(); }
+@Prefixed()
+fn prefixed(): String { return own(); }
+inmut app: App = App();
+stdout.println("trait " + app.from_trait());
+stdout.println("field " + Base().initial);
+stdout.println("inherited " + Child().initial);
+stdout.println(traced());
+stdout.println(surrounded());
+stdout.println("prefixed " + prefixed());
+stdout.println("app " + own());
+"#;
+    two_package_project(name, app, alpha, "")
+}
+
+#[test]
+fn inherited_and_generated_dependency_code_does_not_use_application_consent() {
+    let (project, home) = inherited_code_fixture("requester_inherited_code_app");
+    seed_shared_value_consent(&project, &home, "local");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "trait denied\n\
+         field denied\n\
+         inherited denied\n\
+         traced value denied\n\
+         denied surrounded value\n\
+         prefixed denied value\n\
+         app value\n"
+    );
+}
+
+#[test]
+fn inherited_and_generated_dependency_code_uses_its_package_consent() {
+    let (project, home) = inherited_code_fixture("requester_inherited_code_dependency");
+    seed_shared_value_consent(&project, &home, "acme.alpha");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "trait value\n\
+         field value\n\
+         inherited value\n\
+         traced denied value\n\
+         value surrounded denied\n\
+         prefixed value denied\n\
+         app denied\n"
+    );
 }

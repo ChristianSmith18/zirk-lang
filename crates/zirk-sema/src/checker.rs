@@ -24,6 +24,7 @@ use crate::types::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod contract_defaults;
 mod equality;
 mod failure_text;
 mod native_memory;
@@ -4893,6 +4894,7 @@ impl<'a> Checker<'a> {
         for c in Self::class_decls_flat(program) {
             self.check_class(c);
         }
+        self.check_contract_defaults(program);
         for f in &program.functions {
             // A body the inference pass already ran — in collect mode — is
             // not checked again: each diagnostic surfaces once (2.7).
@@ -13131,7 +13133,10 @@ impl<'a> Checker<'a> {
         }
 
         for method in &decl.methods {
-            let Some(body) = &method.body else { continue };
+            let Some(body) = &method.body else {
+                self.check_signature_defaults(class_type, method);
+                continue;
+            };
             // `return-type-inference`: an unannotated method's body already
             // ran — in collect mode — during `infer_return_types`; running
             // it again would print every diagnostic twice (tasks.md 2.7).
@@ -13803,6 +13808,7 @@ impl<'a> Checker<'a> {
     /// return additionally allows `Void`, which [`is_ffi_safe`] itself
     /// deliberately excludes (task 4.3).
     fn declare_extern_fn(&mut self, f: &ExternFnDecl) {
+        self.reject_runtime_symbol(&f.name);
         let params: Vec<Type> = f
             .params
             .iter()

@@ -362,4 +362,6 @@ pub mod codes {
     pub const CONFUSABLE_NAMES: Code = Code::new("W0497");
     /// A package declares or calls native code without requiring `native.call`.
     pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
+    /// An `extern` declaration takes a name the Zirk runtime owns.
+    pub const RESERVED_NATIVE_SYMBOL: Code = Code::new("E0515");
 }

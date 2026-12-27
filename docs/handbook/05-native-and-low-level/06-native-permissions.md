@@ -14,6 +14,9 @@ requires {
 
 The application does not need the declaration for its own native code.
 
+Names that begin with `zirk_` belong to the runtime, and no `extern`
+declaration may take one.
+
 The declaration is not consent. Before a package's first native call, Zirk asks
 the user to allow that package to call native code, and stores the answer for
 that package alone. Without consent the call throws `PermissionDeniedError`
