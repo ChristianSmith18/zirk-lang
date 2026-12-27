@@ -785,7 +785,7 @@ impl Loader<'_> {
 }
 
 /// Makes a path absolute and removes `.` and `..` without touching the filesystem.
-fn absolute_normalize(path: &Path) -> PathBuf {
+pub(crate) fn absolute_normalize(path: &Path) -> PathBuf {
     let absolute = if path.is_absolute() {
         path.to_path_buf()
     } else {
