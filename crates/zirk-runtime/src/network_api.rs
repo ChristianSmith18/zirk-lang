@@ -1108,22 +1108,31 @@ pub unsafe extern "C" fn zirk_network_tls_upgrade_tcp(
     out: *mut NetworkOut,
 ) {
     crate::network_cause::begin();
+    // Taken first, so that an upgrade refused below leaves nothing for the
+    // next one of this stream.
+    let configured = crate::tls_configuration::take_upgrade(tcp_handle);
     let Some(endpoint) = (unsafe { crate::string::borrow(endpoint) }) else {
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
     };
-    let roots_der = match copy_zirk_optional_trust_roots(roots_der) {
-        Ok(roots) => roots,
-        Err(error) => {
-            unsafe { set_out(out, empty_out(1, tls_error_code(error))) };
-            return;
-        }
-    };
-    let protocols = match unsafe { copy_zirk_alpn_protocols(protocols) } {
-        Ok(protocols) => protocols,
-        Err(error) => {
-            unsafe { set_out(out, empty_out(1, tls_error_code(error))) };
-            return;
+    // A prepared configuration carries its own trust and protocols; the empty
+    // arguments that come with it are not settings.
+    let (roots_der, protocols) = if configured.is_some() {
+        (Vec::new(), Vec::new())
+    } else {
+        let roots_der = match copy_zirk_optional_trust_roots(roots_der) {
+            Ok(roots) => roots,
+            Err(error) => {
+                unsafe { set_out(out, empty_out(1, tls_error_code(error))) };
+                return;
+            }
+        };
+        match unsafe { copy_zirk_alpn_protocols(protocols) } {
+            Ok(protocols) => (roots_der, protocols),
+            Err(error) => {
+                unsafe { set_out(out, empty_out(1, tls_error_code(error))) };
+                return;
+            }
         }
     };
     let Some(grant) = network_connect_grant(unsafe { endpoint.as_str() }) else {
@@ -1137,7 +1146,7 @@ pub unsafe extern "C" fn zirk_network_tls_upgrade_tcp(
             return;
         }
     };
-    let prepared = match crate::tls_configuration::take_upgrade(tcp_handle) {
+    let prepared = match configured {
         Some((config, server_name)) => TlsClientStream::prepare_configured_upgrade(
             unsafe { endpoint.as_str() },
             peer,

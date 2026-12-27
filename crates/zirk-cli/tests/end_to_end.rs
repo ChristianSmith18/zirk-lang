@@ -21083,3 +21083,164 @@ fn a_programs_enum_named_like_a_library_enum_has_none_of_its_members() {
     assert_ne!(output.status, 0, "{}", output.stdout);
     assert!(output.stderr.contains("error[E"), "{}", output.stderr);
 }
+
+// A stream upgrade and a listener take the same value, and a refused upgrade
+// leaves nothing of it behind.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_tls_configuration_upgrades_and_listens() {
+    let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
+    let server_config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    certificate.to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(private_key.to_vec())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+    std::thread::spawn(move || {
+        // One thread each: the program leaves connections open.
+        while let Ok((socket, _)) = echo.accept() {
+            let connection =
+                tokio_rustls::rustls::ServerConnection::new(server_config.clone()).unwrap();
+            std::thread::spawn(move || {
+                let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+                let mut request = [0; 4];
+                if std::io::Read::read_exact(&mut tls, &mut request).is_ok() {
+                    let _ = std::io::Write::write_all(&mut tls, b"pong");
+                }
+            });
+        }
+    });
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // Connects to the program's listener once it is there.
+    let client = std::thread::spawn(move || -> Result<(), String> {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let socket = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", listen)) {
+                Ok(socket) => break socket,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots
+            .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+                root.to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+        let config = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("127.0.0.1")
+            .map_err(|error| error.to_string())?;
+        let connection =
+            tokio_rustls::rustls::ClientConnection::new(std::sync::Arc::new(config), name)
+                .map_err(|error| error.to_string())?;
+        let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+        std::io::Write::write_all(&mut tls, b"ping").map_err(|error| error.to_string())?;
+        let mut answer = [0; 4];
+        std::io::Read::read_exact(&mut tls, &mut answer).map_err(|error| error.to_string())
+    });
+    let bytes = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let origin = format!("https://127.0.0.1:{port}");
+    let (root, certificate, private_key) = (bytes(root), bytes(certificate), bytes(private_key));
+    let (stdout, _) = run_net_program(
+        "std_net_tls_configuration_upgrade",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://127.0.0.1:{port}"), origin.clone()].into(),
+            network_listen: [format!("127.0.0.1:{listen}")].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TCPStream }} from std.net::tcp;
+import {{ TLSConfiguration, TLSListener, TLSStream }} from std.net::tls;
+import {{ stdout }} from std.io;
+
+fn exchange(stream: TLSStream, message: Array<Byte>): Void {{
+    _ = stream.write_all(message);
+    _ = stream.read(4);
+    stdout.println("exchanged");
+}}
+
+fn upgrade(configuration: TLSConfiguration): Void {{
+    mut ping: Array<Byte> = [112 as Byte, 105 as Byte, 110 as Byte, 103 as Byte];
+    match TCPStream.connect("tcp://127.0.0.1:{port}") {{
+        Error(error) => stdout.println(error);
+        Ok(tcp) => match tcp.upgrade_tls_with_configuration("{origin}", configuration) {{
+            Error(error) => stdout.println(error);
+            Ok(tls) => exchange(tls, ping);
+        }};
+    }};
+    match TCPStream.connect("tcp://127.0.0.1:{port}") {{
+        Error(error) => stdout.println(error);
+        Ok(tcp) => {{
+            match tcp.upgrade_tls_with_configuration("https://127.0.0.1:1", configuration) {{
+                Error(error) => stdout.println(error);
+                Ok(_) => stdout.println("upgraded");
+            }};
+            mut roots: Array<Array<Byte>> = Array(0);
+            mut protocols: Array<String> = ["h2"];
+            match tcp.upgrade_tls("{origin}", roots, false, protocols) {{
+                Error(error) => stdout.println(error);
+                Ok(_) => stdout.println("upgraded");
+            }};
+        }}
+    }};
+}}
+
+fn serve(configuration: TLSConfiguration): Void {{
+    mut pong: Array<Byte> = [112 as Byte, 111 as Byte, 110 as Byte, 103 as Byte];
+    match TLSListener.bind_with_configuration("tcp://127.0.0.1:{listen}", configuration) {{
+        Error(error) => stdout.println(error);
+        Ok(listener) => match listener.accept() {{
+            Error(error) => stdout.println(error);
+            Ok(stream) => exchange(stream, pong);
+        }};
+    }};
+}}
+
+fn main(): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    mut chain: Array<Array<Byte>> = [[{certificate}]];
+    mut key: Array<Byte> = [{private_key}];
+    match TLSConfiguration.create(roots: roots) {{
+        Ok(configuration) => {{
+            upgrade(configuration);
+            serve(configuration);
+        }}
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(certificate_chain: chain, private_key: key) {{
+        Ok(configuration) => serve(configuration);
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "exchanged\nPermissionDenied\nTlsHandshake\nInvalidServerIdentity\nexchanged\n"
+    );
+    client.join().unwrap().unwrap();
+}
