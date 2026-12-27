@@ -371,10 +371,10 @@ fn echo(request: http::Request<Vec<u8>>) -> http::Response<Http3ResponseBody> {
     http::Response::new(Http3ResponseBody::Buffered(body))
 }
 
-fn statuses(
-    limits: ServerLimits,
-    sent: Vec<(Vec<(&'static str, String)>, Vec<u8>)>,
-) -> (usize, Vec<(u16, Vec<u8>)>) {
+/// The header fields and body of one request.
+type Sent = (Vec<(&'static str, String)>, Vec<u8>);
+
+fn statuses(limits: ServerLimits, sent: Vec<Sent>) -> (usize, Vec<(u16, Vec<u8>)>) {
     let (handled, _, answers) = serve_handler(limits, None, echo, |mut requests| async move {
         let mut answers = Vec::new();
         for (headers, body) in sent {
