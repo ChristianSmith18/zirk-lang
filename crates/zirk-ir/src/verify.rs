@@ -7362,7 +7362,7 @@ fn verify_instruction(
                 ));
             }
         }
-        InstKind::JournalCommit(journal) | InstKind::JournalRollback(journal) => {
+        InstKind::JournalCommit { journal } | InstKind::JournalRollback { journal } => {
             expect(
                 inst.ty,
                 IrType::Void,
@@ -7370,13 +7370,15 @@ fn verify_instruction(
                 "JournalCommit/Rollback",
                 report,
             );
-            if let Some(ty) = type_of(journal)
-                && ty != IrType::JournalHandle
-            {
-                report(format!(
+            match function.slot(*journal).map(|slot| slot.ty) {
+                Some(IrType::JournalHandle) => {}
+                Some(ty) => report(format!(
                     "{position}: journal commit/rollback operates on {}, expected JournalHandle",
                     ty.as_str()
-                ));
+                )),
+                None => report(format!(
+                    "{position}: journal commit/rollback names a missing slot"
+                )),
             }
         }
         InstKind::MakeCallable { target, captures } => {
@@ -10293,7 +10295,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::JournalRecordField {
             journal, object, ..
         } => vec![*journal, *object],
-        InstKind::JournalCommit(journal) | InstKind::JournalRollback(journal) => vec![*journal],
+        InstKind::JournalCommit { .. } | InstKind::JournalRollback { .. } => Vec::new(),
         InstKind::NativeSliceValidate {
             pointer, length, ..
         } => vec![*pointer, *length],

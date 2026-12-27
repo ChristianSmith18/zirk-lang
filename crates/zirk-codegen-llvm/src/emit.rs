@@ -15480,22 +15480,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // An `unsafe {}` block's own normal fall-through exit, or
             // `commit {}`'s own entry against the enclosing block's journal
             // (design D1/D2): discards the undo log without restoring.
-            ir::InstKind::JournalCommit(journal) => {
-                let journal = self.operand(*journal);
-                self.builder
-                    .build_call(self.runtime.journal_commit, &[journal.into()], "")
-                    .expect("call zirk_rt_journal_commit");
+            ir::InstKind::JournalCommit { journal } => {
+                self.close_journal(self.runtime.journal_commit, *journal);
                 None
             }
 
             // An `unsafe {}` block's own exit check point when an exception
             // is pending (design D1/D2): restores every recorded snapshot
             // in reverse order, then discards the log.
-            ir::InstKind::JournalRollback(journal) => {
-                let journal = self.operand(*journal);
-                self.builder
-                    .build_call(self.runtime.journal_rollback, &[journal.into()], "")
-                    .expect("call zirk_rt_journal_rollback");
+            ir::InstKind::JournalRollback { journal } => {
+                self.close_journal(self.runtime.journal_rollback, *journal);
                 None
             }
 
@@ -19002,6 +18996,22 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("create the requester string")
             .as_pointer_value();
         self.swap_requester(name)
+    }
+
+    /// Commits or rolls back the journal held in `slot` and leaves the slot
+    /// holding none, so that no later instruction reaches the freed one.
+    fn close_journal(&self, close: FunctionValue<'ctx>, slot: ir::SlotId) {
+        let handle_type = self.context.ptr_type(AddressSpace::default());
+        let journal = self
+            .builder
+            .build_load(handle_type, self.slots[&slot], "journal")
+            .expect("load the journal handle");
+        self.builder
+            .build_call(close, &[journal.into()], "")
+            .expect("close the journal");
+        self.builder
+            .build_store(self.slots[&slot], handle_type.const_null())
+            .expect("forget the journal handle");
     }
 
     fn pop_gc_frame(&self) {

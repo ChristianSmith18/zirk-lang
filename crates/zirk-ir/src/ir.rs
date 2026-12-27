@@ -3058,17 +3058,26 @@ pub enum InstKind {
         object: Operand,
         index: u32,
     },
-    /// Durably commits `journal`: discards the undo log without restoring,
-    /// and frees the journal itself (design D1) — the success path, taken
+    /// Durably commits the journal held in `journal`: discards the undo log
+    /// without restoring and frees it (design D1) — the success path, taken
     /// both at an `unsafe {}` block's own normal fall-through exit and at
     /// `commit {}`'s own entry, against the *enclosing* `unsafe` block's
-    /// journal (design D2).
-    JournalCommit(Operand),
-    /// Rolls `journal` back: restores every recorded snapshot in reverse
-    /// order, then discards and frees the log (design D1/D2) — the failure
-    /// path, taken instead of [`InstKind::JournalCommit`] at an `unsafe {}`
-    /// block's own exit check point when an exception is pending.
-    JournalRollback(Operand),
+    /// journal (design D2). The slot is left holding no journal.
+    ///
+    /// Whether a journal is still open is a fact of the path that runs, not of
+    /// the instruction: on a closed one this, rollback and the record
+    /// instructions do nothing.
+    JournalCommit {
+        journal: SlotId,
+    },
+    /// Rolls the journal held in `journal` back: restores every recorded
+    /// snapshot in reverse order, then discards and frees the log (design
+    /// D1/D2) — the failure path, taken instead of
+    /// [`InstKind::JournalCommit`] at an `unsafe {}` block's own exit check
+    /// point when an exception is pending. The slot is left holding no journal.
+    JournalRollback {
+        journal: SlotId,
+    },
 
     /// Runs `pointer.as_slice(length)`/`.as_slice_mut(length)`'s runtime
     /// validation (roadmap Phase 4e, `fase-4e-native-slice`, design D3):

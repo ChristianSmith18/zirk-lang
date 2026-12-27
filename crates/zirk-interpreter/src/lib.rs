@@ -11254,8 +11254,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::JournalBegin
         | InstKind::JournalRecordSlot { .. }
         | InstKind::JournalRecordField { .. }
-        | InstKind::JournalCommit(_)
-        | InstKind::JournalRollback(_)
+        | InstKind::JournalCommit { .. }
+        | InstKind::JournalRollback { .. }
         | InstKind::NativeSliceValidate { .. }
         | InstKind::NativeSliceValue { .. }
         | InstKind::NativeSliceLength(_)
