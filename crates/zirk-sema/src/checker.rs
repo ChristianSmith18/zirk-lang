@@ -12839,6 +12839,7 @@ impl<'a> Checker<'a> {
         };
 
         self.scopes.push_function();
+        let outer_flow = self.flow_state.checkpoint();
         // Method and constructor defaults are checked in the declaration's
         // scope, just like function defaults, before `this` or parameters are
         // introduced. The lowerer materializes the default at call sites and
@@ -12899,6 +12900,7 @@ impl<'a> Checker<'a> {
         check(self);
 
         self.scopes.pop();
+        self.flow_state.restore(outer_flow);
         self.current_function = previous_function;
         self.current_return = previous_return;
         self.this_type = previous_this;
@@ -18158,6 +18160,8 @@ impl<'a> Checker<'a> {
         // A function body cannot see the locals of another: the barrier is what
         // makes a name from outside a capture rather than a plain read.
         self.scopes.push_function();
+        // Flow facts die with the body that declared them.
+        let outer_flow = self.flow_state.checkpoint();
 
         let params = signature.map(|s| s.params).unwrap_or_default();
         let is_service_callback = self.service_callback_functions.contains(&f.name.name);
@@ -18214,6 +18218,7 @@ impl<'a> Checker<'a> {
         }
 
         self.scopes.pop();
+        self.flow_state.restore(outer_flow);
 
         // Every path of a non-`Void` function must return a value.
         if self.current_return != Type::VOID && !self.current_return.is_unknown() && !always_returns
