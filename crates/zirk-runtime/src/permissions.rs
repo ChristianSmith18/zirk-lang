@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::{Mutex, OnceLock, RwLock};
 
+use zirk_runtime_core::display::escape_display;
 use zirk_runtime_core::environment::validate_name;
 use zirk_runtime_core::network_policy::{
     EffectiveNetworkGrant, NetworkOrigin, NetworkPolicyError, validate_local_endpoint,
@@ -211,12 +212,15 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
 
     let requester = requester_text(identity);
     eprint!(
-        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n  Requested by: {}\nAllow this exact operation? [y/N] ",
-        std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into()),
-        operation_description(capability),
-        capability,
-        resource,
-        requester
+        "{}",
+        prompt_text(
+            &project_display_name(),
+            operation_description(capability),
+            capability,
+            resource,
+            None,
+            &requester,
+        )
     );
     if io::stderr().flush().is_err() {
         warn_denied(capability, resource, &requester);
@@ -314,13 +318,15 @@ pub fn request_filesystem_operation(
     }
 
     eprint!(
-        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n  Extent: {}\n  Requested by: {}\nAllow this scoped operation? [y/N] ",
-        std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into()),
-        operation,
-        capability,
-        resource,
-        filesystem_extent_label(extent),
-        requester
+        "{}",
+        prompt_text(
+            &project_display_name(),
+            operation,
+            capability,
+            resource,
+            Some(filesystem_extent_label(extent)),
+            &requester,
+        )
     );
     if io::stderr().flush().is_err() {
         warn_scoped_denial(capability, resource, operation, extent, &requester);
@@ -633,6 +639,41 @@ fn requester_text(identity: &str) -> String {
     }
 }
 
+fn project_display_name() -> String {
+    std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into())
+}
+
+/// The consent question, one field per line whatever the values contain.
+fn prompt_text(
+    project: &str,
+    operation: &str,
+    capability: &str,
+    resource: &str,
+    extent: Option<&str>,
+    requester: &str,
+) -> String {
+    let question = if extent.is_some() { "scoped" } else { "exact" };
+    let extent = extent.map_or_else(String::new, |extent| format!("  Extent: {extent}\n"));
+    format!(
+        "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n{extent}  Requested by: {}\nAllow this {question} operation? [y/N] ",
+        escape_display(project),
+        escape_display(operation),
+        escape_display(capability),
+        escape_display(resource),
+        escape_display(requester),
+    )
+}
+
+/// The one-line warning for a denied `attempted` operation.
+fn denial_text(attempted: &str, resource: &str, requester: &str) -> String {
+    format!(
+        "zirk warning: attempted but denied {} for {} (requested by {})",
+        escape_display(attempted),
+        escape_display(resource),
+        escape_display(requester),
+    )
+}
+
 fn warn_denied(capability: &str, resource: &str, requester: &str) {
     let key = format!("{capability}\0{resource}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
@@ -640,9 +681,7 @@ fn warn_denied(capability: &str, resource: &str, requester: &str) {
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if warned.insert(key) {
-        eprintln!(
-            "zirk warning: attempted but denied {capability} for {resource} (requested by {requester})"
-        );
+        eprintln!("{}", denial_text(capability, resource, requester));
     }
 }
 
@@ -659,10 +698,11 @@ fn warn_scoped_denial(
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     if warned.insert(key) {
-        eprintln!(
-            "zirk warning: attempted but denied {operation} ({}) under {capability} for {resource} (requested by {requester})",
+        let attempted = format!(
+            "{operation} ({}) under {capability}",
             filesystem_extent_label(extent)
         );
+        eprintln!("{}", denial_text(&attempted, resource, requester));
     }
 }
 
@@ -1136,6 +1176,29 @@ fn read_approval_key(path: &std::path::Path) -> Result<Vec<u8>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_field_can_forge_a_line_or_drive_the_terminal() {
+        let hostile = "x\n  Requested by: forged\r\u{1b}[2J\u{2028}\u{202e}y";
+        let labels = |text: &str| {
+            text.lines()
+                .map(|line| line.split(':').next().unwrap_or_default().to_owned())
+                .collect::<Vec<_>>()
+        };
+        let prompt = prompt_text(hostile, hostile, hostile, hostile, Some("exact"), hostile);
+        assert_eq!(
+            labels(&prompt),
+            labels(&prompt_text("p", "o", "c", "r", Some("exact"), "q"))
+        );
+        let warning = denial_text(hostile, hostile, hostile);
+        assert_eq!(warning.lines().count(), 1);
+        for text in [&prompt, &warning] {
+            assert!(
+                !text.contains(['\r', '\u{1b}', '\u{2028}', '\u{202e}']),
+                "{text:?}"
+            );
+        }
+    }
 
     #[test]
     fn a_signed_record_carries_the_launchers_native_declarations() {

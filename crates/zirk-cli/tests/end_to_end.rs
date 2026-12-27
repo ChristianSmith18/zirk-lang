@@ -17876,3 +17876,56 @@ fn inspection_and_diff_report_added_and_removed_native_declarations() {
     );
     assert!(!removed.contains("added:"), "{removed}");
 }
+
+#[test]
+#[cfg(unix)]
+fn permission_reports_keep_hostile_text_on_its_own_line() {
+    let hostile = "x\n  forged: line\u{1b}[2J\u{2028}\u{202e}y";
+    let visible = r"x\n  forged: line\u{1b}[2J\u{2028}\u{202e}y";
+    let (project, home) = two_package_project("hostile_report_text", "", "", "");
+    let manifest = project.join(".zkinit");
+    let source = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("requester.fixture", "requester\u{202e}fixture");
+    std::fs::write(&manifest, source).unwrap();
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").environment_read = [hostile.to_owned()].into();
+    scopes.of_mut(hostile).environment_read = ["VALUE".into()].into();
+    scopes
+        .native_declarations
+        .insert(hostile.into(), [hostile.to_owned()].into());
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+
+    let mut reports = String::new();
+    for command in ["inspect", "diff"] {
+        let report = permissions_report(&project, &home, command);
+        assert!(report.contains(visible), "{command}: {report}");
+        reports.push_str(&report);
+    }
+    // Revoking writes the saved scopes to history, with the acting user.
+    let revoke = TestCommand::new(compiler())
+        .args(["permissions", "revoke", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("USER", hostile)
+        .output()
+        .expect("revoke the seeded consent");
+    assert!(revoke.status.success());
+    reports.push_str(&String::from_utf8_lossy(&revoke.stdout));
+    let history = permissions_report(&project, &home, "history");
+    assert!(history.contains(&format!("by {visible} ")), "{history}");
+    reports.push_str(&history);
+
+    assert!(reports.contains(r"requester\u{202e}fixture"), "{reports}");
+    assert!(
+        !reports.contains(['\u{1b}', '\u{2028}', '\u{202e}']),
+        "{reports:?}"
+    );
+    assert!(
+        !reports
+            .lines()
+            .any(|line| line.trim_start().starts_with("forged")),
+        "{reports}"
+    );
+}

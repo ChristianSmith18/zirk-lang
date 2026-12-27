@@ -6,6 +6,7 @@ use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use zirk_runtime_core::display::escape_display;
 #[cfg(test)]
 use zirk_runtime_core::permission_grant::ResourceScopes;
 use zirk_runtime_core::permission_grant::{
@@ -349,8 +350,11 @@ fn collect_externs(
 pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let consent = load_consent_state(&context, &data_root()?)?;
-    println!("Project: {}", context.project_name);
-    println!("Location: {}", context.root.display());
+    println!("Project: {}", escape_display(&context.project_name));
+    println!(
+        "Location: {}",
+        escape_display(&context.root.display().to_string())
+    );
     println!("Direct requires:");
     if context.direct_requires.is_empty() {
         println!("  (none)");
@@ -365,10 +369,10 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
     for node in &context.requirement_tree {
         println!(
             "  {} {} [{}] via {}",
-            node.name,
-            node.version,
-            &node.integrity,
-            node.path.join(" -> ")
+            escape_display(&node.name),
+            escape_display(&node.version),
+            escape_display(&node.integrity),
+            escape_display(&node.path.join(" -> "))
         );
         if node.requires.is_empty() {
             println!("    (none)");
@@ -390,9 +394,12 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
         println!("  (none)");
     }
     for (requester, functions) in &declarations {
-        println!("  {}", requester_label(&context.project_name, requester));
+        println!(
+            "  {}",
+            escape_display(&requester_label(&context.project_name, requester))
+        );
         for function in functions {
-            println!("    {function}");
+            println!("    {}", escape_display(function));
         }
     }
     println!("Saved exact consent:");
@@ -419,7 +426,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
         ConsentState::Current(scopes) => (**scopes).clone(),
         ConsentState::Missing | ConsentState::Stale => PermissionScopes::default(),
     };
-    println!("Project: {}", context.project_name);
+    println!("Project: {}", escape_display(&context.project_name));
     println!("Requirement and consent diff:");
     match consent {
         ConsentState::Missing => println!("  Approval record: missing"),
@@ -442,7 +449,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
             println!("    Declared by: (requester not present in the locked tree)");
         } else {
             for requester in requesters {
-                println!("    Declared by: {requester}");
+                println!("    Declared by: {}", escape_display(&requester));
             }
         }
         if resources.is_empty() {
@@ -453,8 +460,8 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
             for entry in resources {
                 println!(
                     "    Saved resource: {} (requester: {})",
-                    entry.resource,
-                    requester_label(&context.project_name, &entry.requester)
+                    escape_display(&entry.resource),
+                    escape_display(&requester_label(&context.project_name, &entry.requester))
                 );
             }
         }
@@ -469,8 +476,8 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
             println!(
                 "  Saved but undeclared: {} {} (requester: {})",
                 entry.capability,
-                entry.resource,
-                requester_label(&context.project_name, &entry.requester)
+                escape_display(&entry.resource),
+                escape_display(&requester_label(&context.project_name, &entry.requester))
             );
         }
     }
@@ -505,8 +512,9 @@ fn print_native_changes(
             for function in functions {
                 changed = true;
                 println!(
-                    "  {change}: {function} ({})",
-                    requester_label(&context.project_name, requester)
+                    "  {change}: {} ({})",
+                    escape_display(function),
+                    escape_display(&requester_label(&context.project_name, requester))
                 );
             }
         }
@@ -522,7 +530,7 @@ fn print_native_changes(
 pub fn history(start: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let events = read_history(&context, &data_root()?)?;
-    println!("Project: {}", context.project_name);
+    println!("Project: {}", escape_display(&context.project_name));
     if events.is_empty() {
         println!("Permission history: (none)");
         return Ok(());
@@ -536,12 +544,12 @@ pub fn history(start: &Path) -> Result<(), ApprovalError> {
         println!(
             "  {} {} {} at {} by {} (requested by {}; manifest {})",
             action,
-            event.capability(),
-            event.resource(),
+            escape_display(event.capability()),
+            escape_display(event.resource()),
             event.timestamp_unix_ms(),
-            event.actor(),
-            event.requester(),
-            &event.manifest_digest()[..12]
+            escape_display(event.actor()),
+            escape_display(event.requester()),
+            escape_display(&event.manifest_digest().chars().take(12).collect::<String>())
         );
     }
     Ok(())
@@ -1120,12 +1128,15 @@ pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), Approval
                     eprintln!("warning: approval was revoked but history was not updated: {error}");
                 }
             }
-            println!("Permission approval revoked for {}.", context.project_name);
+            println!(
+                "Permission approval revoked for {}.",
+                escape_display(&context.project_name)
+            );
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             println!(
                 "No saved permission approval exists for {}.",
-                context.project_name
+                escape_display(&context.project_name)
             );
         }
         Err(error) => {
@@ -1229,8 +1240,8 @@ pub fn print_scopes(project_name: &str, scopes: &PermissionScopes) {
         println!(
             "  {}: {} (requester: {})",
             entry.capability,
-            entry.resource,
-            requester_label(project_name, &entry.requester)
+            escape_display(&entry.resource),
+            escape_display(&requester_label(project_name, &entry.requester))
         );
     }
 }

@@ -292,6 +292,11 @@ not copied into the application's manifest. No denies that operation without
 writing manifest or consent. Without a terminal, the runtime denies
 immediately, warns, and never waits for input.
 
+Prompts, warnings, history, and inspection show control characters, line and
+paragraph separators, and bidirectional controls in any displayed value as
+visible escapes such as `\n` or `\u{202e}`, so each field stays on its own line.
+Matching and signing use the real value.
+
 The CLI provides:
 
 ```text
