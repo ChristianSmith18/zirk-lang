@@ -13,6 +13,7 @@
 //! not pay off until we have our own optimizations.
 
 use zirk_diagnostics::Span;
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 /// Every integer width the IR represents (roadmap Phase 3b) — its own type,
 /// not `zirk_sema::IntWidth`, for the same reason `IrType` itself stays
@@ -620,6 +621,11 @@ pub struct Module {
     /// operation is the application's.
     #[serde(default)]
     pub source_packages: std::collections::BTreeMap<zirk_diagnostics::FileId, String>,
+    /// The requester the whole module runs as, set by whoever loads a
+    /// precompiled package. It is never read from the serialized form, so the
+    /// package cannot choose it.
+    #[serde(skip)]
+    pub requester: Option<String>,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
     /// synchronized across executor workers.
@@ -1104,13 +1110,17 @@ pub struct Function {
 }
 
 impl Module {
-    /// The requester written at `span`, if its file has one. Compiler-made
-    /// code carries an empty span and has none.
+    /// The requester written at `span`, if it has one. Compiler-made code
+    /// carries an empty span; it takes no authority of the application from
+    /// that, but a package's own file still names the package.
     pub fn requester_at(&self, span: Span) -> Option<&str> {
-        if span.start == span.end {
-            return None;
+        if let Some(requester) = &self.requester {
+            return Some(requester);
         }
-        self.source_packages.get(&span.file).map(String::as_str)
+        self.source_packages
+            .get(&span.file)
+            .map(String::as_str)
+            .filter(|&package| span.start != span.end || package != APPLICATION_REQUESTER)
     }
 }
 

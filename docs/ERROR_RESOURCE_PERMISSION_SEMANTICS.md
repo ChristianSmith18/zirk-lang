@@ -259,6 +259,10 @@ bound to that package, checked before the arguments are evaluated; denial
 throws the catchable `PermissionDeniedError`. The consent covers the package's
 native code as a whole, because native code cannot be confined further.
 
+The consumer of a precompiled package attributes the whole module to that
+package, rejects the runtime's permission entry points in it, and refuses any
+native function it brings.
+
 ## 7. User-owned consent
 
 Consent is stored outside the repository in a private, user-owned approval

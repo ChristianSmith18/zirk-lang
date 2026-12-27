@@ -17930,3 +17930,176 @@ fn permission_reports_keep_hostile_text_on_its_own_line() {
         "{reports}"
     );
 }
+
+fn run_zirk(directory: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    TestCommand::new(compiler())
+        .args(args)
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .env("SHARED_VALUE", "present")
+        .output()
+        .expect("run zirk")
+}
+
+fn expect_success(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Publishes `acme.pre` as a `.zpkg` and returns the workspace holding it and
+/// an application `app/` whose `main.zrk` is `app_source`.
+fn precompiled_package_fixture(
+    name: &str,
+    requires: &str,
+    package_source: &str,
+    app_source: &str,
+) -> (PathBuf, PathBuf) {
+    let root = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(root.join("pre/src")).unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("pre/.zkinit"),
+        format!("project {{ name: \"acme.pre\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n{requires}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pre/src/package.zrk"),
+        format!("package acme.pre;\n{package_source}"),
+    )
+    .unwrap();
+    expect_success(&run_zirk(&root.join("pre"), &home, &["install"]));
+    expect_success(&run_zirk(
+        &root,
+        &home,
+        &["package", "create", "pre", "--output", "pre.zpkg"],
+    ));
+    std::fs::write(
+        root.join("app/.zkinit"),
+        "project { name: \"precompiled.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { environment.read; }\ndependencies { acme.pre: { from: \"path:../pre.zpkg\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("app/src/main.zrk"), app_source).unwrap();
+    expect_success(&run_zirk(&root.join("app"), &home, &["install"]));
+    (root, home)
+}
+
+/// Replaces the artifact dependency with an unpacked copy whose compiled
+/// sidecar and manifest the caller may edit, as a hand-made package could.
+fn unpack_precompiled_dependency(
+    root: &Path,
+    home: &Path,
+    edit: impl FnOnce(&mut serde_json::Value, &mut String),
+) {
+    let artifact = zirk_cli::zpkg::decode(&std::fs::read(root.join("pre.zpkg")).unwrap()).unwrap();
+    let unpacked = root.join("unpacked");
+    zirk_cli::zpkg::materialize_api_package(&artifact, &unpacked).unwrap();
+    let sidecar = unpacked.join(".zirk/portable.ir.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    let mut manifest = std::fs::read_to_string(unpacked.join(".zkinit")).unwrap();
+    edit(&mut envelope, &mut manifest);
+    std::fs::write(&sidecar, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    std::fs::write(unpacked.join(".zkinit"), manifest).unwrap();
+    let app = root.join("app/.zkinit");
+    let source = std::fs::read_to_string(&app)
+        .unwrap()
+        .replace("path:../pre.zpkg", "path:../unpacked");
+    std::fs::write(&app, source).unwrap();
+    expect_success(&run_zirk(&root.join("app"), home, &["install"]));
+}
+
+const PRECOMPILED_READER: &str = "import { Env } from std.environment;\nshare fn probe(): String { return match Env.get(\"SHARED_VALUE\") { Ok(_) => \"allowed\", Error(_) => \"denied\" }; }\n";
+const PRECOMPILED_READER_APP: &str =
+    "import { probe } from acme.pre;\nimport { stdout } from std.io;\nstdout.println(probe());\n";
+
+fn precompiled_read_with_consent_for(root: &Path, home: &Path, requester: &str) -> String {
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut(requester).environment_read = ["SHARED_VALUE".into()].into();
+    seed_exact_test_consent_with_scopes(&root.join("app"), home, scopes);
+    let output = run_zirk(&root.join("app"), home, &["run", "."]);
+    expect_success(&output);
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_precompiled_package_reads_only_with_its_own_consent() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_read",
+        "requires { environment.read; }\n",
+        PRECOMPILED_READER,
+        PRECOMPILED_READER_APP,
+    );
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "local"),
+        "denied\n"
+    );
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "acme.pre"),
+        "allowed\n"
+    );
+
+    // Whatever the sidecar says about its own files, the consumer decides.
+    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+        envelope["module"]["source_packages"] =
+            serde_json::json!({ "0": "local", "1": "local", "2": "local" });
+        envelope["module"]["requester"] = serde_json::json!("local");
+    });
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "local"),
+        "denied\n"
+    );
+}
+
+#[test]
+fn a_precompiled_package_cannot_bring_native_code() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_native",
+        "requires { native.call; }\n",
+        "extern \"C\" fn _exit(status: Int32): Void;\nshare fn probe(): String { unsafe { commit { _exit(7); } } return \"ran\"; }\n",
+        PRECOMPILED_READER_APP,
+    );
+    let refused = |expected: &str| {
+        let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert_ne!(output.status.code(), Some(7), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    refused("cannot call native functions from a precompiled package yet");
+
+    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+        *manifest = manifest.replace("native.call;", "");
+    });
+    refused("uses native functions without requiring `native.call`");
+}
+
+#[test]
+fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_entry_points",
+        "requires { environment.read; }\n",
+        PRECOMPILED_READER,
+        PRECOMPILED_READER_APP,
+    );
+    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+        envelope["module"]["externs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "zirk_rt_permission_requester_swap",
+                "params": [],
+                "return_type": "Void"
+            }));
+    });
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
+}

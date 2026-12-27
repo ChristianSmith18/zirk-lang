@@ -28,6 +28,7 @@ pub mod atomic;
 mod ir;
 mod layout;
 mod lower;
+pub mod runtime_externs;
 mod unions;
 mod verify;
 

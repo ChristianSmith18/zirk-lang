@@ -34,6 +34,11 @@ function declared elsewhere needs its own. The application's own native
 functions run without a prompt. Native code is not confined once allowed: it
 can do anything the process can.
 
+A precompiled package (`.zpkg`) runs as the package that shipped it, whatever
+its compiled form says, and needs its own consent for every protected
+operation. It cannot call native functions yet: the build refuses it, with or
+without `native.call`. Depend on the package's sources to use native code.
+
 `zirk prepare` audits the boundary; `zirk build` remains strict and noninteractive.
 
 `commit` acknowledges irreversibility; it is not authorization. Filesystem,
