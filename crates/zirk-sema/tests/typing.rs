@@ -13232,4 +13232,25 @@ fn equality_of_an_enum_that_permutes_its_arguments_is_rejected() {
          fn main(): Void { }",
     );
     assert!(errors.contains("cannot tell whether"), "{errors}");
+
+fn a_nullable_value_cannot_be_looped_over() {
+    let output = rejected(
+        "fn walk(pairs: Result<List<Int32>, LookupError>): Void { for value in pairs { } }\n\
+         fn main(): Void { }",
+    );
+    assert!(
+        output.contains("E0414") || output.contains("E0403"),
+        "{output}"
+    );
+}
+
+#[test]
+fn collections_can_be_compared_by_identity() {
+    accepted(
+        "fn main(): Void {\n\
+             mut a: List<Int32> = [1];\n\
+             mut b: List<Int32> = a;\n\
+             inmut same: Boolean = a is b;\n\
+         }",
+    );
 }

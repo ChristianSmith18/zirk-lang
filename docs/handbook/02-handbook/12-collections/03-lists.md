@@ -142,13 +142,13 @@ The last transform returns a new `List`:
 ```zirk
 inmut numbers: List<Int32> = List(1, 2, 3, 4, 5);
 
-inmut doubled = numbers.map((n) => n * 2);           // [2, 4, 6, 8, 10]
-inmut evens = numbers.filter((n) => n.is_even());  // [2, 4]
-inmut sum = numbers.reduce(0, (acc: Int32, n: Int32): Int32 => acc + n);  // 15
+inmut doubled = numbers.map((n: Int32): Int32 => n * 2); // [2, 4, 6, 8, 10]
+inmut evens = numbers.filter((n: Int32): Boolean => n.is_even()); // [2, 4]
+inmut sum = numbers.reduce(0,(acc: Int32, n: Int32): Int32 => acc + n); // 15
 
 inmut names = users
-    .filter((user) => user.active)
-    .map((user) => user.name);
+.filter((user: User): Boolean => user.active)
+.map((user: User): String => user.name);
 ```
 
 For custom lazy, single-pass sources that implement `Iterable<T>`, use
@@ -228,21 +228,21 @@ errors.
 
 ```zirk
 mut numbers: List<Int32> = List(10, 20);
-numbers.add(30);                // [10, 20, 30]
-numbers.insert(0, 5);           // [5, 10, 20, 30]
-numbers.remove_at(1);           // [5, 20, 30]
+numbers.add(30); // [10, 20, 30]
+numbers.insert(0, 5); // [5, 10, 20, 30]
+numbers.remove_at(1); // [5, 20, 30]
 
 // Eager chain on the collection itself; the last transform returns a List.
 inmut names: List<String> = users
-    .filter((user) => user.active)
-    .map((user) => user.name);
+.filter((user: User): Boolean => user.active)
+.map((user: User): String => user.name);
 
 // Lazy alternative when you want to avoid intermediate allocations or stream data.
 inmut eager_from_lazy: List<String> = users
-    .iterator()
-    .filter((user) => user.active)
-    .map((user) => user.name)
-    .collect();
+.iterator()
+.filter((user: User): Boolean => user.active)
+.map((user: User): String => user.name)
+.collect();
 ```
 
 ## Implementation status

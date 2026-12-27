@@ -1,0 +1,3 @@
+range renders 0..10 and 0..=4:2
+durations 0s 1s 2s 
+done iter

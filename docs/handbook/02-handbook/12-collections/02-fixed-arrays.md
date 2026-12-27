@@ -5,7 +5,8 @@ make that length part of the visible type or declaration contract. They suit
 protocol fields, native layout, SIMD-adjacent data, and algorithms requiring
 exact dimensions.
 
-Unlike a dynamic collection, it cannot grow. A size mismatch is a compile-time error when statically known.
+Unlike a dynamic collection, it cannot grow. A size mismatch is meant to be a
+compile-time error when statically known; the compiler does not check it yet.
 
 ```zirk
 mut bytes: UInt8[16];
@@ -22,8 +23,8 @@ Fixed size does not waive bounds checking in safe code.
 
 `T[N]` is the canonical explicit-size form of the same fixed array — the size is
 part of the visible type/declaration contract (`Array<T, N>` equivalent).
-A statically known size mismatch is a compile-time error. Fixed size does not
-waive bounds checking. The member surface is the `Array<T>` table on the
+Size mismatches are not yet diagnosed. Fixed size does not waive bounds
+checking. The member surface is the `Array<T>` table on the
 [Arrays](01-arrays.md) page.
 
 ```zirk

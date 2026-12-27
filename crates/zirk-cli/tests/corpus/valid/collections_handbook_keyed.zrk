@@ -1,0 +1,275 @@
+// Map, Set, Deque, Queue, Stack, PriorityQueue.
+import { stdout } from std.io;
+import { Deque, List, Map, PriorityQueue, Queue, Set, Stack } from std.collections;
+
+fn uint64(value: UInt64): UInt64 {
+    return value;
+}
+
+fn check(label: String, ok: Boolean): Void {
+    if ! ok { stdout.println("FAIL " + label); }
+}
+
+fn text(values: List<Int32>): String {
+    mut acc_text: String = "";
+    for value in values {
+        acc_text = acc_text + value.to_string() + " ";
+    }
+    return acc_text;
+}
+
+fn drain(values: PriorityQueue<Int32>): String {
+    mut acc_text: String = "";
+    for value in values {
+        acc_text = acc_text + value.to_string() + " ";
+    }
+    return acc_text;
+}
+
+fn value_of(result: Result<Int32, EmptyCollectionError>): Int32 {
+    return match result { Result.Ok(v) => v, Result.Error(e) => -1, };
+}
+
+fn maps(): Void {
+    mut m: Map<Int32, Int32> = Map();
+    check("empty", m.is_empty && m.length == uint64(0));
+    m.set(2, 20);
+    m.set(1, 10);
+    m.set(2, 21);
+    check("length", m.length == uint64(2) && ! m.is_empty);
+    check(
+        "replace keeps position",
+        text((m.keys()).to_list()) == "2 1 " && text((m.values()).to_list()) == "21 10 ",
+    );
+    check("index", m[2] == 21);
+    try {
+        inmut v: Int32 = m[9];
+        check("missing " + v.to_string(), false);
+    } catch LookupError(error) { }
+    check("get ok", match m.get(1) { Result.Ok(v) => v == 10, Result.Error(e) => false, });
+    check("get err", match m.get(9) { Result.Ok(v) => false, Result.Error(e) => true, });
+    inmut maybe: Int32? = m.get(9);
+    check("get nullable",(maybe ?? -3) == -3);
+    check("contains_key", m.contains_key(1) && ! m.contains_key(9));
+    inmut entries: Array<Tuple<Int32, Int32 >> = m.entries();
+    check("entries", entries.length == uint64(2) && entries[0][0] == 2 && entries[0][1] == 21);
+    check("remove", m.remove(2) && ! m.remove(2));
+    m.set(2, 22);
+    check("reinsert appends", text((m.keys()).to_list()) == "1 2 ");
+    mut order: String = "";
+    for entry in m {
+        order = order + entry[0].to_string() + "=" + entry[1].to_string() + " ";
+    }
+    check("iterate", order == "1=10 2=22 ");
+    check("goi present", m.get_or_insert_with(1,(): Int32 => 1 % 0) == 10);
+    check("goi absent", m.get_or_insert_with(3,(): Int32 => 30) == 30 && m[3] == 30);
+    inmut kept: Map<Int32, Int32> = m.filter((k: Int32, v: Int32): Boolean => v > 10);
+    check("filter", text((kept.keys()).to_list()) == "2 3 " && m.length == uint64(3));
+    inmut shown: Map<Int32, String> = m.map_values(
+        (k: Int32, v: Int32): String =>(k + v).to_string(),
+    );
+    check("map_values", shown[1] == "11" && shown[3] == "33");
+    check("to_list", m.to_list().length == uint64(3) && m.to_list()[0][1] == 10);
+    check("to_array", m.to_array().length == uint64(3) && m.to_array()[2][0] == 3);
+    mut copy: Map<Int32, Int32> = m.clone();
+    copy.set(4, 40);
+    check("clone", m.length == uint64(3) && copy.length == uint64(4));
+    inmut alias: Map<Int32, Int32> = m;
+    alias.set(1, 11);
+    check("alias", m[1] == 11);
+    check("eq", m == alias && m != copy);
+    mut unsorted: Map<Int32, Int32> = Map((3, 1),(1, 2));
+    check(
+        "Map(entries)",
+        unsorted.length == uint64(2) && text((unsorted.keys()).to_list()) == "3 1 ",
+    );
+    check("to_string sorted", unsorted.to_string() == "\{1: 2, 3: 1\}");
+    mut typed: Map<String, Int32> = Map(("a", 1));
+    check("Map<K,V>(entries)", typed["a"] == 1);
+    m.clear();
+    check("clear", m.is_empty);
+    mut labels: Map<String, Int32> = Map();
+    mut key: String = "café";
+    labels.set(key, 1);
+    key[0] = "C";
+    check("key snapshot", labels.contains_key("café") && ! labels.contains_key(key));
+    try {
+        for entry in unsorted {
+            unsorted.set(9, 9);
+        }
+        check("map invalidation", false);
+    } catch IteratorInvalidatedError(error) { }
+}
+
+fn sets(): Void {
+    mut s: Set<Int32> = Set();
+    check("empty", s.is_empty && s.length == uint64(0));
+    check("add", s.add(3) && s.add(1) && ! s.add(3));
+    check("length", s.length == uint64(2));
+    check("contains", s.contains(1) && ! s.contains(9));
+    check("remove", s.remove(1) && ! s.remove(1));
+    s.clear();
+    check("clear", s.is_empty);
+    inmut a: Set<Int32> = Set(3, 1, 2, 3);
+    inmut b: Set<Int32> = Set(2, 4);
+    check("order", text((a).to_list()) == "3 1 2 ");
+    check("union", text((a.union(b)).to_list()) == "3 1 2 4 ");
+    check("intersection", text((a.intersection(b)).to_list()) == "2 ");
+    check("difference", text((a.difference(b)).to_list()) == "3 1 ");
+    check("symmetric", text((a.symmetric_difference(b)).to_list()) == "3 1 4 ");
+    check("inputs unchanged", text((a).to_list()) == "3 1 2 " && text((b).to_list()) == "2 4 ");
+    check(
+        "relations",
+        a.intersection(b).is_subset_of(a) && a.is_superset_of(a.difference(b)) && ! a.is_disjoint(b) && a.difference(b).is_disjoint(b) && ! a.is_subset_of(b),
+    );
+    check("filter", text((a.filter((n: Int32): Boolean => n > 1)).to_list()) == "3 2 ");
+    inmut mapped: List<Int32> = a.map((n: Int32): Int32 => 0);
+    check("map", text((mapped).to_list()) == "0 0 0 ");
+    check("to_list", text((a.to_list()).to_list()) == "3 1 2 ");
+    check("to_array", text((a.to_array()).to_list()) == "3 1 2 ");
+    mut c: Set<Int32> = a.clone();
+    c.add(9);
+    check("clone", ! a.contains(9) && c.contains(9));
+    check("to_string sorted", a.to_string() == "\{1, 2, 3\}");
+    stdout.println("set renders " + a.to_string());
+    check("eq", a == Set(1, 2, 3) && a != b);
+    try {
+        for value in c {
+            c.add(value + 100);
+        }
+        check("set invalidation", false);
+    } catch IteratorInvalidatedError(error) { }
+}
+
+fn ends(): Void {
+    mut d: Deque<Int32> = Deque();
+    check("deque empty", d.is_empty && d.length == uint64(0));
+    check(
+        "empty pops",
+        value_of(d.pop_front()) == -1 && value_of(d.pop_back()) == -1 && value_of(d.front()) == -1 && value_of(d.back()) == -1,
+    );
+    d.push_front(1);
+    d.push_back(2);
+    d.push_front(0);
+    check("order", text((d).to_list()) == "0 1 2 " && d.length == uint64(3));
+    check("front back", value_of(d.front()) == 0 && value_of(d.back()) == 2);
+    check(
+        "pops",
+        value_of(d.pop_front()) == 0 && value_of(d.pop_back()) == 2 && d.length == uint64(1),
+    );
+    d.push_back(5);
+    check(
+        "deque conversions",
+        text((d.to_list()).to_list()) == "1 5 " && text((d.to_array()).to_list()) == "1 5 " && d.to_set().contains(5),
+    );
+    try {
+        for v in d {
+            d.push_back(v);
+        }
+        check("deque invalidation", false);
+    } catch IteratorInvalidatedError(error) { }
+    d.clear();
+    check("deque clear", d.is_empty);
+
+    mut q: Queue<Int32> = Queue();
+    check("queue empty", q.is_empty && value_of(q.dequeue()) == -1 && value_of(q.peek()) == -1);
+    q.enqueue(3);
+    q.enqueue(4);
+    check("fifo order", text((q).to_list()) == "3 4 " && q.length == uint64(2));
+    check("fifo", value_of(q.peek()) == 3 && value_of(q.dequeue()) == 3 && value_of(q.peek()) == 4);
+    check(
+        "queue conversions",
+        text((q.to_list()).to_list()) == "4 " && text((q.to_array()).to_list()) == "4 " && q.to_set().contains(4),
+    );
+    try {
+        for v in q {
+            q.enqueue(v);
+        }
+        check("queue invalidation", false);
+    } catch IteratorInvalidatedError(error) { }
+    q.clear();
+    check("queue clear", q.is_empty && q.length == uint64(0));
+
+    mut s: Stack<Int32> = Stack();
+    check("stack empty", s.is_empty && value_of(s.pop()) == -1 && value_of(s.peek()) == -1);
+    s.push(1);
+    s.push(2);
+    check("top to bottom", text((s).to_list()) == "2 1 " && s.length == uint64(2));
+    check("lifo", value_of(s.peek()) == 2 && value_of(s.pop()) == 2 && value_of(s.pop()) == 1);
+    s.push(7);
+    check(
+        "stack conversions",
+        text((s.to_list()).to_list()) == "7 " && text((s.to_array()).to_list()) == "7 " && s.to_set().contains(7),
+    );
+    try {
+        for v in s {
+            s.push(v);
+        }
+        check("stack invalidation", false);
+    } catch IteratorInvalidatedError(error) { }
+    s.clear();
+    check("stack clear", s.is_empty);
+
+    mut p: PriorityQueue<Int32> = PriorityQueue();
+    check("pq empty", p.is_empty && value_of(p.peek()) == -1 && value_of(p.dequeue()) == -1);
+    p.enqueue(6);
+    p.enqueue(5);
+    p.enqueue(9);
+    p.enqueue(5);
+    check("pq length", p.length == uint64(4) && ! p.is_empty);
+    check("pq order", drain(p) == "5 5 6 9 ");
+    check(
+        "pq min",
+        value_of(p.peek()) == 5 && value_of(p.dequeue()) == 5 && value_of(p.dequeue()) == 5 && value_of(p.dequeue()) == 6,
+    );
+    try {
+        for v in p {
+            p.enqueue(v);
+        }
+        check("pq invalidation", false);
+    } catch IteratorInvalidatedError(error) { }
+    mut words: PriorityQueue<String> = PriorityQueue();
+    words.enqueue("b");
+    words.enqueue("a");
+    check(
+        "pq string",
+        match words.dequeue() { Result.Ok(v) => v == "a", Result.Error(e) => false, },
+    );
+    mut flags: PriorityQueue<Boolean> = PriorityQueue();
+    flags.enqueue(true);
+    flags.enqueue(false);
+    check("pq boolean", match flags.dequeue() { Result.Ok(v) => ! v, Result.Error(e) => false, });
+    mut chars: PriorityQueue<Char> = PriorityQueue();
+    chars.enqueue('z');
+    chars.enqueue('b');
+    check("pq char", match chars.dequeue() { Result.Ok(v) => v == 'b', Result.Error(e) => false, });
+    mut floats: PriorityQueue<Float64> = PriorityQueue();
+    floats.enqueue(2.5 as Float64);
+    floats.enqueue((0.0 - 1.5) as Float64);
+    check(
+        "pq float",
+        match floats.dequeue() { Result.Ok(v) => v ==((0.0 - 1.5) as Float64), Result.Error(e) => false, },
+    );
+    mut decimals: PriorityQueue<Decimal> = PriorityQueue();
+    decimals.enqueue(2.25);
+    decimals.enqueue(1.25);
+    check(
+        "pq decimal",
+        match decimals.dequeue() { Result.Ok(v) => v.to_string() == "1.25", Result.Error(e) => false, },
+    );
+    mut big: PriorityQueue<Int128> = PriorityQueue();
+    big.enqueue(2 as Int128);
+    big.enqueue((0 as Int128) -(2 as Int128));
+    check(
+        "pq int128",
+        match big.dequeue() { Result.Ok(v) => v ==((0 as Int128) -(2 as Int128)), Result.Error(e) => false, },
+    );
+}
+
+fn main(): Void {
+    maps();
+    sets();
+    ends();
+    stdout.println("done keyed");
+}
+main();

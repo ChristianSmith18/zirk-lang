@@ -1,0 +1,227 @@
+// The address and option members of the `std.net` chapter, checked as values.
+// Only failures print.
+import { AddressClass, AddressError, HostName, HostPortAddress, IPAddress, IPv4Address, IPv6Address, NetworkPrefix, Port, ScopedIPv6Address, SocketAddress } from std.net::address;
+import { TCPListenerOptions, TCPOptions, TLSOptions, UDPOptions, LocalOptions, NetworkOptionError } from std.net::options;
+import { stdout } from std.io;
+
+fn uint16(value: UInt16): UInt16 {
+    return value;
+}
+
+fn uint8(value: UInt8): UInt8 {
+    return value;
+}
+
+fn check(label: String, ok: Boolean): Void {
+    if ! ok { stdout.println("FAIL " + label); }
+}
+
+fn four(address: IPv4Address): Void {
+    check("v4 string", address.as_string() == "10.1.2.3");
+    check("v4 class", address.classification() == AddressClass.Private);
+    match address.to_ip() {
+        Ok(wide) => check("v4 to_ip", wide.as_string() == "10.1.2.3" && wide.is_ipv4());
+        Error(error) => check("v4 to_ip", false);
+    };
+    match IPv4Address.parse("10.1.2.3") {
+        Ok(same) => check("v4 equals", address.equals(same));
+        Error(error) => check("v4 parse", false);
+    };
+}
+
+fn six(address: IPv6Address): Void {
+    check("v6 string", address.as_string() == "::1");
+    check("v6 class", address.classification() == AddressClass.Loopback);
+    match address.to_ip() {
+        Ok(wide) => check("v6 to_ip", wide.is_ipv6());
+        Error(error) => check("v6 to_ip", false);
+    };
+}
+
+fn ip(address: IPAddress): Void {
+    check("is_ipv4", address.is_ipv4() && ! address.is_ipv6());
+    match address.as_ipv4() {
+        null => check("as_ipv4", false);
+        narrow => four(narrow);
+    };
+    match address.as_ipv6() {
+        null => { }
+        _ => check("as_ipv6 of v4", false);
+    };
+    match IPAddress.parse("::1") {
+        Ok(other) => {
+            check("not equals", ! address.equals(other));
+            match other.as_ipv6() {
+                null => check("as_ipv6", false);
+                narrow => six(narrow);
+            };
+        }
+        Error(error) => check("parse ::1", false);
+    };
+}
+
+fn ports(port: Port): Void {
+    check("port number", port.number() == uint16(8080) && port.as_string() == "8080");
+    match Port.parse("8080") {
+        Ok(same) => check("port equals", port.equals(same));
+        Error(error) => check("port parse", false);
+    };
+    match Port.parse("70000") {
+        Ok(_) => check("port range", false);
+        Error(error) => check("port range error", error == AddressError.InvalidPort);
+    };
+    check("port constructor", Port(0 as UInt16).number() == uint16(0));
+}
+
+fn prefixes(prefix: NetworkPrefix): Void {
+    check("prefix length", prefix.length() == uint8(8));
+    match prefix.address() {
+        Ok(base) => check("prefix address", base.as_string() == "10.0.0.0");
+        Error(error) => check("prefix address", false);
+    };
+    match NetworkPrefix.parse("10.0.0.0/8") {
+        Ok(same) => check("prefix equals", prefix.equals(same));
+        Error(error) => check("prefix parse", false);
+    };
+    match NetworkPrefix.parse("10.0.0.1/8") {
+        Ok(_) => check("host bits", false);
+        Error(error) => check("host bits error", error == AddressError.HostBitsSet);
+    };
+}
+
+fn names(host: HostName): Void {
+    check(
+        "host ascii",
+        host.as_string() == "xn--exmple-cua.com" && host.to_unicode() == "exämple.com",
+    );
+    match HostName.parse("EXÄMPLE.com") {
+        Ok(same) => check("host equals", host.equals(same));
+        Error(error) => check("host parse", false);
+    };
+}
+
+fn scoped(address: ScopedIPv6Address): Void {
+    check(
+        "scoped",
+        address.as_string() == "fe80::1%en0" && address.interface_name() == "en0" && address.address() == "fe80::1",
+    );
+    match ScopedIPv6Address.parse("fe80::1%en0") {
+        Ok(same) => check("scoped equals", address.equals(same));
+        Error(error) => check("scoped parse", false);
+    };
+}
+
+fn sockets(socket: SocketAddress): Void {
+    check("socket", socket.ip().as_string() == "::1" && socket.port() == uint16(443));
+    check("socket origin", socket.as_tcp_origin() == "tcp://[::1]:443");
+    match HostPortAddress.parse("Example.COM", 443 as UInt16) {
+        Ok(address) => check("host port", address.host() == "example.com" && address.port() == uint16(443) && address.as_tcp_origin() == "tcp://example.com:443");
+        Error(error) => check("host port parse", false);
+    };
+    match HostPortAddress.parse("fe80::1%en0", 443 as UInt16) {
+        Ok(_) => check("zone", false);
+        Error(error) => { }
+    };
+    match SocketAddress.parse("127.0.0.1", 0 as UInt16) {
+        Ok(_) => check("port zero", false);
+        Error(error) => check("port zero error", error == AddressError.InvalidPort);
+    };
+}
+
+fn rejected(
+    label: String,
+    result: Result<TCPOptions, NetworkOptionError>,
+    expected: NetworkOptionError,
+): Void {
+    match result {
+        Ok(_) => check(label, false);
+        Error(error) => check(label, error == expected);
+    };
+}
+
+fn options(): Void {
+    rejected(
+        "zero timeout",
+        TCPOptions.create(connect_timeout: 0s),
+        NetworkOptionError.InvalidTimeout,
+    );
+    rejected(
+        "long timeout",
+        TCPOptions.create(write_timeout: 86401s),
+        NetworkOptionError.InvalidTimeout,
+    );
+    rejected(
+        "short keepalive",
+        TCPOptions.create(keepalive: 500ms),
+        NetworkOptionError.InvalidKeepalive,
+    );
+    rejected(
+        "long keepalive",
+        TCPOptions.create(keepalive: 86401s),
+        NetworkOptionError.InvalidKeepalive,
+    );
+    rejected(
+        "empty buffer",
+        TCPOptions.create(send_buffer: 0 as UInt32),
+        NetworkOptionError.InvalidBufferSize,
+    );
+    rejected(
+        "large buffer",
+        TCPOptions.create(receive_buffer: 16777217 as UInt32),
+        NetworkOptionError.InvalidBufferSize,
+    );
+    match TCPListenerOptions.create(backlog: 0 as UInt32) {
+        Ok(_) => check("backlog zero", false);
+        Error(error) => check("backlog zero error", error == NetworkOptionError.InvalidBacklog);
+    };
+    match TCPListenerOptions.create(backlog: 65536 as UInt32) {
+        Ok(_) => check("backlog large", false);
+        Error(error) => check("backlog large error", error == NetworkOptionError.InvalidBacklog);
+    };
+    match TCPListenerOptions.create(backlog: 65535 as UInt32, reuse_address: true) {
+        Ok(_) => { }
+        Error(error) => check("backlog max", false);
+    };
+    match UDPOptions.create(multicast_hops: 0 as UInt8) {
+        Ok(_) => check("hops zero", false);
+        Error(error) => check("hops error", error == NetworkOptionError.InvalidHopLimit);
+    };
+    match TLSOptions.create(handshake_timeout: 0s) {
+        Ok(_) => check("tls timeout", false);
+        Error(error) => check("tls timeout error", error == NetworkOptionError.InvalidTimeout);
+    };
+    match LocalOptions.create(read_timeout: 0s) {
+        Ok(_) => check("local timeout", false);
+        Error(error) => check("local timeout error", error == NetworkOptionError.InvalidTimeout);
+    };
+}
+
+fn main(): Void {
+    match IPAddress.parse("10.1.2.3") {
+        Ok(address) => ip(address);
+        Error(error) => check("ip", false);
+    };
+    match Port.create(8080) {
+        Ok(port) => ports(port);
+        Error(error) => check("port", false);
+    };
+    match NetworkPrefix.parse("10.0.0.0/8") {
+        Ok(prefix) => prefixes(prefix);
+        Error(error) => check("prefix", false);
+    };
+    match HostName.parse("Exämple.com") {
+        Ok(host) => names(host);
+        Error(error) => check("host", false);
+    };
+    match ScopedIPv6Address.parse("FE80:0::1%en0") {
+        Ok(address) => scoped(address);
+        Error(error) => check("scoped address", false);
+    };
+    match SocketAddress.parse("::1", 443 as UInt16) {
+        Ok(socket) => sockets(socket);
+        Error(error) => check("socket address", false);
+    };
+    options();
+    stdout.println("address and option values checked");
+}
+main();

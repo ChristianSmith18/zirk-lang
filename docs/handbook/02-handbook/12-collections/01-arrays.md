@@ -87,8 +87,11 @@ fn checksum(bytes: UInt8[16]): UInt32 { ... }
 
 inmut header: UInt8[16] = ...;
 checksum(header);         // valid
-checksum(some_array);     // error if the array size is not 16
+checksum(some_array);     // wrong: the array size is not 16
 ```
+
+The compiler does not yet check the length of an argument or an assigned array
+against `T[n]`; `T[n]` sizes the allocation of the declaration it is written in.
 
 ## Iteration
 
@@ -119,9 +122,9 @@ a is b; // false: two different array instances
 ```zirk
 inmut values: Int32[4] = [1, 2, 3, 4];
 
-inmut doubled = values.map((n) => n * 2);          // Array<Int32>
-inmut evens = values.filter((n) => n.is_even());   // Array<Int32>
-inmut sum = values.reduce(0, (acc: Int32, n: Int32): Int32 => acc + n); // Int32
+inmut doubled = values.map((n: Int32): Int32 => n * 2); // Array<Int32>
+inmut evens = values.filter((n: Int32): Boolean => n.is_even()); // Array<Int32>
+inmut sum = values.reduce(0,(acc: Int32, n: Int32): Int32 => acc + n); // Int32
 ```
 
 `map` on a fixed-size `T[N]` produces a same-length array; `filter` produces
@@ -211,16 +214,16 @@ mutation during iteration is a controlled error (`IteratorInvalidatedError`).
 ```zirk
 mut values: Int32[4] = [10, 20, 30, 40];
 values[1] = 25;
-values[-1];                     // 40
-mut middle = values[1:4];       // copy: [25, 30, 40]
+values[-1]; // 40
+mut middle = values[1:4]; // copy: [25, 30, 40]
 
 // Eager chain on the array itself.
-mut doubled = values.map((x) => x * 2);            // Array<Int32>
-mut evens = values.filter((x) => x.is_even());    // Array<Int32>, dynamic length
-mut sum = values.reduce(0, (acc: Int32, x: Int32): Int32 => acc + x);  // Int32
+mut doubled = values.map((x: Int32): Int32 => x * 2); // Array<Int32>
+mut evens = values.filter((x: Int32): Boolean => x.is_even()); // Array<Int32>, any length
+mut sum = values.reduce(0,(acc: Int32, x: Int32): Int32 => acc + x); // Int32
 
 mut copy = values.clone();
-copy is values;                 // false
+copy is values; // false
 ```
 
 ---

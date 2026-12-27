@@ -327,7 +327,7 @@ share class SocketAddress {
     }
 
     static parse(ip: String, port: UInt16): Result<SocketAddress, AddressError> {
-        if port == 0 { return SocketAddress.parse_error(AddressError.InvalidAddress); }
+        if port == 0 { return SocketAddress.parse_error(AddressError.InvalidPort); }
         return match IPAddress.parse(ip) {
             Ok(address) => SocketAddress.parse_ok(SocketAddress(address, port));
             Error(error) => SocketAddress.parse_error(error);
@@ -382,11 +382,21 @@ share class HostPortAddress {
     }
 
     static parse(host: String, port: UInt16): Result<HostPortAddress, AddressError> {
-        if port == 0 { return HostPortAddress.parse_error(AddressError.InvalidAddress); }
+        if port == 0 { return HostPortAddress.parse_error(AddressError.InvalidPort); }
         return match HostPortAddress.origin_parse_native(host, port) {
             Ok(origin) => HostPortAddress.parse_ok(HostPortAddress(origin, port));
             Error(error) => HostPortAddress.parse_error(error);
         };
+    }
+
+    // The normalized name or IP literal, without the brackets of the origin.
+    host(): String {
+        inmut length = this.origin_value.length as Int32;
+        inmut tail = this.port_value.to_string().length as Int32 + 1;
+        if this.origin_value.contains("[") {
+            return this.origin_value[7 : length - tail - 1];
+        }
+        return this.origin_value[6 : length - tail];
     }
 
     as_tcp_origin(): String { return this.origin_value; }
