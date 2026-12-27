@@ -47,6 +47,9 @@ concurrency:
   group: ci-${{ github.workflow }}-${{ github.ref }}-${{ inputs.test_filter || inputs.runtime_test_filter || 'full' }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   # Version mayor de LLVM pineada. Debe coincidir con la feature `llvm20-1` de
@@ -54,6 +57,11 @@ env:
   # Ver docs/decisions/ADR-001-pin-llvm.md
   LLVM_VERSION: "20"
   LLVM_FULL_VERSION: "20.1.8"
+  # Digests of every toolchain download. A new version needs a new digest.
+  LLVM_APT_KEY_SHA256: "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d"
+  LLVM_WINDOWS_SHA256: "3c662dd6ce77310b2f7b8c44cb0eb996fe75afd91ac45a86f75f81000821e7d8"
+  MICROMAMBA_VERSION: "2.10.0-1"
+  MICROMAMBA_OSX_64_SHA256: "0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324"
 
 jobs:
   browser-wasm-fetch:
@@ -61,22 +69,26 @@ jobs:
     runs-on: ubuntu-latest
     if: github.event_name != 'workflow_dispatch' || (inputs.test_filter == '' && inputs.runtime_test_filter == '')
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain and browser target
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.94.1
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: 24
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
 
       - name: Install the matching wasm-bindgen CLI
         run: cargo install --locked --version 0.2.128 wasm-bindgen-cli
+
+      - name: VS Code extension unit tests
+        working-directory: editors/vscode
+        run: node --test
 
       - name: Verify browser Fetch HTTP behavior
         run: scripts/test-browser-http-fetch.sh
@@ -120,7 +132,7 @@ jobs:
         ) }}
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       # --- LLVM: Linux -----------------------------------------------------
       # apt.llvm.org publica las bibliotecas estaticas en el paquete -dev, que
@@ -128,13 +140,20 @@ jobs:
       - name: Instalar LLVM (Linux)
         if: runner.os == 'Linux'
         run: |
-          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh "${LLVM_VERSION}"
+          wget -qO llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo "${LLVM_APT_KEY_SHA256}  llvm.asc" | sha256sum --check --strict
+          sudo install -D -m 0644 llvm.asc /etc/apt/keyrings/llvm.asc
+          codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_VERSION} main" |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
           sudo apt-get install -y \
+            "clang-${LLVM_VERSION}" \
+            "clangd-${LLVM_VERSION}" \
+            "lldb-${LLVM_VERSION}" \
+            "lld-${LLVM_VERSION}" \
             "llvm-${LLVM_VERSION}-dev" \
-            "libpolly-${LLVM_VERSION}-dev" \
-            "lld-${LLVM_VERSION}"
+            "libpolly-${LLVM_VERSION}-dev"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-${LLVM_VERSION}" >> "$GITHUB_ENV"
 
       # --- LLVM: macOS -----------------------------------------------------
@@ -147,10 +166,21 @@ jobs:
       # Homebrew no longer ships Intel bottles for llvm@20, so installing it
       # there compiles LLVM from source for hours. conda-forge still publishes
       # the same version, static libraries included.
+      - name: Descargar micromamba (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          mkdir -p "$HOME/micromamba-bin"
+          curl --fail --silent --show-error --location -o micromamba \
+            "https://github.com/mamba-org/micromamba-releases/releases/download/${MICROMAMBA_VERSION}/micromamba-osx-64"
+          echo "${MICROMAMBA_OSX_64_SHA256}  micromamba" | shasum -a 256 --check --strict
+          install -m 0755 micromamba "$HOME/micromamba-bin/micromamba"
+
       - name: Instalar LLVM (macOS Intel)
         if: runner.os == 'macOS' && runner.arch == 'X64'
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462 # v2.0.7
         with:
+          download-micromamba: false
+          micromamba-binary-path: ~/micromamba-bin/micromamba
           environment-name: llvm
           create-args: >-
             -c conda-forge
@@ -189,10 +219,10 @@ jobs:
       - name: Cachear LLVM (Windows)
         if: runner.os == 'Windows'
         id: cache-llvm-windows
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\LLVM
-          key: llvm-${{ env.LLVM_FULL_VERSION }}-windows-x86_64-inkwell
+          key: llvm-${{ env.LLVM_FULL_VERSION }}-windows-x86_64-inkwell-${{ env.LLVM_WINDOWS_SHA256 }}
 
       - name: Instalar LLVM (Windows)
         if: runner.os == 'Windows' && steps.cache-llvm-windows.outputs.cache-hit != 'true'
@@ -204,6 +234,8 @@ jobs:
 
           Write-Host "Descargando $url"
           Invoke-WebRequest -Uri $url -OutFile $archivo
+          $digest = (Get-FileHash -Algorithm SHA256 -Path $archivo).Hash
+          if ($digest -ne $env:LLVM_WINDOWS_SHA256) { throw "unexpected SHA-256 for ${archivo}: $digest" }
 
           7z x $archivo -oC:\extracted -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "7z terminó con código $LASTEXITCODE" }
@@ -252,15 +284,15 @@ jobs:
           rustc --version
           cargo --version
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: ${{ matrix.name }}
 
-      - name: Check dependency licenses
+      - name: Check dependency licenses and advisories
         if: matrix.name == 'linux-x86_64' && inputs.test_filter == '' && inputs.runtime_test_filter == ''
         run: |
           cargo install --locked --version 0.20.2 cargo-deny
-          cargo-deny check licenses
+          cargo-deny check advisories licenses
 
       # --- Build y verificacion --------------------------------------------
       - name: Formato
@@ -490,7 +522,7 @@ jobs:
           # mensaje, y sin esto no hay forma de ubicar el punto exacto (#2).
           ZIRK_TRACE: "1"
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065 # v5.6.0
         if: inputs.test_filter == '' && inputs.runtime_test_filter == ''
         with:
           python-version: "3.14"
@@ -505,7 +537,7 @@ jobs:
 
       - name: Upload focused native crash dumps (Windows)
         if: failure() && runner.os == 'Windows' && (inputs.test_filter != '' || inputs.runtime_test_filter != '')
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: zirk-native-dumps-${{ github.run_id }}
           path: ${{ runner.temp }}/zirk-native-dumps/*.dmp

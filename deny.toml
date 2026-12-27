@@ -3,6 +3,20 @@
 # The bundled Mozilla Public Suffix List data has a separate MPL-2.0 notice;
 # cargo-deny checks crate license expressions, so that data license is tracked
 # in the dependency inventory rather than allowed for arbitrary crates here.
+# Every locked dependency is checked against the RustSec advisory database, so
+# optional features and all targets are part of the graph.
+[graph]
+all-features = true
+
+# An ignored advisory records why it does not apply and when to review it.
+[advisories]
+unmaintained = "all"
+unsound = "all"
+ignore = [
+    { id = "RUSTSEC-2026-0543", reason = "chrono 0.4.45: unmaintained notice with no known vulnerability and no patched release; it backs the temporal types and icu_time, so replacing it is a design change. Review by 2027-03-31." },
+    { id = "RUSTSEC-2026-0555", reason = "chrono-tz 0.10.4: unmaintained notice with no known vulnerability and no patched release; it supplies the bundled time zone data and icu_time depends on it. Review by 2027-03-31." },
+]
+
 [licenses]
 allow = [
     "0BSD",

@@ -8,7 +8,7 @@ Requirements to **build the Zirk compiler** from source, on the three supported 
 
 | Component | Version | Reason |
 |---|---|---|
-| Rust | 1.94+ (stable edition) | compiler language |
+| Rust | 1.97.1 (pinned by `rust-toolchain.toml`) | compiler language |
 | LLVM | **20.1.x** (exact major-version pin) | codegen backend |
 | lld | 20.1.x | cross-platform linker (ELF / Mach-O / COFF) |
 | inkwell | 0.10 with feature `llvm20-1` | safe bindings to LLVM |
@@ -82,7 +82,10 @@ A build maintained specifically so that `inkwell` works on Windows is used, comp
 https://github.com/TyrsDev/llvm-package-windows/releases/tag/v20.1.8
 
   LLVM-20.1.8-win64.7z
+  SHA-256 3c662dd6ce77310b2f7b8c44cb0eb996fe75afd91ac45a86f75f81000821e7d8
 ```
+
+Check the digest with `Get-FileHash` before extracting. CI checks every toolchain download the same way, against the digests declared at the top of `.github/workflows/`.
 
 Extract to `C:\LLVM` and set the variable with **forward slashes**:
 
@@ -99,7 +102,7 @@ Requires **Visual Studio 2022** with the C++ tools (or equivalent Build Tools), 
 ## Verification
 
 ```sh
-rustc --version                 # 1.94+
+rustc --version                 # 1.97.1
 $LLVM_SYS_201_PREFIX/bin/llvm-config --version   # 20.1.x
 ```
 
