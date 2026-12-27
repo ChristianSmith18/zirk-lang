@@ -3554,6 +3554,7 @@ share class HTTPServerOptions {
     private inmut stream_limit: UInt64;
     private inmut response_queue_bytes: UInt64;
     private inmut drain_timeout: UInt64;
+    private inmut header_timeout: UInt64;
 
     private construct(
         connections: UInt64,
@@ -3563,6 +3564,7 @@ share class HTTPServerOptions {
         streams: UInt64,
         queued_response_bytes: UInt64,
         drain_timeout_ms: UInt64,
+        header_timeout_ms: UInt64,
     ) {
         this.connection_limit = connections;
         this.handshake_limit = handshakes;
@@ -3571,6 +3573,7 @@ share class HTTPServerOptions {
         this.stream_limit = streams;
         this.response_queue_bytes = queued_response_bytes;
         this.drain_timeout = drain_timeout_ms;
+        this.header_timeout = header_timeout_ms;
     }
 
     static create(
@@ -3581,14 +3584,16 @@ share class HTTPServerOptions {
         max_streams_per_connection: UInt64 = 16,
         max_queued_response_bytes: UInt64 = 67108864,
         drain_timeout_ms: UInt64 = 30000,
+        header_timeout_ms: UInt64 = 10000,
     ): Result<HTTPServerOptions, HTTPError> {
         if max_connections < 1 || max_connections > 256 ||
         max_handshakes < 1 || max_handshakes > 256 ||
-        max_requests < 1 || max_requests > 65536 ||
+        max_requests < 1 ||
         max_handler_tasks < 1 || max_handler_tasks > 64 ||
         max_streams_per_connection < 1 || max_streams_per_connection > 1024 ||
         max_queued_response_bytes < 65536 || max_queued_response_bytes > 134217728 ||
-        drain_timeout_ms > 3600000 {
+        drain_timeout_ms > 3600000 ||
+        header_timeout_ms < 1 || header_timeout_ms > 3600000 {
             return Error<HTTPServerOptions, HTTPError>(HTTPError.InvalidArgument);
         }
         return Ok<HTTPServerOptions, HTTPError>(HTTPServerOptions(
@@ -3599,6 +3604,7 @@ share class HTTPServerOptions {
             max_streams_per_connection,
             max_queued_response_bytes,
             drain_timeout_ms,
+            header_timeout_ms,
         ));
     }
 
@@ -3609,6 +3615,7 @@ share class HTTPServerOptions {
     max_streams_per_connection(): UInt64 { return this.stream_limit; }
     max_queued_response_bytes(): UInt64 { return this.response_queue_bytes; }
     drain_timeout_ms(): UInt64 { return this.drain_timeout; }
+    header_timeout_ms(): UInt64 { return this.header_timeout; }
 }
 
 share class HTTPServer {
@@ -3744,109 +3751,89 @@ share class HTTPServer {
         return Error(error);
     }
 
-    // Sequential TCP service loop that observes the shared control while
-    // waiting for admission, drains the current request, and closes the
-    // listener after shutdown or the configured connection/request bound.
+    // Serves TCP connections concurrently until the shared control requests
+    // shutdown or max_requests connections (one request each) have been
+    // admitted, drains them and closes the listener. At most max_connections
+    // are open and max_handler_tasks handlers run at once.
     static serve_until_shutdown(
         listener: TCPListener,
         control: HTTPServerControl,
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): Result<UInt64, HTTPError> {
-        mut completed: UInt64 = 0;
-        mut accepted: UInt64 = 0;
-        mut stopped: Boolean = false;
-        mut failed: Boolean = false;
-        mut failure: HTTPError = HTTPError.Transport;
-        while ! stopped && ! failed && completed < options.max_requests() &&
-        accepted < options.max_connections() {
-            match listener.accept_until_shutdown(control.listener_shutdown_handle()) {
-                Ok(stream) => {
-                    accepted += 1;
-                    match HTTPServer.serve_once(stream, handler) {
-                        Ok(_) => { completed += 1; true; }
-                        Error(error) => {
-                            if error == HTTPError.Cancelled {
-                                stopped = true;
-                                failure = error;
-                            } else {
-                                completed += 1;
-                            }
-                            true;
-                        }
-                    }
-                }
-                Error(error) => {
-                    if error == TCPError.Cancelled {
-                        stopped = true;
-                    } else {
-                        failed = true;
-                        failure = HTTPServer.map_accept_error_value(error);
-                    }
-                    true;
-                }
-            }
-        }
+        mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_listener_native(
+            listener,
+            control.listener_shutdown_handle(),
+            options.max_requests(),
+            options.max_connections(),
+            options.max_handler_tasks(),
+            options.header_timeout_ms(),
+            options.drain_timeout_ms(),
+            (request: HTTPRequest): HTTPResponse =>
+            HTTPServer.invoke_handler(handler, request),
+        );
         mut close_outcome: Result<Void, TCPResourceError> = listener.close();
-        if failed || failure == HTTPError.Cancelled {
-            return HTTPServer.serve_many_error(failure);
-        }
-        return match close_outcome {
-            Ok(_) => Ok<UInt64, HTTPError>(completed);
-            Error(_) => HTTPServer.serve_many_error(HTTPError.Transport);
+        return match outcome {
+            Error(error) => HTTPServer.serve_many_error(error);
+            Ok(completed) => match close_outcome {
+                Ok(_) => Ok<UInt64, HTTPError>(completed);
+                Error(_) => HTTPServer.serve_many_error(HTTPError.Transport);
+            };
         };
     }
 
-    // TLS counterpart. The accept adapter wakes both its TCP wait and a
-    // pending handshake when shutdown is requested.
+    // TLS counterpart. Each handshake runs on its connection's own task.
     static serve_tls_until_shutdown(
         listener: TLSListener,
         control: HTTPServerControl,
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): Result<UInt64, HTTPError> {
-        mut completed: UInt64 = 0;
-        mut accepted: UInt64 = 0;
-        mut stopped: Boolean = false;
-        mut failed: Boolean = false;
-        mut failure: HTTPError = HTTPError.Transport;
-        while ! stopped && ! failed && completed < options.max_requests() &&
-        accepted < options.max_connections() {
-            match listener.accept_until_shutdown(control.listener_shutdown_handle()) {
-                Ok(stream) => {
-                    accepted += 1;
-                    match HTTPServer.serve_tls_once(stream, handler) {
-                        Ok(_) => { completed += 1; true; }
-                        Error(error) => {
-                            if error == HTTPError.Cancelled {
-                                stopped = true;
-                                failure = error;
-                            } else {
-                                completed += 1;
-                            }
-                            true;
-                        }
-                    }
-                }
-                Error(error) => {
-                    if error == TLSError.Cancelled {
-                        stopped = true;
-                    } else {
-                        failed = true;
-                        failure = HTTPServer.map_tls_error_value(error);
-                    }
-                    true;
-                }
-            }
-        }
+        mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_tls_listener_native(
+            listener,
+            control.listener_shutdown_handle(),
+            options.max_requests(),
+            options.max_connections(),
+            options.max_handler_tasks(),
+            options.header_timeout_ms(),
+            options.drain_timeout_ms(),
+            (request: HTTPRequest): HTTPResponse =>
+            HTTPServer.invoke_handler(handler, request),
+        );
         mut close_outcome: Result<Void, TLSResourceError> = listener.close();
-        if failed || failure == HTTPError.Cancelled {
-            return HTTPServer.serve_many_error(failure);
-        }
-        return match close_outcome {
-            Ok(_) => Ok<UInt64, HTTPError>(completed);
-            Error(_) => HTTPServer.serve_many_error(HTTPError.Transport);
+        return match outcome {
+            Error(error) => HTTPServer.serve_many_error(error);
+            Ok(completed) => match close_outcome {
+                Ok(_) => Ok<UInt64, HTTPError>(completed);
+                Error(_) => HTTPServer.serve_many_error(HTTPError.Transport);
+            };
         };
+    }
+
+    private static serve_listener_native(
+        listener: TCPListener,
+        control_handle: UInt64,
+        max_accepted: UInt64,
+        max_connections: UInt64,
+        max_handler_tasks: UInt64,
+        header_timeout_ms: UInt64,
+        drain_timeout_ms: UInt64,
+        handler: Fn(HTTPRequest) => HTTPResponse,
+    ): Result<UInt64, HTTPError> {
+        return HTTPServer.serve_many_error(HTTPError.Transport);
+    }
+
+    private static serve_tls_listener_native(
+        listener: TLSListener,
+        control_handle: UInt64,
+        max_accepted: UInt64,
+        max_connections: UInt64,
+        max_handler_tasks: UInt64,
+        header_timeout_ms: UInt64,
+        drain_timeout_ms: UInt64,
+        handler: Fn(HTTPRequest) => HTTPResponse,
+    ): Result<UInt64, HTTPError> {
+        return HTTPServer.serve_many_error(HTTPError.Transport);
     }
 
     // Accepts one RFC 6455 upgrade on an already accepted TCP stream. Origins
@@ -4036,28 +4023,44 @@ share class HTTPServer {
         };
     }
 
-    // Serves a bounded number of accepted connections on one listener. A
-    // finite limit gives the caller an explicit completion point for scoped
-    // tasks and deterministic shutdown.
+    // Serves a bounded number of accepted connections on one listener,
+    // concurrently and with the default HTTPServerOptions bounds. Returns once
+    // they have all finished; a connection that fails counts as one of them.
     static serve_many(
         listener: TCPListener,
         max_requests: UInt64,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): Result<UInt64, HTTPError> {
-        mut completed: UInt64 = 0;
-        mut failed: Boolean = false;
-        mut failure: HTTPError = HTTPError.Transport;
-        while completed < max_requests && ! failed {
-            match listener.accept() {
-                Ok(stream) => match HTTPServer.serve_once(stream, handler) {
-                    Ok(_) => { completed += 1; true; }
-                    Error(error) => { failed = true; failure = error; true; }
-                };
-                Error(error) => { failed = true; failure = HTTPServer.map_accept_error_value(error); true; }
-            }
-        }
-        if failed { return HTTPServer.serve_many_error(failure); }
-        return Ok<UInt64, HTTPError>(completed);
+        return HTTPServer.serve_listener_native(
+            listener,
+            0,
+            max_requests,
+            128,
+            4,
+            10000,
+            30000,
+            (request: HTTPRequest): HTTPResponse =>
+            HTTPServer.invoke_handler(handler, request),
+        );
+    }
+
+    // TLS counterpart of serve_many.
+    static serve_tls_many_connections(
+        listener: TLSListener,
+        max_requests: UInt64,
+        handler: Fn(HTTPRequest) => HTTPResponse,
+    ): Result<UInt64, HTTPError> {
+        return HTTPServer.serve_tls_listener_native(
+            listener,
+            0,
+            max_requests,
+            128,
+            4,
+            10000,
+            30000,
+            (request: HTTPRequest): HTTPResponse =>
+            HTTPServer.invoke_handler(handler, request),
+        );
     }
 
     // Finite server scope that closes the listening socket on both success
@@ -4078,39 +4081,13 @@ share class HTTPServer {
         };
     }
 
-    // Long-lived sequential service loop. It admits one TCP connection at a
-    // time and runs until the owner task is cancelled or accept fails.
+    // Long-lived service loop with the default HTTPServerOptions bounds. It
+    // runs until the owner task is cancelled or accept fails.
     static serve_forever(
         listener: TCPListener,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): Result<UInt64, HTTPError> {
-        mut completed: UInt64 = 0;
-        mut stopped: Boolean = false;
-        mut failure: HTTPError = HTTPError.Transport;
-        while ! stopped {
-            match listener.accept() {
-                Ok(stream) => {
-                    match HTTPServer.serve_once(stream, handler) {
-                        Ok(_) => { completed += 1; true; }
-                        Error(error) => {
-                            if error == HTTPError.Cancelled {
-                                stopped = true;
-                                failure = error;
-                            } else {
-                                completed += 1;
-                            }
-                            true;
-                        }
-                    }
-                }
-                Error(error) => {
-                    stopped = true;
-                    failure = HTTPServer.map_accept_error_value(error);
-                    true;
-                }
-            }
-        }
-        return HTTPServer.serve_many_error(failure);
+        return HTTPServer.serve_many(listener, UInt64.MAX, handler);
     }
 
     private static map_accept_error_value(error: TCPError): HTTPError {
@@ -4552,7 +4529,7 @@ share class HTTPRouter {
     }
 
     // Routes every accepted TCP connection until the serving task is
-    // cancelled. The loop admits one connection at a time.
+    // cancelled.
     serve_forever(listener: TCPListener): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
@@ -4590,29 +4567,18 @@ share class HTTPRouter {
     }
 
     // Serves a bounded number of accepted TLS connections through this route
-    // table. Each connection handles one request; TLS ALPN selects HTTP/2 or
-    // HTTP/1.1 while the listener remains owned by the caller.
+    // table, concurrently. Each connection handles one request; TLS ALPN
+    // selects HTTP/2 or HTTP/1.1 while the listener remains owned by the
+    // caller.
     serve_tls(listener: TLSListener, max_requests: UInt64): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        mut completed: UInt64 = 0;
-        mut failed: Boolean = false;
-        mut failure: HTTPError = HTTPError.Transport;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
         try {
-            while completed < max_requests && ! failed {
-                match listener.accept() {
-                    Ok(stream) => match HTTPServer.serve_tls_once(
-                        stream,
-                        (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                    ) {
-                        Ok(_) => { completed += 1; true; }
-                        Error(error) => { failed = true; failure = error; true; }
-                    };
-                    Error(error) => { failed = true; failure = HTTPRouter.map_tls_error(error); true; }
-                }
-            }
-            if failed { outcome = HTTPRouter.serve_tls_error(failure); }
-            else { outcome = Ok<UInt64, HTTPError>(completed); }
+            outcome = HTTPServer.serve_tls_many_connections(
+                listener,
+                max_requests,
+                (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+            );
         } finally {
             router.close_route_table();
         }
@@ -4634,45 +4600,11 @@ share class HTTPRouter {
         };
     }
 
-    // Long-lived sequential TLS service loop. ALPN selects HTTP/2 or
-    // HTTP/1.1 for each accepted connection; the loop admits one connection
-    // at a time and stops when its owner task is cancelled or accept fails.
+    // Long-lived TLS service loop. ALPN selects HTTP/2 or HTTP/1.1 for each
+    // accepted connection; it stops when its owner task is cancelled or accept
+    // fails.
     serve_tls_forever(listener: TLSListener): Result<UInt64, HTTPError> {
-        mut router: HTTPRouter = this;
-        mut completed: UInt64 = 0;
-        mut stopped: Boolean = false;
-        mut failure: HTTPError = HTTPError.Transport;
-        mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
-        try {
-            while ! stopped {
-                match listener.accept() {
-                    Ok(stream) => match HTTPServer.serve_tls_once(
-                        stream,
-                        (request: HTTPRequest): HTTPResponse => router.dispatch(request),
-                    ) {
-                        Ok(_) => { completed += 1; true; }
-                        Error(error) => {
-                            if error == HTTPError.Cancelled {
-                                stopped = true;
-                                failure = error;
-                            } else {
-                                completed += 1;
-                            }
-                            true;
-                        }
-                    };
-                    Error(error) => {
-                        stopped = true;
-                        failure = HTTPRouter.map_tls_error(error);
-                        true;
-                    }
-                }
-            }
-            outcome = HTTPRouter.serve_tls_error(failure);
-        } finally {
-            router.close_route_table();
-        }
-        return outcome;
+        return this.serve_tls(listener, UInt64.MAX);
     }
 
     // TLS counterpart to serve_until_shutdown; shutdown also interrupts a
@@ -4739,16 +4671,6 @@ share class HTTPRouter {
             router.close_route_table();
         }
         return outcome;
-    }
-
-    private static map_tls_error(error: TLSError): HTTPError {
-        return match error {
-            TLSError.PermissionDenied => HTTPError.PermissionDenied;
-            TLSError.AddressNotAllowed => HTTPError.PermissionDenied;
-            TLSError.Cancelled => HTTPError.Cancelled;
-            TLSError.Timeout => HTTPError.Timeout;
-            _ => HTTPError.Transport;
-        };
     }
 
     private static serve_tls_error(error: HTTPError): Result<UInt64, HTTPError> {

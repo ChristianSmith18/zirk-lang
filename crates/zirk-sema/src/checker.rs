@@ -866,6 +866,8 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.http.server.serve_once"
         | "std.http.server.serve_tls_once"
         | "std.http.server.serve_tls_requests"
+        | "std.http.server.serve_listener"
+        | "std.http.server.serve_tls_listener"
         | "std.http.server.websocket_serve_once"
         | "std.http.server.websocket_serve_tls_once" => &["network.listen"],
         "std.http.server.serve_http3" | "std.http.server.websocket_serve_http3_once" => {
@@ -2107,6 +2109,7 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    pub stack_overflow: u32,
     /// Raised when consent for a protected operation that has no `Result` to
     /// carry the denial, a package's native call, is missing.
     pub permission_denied: u32,
@@ -4893,6 +4896,7 @@ impl<'a> Checker<'a> {
                     native.service_capacity_error,
                     native.service_lifecycle_error,
                     native.invalid_argument,
+                    native.stack_overflow,
                 ]
                 .into_iter()
                 .filter_map(|id| {
@@ -8453,6 +8457,8 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        // Raised on function entry when the running stack is nearly spent.
+        let stack_overflow = register_native_failure(&mut self.classes, "StackOverflowError");
         let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
@@ -8507,6 +8513,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            stack_overflow,
             permission_denied,
         });
     }

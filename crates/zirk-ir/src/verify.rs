@@ -201,6 +201,34 @@ fn mutex_callback_functions(module: &Module) -> HashSet<String> {
         .collect()
 }
 
+/// The blocks that raise `StackOverflowError` at a function's entry. They
+/// allocate, but only on an activation that is abandoned without touching a
+/// borrowed payload, so they do not make the function effectful.
+fn stack_overflow_blocks(function: &Function) -> HashSet<BlockId> {
+    function
+        .blocks
+        .iter()
+        .filter_map(|block| {
+            let Some(Terminator::Branch {
+                condition,
+                then_block,
+                ..
+            }) = &block.terminator
+            else {
+                return None;
+            };
+            block
+                .instructions
+                .iter()
+                .any(|inst| {
+                    inst.result == Some(condition.0)
+                        && matches!(inst.kind, InstKind::StackExhausted)
+                })
+                .then_some(*then_block)
+        })
+        .collect()
+}
+
 /// Whether an instruction may cross a scheduler, host-blocking, shared-runtime,
 /// or GC/safepoint boundary while a BorrowedView is live. Direct calls to
 /// module functions are handled by `direct_call_effects` below.
@@ -349,6 +377,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpServerServeOnce { .. }
+            | InstKind::HttpServerServeListener { .. }
             | InstKind::HttpServerServeHttp3 { .. }
             | InstKind::HttpServerWebSocketServeOnce { .. }
             | InstKind::HttpServerWebSocketServeHttp3Once { .. }
@@ -420,7 +449,13 @@ fn direct_call_effects(module: &Module) -> HashMap<String, bool> {
 
     for function in &module.functions {
         let mut effectful = false;
-        for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let raising = stack_overflow_blocks(function);
+        for instruction in function
+            .blocks
+            .iter()
+            .filter(|block| !raising.contains(&block.id))
+            .flat_map(|block| &block.instructions)
+        {
             match &instruction.kind {
                 InstKind::Call { callee, .. } if function_names.contains(callee.as_str()) => {
                     callers
@@ -1097,6 +1132,7 @@ fn verify_function(
     let mut values: HashMap<ValueId, (BlockId, IrType)> = HashMap::new();
     let mut borrow_regions = HashSet::new();
 
+    let raising = stack_overflow_blocks(function);
     for block in &function.blocks {
         let mut defined_here: Vec<ValueId> = Vec::new();
         let mut open_borrows: HashMap<ValueId, u32> = HashMap::new();
@@ -1209,6 +1245,7 @@ fn verify_function(
             }
 
             if (!open_borrows.is_empty() || has_borrowed_param)
+                && !raising.contains(&block.id)
                 && may_suspend_or_spawn(&inst.kind, direct_effects)
             {
                 report(format!(
@@ -2090,6 +2127,9 @@ fn verify_instruction(
             );
         }
 
+        InstKind::StackExhausted => {
+            expect(inst.ty, IrType::Boolean, position, "StackExhausted", report);
+        }
         InstKind::IsCancelled => {
             expect(inst.ty, IrType::Boolean, position, "IsCancelled", report);
         }
@@ -6479,6 +6519,64 @@ fn verify_instruction(
             }
         }
 
+        InstKind::HttpServerServeListener {
+            listener_handle,
+            secure: _,
+            control_handle,
+            max_accepted,
+            max_connections,
+            max_handlers,
+            header_timeout_ms,
+            drain_timeout_ms,
+            callback,
+            callback_layout,
+            request_class_id,
+            response_class_id,
+            enum_id,
+        } => {
+            expect(
+                inst.ty,
+                IrType::Enum(*enum_id),
+                position,
+                "HttpServerServeListener",
+                report,
+            );
+            for operand in [
+                listener_handle,
+                control_handle,
+                max_accepted,
+                max_connections,
+                max_handlers,
+                header_timeout_ms,
+                drain_timeout_ms,
+            ] {
+                if let Some(actual) = type_of(operand)
+                    && actual != IrType::Int(IntWidth::U64)
+                {
+                    report(format!(
+                        "{position}: HttpServerServeListener receives {} where UInt64 is expected",
+                        actual.as_str()
+                    ));
+                }
+            }
+            let callback_ok =
+                module
+                    .closures
+                    .get(*callback_layout as usize)
+                    .is_some_and(|layout| {
+                        layout.params == vec![IrType::Object(*request_class_id)]
+                            && layout.returns == IrType::Object(*response_class_id)
+                    });
+            if !callback_ok
+                || type_of(callback)
+                    .is_some_and(|actual| actual != IrType::Callable(*callback_layout))
+            {
+                report(format!(
+                    "{position}: HttpServerServeListener callback layout {callback_layout} must accept the request object and return the response object"
+                ));
+            }
+        }
+
         InstKind::HttpServerServeHttp3 {
             endpoint,
             certificate_chain_der,
@@ -7301,7 +7399,7 @@ fn verify_instruction(
                 ));
             }
         }
-        InstKind::JournalCommit(journal) | InstKind::JournalRollback(journal) => {
+        InstKind::JournalCommit { journal } | InstKind::JournalRollback { journal } => {
             expect(
                 inst.ty,
                 IrType::Void,
@@ -7309,13 +7407,15 @@ fn verify_instruction(
                 "JournalCommit/Rollback",
                 report,
             );
-            if let Some(ty) = type_of(journal)
-                && ty != IrType::JournalHandle
-            {
-                report(format!(
+            match function.slot(*journal).map(|slot| slot.ty) {
+                Some(IrType::JournalHandle) => {}
+                Some(ty) => report(format!(
                     "{position}: journal commit/rollback operates on {}, expected JournalHandle",
                     ty.as_str()
-                ));
+                )),
+                None => report(format!(
+                    "{position}: journal commit/rollback names a missing slot"
+                )),
             }
         }
         InstKind::MakeCallable { target, captures } => {
@@ -9549,6 +9649,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::StackTrace(exception) | InstKind::Suppressed(exception) => vec![*exception],
         InstKind::HasPendingException
         | InstKind::IsCancelled
+        | InstKind::StackExhausted
         | InstKind::CancelShieldEnter
         | InstKind::CancelShieldExit
         | InstKind::TakePendingException => Vec::new(),
@@ -10131,6 +10232,26 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
             callback,
             ..
         } => vec![*stream_handle, *max_requests, *callback],
+        InstKind::HttpServerServeListener {
+            listener_handle,
+            control_handle,
+            max_accepted,
+            max_connections,
+            max_handlers,
+            header_timeout_ms,
+            drain_timeout_ms,
+            callback,
+            ..
+        } => vec![
+            *listener_handle,
+            *control_handle,
+            *max_accepted,
+            *max_connections,
+            *max_handlers,
+            *header_timeout_ms,
+            *drain_timeout_ms,
+            *callback,
+        ],
         InstKind::HttpServerServeHttp3 {
             endpoint,
             certificate_chain_der,
@@ -10218,7 +10339,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::JournalRecordField {
             journal, object, ..
         } => vec![*journal, *object],
-        InstKind::JournalCommit(journal) | InstKind::JournalRollback(journal) => vec![*journal],
+        InstKind::JournalCommit { .. } | InstKind::JournalRollback { .. } => Vec::new(),
         InstKind::NativeSliceValidate {
             pointer, length, ..
         } => vec![*pointer, *length],

@@ -517,6 +517,8 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "server_control_serve_http3_native" => Some("std.http.server.serve_http3"),
         "serve_once_native" => Some("std.http.server.serve_once"),
         "serve_http3_native" => Some("std.http.server.serve_http3"),
+        "serve_listener_native" => Some("std.http.server.serve_listener"),
+        "serve_tls_listener_native" => Some("std.http.server.serve_tls_listener"),
         "serve_http3_websocket_once_native" => Some("std.http.server.websocket_serve_http3_once"),
         "serve_websocket_once_native" => Some("std.http.server.websocket_serve_once"),
         "serve_tls_websocket_once_native" => Some("std.http.server.websocket_serve_tls_once"),

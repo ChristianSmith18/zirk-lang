@@ -66,6 +66,7 @@ pub mod http_api;
 #[cfg(test)]
 mod http_identity_tests;
 pub mod http_runtime;
+mod http_serve;
 mod http_value_api;
 pub mod local_transport;
 mod priority_queue;
@@ -110,6 +111,7 @@ mod resource;
 mod scalar;
 pub mod services;
 mod set;
+mod stack_limit;
 mod string;
 #[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
 mod sync_mutex;

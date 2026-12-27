@@ -25,10 +25,12 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 4. HTTP serving and stack limits
 
-- [ ] 4.1 Serve connections concurrently within `HTTPServerOptions` limits, isolate connection failures, and shorten the header deadline; verify with end-to-end tests for an idle peer, a malformed request to a bounded server, and a limit of one.
-- [ ] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
-- [ ] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
-- [ ] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
+- [x] 4.1 Serve connections concurrently within `HTTPServerOptions` limits, isolate connection failures, and shorten the header deadline; verify with end-to-end tests for an idle peer, a malformed request to a bounded server, and a limit of one.
+- [x] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
+- [x] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
+- [x] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
+- [ ] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
+- [ ] 4.6 Reduce the cost of the stack check by raising the error in one runtime call instead of in every function; verify `fib(38)` and the collector root count of a function without managed values.
 
 ## 5. Collector and generated code
 
@@ -70,6 +72,9 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 - [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
+- [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
+- [ ] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
+- [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
 
 ## 9. Testing tools
 

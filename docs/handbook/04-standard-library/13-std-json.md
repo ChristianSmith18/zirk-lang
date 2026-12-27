@@ -26,7 +26,14 @@ Call `JSON.parse_with_limits(document, limits)` to choose limits for a parse.
 `JSONLimits.defaults()` preserves the standard 16 MiB document and depth-128
 defaults; callers can also set string bytes, per-container item count, and
 numeric token bytes. Values above the runtime hard ceilings fail with a
-catchable `JsonConversionError` before the parsed value is materialized:
+catchable `JsonConversionError` before the parsed value is materialized.
+
+Compiled programs accept a selected depth of up to 512. The interpreter, which
+also runs programs in the browser, refuses documents nested deeper than 128
+even when the caller selects a higher limit, with the same
+`JsonConversionError`.
+
+For example:
 
 ```zirk
 import { JSON, JSONLimits } from std.json;

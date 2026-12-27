@@ -3222,6 +3222,7 @@ fn synthesize_native_failure_bodies<'a>(
         (native.service_capacity_error, "E_SERVICE_CAPACITY"),
         (native.service_lifecycle_error, "E_SERVICE_LIFECYCLE"),
         (native.invalid_argument, "E_INVALID_ARGUMENT"),
+        (native.stack_overflow, "E_STACK_OVERFLOW"),
         (native.permission_denied, "E_PERMISSION_DENIED"),
     ];
 
@@ -5982,11 +5983,6 @@ struct UnsafeFrame {
     /// block and must be journaled (design D1); a slot at or above the
     /// boundary was declared inside the block itself and is exempt.
     slot_boundary: u32,
-    /// Set once a `commit {}` nested directly inside this block has already
-    /// durably committed this journal (design D2): the handle is freed at
-    /// that point, so neither a further `JournalRecord` nor this block's
-    /// own fall-through/rollback exit may touch it again.
-    committed: bool,
     /// Push order relative to `try_stack` frames — see `TryFrame::pushed_at`.
     pushed_at: u64,
 }
@@ -7365,6 +7361,38 @@ impl<'a> FunctionLowering<'a> {
         Held::Spilled(slot, ty)
     }
 
+    /// Fills the parameters a call omits with what `default` lowers for them,
+    /// in declaration order. A default may open blocks, so when one is needed
+    /// every argument is parked in a slot, the ones already computed too.
+    fn hold_omitted(
+        &mut self,
+        arguments: &mut [Option<Held>],
+        span: Span,
+        mut default: impl FnMut(&mut Self, usize) -> (Operand, IrType),
+    ) {
+        if arguments.iter().all(Option::is_some) {
+            return;
+        }
+        for held in arguments.iter_mut().flatten() {
+            if let Held::Value(value) = *held {
+                let ty = self.type_of_operand(value);
+                *held = self.park(value, ty, span);
+            }
+        }
+        for (index, argument) in arguments.iter_mut().enumerate() {
+            if argument.is_none() {
+                let (value, ty) = default(self, index);
+                *argument = Some(self.park(value, ty, span));
+            }
+        }
+    }
+
+    fn park(&mut self, value: Operand, ty: IrType, span: Span) -> Held {
+        let slot = self.declare_slot("<arg>", ty, span);
+        self.emit_effect(InstKind::Store(slot, value), span);
+        Held::Spilled(slot, ty)
+    }
+
     /// Recovers a held value in whatever block is current now.
     fn reload(&mut self, held: Held, span: Span) -> Operand {
         match held {
@@ -8027,6 +8055,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = cancelled_entry;
         self.terminate(Terminator::Cancel);
         self.current = body_entry;
+        self.lower_stack_check(function.span);
 
         let has_unmaterialized_decorator_member = self
             .checked
@@ -8132,6 +8161,7 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
 
         self.current_class = Some(id);
+        self.lower_stack_check(constructor.span);
         let this = self.declare_slot("this", IrType::Object(id), class.name.span);
         self.initialize_defaults(this, id, class.name.span);
 
@@ -8272,6 +8302,7 @@ impl<'a> FunctionLowering<'a> {
         let entry = self.new_block();
         self.current = entry;
         self.scopes.push(HashMap::new());
+        self.lower_stack_check(method.span);
 
         let this = self.declare_slot("this", IrType::Contract(id), contract.name.span);
 
@@ -8483,6 +8514,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = entry;
         self.scopes.push(HashMap::new());
         self.current_class = Some(id);
+        self.lower_stack_check(method.span);
 
         // A record's method receives `this` by value too
         // (roadmap task 11.5): there is nothing to point at.
@@ -11045,6 +11077,10 @@ impl<'a> FunctionLowering<'a> {
     /// their lexical `pushed_at` order, the same as a propagating exception
     /// does (`Self::lower_pending_exception_dispatch`, roadmap Phase 4e,
     /// design D2).
+    ///
+    /// The path that runs this cleanup always leaves the frames it cleans,
+    /// so the live stacks are left as they were: code lowered afterwards
+    /// belongs to other paths, which still hold open journals.
     fn run_exit_cleanup(&mut self, try_depth: usize, unsafe_depth: usize, span: Span) {
         enum Scope {
             Try(TryFrame),
@@ -11072,7 +11108,6 @@ impl<'a> FunctionLowering<'a> {
 
         let full_try_stack = std::mem::take(&mut self.try_stack);
         let full_unsafe_stack = std::mem::take(&mut self.unsafe_stack);
-        let mut rolled_back: Vec<SlotId> = Vec::new();
 
         for index in (0..scopes.len()).rev() {
             let mut outer_try = Vec::new();
@@ -11091,29 +11126,14 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
-                    if !frame.committed {
-                        let journal = self.emit(
-                            InstKind::Load(frame.journal_slot),
-                            IrType::JournalHandle,
-                            span,
-                        );
-                        self.emit_effect(InstKind::JournalRollback(journal), span);
-                        rolled_back.push(frame.journal_slot);
-                    }
+                    let journal = frame.journal_slot;
+                    self.emit_effect(InstKind::JournalRollback { journal }, span);
                 }
             }
         }
 
         self.try_stack = full_try_stack;
         self.unsafe_stack = full_unsafe_stack;
-
-        for slot in rolled_back {
-            for frame in self.unsafe_stack.iter_mut() {
-                if frame.journal_slot == slot {
-                    frame.committed = true;
-                }
-            }
-        }
     }
 
     // --- Expressions ------------------------------------------------------
@@ -14623,6 +14643,84 @@ impl<'a> FunctionLowering<'a> {
                                     max_handler_tasks,
                                     max_streams_per_connection,
                                     max_queued_response_bytes,
+                                    callback,
+                                    callback_layout,
+                                    request_class_id: *request_class_id,
+                                    response_class_id,
+                                    enum_id,
+                                },
+                                returns,
+                                span,
+                            )
+                        }
+                        "std.http.server.serve_listener" | "std.http.server.serve_tls_listener" => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("HTTP serving returns a typed Result enum")
+                            };
+                            // An argument may call and so move to another
+                            // block: hold each one until all are lowered.
+                            let listener = self.lower_expr(&e.args[0].value);
+                            let listener_ty = self.type_of_operand(listener);
+                            let IrType::Object(listener_class_id) = listener_ty else {
+                                unreachable!("HTTP serving receives a listener object")
+                            };
+                            let listener_slot = self.spill(listener, listener_ty, span);
+                            let u64_ty = IrType::Int(IntWidth::U64);
+                            let mut slots = [listener_slot; 6];
+                            for (slot, arg) in slots.iter_mut().zip(&e.args[1..7]) {
+                                let value = self.lower_expr_as(&arg.value, u64_ty);
+                                *slot = self.spill(value, u64_ty, span);
+                            }
+                            let callback = self.lower_expr(&e.args[7].value);
+                            let [
+                                control_handle,
+                                max_accepted,
+                                max_connections,
+                                max_handlers,
+                                header_timeout_ms,
+                                drain_timeout_ms,
+                            ] = slots.map(|slot| self.emit(InstKind::Load(slot), u64_ty, span));
+                            let listener =
+                                self.emit(InstKind::Load(listener_slot), listener_ty, span);
+                            let handle_index = self.module.objects[listener_class_id as usize]
+                                .fields
+                                .iter()
+                                .position(|field| field.name == "handle")
+                                .expect("bundled listeners expose their compiler-owned handle")
+                                as u32;
+                            let listener_handle = self.emit(
+                                InstKind::LoadField {
+                                    object: listener,
+                                    index: handle_index,
+                                },
+                                u64_ty,
+                                span,
+                            );
+                            let IrType::Callable(callback_layout) = self.type_of_operand(callback)
+                            else {
+                                unreachable!("HTTP server handler is a callable")
+                            };
+                            let callback_signature =
+                                &self.module.closures[callback_layout as usize];
+                            let [IrType::Object(request_class_id)] =
+                                callback_signature.params.as_slice()
+                            else {
+                                unreachable!("HTTP handler takes one HTTPRequest")
+                            };
+                            let IrType::Object(response_class_id) = callback_signature.returns
+                            else {
+                                unreachable!("HTTP handler returns an HTTPResponse")
+                            };
+                            self.emit(
+                                InstKind::HttpServerServeListener {
+                                    listener_handle,
+                                    secure: binding == "std.http.server.serve_tls_listener",
+                                    control_handle,
+                                    max_accepted,
+                                    max_connections,
+                                    max_handlers,
+                                    header_timeout_ms,
+                                    drain_timeout_ms,
                                     callback,
                                     callback_layout,
                                     request_class_id: *request_class_id,
@@ -20421,6 +20519,7 @@ impl<'a> FunctionLowering<'a> {
         let entry = inner.new_block();
         inner.current = entry;
         inner.scopes.push(HashMap::new());
+        inner.lower_stack_check(expr.span);
 
         let slots: Vec<SlotId> = params
             .iter()
@@ -22227,7 +22326,8 @@ impl<'a> FunctionLowering<'a> {
             let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
             let mut args = vec![receiver];
             args.extend(self.lower_args_for_params(call, &method.params));
-            return Some(self.emit(InstKind::Call { callee: name, args }, returns, span));
+            let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
+            return Some(self.lower_throws_check(result, returns, span));
         }
 
         let base = self.enclosing_base()?;
@@ -22243,7 +22343,8 @@ impl<'a> FunctionLowering<'a> {
             let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
             let mut args = vec![receiver];
             args.extend(self.lower_args_for_params(call, &method.params));
-            return Some(self.emit(InstKind::Call { callee: name, args }, returns, span));
+            let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
+            return Some(self.lower_throws_check(result, returns, span));
         }
 
         if !matches!(&*call.callee, ast::Expr::Super(_)) {
@@ -22263,13 +22364,15 @@ impl<'a> FunctionLowering<'a> {
         args.extend(self.lower_args_for_params(call, &params));
 
         let name = self.checked.classes[base as usize].name.clone();
-        self.emit_effect(
+        let called = self.emit(
             InstKind::Call {
                 callee: constructor_symbol(&name, index),
                 args,
             },
+            IrType::Void,
             span,
         );
+        self.lower_throws_check(called, IrType::Void, span);
 
         // `super(...)` produces nothing: it is run for its effect on `this`.
         Some(self.emit(InstKind::ConstBool(false), IrType::Boolean, span))
@@ -22533,6 +22636,27 @@ impl<'a> FunctionLowering<'a> {
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
         self.lower_pending_exception_dispatch(span);
+    }
+
+    /// Raises `StackOverflowError` when the running stack cannot take this
+    /// activation. Lowered at the entry of every body written in source, the
+    /// only functions that can form a recursive cycle; no lexical scope is
+    /// active yet, so the throw returns straight to the caller.
+    fn lower_stack_check(&mut self, span: Span) {
+        let Some(native) = self.checked.native_exceptions else {
+            return;
+        };
+        let exhausted = self.emit(InstKind::StackExhausted, IrType::Boolean, span);
+        let overflow = self.new_block();
+        let body = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: exhausted,
+            then_block: overflow,
+            else_block: body,
+        });
+        self.current = overflow;
+        self.throw_native_failure(native.stack_overflow, "stack exhausted", span);
+        self.current = body;
     }
 
     fn lower_collection_allocation_check(&mut self, status: Operand, span: Span) {
@@ -23868,17 +23992,8 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
-                    // A frame already durably committed by its own nested
-                    // `commit {}` (design D2) has no journal left to roll
-                    // back — its handle was already freed at that point.
-                    if !frame.committed {
-                        let journal = self.emit(
-                            InstKind::Load(frame.journal_slot),
-                            IrType::JournalHandle,
-                            span,
-                        );
-                        self.emit_effect(InstKind::JournalRollback(journal), span);
-                    }
+                    let journal = frame.journal_slot;
+                    self.emit_effect(InstKind::JournalRollback { journal }, span);
                 }
             }
         }
@@ -24452,16 +24567,13 @@ impl<'a> FunctionLowering<'a> {
         self.unsafe_stack.push(UnsafeFrame {
             journal_slot,
             slot_boundary: boundary,
-            committed: false,
             pushed_at,
         });
         journal_slot
     }
 
     /// Pops the innermost `unsafe` frame and, on the block's own normal
-    /// fall-through path — and only if a nested `commit {}` has not already
-    /// durably committed (and freed) this same journal (design D2) —
-    /// durably commits it (design D1). The rollback-on-exception path never
+    /// fall-through path, durably commits its journal (design D1). The rollback-on-exception path never
     /// reaches here: a pending exception already diverted control away
     /// through `Self::lower_pending_exception_dispatch` before this point
     /// (see that function's own handling of `UnsafeFrame`).
@@ -24471,9 +24583,9 @@ impl<'a> FunctionLowering<'a> {
             .pop()
             .expect("begin_unsafe_frame pushed exactly one frame this call pairs with");
         debug_assert_eq!(frame.journal_slot, journal_slot);
-        if !frame.committed && self.block_mut(self.current).terminator.is_none() {
-            let journal = self.emit(InstKind::Load(journal_slot), IrType::JournalHandle, span);
-            self.emit_effect(InstKind::JournalCommit(journal), span);
+        if self.block_mut(self.current).terminator.is_none() {
+            let journal = journal_slot;
+            self.emit_effect(InstKind::JournalCommit { journal }, span);
         }
     }
 
@@ -24836,22 +24948,16 @@ impl<'a> FunctionLowering<'a> {
     /// `commit { ... }`'s own entry (design D2): durably commits the
     /// *enclosing* `unsafe` block's journal so far, before `body` itself is
     /// lowered — publishing every reversible write before the irreversible
-    /// effect the commit boundary exists to guard. A second `commit {}`
-    /// reaching the same already-committed frame (e.g. nested directly
-    /// inside the first) is a no-op: the handle is already freed, and
-    /// nothing more is left to publish.
+    /// effect the commit boundary exists to guard. A `commit {}` that runs
+    /// after the journal was closed, in a loop or nested in another, does
+    /// nothing.
     fn commit_enclosing_unsafe(&mut self, span: Span) {
-        let frame = self
+        let journal = self
             .unsafe_stack
-            .last_mut()
-            .expect("the checker requires `commit {}` only inside an enclosing `unsafe {}`");
-        if frame.committed {
-            return;
-        }
-        let slot = frame.journal_slot;
-        frame.committed = true;
-        let journal = self.emit(InstKind::Load(slot), IrType::JournalHandle, span);
-        self.emit_effect(InstKind::JournalCommit(journal), span);
+            .last()
+            .expect("the checker requires `commit {}` only inside an enclosing `unsafe {}`")
+            .journal_slot;
+        self.emit_effect(InstKind::JournalCommit { journal }, span);
     }
 
     /// `commit { ... }` in statement position.
@@ -24875,7 +24981,7 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// Before a `Store` to `slot` (design D1/D3): emits `JournalRecordSlot`
-    /// against every currently open, not-yet-committed `unsafe` frame whose
+    /// against every enclosing `unsafe` frame whose
     /// own boundary `slot` was declared before — a slot declared inside a
     /// given frame is exempt from *that* frame (nothing outside it could
     /// observe rolling back a write to storage the frame itself allocated),
@@ -24885,7 +24991,7 @@ impl<'a> FunctionLowering<'a> {
         let targets: Vec<SlotId> = self
             .unsafe_stack
             .iter()
-            .filter(|frame| !frame.committed && slot.0 < frame.slot_boundary)
+            .filter(|frame| slot.0 < frame.slot_boundary)
             .map(|frame| frame.journal_slot)
             .collect();
         for journal_slot in targets {
@@ -24895,7 +25001,7 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// Before a `StoreField` (design D1/D3): emits `JournalRecordField`
-    /// against every currently open, not-yet-committed `unsafe` frame — a
+    /// against every enclosing `unsafe` frame — a
     /// field belongs to heap state, not to this function's own lexical
     /// scoping, so (unlike a slot) there is no "declared inside the block"
     /// exemption to apply to it.
@@ -24903,7 +25009,6 @@ impl<'a> FunctionLowering<'a> {
         let targets: Vec<SlotId> = self
             .unsafe_stack
             .iter()
-            .filter(|frame| !frame.committed)
             .map(|frame| frame.journal_slot)
             .collect();
         for journal_slot in targets {
@@ -24926,7 +25031,6 @@ impl<'a> FunctionLowering<'a> {
         let targets: Vec<SlotId> = self
             .unsafe_stack
             .iter()
-            .filter(|frame| !frame.committed)
             .map(|frame| frame.journal_slot)
             .collect();
         for journal_slot in targets {
@@ -25508,6 +25612,8 @@ impl<'a> FunctionLowering<'a> {
             return true;
         }
         match ty.base {
+            // Rendering through a contract calls the implementation.
+            zirk_sema::Base::Contract(_) | zirk_sema::Base::ContractInstance(_) => true,
             zirk_sema::Base::Array(_)
             | zirk_sema::Base::List(_)
             | zirk_sema::Base::Deque(_)
@@ -25545,8 +25651,8 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// The `Class`/`Instance` arm of `Self::render_opens_blocks`: a declared
-    /// `to_string` is a plain call that opens nothing in the caller; only
-    /// the default field-by-field render can branch.
+    /// `to_string` is a call, which branches on a pending exception; the
+    /// default field-by-field render branches when one of its fields does.
     fn class_render_opens_blocks(
         &self,
         class_id: u32,
@@ -25554,7 +25660,10 @@ impl<'a> FunctionLowering<'a> {
         seen: &mut HashSet<u32>,
     ) -> bool {
         let class = &self.checked.classes[class_id as usize];
-        if class.method("to_string").is_some() || !seen.insert(class_id) {
+        if class.method("to_string").is_some() {
+            return true;
+        }
+        if !seen.insert(class_id) {
             return false;
         }
         class.fields.iter().any(|f| {
@@ -33682,7 +33791,7 @@ impl<'a> FunctionLowering<'a> {
         // The default constructor is semantic sugar only: no AST member or
         // constructor symbol exists for it, so allocation is its whole body.
         if self.checked.classes[id as usize].constructors.is_empty() {
-            let object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
+            let mut object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
             // A synthesized subclass constructor delegates to a written
             // zero-argument base constructor.  An implicit base has no
             // symbol; its defaults are handled by the allocation path below.
@@ -33693,13 +33802,18 @@ impl<'a> FunctionLowering<'a> {
                     .position(|params| params.is_empty())
             {
                 let name = self.module.objects[base as usize].name.clone();
-                self.emit_effect(
+                let slot = self.spill(object, IrType::Object(id), span);
+                let argument = self.emit(InstKind::Load(slot), IrType::Object(id), span);
+                let call = self.emit(
                     InstKind::Call {
                         callee: constructor_symbol(&name, index),
-                        args: vec![object],
+                        args: vec![argument],
                     },
+                    IrType::Void,
                     span,
                 );
+                self.lower_throws_check(call, IrType::Void, span);
+                object = self.emit(InstKind::Load(slot), IrType::Object(id), span);
             }
             let fields: Vec<(IrType, Option<ast::Expr>)> = self.module.objects[id as usize]
                 .fields
@@ -33745,11 +33859,6 @@ impl<'a> FunctionLowering<'a> {
             .and_then(|c| c.constructors.get(index))
             .cloned()
             .expect("the checker resolved the constructor");
-        let constructor_declares_throws = self.checked.classes[id as usize]
-            .constructor_throws
-            .get(index)
-            .is_some_and(|throws| !throws.is_empty());
-
         // Arguments are lowered first, so any branch introduced by them (e.g.
         // integer arithmetic overflow checks) is finished before the object is
         // allocated. The object and the `Call` to the constructor are then
@@ -33785,16 +33894,9 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
 
-        // Constructors that declare `throws` (including generated decorator
-        // validation effects) route through the lexical catch/cleanup
-        // dispatcher. Non-throwing constructors keep their original straight
-        // line lowering, so their callers' journal and collection scopes are
-        // not split by an unnecessary pending-exception probe.
-        if constructor_declares_throws {
-            self.lower_throws_check(object, IrType::Object(id), span)
-        } else {
-            object
-        }
+        // Any constructor can raise: `throws` effects, native checks, or
+        // stack exhaustion on entry.
+        self.lower_throws_check(object, IrType::Object(id), span)
     }
 
     /// Lowers an open object literal, preserving source order and applying
@@ -36183,6 +36285,8 @@ impl<'a> FunctionLowering<'a> {
             args.push(self.lower_expr_as(&arg.value, ty));
         }
 
+        // The universal rendering checks inside its own lowering.
+        let runs_method = !matches!(dispatch, SafeDispatch::ToString);
         let value = match dispatch {
             SafeDispatch::Object {
                 name,
@@ -36230,6 +36334,11 @@ impl<'a> FunctionLowering<'a> {
                     None => self.lower_to_string(unwrapped, unwrapped_ty, span),
                 }
             }
+        };
+        let value = if runs_method {
+            self.lower_throws_check(value, returns, span)
+        } else {
+            value
         };
         if let Some(result) = result {
             let IrType::Nullable(base) = result_type else {
@@ -38712,7 +38821,7 @@ impl<'a> FunctionLowering<'a> {
             if let Some(method) = self.checked.classes[id as usize].method("to_string") {
                 let name = class_body_symbol(self.checked, id, method);
                 let virtual_index = method.overridden.then_some(method.index as u32);
-                return match virtual_index {
+                let result = match virtual_index {
                     Some(index) => self.emit(
                         InstKind::CallVirtual {
                             object: operand,
@@ -38731,6 +38840,7 @@ impl<'a> FunctionLowering<'a> {
                         span,
                     ),
                 };
+                return self.lower_throws_check(result, IrType::String, span);
             }
 
             // Same default for classes without their own `to_string` — the
@@ -38762,7 +38872,7 @@ impl<'a> FunctionLowering<'a> {
             && let Some(method) = self.checked.contracts[id as usize].method("to_string")
         {
             let index = method.index as u32;
-            return self.emit(
+            let result = self.emit(
                 InstKind::CallContract {
                     object: operand,
                     contract: id,
@@ -38773,6 +38883,7 @@ impl<'a> FunctionLowering<'a> {
                 IrType::String,
                 span,
             );
+            return self.lower_throws_check(result, IrType::String, span);
         }
 
         if matches!(ty, IrType::Weak(_)) {
@@ -40263,14 +40374,14 @@ impl<'a> FunctionLowering<'a> {
         }
 
         let declaration = self.declarations.get(name.as_str()).copied();
+        self.hold_omitted(&mut fixed_slots, call.span, |this, index| {
+            let ty = this.ir_type(signature.params[index].ty);
+            (this.lower_default(declaration, index, ty, call.span), ty)
+        });
         let mut args: Vec<Operand> =
             Vec::with_capacity(fixed_count + variadic_info.is_some() as usize);
-        for (index, slot) in fixed_slots.into_iter().enumerate() {
-            let ty = self.ir_type(signature.params[index].ty);
-            args.push(match slot {
-                Some(held) => self.reload(held, call.span),
-                None => self.lower_default(declaration, index, ty, call.span),
-            });
+        for held in fixed_slots.into_iter().flatten() {
+            args.push(self.reload(held, call.span));
         }
         if let Some((list_id, _, _, list_slot)) = variadic_info {
             let list_ty = IrType::List(list_id);
@@ -40396,13 +40507,13 @@ impl<'a> FunctionLowering<'a> {
             }
         }
 
+        self.hold_omitted(&mut fixed_slots, call.span, |this, index| {
+            let ty = this.ir_type(params[index].ty);
+            (this.lower_param_default(&params[index], ty, call.span), ty)
+        });
         let mut args = Vec::with_capacity(fixed_count + variadic_info.is_some() as usize);
-        for (index, slot) in fixed_slots.into_iter().enumerate() {
-            let ty = self.ir_type(params[index].ty);
-            args.push(match slot {
-                Some(held) => self.reload(held, call.span),
-                None => self.lower_param_default(&params[index], ty, call.span),
-            });
+        for held in fixed_slots.into_iter().flatten() {
+            args.push(self.reload(held, call.span));
         }
         if let Some((list_id, _, _, list_slot)) = variadic_info {
             args.push(self.emit(InstKind::Load(list_slot), IrType::List(list_id), call.span));
