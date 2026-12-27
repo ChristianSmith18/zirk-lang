@@ -32994,7 +32994,13 @@ impl<'a> FunctionLowering<'a> {
                     || self.opens_blocks(&e.left)
                     || self.opens_blocks(&e.right)
             }
-            ast::Expr::Unary(e) => self.opens_blocks(&e.operand),
+            // Negating an integer is overflow-checked, so it branches too
+            // (a `Duration` is one in the IR).
+            ast::Expr::Unary(e) => {
+                self.opens_blocks(&e.operand)
+                    || (e.op == ast::UnaryOp::Neg
+                        && matches!(self.type_of(expr, e.span), IrType::Int(_)))
+            }
             // `?.` itself lowers to the same absent/present/continue split as
             // an `if` (`Self::lower_safe_field`/`lower_safe_method_call`), so
             // it has to be recognized here too — missing this let a `?.`

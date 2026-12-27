@@ -37750,6 +37750,7 @@ impl<'a> Checker<'a> {
     fn check_duration_construction(&mut self, expr: &CallExpr) -> Type {
         let mut seen = HashSet::new();
         for arg in &expr.args {
+            self.expected_type = Some(Type::of(Base::Int(IntWidth::I64)));
             let actual = self.check_expr(&arg.value);
             let component = arg.name.as_ref().filter(|name| {
                 DURATION_COMPONENTS.contains(&name.name.as_str()) && seen.insert(name.name.clone())

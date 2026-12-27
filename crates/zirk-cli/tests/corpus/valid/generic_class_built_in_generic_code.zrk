@@ -1,0 +1,31 @@
+import { stdout } from std.io;
+
+// A generic class constructed inside a generic function or method, with that
+// function's own type parameter, is specialized per call site.
+class Pair<T> {
+    inmut value: T;
+    inmut count: Int32;
+    construct(value: T, count: Int32) {
+        this.value = value;
+        this.count = count;
+    }
+}
+
+fn wrap<T>(value: T): Pair<T> {
+    return Pair<T>(value, 1);
+}
+
+class Factory {
+    construct() {}
+    make<T>(value: T): Pair<T> {
+        return Pair<T>(value, 2);
+    }
+}
+
+fn main(): Void {
+    stdout.println(wrap<Int32>(42).value);
+    stdout.println(wrap<String>("text").value);
+    stdout.println(Factory().make<Duration>(5s).value);
+    stdout.println(Factory().make<Int32>(7).count);
+}
+main();

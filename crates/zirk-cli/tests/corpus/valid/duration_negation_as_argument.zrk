@@ -1,0 +1,18 @@
+import { stdout } from std.io;
+
+// Integer and Duration negation is overflow-checked, so it branches: an
+// earlier operand has to survive that branch.
+class Printer {
+    construct() {}
+    show(value: Duration): Void {
+        stdout.println(value);
+    }
+}
+
+fn main(): Void {
+    inmut printer = Printer();
+    inmut wait = 2h;
+    printer.show(-wait);
+    printer.show(-(90s));
+}
+main();

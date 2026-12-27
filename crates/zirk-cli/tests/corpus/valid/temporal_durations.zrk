@@ -1,0 +1,82 @@
+import { stdout } from std.io;
+import { Duration } from std.time;
+
+fn parse(text: String): Void {
+    match Duration.parse(text) {
+        Ok(value) => { stdout.println("{text} = {value.to_iso_string()}"); }
+        Error(_) => { stdout.println("{text} rejected"); }
+    };
+}
+
+fn round_trip(value: Duration): Boolean {
+    mut same = true;
+    match Duration.parse(value.to_string()) {
+        Ok(parsed) => { same = same && parsed == value; }
+        Error(_) => { same = false; }
+    };
+    match Duration.parse(value.to_iso_string()) {
+        Ok(parsed) => { same = same && parsed == value; }
+        Error(_) => { same = false; }
+    };
+    return same;
+}
+
+fn localized(value: Duration, locale: String): Void {
+    match value.humanize_locale(locale, 0) {
+        Ok(text) => { stdout.println("{locale}: {text}"); }
+        Error(_) => { stdout.println("{locale}: unsupported"); }
+    };
+}
+
+fn main(): Void {
+    stdout.println(Duration(weeks: 1, days: 2, hours: 3, minutes: 4, seconds: 5, milliseconds: 6, microseconds: 7, nanoseconds: 8).to_iso_string());
+    stdout.println(Duration(minutes: -30, hours: 1));
+    stdout.println(Duration());
+    try {
+        stdout.println(Duration(weeks: 9223372036854775807));
+    } catch ArithmeticOverflowError(error) {
+        stdout.println("components overflow");
+    }
+
+    parse("1h30m");
+    parse("-1h 30m");
+    parse("+1.5s");
+    parse("2w3d");
+    parse("P1DT2H");
+    parse("-PT0.5S");
+    parse("PT1,5M");
+    parse("P1M");
+    parse("P1Y");
+    parse("1mo");
+    parse("30m1h");
+    parse("PT");
+    parse("");
+    parse("-");
+    parse("9999999999999w");
+    parse("1.0000000001s");
+    stdout.println(round_trip(26h + 15m + 3ms));
+    stdout.println(round_trip(-(90s)));
+    stdout.println(round_trip(1500us));
+    stdout.println(round_trip(Duration(nanoseconds: 9223372036854775807)));
+
+    inmut value = 1h + 2m;
+    stdout.println(value.humanize());
+    stdout.println(value.humanize(1));
+    stdout.println(value.humanize("es", 2));
+    localized(value, "en");
+    localized(value, "es");
+    localized(value, "fr");
+    localized(value, "ru");
+    localized(value, "ar");
+    localized(5h + 5m, "ru");
+    localized(-(2d + 1ms), "en");
+    localized(0s, "es-CL");
+    localized(value, "qqq");
+    localized(value, "not a tag");
+    try {
+        stdout.println(value.humanize("qqq", 2));
+    } catch LocaleError(error) {
+        stdout.println("LocaleError");
+    }
+}
+main();
