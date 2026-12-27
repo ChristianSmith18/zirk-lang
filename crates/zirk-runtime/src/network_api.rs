@@ -2370,7 +2370,7 @@ pub unsafe extern "C" fn zirk_network_local_read(
             payload: crate::array::alloc_byte_array(&bytes),
         },
         Ok(None) => empty_out(1, 0),
-        Err(error) => empty_out(1, local_error_code(error)),
+        Err(error) => empty_out(2, local_error_code(error)),
     };
     unsafe { set_out(out, outcome) };
 }
