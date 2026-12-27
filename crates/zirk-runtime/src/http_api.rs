@@ -1959,7 +1959,7 @@ pub(crate) fn serve_once_with_callback(
     })
 }
 
-fn invoke_http_server_callback(
+pub(crate) fn invoke_http_server_callback(
     request: zirk_runtime_core::http_values::HttpRequestValues,
     callback: HttpServerCallback,
     context: *mut c_void,
@@ -1974,10 +1974,13 @@ fn invoke_http_server_callback(
         Err(_) => return server_error_response(),
     };
 
-    let mut rooted_method = crate::string::alloc_owned(request.method.as_str());
-    let mut rooted_target = crate::string::alloc_owned(&target);
-    let mut rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
-    let mut rooted_body = crate::array::alloc_byte_array(&request.body);
+    // Rooted before the first allocation: each of these can collect.
+    let (mut rooted_method, mut rooted_target, mut rooted_headers, mut rooted_body) = (
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+        std::ptr::null_mut(),
+    );
     let mut roots = [
         (&mut rooted_method as *mut *mut c_void).cast(),
         (&mut rooted_target as *mut *mut c_void).cast(),
@@ -1985,6 +1988,10 @@ fn invoke_http_server_callback(
         (&mut rooted_body as *mut *mut c_void).cast(),
     ];
     unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+    rooted_method = crate::string::alloc_owned(request.method.as_str());
+    rooted_target = crate::string::alloc_owned(&target);
+    rooted_headers = crate::array::alloc_byte_array(&encoded_headers);
+    rooted_body = crate::array::alloc_byte_array(&request.body);
     let borrowed = HttpServerRequest {
         method: rooted_method,
         target: rooted_target,

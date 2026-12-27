@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use crate::ordered::{CollectionTextField, CompositeKey, OrderedMap, TryKeyClone};
+use crate::ordered::{CollectionTextField, CompositeKey, OrderedMap, TemporaryRoots, TryKeyClone};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
@@ -65,9 +65,8 @@ fn text_element(bytes: &[u8]) -> Option<Box<str>> {
 }
 
 fn encode_text_element(size: usize, text: Option<&str>) -> Vec<u8> {
-    let handle = text.map_or(std::ptr::null_mut(), |text| unsafe {
-        crate::string::zirk_str_from_utf8(text.as_ptr(), text.len())
-    });
+    // Copied: the native text does not live as long as the String.
+    let handle = text.map_or(std::ptr::null_mut(), crate::string::alloc_owned);
     if size == WORD {
         return (handle as usize as i64).to_ne_bytes().to_vec();
     }
@@ -405,6 +404,7 @@ pub unsafe extern "C" fn zirk_rt_set_values(
             reference_offset_count,
         )
     };
+    let _result = TemporaryRoots::keeping(result);
     match elements {
         SetElements::Words(elements) => {
             for (index, (value, _)) in elements.iter().enumerate() {

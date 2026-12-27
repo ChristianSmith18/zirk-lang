@@ -704,6 +704,7 @@ pub unsafe extern "C" fn zirk_str_split(handle: *const c_void, sep: *const c_voi
     let elem_size = std::mem::size_of::<*mut c_void>();
     let elem_align = std::mem::align_of::<*mut c_void>();
     let list = unsafe { crate::list::zirk_rt_list_new(elem_size, elem_align, true) };
+    let _list = crate::ordered::TemporaryRoots::keeping(list);
 
     let push = |part: &str| {
         let part_handle = alloc_owned(part);
@@ -903,6 +904,7 @@ unsafe fn handle_list<'a>(parts: impl Iterator<Item = &'a str>) -> *mut c_void {
     let elem_size = std::mem::size_of::<*mut c_void>();
     let elem_align = std::mem::align_of::<*mut c_void>();
     let list = unsafe { crate::list::zirk_rt_list_new(elem_size, elem_align, true) };
+    let _list = crate::ordered::TemporaryRoots::keeping(list);
     for part in parts {
         let part_handle = alloc_owned(part);
         unsafe {
@@ -1008,6 +1010,7 @@ pub unsafe extern "C" fn zirk_str_codepoints(handle: *const c_void) -> *mut c_vo
     let elem_size = std::mem::size_of::<u32>();
     let elem_align = std::mem::align_of::<u32>();
     let list = unsafe { crate::list::zirk_rt_list_new(elem_size, elem_align, false) };
+    let _list = crate::ordered::TemporaryRoots::keeping(list);
     for point in text.chars() {
         let value = point as u32;
         unsafe {

@@ -84,6 +84,8 @@ mod memory;
 // not yet the launcher for managed Zirk `Thread.run` closures.
 #[allow(dead_code)]
 mod managed_blocking;
+#[cfg(test)]
+mod native_result_tests;
 mod native_slice;
 pub mod network_api;
 #[allow(dead_code)] // Runtime spike; public transport bindings are delivered in later tasks.
