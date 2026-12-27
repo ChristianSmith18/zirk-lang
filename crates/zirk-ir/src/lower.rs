@@ -2776,6 +2776,15 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `specialize_class` built its `ClassType`, so what changes here is
         // only which class id `this`/a field/a method resolves against.
         if !checked.classes[id as usize].type_params.is_empty() {
+            lower_template_static_methods(
+                &mut module,
+                checked,
+                &declarations,
+                class,
+                id,
+                instance_base,
+                enum_instance_base,
+            );
             continue;
         }
 
@@ -3262,6 +3271,44 @@ fn synthesize_native_failure_bodies<'a>(
 /// Lowers every constructor and method of one class declaration under `id` —
 /// shared between an ordinary class and a generic one's specialized copy,
 /// which relowers the same AST under its own id (see callers).
+/// A generic class has one copy of each `static` method whose signature does
+/// not depend on the class's type parameters: there is no instance to take
+/// them from.
+fn lower_template_static_methods<'a>(
+    module: &mut Module,
+    checked: &'a CheckedProgram,
+    declarations: &HashMap<&'a str, &'a ast::FnDecl>,
+    class: &ast::ClassDecl,
+    id: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+) {
+    let depends_on_param = |ty| type_contains_param(checked, ty, &mut HashSet::new());
+    for method in &class.methods {
+        let independent = checked.classes[id as usize]
+            .method(&method.name.name)
+            .is_some_and(|info| {
+                info.is_static
+                    && info.type_params.is_empty()
+                    && !depends_on_param(info.returns)
+                    && !info.params.iter().any(|p| depends_on_param(p.ty))
+            });
+        let Some(body) = method.body.as_ref().filter(|_| independent) else {
+            continue;
+        };
+        let lowering = FunctionLowering::new(
+            module,
+            checked,
+            declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let (lowered, lifted) = lowering.run_method(class, method, body, id, None);
+        module.functions.push(lowered);
+        module.functions.extend(lifted);
+    }
+}
+
 fn lower_class_body<'a>(
     module: &mut Module,
     checked: &'a CheckedProgram,
@@ -5815,6 +5862,11 @@ struct FunctionLowering<'a> {
     enum_instance_base: u32,
     /// Concrete type arguments for one monomorphized generic function body.
     type_substitution: HashMap<u32, Type>,
+    /// The slots of `inmut` locals.
+    read_only_slots: HashSet<SlotId>,
+    /// While a `?.` access on a runtime type is lowered, the slot holding its
+    /// receiver's present value, keyed by the receiver's span.
+    present_receivers: HashMap<Span, SlotId>,
 
     slots: Vec<Slot>,
     blocks: Vec<Block>,
@@ -6266,6 +6318,8 @@ impl<'a> FunctionLowering<'a> {
             instance_base,
             enum_instance_base,
             type_substitution: HashMap::new(),
+            read_only_slots: HashSet::new(),
+            present_receivers: HashMap::new(),
             slots: Vec::new(),
             blocks: Vec::new(),
             current: BlockId(0),
@@ -8808,7 +8862,15 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt) {
         match stmt {
-            ast::Stmt::Let(s) => self.lower_let(s),
+            ast::Stmt::Let(s) => {
+                self.lower_let(s);
+                if s.mutability != ast::Mutability::Mutable
+                    && let ast::Pattern::Binding(name) = &s.pattern
+                    && let Some(slot) = self.try_lookup_slot(&name.name)
+                {
+                    self.read_only_slots.insert(slot);
+                }
+            }
             ast::Stmt::MultiLet(s) => self.lower_multi_let(s),
             ast::Stmt::Assign(s) => self.lower_assign(s),
             ast::Stmt::MultiAssign(s) => self.lower_multi_assign(s),
@@ -11057,6 +11119,14 @@ impl<'a> FunctionLowering<'a> {
     // --- Expressions ------------------------------------------------------
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
+        if let Some(&slot) = self.present_receivers.get(&expr.span()) {
+            return self.emit(InstKind::Load(slot), self.slot_type(slot), expr.span());
+        }
+        // The one place a narrowed nullable local or field is unwrapped, so
+        // every read of it sees the present value.
+        if let Some(narrowed) = self.narrowed_place_type(expr) {
+            return self.lower_narrowed_read(expr, narrowed);
+        }
         if let ast::Expr::Call(call) = expr
             && self.is_ordered_sequence_method_call(call)
         {
@@ -33343,6 +33413,8 @@ impl<'a> FunctionLowering<'a> {
                 // operand held across one of these must go through a slot
                 // exactly like it would across a plain `&&`.
                 (matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
+                    // `null` has no type of its own to ask for.
+                    && !matches!(*e.left, ast::Expr::Null(_))
                     && matches!(
                         self.type_of(&e.left, e.left.span()),
                         IrType::Value(_)
@@ -33391,6 +33463,7 @@ impl<'a> FunctionLowering<'a> {
             // same discriminant in one arm).
             ast::Expr::Field(e) => {
                 e.safe
+                    || self.tests_presence(expr)
                     || self.opens_blocks(&e.object)
                     || self.semantic_type(&e.object).is_some_and(|ty| {
                         matches!(
@@ -33422,6 +33495,7 @@ impl<'a> FunctionLowering<'a> {
                 ast::InterpolatedPart::Expr(inner) => self.to_string_opens_blocks(inner),
                 ast::InterpolatedPart::Literal(_) => false,
             }),
+            ast::Expr::Path(_) => self.tests_presence(expr),
             ast::Expr::Object(r) => r.elements.iter().any(|e| match e {
                 ast::ObjectLiteralElement::Field(f) => {
                     f.dynamic_key
@@ -34183,11 +34257,12 @@ impl<'a> FunctionLowering<'a> {
         }
 
         if let IrType::Object(target_class) = target_ir
-            && matches!(actual_ir, IrType::Object(_) | IrType::ObjectAny)
+            && is_reference(actual_ir)
         {
+            let object = self.as_testable_object(value, actual_ir, span);
             return self.emit(
                 InstKind::IsInstance {
-                    object: value,
+                    object,
                     target_class,
                 },
                 IrType::Boolean,
@@ -34198,31 +34273,7 @@ impl<'a> FunctionLowering<'a> {
         if let IrType::Contract(contract) = target_ir
             && matches!(actual_ir, IrType::Object(_) | IrType::ObjectAny)
         {
-            let object = if actual_ir == IrType::ObjectAny {
-                value
-            } else {
-                self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
-            };
-            let requirements = self.contract_object_requirements(contract);
-            let status = self.emit(
-                InstKind::ObjectConform {
-                    object,
-                    contract,
-                    requirements,
-                },
-                IrType::Int(IntWidth::I32),
-                span,
-            );
-            let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
-            return self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Eq,
-                    left: status,
-                    right: zero,
-                },
-                IrType::Boolean,
-                span,
-            );
+            return self.emit_conforms(value, actual_ir, contract, span);
         }
 
         if actual_ir == target_ir {
@@ -34386,19 +34437,18 @@ impl<'a> FunctionLowering<'a> {
         } else {
             &expr.left
         };
-        let value = self.lower_expr(value_expr);
-        let is_nullable = matches!(
-            self.type_of(value_expr, value_expr.span()),
-            IrType::Nullable(_)
-        );
-        let is_null = if is_nullable {
+        // A narrowed place is asked for what it holds now.
+        let (value, ty) = if self.narrowed_place_type(value_expr).is_some() {
+            let value = self.lower_expr_unprojected(value_expr);
+            (value, self.type_of_operand(value))
+        } else {
+            let value = self.lower_expr(value_expr);
+            (value, self.type_of(value_expr, value_expr.span()))
+        };
+        let is_null = if matches!(ty, IrType::Nullable(_)) {
             self.emit(InstKind::IsNull(value), IrType::Boolean, span)
         } else {
-            self.emit(
-                InstKind::ConstBool(matches!(&*expr.left, ast::Expr::Null(_))),
-                IrType::Boolean,
-                span,
-            )
+            self.emit(InstKind::ConstBool(false), IrType::Boolean, span)
         };
         if expr.op == ast::BinaryOp::Eq {
             is_null
@@ -34426,6 +34476,17 @@ impl<'a> FunctionLowering<'a> {
         // nothing to lower here beyond the object itself.
         if self.checked.parallel_adapter_accesses.contains(&expr.span) {
             return self.lower_expr(&expr.object);
+        }
+
+        // Before any lookup by receiver type, which expects a present value.
+        if expr.safe
+            && !self.checked.variant_accesses.contains(&expr.span)
+            && matches!(
+                self.type_of(&expr.object, expr.object.span()),
+                IrType::Nullable(_)
+            )
+        {
+            return self.lower_safe_field(expr, span);
         }
 
         // Universal `.type` member: materialise the type's name as a `String`.
@@ -34885,10 +34946,6 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_dynamic_object_get(object, key, &expr.name.name, span);
         }
 
-        if expr.safe {
-            return self.lower_safe_field(expr, span);
-        }
-
         if let Some(value) = self.lower_structural_union_field(&expr.object, &expr.name.name, span)
         {
             return value;
@@ -34947,29 +35004,25 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::LoadField { object, index }, ty, span)
     }
 
-    /// Lowers `object?.field`: a null check with two blocks, the same shape
-    /// `??` uses (D7). The absent branch answers null; the present branch
-    /// unwraps the receiver, reads the field, and wraps the result — a
-    /// non-nullable field read through `?.` still comes back nullable.
+    /// Lowers `object?.member`: the absent branch answers null; the present
+    /// branch reads the member of the unwrapped receiver exactly as `.` would
+    /// and wraps the result.
     fn lower_safe_field(&mut self, expr: &ast::FieldExpr, span: Span) -> Operand {
-        let (index, field_ty) = self.field_position(&expr.object, &expr.name.name);
-        let result_type = match field_ty {
-            IrType::Nullable(_) => field_ty,
-            _ => IrType::Nullable(
-                Nullable::of(field_ty).expect("a field reachable through `?.` has a nullable form"),
-            ),
-        };
+        let present = ast::Expr::Field(ast::FieldExpr {
+            safe: false,
+            ..expr.clone()
+        });
+        self.lower_on_present_receiver(&expr.object, span, |lowering| lowering.lower_expr(&present))
+    }
 
-        let object_ty = self.type_of(&expr.object, expr.object.span());
-        // `Checker::reject_redundant_safe` rejects `?.` on a non-nullable
-        // receiver unconditionally (including a narrowing-derived one), so
-        // a checked program never reaches lowering with `object_ty` other
-        // than `Nullable` here.
-        debug_assert!(matches!(object_ty, IrType::Nullable(_)));
-
-        let result = self.declare_slot("<safe_field>", result_type, span);
-
-        let receiver = self.lower_expr(&expr.object);
+    fn lower_on_present_receiver(
+        &mut self,
+        object: &ast::Expr,
+        span: Span,
+        access: impl FnOnce(&mut Self) -> Operand,
+    ) -> Operand {
+        let object_ty = self.type_of(object, object.span());
+        let receiver = self.lower_expr(object);
         let test = self.emit(InstKind::IsNull(receiver), IrType::Boolean, span);
 
         // The receiver is needed again in the block that unwraps it, and
@@ -34980,42 +35033,55 @@ impl<'a> FunctionLowering<'a> {
         let absent_block = self.new_block();
         let present_block = self.new_block();
         let continue_block = self.new_block();
-
         self.terminate(Terminator::Branch {
             condition: test,
             then_block: absent_block,
             else_block: present_block,
         });
 
-        self.current = absent_block;
-        let IrType::Nullable(base) = result_type else {
-            unreachable!("computed above")
-        };
-        let absent = self.emit(InstKind::NullValue(base), result_type, span);
-        self.emit_effect(InstKind::Store(result, absent), span);
-        self.terminate(Terminator::Jump(continue_block));
-
         self.current = present_block;
         let held = self.emit(InstKind::Load(holder), object_ty, span);
         let unwrapped = self.emit(InstKind::Unwrap(held), object_ty.unwrapped(), span);
-        let value = self.emit(
-            InstKind::LoadField {
-                object: unwrapped,
-                index,
-            },
-            field_ty,
-            span,
-        );
-        let value = if matches!(field_ty, IrType::Nullable(_)) {
-            value
-        } else {
-            self.emit(InstKind::Wrap { base, value }, result_type, span)
-        };
-        self.emit_effect(InstKind::Store(result, value), span);
+        let present = self.declare_slot("<present_receiver>", object_ty.unwrapped(), span);
+        self.emit_effect(InstKind::Store(present, unwrapped), span);
+        self.present_receivers.insert(object.span(), present);
+        let value = access(self);
+        self.present_receivers.remove(&object.span());
+
+        // `Void` has no nullable form: the call either runs or does not.
+        let value_ty = self.type_of_operand(value);
+        let result = (value_ty != IrType::Void).then(|| {
+            let result_ty = match value_ty {
+                IrType::Nullable(_) => value_ty,
+                _ => IrType::Nullable(
+                    Nullable::of(value_ty).expect("a member reachable through `?.` has a value"),
+                ),
+            };
+            let result = self.declare_slot("<safe_access>", result_ty, span);
+            let value = match (value_ty, result_ty) {
+                (IrType::Nullable(_), _) => value,
+                (_, IrType::Nullable(base)) => {
+                    self.emit(InstKind::Wrap { base, value }, result_ty, span)
+                }
+                _ => unreachable!("computed above"),
+            };
+            self.emit_effect(InstKind::Store(result, value), span);
+            (result, result_ty)
+        });
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = absent_block;
+        if let Some((result, IrType::Nullable(base))) = result {
+            let absent = self.emit(InstKind::NullValue(base), IrType::Nullable(base), span);
+            self.emit_effect(InstKind::Store(result, absent), span);
+        }
         self.terminate(Terminator::Jump(continue_block));
 
         self.current = continue_block;
-        self.emit(InstKind::Load(result), result_type, span)
+        match result {
+            Some((result, result_ty)) => self.emit(InstKind::Load(result), result_ty, span),
+            None => value,
+        }
     }
 
     /// Builds a `String` from a literal, interning it once.
@@ -38572,10 +38638,11 @@ impl<'a> FunctionLowering<'a> {
             // A closure call goes through the value and has its own arm in
             // `lower_expr`; only a direct call is special-cased here.
             ast::Expr::Call(e)
-                if !self.is_callable_call(e) && {
+                if matches!(&*e.callee, ast::Expr::Path(_)) && !self.is_callable_call(e) && {
                     let name = self.callee_name(e);
                     self.signature_return(&name)
-                } == IrType::Void =>
+                }
+                    == IrType::Void =>
             {
                 let span = expr.span();
                 let name = self.callee_name(e).to_string();
@@ -40929,11 +40996,273 @@ impl<'a> FunctionLowering<'a> {
             .expect("a verified program only calls declared functions")
     }
 
+    /// Reads a place the checker narrowed, with the value it proved.
+    ///
+    /// The checker's proof only holds by itself for a place nothing can write.
+    /// Any other one is tested again here: a `null`, another union member or
+    /// an object of another type throws `InvalidCastError` instead of being
+    /// read as the narrowed type.
+    fn lower_narrowed_read(&mut self, expr: &ast::Expr, narrowed: IrType) -> Operand {
+        let span = expr.span();
+        let read_only = self.is_read_only_place(expr);
+        if !read_only && self.checked.refined_reads.contains(&span) {
+            self.require_union_member(expr);
+        }
+        let mut value = self.lower_expr_unprojected(expr);
+        let mut ty = self.type_of_operand(value);
+        if let IrType::Nullable(base) = ty {
+            if !narrows_to(base.inner(), narrowed) {
+                return value;
+            }
+            if !read_only {
+                let holder = self.spill(value, ty, span);
+                let held = self.emit(InstKind::Load(holder), ty, span);
+                let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+                let present = self.emit(
+                    InstKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: absent,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.require_still(present, "a value checked against null is null again", span);
+                value = self.emit(InstKind::Load(holder), ty, span);
+            }
+            ty = base.inner();
+            value = self.emit(InstKind::Unwrap(value), ty, span);
+        }
+        if read_only
+            || !self.checked.refined_reads.contains(&span)
+            || ty == narrowed
+            || !is_reference(ty)
+            || !is_reference(narrowed)
+        {
+            return value;
+        }
+
+        // The stored type is wider than the proven one.
+        let holder = self.spill(value, ty, span);
+        let held = self.emit(InstKind::Load(holder), ty, span);
+        let matches = match narrowed {
+            IrType::Object(target_class) => {
+                let object = self.as_testable_object(held, ty, span);
+                Some(self.emit(
+                    InstKind::IsInstance {
+                        object,
+                        target_class,
+                    },
+                    IrType::Boolean,
+                    span,
+                ))
+            }
+            IrType::Contract(contract) => Some(self.emit_conforms(held, ty, contract, span)),
+            _ => None,
+        };
+        if let Some(matches) = matches {
+            self.require_still(
+                matches,
+                "a value no longer has the type it was tested for",
+                span,
+            );
+        }
+        let held = self.emit(InstKind::Load(holder), ty, span);
+        self.emit(InstKind::Retype(held), narrowed, span)
+    }
+
+    /// Continues when `holds`, and throws `InvalidCastError` otherwise. Values
+    /// emitted before this call must be spilled to be used after it.
+    fn require_still(&mut self, holds: Operand, message: &str, span: Span) {
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: holds,
+            then_block: cont,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("the checker registers the native exception hierarchy");
+        self.throw_native_failure(native.invalid_cast, message, span);
+        self.current = cont;
+    }
+
+    /// A union local narrowed to some of its members is projected out of its
+    /// slot by tag, so the tag is tested before that read.
+    fn require_union_member(&mut self, expr: &ast::Expr) {
+        let ast::Expr::Path(path) = expr else {
+            return;
+        };
+        let Some(slot) = self.try_lookup_slot(&path.name) else {
+            return;
+        };
+        let ty = self.slot_type(slot);
+        let (IrType::Union(_), Some(union_id)) = (ty, self.union_id_for_ir_type(ty)) else {
+            return;
+        };
+        let Some(narrowed) = self.checked.expr_types.get(&path.span).copied() else {
+            return;
+        };
+        let members = match narrowed.base {
+            Base::Union(id) if id == union_id => return,
+            Base::Union(id) => self.checked.unions[id as usize].clone(),
+            base => vec![base],
+        };
+        let alternatives = members
+            .iter()
+            .filter_map(|member| {
+                let key = union_member_canonical_key(*member, self.checked);
+                self.module.union_types[union_id as usize]
+                    .canonical_alternatives
+                    .iter()
+                    .position(|candidate| *candidate == key)
+            })
+            .collect::<Vec<_>>();
+        if alternatives.len() != members.len() {
+            return;
+        }
+
+        let span = path.span;
+        let mut holds_any = None;
+        for alternative in alternatives {
+            let value = self.emit(InstKind::Load(slot), ty, span);
+            let tag = self.emit(InstKind::UnionTag(value), IrType::Int(IntWidth::U32), span);
+            let expected = self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+            let equal = self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: tag,
+                    right: expected,
+                },
+                IrType::Boolean,
+                span,
+            );
+            holds_any = Some(match holds_any {
+                None => equal,
+                Some(previous) => self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Or,
+                        left: previous,
+                        right: equal,
+                    },
+                    IrType::Boolean,
+                    span,
+                ),
+            });
+        }
+        if let Some(holds) = holds_any {
+            self.require_still(
+                holds,
+                "a union no longer holds the member it was tested for",
+                span,
+            );
+        }
+    }
+
+    fn as_testable_object(&mut self, value: Operand, ty: IrType, span: Span) -> Operand {
+        if matches!(ty, IrType::Contract(_)) {
+            self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
+        } else {
+            value
+        }
+    }
+
+    /// Whether an object satisfies a contract at run time.
+    fn emit_conforms(&mut self, value: Operand, ty: IrType, contract: u32, span: Span) -> Operand {
+        let object = if ty == IrType::ObjectAny {
+            value
+        } else {
+            self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
+        };
+        let requirements = self.contract_object_requirements(contract);
+        let status = self.emit(
+            InstKind::ObjectConform {
+                object,
+                contract,
+                requirements,
+            },
+            IrType::Int(IntWidth::I32),
+            span,
+        );
+        let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
+        self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: zero,
+            },
+            IrType::Boolean,
+            span,
+        )
+    }
+
+    /// Whether nothing can write the place between a null check and a read: an
+    /// `inmut` local, `this`, or an immutable field reached through those.
+    fn is_read_only_place(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::This(_) => true,
+            ast::Expr::Path(path) => self
+                .try_lookup_slot(&path.name)
+                .is_some_and(|slot| self.read_only_slots.contains(&slot)),
+            ast::Expr::Field(field) => {
+                let class = match self.semantic_type(&field.object).map(|ty| ty.base) {
+                    Some(Base::Class(id)) => id,
+                    Some(Base::Instance(id)) => self.checked.generic_instances[id as usize].class,
+                    _ => return false,
+                };
+                self.checked.classes[class as usize]
+                    .field(&field.name.name)
+                    .is_some_and(|info| info.mutability != ast::Mutability::Mutable)
+                    && self.is_read_only_place(&field.object)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether [`Self::lower_narrowed_read`] branches to test the place.
+    fn tests_presence(&self, expr: &ast::Expr) -> bool {
+        self.narrowed_place_type(expr).is_some() && !self.is_read_only_place(expr)
+    }
+
+    /// The checked type of a read of a local or field, when the checker proved
+    /// it present.
+    fn narrowed_place_type(&self, expr: &ast::Expr) -> Option<IrType> {
+        let span = match expr {
+            ast::Expr::Path(path) if self.try_lookup_slot(&path.name).is_some() => path.span,
+            ast::Expr::Field(field) if !field.safe => field.span,
+            _ => return None,
+        };
+        if self.checked.result_projections.contains_key(&span) {
+            return None;
+        }
+        let ty = substitute_specialized_type(
+            self.checked,
+            *self.checked.expr_types.get(&span)?,
+            &self.type_substitution,
+        );
+        // A class specialization reads `T` and `T?` alike here, so a type
+        // still naming a parameter says nothing about what is stored.
+        if type_contains_param(self.checked, ty, &mut HashSet::new())
+            || ty.is_unknown()
+            || ty.nullable
+            || matches!(ty.base, Base::Null | Base::Never)
+        {
+            return None;
+        }
+        let narrowed = self.ir_type(ty);
+        (!matches!(narrowed, IrType::Nullable(_) | IrType::Void)).then_some(narrowed)
+    }
+
     /// Derives the type of an expression from the shape of the tree.
     ///
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        if let Some(&slot) = self.present_receivers.get(&expr.span()) {
+            return self.slot_type(slot);
+        }
         // Generated decorator validators use a fresh immutable local to
         // materialize an attribute before reading String metadata. Their AST
         // nodes retain the decorator application span for source provenance,
@@ -42275,4 +42604,22 @@ fn callee_ident(call: &ast::CallExpr) -> &ast::Ident {
         ast::Expr::Path(ident) => ident,
         _ => unreachable!("a verified program calls a name or a closure value"),
     }
+}
+
+/// Whether a value stored as `present?` can be read as `narrowed` once unwrapped.
+fn narrows_to(present: IrType, narrowed: IrType) -> bool {
+    let reference = |ty| {
+        matches!(
+            ty,
+            IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+        )
+    };
+    present == narrowed || (reference(present) && reference(narrowed))
+}
+
+fn is_reference(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+    )
 }

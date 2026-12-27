@@ -15,10 +15,18 @@ fn bundled_standard_package(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
 ) -> zirk_ast::Program {
-    let file = sources.add(SourceFile::new(
+    let mut file = SourceFile::new(
         "std.io/package.zrk",
         include_str!("../../../stdlib/std/io/package.zrk"),
-    ));
+    );
+    // As the loaders do: the library's contracts are known by their package.
+    file.set_identity(zirk_diagnostics::SourceIdentity {
+        package: "std.io".into(),
+        canonical_module_path: String::new(),
+        written_path: "std.io/package.zrk".into(),
+        package_root: "std.io".into(),
+    });
+    let file = sources.add(file);
     let tokens = tokenize(sources.file(file), sink);
     parse(sources.file(file), &tokens, sink)
 }

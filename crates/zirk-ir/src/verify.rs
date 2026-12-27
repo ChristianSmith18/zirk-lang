@@ -3676,12 +3676,14 @@ fn verify_instruction(
                             ));
                         }
                     }
-                    if callee.starts_with("zirk_rt_atomic_") {
+                    if callee.starts_with("zirk_") {
                         for (index, (argument, expected)) in
                             args.iter().zip(&target.params).enumerate()
                         {
                             if let Some(actual) = type_of(argument)
                                 && actual != *expected
+                                // A `Char` is one grapheme held as a string.
+                                && (actual, *expected) != (IrType::Char, IrType::String)
                             {
                                 report(format!(
                                     "{position}: argument {} to extern `{callee}` has type {}, expected {}",

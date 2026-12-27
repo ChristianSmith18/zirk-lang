@@ -978,11 +978,6 @@ fn is_standard_io_source(name: &str) -> bool {
     name.contains("/stdlib/std/io/") || name.starts_with("std.io/")
 }
 
-fn is_standard_io_package_source(name: &str) -> bool {
-    let name = name.replace('\\', "/");
-    name.ends_with("/stdlib/std/io/package.zrk") || name.ends_with("std.io/package.zrk")
-}
-
 fn is_borrowed_scalar_value(ty: Type) -> bool {
     !ty.is_unknown()
         && matches!(
@@ -1158,6 +1153,9 @@ pub struct CheckedProgram {
     /// these checked facts to build a non-escaping borrowed callback ABI.
     pub mutex_with_calls: HashMap<Span, u32>,
     pub mutex_view_lambdas: HashMap<Span, u32>,
+    /// Reads of a local or field that flow facts typed differently from its
+    /// declaration.
+    pub refined_reads: HashSet<Span>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -2863,6 +2861,7 @@ struct Checker<'a> {
     mutex_types: Vec<Type>,
     mutex_with_calls: HashMap<Span, u32>,
     mutex_view_lambdas: HashMap<Span, u32>,
+    refined_reads: HashSet<Span>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -3887,6 +3886,7 @@ impl<'a> Checker<'a> {
             mutex_types: Vec::new(),
             mutex_with_calls: HashMap::new(),
             mutex_view_lambdas: HashMap::new(),
+            refined_reads: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -4950,6 +4950,7 @@ impl<'a> Checker<'a> {
             mutex_types: self.mutex_types,
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
+            refined_reads: self.refined_reads,
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -5689,6 +5690,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether a declaration is the one `package` calls `name`, however it is
+    /// spelled after isolation.
+    fn is_declared_by(&self, declared: &str, span: Span, package: &str, name: &str) -> bool {
+        zirk_ast::declared_name(declared) == name
+            && self
+                .sources
+                .file(span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == package)
+    }
+
+    fn is_http_enum(&self, id: u32, name: &str) -> bool {
+        let decl = &self.enums[id as usize];
+        self.is_declared_by(&decl.name, decl.span, "std.http", name)
+    }
+
     /// Resolves the manifest's global names only after all source-level type
     /// declarations and aliases are available, and before function bodies are
     /// checked. The resulting table is shared by every file in the merged
@@ -5698,13 +5715,7 @@ impl<'a> Checker<'a> {
     /// same checker, IR, interpreter, and native paths as handwritten code.
     fn expand_json_codec_classes(&mut self, program: &mut Program) {
         let Some(json_codec_contract) = self.contracts.iter().position(|contract| {
-            contract.name == "JSONCodec"
-                && self
-                    .sources
-                    .file(contract.span.file)
-                    .name()
-                    .replace('\\', "/")
-                    .ends_with("stdlib/std/json/json.zrk")
+            self.is_declared_by(&contract.name, contract.span, "std.json", "JSONCodec")
         }) else {
             return;
         };
@@ -8855,9 +8866,7 @@ impl<'a> Checker<'a> {
             shared: decl.shared,
             span: decl.name.span,
         });
-        if decl.name.name == "Stringifiable"
-            && is_standard_io_package_source(self.sources.file(decl.name.span.file).name())
-        {
+        if self.is_declared_by(&decl.name.name, decl.name.span, "std.io", "Stringifiable") {
             self.native_stringifiable = Some(id);
         }
     }
@@ -17738,12 +17747,12 @@ impl<'a> Checker<'a> {
                 .contracts
                 .get(instance.contract as usize)
                 .is_some_and(|contract| {
-                    contract.name == "EnvironmentParsable"
-                        && self
-                            .sources
-                            .file(contract.span.file)
-                            .identity()
-                            .is_some_and(|identity| identity.package == "std.environment")
+                    self.is_declared_by(
+                        &contract.name,
+                        contract.span,
+                        "std.environment",
+                        "EnvironmentParsable",
+                    )
                 })
             && instance.args.as_slice() == [arg]
             && matches!(
@@ -23793,7 +23802,15 @@ impl<'a> Checker<'a> {
                 .declared(&path)
                 .unwrap_or(resolved.binding.ty)
         } else {
-            self.flow_state.read(&path, resolved.binding.ty)
+            let declared = self
+                .flow_state
+                .declared(&path)
+                .unwrap_or(resolved.binding.ty);
+            let read = self.flow_state.read(&path, resolved.binding.ty);
+            if read != declared {
+                self.refined_reads.insert(ident.span);
+            }
+            read
         }
     }
 
@@ -27910,7 +27927,11 @@ impl<'a> Checker<'a> {
         }
         let result = if let Some(path) = flow_path {
             self.flow_state.declare_if_absent(path.clone(), result);
-            self.flow_state.read(&path, result)
+            let read = self.flow_state.read(&path, result);
+            if read != result {
+                self.refined_reads.insert(expr.span);
+            }
+            read
         } else {
             result
         };
@@ -28423,7 +28444,7 @@ impl<'a> Checker<'a> {
                 return Type::INT32;
             }
             Base::Enum(id)
-                if zirk_ast::declared_name(&self.enums[id as usize].name) == "HTTPStatus"
+                if self.is_http_enum(id, "HTTPStatus")
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -28441,9 +28462,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::EnumInstance(id)
-                if zirk_ast::declared_name(
-                    &self.enums[self.enum_instances[id as usize].enum_id as usize].name,
-                ) == "HTTPStatus"
+                if self.is_http_enum(self.enum_instances[id as usize].enum_id, "HTTPStatus")
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -28461,7 +28480,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::Enum(id)
-                if zirk_ast::declared_name(&self.enums[id as usize].name) == "HTTPMethod"
+                if self.is_http_enum(id, "HTTPMethod")
                     && matches!(member.name.as_str(), "is_safe" | "is_idempotent") =>
             {
                 return Type::BOOLEAN;
@@ -40668,9 +40687,6 @@ mod borrowed_view_checker_tests {
     fn standard_io_source_detection_accepts_windows_paths() {
         assert!(is_standard_io_source(
             r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\stderr.zrk"
-        ));
-        assert!(is_standard_io_package_source(
-            r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\package.zrk"
         ));
         assert!(is_standard_io_source("std.io/stderr.zrk"));
     }

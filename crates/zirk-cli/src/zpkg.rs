@@ -3075,7 +3075,9 @@ pub(crate) fn validate_framework_metadata_graph(
                 // Framework handlers may return the HTTP transport wrapper
                 // while declaring a separate typed body contract for schema
                 // generation. Other handler return types remain exact.
-                if target_type != "HTTPResponse" && response_type != target_type {
+                if zirk_ast::declared_name(target_type) != "HTTPResponse"
+                    && response_type != target_type
+                {
                     return Err(ProjectError(format!(
                         "framework route `{}` declares response `{response_type}` but its handler returns `{target_type}` at {}:{}",
                         record.target_name, record.application.file, record.application.start

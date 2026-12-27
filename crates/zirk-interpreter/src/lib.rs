@@ -1639,6 +1639,22 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    /// Whether a layout is `std.environment`'s `SecretString`, which carries a
+    /// qualified name when the program declares that name too.
+    fn is_secret_string(&self, name: &str) -> bool {
+        const QUALIFIED: &str = "std_environment$SecretString";
+        if self
+            .module
+            .objects
+            .iter()
+            .any(|object| object.name == QUALIFIED)
+        {
+            name == QUALIFIED
+        } else {
+            name == "SecretString"
+        }
+    }
+
     /// SecretString payloads are deliberately hidden from debugger snapshots,
     /// including when the value is held through a derived class or aggregate.
     fn is_secret_debug_value(&self, value: &Value) -> bool {
@@ -1652,12 +1668,12 @@ impl<'module> Interpreter<'module> {
             .objects
             .get(*layout as usize)
             .is_some_and(|object| {
-                object.name == "SecretString"
+                self.is_secret_string(&object.name)
                     || object.ancestors.iter().any(|ancestor| {
                         self.module
                             .objects
                             .get(*ancestor as usize)
-                            .is_some_and(|base| base.name == "SecretString")
+                            .is_some_and(|base| self.is_secret_string(&base.name))
                     })
             })
     }
@@ -2582,7 +2598,7 @@ impl<'module> Interpreter<'module> {
                 ExecutionFault::Internal("HTTP response references a missing class layout".into())
             })?
             .clone();
-        if response_layout.name != "HTTPResponse" {
+        if response_layout.name.rsplit('$').next() != Some("HTTPResponse") {
             return Err(ExecutionFault::Internal(
                 "HTTP response class id does not identify the official HTTPResponse layout".into(),
             ));
@@ -9458,7 +9474,7 @@ impl<'module> Interpreter<'module> {
                         .objects
                         .get(*ancestor as usize)
                         .is_some_and(|base| {
-                            base.name == "SecretString"
+                            self.is_secret_string(&base.name)
                                 && base
                                     .fields
                                     .get(field_index)
