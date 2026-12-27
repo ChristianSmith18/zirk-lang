@@ -20,7 +20,7 @@ A phase is considered complete when its "Output" runs with real tests, not when 
 
 ## Toolchain
 
-See [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Summary: Rust 1.94+ (pinned by `rust-toolchain.toml`) and LLVM **20.1** with static libraries, with `LLVM_SYS_201_PREFIX` pointing at its prefix.
+See [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Summary: Rust 1.97.1 (pinned by `rust-toolchain.toml`) and LLVM **20.1** with static libraries, with `LLVM_SYS_201_PREFIX` pointing at its prefix.
 
 On Windows, **no** official LLVM distribution works with `llvm-sys`: the `.exe` installer does not ship static libraries, and the development tarball is compiled against a different CRT than the one Rust uses. See [TOOLCHAIN.md](docs/TOOLCHAIN.md) for the source that does work.
 
@@ -69,7 +69,9 @@ Commit messages themselves stay in Spanish (see [Language](#language) below). Co
 ./scripts/check-local.sh
 ```
 
-Runs the same thing CI runs — formatting, clippy, and tests — detecting `LLVM_SYS_201_PREFIX` and validating the LLVM version before starting.
+Runs the same thing CI runs — dependency advisories and licenses, formatting, clippy, and tests — detecting `LLVM_SYS_201_PREFIX` and validating the LLVM version before starting.
+
+The dependency check needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo install --locked --version 0.20.2 cargo-deny`). It fails on any RustSec advisory that affects a locked crate. An exception goes in the `[advisories]` section of `deny.toml` with the reason it does not apply and the date to review it.
 
 ### Cleaning up builds
 

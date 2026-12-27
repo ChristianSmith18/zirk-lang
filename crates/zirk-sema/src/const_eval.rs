@@ -763,7 +763,7 @@ fn evaluate_constructor(
                 ConstEvalErrorKind::TypeMismatch,
             ));
         }
-        entries.sort_by(|left, right| left.0.encode().cmp(&right.0.encode()));
+        entries.sort_by_key(|left| left.0.encode());
         if entries
             .windows(2)
             .any(|pair| pair[0].0.encode() == pair[1].0.encode())

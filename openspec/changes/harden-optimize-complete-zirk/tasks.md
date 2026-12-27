@@ -12,23 +12,25 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 2. Source text safety
 
-- [ ] 2.1 Reject bidirectional controls in source outside escapes, in the lexer and the formatter; verify with lexer tests for comments, strings, characters, and regular expressions.
-- [ ] 2.2 Warn on mixed-script identifiers and confusable names in one scope; verify with positive tests and a negative test for single-script identifiers.
+- [x] 2.1 Reject bidirectional controls in source outside escapes, in the lexer and the formatter; verify with lexer tests for comments, strings, characters, and regular expressions.
+- [x] 2.2 Warn on mixed-script identifiers and confusable names in one scope; verify with positive tests and a negative test for single-script identifiers.
 
 ## 3. Supply chain and editor
 
-- [ ] 3.1 Update `serde_json` and `url`, and move signature verification to a corrected `curve25519-dalek` line; verify with `cargo audit` and the package-signature suites.
-- [ ] 3.2 Add `cargo deny check advisories` to CI and `check-local.sh`; verify that it passes and that a known-vulnerable version makes it fail.
-- [ ] 3.3 Pin actions to commits, verify the digest of downloaded archives, and declare minimal permissions; verify that every `uses:` has a commit and that the workflows parse.
-- [ ] 3.4 Prefer the installed compiler in the VS Code extension, confirm workspace compilers per path, and give executable settings machine scope; verify with extension unit tests.
-- [ ] 3.5 Establish which LLVM and Rust releases carry the relevant code-generation fix and are available on all platforms, then move the pins or record the exposure in an ADR; verify with the full local suite or the accepted ADR.
+- [x] 3.1 Update `serde_json` and `url`, and move signature verification to a corrected `curve25519-dalek` line; verify with `cargo audit` and the package-signature suites.
+- [x] 3.2 Add `cargo deny check advisories` to CI and `check-local.sh`; verify that it passes and that a known-vulnerable version makes it fail.
+- [x] 3.3 Pin actions to commits, verify the digest of downloaded archives, and declare minimal permissions; verify that every `uses:` has a commit and that the workflows parse.
+- [x] 3.4 Prefer the installed compiler in the VS Code extension, confirm workspace compilers per path, and give executable settings machine scope; verify with extension unit tests.
+- [x] 3.5 Establish which LLVM and Rust releases carry the relevant code-generation fix and are available on all platforms, then move the pins or record the exposure in an ADR; verify with the full local suite or the accepted ADR.
 
 ## 4. HTTP serving and stack limits
 
-- [ ] 4.1 Serve connections concurrently within `HTTPServerOptions` limits, isolate connection failures, and shorten the header deadline; verify with end-to-end tests for an idle peer, a malformed request to a bounded server, and a limit of one.
-- [ ] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
-- [ ] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
-- [ ] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
+- [x] 4.1 Serve connections concurrently within `HTTPServerOptions` limits, isolate connection failures, and shorten the header deadline; verify with end-to-end tests for an idle peer, a malformed request to a bounded server, and a limit of one.
+- [x] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
+- [x] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
+- [x] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
+- [ ] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
+- [ ] 4.6 Reduce the cost of the stack check by raising the error in one runtime call instead of in every function; verify `fib(38)` and the collector root count of a function without managed values.
 
 ## 5. Collector and generated code
 
@@ -40,13 +42,13 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 6. Compiler scalability
 
-- [ ] 6.1 Restore flow state when leaving a function; verify with a scaling test over 1,000 and 2,000 functions.
-- [ ] 6.2 Replace complete dominator sets with immediate dominators in safepoint insertion; verify that safepoints are identical over the corpus and that 400 and 800 branches scale as specified.
+- [x] 6.1 Restore flow state when leaving a function; verify with a scaling test over 1,000 and 2,000 functions.
+- [x] 6.2 Replace complete dominator sets with immediate dominators in safepoint insertion; verify that safepoints are identical over the corpus and that 400 and 800 branches scale as specified.
 
 ## 7. Text and output
 
-- [ ] 7.1 Give ASCII strings constant-time `length` and indexing; verify equality with grapheme access over mixed text, including `\r\n`, and scaling.
-- [ ] 7.2 Block-buffer output that is not a terminal and flush at every specified point; verify order and delivery on exit, failure, and input.
+- [x] 7.1 Give ASCII strings constant-time `length` and indexing; verify equality with grapheme access over mixed text, including `\r\n`, and scaling.
+- [x] 7.2 Block-buffer output that is not a terminal and flush at every specified point; verify order and delivery on exit, failure, and input.
 
 ## 8. Compiler defects and examples
 
@@ -66,10 +68,23 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [x] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
-- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, comparing the variant and its fields as derived equality does, and report enums without the equality capability in the checker; verify native and interpreted runs.
+- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and arrays, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault.
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 - [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
+- [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
+- [ ] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
+- [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
+- [ ] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
+- [ ] 8.25 Compile a multiple assignment whose targets include an index into a list, map, or field; verify evaluation order natively and interpreted.
+- [ ] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
+- [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
+- [ ] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
+- [ ] 8.29 Convert floating-point values with `String(...)`; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
+- [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
+- [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
+- [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
+- [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 
 ## 9. Testing tools
 

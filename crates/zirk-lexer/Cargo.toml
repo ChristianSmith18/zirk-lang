@@ -7,4 +7,5 @@ license.workspace = true
 
 [dependencies]
 unicode-normalization = "0.1.25"
+unicode-script = "0.5"
 zirk-diagnostics.workspace = true

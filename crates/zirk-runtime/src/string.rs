@@ -14,9 +14,15 @@
 //! starting after the standard three-word GC header.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicU8, Ordering};
 
 use crate::collector::{HEADER_BYTES, string_descriptor};
 use zirk_runtime_core::text as core_text;
+
+/// The states of `ZirkString::one_byte_graphemes`.
+const UNKNOWN: u8 = 0;
+const YES: u8 = 1;
+const NO: u8 = 2;
 
 /// A Zirk string.
 ///
@@ -33,12 +39,16 @@ pub struct ZirkString {
     /// ASCII text has no canonically equivalent alternative spelling, so byte
     /// comparison decides equality outright.
     ///
-    /// It is the only flag stored today. A field recording *whether* the
-    /// contents are canonical would be constant — every string in this phase
-    /// is — and a field nobody can set to its other value documents an
-    /// intention rather than a state. It arrives with the phase that can read
-    /// text the compiler did not normalize.
+    /// A field recording *whether* the contents are canonical would be
+    /// constant — every string in this phase is — and a field nobody can set
+    /// to its other value documents an intention rather than a state. It
+    /// arrives with the phase that can read text the compiler did not
+    /// normalize.
     is_ascii: bool,
+    /// Whether every byte of ASCII text is a grapheme of its own, which holds
+    /// unless it contains `\r\n`. Found on the first indexed access, so that
+    /// creating a String costs nothing more.
+    one_byte_graphemes: AtomicU8,
     /// A replacement backing object for a stable String handle. The outer
     /// handle keeps its observable identity when indexed mutation needs a
     /// different byte length; the collector traces this strong edge through
@@ -84,6 +94,34 @@ impl ZirkString {
     unsafe fn is_ascii(&self) -> bool {
         unsafe { self.active() }.is_ascii
     }
+
+    /// The contents, when byte positions and grapheme positions are the same,
+    /// so that length and indexing need not walk the text.
+    ///
+    /// # Safety
+    ///
+    /// As [`ZirkString::as_str`].
+    unsafe fn flat_bytes(&self) -> Option<&[u8]> {
+        let active = unsafe { self.active() };
+        if !active.is_ascii {
+            return None;
+        }
+        let bytes: &[u8] = if active.bytes.is_null() {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(active.bytes, active.len) }
+        };
+        let flat = match active.one_byte_graphemes.load(Ordering::Relaxed) {
+            UNKNOWN => {
+                let flat = !bytes.windows(2).any(|pair| pair == b"\r\n");
+                let state = if flat { YES } else { NO };
+                active.one_byte_graphemes.store(state, Ordering::Relaxed);
+                flat
+            }
+            state => state == YES,
+        };
+        flat.then_some(bytes)
+    }
 }
 
 #[inline]
@@ -118,6 +156,7 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
             data_ptr(object) as *const u8
         };
         (*payload).backing = std::ptr::null_mut();
+        (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
         // `is_ascii` is left for the caller to set after writing the bytes.
         object
     }
@@ -156,6 +195,7 @@ unsafe fn alloc_literal(bytes: *const u8, len: usize) -> *mut c_void {
         (*payload).len = len;
         (*payload).bytes = if len == 0 { std::ptr::null() } else { bytes };
         (*payload).is_ascii = is_ascii;
+        (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
         (*payload).backing = std::ptr::null_mut();
         object
     }
@@ -441,6 +481,15 @@ pub unsafe extern "C" fn zirk_str_grapheme_offset(handle: *const c_void, index: 
     let Some(string) = (unsafe { borrow(handle) }) else {
         return -1;
     };
+    if let Some(bytes) = unsafe { string.flat_bytes() } {
+        let len = bytes.len() as i64;
+        let resolved = if index < 0 { len + index } else { index };
+        return if (0..len).contains(&resolved) {
+            resolved
+        } else {
+            -1
+        };
+    }
     let text = unsafe { string.as_str() };
     core_text::grapheme_offset(text, index)
         .and_then(|offset| i64::try_from(offset).ok())
@@ -466,6 +515,13 @@ pub unsafe extern "C" fn zirk_str_grapheme_len_at(handle: *const c_void, offset:
     let Some(string) = (unsafe { borrow(handle) }) else {
         return -1;
     };
+    if let Some(bytes) = unsafe { string.flat_bytes() } {
+        return if (0..bytes.len() as i64).contains(&offset) {
+            1
+        } else {
+            -1
+        };
+    }
     let text = unsafe { string.as_str() };
     usize::try_from(offset)
         .ok()
@@ -492,9 +548,12 @@ pub unsafe extern "C" fn zirk_str_grapheme_slice(
     let Some(string) = (unsafe { borrow(handle) }) else {
         return std::ptr::null_mut();
     };
-    let text = unsafe { string.as_str() };
     let start = offset as usize;
     let end = start + len as usize;
+    if let Some(bytes) = unsafe { string.flat_bytes() } {
+        return alloc_owned(std::str::from_utf8(&bytes[start..end]).unwrap_or(""));
+    }
+    let text = unsafe { string.as_str() };
     alloc_owned(&text[start..end])
 }
 
@@ -732,6 +791,10 @@ pub unsafe extern "C" fn zirk_str_split(handle: *const c_void, sep: *const c_voi
 /// `handle` must come from this runtime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_length(handle: *const c_void) -> i32 {
+    if let Some(bytes) = unsafe { borrow(handle) }.and_then(|string| unsafe { string.flat_bytes() })
+    {
+        return bytes.len() as i32;
+    }
     let text = unsafe { borrow(handle) }
         .map(|string| unsafe { string.as_str() })
         .unwrap_or("");
@@ -1052,6 +1115,102 @@ mod tests {
     fn read(handle: *const c_void) -> String {
         let string = unsafe { borrow(handle) }.expect("valid handle");
         unsafe { string.as_str() }.to_string()
+    }
+
+    /// Length, every index and each grapheme's text, as the runtime answers.
+    fn indexed(handle: *const c_void) -> (i32, Vec<Option<String>>) {
+        let length = unsafe { zirk_str_length(handle) };
+        let items = (-i64::from(length) - 1..=i64::from(length))
+            .map(|index| {
+                let offset = unsafe { zirk_str_grapheme_offset(handle, index) };
+                (offset >= 0).then(|| {
+                    let len = unsafe { zirk_str_grapheme_len_at(handle, offset) };
+                    read(unsafe { zirk_str_grapheme_slice(handle, offset, len) })
+                })
+            })
+            .collect();
+        (length, items)
+    }
+
+    /// The same answers, obtained by segmenting the whole text.
+    fn segmented(text: &str) -> (i32, Vec<Option<String>>) {
+        let graphemes = core_text::graphemes(text);
+        let length = graphemes.len() as i64;
+        let items = (-length - 1..=length)
+            .map(|index| {
+                let index = if index < 0 { length + index } else { index };
+                usize::try_from(index)
+                    .ok()
+                    .and_then(|index| graphemes.get(index))
+                    .map(|grapheme| grapheme.to_string())
+            })
+            .collect();
+        (length as i32, items)
+    }
+
+    #[test]
+    fn indexed_access_agrees_with_grapheme_segmentation() {
+        let mut texts: Vec<String> = [
+            "",
+            "plain",
+            "a\r\nb",
+            "\r\n\r\n",
+            "\n\r",
+            "café 👩‍💻 e\u{301}!",
+            "a\r\né",
+        ]
+        .map(String::from)
+        .to_vec();
+        for first in 0..128u8 {
+            for second in 0..128u8 {
+                texts.push(format!("x{}{}y", char::from(first), char::from(second)));
+            }
+        }
+        for text in &texts {
+            assert_eq!(indexed(build(text)), segmented(text), "{text:?}");
+        }
+    }
+
+    #[test]
+    fn indexed_assignment_updates_what_length_and_indexing_see() {
+        let handle = build("abc");
+        assert_eq!(indexed(handle), segmented("abc"));
+        for (index, replacement, expected) in
+            [(1, "é", "aéc"), (0, "\r\n", "\r\néc"), (1, "b", "\r\nbc")]
+        {
+            unsafe {
+                let offset = zirk_str_grapheme_offset(handle, index);
+                let len = zirk_str_grapheme_len_at(handle, offset);
+                zirk_str_set(handle, offset, len, build(replacement));
+            }
+            assert_eq!(indexed(handle), segmented(expected));
+        }
+    }
+
+    #[test]
+    fn indexing_ascii_text_scales_linearly() {
+        // Visits every index; the best of three runs hides scheduling noise.
+        let visit = |len: usize| {
+            let text = "a".repeat(len);
+            (0..3)
+                .map(|_| {
+                    let handle = build(&text);
+                    let start = std::time::Instant::now();
+                    for index in 0..len as i64 {
+                        assert_eq!(unsafe { zirk_str_length(handle) }, len as i32);
+                        assert_eq!(unsafe { zirk_str_grapheme_offset(handle, index) }, index);
+                    }
+                    start.elapsed()
+                })
+                .min()
+                .unwrap()
+        };
+        let (small, large) = (visit(10_000), visit(80_000));
+        // Linear is 8 times as long and quadratic 64 times.
+        assert!(
+            large < small * 32 + std::time::Duration::from_millis(20),
+            "{small:?} for 10,000 letters, {large:?} for 80,000"
+        );
     }
 
     #[test]

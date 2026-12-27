@@ -7,6 +7,7 @@
 //! derived ones.
 
 use crate::codes;
+use crate::confusables::look_alike;
 use crate::constant_value::{CanonicalConst, ConstValue};
 use crate::flow::{FlowPath, FlowState};
 use crate::ide::{
@@ -866,6 +867,8 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.http.server.serve_once"
         | "std.http.server.serve_tls_once"
         | "std.http.server.serve_tls_requests"
+        | "std.http.server.serve_listener"
+        | "std.http.server.serve_tls_listener"
         | "std.http.server.websocket_serve_once"
         | "std.http.server.websocket_serve_tls_once" => &["network.listen"],
         "std.http.server.serve_http3" | "std.http.server.websocket_serve_http3_once" => {
@@ -2067,6 +2070,7 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    pub stack_overflow: u32,
     /// Raised when consent for a protected operation that has no `Result` to
     /// carry the denial, a package's native call, is missing.
     pub permission_denied: u32,
@@ -2500,6 +2504,11 @@ struct Checker<'a> {
     project_global_subscription_calls: HashMap<Span, ProjectGlobalSubscriptionCallInfo>,
     scopes: Scopes,
     flow_state: FlowState,
+    /// Top-level names, kept to compare locals against.
+    top_level_names: Vec<(String, Span)>,
+    /// Set once any declared name leaves ASCII; until then nothing can look
+    /// like anything else, and no comparison is made.
+    has_non_ascii_names: bool,
     /// Safe, body-verified predicates inferred from functions whose sole
     /// return expression is a direct `parameter is Type` test.
     type_predicate_functions: HashMap<String, (usize, Type)>,
@@ -3697,6 +3706,8 @@ impl<'a> Checker<'a> {
             project_global_subscription_calls: HashMap::new(),
             scopes: Scopes::new(),
             flow_state: FlowState::default(),
+            top_level_names: Vec::new(),
+            has_non_ascii_names: false,
             type_predicate_functions: HashMap::new(),
             resolved_semantic_references: Vec::new(),
             semantic_owners: HashMap::new(),
@@ -4621,6 +4632,7 @@ impl<'a> Checker<'a> {
         self.register_native_resource_contract();
         self.register_native_transferable_resource_contract();
         self.register_native_resource_failure_enum();
+        self.check_confusable_declarations(program);
         self.record_imports(program);
         self.declare_type_aliases(program);
 
@@ -4809,6 +4821,7 @@ impl<'a> Checker<'a> {
                     native.service_capacity_error,
                     native.service_lifecycle_error,
                     native.invalid_argument,
+                    native.stack_overflow,
                 ]
                 .into_iter()
                 .filter_map(|id| {
@@ -7212,9 +7225,99 @@ impl<'a> Checker<'a> {
                 Some("rename this declaration, or read the outer value before it is hidden".into()),
             );
         }
+        self.check_confusable_local(&binding);
         self.flow_state
             .declare(FlowPath::local(binding.span), binding.ty);
         self.scopes.declare(binding);
+    }
+
+    fn check_confusable_local(&mut self, binding: &Binding) {
+        self.has_non_ascii_names |= !binding.name.is_ascii();
+        if !self.has_non_ascii_names {
+            return;
+        }
+        let other = self
+            .scopes
+            .visible()
+            .map(|b| (&b.name, b.span))
+            .chain(self.top_level_names.iter().map(|(n, span)| (n, *span)))
+            .find(|(name, _)| look_alike(name, &binding.name))
+            .map(|(name, span)| (name.clone(), span));
+        if let Some(other) = other {
+            self.warn_confusable(&other.0, other.1, &binding.name, binding.span);
+        }
+    }
+
+    /// Top-level declarations share one scope; so do the members of each
+    /// class and the variants of each enum.
+    fn check_confusable_declarations(&mut self, program: &Program) {
+        let top_level: Vec<&Ident> = program
+            .functions
+            .iter()
+            .map(|f| &f.name)
+            .chain(program.externs.iter().map(|e| &e.name))
+            .chain(program.classes.iter().map(|c| &c.name))
+            .chain(program.enums.iter().map(|e| &e.name))
+            .chain(program.contracts.iter().map(|c| &c.name))
+            .chain(program.type_aliases.iter().map(|a| &a.name))
+            .collect();
+        self.top_level_names = top_level
+            .iter()
+            .map(|name| (name.name.clone(), name.span))
+            .collect();
+        self.check_confusable_group(&top_level);
+        for class in Self::class_decls_flat(program) {
+            let members: Vec<&Ident> = class
+                .fields
+                .iter()
+                .map(|f| &f.name)
+                .chain(class.methods.iter().map(|m| &m.name))
+                .collect();
+            self.check_confusable_group(&members);
+        }
+        for declared in &program.enums {
+            let variants: Vec<&Ident> = declared.variants.iter().map(|v| &v.name).collect();
+            self.check_confusable_group(&variants);
+        }
+    }
+
+    fn check_confusable_group(&mut self, names: &[&Ident]) {
+        for (index, name) in names.iter().enumerate() {
+            if name.name.is_ascii() {
+                continue;
+            }
+            self.has_non_ascii_names = true;
+            // Each pair once: against every ASCII name, and against the
+            // non-ASCII names declared before this one.
+            let other = names.iter().enumerate().find(|(at, other)| {
+                (*at < index || other.name.is_ascii()) && look_alike(&other.name, &name.name)
+            });
+            if let Some((_, other)) = other {
+                self.warn_confusable(&other.name, other.span, &name.name, name.span);
+            }
+        }
+    }
+
+    fn warn_confusable(&mut self, first: &str, first_span: Span, second: &str, second_span: Span) {
+        let (first_location, first_snippet) = (
+            self.sources.location(first_span),
+            self.sources.snippet(first_span),
+        );
+        self.sink.emit(
+            Diagnostic::warning(
+                codes::CONFUSABLE_NAMES,
+                format!("`{second}` looks like `{first}`"),
+            )
+            .at(self.sources.location(second_span))
+            .with_snippet(self.sources.snippet(second_span))
+            .with_related(
+                format!("`{first}` is declared here"),
+                first_location,
+                Some(first_snippet),
+            )
+            .with_cause("the two names differ only by characters that look alike")
+            .with_help("rename one of them"),
+        );
     }
 
     /// The declaration a name refers to, following the file's import aliases.
@@ -8365,6 +8468,8 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        // Raised on function entry when the running stack is nearly spent.
+        let stack_overflow = register_native_failure(&mut self.classes, "StackOverflowError");
         let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
@@ -8419,6 +8524,7 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            stack_overflow,
             permission_denied,
         });
     }
@@ -12857,6 +12963,7 @@ impl<'a> Checker<'a> {
         };
 
         self.scopes.push_function();
+        let outer_flow = self.flow_state.checkpoint();
         // Method and constructor defaults are checked in the declaration's
         // scope, just like function defaults, before `this` or parameters are
         // introduced. The lowerer materializes the default at call sites and
@@ -12917,6 +13024,7 @@ impl<'a> Checker<'a> {
         check(self);
 
         self.scopes.pop();
+        self.flow_state.restore(outer_flow);
         self.current_function = previous_function;
         self.current_return = previous_return;
         self.this_type = previous_this;
@@ -18232,6 +18340,8 @@ impl<'a> Checker<'a> {
         // A function body cannot see the locals of another: the barrier is what
         // makes a name from outside a capture rather than a plain read.
         self.scopes.push_function();
+        // Flow facts die with the body that declared them.
+        let outer_flow = self.flow_state.checkpoint();
 
         let params = signature.map(|s| s.params).unwrap_or_default();
         let is_service_callback = self.service_callback_functions.contains(&f.name.name);
@@ -18288,6 +18398,7 @@ impl<'a> Checker<'a> {
         }
 
         self.scopes.pop();
+        self.flow_state.restore(outer_flow);
 
         // Every path of a non-`Void` function must return a value.
         if self.current_return != Type::VOID && !self.current_return.is_unknown() && !always_returns
@@ -18495,10 +18606,8 @@ impl<'a> Checker<'a> {
             for &next in &deps[node] {
                 match state[next] {
                     0 => topo(next, deps, state, order, cycle),
-                    1 => {
-                        if cycle.is_none() {
-                            *cycle = Some(next);
-                        }
+                    1 if cycle.is_none() => {
+                        *cycle = Some(next);
                     }
                     _ => {}
                 }
@@ -19580,15 +19689,14 @@ impl<'a> Checker<'a> {
                                 return true;
                             }
                         }
-                        Base::Contract(id) => {
+                        Base::Contract(id)
                             if self
                                 .contract_method_mutates
                                 .get(&(id, f.name.name.clone()))
                                 .copied()
-                                .unwrap_or(false)
-                            {
-                                return true;
-                            }
+                                .unwrap_or(false) =>
+                        {
+                            return true;
                         }
                         _ => {}
                     }
