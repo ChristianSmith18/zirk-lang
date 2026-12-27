@@ -1183,7 +1183,7 @@ main();"#;
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
         "constructed\ndefault\ncaught\n0\n7\n7\n7\n7\n7\n[ready]\nclient\nparts\n3\n"
     );
 
@@ -1198,7 +1198,7 @@ main();"#;
         String::from_utf8_lossy(&chain_run.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&chain_run.stdout),
+        String::from_utf8_lossy(&chain_run.stdout).replace("\r\n", "\n"),
         "[source-free]\n"
     );
 
