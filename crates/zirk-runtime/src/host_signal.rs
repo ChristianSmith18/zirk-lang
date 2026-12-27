@@ -288,6 +288,7 @@ impl Drop for CliShutdownWatchdog {
 
 #[cfg(unix)]
 fn hard_exit_124() -> ! {
+    crate::terminal::restore_terminal();
     // `_exit` bypasses destructors and atexit handlers: the CLI deadline must
     // remain enforceable even when arbitrary native code is stuck.
     unsafe { libc::_exit(124) }
@@ -299,6 +300,7 @@ fn hard_exit_124() -> ! {
     unsafe extern "system" {
         fn ExitProcess(exit_code: u32) -> !;
     }
+    crate::terminal::restore_terminal();
     // SAFETY: this is the process-level hard-deadline policy for generated CLI.
     unsafe { ExitProcess(124) }
 }

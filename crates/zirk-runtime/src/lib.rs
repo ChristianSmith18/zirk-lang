@@ -78,11 +78,13 @@ mod failure;
 // Bounded event queues for project-global subscriptions.
 mod global_watch;
 mod host_signal;
+mod input;
 mod io;
 mod journal;
 mod list;
 mod map;
 mod memory;
+mod terminal;
 // Bounded native-work pool foundation; it accepts Rust-owned jobs only and is
 // not yet the launcher for managed Zirk `Thread.run` closures.
 #[allow(dead_code)]
@@ -1213,6 +1215,7 @@ pub unsafe extern "C" fn zirk_rt_shutdown() {
     // worker registrations cannot outlive the published heap/runtime.
     managed_blocking::shutdown_managed_pool();
     io::flush();
+    terminal::restore_terminal();
 }
 
 /// Allocates a boxed callable's capture block (roadmap Phase 4d,

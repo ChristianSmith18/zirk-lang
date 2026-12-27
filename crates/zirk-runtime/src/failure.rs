@@ -17,6 +17,8 @@ use crate::io;
 const FATAL_EXIT_CODE: i32 = 70;
 
 pub(crate) fn fatal(reason: &str) -> ! {
+    // Before the diagnostic, so it is printed on an ordinary screen.
+    crate::terminal::restore_terminal();
     if std::env::var_os("ZIRK_RUNTIME_DIAGNOSTIC_JSON").is_some_and(|value| value == "1") {
         let diagnostic =
             zirk_diagnostics::Diagnostic::error(zirk_diagnostics::codes::RUNTIME_FAILURE, reason);

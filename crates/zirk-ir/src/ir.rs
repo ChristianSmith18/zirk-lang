@@ -1940,6 +1940,12 @@ pub enum InstKind {
         binding: String,
         args: Vec<Operand>,
     },
+    /// Compiler-owned suspending `std.io` operation or `std.terminal`
+    /// operation, keyed by its closed binding like [`Self::FilesystemCall`].
+    StreamCall {
+        binding: String,
+        args: Vec<Operand>,
+    },
     /// `TCPStream.connect_native(endpoint)`: checks the signed exact `tcp`
     /// origin grant before opening a socket and returns an opaque runtime
     /// handle through `Result<UInt64, TCPError>`.

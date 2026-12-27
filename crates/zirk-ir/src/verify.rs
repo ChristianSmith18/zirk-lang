@@ -250,6 +250,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::EnvironmentContains { .. }
             | InstKind::EnvironmentListNames { .. }
             | InstKind::FilesystemCall { .. }
+            | InstKind::StreamCall { .. }
             | InstKind::NetworkTcpConnect { .. }
             | InstKind::NetworkDnsResolve { .. }
             | InstKind::NetworkInterfacesSnapshot { .. }
@@ -3860,6 +3861,21 @@ fn verify_instruction(
             if inst.ty == IrType::Void {
                 report(format!(
                     "{position}: FilesystemCall must produce a typed result"
+                ));
+            }
+        }
+
+        InstKind::StreamCall { binding, args } => {
+            if !(binding.starts_with("std.io.") || binding.starts_with("std.terminal."))
+                || args.len() > 8
+            {
+                report(format!(
+                    "{position}: StreamCall must name a registered operation and have at most eight arguments"
+                ));
+            }
+            if inst.ty == IrType::Void {
+                report(format!(
+                    "{position}: StreamCall must produce a typed result"
                 ));
             }
         }
@@ -9754,7 +9770,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::EnvironmentGet { name, .. } | InstKind::EnvironmentContains { name, .. } => {
             vec![*name]
         }
-        InstKind::FilesystemCall { args, .. } => args.clone(),
+        InstKind::FilesystemCall { args, .. } | InstKind::StreamCall { args, .. } => args.clone(),
         InstKind::NetworkTcpConnect { endpoint, .. }
         | InstKind::NetworkDnsResolve { endpoint, .. }
         | InstKind::NetworkTlsConnect { endpoint, .. }

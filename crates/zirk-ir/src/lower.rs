@@ -11927,6 +11927,37 @@ impl<'a> FunctionLowering<'a> {
                         span,
                     );
                 }
+                if let Some(binding) = self.checked.standard_terminal_calls.get(&e.span) {
+                    let semantic = self
+                        .checked
+                        .result_projections
+                        .get(&e.span)
+                        .copied()
+                        .unwrap_or(self.checked.expr_types[&e.span]);
+                    let returns = self.ir_type(semantic);
+                    let argument_types = e
+                        .args
+                        .iter()
+                        .map(|argument| {
+                            self.ir_type(self.checked.expr_types[&argument.value.span()])
+                        })
+                        .collect::<Vec<_>>();
+                    let args = self.lower_held_args(&e.args, &argument_types);
+                    let result = self.emit(
+                        InstKind::StreamCall {
+                            binding: binding.clone(),
+                            args,
+                        },
+                        returns,
+                        span,
+                    );
+                    // A cancelled wait delivers the cancellation here.
+                    return if binding == "std.terminal.read_key_async" {
+                        self.lower_throws_check(result, returns, span)
+                    } else {
+                        result
+                    };
+                }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_held_args(&e.args, &args);
@@ -36560,6 +36591,13 @@ impl<'a> FunctionLowering<'a> {
         ) {
             return false;
         }
+        // A name that is no local value is a class: `Type.read(...)` is a
+        // static call, and a class name has no type of its own.
+        if let ast::Expr::Path(ident) = &*field.object
+            && self.try_lookup_slot(&ident.name).is_none()
+        {
+            return false;
+        }
         matches!(
             self.type_of(&field.object, field.object.span()),
             IrType::Pointer(_)
@@ -39815,7 +39853,39 @@ impl<'a> FunctionLowering<'a> {
             // `read_line` is ordinary Zirk source: its body projects the
             // leaf `read_line_result()` outcome into `String?`. Only that
             // leaf reaches the host runtime.
-            "std.io.stdin.read_line" => return None,
+            "std.io.stdin.read_line"
+            | "std.io.stdin.read_line_async"
+            | "std.io.stdout.print_async"
+            | "std.io.stderr.print_async"
+            | "std.io.stdout.println_async"
+            | "std.io.stderr.println_async" => return None,
+            "std.io.stdin.read_line_result_async"
+            | "std.io.stdin.read_char_async"
+            | "std.io.stdin.read_bytes_async"
+            | "std.io.stdin.read_exact_async"
+            | "std.io.stdout.write_async"
+            | "std.io.stderr.write_async"
+            | "std.io.stdout.write_line_async"
+            | "std.io.stderr.write_line_async"
+            | "std.io.stdout.flush_async"
+            | "std.io.stderr.flush_async" => {
+                let args = e
+                    .args
+                    .iter()
+                    .map(|argument| {
+                        let ty = if binding.ends_with("write_async")
+                            || binding.ends_with("write_line_async")
+                        {
+                            IrType::String
+                        } else {
+                            IrType::Int(IntWidth::U64)
+                        };
+                        self.lower_expr_as(&argument.value, ty)
+                    })
+                    .collect();
+                let binding = binding.to_string();
+                self.emit(InstKind::StreamCall { binding, args }, returns, span)
+            }
             "std.io.stdout.flush" | "std.io.stderr.flush" => {
                 let IrType::Enum(enum_id) = returns else {
                     unreachable!("every intercepted std.io flush returns an enum")
