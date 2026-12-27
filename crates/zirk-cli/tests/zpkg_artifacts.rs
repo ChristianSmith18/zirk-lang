@@ -1530,6 +1530,7 @@ fn imported_zpkg_semantic_diagnostic_points_to_decorator_origin_without_source()
             .as_ref()
             .unwrap()
             .file
+            .replace('\\', "/")
             .contains(".zirk/packages")
     );
     assert!(
