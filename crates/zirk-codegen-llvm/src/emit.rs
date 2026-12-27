@@ -16681,7 +16681,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ir::IrType::Nullable(ir::Nullable::String) => self
                         .build_nullable_string_tagged_outcome(enum_id, kind, error, payload, 0, 1),
                     ir::IrType::Enum(inner_id)
-                        if self.module.enums[inner_id as usize].name == "FileLine" =>
+                        if self.module.enums[inner_id as usize].name.rsplit('$').next()
+                            == Some("FileLine") =>
                     {
                         self.build_file_line_result(enum_id, inner_id, kind, error, payload)
                     }

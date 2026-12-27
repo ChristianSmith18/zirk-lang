@@ -35203,7 +35203,7 @@ impl<'a> FunctionLowering<'a> {
             let variant = &self.checked.enums[enum_id as usize].variants[discriminant];
             let variant_name = variant.name.clone();
             if is_http_method_property(name)
-                && self.checked.enums[enum_id as usize].name == "HTTPMethod"
+                && ast::declared_name(&self.checked.enums[enum_id as usize].name) == "HTTPMethod"
             {
                 return Some(self.emit(
                     InstKind::ConstBool(http_method_property_value(&variant_name, name)),
@@ -35307,7 +35307,7 @@ impl<'a> FunctionLowering<'a> {
             });
             self.current = arm;
             let value = if is_http_method_property(name)
-                && self.checked.enums[enum_id as usize].name == "HTTPMethod"
+                && ast::declared_name(&self.checked.enums[enum_id as usize].name) == "HTTPMethod"
             {
                 self.emit(
                     InstKind::ConstBool(http_method_property_value(&variant.name, name)),
@@ -35321,7 +35321,8 @@ impl<'a> FunctionLowering<'a> {
                         IrType::Int(IntWidth::I32),
                         span,
                     ),
-                    _ if self.checked.enums[enum_id as usize].name == "HTTPStatus"
+                    _ if ast::declared_name(&self.checked.enums[enum_id as usize].name)
+                        == "HTTPStatus"
                         && variant.associated.iter().any(|field| field.name == "code") =>
                     {
                         let field_position = variant

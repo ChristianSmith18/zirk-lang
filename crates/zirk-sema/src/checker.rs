@@ -28322,7 +28322,7 @@ impl<'a> Checker<'a> {
                 return Type::INT32;
             }
             Base::Enum(id)
-                if self.enums[id as usize].name == "HTTPStatus"
+                if zirk_ast::declared_name(&self.enums[id as usize].name) == "HTTPStatus"
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -28340,8 +28340,9 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::EnumInstance(id)
-                if self.enums[self.enum_instances[id as usize].enum_id as usize].name
-                    == "HTTPStatus"
+                if zirk_ast::declared_name(
+                    &self.enums[self.enum_instances[id as usize].enum_id as usize].name,
+                ) == "HTTPStatus"
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -28359,7 +28360,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::Enum(id)
-                if self.enums[id as usize].name == "HTTPMethod"
+                if zirk_ast::declared_name(&self.enums[id as usize].name) == "HTTPMethod"
                     && matches!(member.name.as_str(), "is_safe" | "is_idempotent") =>
             {
                 return Type::BOOLEAN;
@@ -35935,6 +35936,8 @@ impl<'a> Checker<'a> {
                             method.name,
                             self.name(method.returns)
                         );
+                        // The binding registry knows library types by their written names.
+                        let signature = signature.replace("std_environment$", "");
                         let binding = crate::stdlib::compiler_binding_for_environment_member(
                             "environment",
                             &method.name,
@@ -35981,11 +35984,12 @@ impl<'a> Checker<'a> {
                         .identity()
                         .is_some_and(|identity| identity.package == "std.http");
                     if is_bundled_http
-                        && let Some(binding) = if class.name == "HTTPClient" {
-                            crate::stdlib::compiler_binding_for_http_client_member(&method.name)
-                        } else {
-                            crate::stdlib::compiler_binding_for_http_member(&method.name)
-                        }
+                        && let Some(binding) =
+                            if zirk_ast::declared_name(&class.name) == "HTTPClient" {
+                                crate::stdlib::compiler_binding_for_http_client_member(&method.name)
+                            } else {
+                                crate::stdlib::compiler_binding_for_http_member(&method.name)
+                            }
                     {
                         self.mark_standard_library_binding_effect(binding, expr.span);
                         self.standard_http_calls.insert(expr.span, binding.into());

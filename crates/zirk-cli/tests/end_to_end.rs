@@ -18357,3 +18357,64 @@ fn main(): Void {
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "1000000\n1000000\n");
 }
+
+#[test]
+fn program_declarations_may_share_a_name_with_unimported_library_declarations() {
+    let source = r#"import { stdout } from std.io;
+import { HTTPResponse } from std.http;
+import { TimeZone } from std.time;
+class Clock {
+    construct() { }
+}
+class HTTPHeaders {
+    construct() { }
+    hour(): Int32 { return 8; }
+}
+enum HTTPStatus { Ready, Done }
+contract HTTPJsonParsable { label(): String; }
+class Tag implements HTTPJsonParsable {
+    construct() { }
+    label(): String { return "tag"; }
+}
+type HTTPStreamResponse = Int32;
+fn decode_json(value: HTTPStreamResponse): String {
+    return "decoded {value}";
+}
+fn status_text(status: HTTPStatus): String {
+    return match status { HTTPStatus.Ready => "ready"; HTTPStatus.Done => "done"; };
+}
+fn main(): Void {
+    stdout.println(HTTPHeaders().hour().to_string());
+    stdout.println(status_text(HTTPStatus.Done));
+    stdout.println(Tag().label());
+    stdout.println("{decode_json(7)}");
+    inmut bytes: Array<Byte> = [1, 2, 3];
+    match HTTPResponse.try_from_bytes(200, bytes) {
+        Ok(response) => match response.bytes() {
+            Ok(body) => stdout.println(body.length.to_string());
+            Error(_) => stdout.println("no body");
+        };
+        Error(_) => stdout.println("no response");
+    };
+}
+main();
+"#;
+    let output = zirk_with_env(source, "isolated_library_names", &[]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "8\ndone\ntag\ndecoded 7\n3\n");
+}
+
+#[test]
+fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() {
+    let source = "import { HTTPHeaders } from std.http;\n\
+        class HTTPHeaders { construct() { } }\n";
+    let output = zirk_with_env(source, "imported_library_name_conflict", &[]);
+
+    assert_ne!(output.status, 0);
+    assert!(
+        output.stderr.contains("E0421"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
