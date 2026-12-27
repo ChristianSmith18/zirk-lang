@@ -20,11 +20,11 @@ Builds, tests, and compiled programs run through the shared turn script. Every i
 
 ## 3. Differential testing (wave A)
 
-- [ ] 3.1 Generate typed, bounded programs from a seed; verify equal text for equal seeds and that a fixed set of seeds is accepted by the checker.
-- [ ] 3.2 Run a program in the interpreter, default build, and release build under time, memory, and output limits; verify with programs that loop, allocate without end, print without end, and crash.
-- [ ] 3.3 Compare outcomes and summarize a campaign; verify each kind of finding with a prepared case.
-- [ ] 3.4 Reduce findings; verify that a prepared large failure becomes smaller and keeps its kind.
-- [ ] 3.5 Plant faults in the intermediate form; verify that detected and undetected faults are listed and that arithmetic, comparison, and branch faults are detected.
+- [x] 3.1 Generate typed, bounded programs from a seed; verify equal text for equal seeds and that a fixed set of seeds is accepted by the checker.
+- [x] 3.2 Run a program in the interpreter, default build, and release build under time, memory, and output limits; verify with programs that loop, allocate without end, print without end, and crash.
+- [x] 3.3 Compare outcomes and summarize a campaign; verify each kind of finding with a prepared case.
+- [x] 3.4 Reduce findings; verify that a prepared large failure becomes smaller and keeps its kind.
+- [x] 3.5 Plant faults in the intermediate form; verify that detected and undetected faults are listed and that arithmetic, comparison, and branch faults are detected.
 - [ ] 3.6 Run a first bounded campaign and hand reduced findings to the compiler work; verify that each report reproduces from its seed.
 
 ## 4. Applicable diagnostics (wave B, after the diagnostics and checker work is integrated)
