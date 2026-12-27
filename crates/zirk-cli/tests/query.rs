@@ -392,6 +392,96 @@ fn api_names_the_target_it_cannot_find() {
     }
 }
 
+/// ESC, the 8-bit CSI, and a right-to-left override.
+const HOSTILE: [char; 3] = ['\u{1b}', '\u{9b}', '\u{202e}'];
+const HOSTILE_SHOWN: &str = r"\u{1b}\u{9b}\u{202e}";
+
+/// The output carries none of the hostile characters as bytes.
+fn harmless(bytes: &[u8]) -> String {
+    let shown = text(bytes);
+    assert!(!shown.contains(HOSTILE), "{shown:?}");
+    shown
+}
+
+#[test]
+fn source_text_cannot_drive_the_terminal() {
+    let dir = workspace("query-hostile");
+    let raw: String = HOSTILE.iter().collect();
+    let file = format!("h{raw}.zrk");
+    let source = format!(
+        "/// Doc {raw} end.\nshare fn greet(name: String = \"{raw}\"): Void {{}}\n\
+         fn main(): Void {{\n    greet();\n}}\n"
+    );
+    std::fs::write(dir.join(&file), source).unwrap();
+    let position = format!("{file}:4:5");
+
+    for args in [["info", position.as_str()], ["api", file.as_str()]] {
+        let output = run(&dir, &args);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let shown = harmless(&output.stdout);
+        assert!(
+            shown.contains(&format!("/// Doc {HOSTILE_SHOWN} end.\n")),
+            "{shown}"
+        );
+        // The file name, in the location.
+        assert!(
+            shown.contains(&format!("h{HOSTILE_SHOWN}.zrk:2:10")),
+            "{shown}"
+        );
+
+        let output = run(&dir, &[args[0], args[1], "--json"]);
+        harmless(&output.stdout);
+        let value: Value = serde_json::from_slice(&output.stdout).unwrap();
+        let declaration = if args[0] == "info" {
+            &value["symbol"]
+        } else {
+            assert_eq!(value["target"], file);
+            &value["declarations"][0]
+        };
+        assert_eq!(declaration["documentation"], format!("Doc {raw} end."));
+        let location = if args[0] == "info" {
+            &declaration["definition"]
+        } else {
+            assert_eq!(
+                declaration["signature"],
+                format!("share fn greet(name: String = \"{raw}\"): Void")
+            );
+            &declaration["location"]
+        };
+        assert!(location["file"].as_str().unwrap().ends_with(&file));
+    }
+}
+
+#[test]
+fn a_failed_query_cannot_drive_the_terminal() {
+    let dir = workspace("query-hostile-failure");
+    let raw: String = HOSTILE.iter().collect();
+    let file = format!("h{raw}.zrk");
+    std::fs::write(dir.join(&file), format!("fn broken(: Void {{ // {raw}\n")).unwrap();
+
+    let output = run(&dir, &["api", &file]);
+    assert_eq!(output.status.code(), Some(1));
+    let shown = harmless(&output.stderr);
+    assert!(
+        shown.contains(&format!("h{HOSTILE_SHOWN}.zrk:1:11")),
+        "{shown}"
+    );
+    assert!(shown.contains(HOSTILE_SHOWN), "{shown}");
+
+    let output = run(&dir, &["api", &file, "--json"]);
+    harmless(&output.stderr);
+    let value: Value = serde_json::from_slice(&output.stderr).unwrap();
+    assert!(
+        value[0]["location"]["file"]
+            .as_str()
+            .unwrap()
+            .ends_with(&file)
+    );
+
+    let output = run(&dir, &["info", &format!("absent{raw}.zrk:1:1")]);
+    assert!(harmless(&output.stderr).contains(HOSTILE_SHOWN));
+}
+
 /// The files and command outputs marked in the CLI reference are real.
 #[test]
 fn the_documented_examples_match_real_output() {

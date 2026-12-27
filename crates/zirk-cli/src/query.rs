@@ -4,10 +4,14 @@
 //! language server queries; `api` lists declarations from the parsed source, so
 //! a signature reads as it was written.
 //!
+//! Sources may come from a dependency, so the readable forms print their text
+//! through [`shown`] and the JSON forms through [`escape_json_controls`].
+//!
 //! Answers use the positions diagnostics use: one-based lines and one-based
 //! columns counted in Unicode characters. [`query_position`] is the only place
 //! that converts them into the UTF-16 positions `zirk-ide` speaks.
 
+use std::borrow::Cow;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 
@@ -17,6 +21,7 @@ use zirk_diagnostics::{
     Code, Diagnostic, DiagnosticSink, FileId, Severity, SourceFile, SourceMap, Span,
 };
 use zirk_ide::{IdeSnapshot, Position};
+use zirk_runtime_core::display::escape_display;
 use zirk_sema::{SemanticIndex, SemanticSymbol, SemanticSymbolKind, TypeMapKind};
 
 use crate::{codes, frontend, modules};
@@ -975,10 +980,86 @@ fn run(
             0
         }
         Err(failure) => {
-            eprint!("{}", frontend::render(&failure.sink, json, color));
+            eprint!("{}", render_failure(&failure.sink, json, color));
             1
         }
     }
+}
+
+/// Renders what stopped a query without letting source text drive the terminal.
+/// The shared renderer quotes its input as it is, so the input is escaped here.
+fn render_failure(sink: &DiagnosticSink, json: bool, color: zirk_diagnostics::Color) -> String {
+    if json {
+        return escape_json_controls(frontend::render(sink, true, color));
+    }
+    let mut sink = sink.clone();
+    sink.update_diagnostics(|diagnostic| {
+        diagnostic.message = shown(&diagnostic.message).into_owned();
+        for text in [&mut diagnostic.cause, &mut diagnostic.help]
+            .into_iter()
+            .flatten()
+        {
+            *text = shown_lines(text);
+        }
+        if let Some(location) = &mut diagnostic.location {
+            location.file = shown(&location.file).into_owned();
+        }
+        // An escape before the column would move the marker off its character.
+        let column = diagnostic.location.as_ref().map_or(0, |at| at.column);
+        if let Some(snippet) = &mut diagnostic.snippet {
+            let before: String = snippet
+                .line_text
+                .chars()
+                .take(column.saturating_sub(1) as usize)
+                .collect();
+            if matches!(shown(&before), Cow::Owned(_)) {
+                diagnostic.snippet = None;
+            } else {
+                snippet.line_text = shown(&snippet.line_text).into_owned();
+                if let Some(label) = &mut snippet.label {
+                    *label = shown(label).into_owned();
+                }
+            }
+        }
+        for related in &mut diagnostic.related {
+            related.message = shown(&related.message).into_owned();
+            related.location.file = shown(&related.location.file).into_owned();
+        }
+    });
+    frontend::render(&sink, false, color)
+}
+
+/// One value on one line of a readable answer.
+fn shown(text: &str) -> Cow<'_, str> {
+    escape_display(text)
+}
+
+/// Text whose line breaks are part of the layout.
+fn shown_lines(text: &str) -> String {
+    let lines: Vec<_> = text.split('\n').map(escape_display).collect();
+    lines.join("\n")
+}
+
+/// JSON already escapes the controls below U+0020. A terminal also obeys the
+/// ones above and reorders text around bidirectional controls; written as
+/// `\u` escapes, which only occur inside strings here, the value is the same.
+fn escape_json_controls(json: String) -> String {
+    let unsafe_in_terminal = |c| {
+        matches!(c, '\u{7f}'..='\u{9f}' | '\u{61c}' | '\u{200e}' | '\u{200f}'
+            | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+    };
+    if !json.contains(unsafe_in_terminal) {
+        return json;
+    }
+    let mut output = String::with_capacity(json.len());
+    for character in json.chars() {
+        if unsafe_in_terminal(character) {
+            output.push_str(&format!("\\u{:04x}", u32::from(character)));
+        } else {
+            output.push(character);
+        }
+    }
+    output
 }
 
 /// Splits from the right, so that a path may contain colons.
@@ -991,16 +1072,23 @@ fn parse_position(operand: &str) -> Option<(&str, u32, u32)> {
 }
 
 fn to_json(answer: &impl Serialize) -> String {
-    serde_json::to_string_pretty(answer).expect("an answer of strings and numbers serializes")
+    escape_json_controls(
+        serde_json::to_string_pretty(answer).expect("an answer of strings and numbers serializes"),
+    )
 }
 
 fn readable_position(position: &SourcePosition) -> String {
-    format!("{}:{}:{}", position.file, position.line, position.column)
+    format!(
+        "{}:{}:{}",
+        shown(&position.file),
+        position.line,
+        position.column
+    )
 }
 
 fn push_documentation(output: &mut String, documentation: Option<&str>, indent: &str) {
     for line in documentation.into_iter().flat_map(str::lines) {
-        output.push_str(&format!("{indent}/// {line}\n"));
+        output.push_str(&format!("{indent}/// {}\n", shown(line)));
     }
 }
 
@@ -1017,7 +1105,9 @@ fn push_diagnostics(output: &mut String, diagnostics: &[DiagnosticSummary]) {
             .unwrap_or_default();
         output.push_str(&format!(
             "  {at}{} {}: {}\n",
-            diagnostic.severity, diagnostic.code, diagnostic.message
+            diagnostic.severity,
+            diagnostic.code,
+            shown(&diagnostic.message)
         ));
     }
 }
@@ -1035,12 +1125,16 @@ fn readable_info(answer: &InfoAnswer) -> String {
             } else {
                 ""
             };
-            output.push_str(&format!("{} {}{origin}\n", symbol.kind, symbol.name));
+            output.push_str(&format!(
+                "{} {}{origin}\n",
+                symbol.kind,
+                shown(&symbol.name)
+            ));
             if let Some(signature) = &symbol.signature {
-                output.push_str(&format!("  {signature}\n"));
+                output.push_str(&format!("  {}\n", shown(signature)));
             }
             if let Some(ty) = &symbol.type_at_position {
-                output.push_str(&format!("type here: {ty}\n"));
+                output.push_str(&format!("type here: {}\n", shown(ty)));
             }
             output.push_str(&format!(
                 "defined at {}\n",
@@ -1067,11 +1161,11 @@ fn readable_api(answer: &ApiAnswer) -> String {
     fn push(output: &mut String, declaration: &Declaration, depth: usize) {
         let indent = "  ".repeat(depth);
         push_documentation(output, declaration.documentation.as_deref(), &indent);
-        output.push_str(&format!("{indent}{}", declaration.signature));
+        output.push_str(&format!("{indent}{}", shown(&declaration.signature)));
         if depth == 0
             && let Some(module) = &declaration.module
         {
-            output.push_str(&format!("  [{module}]"));
+            output.push_str(&format!("  [{}]", shown(module)));
         }
         output.push_str(&format!(
             "\n{indent}  at {}\n",
@@ -1084,7 +1178,10 @@ fn readable_api(answer: &ApiAnswer) -> String {
 
     let mut output = String::new();
     if answer.declarations.is_empty() {
-        output.push_str(&format!("`{}` has no public declarations\n", answer.target));
+        output.push_str(&format!(
+            "`{}` has no public declarations\n",
+            shown(&answer.target)
+        ));
     }
     for declaration in &answer.declarations {
         push(&mut output, declaration, 0);
