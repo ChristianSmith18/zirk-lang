@@ -2693,6 +2693,15 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `specialize_class` built its `ClassType`, so what changes here is
         // only which class id `this`/a field/a method resolves against.
         if !checked.classes[id as usize].type_params.is_empty() {
+            lower_template_static_methods(
+                &mut module,
+                checked,
+                &declarations,
+                class,
+                id,
+                instance_base,
+                enum_instance_base,
+            );
             continue;
         }
 
@@ -3174,6 +3183,44 @@ fn synthesize_native_failure_bodies<'a>(
 /// Lowers every constructor and method of one class declaration under `id` —
 /// shared between an ordinary class and a generic one's specialized copy,
 /// which relowers the same AST under its own id (see callers).
+/// A generic class has one copy of each `static` method whose signature does
+/// not depend on the class's type parameters: there is no instance to take
+/// them from.
+fn lower_template_static_methods<'a>(
+    module: &mut Module,
+    checked: &'a CheckedProgram,
+    declarations: &HashMap<&'a str, &'a ast::FnDecl>,
+    class: &ast::ClassDecl,
+    id: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+) {
+    let depends_on_param = |ty| type_contains_param(checked, ty, &mut HashSet::new());
+    for method in &class.methods {
+        let independent = checked.classes[id as usize]
+            .method(&method.name.name)
+            .is_some_and(|info| {
+                info.is_static
+                    && info.type_params.is_empty()
+                    && !depends_on_param(info.returns)
+                    && !info.params.iter().any(|p| depends_on_param(p.ty))
+            });
+        let Some(body) = method.body.as_ref().filter(|_| independent) else {
+            continue;
+        };
+        let lowering = FunctionLowering::new(
+            module,
+            checked,
+            declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let (lowered, lifted) = lowering.run_method(class, method, body, id, None);
+        module.functions.push(lowered);
+        module.functions.extend(lifted);
+    }
+}
+
 fn lower_class_body<'a>(
     module: &mut Module,
     checked: &'a CheckedProgram,
@@ -38019,7 +38066,7 @@ impl<'a> FunctionLowering<'a> {
             // A closure call goes through the value and has its own arm in
             // `lower_expr`; only a direct call is special-cased here.
             ast::Expr::Call(e)
-                if !self.is_callable_call(e) && {
+                if matches!(&*e.callee, ast::Expr::Path(_)) && !self.is_callable_call(e) && {
                     let name = self.callee_name(e);
                     self.signature_return(&name)
                 } == IrType::Void =>

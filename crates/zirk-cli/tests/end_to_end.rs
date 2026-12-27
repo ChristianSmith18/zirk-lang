@@ -18418,3 +18418,35 @@ fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() 
         output.stderr
     );
 }
+
+#[test]
+fn a_void_static_method_of_an_imported_class_is_a_statement() {
+    let dir = workspace("imported_static_void");
+    std::fs::write(
+        dir.join("log.zrk"),
+        "import { stdout } from std.io;\n\
+         share class Log { static line(text: String): Void { stdout.println(text); } }\n\
+         share class Box<T> { static open(): Void { stdout.println(\"open\"); } }\n",
+    )
+    .expect("write the imported module");
+    let file = dir.join("main.zrk");
+    write_entry(
+        &file,
+        "import { Log, Box } from \"./log\";\n\
+         fn main(): Void { Log.line(\"imported\"); Box.open(); }\n",
+    )
+    .expect("write the entry module");
+
+    let output = TestCommand::new(compiler())
+        .args(["run", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "imported\nopen\n");
+}
