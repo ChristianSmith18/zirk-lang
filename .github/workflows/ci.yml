@@ -256,11 +256,11 @@ jobs:
         with:
           key: ${{ matrix.name }}
 
-      - name: Check dependency licenses
+      - name: Check dependency licenses and advisories
         if: matrix.name == 'linux-x86_64' && inputs.test_filter == '' && inputs.runtime_test_filter == ''
         run: |
           cargo install --locked --version 0.20.2 cargo-deny
-          cargo-deny check licenses
+          cargo-deny check advisories licenses
 
       # --- Build y verificacion --------------------------------------------
       - name: Formato

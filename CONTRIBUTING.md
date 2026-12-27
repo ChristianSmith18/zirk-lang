@@ -69,7 +69,9 @@ Commit messages themselves stay in Spanish (see [Language](#language) below). Co
 ./scripts/check-local.sh
 ```
 
-Runs the same thing CI runs — formatting, clippy, and tests — detecting `LLVM_SYS_201_PREFIX` and validating the LLVM version before starting.
+Runs the same thing CI runs — dependency advisories and licenses, formatting, clippy, and tests — detecting `LLVM_SYS_201_PREFIX` and validating the LLVM version before starting.
+
+The dependency check needs [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) (`cargo install --locked --version 0.20.2 cargo-deny`). It fails on any RustSec advisory that affects a locked crate. An exception goes in the `[advisories]` section of `deny.toml` with the reason it does not apply and the date to review it.
 
 ### Cleaning up builds
 
