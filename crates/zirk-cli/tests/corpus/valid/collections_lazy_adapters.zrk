@@ -10,7 +10,7 @@ fn join(values: Iterator<Int32>): String {
     return text;
 }
 
-fn groups(values: Iterator<List<Int32>>): String {
+fn groups(values: Iterator<List<Int32 >>): String {
     mut text: String = "";
     for group in values.to_list() {
         text = text + "[";
@@ -33,7 +33,9 @@ fn main(): Void {
     inmut pipeline: Iterator<Int32> = list.iterator().map((n: Int32): Int32 => {
         ran.add(n);
         return n * 10;
-    }).take(2);
+    }).take(
+        2,
+    );
     stdout.println("ran " + ran.length.to_string());
     inmut first: Iteration<Int32> = pipeline.next();
     stdout.println("ran " + ran.length.to_string());
@@ -54,14 +56,16 @@ fn main(): Void {
         stdout.println(pair[0].to_string() + "," + pair[1].to_string());
     }
     stdout.println(join(short.iterator().chain(numbers().iterator())));
-    mut nested: List<List<Int32>> = [];
+    mut nested: List<List<Int32 >> = [];
     nested.add(numbers());
     nested.add(short);
     stdout.println(join(nested.iterator().flatten()));
-    stdout.println(join(short.iterator().flat_map((n: Int32): List<Int32> => {
+    stdout.println(
+        join(short.iterator().flat_map((n: Int32): List<Int32> => {
         mut twice: List<Int32> = [n, n];
         return twice;
-    })));
+    })),
+    );
     stdout.println(join(numbers().iterator().skip(3)));
     stdout.println(join(numbers().iterator().take_while((n: Int32): Boolean => n < 3)));
     stdout.println(join(numbers().iterator().skip_while((n: Int32): Boolean => n < 3)));
@@ -80,9 +84,11 @@ fn main(): Void {
     }
 
     mut observed: List<Int32> = [];
-    inmut inspected: Iterator<Int32> = numbers().iterator().inspect((n: Int32): Void => {
+    inmut inspected: Iterator<Int32> = numbers().iterator().inspect(
+        (n: Int32): Void => {
         observed.add(n);
-    });
+    },
+    );
     stdout.println("observed " + observed.length.to_string());
     stdout.println(join(inspected));
     stdout.println("observed " + observed.length.to_string());

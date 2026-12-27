@@ -7,7 +7,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 1.3 Add stable `sort_with`; verify stability, a throwing comparator, and an inconsistent comparator.
 - [x] 1.4 Add `to_list`, `to_array`, `to_set`, and `to_map` across families; verify order, duplicates, independence, and the diagnostic for keys that are not admitted.
 - [ ] 1.5 Deliver the lazy adapters; verify laziness, single pass, permanent `Done`, invalidation, chunk remainders, and collector stress.
-- [ ] 1.6 Deliver the iterator terminals; verify empty sources, `EmptyIterationError`, unequal `zip_exact`, and constant adapter storage over a long source.
+- [x] 1.6 Deliver the iterator terminals; verify empty sources, `EmptyIterationError`, unequal `zip_exact`, and constant adapter storage over a long source.
 - [ ] 1.7 Deliver the remaining `Array` and `List` members: `fill`, `copy_from`, `remove_at`, `splice`, `clear`, slice replacement, and `sort_unstable`; verify bounds, unequal lengths, overlapping sources, and unchanged contents after a failure.
 - [ ] 1.8 Deliver the remaining `Map` and `Set` members: construction from values, checked `m[key]`, `get_or_insert_with`, `filter`, `map_values`, `map`, conversions, and `clone`; verify order, duplicates, a throwing factory, and independence.
 - [ ] 1.9 Deliver the `Range` members and content equality for every family; verify empty, descending, stepped, and extreme ranges, and equality of nested collections.

@@ -36,9 +36,9 @@ fn main(): Void {
     stdout.println(array.length.to_string());
     stdout.println(join(array.to_list()));
     stdout.println(join_set(array.to_set()));
-    stdout.println(join((2..6).to_list()));
-    stdout.println((2..6).to_array().length.to_string());
-    stdout.println(join_set((0..3).to_set()));
+    stdout.println(join((2 .. 6).to_list()));
+    stdout.println((2 .. 6).to_array().length.to_string());
+    stdout.println(join_set((0 .. 3).to_set()));
 
     mut set: Set<Int32> = [8, 7].to_set();
     stdout.println(join(set.to_list()));
@@ -60,7 +60,7 @@ fn main(): Void {
     stack.push(7);
     stdout.println(join(stack.to_list()));
 
-    mut pairs: List<Tuple<String, Int32>> = [("a", 1), ("b", 2), ("a", 3)];
+    mut pairs: List<Tuple<String, Int32 >> = [("a", 1),("b", 2),("a", 3)];
     mut map: Map<String, Int32> = pairs.to_map();
     pairs.add(("c", 4));
     stdout.println(join_map(map));

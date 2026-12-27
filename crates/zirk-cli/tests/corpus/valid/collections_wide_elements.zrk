@@ -80,7 +80,7 @@ fn main(): Void {
     seed.add(2);
     seed.add("z");
     seed.add("w");
-    inmut mixed: Array<String | Int32> = Array<String | Int32>(...seed);
+    inmut mixed: Array<String | Int32> = Array<String | Int32>(... seed);
     eithers("union array", mixed);
     eithers("union array slice", mixed[1:3]);
     eithers("union array clone", mixed.clone());

@@ -25,14 +25,20 @@ fn main(): Void {
     // The result keeps the family of the receiver; a range gives a list.
     inmut flat: Array<Int32> = array.flat_map((n: Int32): Array<Int32> => [n, n * 10]);
     show_array("flat array", flat);
-    show("flat list", list.flat_map((n: Int32): List<Int32> => {
+    show(
+        "flat list",
+        list.flat_map((n: Int32): List<Int32> => {
         mut twice: List<Int32> = [n, n];
         return twice;
-    }));
-    show("flat range", (0..3).flat_map((n: Int32): List<Int32> => {
+    }),
+    );
+    show(
+        "flat range",
+        (0 .. 3).flat_map((n: Int32): List<Int32> => {
         mut once: List<Int32> = [n + 1];
         return once;
-    }));
+    }),
+    );
 
     show("take beyond", list.take(10));
     show("skip beyond", list.skip(10));
@@ -41,8 +47,8 @@ fn main(): Void {
     show("take none", list.take(0));
     show_array("array take", array.take(1));
     show_array("array skip", array.skip(1));
-    show("range take", (0..10).take(3));
-    show("range skip", (0..10:3).skip(1));
+    show("range take",(0 .. 10).take(3));
+    show("range skip",(0 .. 10:3).skip(1));
     try {
         show("unreachable", list.take(-1));
     } catch InvalidArgumentError(error) {
@@ -54,7 +60,7 @@ fn main(): Void {
         stdout.println("negative skip");
     }
     try {
-        show("unreachable", (0..3).skip(-1));
+        show("unreachable",(0 .. 3).skip(-1));
     } catch InvalidArgumentError(error) {
         stdout.println("negative range skip");
     }
@@ -62,39 +68,45 @@ fn main(): Void {
     // Each stops at the first deciding element.
     mut calls: List<Int32> = [];
     mut five: List<Int32> = [1, 2, 3, 4, 5];
-    stdout.println(five.any((n: Int32): Boolean => {
+    stdout.println(
+        five.any((n: Int32): Boolean => {
         calls.add(n);
         return n == 2;
-    }).to_string());
+    }).to_string(),
+    );
     show("any saw", calls);
     mut seen: List<Int32> = [];
-    stdout.println(five.all((n: Int32): Boolean => {
+    stdout.println(
+        five.all((n: Int32): Boolean => {
         seen.add(n);
         return n < 3;
-    }).to_string());
+    }).to_string(),
+    );
     show("all saw", seen);
     mut found_at: List<Int32> = [];
-    stdout.println((five.find((n: Int32): Boolean => {
+    stdout.println(
+        (five.find((n: Int32): Boolean => {
         found_at.add(n);
         return n > 3;
-    }) ?? -1).to_string());
+    }) ?? -1).to_string(),
+    );
     show("find saw", found_at);
     stdout.println((five.position((n: Int32): Boolean => n == 3) ?? 99).to_string());
-    stdout.println(((0..3).find((n: Int32): Boolean => n > 30) == null).to_string());
+    stdout.println(((0 .. 3).find((n: Int32): Boolean => n > 30) == null).to_string());
     stdout.println(array.any((n: Int32): Boolean => n > 5).to_string());
 
     for pair in list.zip(five) {
         stdout.println(pair[0].to_string() + "," + pair[1].to_string());
     }
-    for pair in (0..5).zip(array) {
+    for pair in (0 .. 5).zip(array) {
         stdout.println(pair[0].to_string() + ";" + pair[1].to_string());
     }
     for pair in array.zip(five) {
         stdout.println(pair[0].to_string() + "|" + pair[1].to_string());
     }
-    stdout.println((0..3).any((n: Int32): Boolean => n == 2).to_string());
-    stdout.println((0..3).all((n: Int32): Boolean => n < 2).to_string());
-    stdout.println(((0..10:3).position((n: Int32): Boolean => n == 6) ?? 99).to_string());
+    stdout.println((0 .. 3).any((n: Int32): Boolean => n == 2).to_string());
+    stdout.println((0 .. 3).all((n: Int32): Boolean => n < 2).to_string());
+    stdout.println(((0 .. 10:3).position((n: Int32): Boolean => n == 6) ?? 99).to_string());
     show("receiver", list);
     show_array("array receiver", array);
 }

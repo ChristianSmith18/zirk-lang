@@ -48,13 +48,14 @@ insertion order.
 > limit is a defined representation boundary; oversized alternatives must be
 > rejected before backend emission.
 
-> **Sequence availability:** delivered eager methods on `Array<T>` and
-> `List<T>` are `map`, `filter`, `for_each`, `reduce`, `sum`, `count`,
-> `collect`, `contains`, `reverse`, `sort`, `sort_by`, and nullable
-> `first`/`last` (`List<T>` also has `pop`). `Range<T>` supports the sequence
-> pipeline. Iterator adapter chains and collection-family conversions such as
-> `to_array`/`to_set` remain specified, not delivered. The broader examples in
-> this chapter describe the target API.
+> **Sequence availability:** `Array<T>`, `List<T>` and `Range<T>` have eager
+> `map`, `filter`, `for_each`, `reduce`, `sum`, `count`, `collect`, `contains`,
+> `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, `zip`, and
+> nullable `first`/`last`; arrays and lists also have `reverse`, `sort`,
+> `sort_by` and `sort_with` (`List<T>` also has `pop`). `Array`, `List`, `Set`,
+> `Range`, `Deque`, `Queue` and `Stack` convert with `to_list`, `to_array` and
+> `to_set`, and with `to_map` when the elements are two-element tuples.
+> Iterators have the lazy adapters and terminals described below.
 
 ## Reference, mutation and copying
 
@@ -164,11 +165,10 @@ iterators after structural mutation. Growth failure raises catchable
 
 ## Eager and lazy transformation
 
-The target API specifies eager, chainable `map`, `filter`, `flat_map`, `reduce`,
-`take`, `skip`, and `reverse` directly on `List<T>` and `Array<T>`. Current
-delivery is the subset listed in the availability note above; `flat_map`,
-`take`, `skip`, and cross-family conversions are not yet available. The broader
-example below documents the target API:
+`List<T>` and `Array<T>` have eager, chainable `map`, `filter`, `flat_map`,
+`reduce`, `take`, `skip`, and `reverse`. The result keeps the family of the
+receiver, and a `Range` gives a `List`. `take` and `skip` clamp to the length
+and raise `InvalidArgumentError` for a negative count. For example:
 
 ```zirk
 inmut names: List<String> = users
@@ -185,9 +185,9 @@ This is the default idiom for in-memory collections: it is readable, the
 intermediate collections are explicit, and the type of the final expression is
 clear from the last method.
 
-The target API also specifies lazy iterator transformations. Adapter chains
-are not part of the current delivery; the example below is a target-contract
-example, not an executable current-toolchain example:
+Every `Iterator<T>`, including a class that only implements `next()`, also has
+lazy transformations. A method that the class declares wins over the adapter of
+the same name. A collection gives such an iterator through `iterator()`:
 
 ```zirk
 inmut names: List<String> = users
