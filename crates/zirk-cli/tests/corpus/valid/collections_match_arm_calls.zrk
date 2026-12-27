@@ -1,0 +1,54 @@
+// A `match` arm may end in a collection method call, whose value is discarded.
+import { stdout } from std.io;
+import { List, Map, Set } from std.collections;
+
+class Counter {
+    private mut n: Int32;
+    public construct() { this.n = 0; }
+    public next(): Iteration<Int32> {
+        if this.n >= 4 { return Iteration.Done; }
+        this.n = this.n + 1;
+        return Iteration.Item(this.n);
+    }
+}
+
+fn main(): Void {
+    mut set: Set<Int32> = Set();
+    mut counter: Counter = Counter();
+    mut going: Boolean = true;
+    while going {
+        match counter.next() {
+            Iteration.Item(v) => { set.add(v); },
+            Iteration.Done => { going = false; },
+        }
+    }
+    stdout.println(set.length.to_string());
+
+    mut map: Map<Int32, Int32> = Map();
+    mut again: Counter = Counter();
+    going = true;
+    while going {
+        match again.next() {
+            Iteration.Item(v) => { map.set(v, v); map.contains_key(v); },
+            Iteration.Done => { going = false; },
+        }
+    }
+    stdout.println(map.length.to_string());
+
+    // A receiver declared inside the arm, and a binding of the pattern.
+    mut third: Counter = Counter();
+    going = true;
+    while going {
+        match third.next() {
+            Iteration.Item(v) => {
+                mut local: Set<Int32> = Set();
+                local.add(v);
+                stdout.println(local.length.to_string());
+                mut items: List<Int32> = [v];
+                items.add(v);
+            },
+            Iteration.Done => { going = false; },
+        }
+    }
+}
+main();

@@ -415,6 +415,19 @@ pub unsafe extern "C" fn zirk_str_eq(left: *const c_void, right: *const c_void) 
     }
 }
 
+/// The natural order of `String` and `Char`: by code point, which for the
+/// canonical text every handle holds agrees with `zirk_str_eq`. Negative,
+/// zero or positive.
+///
+/// # Safety
+///
+/// Both handles must come from this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_compare(left: *const c_void, right: *const c_void) -> i32 {
+    let text = |handle| unsafe { borrow(handle) }.map_or("", |value| unsafe { value.as_str() });
+    text(left).cmp(text(right)) as i32
+}
+
 /// Whether a string's contents are pure ASCII.
 ///
 /// Exposed so the phases that add grapheme indexing and canonical comparison

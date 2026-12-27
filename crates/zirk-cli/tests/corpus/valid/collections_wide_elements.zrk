@@ -1,0 +1,91 @@
+// Lists and arrays of elements wider than one word: nullable and union.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn optional(value: Int32?): String {
+    inmut number: Int32 = value ?? -1;
+    return number.to_string();
+}
+
+fn either(value: String | Int32): String {
+    if value is String {
+        return value;
+    }
+    return "#";
+}
+
+fn show_optional(label: String, values: List<Int32?>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + optional(value);
+    }
+    stdout.println(text);
+}
+
+fn show_either(label: String, values: List<String | Int32>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + either(value);
+    }
+    stdout.println(text);
+}
+
+fn optionals(label: String, values: Array<Int32?>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + optional(value);
+    }
+    stdout.println(text);
+}
+
+fn eithers(label: String, values: Array<String | Int32>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + either(value);
+    }
+    stdout.println(text);
+}
+
+fn main(): Void {
+    mut numbers: List<Int32?> = [1, null, 3];
+    numbers.add(4);
+    numbers.insert(1, 9);
+    numbers.remove(0);
+    show_optional("list", numbers);
+    show_optional("list clone", numbers.clone());
+    show_optional("list map", numbers.map((n: Int32?): Int32? => n));
+    show_optional("list filter", numbers.filter((n: Int32?): Boolean => n != null));
+
+    mut words: List<String | Int32> = [];
+    words.add("a");
+    words.add(2);
+    words.add("c");
+    words.add("d");
+    words.insert(1, "b");
+    words.remove(0);
+    show_either("union list", words);
+    show_either("union clone", words.clone());
+    show_either("union map", words.map((w: String | Int32): String | Int32 => w));
+    show_either("union filter", words.filter((w: String | Int32): Boolean => true));
+
+    inmut array: Array<Int32?> = [1, null, 3, 4];
+    optionals("array", array);
+    optionals("array slice", array[1:3]);
+    optionals("array clone", array.clone());
+    optionals("array map", array.map((n: Int32?): Int32? => n));
+    optionals("array filter", array.filter((n: Int32?): Boolean => n != null));
+
+    mut seed: List<String | Int32> = [];
+    seed.add("x");
+    seed.add(2);
+    seed.add("z");
+    seed.add("w");
+    inmut mixed: Array<String | Int32> = Array<String | Int32>(... seed);
+    eithers("union array", mixed);
+    eithers("union array slice", mixed[1:3]);
+    eithers("union array clone", mixed.clone());
+    eithers("union array map", mixed.map((w: String | Int32): String | Int32 => w));
+    eithers("union array filter", mixed.filter((w: String | Int32): Boolean => true));
+
+}
+main();

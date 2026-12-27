@@ -112,6 +112,7 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_int_wrapping_add",
     "zirk_int_wrapping_mul",
     "zirk_int_wrapping_sub",
+    "zirk_range_contains",
     "zirk_range_element_at",
     "zirk_range_end",
     "zirk_range_inclusive",

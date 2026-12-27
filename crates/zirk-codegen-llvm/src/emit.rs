@@ -9280,7 +9280,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 // stay in exact sync with `declare_extern_fn`'s own
                 // `needs_pointer_abi` gate — a caller/callee mismatch there
                 // produces garbage values, not necessarily a crash.
-                if callee.starts_with("zirk_rt_decimal_")
+                if callee == "zirk_rt_array_from_list" {
+                    // The element's size and alignment are a property of its
+                    // LLVM layout, which only this backend knows.
+                    let ir::IrType::Array(id) = instruction.ty else {
+                        panic!("zirk_rt_array_from_list returns an Array");
+                    };
+                    let element = self.module.array_types[id as usize];
+                    let arguments = [
+                        self.operand(args[0]).into(),
+                        self.byte_size_of(element).into(),
+                        self.byte_align_of(element).into(),
+                        self.operand(args[3]).into(),
+                    ];
+                    self.builder
+                        .build_call(self.functions[callee], &arguments, "array_from_list")
+                        .expect("array from list")
+                        .try_as_basic_value()
+                        .basic()
+                } else if callee.starts_with("zirk_rt_decimal_")
                     || callee == "zirk_str_from_decimal"
                     || callee.starts_with("zirk_rt_datetime_")
                     || callee.starts_with("zirk_rt_instant_")
@@ -14878,6 +14896,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("map length");
                 call.try_as_basic_value().basic()
             }
+            ir::InstKind::ListVersion(operand) | ir::InstKind::SetVersion(operand) => {
+                let receiver = self.operand(*operand).into_pointer_value();
+                let version = if matches!(instruction.kind, ir::InstKind::ListVersion(_)) {
+                    self.runtime.list_version
+                } else {
+                    self.runtime.set_version
+                };
+                self.builder
+                    .build_call(version, &[receiver.into()], "collection_version")
+                    .expect("collection version")
+                    .try_as_basic_value()
+                    .basic()
+            }
             ir::InstKind::MapVersion(operand) => {
                 let receiver = self.operand(*operand).into_pointer_value();
                 let call = self
@@ -15314,29 +15345,71 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let (_, element, _) = self.array_list_element(receiver_ty);
                 let elem_size = self.byte_size_of(element);
                 let elem_align = self.byte_align_of(element);
-                let result_id = instruction.result.expect("ArraySlice produces a value").0;
-                let (offsets, count) =
-                    self.gc_offsets_for(element, &format!("zk.array.slice.offsets.{result_id}"));
                 let receiver = self.operand(*receiver).into_pointer_value();
+                let start = self.operand(*start).into_int_value();
+                let end = self.operand(*end).into_int_value();
+                let step = self.operand(*step).into_int_value();
+                let mut arguments: Vec<BasicMetadataValueEnum> = vec![
+                    receiver.into(),
+                    start.into(),
+                    end.into(),
+                    step.into(),
+                    elem_size.into(),
+                    elem_align.into(),
+                ];
+                let function = if matches!(receiver_ty, ir::IrType::List(_)) {
+                    let is_ref = self.bool_const(self.is_gc_reference(element));
+                    arguments.push(is_ref.into());
+                    self.runtime.list_slice
+                } else {
+                    let result_id = instruction.result.expect("ArraySlice produces a value").0;
+                    let (offsets, count) = self
+                        .gc_offsets_for(element, &format!("zk.array.slice.offsets.{result_id}"));
+                    arguments.push(offsets.into());
+                    arguments.push(count.into());
+                    self.runtime.array_slice_with_layout
+                };
+                self.builder
+                    .build_call(function, &arguments, "slice")
+                    .expect("slice")
+                    .try_as_basic_value()
+                    .basic()
+            }
+
+            ir::InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => {
+                let receiver_ty = self.value_types[&receiver.0];
+                let source_ty = self.value_types[&source.0];
+                let (_, element, _) = self.array_list_element(receiver_ty);
+                let elem_size = self.byte_size_of(element);
+                let receiver_is_list = self.bool_const(matches!(receiver_ty, ir::IrType::List(_)));
+                let source_is_list = self.bool_const(matches!(source_ty, ir::IrType::List(_)));
+                let receiver = self.operand(*receiver).into_pointer_value();
+                let source = self.operand(*source).into_pointer_value();
                 let start = self.operand(*start).into_int_value();
                 let end = self.operand(*end).into_int_value();
                 let step = self.operand(*step).into_int_value();
                 self.builder
                     .build_call(
-                        self.runtime.array_slice_with_layout,
+                        self.runtime.slice_assign,
                         &[
                             receiver.into(),
+                            receiver_is_list.into(),
+                            source.into(),
+                            source_is_list.into(),
                             start.into(),
                             end.into(),
                             step.into(),
                             elem_size.into(),
-                            elem_align.into(),
-                            offsets.into(),
-                            count.into(),
                         ],
-                        "",
+                        "slice_assign",
                     )
-                    .expect("array slice")
+                    .expect("slice assign")
                     .try_as_basic_value()
                     .basic()
             }
@@ -18812,6 +18885,35 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         left: BasicValueEnum<'ctx>,
         right: BasicValueEnum<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        let ordering = match op {
+            ir::BinaryOp::Lt => Some(IntPredicate::SLT),
+            ir::BinaryOp::LtEq => Some(IntPredicate::SLE),
+            ir::BinaryOp::Gt => Some(IntPredicate::SGT),
+            ir::BinaryOp::GtEq => Some(IntPredicate::SGE),
+            _ => None,
+        };
+        if let Some(predicate) = ordering {
+            // Only the collection orderings reach this: source code cannot
+            // write `<` between strings.
+            let order = self
+                .builder
+                .build_call(
+                    self.runtime.str_compare,
+                    &[left.into(), right.into()],
+                    "strcmp",
+                )
+                .expect("call to string order")
+                .try_as_basic_value()
+                .basic()
+                .expect("order returns a value")
+                .into_int_value();
+            return self
+                .builder
+                .build_int_compare(predicate, order, order.get_type().const_zero(), "strord")
+                .expect("compare against zero")
+                .into();
+        }
+
         let equal = self
             .builder
             .build_call(self.runtime.str_eq, &[left.into(), right.into()], "streq")
@@ -18828,8 +18930,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .build_not(equal, "strneq")
                 .expect("negation")
                 .into(),
-            // The checker only admits `==` and `!=` between strings: ordering
-            // needs a comparison contract of the type, which is Phase 3.
             other => unreachable!("operator {other:?} over String"),
         }
     }

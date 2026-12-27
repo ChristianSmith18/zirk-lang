@@ -1291,6 +1291,8 @@ pub struct Interpreter<'module> {
     deque_versions: HashMap<HeapId, u64>,
     progress_displays: HashMap<u64, (zirk_runtime_core::terminal::Progress, OutputDestination)>,
     next_progress_display: u64,
+    /// Structural versions of lists and sets that have been mutated.
+    collection_versions: HashMap<HeapId, u64>,
     priority_queue_orders: HashMap<HeapId, i32>,
     frames: Vec<Frame>,
     executed_steps: u64,
@@ -1375,6 +1377,7 @@ impl<'module> Interpreter<'module> {
             deque_versions: HashMap::new(),
             progress_displays: HashMap::new(),
             next_progress_display: 0,
+            collection_versions: HashMap::new(),
             priority_queue_orders: HashMap::new(),
             frames: Vec::new(),
             executed_steps: 0,
@@ -3901,7 +3904,12 @@ impl<'module> Interpreter<'module> {
                             "ArrayNew references missing element type {element_id}"
                         ))
                     })?;
-                let default = self.default_value(element)?;
+                // A tuple or other aggregate has no default: every slot is
+                // written by the initializer that follows.
+                let default = match element {
+                    IrType::Value(_) => Value::Undefined,
+                    _ => self.default_value(element)?,
+                };
                 let bytes = std::mem::size_of::<HeapEntry>()
                     .checked_add(capacity.saturating_mul(std::mem::size_of::<Value>()))
                     .ok_or(ExecutionFault::Limit(LimitFailure::Heap))?;
@@ -3961,6 +3969,12 @@ impl<'module> Interpreter<'module> {
                     return Err(ExecutionFault::Internal("DequeIsEmpty receiver is not a deque".into()));
                 };
                 Ok(Some(Value::Boolean(values.is_empty())))
+            }
+            InstKind::ListVersion(receiver) | InstKind::SetVersion(receiver) => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let version = self.collection_versions.get(&id).copied().unwrap_or(0);
+                self.collection_length_value(version as usize, instruction.ty)
+                    .map(Some)
             }
             InstKind::DequeVersion(receiver) => {
                 let id = self.heap_operand(frame_index, *receiver)?;
@@ -4130,6 +4144,7 @@ impl<'module> Interpreter<'module> {
                     ));
                 };
                 values.push(value);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListInsert {
@@ -4148,6 +4163,7 @@ impl<'module> Interpreter<'module> {
                 let index = zirk_runtime_core::collections::insertion_index(values.len(), index)
                     .ok_or_else(Self::collection_bounds_error)?;
                 values.insert(index, value);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListRemove { receiver, index } => {
@@ -4161,6 +4177,7 @@ impl<'module> Interpreter<'module> {
                 let index = zirk_runtime_core::collections::element_index(values.len(), index)
                     .ok_or_else(Self::collection_bounds_error)?;
                 values.remove(index);
+                self.bump_collection_version(id);
                 Ok(None)
             }
             InstKind::ListRemoveValue { receiver, value } => {
@@ -4181,6 +4198,7 @@ impl<'module> Interpreter<'module> {
                         unreachable!("checked above");
                     };
                     values.remove(index);
+                    self.bump_collection_version(id);
                 }
                 Ok(Some(Value::Boolean(position.is_some())))
             }
@@ -4452,7 +4470,12 @@ impl<'module> Interpreter<'module> {
             InstKind::SetClear(receiver) => {
                 let id = self.heap_operand(frame_index, *receiver)?;
                 match self.heap.get_mut(id) {
-                    Some(HeapEntry::Set(values)) => values.clear(),
+                    Some(HeapEntry::Set(values)) => {
+                        if !values.is_empty() {
+                            values.clear();
+                            self.bump_collection_version(id);
+                        }
+                    }
                     _ => return Err(ExecutionFault::Internal("SetClear receiver is not a set".into())),
                 }
                 Ok(None)
@@ -4655,6 +4678,7 @@ impl<'module> Interpreter<'module> {
                             unreachable!("checked above");
                         };
                         values.push(value);
+                        self.bump_collection_version(id);
                         1
                     }
                 };
@@ -4697,6 +4721,7 @@ impl<'module> Interpreter<'module> {
                         unreachable!("checked above");
                     };
                     values.remove(index);
+                    self.bump_collection_version(id);
                 }
                 Ok(Some(Value::Boolean(position.is_some())))
             }
@@ -4710,11 +4735,12 @@ impl<'module> Interpreter<'module> {
                 let start = self.integer_operand(frame_index, *start)?;
                 let end = self.integer_operand(frame_index, *end)?;
                 let step = self.integer_operand(frame_index, *step)?;
-                let values = match self.heap.get(id) {
-                    Some(HeapEntry::Array(values)) => values,
+                let (values, is_list) = match self.heap.get(id) {
+                    Some(HeapEntry::Array(values)) => (values, false),
+                    Some(HeapEntry::List(values)) => (values, true),
                     _ => {
                         return Err(ExecutionFault::Internal(
-                            "ArraySlice receiver is not an array".into(),
+                            "ArraySlice receiver is not an array or a list".into(),
                         ));
                     }
                 };
@@ -4730,10 +4756,56 @@ impl<'module> Interpreter<'module> {
                     .collect::<Vec<_>>();
                 let bytes =
                     std::mem::size_of::<HeapEntry>() + sliced.len() * std::mem::size_of::<Value>();
+                let entry = if is_list {
+                    HeapEntry::List(sliced)
+                } else {
+                    HeapEntry::Array(sliced)
+                };
                 self.heap
-                    .allocate(HeapEntry::Array(sliced), bytes, self.limits)
+                    .allocate(entry, bytes, self.limits)
                     .map(|id| Some(Value::Heap(id)))
                     .map_err(ExecutionFault::Limit)
+            }
+            InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => {
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let source = self.heap_operand(frame_index, *source)?;
+                let start = self.integer_operand(frame_index, *start)?;
+                let end = self.integer_operand(frame_index, *end)?;
+                let step = self.integer_operand(frame_index, *step)?;
+                let incoming = match self.heap.get(source) {
+                    Some(HeapEntry::Array(values) | HeapEntry::List(values)) => values.clone(),
+                    _ => {
+                        return Err(ExecutionFault::Internal(
+                            "SliceAssign source is not an array or a list".into(),
+                        ));
+                    }
+                };
+                let Some(HeapEntry::Array(values) | HeapEntry::List(values)) =
+                    self.heap.get_mut(id)
+                else {
+                    return Err(ExecutionFault::Internal(
+                        "SliceAssign receiver is not an array or a list".into(),
+                    ));
+                };
+                let indexes =
+                    zirk_runtime_core::collections::slice_indices(values.len(), start, end, step)
+                        .map_err(|message| ExecutionFault::Runtime {
+                        category: "BoundsError".into(),
+                        message: message.into(),
+                    })?;
+                if indexes.len() != incoming.len() {
+                    return Ok(Some(Value::Boolean(false)));
+                }
+                for (index, value) in indexes.into_iter().zip(incoming) {
+                    values[index] = value;
+                }
+                Ok(Some(Value::Boolean(true)))
             }
             InstKind::Alloc(layout) => {
                 let fields = self
@@ -7153,6 +7225,16 @@ impl<'module> Interpreter<'module> {
                 };
                 int(range(receiver, &self.heap)?.element_at(self.integer_from_value(Some(index))?))
             }
+            "zirk_range_contains" => {
+                let [receiver, value] = arguments else {
+                    return Err(ExecutionFault::Internal(
+                        "zirk_range_contains has invalid arity".into(),
+                    ));
+                };
+                int(i64::from(
+                    range(receiver, &self.heap)?.contains(self.integer_from_value(Some(value))?),
+                ))
+            }
             "zirk_range_slice" => {
                 let [receiver, start, end, step] = arguments else {
                     return Err(ExecutionFault::Internal(
@@ -7174,13 +7256,13 @@ impl<'module> Interpreter<'module> {
                     .map_err(ExecutionFault::Limit)
             }
             "zirk_range_to_string" => {
-                let [receiver, duration_parts] = arguments else {
+                let [receiver, kind] = arguments else {
                     return Err(ExecutionFault::Internal(
                         "zirk_range_to_string has invalid arity".into(),
                     ));
                 };
-                let text = range(receiver, &self.heap)?
-                    .format(self.integer_from_value(Some(duration_parts))? != 0);
+                let text =
+                    range(receiver, &self.heap)?.format(self.integer_from_value(Some(kind))?);
                 self.allocate_string(text).map(Value::Heap)
             }
             _ => Err(ExecutionFault::Internal(format!(
@@ -9588,6 +9670,10 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn bump_collection_version(&mut self, id: HeapId) {
+        *self.collection_versions.entry(id).or_default() += 1;
+    }
+
     fn collection_length_value(&self, length: usize, ty: IrType) -> Result<Value, ExecutionFault> {
         let IrType::Int(width) = ty else {
             return Err(ExecutionFault::Internal(
@@ -10362,6 +10448,15 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn ordering_holds(op: BinaryOp, order: std::cmp::Ordering) -> bool {
+        match op {
+            BinaryOp::Lt => order.is_lt(),
+            BinaryOp::LtEq => order.is_le(),
+            BinaryOp::Gt => order.is_gt(),
+            _ => order.is_ge(),
+        }
+    }
+
     fn execute_binary(
         &self,
         op: BinaryOp,
@@ -10373,6 +10468,19 @@ impl<'module> Interpreter<'module> {
                 BinaryOp::Eq => Ok(Value::Boolean(self.value_equals(left, right))),
                 BinaryOp::NotEq => Ok(Value::Boolean(!self.value_equals(left, right))),
                 BinaryOp::Identical => Ok(Value::Boolean(self.identity_equals(left, right))),
+                // `String` and `Char` carry the order the collections use.
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    let text = |id| match self.heap.get(id) {
+                        Some(HeapEntry::String(text) | HeapEntry::Char(text)) => Ok(text),
+                        _ => Err(Self::arithmetic_error(format!(
+                            "operator {op:?} is not defined for heap values"
+                        ))),
+                    };
+                    Ok(Value::Boolean(Self::ordering_holds(
+                        op,
+                        text(left)?.cmp(text(right)?),
+                    )))
+                }
                 _ => Err(Self::arithmetic_error(format!(
                     "operator {op:?} is not defined for heap values"
                 ))),
@@ -10427,6 +10535,9 @@ impl<'module> Interpreter<'module> {
                 BinaryOp::And => Ok(Value::Boolean(left && right)),
                 BinaryOp::Or => Ok(Value::Boolean(left || right)),
                 BinaryOp::Identical => Ok(Value::Boolean(left == right)),
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    Ok(Value::Boolean(Self::ordering_holds(op, left.cmp(&right))))
+                }
                 _ => Err(Self::arithmetic_error(format!(
                     "operator {op:?} is not defined for Boolean"
                 ))),
@@ -11418,6 +11529,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::DequeLength(_)
         | InstKind::DequeIsEmpty(_)
         | InstKind::DequeVersion(_)
+        | InstKind::ListVersion(_)
+        | InstKind::SetVersion(_)
         | InstKind::PriorityQueueLength(_)
         | InstKind::PriorityQueueIsEmpty(_)
         | InstKind::PriorityQueueVersion(_)
@@ -11476,6 +11589,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::SetContains { .. }
         | InstKind::SetRemove { .. }
         | InstKind::ArraySlice { .. }
+        | InstKind::SliceAssign { .. }
         | InstKind::Clone(_) => BrowserSupport::RuntimeCore,
         InstKind::Print(_)
         | InstKind::Println(_)

@@ -26,6 +26,70 @@ pub struct StandardModule {
     pub module: &'static str,
 }
 
+/// The type and method names that reach the bundled collection pipeline
+/// (`std/collections/pipeline.zrk`). Every adapter not listed as a member is
+/// only reachable through an iterator, whose type or constructor names it.
+const PIPELINE_TYPES: &[&str] = &["Iterator", "iterator"];
+const PIPELINE_MEMBERS: &[&str] = &[
+    "flat_map",
+    "take",
+    "skip",
+    "any",
+    "all",
+    "find",
+    "position",
+    "zip",
+    "sort_with",
+    "to_list",
+    "to_array",
+    "to_set",
+    "to_map",
+    "fill",
+    "remove_at",
+    "splice",
+    "clear",
+    "filter",
+    "map",
+    "map_values",
+    "get_or_insert_with",
+    "clone",
+    "view",
+    "windows_view",
+];
+
+/// Whether `source` may use the collection pipeline. A coarse textual test: a
+/// false positive only costs the check of an unused file.
+pub fn uses_collection_pipeline(source: &str) -> bool {
+    let is_word = |character: char| character.is_alphanumeric() || character == '_';
+    if source
+        .split(|character| !is_word(character))
+        .any(|word| PIPELINE_TYPES.contains(&word))
+    {
+        return true;
+    }
+    source.split('.').skip(1).any(|after| {
+        let after = after.trim_start();
+        let end = after.find(|c| !is_word(c)).unwrap_or(after.len());
+        PIPELINE_MEMBERS.contains(&&after[..end])
+    })
+}
+
+#[cfg(test)]
+mod collection_pipeline_tests {
+    use super::uses_collection_pipeline;
+
+    #[test]
+    fn only_members_and_iterator_names_load_the_pipeline() {
+        assert!(uses_collection_pipeline("inmut a = list.take(1);"));
+        assert!(uses_collection_pipeline(
+            "class C implements Iterator<Int32> {}"
+        ));
+        assert!(!uses_collection_pipeline(
+            "inmut take = 1; fn all(): Void {}"
+        ));
+    }
+}
+
 pub fn standard_module(path: &str) -> Option<StandardModule> {
     match path {
         "std.io" => Some(StandardModule {

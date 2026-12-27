@@ -248,6 +248,7 @@ fn load_standalone(
     };
 
     loader.load(&entry, None, &loader.local_root.clone())?;
+    loader.load_collection_pipeline()?;
 
     Some(Crate {
         sources: loader.sources,
@@ -328,6 +329,7 @@ fn load_with_project(
         sink,
     };
     loader.load(entry, None, &loader.local_root.clone())?;
+    loader.load_collection_pipeline()?;
     #[cfg(feature = "backend")]
     if !manifest.generators.is_empty() {
         let generated_sources = match crate::generator::generated_zirk_sources(root, manifest, lock)
@@ -516,6 +518,9 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "terminal/terminal.zrk" => Some(include_str!("../../../stdlib/std/terminal/terminal.zrk")),
         "collections/package.zrk" => {
             Some(include_str!("../../../stdlib/std/collections/package.zrk"))
+        }
+        "collections/pipeline.zrk" => {
+            Some(include_str!("../../../stdlib/std/collections/pipeline.zrk"))
         }
         "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
         _ => None,
@@ -798,6 +803,23 @@ impl Loader<'_> {
         self.units.push(Unit { program });
 
         Some(())
+    }
+
+    /// Adds the bundled collection pipeline when a loaded file may use it, so
+    /// other programs pay nothing for it.
+    fn load_collection_pipeline(&mut self) -> Option<()> {
+        if !self
+            .sources
+            .files()
+            .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()))
+        {
+            return Some(());
+        }
+        let Some(package) = self.package_roots.get("std.collections").cloned() else {
+            return Some(());
+        };
+        let root = package.parent()?.to_path_buf();
+        self.load(&root.join("pipeline.zrk"), None, &root)
     }
 
     /// Returns the normalized source path and canonical identity key only when

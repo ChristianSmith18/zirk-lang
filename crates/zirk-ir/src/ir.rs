@@ -3144,6 +3144,10 @@ pub enum InstKind {
     DequeIsEmpty(Operand),
     /// Structural version used to invalidate active deque iterators.
     DequeVersion(Operand),
+    /// Structural version used to invalidate active list iterators.
+    ListVersion(Operand),
+    /// Structural version used to invalidate active set iterators.
+    SetVersion(Operand),
     /// `view[i]` read (design D5): a bounds-checked load at `pointer + i *
     /// sizeof(T)`. Only ever emitted on the branch a bounds check
     /// (`Self::lower_native_slice_bounds_check`) already proved `i` safe
@@ -3339,6 +3343,17 @@ pub enum InstKind {
     /// elements, following the same bound/negative/step rules as `String` slicing.
     ArraySlice {
         receiver: Operand,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+    },
+
+    /// Writes `source`'s elements over the slice `receiver[start:end:step]`
+    /// of an `Array` or `List`, as if `source` were copied first. Yields
+    /// `false`, changing nothing, when the lengths differ.
+    SliceAssign {
+        receiver: Operand,
+        source: Operand,
         start: Operand,
         end: Operand,
         step: Operand,

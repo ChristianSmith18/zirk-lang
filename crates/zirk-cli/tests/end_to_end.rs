@@ -18252,6 +18252,58 @@ fn main(): Void {
 }
 
 #[test]
+fn collections_prefixed_names_are_reserved_only_beside_the_bundled_pipeline() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         import { List } from std.collections;\n\
+         fn __zirk_iter_map(value: Int32): Int32 { return value; }\n\
+         fn main(): Void {\n\
+             mut list: List<Int32> = [1];\n\
+             for value in list.take(1) { stdout.println(value.to_string()); }\n\
+         }\n\
+         main();\n",
+        "collections_reserved_prefix",
+        &[],
+    );
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`__zirk_iter_map` uses a reserved name"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn collections_conversions_reject_keys_that_are_not_admitted() {
+    let output = zirk_with_env(
+        "import { List } from std.collections;\n\
+         fn main(): Void {\n\
+             mut inner: List<Int32> = [1];\n\
+             mut outer: List<List<Int32>> = [inner];\n\
+             mut pairs: List<Tuple<List<Int32>, Int32>> = [(inner, 1)];\n\
+             inmut set: Set<List<Int32>> = outer.to_set();\n\
+             inmut map: Map<List<Int32>, Int32> = pairs.to_map();\n\
+         }\n\
+         main();\n",
+        "collections_unadmitted_keys",
+        &[],
+    );
+    assert_ne!(output.status, 0);
+    for expected in [
+        "`Set` cannot use `List<Int32>` as its element type",
+        "`Map` cannot use `List<Int32>` as its key type",
+    ] {
+        assert!(
+            output.stderr.contains(expected),
+            "stderr:\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
 fn temporal_library_corpus_programs_run_natively() {
     for name in [
         "temporal_period_arithmetic",
@@ -18898,6 +18950,30 @@ fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(!output.status.success());
     assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
+}
+
+/// An invalid `splice` or `remove_at` position stops like any invalid index,
+/// before the list changes.
+#[test]
+fn collections_structural_positions_are_checked() {
+    for (name, call) in [
+        ("splice_start", "list.splice(3, 0, [9]);"),
+        ("splice_count", "list.splice(1, 2, [9]);"),
+        ("remove_at", "list.remove_at(2);"),
+    ] {
+        let source = format!(
+            "import {{ stdout }} from std.io;\nimport {{ List }} from std.collections;\n\
+             fn main(): Void {{ mut list: List<Int32> = [1, 2]; {call} stdout.println(\"changed\"); }}\nmain();\n"
+        );
+        let output = zirk_with_env(&source, name, &[]);
+        assert_ne!(output.status, 0, "{name}: {}", output.stdout);
+        assert!(!output.stdout.contains("changed"), "{name}");
+        assert!(
+            output.stderr.contains("index out of bounds"),
+            "{name}: {}",
+            output.stderr
+        );
+    }
 }
 
 /// Runs a project that holds the given network permissions.

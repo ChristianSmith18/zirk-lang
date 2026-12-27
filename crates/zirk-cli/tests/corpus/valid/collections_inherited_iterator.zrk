@@ -1,0 +1,41 @@
+// A declared method wins over an adapter also when it is inherited, and a
+// subclass inherits the adapters with the `Iterator` implementation.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Counter implements Iterator<Int32> {
+    mut n: Int32;
+    mut limit: Int32;
+    construct(limit: Int32) {
+        this.n = 0;
+        this.limit = limit;
+    }
+    next(): Iteration<Int32> {
+        if this.n >= this.limit { return Iteration.Done; }
+        this.n = this.n + 1;
+        return Iteration.Item(this.n);
+    }
+}
+
+class Plain extends Counter {
+    construct(limit: Int32) { super(limit); }
+}
+
+class Counted implements Iterator<Int32> {
+    construct() { }
+    next(): Iteration<Int32> { return Iteration.Done; }
+    count(): Int32 { return 42; }
+}
+
+class Special extends Counted {
+    construct() { super(); }
+}
+
+fn main(): Void {
+    stdout.println(Special().count().to_string());
+    stdout.println(Plain(3).count().to_string());
+    for value in Plain(3).map((x: Int32): Int32 => x * 10).to_list() {
+        stdout.println(value.to_string());
+    }
+}
+main();

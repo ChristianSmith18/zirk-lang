@@ -51,21 +51,22 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
 | `Map()` | `Map<K,V>` | Empty map construction | implemented |
-| `Map<K,V>(entries)` | `Map<K,V>` | Construction from entries | specified |
-| `m[key]` | `V` | Checked lookup; absence is a typed error | specified |
+| `Map<K,V>(entries)` | `Map<K,V>` | Construction from entries | implemented |
+| `m[key]` | `V` | Checked lookup; absence is a typed error | implemented |
 | `m.get(key)` | `Result<V, LookupError>` (or `V?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `m.set(key, value)` | `Void` | Inserts or replaces; replacement retains insertion position | implemented |
 | `m.remove(key)` | `Boolean` | Removes the key if present | implemented |
+| `m.get_or_insert_with(key, factory)` | `V` | Stored value, or the factory's result, inserted | implemented |
 | `m.contains_key(key)` | `Boolean` | Membership | implemented |
-| `m.filter(fn)` | `Map<K,V>` | Eager selection over entries `(k, v) -> Bool` | specified |
-| `m.map_values(fn)` | `Map<K,U>` | Eager value transform `(k, v) -> U` | specified |
+| `m.filter(fn)` | `Map<K,V>` | Eager selection over entries `(k, v) -> Bool` | implemented |
+| `m.map_values(fn)` | `Map<K,U>` | Eager value transform `(k, v) -> U` | implemented |
 | `m.keys()` | `Array<K>` | Insertion-order snapshot | implemented |
 | `m.values()` | `Array<V>` | Insertion-order snapshot | implemented |
 | `m.entries()` | `Array<(K, V)>` | Insertion-order snapshot | implemented |
-| `m.to_list()` | `List<Tuple(K, V)>` | Materializes all entries | specified |
-| `m.to_array()` | `Array<Tuple(K, V)>` | Materializes all entries | specified |
+| `m.to_list()` | `List<Tuple(K, V)>` | Materializes all entries | implemented |
+| `m.to_array()` | `Array<Tuple(K, V)>` | Materializes all entries | implemented |
 | `m.clear()` | `Void` | Logical emptying | implemented |
-| `m.clone()` | `Map<K,V>` | Independent map per key/value clone contracts | specified |
+| `m.clone()` | `Map<K,V>` | Independent map per key/value clone contracts | implemented |
 | `m.to_string()` | `String` | Rendering | implemented |
 
 ### Examples

@@ -59,7 +59,10 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
 
     let mut isolated = IsolatedNames::new();
     for (name, packages) in &declared {
-        if packages.len() < 2 || crate::Type::from_name(name).is_some() {
+        // The pipeline's prefix is reserved: semantic analysis reports the
+        // clash, so it is not hidden by a rename.
+        let reserved = name.starts_with("__zirk_") || name.starts_with("__Zirk");
+        if packages.len() < 2 || reserved || crate::Type::from_name(name).is_some() {
             continue;
         }
         for (&package, &is_function) in packages {

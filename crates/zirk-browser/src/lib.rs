@@ -555,8 +555,16 @@ fn check_isolated_source(
     if sink.has_errors() {
         return (None, sink);
     }
-    let (standard_packages, standard_modules) =
-        bundled_standard_sources(&mut sources, &mut sink, &program.imports, isolated);
+    let uses_pipeline = sources
+        .files()
+        .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()));
+    let (standard_packages, standard_modules) = bundled_standard_sources(
+        &mut sources,
+        &mut sink,
+        &program.imports,
+        uses_pipeline,
+        isolated,
+    );
     if isolated.is_empty() {
         let programs = std::iter::once(&program)
             .chain(&standard_packages)
@@ -889,6 +897,7 @@ fn bundled_standard_sources(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
     imports: &[zirk_ast::ImportDecl],
+    uses_pipeline: bool,
     isolated: &IsolatedNames,
 ) -> (Vec<zirk_ast::Program>, Vec<ModuleDecl>) {
     let mut required_packages = std::collections::HashSet::from(["io".to_string()]);
@@ -921,7 +930,18 @@ fn bundled_standard_sources(
         required_packages.insert("net".into());
         required_packages.insert("json".into());
     }
+    if uses_pipeline {
+        required_packages.insert("collections".into());
+    }
     let packages = [
+        (
+            "collections",
+            include_str!("../../../stdlib/std/collections/package.zrk"),
+            vec![(
+                "pipeline",
+                include_str!("../../../stdlib/std/collections/pipeline.zrk"),
+            )],
+        ),
         (
             "io",
             include_str!("../../../stdlib/std/io/package.zrk"),

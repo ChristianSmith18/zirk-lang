@@ -212,6 +212,8 @@ pub mod symbols {
     pub const STR_GRAPHEME_SLICE: &str = "zirk_str_grapheme_slice";
     /// Structural equality of two strings.
     pub const STR_EQ: &str = "zirk_str_eq";
+    /// The natural order of two strings.
+    pub const STR_COMPARE: &str = "zirk_str_compare";
     /// Writes a `String` to standard output with a line break.
     pub const IO_PRINTLN: &str = "zirk_io_println";
     /// Writes a `String` to standard output without a line break.
@@ -576,6 +578,8 @@ pub mod symbols {
     pub const DEQUE_NEW_WITH_UNION_LAYOUT: &str = "zirk_rt_deque_new_with_union_layout";
     pub const DEQUE_LENGTH: &str = "zirk_rt_deque_length";
     pub const DEQUE_VERSION: &str = "zirk_rt_deque_version";
+    pub const LIST_VERSION: &str = "zirk_rt_list_version";
+    pub const SET_VERSION: &str = "zirk_rt_set_version";
     pub const DEQUE_PUSH_FRONT: &str = "zirk_rt_deque_push_front";
     pub const DEQUE_PUSH_BACK: &str = "zirk_rt_deque_push_back";
     pub const DEQUE_POP_FRONT: &str = "zirk_rt_deque_pop_front";
@@ -722,6 +726,11 @@ pub mod symbols {
     pub const ARRAY_CLONE: &str = "zirk_rt_array_clone";
     /// `zirk_rt_list_clone(list, elem_size, elem_align, is_ref) -> *mut c_void`.
     pub const LIST_CLONE: &str = "zirk_rt_list_clone";
+    /// `zirk_rt_list_slice(list, start, end, step, elem_size, elem_align, is_ref) -> *mut c_void`.
+    pub const LIST_SLICE: &str = "zirk_rt_list_slice";
+    /// `zirk_rt_slice_assign(receiver, receiver_is_list, source, source_is_list,
+    /// start, end, step, elem_size) -> bool`.
+    pub const SLICE_ASSIGN: &str = "zirk_rt_slice_assign";
     /// `zirk_rt_array_slice(array, start, end, step, elem_size, elem_align, is_ref) -> *mut c_void`.
     pub const ARRAY_SLICE: &str = "zirk_rt_array_slice";
     /// `zirk_rt_list_remove_value(list, value_ptr, elem_size, elem_align, is_ref) -> bool`.
@@ -803,6 +812,8 @@ pub struct Runtime<'ctx> {
     pub deque_new_with_union_layout: FunctionValue<'ctx>,
     pub deque_length: FunctionValue<'ctx>,
     pub deque_version: FunctionValue<'ctx>,
+    pub list_version: FunctionValue<'ctx>,
+    pub set_version: FunctionValue<'ctx>,
     pub deque_push_front: FunctionValue<'ctx>,
     pub deque_push_back: FunctionValue<'ctx>,
     pub deque_pop_front: FunctionValue<'ctx>,
@@ -850,6 +861,7 @@ pub struct Runtime<'ctx> {
     pub str_grapheme_len_at: FunctionValue<'ctx>,
     pub str_grapheme_slice: FunctionValue<'ctx>,
     pub str_eq: FunctionValue<'ctx>,
+    pub str_compare: FunctionValue<'ctx>,
     pub io_println: FunctionValue<'ctx>,
     pub io_print: FunctionValue<'ctx>,
     pub io_eprintln: FunctionValue<'ctx>,
@@ -1173,6 +1185,8 @@ pub struct Runtime<'ctx> {
     pub list_remove: FunctionValue<'ctx>,
     pub array_clone: FunctionValue<'ctx>,
     pub list_clone: FunctionValue<'ctx>,
+    pub list_slice: FunctionValue<'ctx>,
+    pub slice_assign: FunctionValue<'ctx>,
     pub array_slice: FunctionValue<'ctx>,
     pub list_remove_value: FunctionValue<'ctx>,
     pub index_out_of_bounds: FunctionValue<'ctx>,
@@ -1738,6 +1752,12 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context
             .bool_type()
             .fn_type(&[ptr.into(), ptr.into()], false),
+        external,
+    );
+
+    let str_compare = module.add_function(
+        symbols::STR_COMPARE,
+        context.i32_type().fn_type(&[ptr.into(), ptr.into()], false),
         external,
     );
 
@@ -3078,6 +3098,16 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         i64.fn_type(&[ptr.into()], false),
         external,
     );
+    let list_version = module.add_function(
+        symbols::LIST_VERSION,
+        i64.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let set_version = module.add_function(
+        symbols::SET_VERSION,
+        i64.fn_type(&[ptr.into()], false),
+        external,
+    );
     let deque_push_front = module.add_function(
         symbols::DEQUE_PUSH_FRONT,
         context.i32_type().fn_type(&[ptr.into(), ptr.into()], false),
@@ -3800,6 +3830,39 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let list_slice = module.add_function(
+        symbols::LIST_SLICE,
+        ptr.fn_type(
+            &[
+                ptr.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                context.bool_type().into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let slice_assign = module.add_function(
+        symbols::SLICE_ASSIGN,
+        context.bool_type().fn_type(
+            &[
+                ptr.into(),
+                context.bool_type().into(),
+                ptr.into(),
+                context.bool_type().into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let array_slice = module.add_function(
         symbols::ARRAY_SLICE,
         ptr.fn_type(
@@ -4046,6 +4109,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         deque_new_with_union_layout,
         deque_length,
         deque_version,
+        list_version,
+        set_version,
         deque_push_front,
         deque_push_back,
         deque_pop_front,
@@ -4093,6 +4158,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         str_grapheme_len_at,
         str_grapheme_slice,
         str_eq,
+        str_compare,
         io_println,
         io_print,
         io_eprintln,
@@ -4370,6 +4436,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         list_remove,
         array_clone,
         list_clone,
+        list_slice,
+        slice_assign,
         array_slice,
         list_remove_value,
         index_out_of_bounds,
