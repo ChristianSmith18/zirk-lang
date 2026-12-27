@@ -256,17 +256,7 @@ fn check_isolated_source(
     let file = sources.add(SourceFile::new(virtual_name, source));
     let mut sink = DiagnosticSink::new();
     let mut program = parse_isolated(&sources, file, "local", isolated, &mut sink);
-    let derives_json_codec = program.classes.iter().any(|class| {
-        class.implements.iter().any(|implemented| {
-            implemented.name == "JSONCodec" && program.imports.iter().any(|import| {
-                matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json")
-                    && import
-                        .names
-                        .iter()
-                        .any(|name| name.name.name == "JSONCodec")
-            })
-        })
-    });
+    let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
     let has_json_binding = program.imports.iter().any(|import| {
         import
             .names

@@ -66,6 +66,11 @@ program may declare `HTTPHeaders` while it imports `URL` from `std.http`, and th
 library keeps using its own `HTTPHeaders`. Importing a declaration and also
 declaring that name is still a duplicate.
 
+Library contracts with built-in behavior, such as `JSONCodec`,
+`EnvironmentParsable`, and `Stringifiable`, are recognized by the package that
+declares them. A program's own contract with one of those names has none of that
+behavior.
+
 An alias changes only the local binding. The exported declaration retains its
 original identity. Imports are lexical dependencies and do not execute module
 code.

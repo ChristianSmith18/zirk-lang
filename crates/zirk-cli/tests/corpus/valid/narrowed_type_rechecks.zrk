@@ -1,0 +1,102 @@
+import { stdout } from std.io;
+
+contract Named { id(): String; }
+
+class Animal implements Named { construct() {} id(): String { return "animal"; } }
+class Dog extends Animal {
+    mut tricks: Int32;
+    construct() { this.tricks = 7; }
+    bark(): String { return "woof {this.tricks}"; }
+}
+class Cat extends Animal { construct() {} }
+
+class Box {
+    mut pet: Animal;
+    mut maybe: Animal?;
+    mut named: Named;
+    construct() {
+        this.pet = Dog();
+        this.maybe = Dog();
+        this.named = Dog();
+    }
+}
+
+fn swap(box: Box): Void {
+    box.pet = Cat();
+    box.maybe = Cat();
+    box.named = Cat();
+}
+
+fn direct(box: Box, alias: Box): Void {
+    if box.pet is Dog {
+        swap(alias);
+        try { stdout.println(box.pet.bark()); }
+        catch InvalidCastError(_) { stdout.println("field"); }
+    }
+}
+
+fn nullable(box: Box, alias: Box): Void {
+    if box.maybe != null {
+        if box.maybe is Dog {
+            swap(alias);
+            try { mut dog: Dog = box.maybe; stdout.println(dog.bark()); }
+            catch InvalidCastError(_) { stdout.println("nullable field"); }
+        }
+    }
+}
+
+fn through_a_contract(box: Box, alias: Box): Void {
+    if box.named is Dog {
+        swap(alias);
+        try { stdout.println(box.named.bark()); }
+        catch InvalidCastError(_) { stdout.println("contract field"); }
+    }
+}
+
+fn still_a_dog(box: Box): Void {
+    if box.pet is Dog {
+        mut dog: Dog = box.pet;
+        stdout.println(dog.bark());
+    }
+}
+
+fn local_in_a_loop(): Void {
+    mut pet: Animal = Dog();
+    mut i = 0;
+    if pet is Dog {
+        try {
+            while i < 2 {
+                stdout.println(pet.bark());
+                pet = Cat();
+                i += 1;
+            }
+        } catch InvalidCastError(_) { stdout.println("local"); }
+    }
+}
+
+fn union_in_a_loop(): Void {
+    mut value: Int32 | String = "text";
+    mut i = 0;
+    if value is String {
+        try {
+            while i < 2 {
+                mut text: String = value;
+                stdout.println(text);
+                value = 41;
+                i += 1;
+            }
+        } catch InvalidCastError(_) { stdout.println("union"); }
+    }
+}
+
+fn main(): Void {
+    mut a: Box = Box();
+    direct(a, a);
+    mut b: Box = Box();
+    nullable(b, b);
+    mut c: Box = Box();
+    through_a_contract(c, c);
+    still_a_dog(Box());
+    local_in_a_loop();
+    union_in_a_loop();
+}

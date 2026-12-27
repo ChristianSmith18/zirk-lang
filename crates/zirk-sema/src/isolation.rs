@@ -172,13 +172,38 @@ fn declares_a_member_or_binding(after: &[Token]) -> bool {
     }
 }
 
+/// Whether a class of the file implements `std.json`'s `JSONCodec`, so the
+/// generated codec needs that module's `JSON`.
+pub fn derives_json_codec(program: &Program) -> bool {
+    let bound = program
+        .imports
+        .iter()
+        .filter(|import| {
+            matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json")
+        })
+        .flat_map(|import| &import.names)
+        .filter(|name| zirk_ast::declared_name(&name.name.name) == "JSONCodec")
+        .map(|name| name.bound_name().name.as_str())
+        .collect::<HashSet<_>>();
+    program.classes.iter().any(|class| {
+        class
+            .implements
+            .iter()
+            .any(|implemented| bound.contains(implemented.name.as_str()))
+    })
+}
+
+/// The name `package`'s declaration `name` is read under when it is isolated.
+pub fn qualified_name(package: &str, name: &str) -> String {
+    format!("{}${name}", package.replace('.', "_"))
+}
+
 /// The identifiers a file of `package` reads under another name: the isolated
 /// declarations of its own package and those it imports.
 pub fn renames_for(isolated: &IsolatedNames, package: &str, imports: &[ImportDecl]) -> Renames {
     let mut renames = Renames::new();
     let mut rename = |from: &str, name: &str| {
-        let to = format!("{}${name}", from.replace('.', "_"));
-        renames.insert(name.to_owned(), to);
+        renames.insert(name.to_owned(), qualified_name(from, name));
     };
     for name in isolated.get(package).into_iter().flatten() {
         rename(package, name);
