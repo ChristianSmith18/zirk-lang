@@ -7219,7 +7219,8 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let target = zirk_sema::substitute_alias_type_ref(&target, &substitutions);
                 let mut resolved = self.resolve_written_type(&target);
-                resolved.nullable = reference.nullable;
+                // The target may be nullable on its own, as in `T? | String`.
+                resolved.nullable |= reference.nullable || target.nullable;
                 return resolved;
             }
             if let Some(id) = self.checked.enums.iter().position(|e| e.name == declared) {

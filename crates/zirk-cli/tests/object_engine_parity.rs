@@ -2697,3 +2697,12 @@ fn reduced_intersections_match_native_and_interpreter() {
         include_str!("corpus/valid/reduced_intersections.out"),
     );
 }
+
+#[test]
+fn alias_parameter_heads_match_native_and_interpreter() {
+    assert_parity(
+        "alias_parameter_heads",
+        include_str!("corpus/valid/alias_parameter_heads.zrk"),
+        include_str!("corpus/valid/alias_parameter_heads.out"),
+    );
+}

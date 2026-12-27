@@ -649,21 +649,6 @@ pub fn substitute_alias_type_ref(
         .iter()
         .map(|member| substitute_alias_type_ref(member, bindings))
         .collect();
-    // The first member of a written intersection is `reference` itself, so a
-    // type parameter in that position is replaced here.
-    if !reference.intersection_with.is_empty()
-        && reference.arguments.is_empty()
-        && let Some(binding) = bindings.get(&reference.name)
-        && binding.union_with.is_empty()
-        && binding.value.is_none()
-        && binding.function.is_none()
-    {
-        result.name = binding.name.clone();
-        result.arguments = binding.arguments.clone();
-        result
-            .intersection_with
-            .extend(binding.intersection_with.iter().cloned());
-    }
     result.expression = reference
         .expression
         .as_deref()
@@ -702,6 +687,27 @@ pub fn substitute_alias_type_ref(
             span: template.span,
         })
     });
+    // The first member of a written union or intersection is `reference`
+    // itself, so a type parameter in that position is replaced here. The
+    // argument's own members stay in front of the ones written after it.
+    if (!reference.union_with.is_empty() || !reference.intersection_with.is_empty())
+        && reference.arguments.is_empty()
+        && let Some(binding) = bindings.get(&reference.name)
+    {
+        result.name = binding.name.clone();
+        result.arguments = binding.arguments.clone();
+        result.nullable = reference.nullable || binding.nullable;
+        result.value = binding.value.clone();
+        result.function = binding.function.clone();
+        result.fixed_size = binding.fixed_size.clone();
+        result.template = binding.template.clone();
+        result
+            .union_with
+            .splice(0..0, binding.union_with.iter().cloned());
+        result
+            .intersection_with
+            .splice(0..0, binding.intersection_with.iter().cloned());
+    }
     result
 }
 
