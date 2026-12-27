@@ -329,7 +329,7 @@ impl Checker<'_> {
         if self.mentions_type_param(ty, &mut HashSet::new()) {
             return None;
         }
-        self.lacks_equality(ty, &mut Vec::new(), equality::Compared::Operand)
+        self.lacks_equality(ty, equality::Compared::Operand)
             .map(|_| NO_EQUALITY)
     }
 

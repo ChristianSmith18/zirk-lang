@@ -1,0 +1,52 @@
+// An `inmut` binding keeps the literal of a value declared as literals; it is
+// still used as its base type.
+import { stdout } from std.io;
+
+type Choice = 1 | 2;
+
+fn takes_choice(choice: Choice): String { return "a choice"; }
+
+fn inspect(value: Choice): Void {
+    if value == 1 {
+        inmut selected = value;
+        inmut again = selected;
+        mut copy = value;
+        copy = copy + 10;
+        stdout.println(takes_choice(selected));
+        stdout.println(takes_choice(again));
+        stdout.println(selected + 1);
+        stdout.println(selected);
+        stdout.println("value {selected}");
+        stdout.println(selected.to_string());
+        stdout.println(copy);
+        inmut later: Fn() => Int32 = (): Int32 => selected + 2;
+        stdout.println(later());
+    }
+}
+
+class Holder { public inmut choice: Choice; public construct(choice: Choice) { this.choice = choice; } }
+
+fn field(holder: Holder): Void {
+    if holder.choice == 2 {
+        inmut selected = holder.choice;
+        stdout.println(takes_choice(selected));
+        stdout.println(holder.choice + selected);
+    }
+}
+
+fn count(n: Int32): Void {
+    if n == 1 {
+        mut total = n;
+        total = total + 1;
+        inmut kept = n;
+        stdout.println(total + kept);
+    }
+}
+
+fn main(): Void {
+    inspect(1);
+    field(Holder(2));
+    count(1);
+}
+
+main();

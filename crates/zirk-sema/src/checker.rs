@@ -1163,6 +1163,9 @@ pub struct CheckedProgram {
     /// Reads of a local or field that flow facts typed differently from its
     /// declaration.
     pub refined_reads: HashSet<Span>,
+    /// Reads typed as the base type of a literal they are known to hold, and
+    /// that literal. A union tells its alternatives apart by the literal.
+    pub narrowed_literals: HashMap<Span, Type>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -2909,6 +2912,12 @@ struct Checker<'a> {
     /// Reads whose narrowed literal type was widened to its base type, with
     /// the literal for the checks that depend on it.
     narrowed_literals: HashMap<Span, Type>,
+    /// The reads in `narrowed_literals` of a value whose declared type is
+    /// itself a literal or a union of literals.
+    literal_declared_reads: HashSet<Span>,
+    /// The bindings that kept a literal type no annotation asked for. Reading
+    /// one widens as reading a narrowed value does.
+    inferred_literal_bindings: HashSet<Span>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -3953,6 +3962,8 @@ impl<'a> Checker<'a> {
             mutex_view_lambdas: HashMap::new(),
             refined_reads: HashSet::new(),
             narrowed_literals: HashMap::new(),
+            literal_declared_reads: HashSet::new(),
+            inferred_literal_bindings: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -5025,6 +5036,7 @@ impl<'a> Checker<'a> {
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
             refined_reads: self.refined_reads,
+            narrowed_literals: self.narrowed_literals,
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -20473,7 +20485,7 @@ impl<'a> Checker<'a> {
                     );
                     Type::UNKNOWN
                 } else {
-                    inferred
+                    self.inferred_binding_type(stmt, inferred)
                 }
             }
             (None, None) => Type::UNKNOWN,
@@ -20555,6 +20567,35 @@ impl<'a> Checker<'a> {
             self.declare_local(binding);
         }
         self.binding_inferred = false;
+    }
+
+    /// The type a binding without annotation takes from a value of type
+    /// `value`: an immutable one keeps the literal of a value declared as
+    /// literals, a mutable one holds any value of the base type.
+    fn inferred_binding_type(&mut self, stmt: &LetStmt, value: Type) -> Type {
+        let span = stmt.init.as_ref().map(|init| init.span());
+        if stmt.mutability == zirk_ast::Mutability::Mutable {
+            return match value.without_null().base {
+                Base::Singleton(id) => match self.literal_base(id) {
+                    Some(base) if value.nullable => base.as_nullable(),
+                    Some(base) => base,
+                    None => value,
+                },
+                _ => value,
+            };
+        }
+        let kept = span
+            .filter(|span| self.literal_declared_reads.contains(span))
+            .and_then(|span| self.narrowed_literals.get(&span).copied())
+            .unwrap_or(value);
+        if matches!(kept.without_null().base, Base::Singleton(_)) {
+            self.inferred_literal_bindings.insert(stmt.pattern.span());
+            // Nothing operates on this read: it hands the literal over.
+            if let Some(span) = span {
+                self.expr_types.insert(span, kept);
+            }
+        }
+        kept
     }
 
     /// `mut first, second: String;` (roadmap Phase 4d) — the comma-grouped
@@ -24093,13 +24134,15 @@ impl<'a> Checker<'a> {
         }
 
         let path = FlowPath::local(resolved.binding.span);
-        if resolved.captured {
+        let (read, declared) = if resolved.captured {
             // A closure or concurrent body may run after the enclosing
             // refinement has changed. Captures therefore start from their
             // stable declared type; local flow facts are not closure facts.
-            self.flow_state
+            let declared = self
+                .flow_state
                 .declared(&path)
-                .unwrap_or(resolved.binding.ty)
+                .unwrap_or(resolved.binding.ty);
+            (declared, declared)
         } else {
             let declared = self
                 .flow_state
@@ -24109,15 +24152,26 @@ impl<'a> Checker<'a> {
             if read != declared {
                 self.refined_reads.insert(ident.span);
             }
-            self.widen_literal_read(ident.span, read, declared)
-        }
+            (read, declared)
+        };
+        let inferred = self
+            .inferred_literal_bindings
+            .contains(&resolved.binding.span);
+        self.widen_literal_read(ident.span, read, declared, inferred)
     }
 
     /// A value narrowed to a literal is used as its base type; the literal
     /// stays recorded for [`Self::literal_read`].
-    fn widen_literal_read(&mut self, span: Span, read: Type, declared: Type) -> Type {
-        // A declared literal type is the programmer's; only narrowing widens.
-        if read == declared {
+    fn widen_literal_read(
+        &mut self,
+        span: Span,
+        read: Type,
+        declared: Type,
+        inferred_literal: bool,
+    ) -> Type {
+        // A declared literal type is the programmer's; only narrowing widens,
+        // and reading a binding that inferred one.
+        if read == declared && !inferred_literal {
             return read;
         }
         let base = match read.without_null().base {
@@ -24143,10 +24197,24 @@ impl<'a> Checker<'a> {
             return read;
         };
         self.narrowed_literals.insert(span, read);
+        if self.is_literal_type(declared) {
+            self.literal_declared_reads.insert(span);
+        }
         if read.nullable {
             base.as_nullable()
         } else {
             base
+        }
+    }
+
+    /// Whether `ty` is a literal or a union of literals.
+    fn is_literal_type(&self, ty: Type) -> bool {
+        match ty.without_null().base {
+            Base::Singleton(_) => true,
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|member| matches!(member, Base::Singleton(_))),
+            _ => false,
         }
     }
 
@@ -28544,7 +28612,7 @@ impl<'a> Checker<'a> {
             if read != result {
                 self.refined_reads.insert(expr.span);
             }
-            self.widen_literal_read(expr.span, read, result)
+            self.widen_literal_read(expr.span, read, result, false)
         } else {
             result
         };
