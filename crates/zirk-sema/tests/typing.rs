@@ -13101,3 +13101,75 @@ fn names_that_cannot_be_mistaken_do_not_warn() {
         assert!(!rendered.contains("W0497"), "{source_text}\n{rendered}");
     }
 }
+
+/// A record can be changed through another alias, so no composition that holds
+/// one is a key; the diagnostic names the record and suggests a tuple.
+#[test]
+fn keys_that_hold_a_record_are_rejected_in_every_composition() {
+    let preamble = "type Row = { id: Int32 };\n\
+                    enum Wrapped { Value(row: Row), Empty }\n\
+                    enum Outer<T> { Some(value: T), Empty }\n\
+                    type Alias = Tuple<Int32, Row>;\n";
+    let keys = [
+        "Row",
+        "Row?",
+        "Tuple<Int32, Row>",
+        "Tuple<Boolean, Tuple<Row, String>>",
+        "Wrapped",
+        "Wrapped?",
+        "Outer<Row>",
+        "Outer<Tuple<Row, Int32>>",
+        "Row | String",
+        "Tuple<Int32, Row | String>",
+        "Alias",
+        "{ id: Int32 } & { name: String }",
+    ];
+    for key in keys {
+        for (family, declaration) in [
+            ("Set", format!("mut values: Set<{key}> = Set();")),
+            ("Map", format!("mut values: Map<{key}, Int32> = Map();")),
+        ] {
+            let output = rejected(&format!("{preamble}fn main(): Void {{ {declaration} }}"));
+            assert!(output.contains("unhashable"), "{family} {key}: {output}");
+            assert!(
+                output.contains("is a record") || output.contains("a record can"),
+                "{family} {key}: {output}"
+            );
+            assert!(output.contains("use a tuple"), "{family} {key}: {output}");
+        }
+    }
+}
+
+#[test]
+fn list_remove_by_position_has_the_element_type() {
+    accepted_body(
+        "mut wide: List<Int64> = List(1, 2);\n\
+         inmut at: Int64 = wide.remove(0);\n\
+         mut names: List<String> = List(\"a\", \"b\");\n\
+         inmut name: String = names.remove(0);\n\
+         inmut had: Boolean = names.remove(\"b\");\n\
+         mut numbers: List<Int32> = List(1, 2);\n\
+         inmut found: Boolean = numbers.remove(1);",
+    );
+    let output = rejected_body(
+        "mut names: List<String> = List(\"a\");\n\
+         inmut had: Boolean = names.remove(0);",
+    );
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+}
+
+#[test]
+fn array_and_list_constructors_infer_their_element_type() {
+    accepted_body(
+        "inmut names = List(\"a\", \"b\");\n\
+         inmut first: String = names[0];\n\
+         inmut numbers = Array(1, 2);\n\
+         inmut number: Int32 = numbers[0];\n\
+         inmut spread = List(0..3);\n\
+         inmut other: Int32 = spread[0];",
+    );
+    let output = rejected_body("inmut names = List(\"a\", 1);");
+    assert!(output.contains(codes::TYPE_MISMATCH.as_str()), "{output}");
+    let output = rejected_body("inmut names = List();");
+    assert!(output.contains("needs a known element type"), "{output}");
+}

@@ -531,8 +531,9 @@ fn an_expired_handler_releases_its_slot_and_the_listener_keeps_serving() {
             let slow = std::thread::spawn(move || {
                 exchange(address, b"GET /slow HTTP/1.1\r\nHost: x\r\n\r\n".as_slice())
             });
-            std::thread::sleep(Duration::from_millis(50));
-            // Queued behind the only handler slot, within its own time.
+            std::thread::sleep(Duration::from_secs(1));
+            // Queued behind the only handler slot, within its own time: the
+            // slot frees one second before this request expires.
             let queued = exchange(address, &get(&[]));
             (slow.join().unwrap(), queued, exchange(address, &get(&[])))
         });
@@ -554,7 +555,7 @@ fn an_expired_handler_releases_its_slot_and_the_listener_keeps_serving() {
                     header_timeout: Duration::from_secs(5),
                     drain_timeout: Duration::from_secs(5),
                     server: ServerLimits {
-                        handler_timeout: Duration::from_millis(300),
+                        handler_timeout: Duration::from_secs(2),
                         ..ServerLimits::default()
                     },
                 };

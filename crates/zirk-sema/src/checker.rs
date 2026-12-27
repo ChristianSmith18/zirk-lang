@@ -16402,6 +16402,17 @@ impl<'a> Checker<'a> {
             Base::Enum(id) => (self.enums[id as usize].variants.iter())
                 .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
                 .collect(),
+            Base::EnumInstance(id) => {
+                let instance = self.enum_instances[id as usize].clone();
+                let enum_ty = self.enums[instance.enum_id as usize].clone();
+                let substitutions: Vec<_> = (enum_ty.type_params.iter().copied())
+                    .zip(instance.args)
+                    .collect();
+                (enum_ty.variants.iter())
+                    .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                    .map(|field| self.substitute_type(field, &substitutions))
+                    .collect()
+            }
             _ => Vec::new(),
         };
         let mut walked = false;
@@ -16420,10 +16431,15 @@ impl<'a> Checker<'a> {
 
     fn reject_inferred_key(&mut self, family: &str, role: &str, ty: Type, span: Span) {
         let component = self.unhashable_component(ty);
-        let cause = if component == ty {
-            format!("a `{family}` {role} must have a coherent Hash and Equal implementation")
+        let (cause, help) = if let Some((cause, help)) = self.record_key_cause(ty, component) {
+            (cause, Some(help))
+        } else if component == ty {
+            (
+                format!("a `{family}` {role} must have a coherent Hash and Equal implementation"),
+                None,
+            )
         } else {
-            self.component_cause(component)
+            (self.component_cause(component), None)
         };
         let found = self.name(ty);
         self.error(
@@ -16431,8 +16447,30 @@ impl<'a> Checker<'a> {
             span,
             format!("`{family}` cannot use `{found}` as its {role} type"),
             cause,
-            None,
+            help,
         );
+    }
+
+    /// Why a key that is, or holds, a record is rejected, and what to use
+    /// instead. A record can be changed through another alias even where the
+    /// declared type shows only immutable properties, so its content cannot
+    /// place it in a `Map` or a `Set`.
+    fn record_key_cause(&self, ty: Type, component: Type) -> Option<(String, String)> {
+        if !matches!(component.base, Base::Shape(_)) {
+            return None;
+        }
+        let subject = if component == ty {
+            "a record".to_string()
+        } else {
+            format!(
+                "its component `{}` is a record, which",
+                self.name(component)
+            )
+        };
+        Some((
+            format!("{subject} can be changed through another alias, so its content is not stable"),
+            "use a tuple of the values that identify it, such as `(record.id, record.name)`".into(),
+        ))
     }
 
     fn component_cause(&self, component: Type) -> String {
@@ -16519,20 +16557,28 @@ impl<'a> Checker<'a> {
             && self.collection_hash_eq(key).is_none()
         {
             let found = self.name(key);
-            let object_key = matches!(key.base, Base::Object);
             let component = self.unhashable_component(key);
+            let (cause, help) = if matches!(key.base, Base::Object) {
+                (
+                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string(),
+                    Some("use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                )
+            } else if let Some((cause, help)) = self.record_key_cause(key, component) {
+                (cause, Some(help))
+            } else if component != key {
+                (self.component_cause(component), None)
+            } else {
+                (
+                    "a `Map` key must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string(),
+                    None,
+                )
+            };
             self.error(
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Map<{found}, ...>` has an unhashable key type"),
-                if object_key {
-                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string()
-                } else if component != key {
-                    self.component_cause(component)
-                } else {
-                    "a `Map` key must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string()
-                },
-                object_key.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                cause,
+                help,
             );
         }
         if !value.is_unknown()
@@ -16571,20 +16617,28 @@ impl<'a> Checker<'a> {
             && self.collection_hash_eq(element).is_none()
         {
             let found = self.name(element);
-            let object_element = matches!(element.base, Base::Object);
             let component = self.unhashable_component(element);
+            let (cause, help) = if matches!(element.base, Base::Object) {
+                (
+                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string(),
+                    Some("use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                )
+            } else if let Some((cause, help)) = self.record_key_cause(element, component) {
+                (cause, Some(help))
+            } else if component != element {
+                (self.component_cause(component), None)
+            } else {
+                (
+                    "a `Set` element must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string(),
+                    None,
+                )
+            };
             self.error(
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Set<{found}>` has an unhashable element type"),
-                if object_element {
-                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string()
-                } else if component != element {
-                    self.component_cause(component)
-                } else {
-                    "a `Set` element must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string()
-                },
-                object_element.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                cause,
+                help,
             );
         }
         self.pending_key_types.push((element, reference.span));
@@ -32231,9 +32285,56 @@ impl<'a> Checker<'a> {
         }))
     }
 
+    /// One value of an `Array` or `List` constructor, giving the element type
+    /// it contributes: what a spread or a range expands to, or its own type.
+    fn check_literal_element(&mut self, arg: &Arg, element: Type) -> Type {
+        if let Some(name) = &arg.name {
+            self.error(
+                codes::WRONG_ARGUMENT_COUNT,
+                name.span,
+                "a collection element cannot be named",
+                "remove the name",
+                None,
+            );
+        }
+        if !element.is_unknown() {
+            self.expected_type = Some(element);
+        }
+        let checked = self.check_expr(&arg.value);
+        if !arg.is_spread {
+            return self.range_element_type(checked).unwrap_or(checked);
+        }
+        self.element_type_of(checked).unwrap_or_else(|| {
+            let found = self.name(checked);
+            self.error(
+                codes::NOT_ITERABLE,
+                arg.span,
+                format!("spread source has type `{found}`, which is not iterable"),
+                "spread requires `Iterable<T>`",
+                None,
+            );
+            Type::UNKNOWN
+        })
+    }
+
     /// `Array<T>(capacity)` — the element type is taken from the expected
     /// type or an explicit `Array<T>` annotation; capacity must be an integer.
     fn check_array_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // `Array(a, b)` takes its element type from the first value, as `Set` does.
+        let mut inferred = 0;
+        let expected = expected.or_else(|| {
+            if !(expr.args.len() > 1
+                || expr
+                    .args
+                    .first()
+                    .is_some_and(|arg| arg.is_spread || matches!(arg.value, Expr::Range(_))))
+            {
+                return None;
+            }
+            inferred = 1;
+            let element = self.check_literal_element(&expr.args[0], Type::UNKNOWN);
+            Some(Type::of(Base::Array(self.intern_array_type(element))))
+        });
         let Some(expected) = expected else {
             self.error(
                 codes::UNKNOWN_TYPE,
@@ -32296,36 +32397,8 @@ impl<'a> Checker<'a> {
             }
         } else {
             // `Array(e0, e1, …)` — an element literal.
-            for arg in &expr.args {
-                if let Some(name) = &arg.name {
-                    self.error(
-                        codes::WRONG_ARGUMENT_COUNT,
-                        name.span,
-                        "an `Array` literal element cannot be named",
-                        "remove the name",
-                        None,
-                    );
-                }
-                self.expected_type = Some(element);
-                let checked = self.check_expr(&arg.value);
-                let arg_element = if arg.is_spread {
-                    match self.element_type_of(checked) {
-                        Some(spread_element) => spread_element,
-                        None => {
-                            let found = self.name(checked);
-                            self.error(
-                                codes::NOT_ITERABLE,
-                                arg.span,
-                                format!("spread source has type `{found}`, which is not iterable"),
-                                "spread requires `Iterable<T>`",
-                                None,
-                            );
-                            Type::UNKNOWN
-                        }
-                    }
-                } else {
-                    self.range_element_type(checked).unwrap_or(checked)
-                };
+            for arg in expr.args.iter().skip(inferred) {
+                let arg_element = self.check_literal_element(arg, element);
                 if !element.is_unknown() && !arg_element.is_unknown() {
                     self.expect_assignable(
                         element,
@@ -32460,6 +32533,16 @@ impl<'a> Checker<'a> {
 
     /// `List<T>()` — the element type is taken from the expected type.
     fn check_list_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // `List(a, b)` takes its element type from the first value, as `Set` does.
+        let mut inferred = 0;
+        let expected = expected.or_else(|| {
+            if expr.args.is_empty() {
+                return None;
+            }
+            inferred = 1;
+            let element = self.check_literal_element(&expr.args[0], Type::UNKNOWN);
+            Some(Type::of(Base::List(self.intern_list_type(element))))
+        });
         let Some(expected) = expected else {
             self.error(
                 codes::UNKNOWN_TYPE,
@@ -32490,36 +32573,8 @@ impl<'a> Checker<'a> {
             return expected;
         };
 
-        for arg in &expr.args {
-            if let Some(name) = &arg.name {
-                self.error(
-                    codes::WRONG_ARGUMENT_COUNT,
-                    name.span,
-                    "a `List` literal element cannot be named",
-                    "remove the name",
-                    None,
-                );
-            }
-            self.expected_type = Some(element);
-            let checked = self.check_expr(&arg.value);
-            let arg_element = if arg.is_spread {
-                match self.element_type_of(checked) {
-                    Some(spread_element) => spread_element,
-                    None => {
-                        let found = self.name(checked);
-                        self.error(
-                            codes::NOT_ITERABLE,
-                            arg.span,
-                            format!("spread source has type `{found}`, which is not iterable"),
-                            "spread requires `Iterable<T>`",
-                            None,
-                        );
-                        Type::UNKNOWN
-                    }
-                }
-            } else {
-                self.range_element_type(checked).unwrap_or(checked)
-            };
+        for arg in expr.args.iter().skip(inferred) {
+            let arg_element = self.check_literal_element(arg, element);
             if !element.is_unknown() && !arg_element.is_unknown() {
                 self.expect_assignable(
                     element,
@@ -34258,6 +34313,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(element)
             }
+            "is_empty" if expr.args.is_empty() => Some(Type::BOOLEAN),
             "count" => {
                 if !expr.args.is_empty() {
                     self.sequence_wrong_arity(expr, "count", 0);
@@ -34275,6 +34331,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "contains", 1);
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let value = self.check_expr(&expr.args[0].value);
                 if !value.is_unknown() && !element.accepts(value) {
                     self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
@@ -34409,9 +34466,16 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::VOID);
                 }
+                // A literal composite takes the element type. Numbers are
+                // left alone: their own type decides position or value.
+                if matches!(expr.args[0].value, Expr::Object(_) | Expr::Collection(_)) {
+                    self.expected_type = Some(element);
+                }
                 let arg = self.check_expr(&expr.args[0].value);
+                // An integer of another type than the elements is a position.
+                let position = matches!(arg.base, Base::Int(_)) && !arg.nullable && arg != element;
                 if !arg.is_unknown()
-                    && !matches!(arg.base, Base::Int(_))
+                    && !position
                     && !element.accepts(arg)
                     && self.assignable_relation(element, arg) != Ok(true)
                 {
@@ -34422,6 +34486,9 @@ impl<'a> Checker<'a> {
                         format!("found {}", self.name(arg)),
                         None,
                     );
+                }
+                if position {
+                    return Some(element);
                 }
                 if !arg.is_unknown() && element.accepts(arg) {
                     self.reject_element_equals(element, expr.span);
