@@ -53,15 +53,10 @@ pub fn compile(path: &Path, output_dir: &Path) -> Compilation {
 pub fn compile_editing(
     path: &Path,
     output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
     edit: crate::frontend::ProgramEdit<'_>,
 ) -> Compilation {
-    compile_internal(
-        path,
-        output_dir,
-        CodegenOptimizationLevel::None,
-        false,
-        edit,
-    )
+    compile_internal(path, output_dir, optimization, false, edit)
 }
 
 /// Compiles a source file at an explicit optimization level. `--release`

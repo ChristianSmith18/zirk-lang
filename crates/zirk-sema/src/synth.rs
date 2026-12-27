@@ -185,6 +185,80 @@ impl Synth {
         })
     }
 
+    /// `loop { body }`
+    pub(crate) fn forever(&mut self, body: Vec<Stmt>) -> Stmt {
+        let body = self.block(body);
+        Stmt::Loop(LoopStmt {
+            kind: LoopKind::Loop,
+            init: None,
+            condition: None,
+            step: None,
+            body,
+            span: self.span(),
+        })
+    }
+
+    /// `if condition { break; }`
+    pub(crate) fn break_when(&mut self, condition: Expr) -> Stmt {
+        let stop = Stmt::Break(JumpStmt { span: self.span() });
+        self.when(condition, vec![stop])
+    }
+
+    pub(crate) fn finally(&mut self, body: Vec<Stmt>, cleanup: Vec<Stmt>) -> Stmt {
+        let body = self.block(body);
+        let cleanup = self.block(cleanup);
+        Stmt::Try(TryStmt {
+            body,
+            catches: Vec::new(),
+            finally: Some(cleanup),
+            span: self.span(),
+        })
+    }
+
+    /// `match scrutinee { Ok(..) => { ok } Error(error) => { failed } }`
+    pub(crate) fn match_result(
+        &mut self,
+        scrutinee: Expr,
+        value: Option<&Ident>,
+        ok: Vec<Stmt>,
+        error: &Ident,
+        failed: Vec<Stmt>,
+    ) -> Stmt {
+        let value = match value {
+            Some(value) => Pattern::Binding(value.clone()),
+            None => Pattern::Wildcard(self.span()),
+        };
+        let arms = [
+            ("Ok", value, ok),
+            ("Error", Pattern::Binding(error.clone()), failed),
+        ]
+        .into_iter()
+        .map(|(variant, binding, body)| {
+            let pattern = Pattern::Variant(VariantPattern {
+                enum_name: self.name("Result"),
+                variant: self.name(variant),
+                bindings: vec![binding],
+                span: self.span(),
+            });
+            MatchArm {
+                pattern,
+                body: ArmBody::Block(self.block(body)),
+                span: self.span(),
+            }
+        })
+        .collect();
+        let matched = Expr::Match(MatchExpr {
+            scrutinee: Box::new(scrutinee),
+            with_binding: None,
+            arms,
+            acquisitions: Vec::new(),
+            body: None,
+            error: None,
+            span: self.span(),
+        });
+        self.statement(matched)
+    }
+
     pub(crate) fn catch(&mut self, ty: TypeRef, binding: Ident, body: Vec<Stmt>) -> CatchClause {
         let body = self.block(body);
         CatchClause {

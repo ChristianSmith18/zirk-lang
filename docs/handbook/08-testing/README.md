@@ -3,8 +3,9 @@
 Zirk separates unit, end-to-end, and benchmark workloads. Tests use ordinary public contracts, receive no private access, require explicit capabilities, and never enter release binaries.
 
 Test files are ordinary typed Zirk modules with runner-discovered decorators.
-`*.spec.zrk` owns unit tests and `*.e2e.zrk` owns end-to-end tests. The runner
-compiles them only for `zirk test`; application/library artifacts do not retain
+`*.spec.zrk` owns unit tests, `test/*.e2e.zrk` end-to-end tests and
+`*.bench.zrk` benchmarks. They are compiled only for `zirk test` and
+`zirk bench`; application/library artifacts do not retain
 test declarations or decorator metadata.
 
 The complete API—decorators, assertions, fixtures, filtering, reports, and

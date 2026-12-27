@@ -40,6 +40,33 @@ pub struct Failure {
     pub expected: String,
 }
 
+/// What a benchmark measured.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Samples {
+    /// Calls timed together in each sample.
+    pub iterations: u64,
+    /// Nanoseconds per call of each sample, as taken.
+    pub nanos: Vec<f64>,
+}
+
+impl Samples {
+    pub fn parse(iterations: &str, nanos: &str) -> Option<Self> {
+        let nanos = nanos
+            .split(',')
+            .map(|sample| {
+                sample
+                    .parse()
+                    .ok()
+                    .filter(|sample: &f64| sample.is_finite())
+            })
+            .collect::<Option<Vec<_>>>()?;
+        Some(Self {
+            iterations: iterations.parse().ok()?,
+            nanos,
+        })
+    }
+}
+
 #[derive(Debug)]
 pub struct CaseReport {
     pub name: String,
@@ -53,6 +80,9 @@ pub struct CaseReport {
     pub denials_omitted: u64,
     pub stdout: String,
     pub stderr: String,
+    /// What the runner did for the case, such as writing a snapshot.
+    pub notes: Vec<String>,
+    pub samples: Option<Samples>,
 }
 
 #[derive(Debug)]
@@ -117,6 +147,9 @@ pub fn human(files: &[FileReport], seed: Option<u64>) -> String {
                 escape_display(&case.name),
                 case.duration.as_millis()
             );
+            for note in &case.notes {
+                let _ = writeln!(out, "      {}", escape_display(note));
+            }
             if case.status == Status::Passed {
                 continue;
             }
@@ -203,6 +236,7 @@ pub fn json(files: &[FileReport], seed: Option<u64>) -> String {
                         })),
                         "denials": case.denials,
                         "denials_omitted": case.denials_omitted,
+                        "notes": case.notes,
                         "stdout": case.stdout,
                         "stderr": case.stderr,
                     })
@@ -362,6 +396,8 @@ mod tests {
                 denials_omitted: 0,
                 stdout: text.into(),
                 stderr: String::new(),
+                notes: vec![text.into()],
+                samples: None,
             }],
             error: None,
         }]

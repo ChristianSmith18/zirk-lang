@@ -28,6 +28,12 @@ fn intrinsic(callee: &ast::Expr) -> Option<ExternFn> {
             ],
             IrType::Void,
         ),
+        "$test_snapshot" => (
+            "zirk_rt_test_snapshot",
+            vec![IrType::String, IrType::String],
+            int,
+        ),
+        "$test_bench_batch" => ("zirk_rt_bench_batch", vec![], IrType::Int(IntWidth::I64)),
         _ => return None,
     };
     Some(ExternFn {
@@ -39,9 +45,15 @@ fn intrinsic(callee: &ast::Expr) -> Option<ExternFn> {
 
 /// The declarations a program that carries a test registry needs.
 pub(super) fn externs() -> impl Iterator<Item = ExternFn> {
-    ["$test_init", "$test_next", "$test_event"]
-        .into_iter()
-        .filter_map(|name| intrinsic(&ast::Expr::Path(ast::Ident::new(name, Span::new(0, 0)))))
+    [
+        "$test_init",
+        "$test_next",
+        "$test_event",
+        "$test_snapshot",
+        "$test_bench_batch",
+    ]
+    .into_iter()
+    .filter_map(|name| intrinsic(&ast::Expr::Path(ast::Ident::new(name, Span::new(0, 0)))))
 }
 
 impl FunctionLowering<'_> {

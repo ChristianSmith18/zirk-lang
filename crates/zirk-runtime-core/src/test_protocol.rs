@@ -6,8 +6,8 @@
 
 /// The case is about to run.
 pub const STARTED: u8 = 1;
-/// The case ended without failing.
-pub const PASSED: u8 = 2;
+/// The case is over, with whatever failures it reported before.
+pub const ENDED: u8 = 2;
 /// An assertion failed: message, location, actual, expected.
 pub const ASSERTION_FAILED: u8 = 3;
 /// The case threw something else: message, code.
@@ -20,11 +20,34 @@ pub const DENIED: u8 = 6;
 pub const OUTPUT: u8 = 7;
 /// Text the program wrote to standard error.
 pub const ERROR_OUTPUT: u8 = 8;
+/// An `after_each` or a fixture release failed: message, code.
+pub const CLEANUP_FAILED: u8 = 9;
+/// The `before_all` of the suite of this case is about to run.
+pub const SETUP_BEGIN: u8 = 10;
+/// It ended without failing.
+pub const SETUP_END: u8 = 11;
+/// The suite could not be set up: message, code.
+pub const SETUP_FAILED: u8 = 12;
+/// The `after_all` of the suite of this case is about to run.
+pub const TEARDOWN_BEGIN: u8 = 13;
+/// It ended, whether or not it failed.
+pub const TEARDOWN_END: u8 = 14;
+/// It failed: message, code.
+pub const TEARDOWN_FAILED: u8 = 15;
+/// Part of the value a snapshot assertion compares.
+pub const SNAPSHOT_PART: u8 = 16;
+/// The value is complete: empty, location.
+pub const SNAPSHOT: u8 = 17;
+/// What a benchmark measured: iterations per sample, then the nanoseconds of
+/// each sample separated by commas.
+pub const SAMPLES: u8 = 18;
 
 /// The descriptor of the pipe records are written to.
 pub const CHANNEL_VARIABLE: &str = "ZIRK_TEST_CHANNEL";
 /// The comma-separated numbers of the cases to run.
 pub const CASES_VARIABLE: &str = "ZIRK_TEST_CASES";
+/// How many samples each benchmark takes.
+pub const SAMPLES_VARIABLE: &str = "ZIRK_BENCH_SAMPLES";
 
 /// Longest text one field carries.
 pub const FIELD_LIMIT: usize = 64 * 1024;
@@ -112,7 +135,7 @@ fn parse(payload: &[u8]) -> Option<Record> {
         *field = String::from_utf8(text.to_vec()).ok()?;
         rest = tail;
     }
-    (rest.is_empty() && (STARTED..=ERROR_OUTPUT).contains(&kind)).then(|| Record {
+    (rest.is_empty() && (STARTED..=SAMPLES).contains(&kind)).then(|| Record {
         kind,
         case: u32::from_le_bytes(*case),
         fields,
@@ -151,7 +174,7 @@ mod tests {
         for bytes in [
             u32::MAX.to_le_bytes().to_vec(),
             0u32.to_le_bytes().to_vec(),
-            [5u32.to_le_bytes().as_slice(), &[PASSED, 0, 0, 0, 0]].concat(),
+            [5u32.to_le_bytes().as_slice(), &[ENDED, 0, 0, 0, 0]].concat(),
             encode(99, 0, ["", "", "", ""]),
         ] {
             let mut decoder = Decoder::default();

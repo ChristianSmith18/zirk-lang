@@ -455,19 +455,12 @@ fn zirk_test_says_what_it_could_not_run() {
         "invalid",
         &[
             ("broken.spec.zrk", "@test\nfn a(): Void { missing(); }\n"),
-            (
-                "later.spec.zrk",
-                "@suite\nclass S { @test works(): Void { } }\n\
-                 @test\nfn needs(value: Int32): Void { }\n\
-                 @test\nfn plain(): Void { }\n",
-            ),
+            ("later.spec.zrk", "@test\nfn plain(): Void { }\n"),
         ],
     );
     let (status, report) = zirk_test(&directory, &[]);
     assert_eq!(status, 2, "{report}");
     assert!(report.contains("`missing` is not declared"), "{report}");
-    assert!(report.contains("`needs` was not run"), "{report}");
-    assert!(report.contains("`@suite` is not supported yet"), "{report}");
     assert!(report.contains("passed plain"), "{report}");
     assert!(!report.contains("$test"), "{report}");
     let _ = std::fs::remove_dir_all(directory);
@@ -486,5 +479,256 @@ fn an_assertion_with_many_checks_does_not_disturb_the_next_one() {
     );
     let directory = fixture("many-checks", &[("many.spec.zrk", &source)]);
     assert_eq!(run(&directory.join("many.spec.zrk")), "\"a\" \"b\"\n");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+/// The cases of a JSON report with the text of their failure.
+#[cfg(unix)]
+fn failures(report: &str) -> Vec<(String, String)> {
+    let report: serde_json::Value = serde_json::from_str(report).expect("a JSON report");
+    report["files"]
+        .as_array()
+        .expect("files")
+        .iter()
+        .flat_map(|file| file["cases"].as_array().expect("cases"))
+        .map(|case| {
+            (
+                case["name"].as_str().expect("a name").to_string(),
+                case["failure"]["message"]
+                    .as_str()
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        })
+        .collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn fixtures_hooks_and_cases_run_in_their_order() {
+    let source = std::fs::read_to_string(sample("lifecycle.zrk")).expect("read sample");
+    let directory = fixture("lifecycle", &[("life.spec.zrk", &source)]);
+    let (status, report) = zirk_test(&directory, &["--report", "json"]);
+    assert_eq!(status, 1, "{report}");
+    let expected = [
+        ("releases_in_reverse", "failed"),
+        ("Stack > works", "failed"),
+        ("Stack > again", "passed"),
+        ("adds (2, 2, 4)", "passed"),
+        ("adds (3, 4, 7)", "passed"),
+        ("adds (1, 1, 3)", "failed"),
+        ("repeated (\"a\")", "passed"),
+        ("repeated (\"a\") #2", "passed"),
+    ]
+    .map(|(name, status)| (name.to_string(), status.to_string()));
+    assert_eq!(statuses(&report), expected, "{report}");
+
+    let parsed: serde_json::Value = serde_json::from_str(&report).expect("a JSON report");
+    let output = |case: usize| {
+        parsed["files"][0]["cases"][case]["stdout"]
+            .as_str()
+            .expect("output")
+            .to_string()
+    };
+    assert_eq!(
+        output(0),
+        "open first\nuses first\nopen second\nbody second\nclose second\nclose first\n"
+    );
+    // One suite object, set up once and prepared before each case.
+    assert_eq!(output(1), "before_each A+\nworks\nafter_each\n");
+    assert_eq!(output(2), "before_each A++\nagain\nafter_each\n");
+
+    let (_, report) = zirk_test(&directory, &["--tag", "math", "--report", "json"]);
+    assert_eq!(statuses(&report).len(), 3, "{report}");
+    // A seed keeps the cases of a suite together: it is set up once.
+    for seed in ["1", "2", "3", "4"] {
+        let (_, report) = zirk_test(&directory, &["--seed", seed, "--report", "json"]);
+        assert_eq!(statuses(&report), expected, "seed {seed}: {report}");
+    }
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn a_failing_or_crashing_hook_ends_what_depends_on_it_once() {
+    let source = r#"
+import { assert } from std.testing;
+
+@suite
+class Broken {
+    @before_all start() { assert.is_true(false); }
+    @test one() { }
+    @test two() { }
+}
+
+@suite
+class Crashing {
+    @before_all start() {
+        mut values: Array<Int32> = [1];
+        mut index = 3;
+        inmut value = values[index];
+    }
+    @test one() { }
+    @test two() { }
+}
+
+@suite
+class Spinning {
+    @before_each prepare(): Result<Void, String> { return Error("not prepared"); }
+    @test one() { }
+    @after_each cleanup(): Result<Void, String> { return Error("not cleaned"); }
+    @after_all stop() { assert.is_true(false); }
+}
+
+@suite
+class Dies {
+    @test one() { }
+    @test two() {
+        mut values: Array<Int32> = [1];
+        mut index = 3;
+        inmut value = values[index];
+    }
+    @test three() { }
+    @before_all start() { }
+}
+
+@test
+fn after(): Void { }
+"#;
+    let directory = fixture("hooks", &[("h.spec.zrk", source)]);
+    let (status, report) = zirk_test(&directory, &["--report", "json"]);
+    assert_eq!(status, 1, "{report}");
+    let expected = [
+        ("Broken > one", "failed"),
+        ("Broken > two", "failed"),
+        ("Crashing > one", "crashed"),
+        ("Crashing > two", "crashed"),
+        ("Spinning > one", "failed"),
+        ("Dies > one", "passed"),
+        ("Dies > two", "crashed"),
+        ("Dies > three", "passed"),
+        ("after", "passed"),
+    ]
+    .map(|(name, status)| (name.to_string(), status.to_string()));
+    assert_eq!(statuses(&report), expected, "{report}");
+    let failures = failures(&report);
+    assert!(
+        failures[1]
+            .1
+            .starts_with("`@before_all` of suite `Broken` failed: uncaught"),
+        "{report}"
+    );
+    assert!(failures[2].1.contains("status 70"), "{report}");
+    assert_eq!(
+        failures[4].1,
+        "returned Error: not prepared\ncleanup failed: returned Error: not cleaned"
+    );
+    assert!(
+        report.contains("`@after_all` of suite `Spinning` failed"),
+        "{report}"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn snapshots_change_only_with_the_flag() {
+    let source = |second: &str| {
+        format!(
+            "import {{ expect }} from std.testing;\n\
+             @test\nfn renders(): Void {{\n    expect(\"one\\ntwo\").to_match_snapshot();\n    expect({second}).to_match_snapshot();\n}}\n\
+             @test(name: \"a/b\")\nfn named(): Void {{ expect(1).to_match_snapshot(); }}\n"
+        )
+    };
+    let directory = fixture("snapshots", &[("s.spec.zrk", &source("42"))]);
+    let folder = directory.join("snapshots/s.spec.zrk");
+
+    let (status, report) = zirk_test(&directory, &[]);
+    assert_eq!(status, 1, "{report}");
+    assert!(report.contains("does not exist"), "{report}");
+    assert!(!directory.join("snapshots").exists());
+
+    let (status, report) = zirk_test(&directory, &["--update-snapshots"]);
+    assert_eq!(status, 1, "{report}");
+    assert!(report.contains("cannot name a snapshot"), "{report}");
+    assert!(
+        report.contains("snapshot written: snapshots/s.spec.zrk/renders.snap"),
+        "{report}"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("renders.snap")).expect("written"),
+        b"one\ntwo"
+    );
+    assert_eq!(
+        std::fs::read(folder.join("renders.2.snap")).expect("written"),
+        b"42"
+    );
+
+    std::fs::write(directory.join("s.spec.zrk"), source("43")).expect("write");
+    let (status, report) = zirk_test(&directory, &[]);
+    assert_eq!(status, 1, "{report}");
+    assert!(report.contains("expected: 42"), "{report}");
+    assert!(report.contains("actual: 43"), "{report}");
+    assert!(report.contains("s.spec.zrk:5:5"), "{report}");
+    assert_eq!(
+        std::fs::read(folder.join("renders.2.snap")).expect("kept"),
+        b"42"
+    );
+
+    let _ = zirk_test(&directory, &["--update-snapshots"]);
+    assert_eq!(
+        std::fs::read(folder.join("renders.2.snap")).expect("updated"),
+        b"43"
+    );
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[cfg(unix)]
+#[test]
+fn declarations_the_runner_cannot_follow_are_compile_errors() {
+    let source = r#"
+import { assert } from std.testing;
+
+@fixture
+fn one(): Int32 { return 1; }
+@fixture
+fn other(): Int32 { return 2; }
+@fixture
+fn loops(value: String): String { return value; }
+
+@test
+fn missing(value: Float64): Void { }
+@test
+fn ambiguous(value: Int32): Void { }
+@test
+fn cyclic(value: String): Void { }
+@test(cases: [(1, 2)])
+fn arity(a: Int32, b: Int32, c: Int32): Void { }
+@test
+fn hidden_result() { return Error("lost"); }
+
+@suite
+class Twice {
+    construct(value: Int32) { }
+    @before_each first() { }
+    @before_each second() { }
+    @after_all hook(value: Int32) { }
+}
+"#;
+    let directory = fixture("declarations", &[("d.spec.zrk", source)]);
+    let (passed, diagnostics) = check(&directory, "d.spec.zrk");
+    assert!(!passed, "{diagnostics}");
+    for text in [
+        "no `@fixture` in this file produces `Float64`",
+        "several fixtures produce `Int32`",
+        "needs itself",
+        "each case is a tuple of 3 values",
+        "`hidden_result` cannot be a test",
+        "`Twice` cannot be a suite",
+        "`@before_each` is declared twice",
+        "`hook` cannot be a hook",
+    ] {
+        assert!(diagnostics.contains(text), "no `{text}` in\n{diagnostics}");
+    }
     let _ = std::fs::remove_dir_all(directory);
 }

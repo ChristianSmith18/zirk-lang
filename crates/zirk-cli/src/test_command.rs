@@ -8,11 +8,15 @@ use std::sync::Arc;
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
+use zirk_codegen_llvm::CodegenOptimizationLevel;
 use zirk_diagnostics::RenderStyle;
-use zirk_sema::testing::{TestFileKind, TestRegistry, append_test_registry, test_file_kind};
+use zirk_sema::testing::{
+    TestCase, TestFileKind, TestRegistry, append_test_registry, test_file_kind,
+};
 
 use crate::test_child::{FileRun, run_file};
 use crate::test_report::{self, FileReport, Status, summarize};
+use crate::test_snapshot::Snapshots;
 
 pub const EXIT_PASSED: i32 = 0;
 pub const EXIT_FAILED: i32 = 1;
@@ -36,6 +40,7 @@ struct Options {
     seed: Option<u64>,
     jobs: usize,
     format: Format,
+    update_snapshots: bool,
 }
 
 fn parse(args: &[String]) -> Result<Options, String> {
@@ -47,12 +52,14 @@ fn parse(args: &[String]) -> Result<Options, String> {
         seed: None,
         jobs: std::thread::available_parallelism().map_or(1, usize::from),
         format: Format::Human,
+        update_snapshots: false,
     };
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let mut value = || args.next().ok_or_else(|| format!("`{arg}` needs a value"));
         match arg.as_str() {
             "--unit" => options.unit = true,
+            "--update-snapshots" => options.update_snapshots = true,
             "--e2e" => options.e2e = true,
             "--all" => (options.unit, options.e2e) = (true, true),
             "--file" => options.file = Some(value()?.into()),
@@ -91,7 +98,7 @@ fn parse(args: &[String]) -> Result<Options, String> {
 
 /// The directory of the project the command was started in, or that directory
 /// itself when no manifest is above it.
-fn root() -> std::io::Result<PathBuf> {
+pub(crate) fn root() -> std::io::Result<PathBuf> {
     let current = std::env::current_dir()?;
     Ok(current
         .ancestors()
@@ -102,7 +109,11 @@ fn root() -> std::io::Result<PathBuf> {
 
 /// The test files under `directory`, in path order. Hidden directories, build
 /// output and symbolic links are not followed.
-fn discover(directory: &Path, options: &Options, found: &mut Vec<PathBuf>) -> std::io::Result<()> {
+pub(crate) fn discover(
+    directory: &Path,
+    selects: &dyn Fn(&Path) -> bool,
+    found: &mut Vec<PathBuf>,
+) -> std::io::Result<()> {
     let mut entries = std::fs::read_dir(directory)?.collect::<Result<Vec<_>, _>>()?;
     entries.sort_by_key(std::fs::DirEntry::file_name);
     for entry in entries {
@@ -113,9 +124,9 @@ fn discover(directory: &Path, options: &Options, found: &mut Vec<PathBuf>) -> st
         if kind.is_dir() {
             // A nested project has tests of its own.
             if !name.starts_with('.') && name != "target" && !path.join(".zkinit").is_file() {
-                discover(&path, options, found)?;
+                discover(&path, selects, found)?;
             }
-        } else if kind.is_file() && selects(options, &path) {
+        } else if kind.is_file() && selects(&path) {
             found.push(path);
         }
     }
@@ -130,19 +141,24 @@ fn selects(options: &Options, path: &Path) -> bool {
     }
 }
 
-struct Compiled {
-    executable: PathBuf,
-    registry: TestRegistry,
+pub(crate) struct Compiled {
+    pub executable: PathBuf,
+    pub registry: TestRegistry,
 }
 
-fn compile(path: &Path, output: &Path) -> Result<Compiled, String> {
+pub(crate) fn compile(
+    path: &Path,
+    output: &Path,
+    optimization: CodegenOptimizationLevel,
+) -> Result<Compiled, String> {
     let registry = RefCell::new(TestRegistry::default());
     let Some(kind) = test_file_kind(path) else {
         return Err("this is not a test file".into());
     };
-    let compilation = crate::driver::compile_editing(path, output, &|program, sources| {
-        *registry.borrow_mut() = append_test_registry(program, sources, kind);
-    });
+    let compilation =
+        crate::driver::compile_editing(path, output, optimization, &|program, sources| {
+            *registry.borrow_mut() = append_test_registry(program, sources, kind);
+        });
     match compilation.executable {
         Some(executable) => Ok(Compiled {
             executable,
@@ -152,8 +168,32 @@ fn compile(path: &Path, output: &Path) -> Result<Compiled, String> {
     }
 }
 
-/// A repeatable order: the same seed visits the same cases the same way.
-fn shuffle(order: &mut [u32], mut state: u64) {
+/// The selected cases in the order to run them: those of a suite together,
+/// the groups and the cases of each shuffled when a seed is given.
+fn order_cases(cases: &[TestCase], tags: &[String], seed: Option<u64>) -> Vec<u32> {
+    let mut groups: Vec<Vec<u32>> = Vec::new();
+    let mut suite = None;
+    for (number, case) in (0..).zip(cases) {
+        if !tags.is_empty() && !case.tags.iter().any(|tag| tags.contains(tag)) {
+            continue;
+        }
+        match groups.last_mut() {
+            Some(group) if case.suite.is_some() && case.suite == suite => group.push(number),
+            _ => groups.push(vec![number]),
+        }
+        suite = case.suite;
+    }
+    if let Some(seed) = seed {
+        for group in &mut groups {
+            shuffle(group, seed);
+        }
+        shuffle(&mut groups, seed);
+    }
+    groups.concat()
+}
+
+/// A repeatable order: the same seed visits the same items the same way.
+fn shuffle<T>(order: &mut [T], mut state: u64) {
     for last in (1..order.len()).rev() {
         // SplitMix64.
         state = state.wrapping_add(0x9e37_79b9_7f4a_7c15);
@@ -173,18 +213,12 @@ fn run_compiled(
     interrupted: &AtomicBool,
 ) -> Result<FileReport, String> {
     let cases = &compiled.registry.cases;
-    let mut order = (0..cases.len() as u32)
-        .filter(|&case| {
-            options.tags.is_empty()
-                || cases[case as usize]
-                    .tags
-                    .iter()
-                    .any(|tag| options.tags.contains(tag))
-        })
-        .collect::<Vec<_>>();
-    if let Some(seed) = options.seed {
-        shuffle(&mut order, seed);
-    }
+    let order = order_cases(cases, &options.tags, options.seed);
+    let snapshots = Snapshots::new(
+        path,
+        options.update_snapshots,
+        cases.iter().map(|case| case.snapshot.as_str()),
+    );
     let token =
         crate::approvals::runtime_token_for_path(path).map_err(|error| error.to_string())?;
     let environment =
@@ -198,6 +232,8 @@ fn run_compiled(
             executable: &compiled.executable,
             cases,
             interrupted,
+            suites: &compiled.registry.suites,
+            snapshots: Some(&snapshots),
         },
         order,
     )?;
@@ -205,22 +241,16 @@ fn run_compiled(
         path: path.to_path_buf(),
         discovered: cases.len(),
         cases: outcome.cases.into_values().collect(),
-        error: compiled
-            .registry
-            .unsupported
-            .iter()
-            .cloned()
-            .chain(outcome.error)
-            .reduce(|all, next| format!("{all}\n{next}")),
+        error: outcome.error,
     })
 }
 
 /// A directory only this user can reach, for the test executables. It is
 /// removed when the run ends, however it ends.
-struct Scratch(PathBuf);
+pub(crate) struct Scratch(pub PathBuf);
 
 impl Scratch {
-    fn create() -> std::io::Result<Self> {
+    pub(crate) fn create() -> std::io::Result<Self> {
         use std::os::unix::fs::DirBuilderExt;
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -238,7 +268,7 @@ impl Drop for Scratch {
     }
 }
 
-fn failed_file(path: &Path, error: String) -> FileReport {
+pub(crate) fn failed_file(path: &Path, error: String) -> FileReport {
     FileReport {
         path: path.to_path_buf(),
         discovered: 0,
@@ -278,7 +308,7 @@ fn execute(options: &Options) -> Result<i32, String> {
         None => {
             let root = root().map_err(|error| error.to_string())?;
             let mut found = Vec::new();
-            discover(&root, options, &mut found)
+            discover(&root, &|path| selects(options, path), &mut found)
                 .map_err(|error| format!("could not search `{}`: {error}", root.display()))?;
             found
         }
@@ -299,7 +329,7 @@ fn execute(options: &Options) -> Result<i32, String> {
             }
             let output = scratch.0.join(index.to_string());
             std::fs::create_dir(&output).map_err(|error| error.to_string())?;
-            compile(path, &output)
+            compile(path, &output, CodegenOptimizationLevel::None)
         })
         .collect::<Vec<_>>();
     let invalid = compiled.iter().any(Result::is_err);

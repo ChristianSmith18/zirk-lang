@@ -31,3 +31,5 @@ mod test_child;
 pub mod test_command;
 #[cfg(all(feature = "backend", unix))]
 mod test_report;
+#[cfg(all(feature = "backend", unix))]
+mod test_snapshot;
