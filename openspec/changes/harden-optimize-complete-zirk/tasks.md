@@ -108,6 +108,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
 - [ ] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
 - [ ] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
+- [ ] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
+- [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
 
 ## 9. Testing tools
 
