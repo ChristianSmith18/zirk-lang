@@ -12,11 +12,23 @@ use std::collections::HashSet;
 
 use super::*;
 
-/// How deeply a type built from type arguments may nest before the program is
-/// taken to be expanding it without end.
-const TYPE_DEPTH_LIMIT: usize = 8;
-/// How many types one equality question may visit.
-const TYPE_VISIT_LIMIT: usize = 256;
+/// How deeply a type may nest, and how many types it may name once written
+/// out, before the program is taken to be expanding it without end. A type
+/// with many members side by side stays within both.
+const TYPE_DEPTH_LIMIT: usize = 64;
+const TYPE_SIZE_LIMIT: usize = 4096;
+/// How many comparisons over type parameters one program may add up to, which
+/// only a generic expanding its type arguments in several ways can exceed.
+const OBLIGATION_LIMIT: usize = 10_000;
+
+/// Why a type cannot be compared.
+#[derive(Clone, Copy)]
+pub(super) enum Lack {
+    /// This type inside it has no equality.
+    Equality(Type),
+    /// It expands too far to be checked.
+    Expansion,
+}
 
 /// Where a value being compared sits.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -40,7 +52,11 @@ impl Checker<'_> {
             self.equality_obligations.push((span, ty));
             return;
         }
-        if let Some(culprit) = self.lacks_equality(ty, &mut Vec::new(), Compared::Operand) {
+        if let Some(lack) = self.lacks_equality(ty, &mut Vec::new(), Compared::Operand) {
+            let culprit = match lack {
+                Lack::Equality(culprit) => culprit,
+                Lack::Expansion => return self.equality_too_large(span),
+            };
             let name = self.name(culprit);
             let help = (culprit != ty.without_null())
                 .then(|| "compare identity with `is`, or give the type `_equals`".into());
@@ -83,11 +99,13 @@ impl Checker<'_> {
                     continue;
                 }
                 if self.mentions_type_param(solved, &mut HashSet::new()) {
-                    // A generic that calls itself with a larger type would
-                    // otherwise add obligations for ever.
-                    if self.nesting(solved, TYPE_DEPTH_LIMIT + 1) <= TYPE_DEPTH_LIMIT
-                        && seen.insert((*span, solved))
-                    {
+                    if seen.insert((*span, solved)) {
+                        // A generic that calls itself with a larger type
+                        // would otherwise add obligations for ever.
+                        if self.expands_too_far(solved) || seen.len() > OBLIGATION_LIMIT {
+                            self.equality_too_large(*span);
+                            return;
+                        }
                         pending.push((*span, solved));
                     }
                     continue;
@@ -105,7 +123,14 @@ impl Checker<'_> {
                 let culprit = if rejected || solved.admits_null() {
                     Some(solved)
                 } else {
-                    self.lacks_equality(solved, &mut Vec::new(), Compared::Operand)
+                    match self.lacks_equality(solved, &mut Vec::new(), Compared::Operand) {
+                        Some(Lack::Equality(culprit)) => Some(culprit),
+                        Some(Lack::Expansion) => {
+                            self.equality_too_large(*span);
+                            return;
+                        }
+                        None => None,
+                    }
                 };
                 if let Some(culprit) = culprit
                     && reported.insert((*span, culprit))
@@ -158,16 +183,36 @@ impl Checker<'_> {
         }
     }
 
-    fn nesting(&self, ty: Type, limit: usize) -> usize {
-        if limit == 0 {
-            return 0;
+    fn expands_too_far(&self, ty: Type) -> bool {
+        let (depth, size) = self.extent(ty, &mut HashMap::new());
+        depth > TYPE_DEPTH_LIMIT || size > TYPE_SIZE_LIMIT
+    }
+
+    /// The nesting of `ty` and the number of types it names once written out.
+    /// A type that contains itself counts once.
+    fn extent(&self, ty: Type, known: &mut HashMap<Base, (usize, usize)>) -> (usize, usize) {
+        if let Some(extent) = known.get(&ty.base) {
+            return *extent;
         }
-        1 + self
-            .parts(ty)
-            .into_iter()
-            .map(|part| self.nesting(part, limit - 1))
-            .max()
-            .unwrap_or(0)
+        known.insert(ty.base, (0, 0));
+        let (mut depth, mut size) = (0, 1usize);
+        for part in self.parts(ty) {
+            let (nested, count) = self.extent(part, known);
+            depth = depth.max(nested);
+            size = size.saturating_add(count);
+        }
+        known.insert(ty.base, (depth + 1, size));
+        (depth + 1, size)
+    }
+
+    fn equality_too_large(&mut self, span: Span) {
+        self.error(
+            codes::TYPE_COMPUTATION_LIMIT,
+            span,
+            "cannot tell whether this type defines equality",
+            "comparing it expands its type arguments without end",
+            Some("compare the values of a type that does not expand itself".into()),
+        );
     }
 
     pub(super) fn mentions_type_param(&self, ty: Type, seen: &mut HashSet<Base>) -> bool {
@@ -181,50 +226,53 @@ impl Checker<'_> {
                 .any(|part| self.mentions_type_param(part, seen))
     }
 
-    /// The type inside `ty` that has no equality, if there is one.
+    /// Why `ty` cannot be compared, if it cannot.
     pub(super) fn lacks_equality(
         &mut self,
         ty: Type,
         seen: &mut Vec<(Type, bool)>,
         place: Compared,
-    ) -> Option<Type> {
+    ) -> Option<Lack> {
         let ty = ty.without_null();
         let visit = (ty, place == Compared::Element);
-        if seen.contains(&visit) || seen.len() >= TYPE_VISIT_LIMIT {
+        if seen.contains(&visit) {
             return None;
         }
         seen.push(visit);
+        if self.expands_too_far(ty) {
+            return Some(Lack::Expansion);
+        }
         let (members, place): (Vec<Type>, Compared) = match ty.base {
-            Base::Class(id) if self.is_secret(id) => return Some(ty),
+            Base::Class(id) if self.is_secret(id) => return Some(Lack::Equality(ty)),
             // As an operand these have their own rules.
             Base::Class(id) => {
                 let class = &self.classes[id as usize];
                 let lacks = place == Compared::Element
                     && class.kind == ClassKind::Class
                     && class.method("_equals").is_none();
-                return lacks.then_some(ty);
+                return lacks.then_some(Lack::Equality(ty));
             }
             Base::Instance(id) => {
                 let class = self.generic_instances[id as usize].class;
                 let lacks = place == Compared::Element
                     && self.classes[class as usize].method("_equals").is_none();
-                return lacks.then_some(ty);
+                return lacks.then_some(Lack::Equality(ty));
             }
             Base::Contract(_) | Base::ContractInstance(_) | Base::Dynamic => {
-                return (place == Compared::Element).then_some(ty);
+                return (place == Compared::Element).then_some(Lack::Equality(ty));
             }
-            Base::Object => return (place != Compared::Member).then_some(ty),
+            Base::Object => return (place != Compared::Member).then_some(Lack::Equality(ty)),
             Base::Function(_)
             | Base::Job(_)
             | Base::Channel(_)
             | Base::Atomic(_)
             | Base::Mutex(_)
-            | Base::PriorityQueue(_) => return Some(ty),
+            | Base::PriorityQueue(_) => return Some(Lack::Equality(ty)),
             Base::Union(id) => {
                 let literal = self.unions[id as usize]
                     .iter()
                     .all(|member| matches!(member, Base::Singleton(_)));
-                return (!literal).then_some(ty);
+                return (!literal).then_some(Lack::Equality(ty));
             }
             Base::Array(id) => (vec![self.array_types[id as usize]], Compared::Element),
             Base::List(id) | Base::Deque(id) | Base::Queue(id) | Base::Stack(id) => {

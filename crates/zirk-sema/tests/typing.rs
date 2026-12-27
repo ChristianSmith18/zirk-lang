@@ -12915,3 +12915,46 @@ fn names_that_cannot_be_mistaken_do_not_warn() {
         assert!(!rendered.contains("W0497"), "{source_text}\n{rendered}");
     }
 }
+
+#[test]
+fn equality_of_an_endlessly_expanding_enum_is_rejected() {
+    let errors = rejected(
+        "import { List } from std.collections;\n\
+         enum Tower<T> { Top(value: T), Floor(next: Tower<Tuple<T, T>>) }\n\
+         fn main(): Void { inmut a: Tower<Int32> = Tower.Top(1); inmut b = a == a; }",
+    );
+    assert!(errors.contains("cannot tell whether"), "{errors}");
+}
+
+#[test]
+fn equality_reached_through_an_expanding_generic_is_rejected() {
+    let errors = rejected(
+        "fn grow<T>(value: T, depth: Int32): Boolean {\n\
+             if depth == 0 { return value == value; }\n\
+             return grow((value, value), depth - 1);\n\
+         }\n\
+         fn main(): Void { inmut b = grow(1, 3); }",
+    );
+    assert!(errors.contains("cannot tell whether"), "{errors}");
+}
+
+#[test]
+fn equality_looks_at_every_member_of_a_wide_enum() {
+    let records: String = (0..300)
+        .map(|index| format!("type Part{index} = {{ part{index}: Int32 }};\n"))
+        .collect();
+    let variants: Vec<String> = (0..300)
+        .map(|index| format!("V{index}(value: Part{index})"))
+        .collect();
+    let program = |last: &str| {
+        format!(
+            "import {{ PriorityQueue }} from std.collections;\n{records}enum Wide {{ {}{last} }}\n\
+             fn same(a: Wide, b: Wide): Boolean {{ return a == b; }}\n\
+             fn main(): Void {{ }}",
+            variants.join(", ")
+        )
+    };
+    accepted(&program(""));
+    let errors = rejected(&program(", Run(queue: PriorityQueue<Int32>)"));
+    assert!(errors.contains("does not define equality"), "{errors}");
+}
