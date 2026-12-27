@@ -18450,3 +18450,27 @@ fn a_void_static_method_of_an_imported_class_is_a_statement() {
     );
     assert_eq!(String::from_utf8_lossy(&output.stdout), "imported\nopen\n");
 }
+
+/// The browser interpreter has no job handles, so this case is native only.
+#[test]
+fn a_narrowed_field_cleared_by_a_task_is_tested_again() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         class Box { mut text: String?; construct(text: String?) { this.text = text; } }\n\
+         fn cleared(box: Box): Boolean { box.text = null; return true; }\n\
+         fn main(): Void {\n\
+             mut box: Box = Box(\"one\");\n\
+             inmut alias = box;\n\
+             if box.text != null {\n\
+                 concurrent { mut done: Boolean = cleared(alias); }\n\
+                 try { mut text: String = box.text; stdout.println(text); }\n\
+                 catch InvalidCastError(_) { stdout.println(\"cleared\"); }\n\
+             }\n\
+         }\n\
+         main();\n",
+        "narrowed_field_task",
+        &[],
+    );
+
+    assert_eq!(normalize(&output.stdout), "cleared\n", "{}", output.stderr);
+}

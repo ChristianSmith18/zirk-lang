@@ -5761,6 +5761,8 @@ struct FunctionLowering<'a> {
     enum_instance_base: u32,
     /// Concrete type arguments for one monomorphized generic function body.
     type_substitution: HashMap<u32, Type>,
+    /// The slots of `inmut` locals.
+    read_only_slots: HashSet<SlotId>,
 
     slots: Vec<Slot>,
     blocks: Vec<Block>,
@@ -6212,6 +6214,7 @@ impl<'a> FunctionLowering<'a> {
             instance_base,
             enum_instance_base,
             type_substitution: HashMap::new(),
+            read_only_slots: HashSet::new(),
             slots: Vec::new(),
             blocks: Vec::new(),
             current: BlockId(0),
@@ -8754,7 +8757,15 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt) {
         match stmt {
-            ast::Stmt::Let(s) => self.lower_let(s),
+            ast::Stmt::Let(s) => {
+                self.lower_let(s);
+                if s.mutability != ast::Mutability::Mutable
+                    && let ast::Pattern::Binding(name) = &s.pattern
+                    && let Some(slot) = self.try_lookup_slot(&name.name)
+                {
+                    self.read_only_slots.insert(slot);
+                }
+            }
             ast::Stmt::MultiLet(s) => self.lower_multi_let(s),
             ast::Stmt::Assign(s) => self.lower_assign(s),
             ast::Stmt::MultiAssign(s) => self.lower_multi_assign(s),
@@ -11003,6 +11014,11 @@ impl<'a> FunctionLowering<'a> {
     // --- Expressions ------------------------------------------------------
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
+        // The one place a narrowed nullable local or field is unwrapped, so
+        // every read of it sees the present value.
+        if let Some(narrowed) = self.narrowed_place_type(expr) {
+            return self.lower_narrowed_read(expr, narrowed);
+        }
         if let ast::Expr::Call(call) = expr
             && self.is_ordered_sequence_method_call(call)
         {
@@ -32882,6 +32898,8 @@ impl<'a> FunctionLowering<'a> {
                 // operand held across one of these must go through a slot
                 // exactly like it would across a plain `&&`.
                 (matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
+                    // `null` has no type of its own to ask for.
+                    && !matches!(*e.left, ast::Expr::Null(_))
                     && matches!(
                         self.type_of(&e.left, e.left.span()),
                         IrType::Value(_)
@@ -32924,6 +32942,7 @@ impl<'a> FunctionLowering<'a> {
             // same discriminant in one arm).
             ast::Expr::Field(e) => {
                 e.safe
+                    || self.tests_presence(expr)
                     || self.opens_blocks(&e.object)
                     || self.semantic_type(&e.object).is_some_and(|ty| {
                         matches!(
@@ -32955,6 +32974,7 @@ impl<'a> FunctionLowering<'a> {
                 ast::InterpolatedPart::Expr(inner) => self.to_string_opens_blocks(inner),
                 ast::InterpolatedPart::Literal(_) => false,
             }),
+            ast::Expr::Path(_) => self.tests_presence(expr),
             ast::Expr::Object(r) => r.elements.iter().any(|e| match e {
                 ast::ObjectLiteralElement::Field(f) => {
                     f.dynamic_key
@@ -33909,19 +33929,18 @@ impl<'a> FunctionLowering<'a> {
         } else {
             &expr.left
         };
-        let value = self.lower_expr(value_expr);
-        let is_nullable = matches!(
-            self.type_of(value_expr, value_expr.span()),
-            IrType::Nullable(_)
-        );
-        let is_null = if is_nullable {
+        // A narrowed place is asked for what it holds now.
+        let (value, ty) = if self.narrowed_place_type(value_expr).is_some() {
+            let value = self.lower_expr_unprojected(value_expr);
+            (value, self.type_of_operand(value))
+        } else {
+            let value = self.lower_expr(value_expr);
+            (value, self.type_of(value_expr, value_expr.span()))
+        };
+        let is_null = if matches!(ty, IrType::Nullable(_)) {
             self.emit(InstKind::IsNull(value), IrType::Boolean, span)
         } else {
-            self.emit(
-                InstKind::ConstBool(matches!(&*expr.left, ast::Expr::Null(_))),
-                IrType::Boolean,
-                span,
-            )
+            self.emit(InstKind::ConstBool(false), IrType::Boolean, span)
         };
         if expr.op == ast::BinaryOp::Eq {
             is_null
@@ -38069,7 +38088,8 @@ impl<'a> FunctionLowering<'a> {
                 if matches!(&*e.callee, ast::Expr::Path(_)) && !self.is_callable_call(e) && {
                     let name = self.callee_name(e);
                     self.signature_return(&name)
-                } == IrType::Void =>
+                }
+                    == IrType::Void =>
             {
                 let span = expr.span();
                 let name = self.callee_name(e).to_string();
@@ -40391,6 +40411,109 @@ impl<'a> FunctionLowering<'a> {
             .expect("a verified program only calls declared functions")
     }
 
+    /// Reads a place the checker narrowed, as its present value.
+    ///
+    /// The checker's proof only holds by itself for a place nothing can write.
+    /// Any other one is tested again here, and a `null` throws
+    /// `InvalidCastError` instead of being read as a value.
+    fn lower_narrowed_read(&mut self, expr: &ast::Expr, narrowed: IrType) -> Operand {
+        let span = expr.span();
+        let stored = self.lower_expr_unprojected(expr);
+        let stored_ty = self.type_of_operand(stored);
+        let IrType::Nullable(base) = stored_ty else {
+            return stored;
+        };
+        if !narrows_to(base.inner(), narrowed) {
+            return stored;
+        }
+        if self.is_read_only_place(expr) {
+            return self.emit(InstKind::Unwrap(stored), base.inner(), span);
+        }
+
+        let holder = self.spill(stored, stored_ty, span);
+        let held = self.emit(InstKind::Load(holder), stored_ty, span);
+        let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+        let fail = self.new_block();
+        let present = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: absent,
+            then_block: fail,
+            else_block: present,
+        });
+
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("the checker registers the native exception hierarchy");
+        self.throw_native_failure(
+            native.invalid_cast,
+            "a value checked against null is null again",
+            span,
+        );
+
+        self.current = present;
+        let held = self.emit(InstKind::Load(holder), stored_ty, span);
+        self.emit(InstKind::Unwrap(held), base.inner(), span)
+    }
+
+    /// Whether nothing can write the place between a null check and a read: an
+    /// `inmut` local, `this`, or an immutable field reached through those.
+    fn is_read_only_place(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::This(_) => true,
+            ast::Expr::Path(path) => self
+                .try_lookup_slot(&path.name)
+                .is_some_and(|slot| self.read_only_slots.contains(&slot)),
+            ast::Expr::Field(field) => {
+                let class = match self.semantic_type(&field.object).map(|ty| ty.base) {
+                    Some(Base::Class(id)) => id,
+                    Some(Base::Instance(id)) => self.checked.generic_instances[id as usize].class,
+                    _ => return false,
+                };
+                self.checked.classes[class as usize]
+                    .field(&field.name.name)
+                    .is_some_and(|info| info.mutability != ast::Mutability::Mutable)
+                    && self.is_read_only_place(&field.object)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether [`Self::lower_narrowed_read`] branches to test the place.
+    fn tests_presence(&self, expr: &ast::Expr) -> bool {
+        self.narrowed_place_type(expr).is_some() && !self.is_read_only_place(expr)
+    }
+
+    /// The checked type of a read of a local or field, when the checker proved
+    /// it present.
+    fn narrowed_place_type(&self, expr: &ast::Expr) -> Option<IrType> {
+        let span = match expr {
+            ast::Expr::Path(path) if self.try_lookup_slot(&path.name).is_some() => path.span,
+            ast::Expr::Field(field) if !field.safe => field.span,
+            _ => return None,
+        };
+        if self.checked.result_projections.contains_key(&span) {
+            return None;
+        }
+        let ty = substitute_specialized_type(
+            self.checked,
+            *self.checked.expr_types.get(&span)?,
+            &self.type_substitution,
+        );
+        // A class specialization reads `T` and `T?` alike here, so a type
+        // still naming a parameter says nothing about what is stored.
+        if type_contains_param(self.checked, ty, &mut HashSet::new())
+            || ty.is_unknown()
+            || ty.nullable
+            || matches!(ty.base, Base::Null | Base::Never)
+        {
+            return None;
+        }
+        let narrowed = self.ir_type(ty);
+        (!matches!(narrowed, IrType::Nullable(_) | IrType::Void)).then_some(narrowed)
+    }
+
     /// Derives the type of an expression from the shape of the tree.
     ///
     /// Total on a verified program. It is derivation, not checking: everything
@@ -41728,4 +41851,15 @@ fn callee_ident(call: &ast::CallExpr) -> &ast::Ident {
         ast::Expr::Path(ident) => ident,
         _ => unreachable!("a verified program calls a name or a closure value"),
     }
+}
+
+/// Whether a value stored as `present?` can be read as `narrowed` once unwrapped.
+fn narrows_to(present: IrType, narrowed: IrType) -> bool {
+    let reference = |ty| {
+        matches!(
+            ty,
+            IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+        )
+    };
+    present == narrowed || (reference(present) && reference(narrowed))
 }
