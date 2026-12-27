@@ -25,6 +25,14 @@ again. `zirk permissions approve` no longer creates a project-wide grant; it
 reports that consent is requested for the exact resource when code reaches the
 operation.
 
+`inspect` also lists the `extern` functions declared by the application and by
+each package. `diff` reports the native functions added or removed since the
+last signed approval; with no approval yet, every one is reported as added.
+
+Invisible, control, and separator characters in any value these commands or the
+prompt display appear as visible escapes such as `\n` or `\u{202e}`, and a
+backslash appears as `\\`.
+
 ## First use
 
 At an unapproved protected operation, an interactive terminal displays the
@@ -33,6 +41,13 @@ dependency path, then asks for `y` or `n`. `y` persists only that exact scope
 and permits the current operation. `n` stores no consent and denies that
 operation. A non-interactive run denies the operation immediately and does not
 hang or infer approval.
+
+Consent belongs to the requester named in the prompt. Approving an environment
+variable for your application does not let a dependency read it, and approving
+it for one dependency does not authorize another one or your application.
+Closures and callbacks act for the package that wrote them, wherever they are
+called. Approval records created before requesters were stored grant nothing,
+so Zirk asks once more.
 
 The approval record is user-owned, private to the operating-system user, and
 authenticated with a local signing key. Scope changes and requester graph

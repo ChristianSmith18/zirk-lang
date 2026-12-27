@@ -1,5 +1,10 @@
 // Path is a value. Lexical operations are intentionally separate from the
 // fallible, permission-checked host queries at the bottom of this type.
+//
+// A native path that is not valid Unicode is held in a tagged spelling that
+// only the runtime's path codec creates and reads.
+share enum PathStyle { Posix, Windows }
+
 share class Path {
     private inmut value: String;
 
@@ -7,51 +12,171 @@ share class Path {
 
     static of(value: String): Path { return Path(value); }
 
-    as_string(): String { return this.value; }
-
-    join(segment: String): Path {
-        return Path(Path.join_native(this.value, segment));
+    static from_native_bytes(bytes: Array<Byte>): Result<Path, PathError> {
+        return match Path.from_native_bytes_native(bytes) {
+            Ok(value) => Path.path_ok(Path(value));
+            Error(error) => Error(error);
+        };
     }
 
-    components(): List<String> { return Path.components_native(this.value); }
+    as_string(): String {
+        if ! this.value.starts_with("\0") { return this.value; }
+        return Path.display_native(this.value);
+    }
 
-    parent(): Path? {
-        return match Path.parent_native(this.value) {
+    // The exact stored spelling, which `Path.of` accepts back. For display use
+    // `as_string`.
+    native_spelling(): String { return this.value; }
+
+    to_text(): String? {
+        if ! this.value.starts_with("\0") { return this.value; }
+        return Path.to_text_native(this.value);
+    }
+
+    native_bytes(): Array<Byte> { return Path.native_bytes_native(this.value); }
+
+    join(segment: String, style: PathStyle? = null): Path {
+        return Path(Path.join_native(this.value, segment, Path.style_code(style)));
+    }
+
+    components(style: PathStyle? = null): List<String> {
+        return Path.components_native(this.value, Path.style_code(style));
+    }
+
+    parent(style: PathStyle? = null): Path? {
+        return match Path.parent_native(this.value, Path.style_code(style)) {
             null => null;
             value => Path(value);
         };
     }
 
-    name(): String? { return Path.name_native(this.value); }
+    name(style: PathStyle? = null): String? {
+        return Path.name_native(this.value, Path.style_code(style));
+    }
 
-    normalize(): Path { return Path(Path.normalize_native(this.value)); }
+    stem(style: PathStyle? = null): String? {
+        return Path.stem_native(this.value, Path.style_code(style));
+    }
+
+    extension(style: PathStyle? = null): String? {
+        return Path.extension_native(this.value, Path.style_code(style));
+    }
+
+    with_name(name: String, style: PathStyle? = null): Result<Path, PathError> {
+        return match Path.with_name_native(this.value, name, Path.style_code(style)) {
+            Ok(value) => Path.path_ok(Path(value));
+            Error(error) => Error(error);
+        };
+    }
+
+    with_stem(stem: String, style: PathStyle? = null): Result<Path, PathError> {
+        return match Path.with_stem_native(this.value, stem, Path.style_code(style)) {
+            Ok(value) => Path.path_ok(Path(value));
+            Error(error) => Error(error);
+        };
+    }
+
+    with_extension(extension: String, style: PathStyle? = null): Result<Path, PathError> {
+        return match Path.with_extension_native(this.value, extension, Path.style_code(style)) {
+            Ok(value) => Path.path_ok(Path(value));
+            Error(error) => Error(error);
+        };
+    }
+
+    normalize(style: PathStyle? = null): Path {
+        return Path(Path.normalize_native(this.value, Path.style_code(style)));
+    }
+
+    equals(other: Path, style: PathStyle? = null): Boolean {
+        return this.normalize(style).value == other.normalize(style).value;
+    }
 
     absolute(): Result<Path, PathError> {
         return match Path.absolute_native(this.value) {
-            Ok(value) => Path.absolute_ok(Path(value));
+            Ok(value) => Path.path_ok(Path(value));
+            Error(error) => Error(error);
+        };
+    }
+
+    absolute_async(): Result<Path, PathError> {
+        return match Path.absolute_async_native(this.value) {
+            Ok(value) => Path.path_ok(Path(value));
             Error(error) => Error(error);
         };
     }
 
     canonicalize(): Result<Path, PathError> {
         return match Path.canonicalize_native(this.value) {
-            Ok(value) => Path.canonicalize_ok(Path(value));
+            Ok(value) => Path.path_ok(Path(value));
             Error(error) => Error(error);
         };
     }
 
-    equals(other: Path): Boolean { return this.normalize().value == other.normalize().value; }
+    canonicalize_async(): Result<Path, PathError> {
+        return match Path.canonicalize_async_native(this.value) {
+            Ok(value) => Path.path_ok(Path(value));
+            Error(error) => Error(error);
+        };
+    }
 
-    private static join_native(base: String, segment: String): String { return base; }
-    private static components_native(value: String): List<String> { return []; }
-    private static parent_native(value: String): String? { return null; }
-    private static name_native(value: String): String? { return null; }
-    private static normalize_native(value: String): String { return value; }
+    // Physical identity, following links. Requires `filesystem.metadata` for
+    // both paths.
+    same_file(other: Path): Result<Boolean, PathError> {
+        return Path.same_file_native(this.value, other.value);
+    }
+
+    same_file_async(other: Path): Result<Boolean, PathError> {
+        return Path.same_file_async_native(this.value, other.value);
+    }
+
+    private static style_code(style: PathStyle?): UInt32 {
+        return match style {
+            null => 0 as UInt32;
+            value => Path.explicit_style_code(value);
+        };
+    }
+
+    private static explicit_style_code(style: PathStyle): UInt32 {
+        return match style {
+            PathStyle.Posix => 1 as UInt32;
+            PathStyle.Windows => 2 as UInt32;
+        };
+    }
+
+    private static path_ok(value: Path): Result<Path, PathError> { return Ok(value); }
+
+    private static display_native(value: String): String { return value; }
+    private static to_text_native(value: String): String? { return null; }
+    private static native_bytes_native(value: String): Array<Byte> { return []; }
+    private static from_native_bytes_native(bytes: Array<Byte>): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static join_native(base: String, segment: String, style: UInt32): String { return base; }
+    private static components_native(value: String, style: UInt32): List<String> { return []; }
+    private static parent_native(value: String, style: UInt32): String? { return null; }
+    private static name_native(value: String, style: UInt32): String? { return null; }
+    private static stem_native(value: String, style: UInt32): String? { return null; }
+    private static extension_native(value: String, style: UInt32): String? { return null; }
+    private static with_name_native(value: String, name: String, style: UInt32): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static with_stem_native(value: String, stem: String, style: UInt32): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static with_extension_native(value: String, extension: String, style: UInt32): Result<String, PathError> {
+        return Error(PathError.Io);
+    }
+    private static normalize_native(value: String, style: UInt32): String { return value; }
     private static absolute_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
+    private static absolute_async_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
     private static canonicalize_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
-
-    private static absolute_ok(value: Path): Result<Path, PathError> { return Ok(value); }
-    private static canonicalize_ok(value: Path): Result<Path, PathError> { return Ok(value); }
+    private static canonicalize_async_native(value: String): Result<String, PathError> { return Error(PathError.Io); }
+    private static same_file_native(left: String, right: String): Result<Boolean, PathError> {
+        return Error(PathError.Io);
+    }
+    private static same_file_async_native(left: String, right: String): Result<Boolean, PathError> {
+        return Error(PathError.Io);
+    }
 }
 
 share enum PathError { InvalidPath, PermissionDenied, NotFound, Unsupported, Io }

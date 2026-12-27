@@ -147,7 +147,7 @@ share class File implements Resource<FileResourceError> {
     private construct(handle: UInt64) { this.handle = handle; }
 
     static read_bytes(path: Path, limit: UInt64): Result<Array<Byte>, FileError> {
-        return File.read_bytes_native(path.as_string(), limit);
+        return File.read_bytes_native(path.native_spelling(), limit);
     }
 
     static read_text(
@@ -155,11 +155,11 @@ share class File implements Resource<FileResourceError> {
         limit: UInt64,
         encoding: Encoding = Encoding.Utf8,
     ): Result<String, FileError> {
-        return File.read_text_native(path.as_string(), limit, encoding);
+        return File.read_text_native(path.native_spelling(), limit, encoding);
     }
 
     static read_bytes_async(path: Path, limit: UInt64): Result<Array<Byte>, FileError> {
-        return File.read_bytes_async_native(path.as_string(), limit);
+        return File.read_bytes_async_native(path.native_spelling(), limit);
     }
 
     static read_text_async(
@@ -167,11 +167,11 @@ share class File implements Resource<FileResourceError> {
         limit: UInt64,
         encoding: Encoding = Encoding.Utf8,
     ): Result<String, FileError> {
-        return File.read_text_async_native(path.as_string(), limit, encoding);
+        return File.read_text_async_native(path.native_spelling(), limit, encoding);
     }
 
     static write_bytes(path: Path, bytes: Array<Byte>): Result<Void, FileError> {
-        return File.write_bytes_native(path.as_string(), bytes);
+        return File.write_bytes_native(path.native_spelling(), bytes);
     }
 
     static write_text(
@@ -179,11 +179,11 @@ share class File implements Resource<FileResourceError> {
         text: String,
         encoding: Encoding = Encoding.Utf8,
     ): Result<Void, FileError> {
-        return File.write_text_native(path.as_string(), text, encoding);
+        return File.write_text_native(path.native_spelling(), text, encoding);
     }
 
     static write_bytes_async(path: Path, bytes: Array<Byte>): Result<Void, FileError> {
-        return File.write_bytes_async_native(path.as_string(), bytes);
+        return File.write_bytes_async_native(path.native_spelling(), bytes);
     }
 
     static write_text_async(
@@ -191,18 +191,18 @@ share class File implements Resource<FileResourceError> {
         text: String,
         encoding: Encoding = Encoding.Utf8,
     ): Result<Void, FileError> {
-        return File.write_text_async_native(path.as_string(), text, encoding);
+        return File.write_text_async_native(path.native_spelling(), text, encoding);
     }
 
     static open(path: Path, options: OpenOptions): Result<File, FileError> {
-        return match File.open_native(path.as_string(), options.flags()) {
+        return match File.open_native(path.native_spelling(), options.flags()) {
             Ok(handle) => File.open_ok(File(handle));
             Error(error) => Error(error);
         };
     }
 
     static open_async(path: Path, options: OpenOptions): Result<File, FileError> {
-        return match File.open_async_native(path.as_string(), options.flags()) {
+        return match File.open_async_native(path.native_spelling(), options.flags()) {
             Ok(handle) => File.open_ok(File(handle));
             Error(error) => Error(error);
         };
@@ -264,18 +264,18 @@ share class File implements Resource<FileResourceError> {
     is_closed(): Boolean { return File.is_closed_native(this.handle); }
 
     static exists(path: Path): Result<Boolean, FileError> {
-        return File.exists_native(path.as_string());
+        return File.exists_native(path.native_spelling());
     }
 
     static metadata_for(path: Path): Result<FileMetadata, FileError> {
-        return match File.metadata_for_native(path.as_string()) {
+        return match File.metadata_for_native(path.native_spelling()) {
             Ok(values) => File.metadata_ok(values);
             Error(error) => Error(error);
         };
     }
 
     static set_readonly(path: Path, readonly: Boolean): Result<Void, FileError> {
-        return File.set_readonly_native(path.as_string(), readonly);
+        return File.set_readonly_native(path.native_spelling(), readonly);
     }
 
     lock_shared(): Result<FileLock, FileError> {
@@ -321,15 +321,15 @@ share class File implements Resource<FileResourceError> {
     }
 
     static append_bytes(path: Path, bytes: Array<Byte>): Result<Void, FileError> {
-        return File.append_bytes_native(path.as_string(), bytes);
+        return File.append_bytes_native(path.native_spelling(), bytes);
     }
 
     static append_text(path: Path, text: String, encoding: Encoding = Encoding.Utf8): Result<Void, FileError> {
-        return File.append_text_native(path.as_string(), text, encoding);
+        return File.append_text_native(path.native_spelling(), text, encoding);
     }
 
     static append_bytes_async(path: Path, bytes: Array<Byte>): Result<Void, FileError> {
-        return File.append_bytes_async_native(path.as_string(), bytes);
+        return File.append_bytes_async_native(path.native_spelling(), bytes);
     }
 
     static append_text_async(
@@ -337,15 +337,107 @@ share class File implements Resource<FileResourceError> {
         text: String,
         encoding: Encoding = Encoding.Utf8,
     ): Result<Void, FileError> {
-        return File.append_text_async_native(path.as_string(), text, encoding);
+        return File.append_text_async_native(path.native_spelling(), text, encoding);
     }
 
     static write_bytes_atomic(path: Path, bytes: Array<Byte>): Result<Void, FileError> {
-        return File.write_bytes_atomic_native(path.as_string(), bytes);
+        return File.write_bytes_atomic_native(path.native_spelling(), bytes);
     }
 
     static write_text_atomic(path: Path, text: String): Result<Void, FileError> {
-        return File.write_text_atomic_native(path.as_string(), text);
+        return File.write_text_atomic_native(path.native_spelling(), text);
+    }
+
+    static copy(source: Path, destination: Path, replace: Boolean): Result<UInt64, FileError> {
+        return File.copy_file_native(source.native_spelling(), destination.native_spelling(), replace);
+    }
+
+    static copy_async(source: Path, destination: Path, replace: Boolean): Result<UInt64, FileError> {
+        return File.copy_file_async_native(source.native_spelling(), destination.native_spelling(), replace);
+    }
+
+    static move(source: Path, destination: Path, replace: Boolean): Result<Void, FileError> {
+        return File.move_file_native(source.native_spelling(), destination.native_spelling(), replace);
+    }
+
+    static move_async(source: Path, destination: Path, replace: Boolean): Result<Void, FileError> {
+        return File.move_file_async_native(source.native_spelling(), destination.native_spelling(), replace);
+    }
+
+    static remove(path: Path): Result<Void, FileError> {
+        return File.remove_file_native(path.native_spelling());
+    }
+
+    static remove_async(path: Path): Result<Void, FileError> {
+        return File.remove_file_async_native(path.native_spelling());
+    }
+
+    static exists_async(path: Path): Result<Boolean, FileError> {
+        return File.exists_async_native(path.native_spelling());
+    }
+
+    static metadata_for_async(path: Path): Result<FileMetadata, FileError> {
+        return match File.metadata_for_async_native(path.native_spelling()) {
+            Ok(values) => File.metadata_ok(values);
+            Error(error) => Error(error);
+        };
+    }
+
+    static set_readonly_async(path: Path, readonly: Boolean): Result<Void, FileError> {
+        return File.set_readonly_async_native(path.native_spelling(), readonly);
+    }
+
+    static write_bytes_atomic_async(path: Path, bytes: Array<Byte>): Result<Void, FileError> {
+        return File.write_bytes_atomic_async_native(path.native_spelling(), bytes);
+    }
+
+    static write_text_atomic_async(path: Path, text: String): Result<Void, FileError> {
+        return File.write_text_atomic_async_native(path.native_spelling(), text);
+    }
+
+    metadata_async(): Result<FileMetadata, FileError> {
+        return match File.metadata_async_native(this.handle) {
+            Ok(values) => File.metadata_ok(values);
+            Error(error) => Error(error);
+        };
+    }
+
+    read_line_async(): Result<FileLine, FileError> {
+        return File.read_line_async_native(this.handle);
+    }
+
+    private static copy_file_native(source: String, destination: String, replace: Boolean): Result<UInt64, FileError> {
+        return Error(FileError.Io);
+    }
+    private static copy_file_async_native(source: String, destination: String, replace: Boolean): Result<UInt64, FileError> {
+        return Error(FileError.Io);
+    }
+    private static move_file_native(source: String, destination: String, replace: Boolean): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static move_file_async_native(source: String, destination: String, replace: Boolean): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static remove_file_native(path: String): Result<Void, FileError> { return Error(FileError.Io); }
+    private static remove_file_async_native(path: String): Result<Void, FileError> { return Error(FileError.Io); }
+    private static exists_async_native(path: String): Result<Boolean, FileError> { return Ok(false); }
+    private static metadata_for_async_native(path: String): Result<Array<UInt64>, FileError> {
+        return Error(FileError.Io);
+    }
+    private static set_readonly_async_native(path: String, readonly: Boolean): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static write_bytes_atomic_async_native(path: String, bytes: Array<Byte>): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static write_text_atomic_async_native(path: String, text: String): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static metadata_async_native(handle: UInt64): Result<Array<UInt64>, FileError> {
+        return Error(FileError.Io);
+    }
+    private static read_line_async_native(handle: UInt64): Result<FileLine, FileError> {
+        return Error(FileError.Io);
     }
 
     private static open_ok(value: File): Result<File, FileError> { return Ok(value); }
@@ -557,22 +649,22 @@ share class FileChunkIterator implements Iterator<FileChunk> {
 
 share class Directory {
     static create(path: Path): Result<Void, FileError> {
-        return Directory.create_native(path.as_string());
+        return Directory.create_native(path.native_spelling());
     }
 
     static create_all(path: Path): Result<Void, FileError> {
-        return Directory.create_all_native(path.as_string());
+        return Directory.create_all_native(path.native_spelling());
     }
 
     static entries(path: Path): Result<DirectoryEntries, FileError> {
-        return match Directory.entries_open_native(path.as_string()) {
+        return match Directory.entries_open_native(path.native_spelling()) {
             Ok(handle) => Directory.entries_ok(DirectoryEntries(handle));
             Error(error) => Error(error);
         };
     }
 
     static entries_async(path: Path): Result<DirectoryEntries, FileError> {
-        return match Directory.entries_open_async_native(path.as_string()) {
+        return match Directory.entries_open_async_native(path.native_spelling()) {
             Ok(handle) => Directory.entries_ok(DirectoryEntries(handle));
             Error(error) => Error(error);
         };
@@ -583,7 +675,7 @@ share class Directory {
         max_depth: UInt32,
         max_entries: UInt64,
     ): Result<DirectoryWalker, FileError> {
-        return match Directory.walk_open_native(path.as_string(), max_depth, max_entries) {
+        return match Directory.walk_open_native(path.native_spelling(), max_depth, max_entries) {
             Ok(handle) => Directory.walk_ok(DirectoryWalker(handle));
             Error(error) => Error(error);
         };
@@ -594,14 +686,14 @@ share class Directory {
         max_depth: UInt32,
         max_entries: UInt64,
     ): Result<DirectoryWalker, FileError> {
-        return match Directory.walk_open_async_native(path.as_string(), max_depth, max_entries) {
+        return match Directory.walk_open_async_native(path.native_spelling(), max_depth, max_entries) {
             Ok(handle) => Directory.walk_ok(DirectoryWalker(handle));
             Error(error) => Error(error);
         };
     }
 
     static is_empty(path: Path): Result<Boolean, FileError> {
-        return Directory.is_empty_native(path.as_string());
+        return Directory.is_empty_native(path.native_spelling());
     }
 
     static size(
@@ -610,7 +702,7 @@ share class Directory {
         max_entries: UInt64,
         max_bytes: UInt64,
     ): Result<UInt64, FileError> {
-        return Directory.size_native(path.as_string(), max_depth, max_entries, max_bytes);
+        return Directory.size_native(path.native_spelling(), max_depth, max_entries, max_bytes);
     }
 
     static copy(
@@ -621,16 +713,16 @@ share class Directory {
         max_entries: UInt64,
     ): Result<Void, FileError> {
         return Directory.copy_native(
-            source.as_string(), destination.as_string(), replace, max_depth, max_entries,
+            source.native_spelling(), destination.native_spelling(), replace, max_depth, max_entries,
         );
     }
 
     static move(source: Path, destination: Path, replace: Boolean): Result<Void, FileError> {
-        return Directory.move_native(source.as_string(), destination.as_string(), replace);
+        return Directory.move_native(source.native_spelling(), destination.native_spelling(), replace);
     }
 
     static remove(path: Path): Result<Void, FileError> {
-        return Directory.remove_native(path.as_string());
+        return Directory.remove_native(path.native_spelling());
     }
 
     static remove_all(
@@ -638,7 +730,7 @@ share class Directory {
         max_depth: UInt32,
         max_entries: UInt64,
     ): Result<Void, FileError> {
-        return Directory.remove_all_native(path.as_string(), max_depth, max_entries);
+        return Directory.remove_all_native(path.native_spelling(), max_depth, max_entries);
     }
 
     static watch(
@@ -646,10 +738,111 @@ share class Directory {
         recursive: Boolean = false,
         queue_capacity: UInt32 = 256 as UInt32,
     ): Result<FileWatcher, FileError> {
-        return match Directory.watch_native(path.as_string(), recursive, queue_capacity) {
+        return match Directory.watch_native(path.native_spelling(), recursive, queue_capacity) {
             Ok(handle) => Directory.watcher_ok(FileWatcher(handle));
             Error(error) => Error(error);
         };
+    }
+
+    static create_async(path: Path): Result<Void, FileError> {
+        return Directory.create_async_native(path.native_spelling());
+    }
+
+    static create_all_async(path: Path): Result<Void, FileError> {
+        return Directory.create_all_async_native(path.native_spelling());
+    }
+
+    static is_empty_async(path: Path): Result<Boolean, FileError> {
+        return Directory.is_empty_async_native(path.native_spelling());
+    }
+
+    static size_async(
+        path: Path,
+        max_depth: UInt32,
+        max_entries: UInt64,
+        max_bytes: UInt64,
+    ): Result<UInt64, FileError> {
+        return Directory.size_async_native(path.native_spelling(), max_depth, max_entries, max_bytes);
+    }
+
+    static copy_async(
+        source: Path,
+        destination: Path,
+        replace: Boolean,
+        max_depth: UInt32,
+        max_entries: UInt64,
+    ): Result<Void, FileError> {
+        return Directory.copy_async_native(
+            source.native_spelling(), destination.native_spelling(), replace, max_depth, max_entries,
+        );
+    }
+
+    static move_async(source: Path, destination: Path, replace: Boolean): Result<Void, FileError> {
+        return Directory.move_async_native(source.native_spelling(), destination.native_spelling(), replace);
+    }
+
+    static remove_async(path: Path): Result<Void, FileError> {
+        return Directory.remove_async_native(path.native_spelling());
+    }
+
+    static remove_all_async(
+        path: Path,
+        max_depth: UInt32,
+        max_entries: UInt64,
+    ): Result<Void, FileError> {
+        return Directory.remove_all_async_native(path.native_spelling(), max_depth, max_entries);
+    }
+
+    static watch_async(
+        path: Path,
+        recursive: Boolean = false,
+        queue_capacity: UInt32 = 256 as UInt32,
+    ): Result<FileWatcher, FileError> {
+        return match Directory.watch_async_native(path.native_spelling(), recursive, queue_capacity) {
+            Ok(handle) => Directory.watcher_ok(FileWatcher(handle));
+            Error(error) => Error(error);
+        };
+    }
+
+    private static create_async_native(path: String): Result<Void, FileError> { return Error(FileError.Io); }
+    private static create_all_async_native(path: String): Result<Void, FileError> { return Error(FileError.Io); }
+    private static is_empty_async_native(path: String): Result<Boolean, FileError> {
+        return Error(FileError.Io);
+    }
+    private static size_async_native(
+        path: String,
+        max_depth: UInt32,
+        max_entries: UInt64,
+        max_bytes: UInt64,
+    ): Result<UInt64, FileError> {
+        return Error(FileError.Io);
+    }
+    private static copy_async_native(
+        source: String,
+        destination: String,
+        replace: Boolean,
+        max_depth: UInt32,
+        max_entries: UInt64,
+    ): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static move_async_native(source: String, destination: String, replace: Boolean): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static remove_async_native(path: String): Result<Void, FileError> { return Error(FileError.Io); }
+    private static remove_all_async_native(
+        path: String,
+        max_depth: UInt32,
+        max_entries: UInt64,
+    ): Result<Void, FileError> {
+        return Error(FileError.Io);
+    }
+    private static watch_async_native(
+        path: String,
+        recursive: Boolean,
+        queue_capacity: UInt32,
+    ): Result<UInt64, FileError> {
+        return Error(FileError.Io);
     }
 
     private static entries_ok(value: DirectoryEntries): Result<DirectoryEntries, FileError> {
@@ -948,18 +1141,43 @@ share class FileLock implements Resource<FileResourceError> {
 
 share class Link {
     static is_link(path: Path): Result<Boolean, FileError> {
-        return Link.is_link_native(path.as_string());
+        return Link.is_link_native(path.native_spelling());
     }
 
     static read_target(path: Path): Result<Path, FileError> {
-        return match Link.read_target_native(path.as_string()) {
+        return match Link.read_target_native(path.native_spelling()) {
             Ok(target) => Link.target_ok(Path(target));
             Error(error) => Error(error);
         };
     }
 
     static create(target: Path, destination: Path, kind: LinkKind): Result<Void, FileError> {
-        return Link.create_link_native(target.as_string(), destination.as_string(), kind);
+        return Link.create_link_native(target.native_spelling(), destination.native_spelling(), kind);
+    }
+
+    static is_link_async(path: Path): Result<Boolean, FileError> {
+        return Link.is_link_async_native(path.native_spelling());
+    }
+
+    static read_target_async(path: Path): Result<Path, FileError> {
+        return match Link.read_target_async_native(path.native_spelling()) {
+            Ok(target) => Link.target_ok(Path(target));
+            Error(error) => Error(error);
+        };
+    }
+
+    static create_async(target: Path, destination: Path, kind: LinkKind): Result<Void, FileError> {
+        return Link.create_link_async_native(target.native_spelling(), destination.native_spelling(), kind);
+    }
+
+    private static is_link_async_native(path: String): Result<Boolean, FileError> {
+        return Error(FileError.Io);
+    }
+    private static read_target_async_native(path: String): Result<String, FileError> {
+        return Error(FileError.Io);
+    }
+    private static create_link_async_native(target: String, destination: String, kind: LinkKind): Result<Void, FileError> {
+        return Error(FileError.Io);
     }
 
     private static target_ok(value: Path): Result<Path, FileError> { return Ok(value); }
@@ -977,17 +1195,41 @@ share class Link {
 
 share class Temporary {
     static file(parent: Path): Result<TemporaryPath, FileError> {
-        return match Temporary.create_file_native(parent.as_string()) {
+        return match Temporary.create_file_native(parent.native_spelling()) {
             Ok(handle) => Temporary.file_ok(TemporaryPath(handle));
             Error(error) => Error(error);
         };
     }
 
     static directory(parent: Path): Result<TemporaryPath, FileError> {
-        return match Temporary.create_directory_native(parent.as_string()) {
+        return match Temporary.create_directory_native(parent.native_spelling()) {
             Ok(handle) => Temporary.file_ok(TemporaryPath(handle));
             Error(error) => Error(error);
         };
+    }
+
+    static file_async(parent: Path): Result<TemporaryPath, FileError> {
+        return match Temporary.create_file_async_native(parent.native_spelling()) {
+            Ok(handle) => Temporary.file_ok(TemporaryPath(handle));
+            Error(error) => Error(error);
+        };
+    }
+
+    static directory_async(parent: Path): Result<TemporaryPath, FileError> {
+        return match Temporary.create_directory_async_native(parent.native_spelling()) {
+            Ok(handle) => Temporary.file_ok(TemporaryPath(handle));
+            Error(error) => Error(error);
+        };
+    }
+
+    private static create_file_async_native(parent: String): Result<UInt64, FileError> {
+        return Error(FileError.Io);
+    }
+    private static create_directory_async_native(parent: String): Result<UInt64, FileError> {
+        return Error(FileError.Io);
+    }
+    static cleanup_async_native(handle: UInt64): Result<Void, FileError> {
+        return Error(FileError.Io);
     }
 
     private static file_ok(value: TemporaryPath): Result<TemporaryPath, FileError> {
@@ -1040,6 +1282,17 @@ share class TemporaryPath implements Resource<FileResourceError> {
     close(): Result<Void, FileResourceError> {
         if this.closed { return Ok(TemporaryPath.unit()); }
         return match Temporary.cleanup_native(this.handle) {
+            Ok(_) => {
+                this.closed = true;
+                TemporaryPath.closed_ok();
+            }
+            Error(error) => Error(FileResourceError(error));
+        };
+    }
+
+    close_async(): Result<Void, FileResourceError> {
+        if this.closed { return Ok(TemporaryPath.unit()); }
+        return match Temporary.cleanup_async_native(this.handle) {
             Ok(_) => {
                 this.closed = true;
                 TemporaryPath.closed_ok();

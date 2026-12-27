@@ -21,6 +21,16 @@ use cap_std::fs::{Dir, OpenOptions, ReadDir};
 use notify::Watcher as _;
 use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
+mod ops;
+pub(crate) mod paths;
+mod single;
+
+#[cfg(all(test, target_os = "linux"))]
+#[path = "filesystem/native_path_tests.rs"]
+mod native_path_tests;
+
+use paths::{host_path, spelled};
+
 pub const MAX_WHOLE_FILE_BYTES: u64 = 64 * 1024 * 1024;
 pub const MAX_CHUNK_BYTES: u64 = 4 * 1024 * 1024;
 pub const MAX_LINE_BYTES: usize = 1024 * 1024;
@@ -59,9 +69,19 @@ pub const PATH_JOIN: i32 = 1;
 pub const PATH_COMPONENTS: i32 = 2;
 pub const PATH_PARENT: i32 = 3;
 pub const PATH_NAME: i32 = 4;
+pub const PATH_STEM: i32 = 5;
+pub const PATH_EXTENSION: i32 = 6;
+pub const PATH_WITH_NAME: i32 = 7;
+pub const PATH_WITH_STEM: i32 = 8;
 pub const PATH_NORMALIZE: i32 = 9;
 pub const PATH_ABSOLUTE: i32 = 10;
 pub const PATH_CANONICALIZE: i32 = 11;
+pub const PATH_WITH_EXTENSION: i32 = 12;
+pub const PATH_DISPLAY: i32 = 13;
+pub const PATH_TO_TEXT: i32 = 14;
+pub const PATH_NATIVE_BYTES: i32 = 15;
+pub const PATH_FROM_NATIVE_BYTES: i32 = 16;
+pub const PATH_SAME_FILE: i32 = 17;
 
 pub const FILE_READ_BYTES: i32 = 100;
 pub const FILE_READ_TEXT: i32 = 101;
@@ -81,6 +101,9 @@ pub const FILE_EXISTS: i32 = 114;
 pub const FILE_WRITE_BYTES_ATOMIC: i32 = 115;
 pub const FILE_WRITE_TEXT_ATOMIC: i32 = 116;
 pub const FILE_METADATA_PATH: i32 = 117;
+pub const FILE_COPY: i32 = 118;
+pub const FILE_MOVE: i32 = 119;
+pub const FILE_REMOVE: i32 = 120;
 
 pub const DIRECTORY_CREATE: i32 = 200;
 pub const DIRECTORY_CREATE_ALL: i32 = 201;
@@ -167,7 +190,7 @@ impl FilesystemOut {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum FsError {
+pub(crate) enum FsError {
     InvalidPath,
     InvalidOptions,
     NotFound,
@@ -461,8 +484,7 @@ fn directory_entry_value(handle: u64) -> Result<String, FsError> {
         return Ok(String::new());
     };
     let entry = entry.map_err(map_io)?;
-    let path = HostPath::new(&reader.path).join(entry.file_name());
-    let path = path_text(&path)?;
+    let path = spelled(&host_path(&reader.path)?.join(entry.file_name()))?;
     let kind = entry.file_type().map_err(map_io)?;
     let marker = if kind.is_file() {
         'f'
@@ -571,7 +593,7 @@ fn directory_walk_next_value(handle: u64) -> Result<String, FsError> {
                     return Err(FsError::Limit);
                 }
                 let name = entry.file_name();
-                let path = path_text(&HostPath::new(&frame.path).join(&name))?;
+                let path = spelled(&host_path(&frame.path)?.join(&name))?;
                 let kind = entry.file_type().map_err(map_io)?;
                 let marker = if kind.is_file() {
                     'f'
@@ -744,7 +766,7 @@ fn watcher_event_path(root: &HostPath, event_path: &HostPath, marker: char) -> O
         // spelling. Never publish that as an event from the approved subtree.
         return None;
     }
-    let text = path_text(relative).ok()?;
+    let text = spelled(relative).ok()?;
     (text.len() <= MAX_WATCH_EVENT_PATH_BYTES).then_some(text)
 }
 
@@ -899,22 +921,19 @@ fn register_native_watch(
 }
 
 #[cfg(unix)]
-fn directory_watch(args: &[i64]) -> Result<FilesystemOut, FsError> {
-    let parent_path = unsafe { argument_string(args, 0)? };
-    let recursive = argument_u64(args, 1)? != 0;
-    let capacity = u32::try_from(argument_u64(args, 2)?).map_err(|_| FsError::Limit)?;
+fn directory_watch(parent_path: &str, recursive: bool, capacity: u32) -> Result<u64, FsError> {
     if capacity == 0 || capacity > MAX_WATCHER_QUEUE_CAPACITY {
         return Err(FsError::Limit);
     }
     let extent = watcher_request_extent(recursive);
     let reservation = WatcherReservation::reserve()?;
     let (root_text, root_directory) = open_authorized_directory(
-        &parent_path,
+        parent_path,
         "filesystem.metadata",
         "directory.watch",
         extent,
     )?;
-    let root = PathBuf::from(root_text);
+    let root = host_path(&root_text)?;
     let identity = directory_identity(&root_directory.dir_metadata().map_err(map_io)?);
     let (sender, receiver) = mpsc::sync_channel::<WatcherRecord>(capacity as usize);
     let overflow = Arc::new(AtomicBool::new(false));
@@ -1021,14 +1040,11 @@ fn directory_watch(args: &[i64]) -> Result<FilesystemOut, FsError> {
     );
     drop(watchers);
     reservation.commit();
-    Ok(FilesystemOut {
-        scalar: handle,
-        ..FilesystemOut::value()
-    })
+    Ok(handle)
 }
 
 #[cfg(any(windows, not(any(unix, windows))))]
-fn directory_watch(_args: &[i64]) -> Result<FilesystemOut, FsError> {
+fn directory_watch(_path: &str, _recursive: bool, _capacity: u32) -> Result<u64, FsError> {
     Err(FsError::Unsupported)
 }
 
@@ -1393,7 +1409,7 @@ fn directory_size(
                     }
                     let child = frame.directory.open_dir_nofollow(&name).map_err(map_io)?;
                     let child_entries = child.entries().map_err(map_io)?;
-                    let child_path = path_text(&HostPath::new(&frame.path).join(&name))?;
+                    let child_path = spelled(&host_path(&frame.path)?.join(&name))?;
                     let depth = frame.depth.saturating_add(1);
                     frames.push(frame);
                     frames.push(WalkFrame {
@@ -1415,7 +1431,7 @@ fn directory_size(
     }
 }
 
-fn link_is_link(path: &str) -> Result<FilesystemOut, FsError> {
+fn link_is_link(path: &str) -> Result<bool, FsError> {
     let resolved = resolve_target_entry(path)?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
@@ -1428,13 +1444,10 @@ fn link_is_link(path: &str) -> Result<FilesystemOut, FsError> {
         .parent
         .symlink_metadata(&resolved.name)
         .map_err(map_io)?;
-    Ok(FilesystemOut {
-        scalar: u64::from(metadata.file_type().is_symlink()),
-        ..FilesystemOut::value()
-    })
+    Ok(metadata.file_type().is_symlink())
 }
 
-fn link_read_target(path: &str) -> Result<FilesystemOut, FsError> {
+fn link_read_target(path: &str) -> Result<String, FsError> {
     let resolved = resolve_target_entry(path)?;
     let scope = path_scope(&resolved.canonical)?;
     authorize_operation(
@@ -1460,11 +1473,12 @@ fn link_read_target(path: &str) -> Result<FilesystemOut, FsError> {
         .parent
         .read_link_contents(&resolved.name)
         .map_err(map_io)?;
-    Ok(output_string(target.to_str().ok_or(FsError::InvalidPath)?))
+    spelled(&target)
 }
 
 fn link_create(target: &str, destination: &str, kind: u64) -> Result<(), FsError> {
-    if target.is_empty() || target.contains('\0') {
+    let target = host_path(target)?;
+    if target.as_os_str().is_empty() {
         return Err(FsError::InvalidPath);
     }
     if kind > 1 {
@@ -1489,18 +1503,17 @@ fn link_create(target: &str, destination: &str, kind: u64) -> Result<(), FsError
         "link.create.destination",
         FilesystemScopeExtent::Exact,
     )?;
-    let target = HostPath::new(target);
     match kind {
         0 => {
             #[cfg(unix)]
             destination
                 .parent
-                .symlink_contents(target, &destination.name)
+                .symlink_contents(&target, &destination.name)
                 .map_err(map_io)?;
             #[cfg(windows)]
             destination
                 .parent
-                .symlink_file(target, &destination.name)
+                .symlink_file(&target, &destination.name)
                 .map_err(map_io)?;
             #[cfg(not(any(unix, windows)))]
             return Err(FsError::Unsupported);
@@ -1509,12 +1522,12 @@ fn link_create(target: &str, destination: &str, kind: u64) -> Result<(), FsError
             #[cfg(unix)]
             destination
                 .parent
-                .symlink_contents(target, &destination.name)
+                .symlink_contents(&target, &destination.name)
                 .map_err(map_io)?;
             #[cfg(windows)]
             destination
                 .parent
-                .symlink_dir(target, &destination.name)
+                .symlink_dir(&target, &destination.name)
                 .map_err(map_io)?;
             #[cfg(not(any(unix, windows)))]
             return Err(FsError::Unsupported);
@@ -1823,7 +1836,7 @@ fn copy_directory(
         FilesystemScopeExtent::Descendants,
     )?;
     let destination = resolve_target_entry(destination_path)?;
-    if PathBuf::from(&destination.canonical).starts_with(&source_scope) {
+    if destination.canonical.starts_with(host_path(&source_scope)?) {
         return Err(FsError::InvalidPath);
     }
     let destination_scope = path_scope(&destination.canonical)?;
@@ -2612,7 +2625,7 @@ fn cleanup_temporary_resource(resource: &TemporaryResource) -> Result<(), FsErro
     }
 }
 
-fn temporary_create(parent_path: &str, is_directory: bool) -> Result<FilesystemOut, FsError> {
+fn temporary_create(parent_path: &str, is_directory: bool) -> Result<u64, FsError> {
     if cfg!(windows) {
         return Err(FsError::Unsupported);
     }
@@ -2670,8 +2683,7 @@ fn temporary_create(parent_path: &str, is_directory: bool) -> Result<FilesystemO
             TemporaryObject::Directory(directory) => directory.dir_metadata().map_err(map_io)?,
         };
         let identity = temporary_identity(&metadata)?;
-        let path = HostPath::new(&parent_scope).join(&name);
-        let path = path_text(&path)?;
+        let path = spelled(&host_path(&parent_scope)?.join(&name))?;
         let mut resources = temporaries()
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2694,10 +2706,7 @@ fn temporary_create(parent_path: &str, is_directory: bool) -> Result<FilesystemO
             },
         );
         reservation.commit();
-        return Ok(FilesystemOut {
-            scalar: handle,
-            ..FilesystemOut::value()
-        });
+        return Ok(handle);
     }
     Err(FsError::Limit)
 }
@@ -2759,7 +2768,7 @@ struct ResolvedPath {
 }
 
 fn lexical_absolute(path: &HostPath) -> Result<PathBuf, FsError> {
-    if path.as_os_str().is_empty() || path.as_os_str().to_string_lossy().contains('\0') {
+    if path.as_os_str().is_empty() || path.as_os_str().as_encoded_bytes().contains(&0) {
         return Err(FsError::InvalidPath);
     }
     let absolute = if path.is_absolute() {
@@ -2795,10 +2804,7 @@ fn normalize_host_path(path: &HostPath) -> PathBuf {
 }
 
 fn resolve_path(path: &str, allow_missing: bool) -> Result<ResolvedPath, FsError> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(FsError::InvalidPath);
-    }
-    let requested = lexical_absolute(HostPath::new(path))?;
+    let requested = lexical_absolute(&host_path(path)?)?;
     let (canonical, metadata) = match std::fs::canonicalize(&requested) {
         Ok(canonical) => {
             let metadata = std::fs::metadata(&canonical).map_err(map_io)?;
@@ -2903,12 +2909,8 @@ fn open_directory_chain(_path: &HostPath) -> Result<Dir, FsError> {
     Err(FsError::Unsupported)
 }
 
-fn path_text(path: &HostPath) -> Result<String, FsError> {
-    path.to_str().map(str::to_owned).ok_or(FsError::InvalidPath)
-}
-
 fn path_scope(path: &HostPath) -> Result<String, FsError> {
-    path_text(path)
+    spelled(path)
 }
 
 #[cfg(unix)]
@@ -3024,10 +3026,7 @@ fn authorize_operation(
 /// directory entry itself. This lets directory and link operations reject a
 /// final symlink instead of silently authorizing its target.
 fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
-    if path.is_empty() || path.contains('\0') {
-        return Err(FsError::InvalidPath);
-    }
-    let requested = lexical_absolute(HostPath::new(path))?;
+    let requested = lexical_absolute(&host_path(path)?)?;
     let name = requested
         .file_name()
         .ok_or(FsError::InvalidPath)?
@@ -3046,7 +3045,7 @@ fn resolve_target_entry(path: &str) -> Result<ResolvedPath, FsError> {
 }
 
 fn create_directories(path: &str) -> Result<(), FsError> {
-    let requested = lexical_absolute(HostPath::new(path))?;
+    let requested = lexical_absolute(&host_path(path)?)?;
     let mut existing = requested.clone();
     let metadata = loop {
         match std::fs::symlink_metadata(&existing) {
@@ -3121,7 +3120,7 @@ fn open_authorized_directory(
     operation: &'static str,
     extent: FilesystemScopeExtent,
 ) -> Result<(String, Dir), FsError> {
-    let requested = lexical_absolute(HostPath::new(path))?;
+    let requested = lexical_absolute(&host_path(path)?)?;
     if requested.parent().is_none() {
         let canonical = std::fs::canonicalize(&requested).map_err(map_io)?;
         let scope = path_scope(&canonical)?;
@@ -3191,7 +3190,7 @@ fn resolve_authorized(
             // An absent path has no physical identity yet. Authorize its
             // normalized absolute spelling before returning absence so an
             // unapproved caller cannot use NotFound as an existence oracle.
-            let requested = lexical_absolute(HostPath::new(path))?;
+            let requested = lexical_absolute(&host_path(path)?)?;
             let scope = path_scope(&requested)?;
             authorize(capability, &scope)?;
             Err(FsError::NotFound)
@@ -3705,50 +3704,7 @@ fn argument_u64(args: &[i64], index: usize) -> Result<u64, FsError> {
     Ok(*args.get(index).ok_or(FsError::InvalidOptions)? as u64)
 }
 
-fn lexical_path_operation(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError> {
-    // SAFETY: codegen passes live managed String handles for string arguments.
-    let left = unsafe { argument_string(args, 0)? };
-    let path = HostPath::new(&left);
-    match operation {
-        PATH_JOIN => {
-            let right = unsafe { argument_string(args, 1)? };
-            let mut result = PathBuf::from(path);
-            result.push(right);
-            Ok(output_string(&result.to_string_lossy()))
-        }
-        PATH_COMPONENTS => {
-            let components = path
-                .components()
-                .map(|component| component.as_os_str().to_string_lossy().into_owned())
-                .collect::<Vec<_>>();
-            Ok(FilesystemOut {
-                payload: alloc_string_list(&components),
-                ..FilesystemOut::value()
-            })
-        }
-        PATH_PARENT => Ok(path
-            .parent()
-            .map(|parent| output_string(&parent.to_string_lossy()))
-            .unwrap_or_else(FilesystemOut::value)),
-        PATH_NAME => Ok(path
-            .file_name()
-            .map(|name| output_string(&name.to_string_lossy()))
-            .unwrap_or_else(FilesystemOut::value)),
-        PATH_NORMALIZE => {
-            let result = normalize_host_path(path);
-            Ok(output_string(&result.to_string_lossy()))
-        }
-        _ => Err(FsError::Unsupported),
-    }
-}
-
-fn file_metadata_from_path(path: &str) -> Result<FilesystemOut, FsError> {
-    let resolved = resolve_authorized(path, "filesystem.metadata", false)?;
-    let metadata = metadata_in_resolved(&resolved)?;
-    Ok(output_metadata(&metadata))
-}
-
-fn file_exists(path: &str) -> Result<FilesystemOut, FsError> {
+fn file_exists(path: &str) -> Result<bool, FsError> {
     let resolved = match resolve_path(path, true) {
         Ok(resolved) => {
             let scope = path_scope(&resolved.canonical)?;
@@ -3756,71 +3712,110 @@ fn file_exists(path: &str) -> Result<FilesystemOut, FsError> {
             resolved
         }
         Err(FsError::NotFound) => {
-            let requested = lexical_absolute(HostPath::new(path))?;
+            let requested = lexical_absolute(&host_path(path)?)?;
             let scope = path_scope(&requested)?;
             authorize("filesystem.metadata", &scope)?;
-            return Ok(FilesystemOut {
-                scalar: 0,
-                ..FilesystemOut::value()
-            });
+            return Ok(false);
         }
         Err(error) => return Err(error),
     };
-    let exists = match metadata_in_resolved(&resolved) {
-        Ok(_) => true,
-        Err(FsError::NotFound) => false,
-        Err(error) => return Err(error),
-    };
-    Ok(FilesystemOut {
-        scalar: u64::from(exists),
-        ..FilesystemOut::value()
-    })
+    match metadata_in_resolved(&resolved) {
+        Ok(_) => Ok(true),
+        Err(FsError::NotFound) => Ok(false),
+        Err(error) => Err(error),
+    }
 }
 
-fn path_host_operation(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError> {
-    let left = unsafe { argument_string(args, 0)? };
-    match operation {
-        PATH_ABSOLUTE => {
-            let absolute = lexical_absolute(HostPath::new(&left))?;
-            let resource = path_scope(&absolute)?;
-            authorize("filesystem.read", &resource)?;
-            Ok(output_string(&resource))
+fn create_directory(path: &str) -> Result<(), FsError> {
+    let resolved = resolve_target_entry(path)?;
+    let resource = path_scope(&resolved.canonical)?;
+    authorize_operation(
+        "filesystem.write",
+        &resource,
+        "directory.create",
+        FilesystemScopeExtent::Directory,
+    )?;
+    resolved.parent.create_dir(&resolved.name).map_err(map_io)
+}
+
+fn set_readonly(path: &str, readonly: bool) -> Result<(), FsError> {
+    let mut resolved = resolve_target_entry(path)?;
+    let scope = path_scope(&resolved.canonical)?;
+    authorize_operation(
+        "filesystem.write",
+        &scope,
+        "file.set_readonly",
+        FilesystemScopeExtent::Exact,
+    )?;
+    resolved.metadata = Some(std::fs::symlink_metadata(&resolved.canonical).map_err(map_io)?);
+    let file = open_resolved(&resolved, true, false, false, false)?;
+    let mut permissions = file.metadata().map_err(map_io)?.permissions();
+    permissions.set_readonly(readonly);
+    authorize_operation(
+        "filesystem.write",
+        &scope,
+        "file.set_readonly",
+        FilesystemScopeExtent::Exact,
+    )?;
+    drop(file);
+    resolved
+        .parent
+        .set_permissions(&resolved.name, permissions)
+        .map_err(map_io)
+}
+
+/// Reads one line, without its terminator; `None` at the end of the file.
+fn read_line(file: &mut cap_std::fs::File) -> Result<Option<String>, FsError> {
+    let mut bytes = Vec::new();
+    loop {
+        let mut byte = [0u8; 1];
+        match file.read(&mut byte) {
+            Ok(0) if bytes.is_empty() => return Ok(None),
+            Ok(0) => break,
+            Ok(_) if byte[0] == b'\n' => break,
+            Ok(_) => {
+                bytes.push(byte[0]);
+                if bytes.len() > MAX_LINE_BYTES {
+                    return Err(FsError::Limit);
+                }
+            }
+            Err(error) => return Err(map_io(error)),
         }
-        PATH_CANONICALIZE => {
-            let resolved = resolve_authorized(&left, "filesystem.metadata", false)?;
-            let resource = path_scope(&resolved.canonical)?;
-            Ok(output_string(&resource))
-        }
-        _ => Err(FsError::Unsupported),
     }
+    if bytes.last() == Some(&b'\r') {
+        bytes.pop();
+    }
+    Ok(Some(decode_text(&bytes, 0)?))
+}
+
+fn read_line_of_handle(handle: u64) -> Result<Option<String>, FsError> {
+    let mut open = snapshot_open_file(handle)?;
+    if !open.read {
+        return Err(FsError::InvalidOptions);
+    }
+    let _io = open
+        .io_lock
+        .lock()
+        .unwrap_or_else(|error| error.into_inner());
+    authorize("filesystem.read", &open.path)?;
+    read_line(&mut open.file)
 }
 
 unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError> {
-    if (PATH_JOIN..=PATH_NORMALIZE).contains(&operation) {
-        return lexical_path_operation(operation, args);
+    if operation >= ops::ASYNC_OFFSET {
+        let operation = operation - ops::ASYNC_OFFSET;
+        // SAFETY: codegen passes live managed values for this signature.
+        let owned = unsafe { ops::arguments(operation, args)? };
+        let value =
+            ops::run_suspending(move |cancelled| ops::perform(operation, owned, cancelled))?;
+        return Ok(ops::emit(value));
     }
-    if (PATH_ABSOLUTE..=PATH_CANONICALIZE).contains(&operation) {
-        return path_host_operation(operation, args);
+    if ops::handles(operation) {
+        // SAFETY: as above.
+        let owned = unsafe { ops::arguments(operation, args)? };
+        return ops::perform(operation, owned, &|| false).map(ops::emit);
     }
     match operation {
-        DIRECTORY_CREATE => {
-            let path = unsafe { argument_string(args, 0)? };
-            let resolved = resolve_target_entry(&path)?;
-            let resource = path_scope(&resolved.canonical)?;
-            authorize_operation(
-                "filesystem.write",
-                &resource,
-                "directory.create",
-                FilesystemScopeExtent::Directory,
-            )?;
-            resolved.parent.create_dir(&resolved.name).map_err(map_io)?;
-            Ok(FilesystemOut::value())
-        }
-        DIRECTORY_CREATE_ALL => {
-            let path = unsafe { argument_string(args, 0)? };
-            create_directories(&path)?;
-            Ok(FilesystemOut::value())
-        }
         DIRECTORY_ENTRIES_OPEN => {
             let path = unsafe { argument_string(args, 0)? };
             let (root, directory) = open_authorized_directory(
@@ -3854,80 +3849,10 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             })
         }
         DIRECTORY_WALK_NEXT | DIRECTORY_WALK_CLOSE => directory_walk_entry(operation, args),
-        DIRECTORY_IS_EMPTY => {
-            let path = unsafe { argument_string(args, 0)? };
-            let (_root, directory) = open_authorized_directory(
-                &path,
-                "filesystem.read",
-                "directory.is_empty",
-                FilesystemScopeExtent::Directory,
-            )?;
-            let mut entries = directory.entries().map_err(map_io)?;
-            let empty = match entries.next() {
-                None => true,
-                Some(Ok(_)) => false,
-                Some(Err(error)) => return Err(map_io(error)),
-            };
-            Ok(FilesystemOut {
-                scalar: u64::from(empty),
-                ..FilesystemOut::value()
-            })
-        }
-        DIRECTORY_SIZE => {
-            let path = unsafe { argument_string(args, 0)? };
-            let max_depth = u32::try_from(argument_u64(args, 1)?).map_err(|_| FsError::Limit)?;
-            let max_entries = argument_u64(args, 2)?;
-            let max_bytes = argument_u64(args, 3)?;
-            let size = directory_size(&path, max_depth, max_entries, max_bytes)?;
-            Ok(FilesystemOut {
-                scalar: size,
-                ..FilesystemOut::value()
-            })
-        }
-        DIRECTORY_COPY => {
-            let source = unsafe { argument_string(args, 0)? };
-            let destination = unsafe { argument_string(args, 1)? };
-            let replace = argument_u64(args, 2)? != 0;
-            let max_depth = u32::try_from(argument_u64(args, 3)?).map_err(|_| FsError::Limit)?;
-            let max_entries = argument_u64(args, 4)?;
-            copy_directory(&source, &destination, replace, max_depth, max_entries)?;
-            Ok(FilesystemOut::value())
-        }
-        DIRECTORY_MOVE => {
-            let source = unsafe { argument_string(args, 0)? };
-            let destination = unsafe { argument_string(args, 1)? };
-            let replace = argument_u64(args, 2)? != 0;
-            move_directory_entry(&source, &destination, replace)?;
-            Ok(FilesystemOut::value())
-        }
-        DIRECTORY_WATCH => directory_watch(args),
         WATCHER_NEXT => watcher_next(args),
         WATCHER_NEXT_ASYNC => watcher_next_async(args),
         WATCHER_CLOSE => watcher_close(args),
-        LINK_IS_LINK => {
-            let path = unsafe { argument_string(args, 0)? };
-            link_is_link(&path)
-        }
-        LINK_READ_TARGET => {
-            let path = unsafe { argument_string(args, 0)? };
-            link_read_target(&path)
-        }
-        LINK_CREATE => {
-            let target = unsafe { argument_string(args, 0)? };
-            let destination = unsafe { argument_string(args, 1)? };
-            let kind = argument_u64(args, 2)?;
-            link_create(&target, &destination, kind)?;
-            Ok(FilesystemOut::value())
-        }
-        TEMP_CREATE_FILE | TEMP_CREATE_DIRECTORY => {
-            let parent = unsafe { argument_string(args, 0)? };
-            temporary_create(&parent, operation == TEMP_CREATE_DIRECTORY)
-        }
         TEMP_PATH => temporary_path(argument_u64(args, 0)?),
-        TEMP_CLEANUP => {
-            temporary_cleanup(argument_u64(args, 0)?)?;
-            Ok(FilesystemOut::value())
-        }
         TEMP_RELEASE => {
             temporary_release(argument_u64(args, 0)?)?;
             Ok(FilesystemOut::value())
@@ -3940,47 +3865,6 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
         }
         FILE_UNLOCK => {
             release_file_lock(argument_u64(args, 0)?)?;
-            Ok(FilesystemOut::value())
-        }
-        DIRECTORY_REMOVE => {
-            let path = unsafe { argument_string(args, 0)? };
-            remove_one(&path)?;
-            Ok(FilesystemOut::value())
-        }
-        DIRECTORY_REMOVE_ALL => {
-            let path = unsafe { argument_string(args, 0)? };
-            let max_depth = u32::try_from(argument_u64(args, 1)?).map_err(|_| FsError::Limit)?;
-            let max_entries = argument_u64(args, 2)?;
-            remove_all(&path, max_depth, max_entries)?;
-            Ok(FilesystemOut::value())
-        }
-        FILE_SET_READONLY => {
-            let path = unsafe { argument_string(args, 0)? };
-            let readonly = argument_u64(args, 1)? != 0;
-            let mut resolved = resolve_target_entry(&path)?;
-            let scope = path_scope(&resolved.canonical)?;
-            authorize_operation(
-                "filesystem.write",
-                &scope,
-                "file.set_readonly",
-                FilesystemScopeExtent::Exact,
-            )?;
-            resolved.metadata =
-                Some(std::fs::symlink_metadata(&resolved.canonical).map_err(map_io)?);
-            let file = open_resolved(&resolved, true, false, false, false)?;
-            let mut permissions = file.metadata().map_err(map_io)?.permissions();
-            permissions.set_readonly(readonly);
-            authorize_operation(
-                "filesystem.write",
-                &scope,
-                "file.set_readonly",
-                FilesystemScopeExtent::Exact,
-            )?;
-            drop(file);
-            resolved
-                .parent
-                .set_permissions(&resolved.name, permissions)
-                .map_err(map_io)?;
             Ok(FilesystemOut::value())
         }
         FILE_READ_BYTES_ASYNC | FILE_READ_TEXT_ASYNC => {
@@ -4302,33 +4186,7 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             let io_lock = Arc::clone(&open.io_lock);
             let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
             authorize("filesystem.read", &open.path)?;
-            let mut bytes = Vec::new();
-            loop {
-                let mut byte = [0u8; 1];
-                match open.file.read(&mut byte) {
-                    Ok(0) if bytes.is_empty() => {
-                        return Ok(FilesystemOut {
-                            kind: 2,
-                            error: 0,
-                            scalar: 0,
-                            payload: std::ptr::null_mut(),
-                        });
-                    }
-                    Ok(0) => break,
-                    Ok(_) if byte[0] == b'\n' => break,
-                    Ok(_) => {
-                        bytes.push(byte[0]);
-                        if bytes.len() > MAX_LINE_BYTES {
-                            return Err(FsError::Limit);
-                        }
-                    }
-                    Err(error) => return Err(map_io(error)),
-                }
-            }
-            if bytes.last() == Some(&b'\r') {
-                bytes.pop();
-            }
-            Ok(output_string(&decode_text(&bytes, 0)?))
+            Ok(ops::emit(ops::Value::Line(read_line(&mut open.file)?)))
         }
         FILE_APPEND_BYTES | FILE_APPEND_TEXT => {
             let path = unsafe { argument_string(args, 0)? };
@@ -4355,35 +4213,6 @@ unsafe fn execute(operation: i32, args: &[i64]) -> Result<FilesystemOut, FsError
             let _io = io_lock.lock().unwrap_or_else(|error| error.into_inner());
             authorize("filesystem.write", &open.path)?;
             open.file.write_all(&bytes).map_err(map_io)?;
-            Ok(FilesystemOut::value())
-        }
-        FILE_METADATA_HANDLE => {
-            let handle = argument_u64(args, 0)?;
-            let files = files()
-                .lock()
-                .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let open = files.get(&handle).ok_or(FsError::Closed)?;
-            authorize("filesystem.metadata", &open.path)?;
-            let metadata = open.file.metadata().map_err(map_io)?;
-            Ok(output_metadata(&metadata))
-        }
-        FILE_EXISTS => {
-            let path = unsafe { argument_string(args, 0)? };
-            file_exists(&path)
-        }
-        FILE_METADATA_PATH => {
-            let path = unsafe { argument_string(args, 0)? };
-            file_metadata_from_path(&path)
-        }
-        FILE_WRITE_BYTES_ATOMIC | FILE_WRITE_TEXT_ATOMIC => {
-            let path = unsafe { argument_string(args, 0)? };
-            let bytes = if operation == FILE_WRITE_BYTES_ATOMIC {
-                unsafe { argument_bytes(args, 1)? }
-            } else {
-                let text = unsafe { argument_string(args, 1)? };
-                encode_text(&text, 0)?
-            };
-            atomic_write(&path, &bytes)?;
             Ok(FilesystemOut::value())
         }
         _ => Err(FsError::Unsupported),
@@ -4423,7 +4252,7 @@ pub unsafe extern "C" fn zirk_fs_call(
     } else {
         unsafe { std::slice::from_raw_parts(args, count) }
     };
-    let path_error = matches!(operation, PATH_ABSOLUTE | PATH_CANONICALIZE);
+    let path_error = operation % ops::ASYNC_OFFSET < FILE_READ_BYTES;
     let result = std::panic::catch_unwind(|| unsafe { execute(operation, args) });
     let outcome = match result {
         Ok(Ok(outcome)) => outcome,
@@ -4708,7 +4537,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_watchers_and_sync_locks_are_typed_unsupported() {
-        assert!(matches!(directory_watch(&[]), Err(FsError::Unsupported)));
+        assert!(matches!(
+            directory_watch("C:\\", false, 8),
+            Err(FsError::Unsupported)
+        ));
         assert!(matches!(
             acquire_file_lock(0, false, true),
             Err(FsError::Unsupported)
@@ -4728,15 +4560,6 @@ mod tests {
             ),
             Err(FsError::Limit)
         );
-    }
-
-    #[cfg(unix)]
-    #[test]
-    fn native_paths_without_zirk_string_representation_fail_conversion() {
-        use std::os::unix::ffi::OsStrExt;
-
-        let non_unicode = HostPath::new(std::ffi::OsStr::from_bytes(b"bad-\xff-path"));
-        assert_eq!(path_text(non_unicode), Err(FsError::InvalidPath));
     }
 
     #[test]
