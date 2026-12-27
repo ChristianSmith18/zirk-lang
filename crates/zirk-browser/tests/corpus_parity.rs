@@ -167,6 +167,8 @@ const EXCLUDED: &[(&str, &str)] = &[
         "unsafe_rollback_after_calls_and_exits",
         "`unsafe` journal blocks",
     ),
+    ("std_net_address_values", "instruction NetworkOperation"),
+    ("std_net_namespace", "IP address parsing"),
 ];
 
 fn corpus_dir() -> PathBuf {
