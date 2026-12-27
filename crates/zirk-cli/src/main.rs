@@ -19,6 +19,7 @@ use std::io::IsTerminal;
 use std::path::PathBuf;
 use zirk_cli::{codes, frontend};
 use zirk_diagnostics::Phase;
+use zirk_runtime_core::display::escape_display;
 
 #[cfg(feature = "backend")]
 use zirk_cli::driver::{self, Action};
@@ -84,13 +85,13 @@ fn dispatch(args: &[String]) -> i32 {
             0
         }
 
+        Some("new") => new_project(&args[1..]),
         Some("test") => test(&args[1..]),
         Some("bench") => bench(&args[1..]),
 
         // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
-        Some(later @ ("lint" | "new" | "doc")) => {
+        Some(later @ ("lint" | "doc")) => {
             let phase = match later {
-                "new" => Phase::SIX,
                 "lint" => Phase::NINE,
                 _ => Phase::SEVEN,
             };
@@ -109,6 +110,29 @@ fn dispatch(args: &[String]) -> i32 {
             &format!("unknown subcommand: `{other}`"),
             "the subcommand is not part of the language CLI",
             Some("run `zirk --help` to see what is available"),
+        ),
+    }
+}
+
+fn new_project(args: &[String]) -> i32 {
+    let [name] = args else {
+        return fail(
+            codes::INVALID_USAGE,
+            "invalid `zirk new` arguments",
+            "it takes the name of the project",
+            Some("write `zirk new <name>`"),
+        );
+    };
+    match zirk_cli::scaffold::create(std::path::Path::new("."), name) {
+        Ok(_) => {
+            println!("Created {}", escape_display(name));
+            0
+        }
+        Err(error) => fail(
+            codes::INVALID_PROJECT,
+            "could not create the project",
+            &escape_display(&error),
+            None,
         ),
     }
 }
@@ -1368,6 +1392,7 @@ fn help() {
         println!("  run <file>         compile and run");
         println!("      --release      optimize the generated code");
     }
+    println!("  new <name>         create an application with a test");
     #[cfg(all(feature = "backend", unix))]
     println!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
     #[cfg(all(feature = "backend", unix))]

@@ -21,6 +21,7 @@ pub mod packages;
 pub mod project;
 pub mod registry;
 mod registry_http;
+pub mod scaffold;
 pub mod zpkg;
 
 #[cfg(all(feature = "backend", unix))]
