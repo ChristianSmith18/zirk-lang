@@ -50,9 +50,10 @@ delivered:
 A server that logs to a pipe therefore delivers its lines each time it goes
 idle. One that never waits delivers them block by block: call `stdout.flush()`
 after a line that must be seen immediately. An ending program waits at most one
-second for another thread that is still writing, so a reader that stopped
-reading cannot keep it alive. Pending output is lost in that case, and if the
-process is killed by a signal it does not handle (such as `SIGKILL`) or crashes
+second for another thread that is still writing, which may be stuck on a reader
+that stopped reading; the last write itself waits for a slow reader like any
+other write. Pending output is lost when that wait expires, if the process is
+killed by a signal it does not handle (such as `SIGKILL`) or crashes
 in native code, and native code that writes to the descriptor directly is not
 ordered with it.
 
