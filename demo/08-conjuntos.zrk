@@ -14,3 +14,5 @@ fn main(): Void {
     stdout.println(s.length);
     stdout.println(s.remove(1));
 }
+
+main();

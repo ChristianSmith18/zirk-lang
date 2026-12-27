@@ -1,0 +1,26 @@
+// Documents as deep as the selected limit are accepted, deeper ones are not.
+import { JSON, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+fn parse(depth: Int32): Void {
+    inmut limits = JSONLimits(16777216, 128, 16777216, 1000000, 4096);
+    try {
+        inmut text = "[" * depth + "1" + "]" * depth;
+        inmut value: Dynamic = JSON.parse_with_limits(text, limits);
+        stdout.println("parsed");
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+fn main(): Void {
+    try {
+        inmut value: Dynamic = JSON.parse("[" * 128 + "1" + "]" * 128);
+        stdout.println("parsed");
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+    parse(128);
+    parse(129);
+}
+main();

@@ -13,40 +13,7 @@
 //! not pay off until we have our own optimizations.
 
 use zirk_diagnostics::Span;
-
-mod span_string_map {
-    use serde::{Deserialize, Deserializer, Serialize, Serializer};
-    use std::collections::HashMap;
-    use zirk_diagnostics::Span;
-
-    pub fn serialize<S>(values: &HashMap<Span, String>, serializer: S) -> Result<S::Ok, S::Error>
-    where
-        S: Serializer,
-    {
-        let mut entries = values
-            .iter()
-            .map(|(span, value)| (*span, value))
-            .collect::<Vec<_>>();
-        entries.sort_by_key(|(span, _)| *span);
-        entries.serialize(serializer)
-    }
-
-    pub fn deserialize<'de, D>(deserializer: D) -> Result<HashMap<Span, String>, D::Error>
-    where
-        D: Deserializer<'de>,
-    {
-        let entries = Vec::<(Span, String)>::deserialize(deserializer)?;
-        let mut values = HashMap::with_capacity(entries.len());
-        for (span, value) in entries {
-            if values.insert(span, value).is_some() {
-                return Err(serde::de::Error::custom(
-                    "duplicate source span in capability requester map",
-                ));
-            }
-        }
-        Ok(values)
-    }
-}
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 /// Every integer width the IR represents (roadmap Phase 3b) — its own type,
 /// not `zirk_sema::IntWidth`, for the same reason `IrType` itself stays
@@ -648,11 +615,17 @@ pub struct ObjectConformanceRequirement {
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
     pub functions: Vec<Function>,
-    /// Package identity at compiler-resolved protected API call sites. The
-    /// native backend brackets the corresponding runtime operation with this
-    /// requester so prompts identify the package that actually called it.
-    #[serde(with = "span_string_map")]
-    pub capability_requesters: std::collections::HashMap<Span, String>,
+    /// The requester each source file's code runs as: the application or a
+    /// package name. Standard-library files are absent and inherit their
+    /// caller. Empty when the program has no package code, where every
+    /// operation is the application's.
+    #[serde(default)]
+    pub source_packages: std::collections::BTreeMap<zirk_diagnostics::FileId, String>,
+    /// The requester the whole module runs as, set by whoever loads a
+    /// precompiled package. It is never read from the serialized form, so the
+    /// package cannot choose it.
+    #[serde(skip)]
+    pub requester: Option<String>,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
     /// synchronized across executor workers.
@@ -1136,6 +1109,21 @@ pub struct Function {
     pub gc_roots: Vec<SlotId>,
 }
 
+impl Module {
+    /// The requester written at `span`, if it has one. Compiler-made code
+    /// carries an empty span; it takes no authority of the application from
+    /// that, but a package's own file still names the package.
+    pub fn requester_at(&self, span: Span) -> Option<&str> {
+        if let Some(requester) = &self.requester {
+            return Some(requester);
+        }
+        self.source_packages
+            .get(&span.file)
+            .map(String::as_str)
+            .filter(|&package| span.start != span.end || package != APPLICATION_REQUESTER)
+    }
+}
+
 impl Function {
     pub fn block(&self, id: BlockId) -> Option<&Block> {
         self.blocks.iter().find(|b| b.id == id)
@@ -1414,6 +1402,8 @@ pub enum InstKind {
     /// `phase-4c-resources`) — consulted before a resource `close()` action.
     /// Produces `IrType::Boolean`.
     IsCancelled,
+    /// Whether the running stack is too deep for another activation.
+    StackExhausted,
     /// Temporarily suppresses cancellation delivery while generated cleanup
     /// code runs. Enter/exit are paired by cancellation lowering.
     CancelShieldEnter,
@@ -2589,6 +2579,23 @@ pub enum InstKind {
         response_class_id: u32,
         enum_id: u32,
     },
+    /// Serves the connections of a TCP or TLS listener concurrently within the
+    /// given bounds, invoking its callback on one task per connection.
+    HttpServerServeListener {
+        listener_handle: Operand,
+        secure: bool,
+        control_handle: Operand,
+        max_accepted: Operand,
+        max_connections: Operand,
+        max_handlers: Operand,
+        header_timeout_ms: Operand,
+        drain_timeout_ms: Operand,
+        callback: Operand,
+        callback_layout: u32,
+        request_class_id: u32,
+        response_class_id: u32,
+        enum_id: u32,
+    },
     /// Binds and serves HTTP/3 on a permission-checked QUIC endpoint, invoking
     /// its callback on the owning Zirk task.
     HttpServerServeHttp3 {
@@ -3051,17 +3058,26 @@ pub enum InstKind {
         object: Operand,
         index: u32,
     },
-    /// Durably commits `journal`: discards the undo log without restoring,
-    /// and frees the journal itself (design D1) — the success path, taken
+    /// Durably commits the journal held in `journal`: discards the undo log
+    /// without restoring and frees it (design D1) — the success path, taken
     /// both at an `unsafe {}` block's own normal fall-through exit and at
     /// `commit {}`'s own entry, against the *enclosing* `unsafe` block's
-    /// journal (design D2).
-    JournalCommit(Operand),
-    /// Rolls `journal` back: restores every recorded snapshot in reverse
-    /// order, then discards and frees the log (design D1/D2) — the failure
-    /// path, taken instead of [`InstKind::JournalCommit`] at an `unsafe {}`
-    /// block's own exit check point when an exception is pending.
-    JournalRollback(Operand),
+    /// journal (design D2). The slot is left holding no journal.
+    ///
+    /// Whether a journal is still open is a fact of the path that runs, not of
+    /// the instruction: on a closed one this, rollback and the record
+    /// instructions do nothing.
+    JournalCommit {
+        journal: SlotId,
+    },
+    /// Rolls the journal held in `journal` back: restores every recorded
+    /// snapshot in reverse order, then discards and frees the log (design
+    /// D1/D2) — the failure path, taken instead of
+    /// [`InstKind::JournalCommit`] at an `unsafe {}` block's own exit check
+    /// point when an exception is pending. The slot is left holding no journal.
+    JournalRollback {
+        journal: SlotId,
+    },
 
     /// Runs `pointer.as_slice(length)`/`.as_slice_mut(length)`'s runtime
     /// validation (roadmap Phase 4e, `fase-4e-native-slice`, design D3):

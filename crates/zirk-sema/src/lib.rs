@@ -25,6 +25,7 @@ mod decorator_purity;
 pub mod decorators;
 mod flow;
 mod ide;
+pub mod isolation;
 mod scope;
 pub mod stdlib;
 pub mod type_budget;
@@ -348,4 +349,6 @@ pub mod codes {
     /// Two names visible in the same scope that differ only by confusable
     /// characters.
     pub const CONFUSABLE_NAMES: Code = Code::new("W0497");
+    /// A package declares or calls native code without requiring `native.call`.
+    pub const NATIVE_CALL_UNDECLARED: Code = Code::new("E0514");
 }

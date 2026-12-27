@@ -64,6 +64,7 @@ mod filesystem;
 mod http3_transport;
 pub mod http_api;
 pub mod http_runtime;
+mod http_serve;
 pub mod local_transport;
 mod priority_queue;
 // The cooperative executor (`ADR-017`): `zirk_rt_run_main` drives it, and
@@ -105,6 +106,7 @@ mod resource;
 mod scalar;
 pub mod services;
 mod set;
+mod stack_limit;
 mod string;
 #[allow(dead_code)] // Runtime-only foundation; no language or ABI surface yet.
 mod sync_mutex;

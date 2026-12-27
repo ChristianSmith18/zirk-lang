@@ -13,7 +13,8 @@
 //!   toolchain supports for running the executor — macOS aarch64, Linux x86_64,
 //!   Linux aarch64, Windows x86_64 (`ADR-004` addendum "portability C") — the
 //!   switch is provided by [`corosensei`], whose default stack also carries an
-//!   OS guard page and whose trap API can later back `StackOverflowError`.
+//!   OS guard page. `StackOverflowError` does not depend on it: compiled code
+//!   checks the limit on function entry ([`crate::stack_limit`]).
 //! * **Fallback**: any other host (a contributor's machine `corosensei` does not
 //!   cover) gets a thread-backed implementation with the *same* API and the
 //!   *same* cooperative "only one side runs at a time" semantics, so
@@ -56,10 +57,64 @@ pub enum Run {
 // Native backend: corosensei
 // ---------------------------------------------------------------------------
 
+/// The package on whose behalf the current thread runs. It lives beside the
+/// task contexts because it has to travel with a task across suspensions.
+#[allow(dead_code)] // Each backend and each includer of this file uses a part.
+pub(crate) mod requester {
+    use std::cell::Cell;
+    use std::ffi::c_char;
+
+    thread_local! {
+        /// A pointer to a NUL-terminated name that lives as long as the
+        /// process; null means the application.
+        static ACTIVE: Cell<*const c_char> = const { Cell::new(std::ptr::null()) };
+    }
+
+    /// A captured requester, safe to move to the thread that finishes its work.
+    #[derive(Clone, Copy)]
+    pub(crate) struct Requester(*const c_char);
+
+    // SAFETY: the pointee is an immutable static string.
+    unsafe impl Send for Requester {}
+
+    impl Requester {
+        pub(crate) fn as_ptr(self) -> *const c_char {
+            self.0
+        }
+    }
+
+    pub(crate) fn capture() -> Requester {
+        Requester(ACTIVE.get())
+    }
+
+    pub(crate) fn restore(requester: Requester) {
+        ACTIVE.set(requester.0);
+    }
+
+    /// Installs `name` and returns the previous value.
+    pub(crate) fn swap(name: *const c_char) -> *const c_char {
+        ACTIVE.replace(name)
+    }
+
+    pub(crate) fn with<R>(requester: Requester, operation: impl FnOnce() -> R) -> R {
+        struct Restore(Requester);
+
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                restore(self.0);
+            }
+        }
+
+        let _restore = Restore(capture());
+        restore(requester);
+        operation()
+    }
+}
+
 #[cfg(task_context_native)]
 mod imp {
-    use super::{DEFAULT_TASK_STACK_BYTES, Run};
-    use corosensei::stack::{DefaultStack, MIN_STACK_SIZE};
+    use super::{DEFAULT_TASK_STACK_BYTES, Run, requester};
+    use corosensei::stack::{DefaultStack, MIN_STACK_SIZE, Stack};
     use corosensei::{Coroutine, CoroutineResult};
     use std::cell::Cell;
 
@@ -84,7 +139,9 @@ mod imp {
         /// Returns when the context is resumed again.
         #[inline]
         pub fn suspend(&self) {
+            let requester = requester::capture();
             self.0.suspend(());
+            requester::restore(requester);
             // Another task may have run while we were parked; re-point ARMED
             // at us now that we are the one executing again.
             ARMED.set(self.0 as *const Yielder);
@@ -97,12 +154,18 @@ mod imp {
         assert!(!yielder.is_null(), "suspend_current() with no task running");
         // SAFETY: ARMED is non-null only while a task body is on the stack, and
         // that body's `Yielder` lives at a fixed address for its whole run.
+        let requester = requester::capture();
         unsafe { (*yielder).suspend(()) };
+        requester::restore(requester);
         ARMED.set(yielder);
     }
 
     /// A suspendable unit of execution with its own stack.
-    pub struct TaskContext(Coroutine<(), (), usize, DefaultStack>);
+    pub struct TaskContext {
+        coroutine: Coroutine<(), (), usize, DefaultStack>,
+        /// The stack-exhaustion limit installed while the task runs.
+        limit: usize,
+    }
 
     impl TaskContext {
         /// Creates a task context that will run `body` on a fresh
@@ -115,26 +178,34 @@ mod imp {
         {
             let size = stack_bytes.max(MIN_STACK_SIZE);
             let stack = DefaultStack::new(size).expect("task stack allocation failed");
+            let low = stack.limit().get();
+            let limit = crate::stack_limit::floor(low, stack.base().get() - low);
+            // A task runs on behalf of whoever created it.
+            let requester = requester::capture();
             let coroutine = Coroutine::with_stack(stack, move |yielder, ()| {
+                requester::restore(requester);
                 let previous = ARMED.replace(yielder as *const Yielder);
                 let out = body(&Suspender(yielder));
                 ARMED.set(previous);
                 out
             });
-            TaskContext(coroutine)
+            TaskContext { coroutine, limit }
         }
 
         /// Runs the task until it next suspends or returns.
         pub fn resume(&mut self) -> Run {
-            match self.0.resume(()) {
+            let _limit = crate::stack_limit::enter(self.limit);
+            // The task's requester must not leak back into the resumer.
+            let requester = requester::capture();
+            requester::with(requester, || match self.coroutine.resume(()) {
                 CoroutineResult::Yield(()) => Run::Suspended,
                 CoroutineResult::Return(value) => Run::Finished(value),
-            }
+            })
         }
 
         /// Whether the body has returned.
         pub fn is_finished(&self) -> bool {
-            self.0.done()
+            self.coroutine.done()
         }
     }
 
@@ -153,7 +224,7 @@ mod imp {
 
 #[cfg(not(task_context_native))]
 mod imp {
-    use super::{DEFAULT_TASK_STACK_BYTES, Run};
+    use super::{DEFAULT_TASK_STACK_BYTES, Run, requester};
     use std::cell::Cell;
     use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
     use std::thread::JoinHandle;
@@ -222,6 +293,8 @@ mod imp {
             let (task_tx, from_task) = sync_channel::<Step>(0);
 
             let stack_size = stack_bytes.max(DEFAULT_TASK_STACK_BYTES);
+            // A task runs on behalf of whoever created it.
+            let requester = requester::capture();
             let handle = std::thread::Builder::new()
                 .name("zirk-task-fallback".into())
                 .stack_size(stack_size)
@@ -230,6 +303,7 @@ mod imp {
                     if task_rx.recv().is_err() {
                         return;
                     }
+                    requester::restore(requester);
                     let suspender = Suspender {
                         to_executor: &task_tx,
                         from_executor: &task_rx,

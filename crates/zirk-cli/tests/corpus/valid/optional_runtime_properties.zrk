@@ -1,0 +1,61 @@
+import { stdout } from std.io;
+import { Instant, Duration, Date, Time, DateTime, Period, TimeZone } from std.time;
+
+enum Color { Red, Green }
+
+fn instant(at: Instant?): Void {
+    stdout.println("{at?.unix_seconds ?? -1} {at?.unix_milliseconds ?? -1} {at?.unix_nanoseconds ?? -1}");
+}
+
+fn date(value: Date?): Void {
+    stdout.println("{value?.year ?? -1} {value?.month ?? -1} {value?.day ?? -1}");
+}
+
+fn time(value: Time?): Void {
+    stdout.println("{value?.hour ?? -1} {value?.minute ?? -1} {value?.second ?? -1}");
+}
+
+fn date_time(value: DateTime?): Void {
+    stdout.println("{value?.year ?? -1} {value?.hour ?? -1}");
+}
+
+fn period(value: Period?): Void { stdout.println(value?.years ?? -1); }
+
+fn duration(value: Duration?): Void { stdout.println(value?.seconds ?? -1); }
+
+fn zone(value: TimeZone?): Void { stdout.println(value?.canonical_identifier ?? "-"); }
+
+fn text(value: String?): Void {
+    stdout.println("{value?.length ?? 0} {value?.byte_length ?? 0}");
+}
+
+fn character(value: Char?): Void { stdout.println(value?.byte_length ?? 0); }
+
+fn color(value: Color?): Void { stdout.println(value?.name ?? "-"); }
+
+fn main(): Void {
+    match Instant.from_unix_seconds(7) {
+        Ok(at) => { instant(at); }
+        Error(_) => {}
+    };
+    instant(null);
+    date(Date(2026, 12, 27));
+    date(null);
+    time(Time(13, 30, 5));
+    time(null);
+    date_time(null);
+    period(null);
+    duration(5s);
+    duration(null);
+    match TimeZone.parse("UTC") {
+        Ok(utc) => { zone(utc); }
+        Error(_) => {}
+    };
+    zone(null);
+    text("ab");
+    text(null);
+    character('a');
+    character(null);
+    color(Color.Green);
+    color(null);
+}

@@ -4,8 +4,6 @@
 # docs/ must already be in canonical formatter output.
 #
 # Excluded on purpose:
-#   - examples/structured_tasks_examples.zrk documents a roadmap slice that
-#     does not compile yet.
 #   - docs/concurrency-model-draft.zrk and the invalid browser fixture do not
 #     parse by design and are outside the gate's target set.
 #
@@ -21,8 +19,7 @@ targets=()
 while IFS= read -r file; do
     targets+=("$file")
 done < <(
-    find crates/zirk-cli/tests/corpus/valid examples -name '*.zrk' \
-        ! -name 'structured_tasks_examples.zrk' | sort
+    find crates/zirk-cli/tests/corpus/valid examples -name '*.zrk' | sort
 )
 
 "$bin" format --check "${targets[@]}"

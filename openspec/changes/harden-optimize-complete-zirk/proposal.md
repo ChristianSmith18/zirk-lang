@@ -30,12 +30,12 @@ Three reviews of `develop` at `904d1d5c` (security, performance, and language st
 - Commands: `test`, `bench`, `lint`, `new`, `doc`, `add`, `remove`.
 - Library: `std.testing`, `std.sync` (`RwLock`, `Semaphore`, `Barrier`, `Once`), `std.process`, `std.crypto`, `std.system`, and the specified `std.reflect` identity.
 - Language: `fn gen`/`yield` and `|>`.
-- Partial areas: `Period` arithmetic and localized parsing, range formatting, union compositions in collections, generic constructor and contract-method decorators, and the catalogued gaps of `std.json`, `std.environment`, `std.net`, and `std.http`.
+- Partial areas: range formatting, and decorators on generic constructors and generic contract methods.
 
 **Repository order**
 - The seven open decorator changes that repeat the same plan are archived, and their remaining work moves here.
 
-Out of scope: publishing a release, updating `main`, merging Dependabot pull requests, and independently hosted registry evidence, which need the owner or an external party.
+Out of scope: completing the standard libraries that already exist, which has its own change; and publishing a release, updating `main`, merging Dependabot pull requests, and independently hosted registry evidence, which need the owner or an external party.
 
 Public impact: this changes public documentation, syntax examples, normative semantics, feature status, limitations, and roadmap content. `../zirk-lang-site` is an impacted companion repository and must be synchronized from the final committed revision.
 

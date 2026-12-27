@@ -22,15 +22,39 @@ use crate::types::{
     Type, TypeNames, TypeParamInfo, VariantMapping, describe, is_ffi_safe, pending_type,
 };
 use std::cell::RefCell;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+
+mod tuple_match;
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering as AtomicOrdering};
 use unicode_segmentation::UnicodeSegmentation;
 use zirk_ast::*;
-use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceMap, Span};
+use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, FileId, SourceMap, Span};
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
+
+/// The permission requester of each source file (see
+/// [`CheckedProgram::source_packages`]).
+fn source_packages(sources: &SourceMap) -> BTreeMap<FileId, String> {
+    let packages: BTreeMap<FileId, String> = sources
+        .files()
+        .filter_map(|(id, file)| {
+            let package = file
+                .identity()
+                .map_or(APPLICATION_REQUESTER, |identity| &identity.package);
+            (!package.starts_with("std.")).then(|| (id, package.to_owned()))
+        })
+        .collect();
+    if packages
+        .values()
+        .all(|package| package == APPLICATION_REQUESTER)
+    {
+        return BTreeMap::new();
+    }
+    packages
+}
 
 fn json_codec_type_source(reference: &TypeRef) -> Option<String> {
     if reference.expression.is_some()
@@ -843,6 +867,8 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.http.server.serve_once"
         | "std.http.server.serve_tls_once"
         | "std.http.server.serve_tls_requests"
+        | "std.http.server.serve_listener"
+        | "std.http.server.serve_tls_listener"
         | "std.http.server.websocket_serve_once"
         | "std.http.server.websocket_serve_tls_once" => &["network.listen"],
         "std.http.server.serve_http3" | "std.http.server.websocket_serve_http3_once" => {
@@ -922,11 +948,6 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
 fn is_standard_io_source(name: &str) -> bool {
     let name = name.replace('\\', "/");
     name.contains("/stdlib/std/io/") || name.starts_with("std.io/")
-}
-
-fn is_standard_io_package_source(name: &str) -> bool {
-    let name = name.replace('\\', "/");
-    name.ends_with("/stdlib/std/io/package.zrk") || name.ends_with("std.io/package.zrk")
 }
 
 fn is_borrowed_scalar_value(ty: Type) -> bool {
@@ -1104,6 +1125,9 @@ pub struct CheckedProgram {
     /// these checked facts to build a non-escaping borrowed callback ABI.
     pub mutex_with_calls: HashMap<Span, u32>,
     pub mutex_view_lambdas: HashMap<Span, u32>,
+    /// Reads of a local or field that flow facts typed differently from its
+    /// declaration.
+    pub refined_reads: HashSet<Span>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -1136,10 +1160,13 @@ pub struct CheckedProgram {
     /// standard API call. This uses source spans and canonical API bindings,
     /// never short-name matching.
     pub protected_api_effects: HashMap<Span, String>,
-    /// Package that owns each user call site which reaches a protected API.
-    /// Standard-library implementation frames are omitted so the nearest
-    /// application or dependency call site remains the runtime requester.
-    pub protected_api_requesters: HashMap<Span, String>,
+    /// The permission requester of each source file: the application or a
+    /// package name. Standard-library files are absent. Empty when no file
+    /// belongs to a package.
+    pub source_packages: BTreeMap<FileId, String>,
+    /// Each native call a package is responsible for, by call span, with the
+    /// package whose consent it needs before it runs.
+    pub native_consent_calls: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
     /// Compiler-owned `std.json` conversions resolved from bundled declarations.
@@ -1161,6 +1188,9 @@ pub struct CheckedProgram {
     /// Lowering uses this to preserve union alternative provenance while
     /// building tag dispatch and payload projections.
     pub match_arm_types: HashMap<Span, Type>,
+    /// Exhaustive `match` expressions that destructure tuples. Lowering tests
+    /// their arms element by element and takes the last one unconditionally.
+    pub tuple_matches: HashSet<Span>,
     /// Type names used as the right operand of `value is Type` tests.
     pub type_test_targets: HashMap<Span, Type>,
     /// Member accesses that turned out to be enum variants, by their span.
@@ -2040,6 +2070,10 @@ pub struct NativeExceptions {
     /// `InvalidArgumentError` raised when a bounded concurrency API receives
     /// an out-of-range collection size or concurrency limit.
     pub invalid_argument: u32,
+    pub stack_overflow: u32,
+    /// Raised when consent for a protected operation that has no `Result` to
+    /// carry the denial, a package's native call, is missing.
+    pub permission_denied: u32,
 }
 
 /// What the checker learned about one lambda.
@@ -2500,7 +2534,6 @@ struct Checker<'a> {
     current_function: Option<Span>,
     direct_function_calls: HashMap<Span, HashSet<Span>>,
     capability_function_calls: HashMap<Span, HashSet<Span>>,
-    direct_function_call_sites: HashMap<Span, Span>,
     /// Method metadata keeps the identifier span for diagnostics and editor
     /// references, while callable summaries are keyed by the full body span.
     /// Calls must bridge those two identities before entering either graph.
@@ -2539,6 +2572,7 @@ struct Checker<'a> {
     concurrent_each_plans: HashMap<Span, ConcurrentEachPlan>,
     matches: HashMap<Span, Type>,
     match_arm_types: HashMap<Span, Type>,
+    tuple_matches: HashSet<Span>,
     type_test_targets: HashMap<Span, Type>,
     checked_cast_targets: HashMap<Span, Type>,
     variant_accesses: std::collections::HashSet<Span>,
@@ -2580,7 +2614,6 @@ struct Checker<'a> {
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
     protected_api_effects: HashMap<Span, String>,
-    protected_api_requesters: HashMap<Span, String>,
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
@@ -2792,6 +2825,7 @@ struct Checker<'a> {
     mutex_types: Vec<Type>,
     mutex_with_calls: HashMap<Span, u32>,
     mutex_view_lambdas: HashMap<Span, u32>,
+    refined_reads: HashSet<Span>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -2814,6 +2848,10 @@ struct Checker<'a> {
     set_types: Vec<Type>,
     /// See [`CheckedProgram::externs`].
     externs: HashMap<String, ExternSignature>,
+    /// The file that declares each entry of `externs`.
+    extern_files: HashMap<String, FileId>,
+    /// See [`CheckedProgram::native_consent_calls`].
+    native_consent_calls: HashMap<Span, String>,
     /// Id of the language's own `Clone` contract, minted by
     /// [`Self::register_native_clone_contract`] (roadmap Phase 4e,
     /// `fase-4e-clone`, design D1) — unlike `Iterable`/`Resource`, it
@@ -3694,7 +3732,6 @@ impl<'a> Checker<'a> {
             current_function: None,
             direct_function_calls: HashMap::new(),
             capability_function_calls: HashMap::new(),
-            direct_function_call_sites: HashMap::new(),
             callable_span_by_declaration: HashMap::new(),
             local_suspend_seeds: HashMap::new(),
             callable_spans: HashSet::new(),
@@ -3724,6 +3761,7 @@ impl<'a> Checker<'a> {
             concurrent_each_plans: HashMap::new(),
             matches: HashMap::new(),
             match_arm_types: HashMap::new(),
+            tuple_matches: HashSet::new(),
             type_test_targets: HashMap::new(),
             checked_cast_targets: HashMap::new(),
             variant_accesses: std::collections::HashSet::new(),
@@ -3747,7 +3785,6 @@ impl<'a> Checker<'a> {
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
             protected_api_effects: HashMap::new(),
-            protected_api_requesters: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
             generic_call_owners: HashMap::new(),
@@ -3812,6 +3849,7 @@ impl<'a> Checker<'a> {
             mutex_types: Vec::new(),
             mutex_with_calls: HashMap::new(),
             mutex_view_lambdas: HashMap::new(),
+            refined_reads: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -3821,6 +3859,8 @@ impl<'a> Checker<'a> {
             map_types: Vec::new(),
             set_types: Vec::new(),
             externs: HashMap::new(),
+            extern_files: HashMap::new(),
+            native_consent_calls: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
             expr_types: HashMap::new(),
@@ -4186,18 +4226,6 @@ impl<'a> Checker<'a> {
         if !capabilities.is_empty() {
             self.protected_api_effects
                 .insert(span, capabilities.join(","));
-            let requester = self.sources.file(span.file).identity().map(|identity| {
-                if identity.package.starts_with("std.") {
-                    None
-                } else {
-                    Some(identity.package.clone())
-                }
-            });
-            if let Some(Some(requester)) = requester {
-                self.protected_api_requesters.insert(span, requester);
-            } else if self.sources.file(span.file).identity().is_none() {
-                self.protected_api_requesters.insert(span, "local".into());
-            }
             if let Some(function) = self.current_function {
                 self.protected_effect_seeds
                     .entry(function)
@@ -4391,7 +4419,6 @@ impl<'a> Checker<'a> {
             .get(&target)
             .copied()
             .unwrap_or(target);
-        self.direct_function_call_sites.insert(call_span, target);
         if self.parallel_depth > 0 {
             self.parallel_calls.push((call_span, Some(target)));
         }
@@ -4740,25 +4767,6 @@ impl<'a> Checker<'a> {
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
-        for (call_span, target) in &self.direct_function_call_sites {
-            if callable_capability_effects
-                .get(target)
-                .is_none_or(|effects| effects.is_empty())
-            {
-                continue;
-            }
-            let Some(identity) = self.sources.file(call_span.file).identity() else {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| "local".into());
-                continue;
-            };
-            if !identity.package.starts_with("std.") {
-                self.protected_api_requesters
-                    .entry(*call_span)
-                    .or_insert_with(|| identity.package.clone());
-            }
-        }
         self.validate_parallel_call_effects(&suspend_summaries);
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries);
@@ -4813,6 +4821,7 @@ impl<'a> Checker<'a> {
                     native.service_capacity_error,
                     native.service_lifecycle_error,
                     native.invalid_argument,
+                    native.stack_overflow,
                 ]
                 .into_iter()
                 .filter_map(|id| {
@@ -4870,6 +4879,7 @@ impl<'a> Checker<'a> {
             mutex_types: self.mutex_types,
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
+            refined_reads: self.refined_reads,
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -4881,6 +4891,7 @@ impl<'a> Checker<'a> {
             thread_run_calls: self.thread_run_calls,
             matches: self.matches,
             match_arm_types: self.match_arm_types,
+            tuple_matches: self.tuple_matches,
             type_test_targets: self.type_test_targets,
             variant_accesses: self.variant_accesses,
             scalar_static_accesses: self.scalar_static_accesses,
@@ -4896,7 +4907,7 @@ impl<'a> Checker<'a> {
             standard_network_calls: self.standard_network_calls,
             standard_http_calls: self.standard_http_calls,
             protected_api_effects: self.protected_api_effects,
-            protected_api_requesters: self.protected_api_requesters,
+            source_packages: source_packages(self.sources),
             callable_capability_effects,
             standard_json_calls: self.standard_json_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,
@@ -4934,6 +4945,7 @@ impl<'a> Checker<'a> {
             map_types: self.map_types,
             set_types: self.set_types,
             externs: self.externs,
+            native_consent_calls: self.native_consent_calls,
             expr_types: self.expr_types,
             result_projections: self.result_projections,
             type_map,
@@ -5604,6 +5616,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether a declaration is the one `package` calls `name`, however it is
+    /// spelled after isolation.
+    fn is_declared_by(&self, declared: &str, span: Span, package: &str, name: &str) -> bool {
+        zirk_ast::declared_name(declared) == name
+            && self
+                .sources
+                .file(span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == package)
+    }
+
+    fn is_http_enum(&self, id: u32, name: &str) -> bool {
+        let decl = &self.enums[id as usize];
+        self.is_declared_by(&decl.name, decl.span, "std.http", name)
+    }
+
     /// Resolves the manifest's global names only after all source-level type
     /// declarations and aliases are available, and before function bodies are
     /// checked. The resulting table is shared by every file in the merged
@@ -5613,13 +5641,7 @@ impl<'a> Checker<'a> {
     /// same checker, IR, interpreter, and native paths as handwritten code.
     fn expand_json_codec_classes(&mut self, program: &mut Program) {
         let Some(json_codec_contract) = self.contracts.iter().position(|contract| {
-            contract.name == "JSONCodec"
-                && self
-                    .sources
-                    .file(contract.span.file)
-                    .name()
-                    .replace('\\', "/")
-                    .ends_with("stdlib/std/json/json.zrk")
+            self.is_declared_by(&contract.name, contract.span, "std.json", "JSONCodec")
         }) else {
             return;
         };
@@ -8446,6 +8468,9 @@ impl<'a> Checker<'a> {
         let service_lifecycle_error =
             register_native_failure(&mut self.classes, "ServiceLifecycleError");
         let invalid_argument = register_native_failure(&mut self.classes, "InvalidArgumentError");
+        // Raised on function entry when the running stack is nearly spent.
+        let stack_overflow = register_native_failure(&mut self.classes, "StackOverflowError");
+        let permission_denied = register_native_failure(&mut self.classes, "PermissionDeniedError");
 
         self.native_exceptions = Some(NativeExceptions {
             error,
@@ -8499,6 +8524,8 @@ impl<'a> Checker<'a> {
             service_capacity_error,
             service_lifecycle_error,
             invalid_argument,
+            stack_overflow,
+            permission_denied,
         });
     }
 
@@ -8857,9 +8884,7 @@ impl<'a> Checker<'a> {
             shared: decl.shared,
             span: decl.name.span,
         });
-        if decl.name.name == "Stringifiable"
-            && is_standard_io_package_source(self.sources.file(decl.name.span.file).name())
-        {
+        if self.is_declared_by(&decl.name.name, decl.name.span, "std.io", "Stringifiable") {
             self.native_stringifiable = Some(id);
         }
     }
@@ -13591,6 +13616,62 @@ impl<'a> Checker<'a> {
 
         self.externs
             .insert(f.name.name.clone(), ExternSignature { params, returns });
+        self.extern_files
+            .insert(f.name.name.clone(), f.name.span.file);
+        self.require_native_call(f.name.span, &f.name.name, "declares");
+    }
+
+    /// The package that wrote `file`, when it is neither the application nor
+    /// the standard library.
+    fn dependency_package(&self, file: FileId) -> Option<String> {
+        self.sources
+            .file(file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .filter(|package| package != APPLICATION_REQUESTER && !package.starts_with("std."))
+    }
+
+    /// A native call needs the consent of the package that declared the
+    /// function, so re-exporting it changes nothing, or else of the package
+    /// that calls it.
+    fn record_native_call(&mut self, function: &str, call: Span) {
+        let package = self
+            .extern_files
+            .get(function)
+            .and_then(|&file| self.dependency_package(file))
+            .or_else(|| self.dependency_package(call.file));
+        if let Some(package) = package {
+            self.native_consent_calls.insert(call, package);
+        }
+    }
+
+    /// Rejects native code written by a package whose manifest does not say
+    /// that it uses any.
+    fn require_native_call(&mut self, span: Span, function: &str, verb: &str) {
+        let Some(package) = self
+            .sources
+            .file(span.file)
+            .identity()
+            .map(|identity| identity.package.clone())
+            .or_else(|| Some(APPLICATION_REQUESTER.into()))
+            .filter(|package| self.sources.packages_without_native_call.contains(package))
+        else {
+            return;
+        };
+        let package = if package == APPLICATION_REQUESTER {
+            "this package".to_owned()
+        } else {
+            format!("package `{package}`")
+        };
+        self.error(
+            codes::NATIVE_CALL_UNDECLARED,
+            span,
+            format!(
+                "{package} {verb} native function `{function}` without requiring `native.call`"
+            ),
+            "native code can do anything the process can, so a package must announce it",
+            Some("add `requires { native.call; }` to the package's `.zkinit`".into()),
+        );
     }
 
     /// Resolves one parameter, applying the rule that `name?: T` is nullable.
@@ -17686,12 +17767,12 @@ impl<'a> Checker<'a> {
                 .contracts
                 .get(instance.contract as usize)
                 .is_some_and(|contract| {
-                    contract.name == "EnvironmentParsable"
-                        && self
-                            .sources
-                            .file(contract.span.file)
-                            .identity()
-                            .is_some_and(|identity| identity.package == "std.environment")
+                    self.is_declared_by(
+                        &contract.name,
+                        contract.span,
+                        "std.environment",
+                        "EnvironmentParsable",
+                    )
                 })
             && instance.args.as_slice() == [arg]
             && matches!(
@@ -20037,17 +20118,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        // Only irrefutable patterns are allowed in a declaration, and a tuple
-        // pattern needs an initializer to destructure.
-        if !stmt.pattern.is_irrefutable() {
-            self.error(
-                codes::TYPE_MISMATCH,
-                stmt.pattern.span(),
-                "a variable declaration must use an irrefutable pattern",
-                "only names, wildcards, and tuple patterns are allowed here",
-                None,
-            );
-        }
+        // A tuple pattern needs an initializer to destructure.
         if matches!(stmt.pattern, Pattern::Tuple(_)) && stmt.init.is_none() {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -20197,6 +20268,7 @@ impl<'a> Checker<'a> {
         let mut covered = Vec::new();
         let mut has_wildcard = false;
         let mut bindings = Vec::new();
+        let diagnostics_before = self.sink.len();
         self.check_pattern(
             &stmt.pattern,
             ty,
@@ -20204,6 +20276,18 @@ impl<'a> Checker<'a> {
             &mut has_wildcard,
             &mut bindings,
         );
+        // Only irrefutable patterns are allowed in a declaration. A pattern
+        // of the wrong type was already reported above.
+        if self.sink.len() == diagnostics_before && !self.pattern_is_irrefutable(&stmt.pattern, ty)
+        {
+            self.error(
+                codes::TYPE_MISMATCH,
+                stmt.pattern.span(),
+                "a variable declaration must use an irrefutable pattern",
+                "only names, wildcards, and tuple patterns are allowed here, and a tuple pattern never matches `null`",
+                Some("handle the `null` case with `match` first".into()),
+            );
+        }
 
         for binding in &mut bindings {
             binding.mutability = stmt.mutability;
@@ -23741,7 +23825,15 @@ impl<'a> Checker<'a> {
                 .declared(&path)
                 .unwrap_or(resolved.binding.ty)
         } else {
-            self.flow_state.read(&path, resolved.binding.ty)
+            let declared = self
+                .flow_state
+                .declared(&path)
+                .unwrap_or(resolved.binding.ty);
+            let read = self.flow_state.read(&path, resolved.binding.ty);
+            if read != declared {
+                self.refined_reads.insert(ident.span);
+            }
+            read
         }
     }
 
@@ -25941,7 +26033,16 @@ impl<'a> Checker<'a> {
 
         // Only an exhaustive match can guarantee anything: with a case left
         // uncovered, execution can fall past it.
-        let covers_everything = expr.arms.iter().any(|a| a.pattern.is_irrefutable())
+        let scrutinee = self
+            .matches
+            .get(&expr.span)
+            .copied()
+            .unwrap_or(Type::UNKNOWN);
+        let covers_everything = expr
+            .arms
+            .iter()
+            .any(|a| self.pattern_is_irrefutable(&a.pattern, scrutinee))
+            || self.tuple_matches.contains(&expr.span)
             || self.matches.get(&expr.span).is_some_and(|scrutinee| {
                 matches!(scrutinee.base, Base::Enum(_)) && !scrutinee.nullable
             });
@@ -26106,6 +26207,14 @@ impl<'a> Checker<'a> {
         }
 
         if let Some(error) = &expr.error {
+            // This branch binds its pattern without testing it.
+            if tuple_match::contains_tuple(&error.pattern) {
+                self.not_lowered(
+                    error.pattern.span(),
+                    "a tuple pattern in a resource `error` branch",
+                    "bind the value to a name and destructure it in the branch's body",
+                );
+            }
             let mut covered = Vec::new();
             let mut has_wildcard = false;
             let mut bindings = Vec::new();
@@ -26176,15 +26285,31 @@ impl<'a> Checker<'a> {
             scrutinee
         };
 
+        // Coverage of a match that destructures tuples depends on combinations
+        // of element patterns, which `check_tuple_match` decides as a whole.
+        let has_tuple_pattern = expr
+            .arms
+            .iter()
+            .any(|arm| tuple_match::contains_tuple(&arm.pattern));
+        let tuple_shaped = has_tuple_pattern
+            && matches!(
+                scrutinee.base,
+                Base::Tuple(_) | Base::Enum(_) | Base::EnumInstance(_)
+            );
+        if has_tuple_pattern && matches!(scrutinee.base, Base::Union(_)) {
+            self.not_lowered(
+                expr.span,
+                "a tuple pattern inside a union `match`",
+                "narrow the union first and match the tuple in a nested `match`",
+            );
+        }
+
         for arm in &expr.arms {
-            if matches!(
-                arm.pattern,
-                Pattern::Tuple(_) | Pattern::Collection(_) | Pattern::Object(_)
-            ) {
+            if matches!(arm.pattern, Pattern::Collection(_) | Pattern::Object(_)) {
                 self.not_lowered(
                     arm.pattern.span(),
-                    "tuple, collection, or record matching patterns",
-                    "use the supported literal, enum-variant, or wildcard patterns until pattern testing is lowered",
+                    "collection or record matching patterns",
+                    "use the supported literal, enum-variant, tuple, or wildcard patterns until pattern testing is lowered",
                 );
             }
             self.flow_state.restore(incoming_flow.clone());
@@ -26214,9 +26339,10 @@ impl<'a> Checker<'a> {
             );
             let covered_new_case = covered.iter().any(|case| !covered_before.contains(case));
             let fully_covered_pattern = self.pattern_covers_complete_case(&arm.pattern);
-            if repeated_pattern
-                || arm_scrutinee.base == Base::Never
-                || (fully_covered_pattern && !covered_new_case)
+            if !tuple_shaped
+                && (repeated_pattern
+                    || arm_scrutinee.base == Base::Never
+                    || (fully_covered_pattern && !covered_new_case))
             {
                 self.error(
                     codes::UNREACHABLE_PATTERN,
@@ -26304,10 +26430,18 @@ impl<'a> Checker<'a> {
 
         self.scopes.join_moves(&arm_moves);
 
-        let exhaustive = has_wildcard
-            || self
-                .finite_match_cases(scrutinee)
-                .is_some_and(|cases| cases.iter().all(|(key, _)| covered.contains(key)));
+        let exhaustive = if tuple_shaped {
+            let exhaustive = self.check_tuple_match(expr, scrutinee);
+            if exhaustive {
+                self.tuple_matches.insert(expr.span);
+            }
+            exhaustive
+        } else {
+            has_wildcard
+                || self
+                    .finite_match_cases(scrutinee)
+                    .is_some_and(|cases| cases.iter().all(|(key, _)| covered.contains(key)))
+        };
         if !exhaustive {
             arm_flows.push(incoming_flow.clone());
         }
@@ -26332,7 +26466,9 @@ impl<'a> Checker<'a> {
             );
         }
 
-        self.check_exhaustive(expr, scrutinee, &covered, has_wildcard);
+        if !tuple_shaped {
+            self.check_exhaustive(expr, scrutinee, &covered, has_wildcard);
+        }
 
         if !as_value {
             return Type::VOID;
@@ -26888,16 +27024,16 @@ impl<'a> Checker<'a> {
                     );
                     return;
                 }
-                if pattern.is_irrefutable() {
+                // A tuple pattern never matches `null`, so it leaves that
+                // case to a sibling arm and binds the elements as declared.
+                if self.pattern_is_irrefutable(pattern, scrutinee) {
                     *has_wildcard = true;
                 }
                 for (sub, &element) in t.elements.iter().zip(element_types.iter()) {
-                    let element = if scrutinee.nullable {
-                        element.as_nullable()
-                    } else {
-                        element
-                    };
-                    self.check_pattern(sub, element, covered, has_wildcard, bindings);
+                    // What an element covers says nothing about the whole
+                    // tuple, so it must not reach the outer coverage state.
+                    self.check_pattern(sub, element, &mut Vec::new(), &mut false, bindings);
+                    self.check_element_pattern_support(sub, element);
                 }
             }
             // `re'pattern' name?` matches a `String` scrutinee and binds the
@@ -26941,7 +27077,7 @@ impl<'a> Checker<'a> {
                     );
                     return;
                 };
-                if pattern.is_irrefutable() {
+                if self.pattern_is_irrefutable(pattern, scrutinee) {
                     *has_wildcard = true;
                 }
                 let element = if scrutinee.nullable {
@@ -27156,7 +27292,12 @@ impl<'a> Checker<'a> {
                 // literal or a nested variant sub-pattern would need the
                 // combined-condition compilation a plain binding does not,
                 // which this pass does not build yet.
-                if !matches!(sub_pattern, Pattern::Binding(_) | Pattern::Wildcard(_)) {
+                // A tuple payload is the exception: it is tested element by
+                // element.
+                if !matches!(
+                    sub_pattern,
+                    Pattern::Binding(_) | Pattern::Wildcard(_) | Pattern::Tuple(_)
+                ) {
                     self.not_lowered(
                         sub_pattern.span(),
                         "a literal or nested pattern destructuring a variant's field",
@@ -27170,7 +27311,8 @@ impl<'a> Checker<'a> {
             || pattern
                 .bindings
                 .iter()
-                .all(|binding| matches!(binding, Pattern::Binding(_) | Pattern::Wildcard(_)));
+                .zip(&associated)
+                .all(|(binding, field)| self.pattern_is_irrefutable(binding, field.ty));
         let coverage_key = Self::enum_variant_coverage_key(index as u32, &pattern.variant.name);
         if covers_variant && !covered.contains(&coverage_key) {
             covered.push(coverage_key);
@@ -27196,6 +27338,55 @@ impl<'a> Checker<'a> {
                     }
                 }
             }
+        }
+    }
+
+    fn pattern_is_irrefutable(&self, pattern: &Pattern, ty: Type) -> bool {
+        pattern.is_irrefutable(ty, &|ty: Type| {
+            if ty.is_unknown() {
+                PatternShape::Unknown
+            } else if ty.admits_null() {
+                PatternShape::Nullable
+            } else if let Base::Tuple(id) = ty.base {
+                PatternShape::Tuple(self.tuple_types[id as usize].elements.clone())
+            } else if let Base::Array(id) = ty.base {
+                PatternShape::Elements(self.array_types[id as usize])
+            } else if let Base::List(id) = ty.base {
+                PatternShape::Elements(self.list_types[id as usize])
+            } else {
+                PatternShape::Other
+            }
+        })
+    }
+
+    /// Rejects a refutable element pattern whose value cannot yet be tested.
+    fn check_element_pattern_support(&mut self, pattern: &Pattern, element: Type) {
+        let testable = match pattern {
+            Pattern::Wildcard(_)
+            | Pattern::Binding(_)
+            | Pattern::Null(_)
+            | Pattern::Constant(_) => true,
+            Pattern::Regex(_) | Pattern::Collection(_) | Pattern::Object(_) => false,
+            _ => matches!(
+                element.base,
+                Base::Int(_)
+                    | Base::Float(_)
+                    | Base::Boolean
+                    | Base::Char
+                    | Base::String
+                    | Base::Duration
+                    | Base::Tuple(_)
+                    | Base::Enum(_)
+                    | Base::EnumInstance(_)
+                    | Base::Unknown
+            ),
+        };
+        if !testable {
+            self.not_lowered(
+                pattern.span(),
+                "this pattern on a tuple element",
+                "bind the element to a name and test it in the arm's body instead",
+            );
         }
     }
 
@@ -27749,7 +27940,11 @@ impl<'a> Checker<'a> {
         }
         let result = if let Some(path) = flow_path {
             self.flow_state.declare_if_absent(path.clone(), result);
-            self.flow_state.read(&path, result)
+            let read = self.flow_state.read(&path, result);
+            if read != result {
+                self.refined_reads.insert(expr.span);
+            }
+            read
         } else {
             result
         };
@@ -28259,7 +28454,7 @@ impl<'a> Checker<'a> {
                 return Type::INT32;
             }
             Base::Enum(id)
-                if self.enums[id as usize].name == "HTTPStatus"
+                if self.is_http_enum(id, "HTTPStatus")
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -28277,8 +28472,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::EnumInstance(id)
-                if self.enums[self.enum_instances[id as usize].enum_id as usize].name
-                    == "HTTPStatus"
+                if self.is_http_enum(self.enum_instances[id as usize].enum_id, "HTTPStatus")
                     && matches!(
                         member.name.as_str(),
                         "code"
@@ -28296,7 +28490,7 @@ impl<'a> Checker<'a> {
                 };
             }
             Base::Enum(id)
-                if self.enums[id as usize].name == "HTTPMethod"
+                if self.is_http_enum(id, "HTTPMethod")
                     && matches!(member.name.as_str(), "is_safe" | "is_idempotent") =>
             {
                 return Type::BOOLEAN;
@@ -35872,6 +36066,8 @@ impl<'a> Checker<'a> {
                             method.name,
                             self.name(method.returns)
                         );
+                        // The binding registry knows library types by their written names.
+                        let signature = signature.replace("std_environment$", "");
                         let binding = crate::stdlib::compiler_binding_for_environment_member(
                             "environment",
                             &method.name,
@@ -35918,11 +36114,12 @@ impl<'a> Checker<'a> {
                         .identity()
                         .is_some_and(|identity| identity.package == "std.http");
                     if is_bundled_http
-                        && let Some(binding) = if class.name == "HTTPClient" {
-                            crate::stdlib::compiler_binding_for_http_client_member(&method.name)
-                        } else {
-                            crate::stdlib::compiler_binding_for_http_member(&method.name)
-                        }
+                        && let Some(binding) =
+                            if zirk_ast::declared_name(&class.name) == "HTTPClient" {
+                                crate::stdlib::compiler_binding_for_http_client_member(&method.name)
+                            } else {
+                                crate::stdlib::compiler_binding_for_http_member(&method.name)
+                            }
                     {
                         self.mark_standard_library_binding_effect(binding, expr.span);
                         self.standard_http_calls.insert(expr.span, binding.into());
@@ -37401,6 +37598,8 @@ impl<'a> Checker<'a> {
             // irreversible, so it needs both `unsafe` and a nested `commit`,
             // with no purity inference.
             if let Some(signature) = self.externs.get(&declared).cloned() {
+                self.require_native_call(expr.span, &declared, "calls");
+                self.record_native_call(&declared, expr.span);
                 self.mark_suspend_unknown();
                 if self.parallel_depth > 0 {
                     self.parallel_calls.push((expr.span, None));
@@ -40292,9 +40491,6 @@ mod borrowed_view_checker_tests {
     fn standard_io_source_detection_accepts_windows_paths() {
         assert!(is_standard_io_source(
             r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\stderr.zrk"
-        ));
-        assert!(is_standard_io_package_source(
-            r"D:\a\zirk-lang\zirk-lang\stdlib\std\io\package.zrk"
         ));
         assert!(is_standard_io_source("std.io/stderr.zrk"));
     }

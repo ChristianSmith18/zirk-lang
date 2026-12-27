@@ -241,11 +241,9 @@ pub mod symbols {
     pub const ENVIRONMENT_GET: &str = "zirk_environment_get";
     /// `zirk_environment_get_secret(name, out)`.
     pub const ENVIRONMENT_GET_SECRET: &str = "zirk_environment_get_secret";
-    /// Sets the package identity used to attribute the immediately following
-    /// protected runtime operation.
-    pub const PERMISSION_REQUESTER_SET: &str = "zirk_rt_permission_requester_set";
-    /// Clears the package identity after the protected runtime operation.
-    pub const PERMISSION_REQUESTER_CLEAR: &str = "zirk_rt_permission_requester_clear";
+    /// Makes a package the active permission requester and returns the
+    /// previous one.
+    pub const PERMISSION_REQUESTER_SWAP: &str = "zirk_rt_permission_requester_swap";
     /// `zirk_environment_contains(name, out)`.
     pub const ENVIRONMENT_CONTAINS: &str = "zirk_environment_contains";
     /// `zirk_environment_list_names(out)`.
@@ -368,6 +366,7 @@ pub mod symbols {
     pub const HTTP_UPLOAD_READ: &str = "zirk_http_upload_read";
     pub const HTTP_UPLOAD_CLOSE: &str = "zirk_http_upload_close";
     pub const HTTP_SERVER_SERVE_ONCE: &str = "zirk_http_server_serve_once";
+    pub const HTTP_SERVER_SERVE_LISTENER: &str = "zirk_http_server_serve_listener";
     pub const HTTP_SERVER_SERVE_HTTP3: &str = "zirk_http_server_serve_http3";
     pub const HTTP_SERVER_CONTROL_CREATE: &str = "zirk_http_server_control_create";
     pub const HTTP_SERVER_CONTROL_REQUEST_SHUTDOWN: &str =
@@ -489,6 +488,8 @@ pub mod symbols {
     /// Whether an active cancellation token is set (roadmap Phase 4c,
     /// `phase-4c-resources`, design D5) — consulted before resource close.
     pub const IS_CANCELLED: &str = "zirk_rt_is_cancelled";
+    /// Consulted on entry to every function lowered from source.
+    pub const STACK_EXHAUSTED: &str = "zirk_rt_stack_exhausted";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
     pub const CANCEL_SHIELD_EXIT: &str = "zirk_rt_cancel_shield_exit";
     /// Closes a group of acquired resources right-to-left (roadmap Phase 4c,
@@ -849,8 +850,7 @@ pub struct Runtime<'ctx> {
     pub io_stdin_read_exact: FunctionValue<'ctx>,
     pub environment_get: FunctionValue<'ctx>,
     pub environment_get_secret: FunctionValue<'ctx>,
-    pub permission_requester_set: FunctionValue<'ctx>,
-    pub permission_requester_clear: FunctionValue<'ctx>,
+    pub permission_requester_swap: FunctionValue<'ctx>,
     pub environment_contains: FunctionValue<'ctx>,
     pub environment_list_names: FunctionValue<'ctx>,
     pub filesystem_call: FunctionValue<'ctx>,
@@ -961,6 +961,7 @@ pub struct Runtime<'ctx> {
     pub http_upload_read: FunctionValue<'ctx>,
     pub http_upload_close: FunctionValue<'ctx>,
     pub http_server_serve_once: FunctionValue<'ctx>,
+    pub http_server_serve_listener: FunctionValue<'ctx>,
     pub http_server_serve_http3: FunctionValue<'ctx>,
     pub http_server_control_create: FunctionValue<'ctx>,
     pub http_server_control_request_shutdown: FunctionValue<'ctx>,
@@ -1015,6 +1016,8 @@ pub struct Runtime<'ctx> {
     /// `zirk_rt_is_cancelled` (roadmap Phase 4c, `phase-4c-resources`,
     /// design D5) — checked before resource close.
     pub is_cancelled: FunctionValue<'ctx>,
+    /// `zirk_rt_stack_exhausted`: the function-entry stack check.
+    pub stack_exhausted: FunctionValue<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
     pub cancel_shield_exit: FunctionValue<'ctx>,
     /// `zirk_rt_resource_close_group` (roadmap Phase 4c,
@@ -1780,14 +1783,9 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         void.fn_type(&[ptr.into(), ptr.into()], false),
         external,
     );
-    let permission_requester_set = module.add_function(
-        symbols::PERMISSION_REQUESTER_SET,
-        void.fn_type(&[ptr.into(), i64.into()], false),
-        external,
-    );
-    let permission_requester_clear = module.add_function(
-        symbols::PERMISSION_REQUESTER_CLEAR,
-        void.fn_type(&[], false),
+    let permission_requester_swap = module.add_function(
+        symbols::PERMISSION_REQUESTER_SWAP,
+        ptr.fn_type(&[ptr.into()], false),
         external,
     );
     let environment_contains = module.add_function(
@@ -2271,7 +2269,6 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
                 ptr.into(),
                 context.i32_type().into(),
                 ptr.into(),
-                ptr.into(),
                 context.i64_type().into(),
                 context.i64_type().into(),
                 context.i64_type().into(),
@@ -2587,6 +2584,26 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let http_server_serve_listener = module.add_function(
+        symbols::HTTP_SERVER_SERVE_LISTENER,
+        void.fn_type(
+            &[
+                i64.into(),
+                i32.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let http_server_serve_http3 = module.add_function(
         symbols::HTTP_SERVER_SERVE_HTTP3,
         void.fn_type(
@@ -2716,6 +2733,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     // `phase-4c-resources`, design D5): cancellation-aware cleanup guardrail.
     let is_cancelled = module.add_function(
         symbols::IS_CANCELLED,
+        context.bool_type().fn_type(&[], false),
+        external,
+    );
+    let stack_exhausted = module.add_function(
+        symbols::STACK_EXHAUSTED,
         context.bool_type().fn_type(&[], false),
         external,
     );
@@ -3990,8 +4012,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         io_stdin_read_exact,
         environment_get,
         environment_get_secret,
-        permission_requester_set,
-        permission_requester_clear,
+        permission_requester_swap,
         environment_contains,
         environment_list_names,
         filesystem_call,
@@ -4102,6 +4123,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_upload_read,
         http_upload_close,
         http_server_serve_once,
+        http_server_serve_listener,
         http_server_serve_http3,
         http_server_control_create,
         http_server_control_request_shutdown,
@@ -4138,6 +4160,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         journal_rollback,
         native_slice_validate,
         is_cancelled,
+        stack_exhausted,
         cancel_shield_enter,
         cancel_shield_exit,
         resource_close_group,
