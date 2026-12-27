@@ -17,8 +17,10 @@ immutable field reached through `this` or `inmut` locals.
 
 Any other place can change after the test: a `mut` field can be written through another
 reference to the same object, by a call, or by a concurrent task. Reading such a place
-tests it again. If it holds `null` by then, the read throws `InvalidCastError`; it never
-produces `null` where the narrowed type is expected. Comparing the place with `null`
+tests it again, whether the test proved it non-null, of a subclass, or of a union member.
+If that no longer holds by then, the read throws `InvalidCastError`; it never produces a
+value of another type where the narrowed type is expected. This applies to a `mut` local
+too, which a later iteration of a loop can have reassigned. Comparing the place with `null`
 reports what it holds now and does not throw.
 
 ```zirk

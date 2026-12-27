@@ -33733,11 +33733,12 @@ impl<'a> FunctionLowering<'a> {
         }
 
         if let IrType::Object(target_class) = target_ir
-            && matches!(actual_ir, IrType::Object(_) | IrType::ObjectAny)
+            && is_reference(actual_ir)
         {
+            let object = self.as_testable_object(value, actual_ir, span);
             return self.emit(
                 InstKind::IsInstance {
-                    object: value,
+                    object,
                     target_class,
                 },
                 IrType::Boolean,
@@ -33748,31 +33749,7 @@ impl<'a> FunctionLowering<'a> {
         if let IrType::Contract(contract) = target_ir
             && matches!(actual_ir, IrType::Object(_) | IrType::ObjectAny)
         {
-            let object = if actual_ir == IrType::ObjectAny {
-                value
-            } else {
-                self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
-            };
-            let requirements = self.contract_object_requirements(contract);
-            let status = self.emit(
-                InstKind::ObjectConform {
-                    object,
-                    contract,
-                    requirements,
-                },
-                IrType::Int(IntWidth::I32),
-                span,
-            );
-            let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
-            return self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Eq,
-                    left: status,
-                    right: zero,
-                },
-                IrType::Boolean,
-                span,
-            );
+            return self.emit_conforms(value, actual_ir, contract, span);
         }
 
         if actual_ir == target_ir {
@@ -40434,50 +40411,206 @@ impl<'a> FunctionLowering<'a> {
             .expect("a verified program only calls declared functions")
     }
 
-    /// Reads a place the checker narrowed, as its present value.
+    /// Reads a place the checker narrowed, with the value it proved.
     ///
     /// The checker's proof only holds by itself for a place nothing can write.
-    /// Any other one is tested again here, and a `null` throws
-    /// `InvalidCastError` instead of being read as a value.
+    /// Any other one is tested again here: a `null`, another union member or
+    /// an object of another type throws `InvalidCastError` instead of being
+    /// read as the narrowed type.
     fn lower_narrowed_read(&mut self, expr: &ast::Expr, narrowed: IrType) -> Operand {
         let span = expr.span();
-        let stored = self.lower_expr_unprojected(expr);
-        let stored_ty = self.type_of_operand(stored);
-        let IrType::Nullable(base) = stored_ty else {
-            return stored;
+        let read_only = self.is_read_only_place(expr);
+        if !read_only && self.checked.refined_reads.contains(&span) {
+            self.require_union_member(expr);
+        }
+        let mut value = self.lower_expr_unprojected(expr);
+        let mut ty = self.type_of_operand(value);
+        if let IrType::Nullable(base) = ty {
+            if !narrows_to(base.inner(), narrowed) {
+                return value;
+            }
+            if !read_only {
+                let holder = self.spill(value, ty, span);
+                let held = self.emit(InstKind::Load(holder), ty, span);
+                let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+                let present = self.emit(
+                    InstKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: absent,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.require_still(present, "a value checked against null is null again", span);
+                value = self.emit(InstKind::Load(holder), ty, span);
+            }
+            ty = base.inner();
+            value = self.emit(InstKind::Unwrap(value), ty, span);
+        }
+        if read_only
+            || !self.checked.refined_reads.contains(&span)
+            || ty == narrowed
+            || !is_reference(ty)
+            || !is_reference(narrowed)
+        {
+            return value;
+        }
+
+        // The stored type is wider than the proven one.
+        let holder = self.spill(value, ty, span);
+        let held = self.emit(InstKind::Load(holder), ty, span);
+        let matches = match narrowed {
+            IrType::Object(target_class) => {
+                let object = self.as_testable_object(held, ty, span);
+                Some(self.emit(
+                    InstKind::IsInstance {
+                        object,
+                        target_class,
+                    },
+                    IrType::Boolean,
+                    span,
+                ))
+            }
+            IrType::Contract(contract) => Some(self.emit_conforms(held, ty, contract, span)),
+            _ => None,
         };
-        if !narrows_to(base.inner(), narrowed) {
-            return stored;
+        if let Some(matches) = matches {
+            self.require_still(
+                matches,
+                "a value no longer has the type it was tested for",
+                span,
+            );
         }
-        if self.is_read_only_place(expr) {
-            return self.emit(InstKind::Unwrap(stored), base.inner(), span);
-        }
+        let held = self.emit(InstKind::Load(holder), ty, span);
+        self.emit(InstKind::Retype(held), narrowed, span)
+    }
 
-        let holder = self.spill(stored, stored_ty, span);
-        let held = self.emit(InstKind::Load(holder), stored_ty, span);
-        let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+    /// Continues when `holds`, and throws `InvalidCastError` otherwise. Values
+    /// emitted before this call must be spilled to be used after it.
+    fn require_still(&mut self, holds: Operand, message: &str, span: Span) {
         let fail = self.new_block();
-        let present = self.new_block();
+        let cont = self.new_block();
         self.terminate(Terminator::Branch {
-            condition: absent,
-            then_block: fail,
-            else_block: present,
+            condition: holds,
+            then_block: cont,
+            else_block: fail,
         });
-
         self.current = fail;
         let native = self
             .checked
             .native_exceptions
             .expect("the checker registers the native exception hierarchy");
-        self.throw_native_failure(
-            native.invalid_cast,
-            "a value checked against null is null again",
+        self.throw_native_failure(native.invalid_cast, message, span);
+        self.current = cont;
+    }
+
+    /// A union local narrowed to some of its members is projected out of its
+    /// slot by tag, so the tag is tested before that read.
+    fn require_union_member(&mut self, expr: &ast::Expr) {
+        let ast::Expr::Path(path) = expr else {
+            return;
+        };
+        let Some(slot) = self.try_lookup_slot(&path.name) else {
+            return;
+        };
+        let ty = self.slot_type(slot);
+        let (IrType::Union(_), Some(union_id)) = (ty, self.union_id_for_ir_type(ty)) else {
+            return;
+        };
+        let Some(narrowed) = self.checked.expr_types.get(&path.span).copied() else {
+            return;
+        };
+        let members = match narrowed.base {
+            Base::Union(id) if id == union_id => return,
+            Base::Union(id) => self.checked.unions[id as usize].clone(),
+            base => vec![base],
+        };
+        let alternatives = members
+            .iter()
+            .filter_map(|member| {
+                let key = union_member_canonical_key(*member, self.checked);
+                self.module.union_types[union_id as usize]
+                    .canonical_alternatives
+                    .iter()
+                    .position(|candidate| *candidate == key)
+            })
+            .collect::<Vec<_>>();
+        if alternatives.len() != members.len() {
+            return;
+        }
+
+        let span = path.span;
+        let mut holds_any = None;
+        for alternative in alternatives {
+            let value = self.emit(InstKind::Load(slot), ty, span);
+            let tag = self.emit(InstKind::UnionTag(value), IrType::Int(IntWidth::U32), span);
+            let expected = self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+            let equal = self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: tag,
+                    right: expected,
+                },
+                IrType::Boolean,
+                span,
+            );
+            holds_any = Some(match holds_any {
+                None => equal,
+                Some(previous) => self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Or,
+                        left: previous,
+                        right: equal,
+                    },
+                    IrType::Boolean,
+                    span,
+                ),
+            });
+        }
+        if let Some(holds) = holds_any {
+            self.require_still(
+                holds,
+                "a union no longer holds the member it was tested for",
+                span,
+            );
+        }
+    }
+
+    fn as_testable_object(&mut self, value: Operand, ty: IrType, span: Span) -> Operand {
+        if matches!(ty, IrType::Contract(_)) {
+            self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
+        } else {
+            value
+        }
+    }
+
+    /// Whether an object satisfies a contract at run time.
+    fn emit_conforms(&mut self, value: Operand, ty: IrType, contract: u32, span: Span) -> Operand {
+        let object = if ty == IrType::ObjectAny {
+            value
+        } else {
+            self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
+        };
+        let requirements = self.contract_object_requirements(contract);
+        let status = self.emit(
+            InstKind::ObjectConform {
+                object,
+                contract,
+                requirements,
+            },
+            IrType::Int(IntWidth::I32),
             span,
         );
-
-        self.current = present;
-        let held = self.emit(InstKind::Load(holder), stored_ty, span);
-        self.emit(InstKind::Unwrap(held), base.inner(), span)
+        let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
+        self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: zero,
+            },
+            IrType::Boolean,
+            span,
+        )
     }
 
     /// Whether nothing can write the place between a null check and a read: an
@@ -41888,4 +42021,11 @@ fn narrows_to(present: IrType, narrowed: IrType) -> bool {
         )
     };
     present == narrowed || (reference(present) && reference(narrowed))
+}
+
+fn is_reference(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+    )
 }

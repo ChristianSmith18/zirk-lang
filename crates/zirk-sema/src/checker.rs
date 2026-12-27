@@ -1127,6 +1127,9 @@ pub struct CheckedProgram {
     /// these checked facts to build a non-escaping borrowed callback ABI.
     pub mutex_with_calls: HashMap<Span, u32>,
     pub mutex_view_lambdas: HashMap<Span, u32>,
+    /// Reads of a local or field that flow facts typed differently from its
+    /// declaration.
+    pub refined_reads: HashSet<Span>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -2818,6 +2821,7 @@ struct Checker<'a> {
     mutex_types: Vec<Type>,
     mutex_with_calls: HashMap<Span, u32>,
     mutex_view_lambdas: HashMap<Span, u32>,
+    refined_reads: HashSet<Span>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -3839,6 +3843,7 @@ impl<'a> Checker<'a> {
             mutex_types: Vec::new(),
             mutex_with_calls: HashMap::new(),
             mutex_view_lambdas: HashMap::new(),
+            refined_reads: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -4866,6 +4871,7 @@ impl<'a> Checker<'a> {
             mutex_types: self.mutex_types,
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
+            refined_reads: self.refined_reads,
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -23705,7 +23711,15 @@ impl<'a> Checker<'a> {
                 .declared(&path)
                 .unwrap_or(resolved.binding.ty)
         } else {
-            self.flow_state.read(&path, resolved.binding.ty)
+            let declared = self
+                .flow_state
+                .declared(&path)
+                .unwrap_or(resolved.binding.ty);
+            let read = self.flow_state.read(&path, resolved.binding.ty);
+            if read != declared {
+                self.refined_reads.insert(ident.span);
+            }
+            read
         }
     }
 
@@ -27812,7 +27826,11 @@ impl<'a> Checker<'a> {
         }
         let result = if let Some(path) = flow_path {
             self.flow_state.declare_if_absent(path.clone(), result);
-            self.flow_state.read(&path, result)
+            let read = self.flow_state.read(&path, result);
+            if read != result {
+                self.refined_reads.insert(expr.span);
+            }
+            read
         } else {
             result
         };
