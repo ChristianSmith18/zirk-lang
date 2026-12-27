@@ -6273,6 +6273,7 @@ mod tests {
             )
             .unwrap();
             let mut source = include_str!("../../../demo/50-decorador-clase.zrk")
+                .replace("\r\n", "\n")
                 .replace("@WithId\nclass User", "@WithId\nshare class User");
             source.push_str(
                 r#"

@@ -2404,6 +2404,11 @@ mod tests {
         (key, public)
     }
 
+    fn file_url(path: &Path) -> String {
+        let path = path.display().to_string().replace('\\', "/");
+        format!("file:///{}", path.trim_start_matches('/'))
+    }
+
     #[test]
     fn https_yank_and_unyank_are_authorized_idempotent_and_preserve_signed_artifact() {
         use std::io::{BufRead, BufReader, Read, Write};
@@ -4145,7 +4150,7 @@ mod tests {
 
         let consumer = root.join("consumer");
         fs::create_dir_all(&consumer).unwrap();
-        let repository_url = format!("file://{}", repository.display());
+        let repository_url = file_url(&repository);
         let dependency = Dependency {
             name: "acme.git".into(),
             constraint: String::new(),
@@ -4210,7 +4215,7 @@ mod tests {
 
         let consumer = root.join("consumer");
         fs::create_dir_all(&consumer).unwrap();
-        let repository_url = format!("file://{}", repository.display());
+        let repository_url = file_url(&repository);
         fs::write(
             consumer.join(".zkinit"),
             format!(

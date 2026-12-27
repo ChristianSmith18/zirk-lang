@@ -59,6 +59,42 @@ fn workspace(name: &str) -> PathBuf {
 /// seconds on a busy Intel runner; it does not bound the behavior under test.
 const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// Waits for a spawned server fixture, failing instead of hanging when its peer
+/// gave up first and the server keeps waiting for a connection.
+fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::process::Output> {
+    use std::io::Read;
+
+    fn drain(pipe: Option<impl Read + Send + 'static>) -> std::thread::JoinHandle<Vec<u8>> {
+        std::thread::spawn(move || {
+            let mut bytes = Vec::new();
+            if let Some(mut pipe) = pipe {
+                let _ = pipe.read_to_end(&mut bytes);
+            }
+            bytes
+        })
+    }
+
+    let stdout = drain(child.stdout.take());
+    let stderr = drain(child.stderr.take());
+    let limit = STARTUP_TIMEOUT * 3;
+    let deadline = std::time::Instant::now() + limit;
+    let status = loop {
+        if let Some(status) = child.try_wait()? {
+            break status;
+        }
+        if std::time::Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the Zirk fixture did not finish within {limit:?}");
+        }
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    };
+    Ok(std::process::Output {
+        status,
+        stdout: stdout.join().expect("read fixture stdout"),
+        stderr: stderr.join().expect("read fixture stderr"),
+    })
+}
+
 /// Makes the legacy test fixtures that use a function named `main` call it
 /// explicitly. The language no longer gives that name entrypoint behavior;
 /// the file entry executes only its top-level statements.
@@ -2416,6 +2452,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .output()
@@ -2723,6 +2760,7 @@ fn capability_requirements_are_not_consent_and_denial_stays_local() {
         .args(["permissions", "inspect", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("inspect the capability tree");
     assert!(inspection.status.success());
@@ -2737,6 +2775,7 @@ fn capability_requirements_are_not_consent_and_denial_stays_local() {
         .current_dir(&project)
         .env_clear()
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PATH", &toolchain_path)
         .env("APPROVAL_FIXTURE_VALUE", "must-not-be-read")
         .output()
@@ -2777,6 +2816,7 @@ fn capability_requirements_are_not_consent_and_denial_stays_local() {
         .args(["permissions", "approve", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("reject the removed blanket approval command");
     assert!(!blanket.status.success());
@@ -2818,6 +2858,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
         .arg("install")
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("lock local permission dependency");
     assert!(
@@ -2832,6 +2873,7 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
         .current_dir(&project)
         .env_clear()
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PATH", &toolchain_path)
         .env("DEPENDENCY_ONLY_VALUE", "must-not-be-read")
         .output()
@@ -2901,6 +2943,7 @@ import { stdout } from std.io;
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("SINK_TEST_SECRET", "never-send-this-in-plaintext")
         .output()
         .expect("run compiled secret sink fixture");
@@ -3088,6 +3131,7 @@ fn bundled_std_http_get_and_head_return_managed_responses_under_an_exact_grant()
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.http GET program");
     eprintln!(
@@ -3212,6 +3256,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -3295,6 +3340,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -3368,7 +3414,7 @@ fn main(): Void {{
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "{}{}",
@@ -3507,6 +3553,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved WebSocket client");
     assert!(
@@ -3666,6 +3713,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -3776,6 +3824,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("HTTP_CONTROL_FIXTURE", "ok")
         .output()
         .unwrap();
@@ -3857,6 +3906,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -3962,6 +4012,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -4031,6 +4082,7 @@ fn bundled_std_http1_client_interoperates_with_independent_hyper_peer() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled-Zirk HTTP/1.1 client against Hyper peer");
     assert!(
@@ -4211,6 +4263,7 @@ fn bundled_std_http_client_reuses_connection_and_scopes_cookie_jar() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved reusable HTTP client program");
     assert!(
@@ -4429,6 +4482,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved generic redirect fixture");
     assert!(
@@ -4585,6 +4639,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved JSON redirect fixture");
     assert!(
@@ -4724,6 +4779,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved streamed redirect fixture");
     assert!(
@@ -4837,6 +4893,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HEAD redirect fixture");
     assert!(
@@ -4936,6 +4993,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run duplicate Location redirect fixture");
     assert!(
@@ -5037,6 +5095,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved SameOrigin redirect fixture");
     assert!(
@@ -5101,6 +5160,7 @@ fn http_client_options_enforce_response_header_timeout() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP timeout fixture");
     assert!(
@@ -5170,6 +5230,7 @@ fn http_client_options_enforce_tls_connect_timeout() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTPS timeout fixture");
     assert!(
@@ -5267,6 +5328,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run shared HTTP client program");
     assert!(
@@ -5381,6 +5443,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run HTTP client close cancellation fixture");
     assert!(
@@ -5558,6 +5621,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved retry client program");
     assert!(
@@ -5682,6 +5746,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTPS pooled client");
     assert!(
@@ -5878,6 +5943,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP/2 pooled client");
     assert!(
@@ -6042,6 +6108,7 @@ fn bundled_std_http_explicit_cache_reuses_get_and_revalidates_query() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run explicitly cached HTTP client");
     assert!(
@@ -6096,6 +6163,7 @@ fn bundled_std_http_get_fails_closed_without_a_network_approval() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run unapproved std.http GET program");
     assert!(
@@ -6335,6 +6403,7 @@ fn bundled_std_http_query_and_text_post_use_exact_grant_and_media_contracts() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -6641,6 +6710,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved Zirk TLS client");
     let server_result = server.join().expect("TLS fixture should not panic");
@@ -6783,6 +6853,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved Zirk TCP-to-TLS upgrade");
     let server_result = server.join().expect("upgrade fixture should not panic");
@@ -6951,6 +7022,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved Zirk mTLS client");
     let server_result = server.join().expect("mTLS fixture should not panic");
@@ -7098,6 +7170,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved invalid TLS identity cases");
     assert!(
@@ -7183,6 +7256,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7239,7 +7313,7 @@ fn main(): Void {{
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -7348,6 +7422,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7456,7 +7531,7 @@ fn main(): Void {{
             String::from_utf8_lossy(&output.stderr)
         );
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -7522,6 +7597,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7569,7 +7645,7 @@ fn main(): Void {{
         })
     });
 
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -7778,6 +7854,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7845,7 +7922,7 @@ fn main(): Void {{
         !bodies[2].contains("internal secret"),
         "internal error details must not reach the client"
     );
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -7898,6 +7975,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -7971,7 +8049,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         !responses[2].contains("internal database credential detail"),
         "internal exception details must not reach clients"
     );
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8016,6 +8094,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -8082,7 +8161,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     assert!(responses[0].ends_with("unauthorized"), "{}", responses[0]);
     assert!(responses[1].starts_with("HTTP/1.1 200"), "{}", responses[1]);
     assert!(responses[1].ends_with("catalog:1:1"), "{}", responses[1]);
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8116,6 +8195,7 @@ fn spring_like_demo_commits_rolls_back_and_closes_transactions() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run the Spring-like service demo");
     assert!(
@@ -8250,6 +8330,7 @@ fn main(): Void {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run generated startup cleanup fixture");
     assert!(
@@ -8345,6 +8426,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -8377,7 +8459,7 @@ fn main(): Void {{
         }
         responses
     });
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -8481,6 +8563,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -8562,7 +8645,7 @@ fn main(): Void {{
     let response = response.unwrap();
     assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
     assert!(response.ends_with("secure /ping"), "{response}");
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8640,6 +8723,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -8722,6 +8806,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -8752,7 +8837,7 @@ fn main(): Void {{
             .map_err(|error| error.to_string())?;
         Ok(response)
     });
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "stdout: {}; stderr: {}",
@@ -8860,6 +8945,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -8964,7 +9050,7 @@ fn main(): Void {{
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -9069,6 +9155,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -9203,6 +9290,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -9328,7 +9416,7 @@ fn main(): Void {{
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
     }
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -9447,6 +9535,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -9589,7 +9678,7 @@ fn main(): Void {{
         );
     }
     assert_eq!(result.unwrap(), (200, "h2:hello".to_owned()));
-    let output = child.wait_with_output().unwrap();
+    let output = wait_within_limit(child).unwrap();
     assert!(
         output.status.success(),
         "status: {}; stdout: {}; stderr: {}",
@@ -9655,6 +9744,7 @@ fn bundled_std_net_tls_client_uses_approved_origin_and_tls_handshake() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net TLS client");
     assert!(
@@ -9738,6 +9828,7 @@ fn bundled_std_net_tcp_stream_runs_an_approved_loopback_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net TCP program");
     assert!(
@@ -9818,6 +9909,7 @@ fn bundled_std_net_udp_socket_runs_an_approved_loopback_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net UDP program");
     assert!(
@@ -9911,6 +10003,7 @@ fn bundled_std_net_udp_bound_socket_uses_separate_listen_and_send_grants() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -9974,6 +10067,7 @@ fn bundled_std_net_dns_resolves_only_an_approved_origin() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net DNS program");
     assert!(
@@ -10032,6 +10126,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run listener without listen approval");
     assert!(
@@ -10077,6 +10172,7 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved std.net listener program");
     assert!(
@@ -10226,6 +10322,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -10436,6 +10533,7 @@ fn bundled_http_server_invokes_handler_on_accepted_stream() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP server program");
     assert!(
@@ -10590,6 +10688,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
         .stderr(Stdio::piped())
         .spawn()
@@ -10757,6 +10856,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved HTTP QUERY server program");
     assert!(
@@ -13098,6 +13198,7 @@ class JsonFlag implements HTTPJsonSerializable<JsonFlag> {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -13247,6 +13348,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled URL-encoded form request");
     assert!(
@@ -13464,6 +13566,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled-Zirk SSE client");
     assert!(
@@ -13631,6 +13734,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run compiled streaming HTTP upload");
     assert!(
@@ -13717,6 +13821,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run streaming producer error fixture");
     assert!(
@@ -13836,6 +13941,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run buffered response stream transfer");
     assert!(
@@ -13930,6 +14036,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .unwrap();
     assert!(
@@ -14147,6 +14254,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PROXY_AUTH", "user:secret")
         .output()
         .expect("run authenticated HTTP proxy fixture");
@@ -14281,6 +14389,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PROXY_AUTH", "user:secret")
         .output()
         .unwrap();
@@ -14508,6 +14617,7 @@ fn main(): Void {{
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .env("PROXY_AUTH", "user:secret")
         .output()
         .expect("run HTTPS client through explicit proxy");
@@ -14561,6 +14671,7 @@ fn bundled_std_net_interfaces_returns_an_approved_typed_snapshot() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved interface inspection program");
     assert!(
@@ -14608,6 +14719,7 @@ fn bundled_std_net_interfaces_denies_snapshot_without_authority() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run interface inspection without authority");
     assert!(
@@ -14681,6 +14793,7 @@ fn bundled_std_net_local_streams_run_an_approved_unix_socket_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved local socket program");
     assert!(
@@ -14754,6 +14867,7 @@ fn bundled_std_net_local_streams_run_an_approved_named_pipe_exchange() {
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run approved named pipe program");
     assert!(
@@ -14796,6 +14910,7 @@ fn bundled_std_net_local_listener_denies_missing_authority_before_path_creation(
         .args(["run", "."])
         .current_dir(&project)
         .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("run local listener without listen authority");
     assert!(
