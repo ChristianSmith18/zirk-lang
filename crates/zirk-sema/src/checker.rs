@@ -18421,10 +18421,8 @@ impl<'a> Checker<'a> {
             for &next in &deps[node] {
                 match state[next] {
                     0 => topo(next, deps, state, order, cycle),
-                    1 => {
-                        if cycle.is_none() {
-                            *cycle = Some(next);
-                        }
+                    1 if cycle.is_none() => {
+                        *cycle = Some(next);
                     }
                     _ => {}
                 }
@@ -19506,15 +19504,14 @@ impl<'a> Checker<'a> {
                                 return true;
                             }
                         }
-                        Base::Contract(id) => {
+                        Base::Contract(id)
                             if self
                                 .contract_method_mutates
                                 .get(&(id, f.name.name.clone()))
                                 .copied()
-                                .unwrap_or(false)
-                            {
-                                return true;
-                            }
+                                .unwrap_or(false) =>
+                        {
+                            return true;
                         }
                         _ => {}
                     }

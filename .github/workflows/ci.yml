@@ -74,7 +74,7 @@ jobs:
       - name: Install Rust toolchain and browser target
         uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.94.1
+          toolchain: 1.97.1
           targets: wasm32-unknown-unknown
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0

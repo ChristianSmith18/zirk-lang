@@ -20,7 +20,7 @@ A phase is considered complete when its "Output" runs with real tests, not when 
 
 ## Toolchain
 
-See [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Summary: Rust 1.94+ (pinned by `rust-toolchain.toml`) and LLVM **20.1** with static libraries, with `LLVM_SYS_201_PREFIX` pointing at its prefix.
+See [docs/TOOLCHAIN.md](docs/TOOLCHAIN.md). Summary: Rust 1.97.1 (pinned by `rust-toolchain.toml`) and LLVM **20.1** with static libraries, with `LLVM_SYS_201_PREFIX` pointing at its prefix.
 
 On Windows, **no** official LLVM distribution works with `llvm-sys`: the `.exe` installer does not ship static libraries, and the development tarball is compiled against a different CRT than the one Rust uses. See [TOOLCHAIN.md](docs/TOOLCHAIN.md) for the source that does work.
 

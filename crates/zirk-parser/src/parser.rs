@@ -1417,10 +1417,7 @@ impl<'a> Parser<'a> {
         // any number of contracts precisely because they carry no state.
         let mut implements = Vec::new();
         if self.eat_keyword(Keyword::Implements) {
-            loop {
-                let Some(contract) = self.parse_type_atom() else {
-                    break;
-                };
+            while let Some(contract) = self.parse_type_atom() {
                 implements.push(contract);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -1495,10 +1492,7 @@ impl<'a> Parser<'a> {
 
         let mut implements = Vec::new();
         if self.eat_keyword(Keyword::Implements) {
-            loop {
-                let Some(contract) = self.parse_type_atom() else {
-                    break;
-                };
+            while let Some(contract) = self.parse_type_atom() {
                 implements.push(contract);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -3436,10 +3430,7 @@ impl<'a> Parser<'a> {
 
         let mut params = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
-            loop {
-                let Some(param) = self.parse_fn_type_param() else {
-                    break;
-                };
+            while let Some(param) = self.parse_fn_type_param() {
                 params.push(param);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -3563,10 +3554,7 @@ impl<'a> Parser<'a> {
 
             let mut constraints = Vec::new();
             if self.eat_keyword(Keyword::From) {
-                loop {
-                    let Some(constraint) = self.parse_type_atom() else {
-                        break;
-                    };
+                while let Some(constraint) = self.parse_type_atom() {
                     constraints.push(constraint);
                     if !self.eat(&TokenKind::Amp) {
                         break;
@@ -5196,10 +5184,7 @@ impl<'a> Parser<'a> {
         self.expect(&TokenKind::LParen, "after the decorator phase variant");
         let mut bindings = Vec::new();
         if !matches!(self.peek(), TokenKind::RParen) {
-            loop {
-                let Some(pattern) = self.parse_pattern() else {
-                    break;
-                };
+            while let Some(pattern) = self.parse_pattern() {
                 bindings.push(pattern);
                 if !self.eat(&TokenKind::Comma) {
                     break;
@@ -5644,10 +5629,7 @@ impl<'a> Parser<'a> {
     fn parse_binary(&mut self, min_level: u8) -> Option<Expr> {
         let mut left = self.parse_unary()?;
 
-        loop {
-            let Some((op, level)) = precedence(self.peek()) else {
-                break;
-            };
+        while let Some((op, level)) = precedence(self.peek()) {
             if level < min_level {
                 break;
             }

@@ -285,7 +285,7 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
             "  {} {} [{}] via {}",
             node.name,
             node.version,
-            &node.integrity,
+            node.integrity,
             node.path.join(" -> ")
         );
         if node.requires.is_empty() {
