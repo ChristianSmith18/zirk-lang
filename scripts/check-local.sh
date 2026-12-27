@@ -59,6 +59,11 @@ cargo deny check advisories licenses
 green "  ok"
 echo
 
+blue "== VS Code extension tests =="
+(cd editors/vscode && node --test)
+green "  ok"
+echo
+
 blue "== formatting =="
 cargo fmt --all --check
 green "  ok"

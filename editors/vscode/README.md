@@ -76,20 +76,17 @@ Confirmed in Devin on 2026-10-23: a clean workspace window discovered and launch
 
 ## Configuration
 
-The extension reads these VS Code settings:
+The extension uses the installed Zirk tools. A compiler, language server, or debugger that comes with the project (in `target/debug` or `target/release`, or anywhere inside the workspace, including through `PATH`) runs only after you confirm that exact path for that workspace; a **Zirk: workspace build** status item then shows which one is active. **Zirk: Forget Workspace Executables** clears those choices. In [Restricted Mode](https://code.visualstudio.com/docs/editor/workspace-trust) workspace executables are never run and Build and Run are disabled.
 
-- `zirk.executablePath` — full path to the `zirk` or `zirk-check` executable. Leave empty to let the extension search:
-  1. `target/debug/zirk-check`
-  2. `target/release/zirk-check`
-  3. `target/debug/zirk`
-  4. `target/release/zirk`
-  5. `zirk-check` or `zirk` on `PATH`
+The extension reads these VS Code settings. The executable paths must be absolute and are machine-scoped: set them in your user or remote settings, not in a workspace.
+
+- `zirk.executablePath` — the `zirk` or `zirk-check` executable. Leave empty to use `zirk-check` or `zirk` from `PATH`.
 - `zirk.checkOnSave` — run `zirk-check` automatically when a `.zrk` file is saved (default: `true`).
 - `zirk.checkOnType` — run `zirk-check` live while typing (default: `true`). The extension writes the current buffer to a hidden temporary `.zrk` next to the file so relative imports keep working, and removes it after each check.
 - `zirk.checkDelay` — debounce delay in milliseconds for live checking (default: `500`).
-- `zirk.lspPath` — full path to the `zirk-lsp` language server executable. Leave empty to let the extension search `target/debug/zirk-lsp`, `target/release/zirk-lsp`, and `PATH` from the same roots as `zirk.executablePath`. Build it with `cargo build -p zirk-lsp`.
-- `zirk.dapPath` — full path to the `zirk-dap` interpreter adapter. Leave empty to let the extension search its bundled `bin` directory, the workspace's `target` directories, and `PATH`.
-- `zirk.nativeDebuggerPath` — full path to `lldb-dap` or `lldb-vscode`. Leave empty to let the extension use `xcrun --find lldb-dap` on macOS and then search `PATH`.
+- `zirk.lspPath` — the `zirk-lsp` language server. Leave empty to use the extension's bundled `bin` directory, then `PATH`. Build it with `cargo build -p zirk-lsp`.
+- `zirk.dapPath` — the `zirk-dap` interpreter adapter. Leave empty to use the extension's bundled `bin` directory, then `PATH`.
+- `zirk.nativeDebuggerPath` — `lldb-dap` or `lldb-vscode`. Leave empty to use `xcrun --find lldb-dap` on macOS and then `PATH`.
 
 `zirk-check` is the frontend-only validator and does not require LLVM. If you need build/run commands later, build the full `zirk` binary with the `backend` feature enabled.
 

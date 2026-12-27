@@ -86,6 +86,10 @@ jobs:
       - name: Install the matching wasm-bindgen CLI
         run: cargo install --locked --version 0.2.128 wasm-bindgen-cli
 
+      - name: VS Code extension unit tests
+        working-directory: editors/vscode
+        run: node --test
+
       - name: Verify browser Fetch HTTP behavior
         run: scripts/test-browser-http-fetch.sh
 
