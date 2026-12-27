@@ -7035,13 +7035,13 @@ impl<'module> Interpreter<'module> {
                     .map_err(ExecutionFault::Limit)
             }
             "zirk_range_to_string" => {
-                let [receiver, duration_parts] = arguments else {
+                let [receiver, kind] = arguments else {
                     return Err(ExecutionFault::Internal(
                         "zirk_range_to_string has invalid arity".into(),
                     ));
                 };
-                let text = range(receiver, &self.heap)?
-                    .format(self.integer_from_value(Some(duration_parts))? != 0);
+                let text =
+                    range(receiver, &self.heap)?.format(self.integer_from_value(Some(kind))?);
                 self.allocate_string(text).map(Value::Heap)
             }
             _ => Err(ExecutionFault::Internal(format!(
@@ -10227,6 +10227,15 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    fn ordering_holds(op: BinaryOp, order: std::cmp::Ordering) -> bool {
+        match op {
+            BinaryOp::Lt => order.is_lt(),
+            BinaryOp::LtEq => order.is_le(),
+            BinaryOp::Gt => order.is_gt(),
+            _ => order.is_ge(),
+        }
+    }
+
     fn execute_binary(
         &self,
         op: BinaryOp,
@@ -10238,6 +10247,19 @@ impl<'module> Interpreter<'module> {
                 BinaryOp::Eq => Ok(Value::Boolean(self.value_equals(left, right))),
                 BinaryOp::NotEq => Ok(Value::Boolean(!self.value_equals(left, right))),
                 BinaryOp::Identical => Ok(Value::Boolean(self.identity_equals(left, right))),
+                // `String` and `Char` carry the order the collections use.
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    let text = |id| match self.heap.get(id) {
+                        Some(HeapEntry::String(text) | HeapEntry::Char(text)) => Ok(text),
+                        _ => Err(Self::arithmetic_error(format!(
+                            "operator {op:?} is not defined for heap values"
+                        ))),
+                    };
+                    Ok(Value::Boolean(Self::ordering_holds(
+                        op,
+                        text(left)?.cmp(text(right)?),
+                    )))
+                }
                 _ => Err(Self::arithmetic_error(format!(
                     "operator {op:?} is not defined for heap values"
                 ))),
@@ -10292,6 +10314,9 @@ impl<'module> Interpreter<'module> {
                 BinaryOp::And => Ok(Value::Boolean(left && right)),
                 BinaryOp::Or => Ok(Value::Boolean(left || right)),
                 BinaryOp::Identical => Ok(Value::Boolean(left == right)),
+                BinaryOp::Lt | BinaryOp::LtEq | BinaryOp::Gt | BinaryOp::GtEq => {
+                    Ok(Value::Boolean(Self::ordering_holds(op, left.cmp(&right))))
+                }
                 _ => Err(Self::arithmetic_error(format!(
                     "operator {op:?} is not defined for Boolean"
                 ))),

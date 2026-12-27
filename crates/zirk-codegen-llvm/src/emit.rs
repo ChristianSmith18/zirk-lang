@@ -18729,6 +18729,35 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         left: BasicValueEnum<'ctx>,
         right: BasicValueEnum<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        let ordering = match op {
+            ir::BinaryOp::Lt => Some(IntPredicate::SLT),
+            ir::BinaryOp::LtEq => Some(IntPredicate::SLE),
+            ir::BinaryOp::Gt => Some(IntPredicate::SGT),
+            ir::BinaryOp::GtEq => Some(IntPredicate::SGE),
+            _ => None,
+        };
+        if let Some(predicate) = ordering {
+            // Only the collection orderings reach this: source code cannot
+            // write `<` between strings.
+            let order = self
+                .builder
+                .build_call(
+                    self.runtime.str_compare,
+                    &[left.into(), right.into()],
+                    "strcmp",
+                )
+                .expect("call to string order")
+                .try_as_basic_value()
+                .basic()
+                .expect("order returns a value")
+                .into_int_value();
+            return self
+                .builder
+                .build_int_compare(predicate, order, order.get_type().const_zero(), "strord")
+                .expect("compare against zero")
+                .into();
+        }
+
         let equal = self
             .builder
             .build_call(self.runtime.str_eq, &[left.into(), right.into()], "streq")
@@ -18745,8 +18774,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .build_not(equal, "strneq")
                 .expect("negation")
                 .into(),
-            // The checker only admits `==` and `!=` between strings: ordering
-            // needs a comparison contract of the type, which is Phase 3.
             other => unreachable!("operator {other:?} over String"),
         }
     }

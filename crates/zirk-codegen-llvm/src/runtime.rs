@@ -212,6 +212,8 @@ pub mod symbols {
     pub const STR_GRAPHEME_SLICE: &str = "zirk_str_grapheme_slice";
     /// Structural equality of two strings.
     pub const STR_EQ: &str = "zirk_str_eq";
+    /// The natural order of two strings.
+    pub const STR_COMPARE: &str = "zirk_str_compare";
     /// Writes a `String` to standard output with a line break.
     pub const IO_PRINTLN: &str = "zirk_io_println";
     /// Writes a `String` to standard output without a line break.
@@ -845,6 +847,7 @@ pub struct Runtime<'ctx> {
     pub str_grapheme_len_at: FunctionValue<'ctx>,
     pub str_grapheme_slice: FunctionValue<'ctx>,
     pub str_eq: FunctionValue<'ctx>,
+    pub str_compare: FunctionValue<'ctx>,
     pub io_println: FunctionValue<'ctx>,
     pub io_print: FunctionValue<'ctx>,
     pub io_eprintln: FunctionValue<'ctx>,
@@ -1721,6 +1724,12 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context
             .bool_type()
             .fn_type(&[ptr.into(), ptr.into()], false),
+        external,
+    );
+
+    let str_compare = module.add_function(
+        symbols::STR_COMPARE,
+        context.i32_type().fn_type(&[ptr.into(), ptr.into()], false),
         external,
     );
 
@@ -4041,6 +4050,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         str_grapheme_len_at,
         str_grapheme_slice,
         str_eq,
+        str_compare,
         io_println,
         io_print,
         io_eprintln,

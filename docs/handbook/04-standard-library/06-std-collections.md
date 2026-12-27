@@ -269,11 +269,29 @@ either operand while they are being compared, they are different.
 
 `list.view(start, end)` and `array.view(start, end)` read the positions from
 `start` up to `end` in place, and `windows_view(size)` yields one such view per
-window. A view offers `length`, `is_empty`, `get(index)`, `to_list()` and
+window. `Deque` also has `windows_view`; `Queue` and `Stack` expose only their
+own end operations and iteration, so they have neither. A view offers `length`, `is_empty`, `get(index)`, `to_list()` and
 `iterator()`, so it can be passed as an `Iterable<T>`. It has no member that
 writes. `length` is fixed when the view is created. Reading a view after the
 list it reads was added to or removed from raises `ViewInvalidatedError`;
 replacing an element does not.
+
+A `for` over a `List`, `Map`, `Set`, `Deque`, `Queue` or `Stack` raises
+`IteratorInvalidatedError` when the loop body adds or removes elements, as an
+explicit iterator does.
+
+## Order
+
+`sort`, `sort_unstable`, `min`, `max` and `PriorityQueue` use one natural order
+for `Boolean`, `Char`, `String` and the numeric types. `Char` and `String`
+order by code point; this does not make `<` available between them.
+
+## Range limits
+
+A range is exact up to the last value of its element type, which may be any
+integer of up to 64 bits or `Duration`. A loop over a range that reaches that
+value ends there. 128-bit integers can be iterated from a range literal, but
+cannot be kept in a `Range<T>` value.
 
 ## Covariant iteration
 

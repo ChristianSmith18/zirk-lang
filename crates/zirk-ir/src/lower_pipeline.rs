@@ -59,6 +59,7 @@ impl FunctionLowering<'_> {
                 | "__zirk_list_length"
                 | "__zirk_range_length"
                 | "__zirk_range_at"
+                | "__zirk_deque_get"
                 | "__zirk_compare"
                 | "__zirk_equals"
                 | "__zirk_add"
@@ -150,6 +151,31 @@ impl FunctionLowering<'_> {
                 let length = self.lower_checked_range_length(source, span);
                 self.emit(InstKind::Load(length), i64_ty, span)
             }
+            "__zirk_deque_get" => {
+                let element_ty = self.ir_type(
+                    *self
+                        .checked
+                        .expr_types
+                        .get(&call.span)
+                        .expect("a checked intrinsic call has a type"),
+                );
+                let source_ty = self.ir_type(
+                    *self
+                        .checked
+                        .expr_types
+                        .get(&call.args[0].value.span())
+                        .expect("a checked argument has a type"),
+                );
+                let source = self.lower_expr(&call.args[0].value);
+                let source = self.spill(source, source_ty, span);
+                let index = self.lower_expr_as(&call.args[1].value, IrType::Int(IntWidth::U64));
+                let receiver = self.emit(InstKind::Load(source), source_ty, span);
+                self.emit(
+                    InstKind::ArrayListLoad { receiver, index },
+                    element_ty,
+                    span,
+                )
+            }
             "__zirk_range_at" => {
                 let element_ty = self.ir_type(
                     *self
@@ -170,11 +196,7 @@ impl FunctionLowering<'_> {
                     i64_ty,
                     span,
                 );
-                if element_ty == i64_ty {
-                    raw
-                } else {
-                    self.emit(InstKind::IntCast(raw), element_ty, span)
-                }
+                self.range_word_to_element(raw, element_ty, span)
             }
             "__zirk_zero" => {
                 let element_ty = self.ir_type(

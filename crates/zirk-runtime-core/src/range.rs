@@ -116,28 +116,37 @@ impl Range {
         )
     }
 
-    pub fn format(self, duration_parts: bool) -> String {
-        let part = |value| {
-            if duration_parts {
-                duration::format(value)
-            } else {
-                value.to_string()
-            }
+    /// The literal spelling. `kind` says what the words hold: `0` signed
+    /// integers, `1` nanoseconds of a `Duration`, `2` `UInt64` bounds, which
+    /// are stored with [`UNSIGNED_BIAS`] applied so that signed arithmetic
+    /// orders them.
+    pub fn format(self, kind: i64) -> String {
+        let bound = |value: i64| match kind {
+            1 => duration::format(value),
+            2 => ((value ^ UNSIGNED_BIAS) as u64).to_string(),
+            _ => value.to_string(),
         };
         let mut output = format!(
             "{}{}{}",
-            part(self.start),
+            bound(self.start),
             if self.inclusive { "..=" } else { ".." },
-            part(self.end),
+            bound(self.end),
         );
         let inferred = if self.start < self.end { 1 } else { -1 };
         if self.step != inferred {
             output.push(':');
-            output.push_str(&part(self.step));
+            output.push_str(&if kind == 1 {
+                duration::format(self.step)
+            } else {
+                self.step.to_string()
+            });
         }
         output
     }
 }
+
+/// What a `Range<UInt64>` bound is XORed with before it is stored.
+pub const UNSIGNED_BIAS: i64 = i64::MIN;
 
 #[cfg(test)]
 mod tests {
@@ -152,9 +161,9 @@ mod tests {
             [6, 4, 2, 0]
         );
         assert_eq!(range.slice(1, 3, 1), Range::new(4, 0, -2, false));
-        assert_eq!(Range::new(1, 10, 1, false).format(false), "1..10");
+        assert_eq!(Range::new(1, 10, 1, false).format(0), "1..10");
         assert_eq!(
-            Range::new(0, 1_500_000_000, 500_000_000, false).format(true),
+            Range::new(0, 1_500_000_000, 500_000_000, false).format(1),
             "0s..1.5s:500ms"
         );
     }

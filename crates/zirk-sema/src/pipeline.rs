@@ -218,8 +218,8 @@ impl Checker<'_> {
                     || (sequence && EAGER_METHODS.contains(&name))
                     || (matches!(family, "array" | "list") && matches!(name, "sort_with" | "fill"))
                     || (family == "list" && matches!(name, "remove_at" | "splice" | "clear"))
-                    || (matches!(family, "array" | "list")
-                        && matches!(name, "view" | "windows_view"))
+                    || (matches!(family, "array" | "list") && name == "view")
+                    || (matches!(family, "array" | "list" | "deque") && name == "windows_view")
             }
             (None, None) => false,
         };

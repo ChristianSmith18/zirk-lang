@@ -1,0 +1,12 @@
+a
+ñ
+[a, b, c, ñ]
+a
+ñ
+[a, ab, b, ñ]
+false
+true
+[false, true, true]
+Ok(a)
+Ok(b)
+Ok(c)

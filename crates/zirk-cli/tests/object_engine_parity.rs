@@ -2616,3 +2616,48 @@ main();
         "nested null\n10\npayload null\nexplicit null\n5\n3\ndeep null\n8\n",
     );
 }
+
+#[test]
+fn collections_range_limits_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_range_limits",
+        include_str!("corpus/valid/collections_range_limits.zrk"),
+        include_str!("corpus/valid/collections_range_limits.out"),
+    );
+}
+
+#[test]
+fn collections_natural_order_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_natural_order",
+        include_str!("corpus/valid/collections_natural_order.zrk"),
+        include_str!("corpus/valid/collections_natural_order.out"),
+    );
+}
+
+#[test]
+fn collections_native_for_invalidation_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_native_for_invalidation",
+        include_str!("corpus/valid/collections_native_for_invalidation.zrk"),
+        include_str!("corpus/valid/collections_native_for_invalidation.out"),
+    );
+}
+
+#[test]
+fn collections_views_deque_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_views_deque",
+        include_str!("corpus/valid/collections_views_deque.zrk"),
+        include_str!("corpus/valid/collections_views_deque.out"),
+    );
+}
+
+#[test]
+fn collections_mixed_union_keys_match_native_and_interpreter() {
+    assert_parity(
+        "collections_mixed_union_keys",
+        include_str!("corpus/valid/collections_mixed_union_keys.zrk"),
+        include_str!("corpus/valid/collections_mixed_union_keys.out"),
+    );
+}

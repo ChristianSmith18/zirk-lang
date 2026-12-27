@@ -9923,7 +9923,14 @@ impl<'a> FunctionLowering<'a> {
             self.emit_effect(InstKind::Store(step, one), span);
             self.terminate(Terminator::Jump(joined));
             self.current = backward;
-            let minus_one = self.const_int_at(-1, element, span);
+            // An unsigned element holds the backward step wrapped.
+            let wrapped = match element {
+                IrType::Int(width) if !width.signed() => {
+                    (u128::MAX >> (128 - width.bits())) as i128
+                }
+                _ => -1,
+            };
+            let minus_one = self.const_int_at(wrapped, element, span);
             self.emit_effect(InstKind::Store(step, minus_one), span);
             self.terminate(Terminator::Jump(joined));
             self.current = joined;
@@ -9942,6 +9949,7 @@ impl<'a> FunctionLowering<'a> {
         );
         let zero_fail = self.new_block();
         let direction_check = self.new_block();
+        let normalized = self.new_block();
         self.terminate(Terminator::Branch {
             condition: zero_step,
             then_block: zero_fail,
@@ -9956,6 +9964,17 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(direction_check));
 
         self.current = direction_check;
+        // An omitted step was inferred from the bounds, so it cannot disagree
+        // with them, and `-1` of an unsigned element is not a negative number.
+        if range.step.is_none() {
+            self.terminate(Terminator::Jump(normalized));
+            self.current = normalized;
+            return (
+                self.emit(InstKind::Load(start), element, span),
+                self.emit(InstKind::Load(end), element, span),
+                self.emit(InstKind::Load(step), element, span),
+            );
+        }
         let start_value = self.emit(InstKind::Load(start), element, span);
         let end_value = self.emit(InstKind::Load(end), element, span);
         let step_value = self.emit(InstKind::Load(step), element, span);
@@ -10024,7 +10043,6 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let direction_fail = self.new_block();
-        let normalized = self.new_block();
         self.terminate(Terminator::Branch {
             condition: wrong_direction,
             then_block: direction_fail,
@@ -10063,10 +10081,12 @@ impl<'a> FunctionLowering<'a> {
                 IrType::Int(IntWidth::I64),
                 stmt.span,
             );
-            if element == IrType::Int(IntWidth::I64) {
+            if name == "zirk_range_step" && element != IrType::Int(IntWidth::I64) {
+                this.emit(InstKind::IntCast(value), element, stmt.span)
+            } else if name == "zirk_range_step" {
                 value
             } else {
-                this.emit(InstKind::IntCast(value), element, stmt.span)
+                this.range_word_to_element(value, element, stmt.span)
             }
         };
         let start = getter(self, "zirk_range_start");
@@ -10151,6 +10171,36 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(ok_block));
         self.current = ok_block;
 
+        // Which way the loop walks. An unsigned element has no negative step
+        // to read it from, so its bounds say it.
+        let walks = self.declare_slot("<range forward>", IrType::Boolean, stmt.span);
+        let forward = if matches!(element, IrType::Int(width) if !width.signed()) {
+            let last = self.emit(InstKind::Load(limit), element, stmt.span);
+            let first = self.emit(InstKind::Load(binding), element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::GtEq,
+                    left: last,
+                    right: first,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        } else {
+            let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
+            let zero = self.const_int_at(0, element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Gt,
+                    left: stride_value,
+                    right: zero,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        };
+        self.emit_effect(InstKind::Store(walks, forward), stmt.span);
+
         let header = self.new_block();
         let body_block = self.new_block();
         let step_block = self.new_block();
@@ -10190,17 +10240,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Boolean,
             stmt.span,
         );
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let zero = self.const_int_at(0, element, stmt.span);
-        let forward = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Gt,
-                left: stride_value,
-                right: zero,
-            },
-            IrType::Boolean,
-            stmt.span,
-        );
+        let forward = self.emit(InstKind::Load(walks), IrType::Boolean, stmt.span);
         let backward = self.emit(
             InstKind::Unary {
                 op: UnaryOp::Not,
@@ -10257,22 +10297,148 @@ impl<'a> FunctionLowering<'a> {
         self.loops.pop();
 
         self.current = step_block;
-        let value = self.emit(InstKind::Load(binding), element, stmt.span);
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let next = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: value,
-                right: stride_value,
-            },
+        self.lower_range_advance(
+            binding,
+            stride,
+            walks,
             element,
+            header,
+            continue_block,
             stmt.span,
         );
-        self.emit_effect(InstKind::Store(binding, next), stmt.span);
-        self.terminate(Terminator::Jump(header));
 
         self.current = continue_block;
         self.scopes.pop();
+    }
+
+    /// Takes the loop one stride further, or ends it when the element type
+    /// has no value that far: a range that reaches the last value of its type
+    /// has nothing further to yield. Nothing here can overflow.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_range_advance(
+        &mut self,
+        binding: SlotId,
+        stride: SlotId,
+        walks: SlotId,
+        element: IrType,
+        header: BlockId,
+        after: BlockId,
+        span: Span,
+    ) {
+        let (bits, signed) = match element {
+            IrType::Int(width) => (width.bits(), width.signed()),
+            _ => (64, true),
+        };
+        let (lowest, highest) = if signed {
+            let highest = i128::MAX >> (128 - bits);
+            (-highest - 1, highest)
+        } else {
+            (0, ((u128::MAX >> (128 - bits)) as i128))
+        };
+        let forward = self.emit(InstKind::Load(walks), IrType::Boolean, span);
+        let ascending = self.new_block();
+        let descending = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: forward,
+            then_block: ascending,
+            else_block: descending,
+        });
+        for (block, is_ascending) in [(ascending, true), (descending, false)] {
+            self.current = block;
+            let load = |this: &mut Self, slot| this.emit(InstKind::Load(slot), element, span);
+            let binary = |this: &mut Self, op, left, right, ty| {
+                this.emit(InstKind::Binary { op, left, right }, ty, span)
+            };
+            // An unsigned stride that walks down is stored wrapped, so its
+            // magnitude is what remains up to the top of the type.
+            let (room, step_op, amount) = if is_ascending {
+                let step = load(self, stride);
+                let top = self.const_int_at(highest, element, span);
+                let edge = binary(self, BinaryOp::Sub, top, step, element);
+                let current = load(self, binding);
+                let room = binary(self, BinaryOp::LtEq, current, edge, IrType::Boolean);
+                (room, BinaryOp::Add, load(self, stride))
+            } else if signed {
+                let step = load(self, stride);
+                let bottom = self.const_int_at(lowest, element, span);
+                let edge = binary(self, BinaryOp::Sub, bottom, step, element);
+                let current = load(self, binding);
+                let room = binary(self, BinaryOp::GtEq, current, edge, IrType::Boolean);
+                (room, BinaryOp::Add, load(self, stride))
+            } else {
+                let step = load(self, stride);
+                let top = self.const_int_at(highest, element, span);
+                let below = binary(self, BinaryOp::Sub, top, step, element);
+                let one = self.const_int_at(1, element, span);
+                let magnitude = binary(self, BinaryOp::Add, below, one, element);
+                let magnitude = self.spill(magnitude, element, span);
+                let edge = load(self, magnitude);
+                let current = load(self, binding);
+                let room = binary(self, BinaryOp::GtEq, current, edge, IrType::Boolean);
+                (room, BinaryOp::Sub, load(self, magnitude))
+            };
+            let amount = self.spill(amount, element, span);
+            let go_on = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: room,
+                then_block: go_on,
+                else_block: after,
+            });
+            self.current = go_on;
+            let current = load(self, binding);
+            let amount = load(self, amount);
+            let next = binary(self, step_op, current, amount, element);
+            self.emit_effect(InstKind::Store(binding, next), span);
+            self.terminate(Terminator::Jump(header));
+        }
+    }
+
+    /// The range words are `i64`; a `UInt64` bound is stored biased so that
+    /// signed comparisons order it.
+    fn range_element_to_word(&mut self, value: Operand, element: IrType, span: Span) -> Operand {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        if element == i64_ty {
+            return value;
+        }
+        let value = if element == IrType::Int(IntWidth::U64) {
+            self.flip_top_bit(value, span)
+        } else {
+            value
+        };
+        self.emit(InstKind::IntCast(value), i64_ty, span)
+    }
+
+    /// The element a stored bound stands for. A step is never biased: read it
+    /// with a plain cast.
+    pub(super) fn range_word_to_element(
+        &mut self,
+        word: Operand,
+        element: IrType,
+        span: Span,
+    ) -> Operand {
+        if element == IrType::Int(IntWidth::I64) {
+            return word;
+        }
+        let value = self.emit(InstKind::IntCast(word), element, span);
+        if element == IrType::Int(IntWidth::U64) {
+            self.flip_top_bit(value, span)
+        } else {
+            value
+        }
+    }
+
+    fn flip_top_bit(&mut self, value: Operand, span: Span) -> Operand {
+        let u64_ty = IrType::Int(IntWidth::U64);
+        let top = self.const_int_at(1 << 63, u64_ty, span);
+        self.emit(
+            InstKind::Binary {
+                op: BinaryOp::BitXor,
+                left: value,
+                right: top,
+            },
+            u64_ty,
+            span,
+        )
     }
 
     /// The value-form twin of [`Self::emit_range_loop`]: `inclusive` is
@@ -10335,6 +10501,36 @@ impl<'a> FunctionLowering<'a> {
         self.throw_native_failure(invalid_step, "a range's step cannot be zero", stmt.span);
         self.terminate(Terminator::Jump(ok_block));
         self.current = ok_block;
+
+        // Which way the loop walks. An unsigned element has no negative step
+        // to read it from, so its bounds say it.
+        let walks = self.declare_slot("<range forward>", IrType::Boolean, stmt.span);
+        let forward = if matches!(element, IrType::Int(width) if !width.signed()) {
+            let last = self.emit(InstKind::Load(limit), element, stmt.span);
+            let first = self.emit(InstKind::Load(binding), element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::GtEq,
+                    left: last,
+                    right: first,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        } else {
+            let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
+            let zero = self.const_int_at(0, element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Gt,
+                    left: stride_value,
+                    right: zero,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        };
+        self.emit_effect(InstKind::Store(walks, forward), stmt.span);
 
         let header = self.new_block();
         let body_block = self.new_block();
@@ -10451,17 +10647,7 @@ impl<'a> FunctionLowering<'a> {
         );
 
         // The step's sign picks which direction's test answers.
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let zero = self.const_int_at(0, element, stmt.span);
-        let forward = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Gt,
-                left: stride_value,
-                right: zero,
-            },
-            IrType::Boolean,
-            stmt.span,
-        );
+        let forward = self.emit(InstKind::Load(walks), IrType::Boolean, stmt.span);
         let backward = self.emit(
             InstKind::Unary {
                 op: UnaryOp::Not,
@@ -10518,19 +10704,15 @@ impl<'a> FunctionLowering<'a> {
         self.loops.pop();
 
         self.current = step_block;
-        let value = self.emit(InstKind::Load(binding), element, stmt.span);
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let next = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: value,
-                right: stride_value,
-            },
+        self.lower_range_advance(
+            binding,
+            stride,
+            walks,
             element,
+            header,
+            continue_block,
             stmt.span,
         );
-        self.emit_effect(InstKind::Store(binding, next), stmt.span);
-        self.terminate(Terminator::Jump(header));
 
         self.current = continue_block;
         self.scopes.pop();
@@ -10538,10 +10720,28 @@ impl<'a> FunctionLowering<'a> {
 
     /// Lowers `for x in arrayOrList { ... }` using a counter and the
     /// collection's own length instruction.
+    /// Remembers a collection and its structural version at the start of a
+    /// loop over it, so each turn can tell whether it changed shape.
+    fn guard_iteration(
+        &mut self,
+        source: Operand,
+        source_ty: IrType,
+        read_version: fn(Operand) -> InstKind,
+        span: Span,
+    ) -> (SlotId, SlotId, fn(Operand) -> InstKind) {
+        let u64_ty = IrType::Int(IntWidth::U64);
+        let source_slot = self.declare_slot("<iterated source>", source_ty, span);
+        self.emit_effect(InstKind::Store(source_slot, source), span);
+        let version = self.emit(read_version(source), u64_ty, span);
+        let version_slot = self.declare_slot("<iterated version>", u64_ty, span);
+        self.emit_effect(InstKind::Store(version_slot, version), span);
+        (source_slot, version_slot, read_version)
+    }
+
     fn lower_for_in_array_list(&mut self, stmt: &ast::ForInStmt, iterable_ty: IrType) {
         self.scopes.push(HashMap::new());
 
-        let (iterable, stored_ty, element_ty, map_iterator_guard) = if let Some(
+        let (iterable, stored_ty, element_ty, iterator_guard) = if let Some(
             Base::Deque(id) | Base::Queue(id) | Base::Stack(id) | Base::PriorityQueue(id),
         ) = self
             .checked
@@ -10585,7 +10785,15 @@ impl<'a> FunctionLowering<'a> {
                 deque,
                 iterable_ty,
                 element,
-                Some((deque_slot, version_slot, true, is_priority_queue)),
+                Some((
+                    deque_slot,
+                    version_slot,
+                    if is_priority_queue {
+                        InstKind::PriorityQueueVersion as fn(Operand) -> InstKind
+                    } else {
+                        InstKind::DequeVersion
+                    },
+                )),
             )
         } else if let IrType::Map(id) = iterable_ty {
             let map = self.lower_expr(&stmt.iterable);
@@ -10628,10 +10836,15 @@ impl<'a> FunctionLowering<'a> {
                 snapshot,
                 IrType::Array(array_id),
                 element,
-                Some((map_slot, version_slot, false, false)),
+                Some((
+                    map_slot,
+                    version_slot,
+                    InstKind::MapVersion as fn(Operand) -> InstKind,
+                )),
             )
         } else if let IrType::Set(id) = iterable_ty {
             let set = self.lower_expr(&stmt.iterable);
+            let guard = self.guard_iteration(set, iterable_ty, InstKind::SetVersion, stmt.span);
             let element = self.module.set_types[id as usize];
             let array_id = self.array_id_for(element);
             let snapshot = self.emit(
@@ -10639,11 +10852,15 @@ impl<'a> FunctionLowering<'a> {
                 IrType::Array(array_id),
                 stmt.iterable.span(),
             );
-            (snapshot, IrType::Array(array_id), element, None)
+            (snapshot, IrType::Array(array_id), element, Some(guard))
         } else {
             let iterable = self.lower_expr(&stmt.iterable);
             let element = self.array_list_element_type(iterable_ty);
-            (iterable, iterable_ty, element, None)
+            // An array cannot change shape, so only a list needs the check.
+            let guard = matches!(iterable_ty, IrType::List(_)).then(|| {
+                self.guard_iteration(iterable, iterable_ty, InstKind::ListVersion, stmt.span)
+            });
+            (iterable, iterable_ty, element, guard)
         };
         let iterable_slot = self.declare_slot("<iterable>", stored_ty, stmt.iterable.span());
         self.emit_effect(InstKind::Store(iterable_slot, iterable), stmt.span);
@@ -10683,21 +10900,10 @@ impl<'a> FunctionLowering<'a> {
 
         self.current = header;
         let condition_block =
-            if let Some((source_slot, version_slot, is_deque, is_priority_queue)) =
-                map_iterator_guard
-            {
+            if let Some((source_slot, version_slot, read_version)) = iterator_guard {
                 let source = self.emit(InstKind::Load(source_slot), iterable_ty, stmt.span);
-                let actual_version = self.emit(
-                    if is_priority_queue {
-                        InstKind::PriorityQueueVersion(source)
-                    } else if is_deque {
-                        InstKind::DequeVersion(source)
-                    } else {
-                        InstKind::MapVersion(source)
-                    },
-                    IrType::Int(IntWidth::U64),
-                    stmt.span,
-                );
+                let actual_version =
+                    self.emit(read_version(source), IrType::Int(IntWidth::U64), stmt.span);
                 let expected_version = self.emit(
                     InstKind::Load(version_slot),
                     IrType::Int(IntWidth::U64),
@@ -15259,7 +15465,17 @@ impl<'a> FunctionLowering<'a> {
     /// zero or contradictory dynamic steps before the object exists.
     fn lower_range_value(&mut self, range: &ast::RangeExpr, span: Span) -> Operand {
         let i64_ty = IrType::Int(IntWidth::I64);
-        let (start, end, step) = self.lower_normalized_range(range, i64_ty, span);
+        let unsigned_words = IrType::Int(IntWidth::U64);
+        let element = self.range_loop_element_type(range.span);
+        let (start, end, step) = if element == unsigned_words {
+            // Normalized as `UInt64`, then stored in the range's own words.
+            let (start, end, step) = self.lower_normalized_range(range, element, span);
+            let start = self.range_element_to_word(start, element, span);
+            let end = self.range_element_to_word(end, element, span);
+            (start, end, self.emit(InstKind::IntCast(step), i64_ty, span))
+        } else {
+            self.lower_normalized_range(range, i64_ty, span)
+        };
         let inclusive = self.const_i64(range.inclusive as i128, span);
         self.emit(
             InstKind::Call {
@@ -30831,11 +31047,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Int(IntWidth::I64),
             span,
         );
-        let value = if element_ty == IrType::Int(IntWidth::I64) {
-            raw
-        } else {
-            self.emit(InstKind::IntCast(raw), element_ty, span)
-        };
+        let value = self.range_word_to_element(raw, element_ty, span);
         let list = self.emit(InstKind::Load(list_slot), IrType::List(list_id), span);
         self.emit_effect(
             InstKind::ListAdd {
@@ -33033,11 +33245,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Int(IntWidth::I64),
             span,
         );
-        let value = if element_ty == IrType::Int(IntWidth::I64) {
-            value
-        } else {
-            self.emit(InstKind::IntCast(value), element_ty, span)
-        };
+        let value = self.range_word_to_element(value, element_ty, span);
         emit_element(self, value);
         let current = self.emit(InstKind::Load(index), IrType::Int(IntWidth::I64), span);
         let one = self.const_int_at(1, IrType::Int(IntWidth::I64), span);
@@ -34937,7 +35145,9 @@ impl<'a> FunctionLowering<'a> {
                 })
                 .map(|element| self.ir_type(element))
                 .unwrap_or(IrType::Int(IntWidth::I64));
-            return if element == IrType::Int(IntWidth::I64) {
+            return if expr.name.name != "step" {
+                self.range_word_to_element(value, element, span)
+            } else if element == IrType::Int(IntWidth::I64) {
                 value
             } else {
                 self.emit(InstKind::IntCast(value), element, span)
@@ -39777,14 +39987,17 @@ impl<'a> FunctionLowering<'a> {
         element: zirk_sema::Type,
         span: Span,
     ) -> Operand {
-        let is_duration = self.const_i64(
-            matches!(element.base, zirk_sema::Base::Duration) as i128,
-            span,
-        );
+        // What the stored words hold, as `Range::format` reads them.
+        let kind = match element.base {
+            zirk_sema::Base::Duration => 1,
+            zirk_sema::Base::Int(zirk_sema::IntWidth::U64) => 2,
+            _ => 0,
+        };
+        let kind = self.const_i64(kind, span);
         self.emit(
             InstKind::Call {
                 callee: "zirk_range_to_string".to_string(),
-                args: vec![operand, is_duration],
+                args: vec![operand, kind],
             },
             IrType::String,
             span,
@@ -40948,13 +41161,11 @@ impl<'a> FunctionLowering<'a> {
         if field.name.name != "contains" || call.args.len() != 1 {
             return None;
         }
+        let element = self.range_loop_element_type(field.object.span());
         let receiver = self.lower_expr(&field.object);
         let slot = self.spill(receiver, IrType::Range, span);
-        let mut value = self.lower_expr(&call.args[0].value);
-        let i64_ty = IrType::Int(IntWidth::I64);
-        if self.type_of_operand(value) != i64_ty {
-            value = self.emit(InstKind::IntCast(value), i64_ty, span);
-        }
+        let value = self.lower_expr_as(&call.args[0].value, element);
+        let value = self.range_element_to_word(value, element, span);
         let receiver = self.emit(InstKind::Load(slot), IrType::Range, span);
         Some(self.lower_range_test(
             "zirk_range_contains",

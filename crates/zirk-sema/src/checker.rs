@@ -4670,7 +4670,7 @@ impl<'a> Checker<'a> {
 
     /// Renders a type for a diagnostic.
     fn name(&self, ty: Type) -> String {
-        bound_diagnostic_type_name(describe(
+        readable_view_names(bound_diagnostic_type_name(describe(
             ty,
             &Names {
                 enums: &self.enums,
@@ -4704,7 +4704,7 @@ impl<'a> Checker<'a> {
                 map_types: &self.map_types,
                 set_types: &self.set_types,
             },
-        ))
+        )))
     }
 
     // --- Program ----------------------------------------------------------
@@ -15937,9 +15937,8 @@ impl<'a> Checker<'a> {
         }
         let element = self.resolve_type(&reference.arguments[0]);
         let ok = if let Base::Int(w) = element.base {
-            // `i64` is the runtime's range word. Reject `Int128`/`UInt128`
-            // and `UInt64`, which do not fit safely inside a signed `i64`.
-            w.bits() <= 64 && (w.signed() || w.bits() < 64)
+            // `i64` is the runtime's range word, so 128-bit elements do not fit.
+            w.bits() <= 64
         } else {
             matches!(element.base, Base::Duration)
         };
@@ -15952,7 +15951,7 @@ impl<'a> Checker<'a> {
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Range<{found}>` is not a range type"),
-                "a range's element is a signed/unsigned integer up to 32 bits, `Int64`, or `Duration`",
+                "a range's element is an integer up to 64 bits or `Duration`",
                 Some("write `Range<Int32>`, `Range<Int64>` or `Range<Duration>`".into()),
             );
         }
@@ -22799,7 +22798,11 @@ impl<'a> Checker<'a> {
             }
             // `a..b` is a `Range<T>` value (roadmap Phase 7) — stored,
             // passed, reversed, sliced; `for ... in` still iterates it.
-            Expr::Range(e) => self.check_range(e, expected),
+            Expr::Range(e) => {
+                let ty = self.check_range(e, expected);
+                self.reject_wide_range_value(ty, e.span);
+                ty
+            }
             Expr::Collection(e) => self.check_collection_literal(e, expected),
             Expr::Tuple(tuple) => self.check_tuple_literal(tuple, expected),
             Expr::Object(e) => self.check_object_literal(e, expected),
@@ -24829,15 +24832,30 @@ impl<'a> Checker<'a> {
 
         // Collection contexts supply an *element* expected type, which lets
         // an otherwise-default `Int32` literal become (for example) `Int64`.
-        // A written `Range<T>` expected type is deliberately not forwarded.
+        // A written `Range<T>` gives its `T` to the literal operands only.
         let operand_expected =
             expected.filter(|ty| matches!(ty.base, Base::Int(_) | Base::Duration));
-        self.expected_type = operand_expected;
+        let written_element = match expected.map(|ty| ty.base) {
+            Some(Base::Range(id)) => self.range_types.get(id as usize).copied(),
+            _ => None,
+        };
+        let literal_expected = |operand: &Expr| {
+            operand_expected.or(written_element.filter(|_| Self::range_operand_is_literal(operand)))
+        };
+        self.expected_type = literal_expected(&expr.start);
         let start = self.check_expr(&expr.start);
-        self.expected_type = operand_expected;
+        // A literal end or step takes the type of a typed start.
+        let typed_start = (!Self::range_operand_is_literal(&expr.start)
+            && matches!(start.base, Base::Int(_)))
+        .then_some(start);
+        let following = |operand: &Expr| {
+            literal_expected(operand)
+                .or(typed_start.filter(|_| Self::range_operand_is_literal(operand)))
+        };
+        self.expected_type = following(&expr.end);
         let end = self.check_expr(&expr.end);
         let step = expr.step.as_ref().map(|s| {
-            self.expected_type = operand_expected;
+            self.expected_type = following(s);
             self.check_expr(s)
         });
 
@@ -24908,6 +24926,25 @@ impl<'a> Checker<'a> {
 
         let id = self.intern_range_type(start);
         Type::of(Base::Range(id))
+    }
+
+    /// A range kept as a value holds 64-bit words. A `for` over a range
+    /// literal never builds one, so it takes any integer.
+    fn reject_wide_range_value(&mut self, ty: Type, span: Span) {
+        let Base::Range(id) = ty.base else {
+            return;
+        };
+        let element = self.range_types[id as usize];
+        if matches!(element.base, Base::Int(width) if width.bits() > 64) {
+            let found = self.name(element);
+            self.error(
+                codes::TYPE_MISMATCH,
+                span,
+                format!("`Range<{found}>` is not a range type"),
+                "a range's element is an integer up to 64 bits or `Duration`",
+                Some("iterate the range directly in the `for`".into()),
+            );
+        }
     }
 
     fn range_operand_is_literal(expr: &Expr) -> bool {
@@ -28898,12 +28935,12 @@ impl<'a> Checker<'a> {
         };
 
         let class = &self.classes[id as usize];
-        let class_name = class.name.clone();
+        let class_name = readable_view_names(class.name.clone());
         let Some(field) = class.field(&member.name).cloned() else {
             if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
                 return Type::DYNAMIC;
             }
-            let class_name = class.name.clone();
+            let class_name = readable_view_names(class.name.clone());
             let known: Vec<&str> = class.fields.iter().map(|f| f.name.as_str()).collect();
             let help = if known.is_empty() {
                 format!("`{class_name}` declares no fields")
@@ -31336,7 +31373,7 @@ impl<'a> Checker<'a> {
         subst: &[(u32, Type)],
     ) -> Type {
         let class = &self.classes[id as usize];
-        let class_name = class.name.clone();
+        let class_name = readable_view_names(class.name.clone());
         let Some(method) = class.method(&field.name.name).cloned() else {
             if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
                 for arg in &expr.args {
@@ -41137,6 +41174,20 @@ fn operator_method(op: BinaryOp) -> &'static str {
 
 fn is_numeric_element(ty: Type) -> bool {
     matches!(ty.base, Base::Int(_) | Base::Float(_) | Base::Decimal)
+}
+
+/// The view classes are the pipeline's own, and a program cannot write their
+/// names, so diagnostics describe them.
+fn readable_view_names(mut name: String) -> String {
+    for family in ["List", "Array", "Deque"] {
+        for (internal, readable) in [("View<", "<"), ("View", "")] {
+            name = name.replace(
+                &format!("__Zirk{family}{internal}"),
+                &format!("read-only view of {family}{readable}"),
+            );
+        }
+    }
+    name
 }
 
 fn has_natural_order(ty: Type) -> bool {
