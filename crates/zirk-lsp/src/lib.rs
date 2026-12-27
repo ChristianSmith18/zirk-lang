@@ -4993,7 +4993,9 @@ mod tests {
                 },
             )
             .expect("standard-library calls navigate to the library declaration");
-        assert!(stdlib_definition.path.ends_with("stdlib/std/io/stdout.zrk"));
+        assert!(
+            std::path::Path::new(&stdlib_definition.path).ends_with("stdlib/std/io/stdout.zrk")
+        );
         let module_import_offset =
             text.find("import { stdout }").unwrap() as u32 + "import { ".len() as u32;
         let module_import_position = frontend
