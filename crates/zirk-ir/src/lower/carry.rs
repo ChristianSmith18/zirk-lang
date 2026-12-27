@@ -6,8 +6,9 @@
 //! block is stored where it is produced and loaded where it is used.
 //!
 //! Only a value whose definition dominates the use is carried: every path to
-//! the load has then filled the slot. Any other use is left as it is, for the
-//! verifier to reject.
+//! the load has then filled the slot. A block no path reaches never loads, so
+//! its uses are carried too. Any other use is left as it is, for the verifier
+//! to reject.
 
 use std::collections::{BTreeSet, HashMap};
 
@@ -62,9 +63,11 @@ fn carry(module: &Module, function: &mut Function) {
     let ids: Vec<BlockId> = function.blocks.iter().map(|block| block.id).collect();
     let dominators = Dominators::new(function);
     let elsewhere = |value: ValueId, block: usize| {
-        defined
-            .get(&value)
-            .is_some_and(|(at, ..)| *at != block && dominators.dominates(ids[*at], ids[block]))
+        defined.get(&value).is_some_and(|(at, ..)| {
+            *at != block
+                && (dominators.dominates(ids[*at], ids[block])
+                    || !dominators.is_reachable(ids[block]))
+        })
     };
     let mut carried = BTreeSet::new();
     for (block, contents) in function.blocks.iter_mut().enumerate() {
@@ -231,5 +234,16 @@ mod tests {
         assert_eq!(right, Operand(ValueId(2)));
         let errors = crate::verify::verify(&module).expect_err("v2 may not be defined");
         assert_eq!(errors.len(), 1, "{errors:?}");
+    }
+
+    #[test]
+    fn a_block_no_path_reaches_loads_its_values_too() {
+        let mut module = diamond();
+        let blocks = &mut module.functions[0].blocks;
+        blocks[0].terminator = Some(Terminator::Return(Some(Operand(ValueId(0)))));
+
+        carry_values_across_blocks(&mut module);
+
+        crate::verify::verify(&module).expect("every use is local or loaded");
     }
 }
