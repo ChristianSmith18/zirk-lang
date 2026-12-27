@@ -25,7 +25,7 @@ Builds, tests, and compiled programs run through the shared turn script. Every i
 - [x] 3.3 Compare outcomes and summarize a campaign; verify each kind of finding with a prepared case.
 - [x] 3.4 Reduce findings; verify that a prepared large failure becomes smaller and keeps its kind.
 - [x] 3.5 Plant faults in the intermediate form; verify that detected and undetected faults are listed and that arithmetic, comparison, and branch faults are detected.
-- [ ] 3.6 Run a first bounded campaign and hand reduced findings to the compiler work; verify that each report reproduces from its seed.
+- [x] 3.6 Run a first bounded campaign and hand reduced findings to the compiler work; verify that each report reproduces from its seed. (300 programs: 299 agree in the three engines; seed 5075 at size 60 is refused by the checker.)
 
 ## 4. Applicable diagnostics (wave B, after the diagnostics and checker work is integrated)
 

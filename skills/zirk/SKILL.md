@@ -384,9 +384,11 @@ Each row is shown as a rejected program in
 
 ## Compiler defects
 
-A few programs pass `zirk check` and then fail when compiling. These are bugs,
-not rules of the language. A message with `E0508`, or a compiler panic, means
-you met one; the known cases are listed in
+Some valid programs are refused. These are bugs, not rules of the language. The
+most common one: inside `if n == 1 { }`, using `n` with an operator or printing
+it gives E0403 about a type such as `Int32(1)`; compute the value before the
+`if`. A message with `E0508`, or a compiler panic, means you met another one.
+The known cases are listed in
 [references/errors.md](references/errors.md). Tell the user when you do.
 
 ## Not available

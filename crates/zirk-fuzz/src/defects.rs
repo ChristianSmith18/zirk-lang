@@ -62,7 +62,9 @@ pub const KNOWN_DEFECTS: &[Defect] = &[
     Defect::FractionToStringConcat,
     // `x && x`, `if x { if x {} }`, or `s.contains(..)` inside
     // `if s == "a"`: E0403 or E0426, the narrowed type `Boolean(true)` or
-    // `String("a")` cannot be used as a `Boolean` or `String`.
+    // `String("a")` cannot be used as a `Boolean` or `String`. Integers have it
+    // too (`if n == 1 { n + 1 }`) and are still generated, as they rarely hit
+    // it (one program in 300).
     Defect::NarrowedLiteralType,
     // `a < b;` with a later `> (`: E0301, read as type arguments.
     Defect::LessThanReadAsGeneric,
