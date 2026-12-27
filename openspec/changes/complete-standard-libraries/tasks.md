@@ -32,7 +32,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 3.2 Add `Path.same_file`; verify hard links, symbolic links, absence, and denial of either path.
 - [x] 3.3 Add `File.copy`, `File.move`, and `File.remove`; verify existing destinations, self-copy through a link, interruption, cross-device moves, and both authorities.
 - [x] 3.4 Add the missing `_async` counterparts; verify sibling progress, cancellation before start, and equal results and authority.
-- [ ] 3.5 Preserve native paths that are not Unicode through one codec; verify iteration, opening, watching, exact authorization, escaped prompts, and round trips in a Linux container.
+- [x] 3.5 Preserve native paths that are not Unicode through one codec; verify iteration, opening, watching, exact authorization, escaped prompts, and round trips in a Linux container.
 
 ## 4. HTTP values (wave 1, `lib/http`)
 
