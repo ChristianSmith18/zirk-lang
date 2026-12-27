@@ -172,8 +172,87 @@ main();
 
 `Timer.sleep` suspends the current branch and is a cancellation safe point.
 `Timer.after` and `Timer.every` return scope-owned `Job<T>` handles; the nearest
-`concurrent` scope cancels ambient timers when it closes. Calendar/cron
+`concurrent` scope cancels ambient timers when it closes. These three need no
+import and behave the same in a file that imports `Timer`. Calendar/cron
 scheduling is intentionally an official package rather than `std.time`.
+
+### Timer and ticker resources
+
+`Timer.once` and `Timer.ticker` return `Resource` values whose `next()` suspends
+the task until a tick is due.
+
+```zirk
+import { stdout } from std.io;
+import { TickerPolicy, TimerError, Timer } from std.time;
+
+fn main(): Void {
+    match Timer.ticker(1s, TickerPolicy.FixedRate) {
+        Ok(ticker) => {
+            match ticker.next() {
+                Ok(tick) => { stdout.println("missed {tick.missed}"); }
+                Error(error) => { stdout.println(error); }
+            };
+            _ = ticker.close();
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+main();
+```
+
+| Member | Result |
+|---|---|
+| `Timer.once(delay, clock = null)` | `Result<OneShotTimer, TimerError>`; a negative delay is `InvalidDelay` |
+| `Timer.ticker(interval, policy, clock = null)` | `Result<Ticker, TimerError>`; an interval that is not positive is `InvalidInterval` |
+| `next()` | `Result<Tick, TimerError>`; `Closed` after closing, and `Expired` on a one-shot timer that already ticked |
+| `closer()` | `TimerCloser`, whose `close()` ends the waits from another task |
+| `close()`, `is_closed()` | the `Resource` contract |
+
+`TickerPolicy.FixedRate` keeps ticks on the creation instant plus a whole number
+of intervals. `TickerPolicy.FixedDelay` counts the next interval from the moment
+the previous tick was taken.
+
+A `Tick` carries `scheduled`, the instant it was due, `observed`, the instant
+`next()` took it, and `missed`, the whole intervals that passed without a tick of
+their own. Ticks are never queued: a one-second fixed-rate ticker read again
+after three and a half seconds delivers one tick, due at the third second, with
+`missed` equal to 2.
+
+A resource belongs to one task, so another task cannot call `close()` on it. It
+takes a `closer()` instead:
+
+```zirk
+import { stdout } from std.io;
+import { TickerPolicy, TimerCloser, Timer } from std.time;
+
+fn stop_later(closer: TimerCloser): Void {
+    Timer.sleep(100ms);
+    closer.close();
+}
+
+fn main(): Void {
+    match Timer.ticker(10s, TickerPolicy.FixedDelay) {
+        Ok(ticker) => {
+            inmut::strict closer = ticker.closer();
+            concurrent {
+                spawn stop_later(closer);
+                match ticker.next() {
+                    Ok(_) => { stdout.println("tick"); }
+                    Error(error) => { stdout.println(error); } // Closed
+                };
+            }
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+main();
+```
+
+Cancelling the waiting task also ends the wait. Without a `clock`, the resources
+measure with the host's monotonic clock, so correcting the wall clock does not
+move them. With a `ManualClock` they read only that clock: a tick is due when the
+program has advanced it, and they require no ambient clock. A `ManualClock`
+belongs to one task as well, so advance it before calling `next()`.
 
 ---
 

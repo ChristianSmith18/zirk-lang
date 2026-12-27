@@ -17900,6 +17900,24 @@ fn temporal_library_corpus_programs_run_natively() {
 }
 
 #[test]
+fn timer_resources_wait_on_the_host_clock_and_end_on_close_or_cancellation() {
+    let source = corpus("host").join("temporal_timers_host.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "temporal_timers_host",
+        "temporal_timers_host.zrk",
+        &[],
+        &[],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "after\ntrue\nClosed\ncancelled\ndone\n"
+    );
+}
+
+#[test]
 fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
     let source = corpus("host").join("temporal_system_zone.zrk");
     for (tz, expected) in [
