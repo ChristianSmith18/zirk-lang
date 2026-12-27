@@ -22836,3 +22836,17 @@ fn concurrent_clones_and_drains_survive_collection_at_every_allocation() {
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "950 1090\n270\n");
 }
+
+#[test]
+fn union_values_survive_collection_wherever_they_are_stored() {
+    let output = zirk_with_env(
+        include_str!("corpus/valid/union_storage_under_collection.zrk"),
+        "gc_union_storage",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        include_str!("corpus/valid/union_storage_under_collection.out")
+    );
+}

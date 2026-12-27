@@ -82,15 +82,14 @@ pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
     while let Some((source_object, destination)) = pending.pop() {
         let descriptor = unsafe { crate::collector::object_descriptor(source_object) };
         let offsets = unsafe { crate::collector::gc_field_offsets(descriptor as *const c_void) };
-        for &offset in offsets {
-            let destination_field = (destination as usize + offset) as *mut *mut c_void;
+        let mut clone_field = |destination_field: *mut *mut c_void| {
             let child_source = unsafe { *destination_field };
             if child_source.is_null() {
-                continue;
+                return;
             }
             if let Some(&known) = memo.get(&(child_source as usize)) {
                 unsafe { *destination_field = known };
-                continue;
+                return;
             }
             let child_destination = unsafe { shallow_clone(child_source, &mut memo) };
             unsafe { *destination_field = child_destination };
@@ -100,6 +99,15 @@ pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
                 }
                 pending.push((child_source, child_destination));
             }
+        };
+        for &offset in offsets {
+            clone_field((destination as usize + offset) as *mut *mut c_void);
+        }
+        // A union field names its references through its active tag.
+        for root in unsafe {
+            crate::collector::object_union_roots(destination, descriptor as *const c_void)
+        } {
+            crate::collector::visit_union_references(&root, &mut clone_field);
         }
     }
 
