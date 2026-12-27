@@ -104,6 +104,7 @@ fn filesystem_operation(binding: &str) -> Option<i32> {
         "std.fs.File.append_bytes" => 110,
         "std.fs.File.append_text" => 111,
         "std.fs.File.append_handle" => 112,
+        "std.fs.File.write_handle" => 130,
         "std.fs.File.metadata" => 113,
         "std.fs.File.exists" => 114,
         "std.fs.File.write_bytes_atomic" => 115,

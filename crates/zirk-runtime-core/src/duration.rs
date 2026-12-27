@@ -390,6 +390,10 @@ fn parse_compact_magnitude(mut text: &str) -> Result<i128, ParseDurationError> {
             .ok_or(ParseDurationError::Syntax)?;
         total = add_quantity(total, whole, fraction, UNITS[next + position].1)?;
         next += position + 1;
+        // Only the last component may have a fraction, as in the ISO form.
+        if !fraction.is_empty() && !rest.is_empty() {
+            return Err(ParseDurationError::Syntax);
+        }
         if rest.is_empty() {
             return Ok(total);
         }
@@ -587,6 +591,7 @@ mod library_tests {
     fn parses_compact_and_iso_forms_and_rejects_calendar_units() {
         assert_eq!(parse("1h30m"), Ok(HOUR + 30 * MINUTE));
         assert_eq!(parse("-1h 30m"), Ok(-(HOUR + 30 * MINUTE)));
+        assert!(parse("1.5h30m").is_err());
         assert_eq!(parse("+1.5s"), Ok(SECOND + SECOND / 2));
         assert_eq!(parse("PT1,5M"), Ok(90 * SECOND));
         assert_eq!(parse("-PT0.5S"), Ok(-SECOND / 2));
