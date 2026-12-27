@@ -16,6 +16,7 @@ mod carry;
 #[path = "lower_equality.rs"]
 mod equality;
 mod temporal_library;
+mod unions;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
@@ -5540,6 +5541,13 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
             key.extend_from_slice(&id.to_be_bytes());
             return key;
         }
+        Base::Tuple(_) | Base::Intersection(_) | Base::EnumInstance(_) => {
+            let mut key = vec![60];
+            key.extend_from_slice(
+                describe(Type::of(member), &TypeNamesResolver(checked)).as_bytes(),
+            );
+            return key;
+        }
         _ => unreachable!("checker rejects unsupported union alternatives: {member:?}"),
     };
     let mut key = vec![group];
@@ -6700,6 +6708,14 @@ impl<'a> FunctionLowering<'a> {
     /// (roadmap task 11.1). A bare `Box` without arguments is the ordinary,
     /// unspecialized class it always was.
     fn resolve_written_type(&self, reference: &ast::TypeRef) -> Type {
+        // `Null` is the absent member of a union, not a declaration.
+        if reference.name == "Null"
+            && reference.arguments.is_empty()
+            && reference.union_with.is_empty()
+            && reference.intersection_with.is_empty()
+        {
+            return Type::of(Base::Null);
+        }
         // In `1 | 2` the reference holds the first literal and `union_with`
         // the rest, which the union arm below reads.
         if reference.union_with.is_empty()
@@ -6737,6 +6753,10 @@ impl<'a> FunctionLowering<'a> {
                     .position(|candidate| *candidate == canonical)
                     .expect("the checker interned every temporal singleton it type-checked");
                 return Type::of(Base::Singleton(id as u32));
+            }
+            // `null` in a union is the ordinary nullable bit, not a literal.
+            if let ast::TypeValue::Null(_) = value {
+                return Type::of(Base::Null);
             }
             let expression = match value {
                 ast::TypeValue::Int(value) => ast::Expr::Int(value.clone()),
@@ -7206,7 +7226,8 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let target = zirk_sema::substitute_alias_type_ref(&target, &substitutions);
                 let mut resolved = self.resolve_written_type(&target);
-                resolved.nullable = reference.nullable;
+                // The alias may itself stand for a nullable type.
+                resolved.nullable |= reference.nullable;
                 return resolved;
             }
             if let Some(id) = self.checked.enums.iter().position(|e| e.name == declared) {
@@ -7448,6 +7469,14 @@ impl<'a> FunctionLowering<'a> {
                     return self.emit(InstKind::Wrap { base, value }, expected, expr.span());
                 }
                 return value;
+            }
+            // Another union, or a nullable value: the member it holds is
+            // only known when it runs.
+            if matches!(actual.base, Base::Union(_))
+                || (actual.nullable && actual.base != Base::Null)
+            {
+                let value = self.lower_expr(expr);
+                return self.widen_into_union(value, actual, expected, expr.span());
             }
             if matches!(actual.base, Base::Null) {
                 // The nullable conversion below creates the absent union
@@ -29887,7 +29916,22 @@ impl<'a> FunctionLowering<'a> {
                 let element_ty = self.array_list_element_type(receiver_ty);
                 let arg_ty = self.type_of(&call.args[0].value, call.args[0].value.span());
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
-                if arg_ty == element_ty {
+                // A union element is compared by its member and content; an
+                // integer is a position unless the elements are integers.
+                if matches!(
+                    element_ty,
+                    IrType::Union(_) | IrType::Nullable(Nullable::Union(_))
+                ) && !matches!(arg_ty, IrType::Int(_))
+                {
+                    let needle = self.lower_expr_as(&call.args[0].value, element_ty);
+                    Some(self.lower_sequence_remove_value(
+                        receiver_slot,
+                        receiver_ty,
+                        (element_ty, element_sema),
+                        needle,
+                        span,
+                    ))
+                } else if arg_ty == element_ty {
                     let value = self.lower_expr_as(&call.args[0].value, element_ty);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     Some(self.emit(
@@ -31762,6 +31806,98 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), IrType::Boolean, span)
+    }
+
+    /// `list.remove(value)`: removes the first element that is `==` to
+    /// `needle`, the one `contains` finds, and reports whether there was one.
+    fn lower_sequence_remove_value(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        (element_ty, element_sema): (IrType, Option<Type>),
+        needle: Operand,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let needle_slot = self.spill(needle, element_ty, span);
+        let zero = self.emit(InstKind::ConstInt(0), index_ty, span);
+        let index = self.spill(zero, index_ty, span);
+        let absent = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
+        let removed = self.spill(absent, IrType::Boolean, span);
+        let header = self.new_block();
+        let body = self.new_block();
+        let step = self.new_block();
+        let found = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Jump(header));
+
+        self.current = header;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let length = self.sequence_length(receiver, receiver_ty, span);
+        let more = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: position,
+                right: length,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: more,
+            then_block: body,
+            else_block: done,
+        });
+
+        self.current = body;
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let element = self.sequence_load(receiver, position, element_ty, span);
+        let needle = self.emit(InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.emit_element_equals((element_ty, element_sema), element, needle, span);
+        self.terminate(Terminator::Branch {
+            condition: equal,
+            then_block: found,
+            else_block: step,
+        });
+
+        self.current = found;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let position = self.emit(
+            InstKind::IntCast(position),
+            IrType::Int(IntWidth::I64),
+            span,
+        );
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        self.emit_effect(
+            InstKind::ListRemove {
+                receiver,
+                index: position,
+            },
+            span,
+        );
+        let present = self.emit(InstKind::ConstBool(true), IrType::Boolean, span);
+        self.emit_effect(InstKind::Store(removed, present), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = step;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let one = self.emit(InstKind::ConstInt(1), index_ty, span);
+        let next = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Add,
+                left: position,
+                right: one,
+            },
+            index_ty,
+            span,
+        );
+        self.emit_effect(InstKind::Store(index, next), span);
+        self.terminate(Terminator::Jump(header));
+
+        self.current = done;
+        self.emit(InstKind::Load(removed), IrType::Boolean, span)
     }
 
     fn lower_sequence_reverse(
@@ -38837,6 +38973,10 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_enum_to_string(operand, enum_id, span);
         }
 
+        if matches!(ty, IrType::Union(_)) {
+            return self.lower_union_to_string(operand, span);
+        }
+
         if let IrType::Value(id) = ty {
             let fields: Vec<(u32, String, zirk_sema::Type)> = self.checked.tuple_types[id as usize]
                 .elements
@@ -39516,6 +39656,11 @@ impl<'a> FunctionLowering<'a> {
                 span,
             ),
             zirk_sema::Base::Enum(enum_id) => self.lower_enum_to_string(operand, enum_id, span),
+            zirk_sema::Base::Union(_)
+                if matches!(self.type_of_operand(operand), IrType::Union(_)) =>
+            {
+                self.lower_union_to_string(operand, span)
+            }
             zirk_sema::Base::Range(id) => {
                 let element = self.checked.range_types[id as usize];
                 self.lower_range_to_string(operand, element, span)

@@ -2694,7 +2694,7 @@ struct Checker<'a> {
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
     /// `==`/`!=` sites over type parameters, checked per instantiation.
-    equality_obligations: Vec<(Span, Type)>,
+    obligations: Vec<(Span, Type, equality::Need)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
@@ -3894,7 +3894,7 @@ impl<'a> Checker<'a> {
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
-            equality_obligations: Vec::new(),
+            obligations: Vec::new(),
             pipeline_calls: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
@@ -5007,7 +5007,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        self.check_generic_equality();
+        self.check_generic_obligations();
 
         let type_map = self.build_type_map(program);
         let semantic_index = self.build_semantic_index(program, &type_map);
@@ -7603,7 +7603,12 @@ impl<'a> Checker<'a> {
             | Base::NativeSliceMut(_)
             | Base::Dependent(_)
             | Base::Pin(_)
-            | Base::Instance(_) => true,
+            | Base::Instance(_)
+            | Base::Singleton(_) => true,
+            // A union prints the member it holds.
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|&member| self.is_printable(Type::of(member))),
             // A value reached through a contract that itself declares
             // `to_string()` — every implementer supplies one (either its own
             // or the contract's default body), so the dispatch table always
@@ -7630,7 +7635,8 @@ impl<'a> Checker<'a> {
     /// `universal-to-string-and-multiline-strings`: a nullable receiver is
     /// printable whenever its present form is — an absent value renders
     /// `<Null>` — so the check looks through the `?` and only `Void`,
-    /// `Never`, a `Union` and an unconstrained `Param` still fail here.
+    /// `Never`, a union with a member that has no text form and an
+    /// unconstrained `Param` still fail here.
     fn require_printable(&mut self, ty: Type, span: Span) {
         if ty.is_unknown() {
             return;
@@ -14368,6 +14374,23 @@ impl<'a> Checker<'a> {
             {
                 return Type::UNKNOWN;
             }
+            if matches!(expression, TypeExpr::Named { name, arguments, .. }
+                if name == "Null" && arguments.is_empty())
+            {
+                nullable = true;
+                continue;
+            }
+            // `null` written in a union is the same member.
+            if matches!(
+                expression,
+                TypeExpr::Value {
+                    value: TypeValue::Null(_),
+                    ..
+                }
+            ) {
+                nullable = true;
+                continue;
+            }
             let resolved = self.resolve_type_expression(expression);
             if resolved.nullable {
                 nullable = true;
@@ -15032,7 +15055,9 @@ impl<'a> Checker<'a> {
         let mut nullable = false;
         let mut bases: Vec<Base> = Vec::new();
         for atom in atoms {
-            if atom.name == "Null" && atom.arguments.is_empty() && !atom.nullable {
+            if matches!(atom.value, Some(TypeValue::Null(_)))
+                || (atom.name == "Null" && atom.arguments.is_empty() && !atom.nullable)
+            {
                 nullable = true;
                 continue;
             }
@@ -15218,7 +15243,10 @@ impl<'a> Checker<'a> {
                 | Base::Map(_)
                 | Base::Set(_)
                 | Base::Union(_)
-                | Base::Class(_) => true,
+                | Base::Class(_)
+                | Base::Tuple(_)
+                | Base::Intersection(_)
+                | Base::EnumInstance(_) => true,
                 // Generic signatures are checked before substitution. Keep
                 // the symbolic parameter in the union so specialization can
                 // re-run this capability check with concrete alternatives.
@@ -16328,7 +16356,7 @@ impl<'a> Checker<'a> {
         let value = self.resolve_type(&reference.arguments[1]);
         if !key.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && self.collection_hash_eq(key).is_none()
+            && !self.require_hashable(key, reference.arguments[0].span)
         {
             let found = self.name(key);
             let object_key = matches!(key.base, Base::Object);
@@ -16346,7 +16374,7 @@ impl<'a> Checker<'a> {
         }
         if !value.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && !self.is_map_storage_value(value)
+            && !self.require_map_value(value, reference.arguments[1].span)
         {
             let found = self.name(value);
             self.error(
@@ -16376,7 +16404,7 @@ impl<'a> Checker<'a> {
         let element = self.resolve_type(&reference.arguments[0]);
         if !element.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && self.collection_hash_eq(element).is_none()
+            && !self.require_hashable(element, reference.arguments[0].span)
         {
             let found = self.name(element);
             let object_element = matches!(element.base, Base::Object);
@@ -32610,8 +32638,7 @@ impl<'a> Checker<'a> {
             if element.is_unknown() {
                 return Type::UNKNOWN;
             }
-            if !matches!(element.base, Base::Param(_)) && self.collection_hash_eq(element).is_none()
-            {
+            if !self.require_hashable(element, first.value.span()) {
                 let found = self.name(element);
                 self.error(
                     codes::TYPE_MISMATCH,
@@ -34234,7 +34261,11 @@ impl<'a> Checker<'a> {
                     return Some(Type::VOID);
                 }
                 let arg = self.check_expr(&expr.args[0].value);
-                if !arg.is_unknown() && !element.accepts(arg) && !matches!(arg.base, Base::Int(_)) {
+                if !arg.is_unknown()
+                    && !matches!(arg.base, Base::Int(_))
+                    && !element.accepts(arg)
+                    && self.assignable_relation(element, arg) != Ok(true)
+                {
                     self.error(
                         codes::TYPE_MISMATCH,
                         expr.args[0].value.span(),
