@@ -1,0 +1,115 @@
+// `_equals` runs while a comparison walks its operands: operands that change
+// size during it are different.
+import { stdout } from std.io;
+import { List, Map } from std.collections;
+
+class Bag {
+    public mut left: Map<Int32, Item>;
+    public mut right: Map<Int32, Item>;
+    public mut first: List<Item>;
+    public mut second: List<Item>;
+    public mut mode: Int32;
+    public construct() {
+        this.left = Map((1, Item()),(2, Item()));
+        this.right = Map((1, Item()),(2, Item()));
+        this.first = [Item(), Item()];
+        this.second = [Item(), Item()];
+        this.mode = 0;
+    }
+}
+
+class Item {
+    public mut bag: Bag?;
+    public construct() {
+        this.bag = null;
+    }
+    _equals(other: Item): Boolean {
+        match this.bag {
+            null => { },
+            bag => {
+                if bag.mode == 1 { bag.left.remove(2); }
+                if bag.mode == 2 { bag.right.remove(2); }
+                if bag.mode == 3 { bag.first.remove_at(1); }
+                if bag.mode == 4 { bag.second.remove_at(1); }
+            },
+        }
+        return true;
+    }
+}
+
+fn attach(bag: Bag): Void {
+    for key in [1, 2] {
+        mut item: Item = bag.left[key];
+        item.bag = bag;
+    }
+    for item in bag.first {
+        mut held: Item = item;
+        held.bag = bag;
+    }
+}
+
+fn run(mode: Int32): Void {
+    mut bag: Bag = Bag();
+    attach(bag);
+    bag.mode = mode;
+    if mode < 3 {
+        stdout.println("map " + mode.to_string() + " " +(bag.left == bag.right).to_string());
+    } else {
+        stdout.println("list " + mode.to_string() + " " +(bag.first == bag.second).to_string());
+    }
+}
+
+class Animal {
+    public inmut id: Int32;
+    public construct(id: Int32) {
+        this.id = id;
+    }
+}
+
+class Dog extends Animal {
+    public construct(id: Int32) {
+        super(id);
+    }
+    _equals(other: Animal): Boolean {
+        return this.id == other.id;
+    }
+}
+
+class Plain { }
+
+class Maybe {
+    public inmut id: Int32;
+    public construct(id: Int32) {
+        this.id = id;
+    }
+    _equals(other: Maybe?): Boolean {
+        match other {
+            null => { return false; },
+            found => { return this.id == found.id; },
+        }
+    }
+}
+
+fn accepted(): Void {
+    mut dogs: List<Dog> = [Dog(1)];
+    mut more: List<Dog> = [Dog(1)];
+    stdout.println((dogs == more).to_string());
+    mut some: List<Maybe> = [Maybe(2)];
+    mut same: List<Maybe> = [Maybe(2)];
+    stdout.println((some == same).to_string());
+    stdout.println(some.contains(Maybe(2)).to_string() + some.contains(Maybe(3)).to_string());
+    stdout.println(dogs.iterator().contains(Dog(1)).to_string());
+    mut plain: List<Plain> = [Plain()];
+    inmut kept: Plain = plain[0];
+    stdout.println(plain.contains(kept).to_string() + plain.contains(Plain()).to_string());
+}
+
+fn main(): Void {
+    run(0);
+    run(1);
+    run(2);
+    run(3);
+    run(4);
+    accepted();
+}
+main();

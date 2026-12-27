@@ -3199,6 +3199,7 @@ fn synthesize_native_failure_bodies<'a>(
         (native.allocation_error, "E_ALLOCATION"),
         (native.empty_collection_error, "E_EMPTY_COLLECTION"),
         (native.iterator_invalidated, "E_ITERATOR_INVALIDATED"),
+        (native.view_invalidated, "E_VIEW_INVALIDATED"),
         (native.empty_iteration, "E_EMPTY_ITERATION"),
         (native.unequal_length, "E_UNEQUAL_LENGTH"),
         // `date-and-time-types`: the validation errors the `Date`/`Time`
@@ -15433,6 +15434,13 @@ impl<'a> FunctionLowering<'a> {
                 if let Some(method) = self.checked.classes[id as usize].method("_equals") {
                     let symbol = class_body_symbol(self.checked, id, method);
                     let returns = self.ir_type(method.returns);
+                    let param = method.params.first().map(|p| self.ir_type(p.ty));
+                    let right = match param {
+                        Some(expected @ IrType::Nullable(base)) => {
+                            self.emit(InstKind::Wrap { base, value: right }, expected, span)
+                        }
+                        _ => right,
+                    };
                     self.emit(
                         InstKind::Call {
                             callee: symbol,
@@ -22323,6 +22331,7 @@ impl<'a> FunctionLowering<'a> {
                 || id == n.allocation_error
                 || id == n.empty_collection_error
                 || id == n.iterator_invalidated
+                || id == n.view_invalidated
                 || id == n.empty_iteration
                 || id == n.unequal_length
                 || id == n.invalid_date
@@ -31448,16 +31457,8 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let equal = Self::emit_ptr(
-            this,
-            InstKind::Binary {
-                op: BinaryOp::Eq,
-                left: value,
-                right: Self::emit_ptr(this, InstKind::Load(needle_slot), element_ty, span),
-            },
-            IrType::Boolean,
-            span,
-        );
+        let needle = Self::emit_ptr(this, InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.lower_tuple_field_equality(element_ty, value, needle, span);
         self.terminate(Terminator::Branch {
             condition: equal,
             then_block: found,

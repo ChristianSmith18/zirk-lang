@@ -2388,3 +2388,21 @@ fn collections_content_equality_matches_native_and_interpreter() {
         include_str!("corpus/valid/collections_content_equality.out"),
     );
 }
+
+#[test]
+fn collections_views_match_native_and_interpreter() {
+    assert_parity(
+        "collections_views",
+        include_str!("corpus/valid/collections_views.zrk"),
+        include_str!("corpus/valid/collections_views.out"),
+    );
+}
+
+#[test]
+fn collections_equality_under_changes_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_equality_changes",
+        include_str!("corpus/valid/collections_equality_changes.zrk"),
+        include_str!("corpus/valid/collections_equality_changes.out"),
+    );
+}

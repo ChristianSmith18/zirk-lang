@@ -53,6 +53,8 @@ const PIPELINE_MEMBERS: &[&str] = &[
     "map_values",
     "get_or_insert_with",
     "clone",
+    "view",
+    "windows_view",
 ];
 
 /// Whether `source` may use the collection pipeline. A coarse textual test: a

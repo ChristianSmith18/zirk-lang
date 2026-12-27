@@ -11,6 +11,7 @@ package std.collections.pipeline;
 // Placeholder bodies: the compiler lowers these operations itself.
 fn __zirk_version<C>(source: C): UInt64 { return 0; }
 fn __zirk_fail_invalidated(): Void {}
+fn __zirk_fail_view(): Void {}
 fn __zirk_fail_argument(message: String): Void {}
 fn __zirk_remove_index<T>(source: List<T>, index: Int64): Void {}
 fn __zirk_list_length<T>(source: List<T>): Int64 { return 0; }
@@ -1354,6 +1355,201 @@ fn __zirk_map_get_or_insert_with<K, V>(source: Map<K, V>, key: K, factory: Fn() 
     inmut made: V = factory();
     source.set(key, made);
     return made;
+}
+
+class __ZirkListView<T> implements Iterable<T> {
+    private mut source: List<T>;
+    private mut version: UInt64;
+    private mut start: UInt64;
+    public inmut length: UInt64;
+    public inmut is_empty: Boolean;
+
+    public construct(source: List<T>, version: UInt64, start: UInt64, length: UInt64) {
+        this.source = source;
+        this.version = version;
+        this.start = start;
+        this.length = length;
+        this.is_empty = length == 0;
+    }
+
+    private check(): Void {
+        if __zirk_version<List<T>>(this.source) != this.version {
+            __zirk_fail_view();
+        }
+    }
+
+    public get(index: Int64): T {
+        this.check();
+        if index < 0 || index >= Int64(this.length) {
+            __zirk_fail_argument("view index is out of range");
+        }
+        return this.source[this.start + UInt64(index)];
+    }
+
+    public iterator(): Iterator<T> {
+        this.check();
+        return __ZirkListViewSource<T>(this.source, this.version, this.start, this.start + this.length);
+    }
+
+    public to_list(): List<T> {
+        this.check();
+        mut items: List<T> = List();
+        mut at: Int64 = 0;
+        while at < Int64(this.length) {
+            items.add(this.get(at));
+            at = at + 1;
+        }
+        return items;
+    }
+}
+
+class __ZirkListViewSource<T> implements Iterator<T> {
+    private mut source: List<T>;
+    private mut version: UInt64;
+    private mut at: UInt64;
+    private mut end: UInt64;
+
+    public construct(source: List<T>, version: UInt64, start: UInt64, end: UInt64) {
+        this.source = source;
+        this.version = version;
+        this.at = start;
+        this.end = end;
+    }
+
+    public next(): Iteration<T> {
+        if __zirk_version<List<T>>(this.source) != this.version {
+            __zirk_fail_view();
+        }
+        if this.at >= this.end { return Iteration.Done; }
+        inmut index: UInt64 = this.at;
+        this.at = index + 1;
+        return Iteration.Item(this.source[index]);
+    }
+}
+
+class __ZirkListWindows<T> implements Iterator<__ZirkListView<T>> {
+    private mut source: List<T>;
+    private mut version: UInt64;
+    private mut size: Int64;
+    private mut start: Int64;
+
+    public construct(source: List<T>, version: UInt64, size: Int64) {
+        this.source = source;
+        this.version = version;
+        this.size = size;
+        this.start = 0;
+    }
+
+    public next(): Iteration<__ZirkListView<T>> {
+        if __zirk_version<List<T>>(this.source) != this.version {
+            __zirk_fail_view();
+        }
+        if this.start + this.size > Int64(this.source.length) { return Iteration.Done; }
+        inmut at: Int64 = this.start;
+        this.start = at + 1;
+        return Iteration.Item(__ZirkListView<T>(this.source, this.version, UInt64(at), UInt64(this.size)));
+    }
+}
+
+fn __zirk_list_view<T>(source: List<T>, start: Int64, end: Int64): __ZirkListView<T> {
+    if start < 0 || end < start || end > Int64(source.length) {
+        __zirk_fail_argument("view bounds are out of range");
+    }
+    return __ZirkListView<T>(source, __zirk_version<List<T>>(source), UInt64(start), UInt64(end - start));
+}
+
+fn __zirk_list_windows_view<T>(source: List<T>, size: Int64): Iterator<__ZirkListView<T>> {
+    return __ZirkListWindows<T>(source, __zirk_version<List<T>>(source), __zirk_size_argument(size));
+}
+
+class __ZirkArrayView<T> implements Iterable<T> {
+    private mut source: Array<T>;
+    private mut start: UInt64;
+    public inmut length: UInt64;
+    public inmut is_empty: Boolean;
+
+    public construct(source: Array<T>, start: UInt64, length: UInt64) {
+        this.source = source;
+        this.start = start;
+        this.length = length;
+        this.is_empty = length == 0;
+    }
+
+    private check(): Void {
+    }
+
+    public get(index: Int64): T {
+        this.check();
+        if index < 0 || index >= Int64(this.length) {
+            __zirk_fail_argument("view index is out of range");
+        }
+        return this.source[this.start + UInt64(index)];
+    }
+
+    public iterator(): Iterator<T> {
+        this.check();
+        return __ZirkArrayViewSource<T>(this.source, this.start, this.start + this.length);
+    }
+
+    public to_list(): List<T> {
+        this.check();
+        mut items: List<T> = List();
+        mut at: Int64 = 0;
+        while at < Int64(this.length) {
+            items.add(this.get(at));
+            at = at + 1;
+        }
+        return items;
+    }
+}
+
+class __ZirkArrayViewSource<T> implements Iterator<T> {
+    private mut source: Array<T>;
+    private mut at: UInt64;
+    private mut end: UInt64;
+
+    public construct(source: Array<T>, start: UInt64, end: UInt64) {
+        this.source = source;
+        this.at = start;
+        this.end = end;
+    }
+
+    public next(): Iteration<T> {
+        if this.at >= this.end { return Iteration.Done; }
+        inmut index: UInt64 = this.at;
+        this.at = index + 1;
+        return Iteration.Item(this.source[index]);
+    }
+}
+
+class __ZirkArrayWindows<T> implements Iterator<__ZirkArrayView<T>> {
+    private mut source: Array<T>;
+    private mut size: Int64;
+    private mut start: Int64;
+
+    public construct(source: Array<T>, size: Int64) {
+        this.source = source;
+        this.size = size;
+        this.start = 0;
+    }
+
+    public next(): Iteration<__ZirkArrayView<T>> {
+        if this.start + this.size > Int64(this.source.length) { return Iteration.Done; }
+        inmut at: Int64 = this.start;
+        this.start = at + 1;
+        return Iteration.Item(__ZirkArrayView<T>(this.source, UInt64(at), UInt64(this.size)));
+    }
+}
+
+fn __zirk_array_view<T>(source: Array<T>, start: Int64, end: Int64): __ZirkArrayView<T> {
+    if start < 0 || end < start || end > Int64(source.length) {
+        __zirk_fail_argument("view bounds are out of range");
+    }
+    return __ZirkArrayView<T>(source, UInt64(start), UInt64(end - start));
+}
+
+fn __zirk_array_windows_view<T>(source: Array<T>, size: Int64): Iterator<__ZirkArrayView<T>> {
+    return __ZirkArrayWindows<T>(source, __zirk_size_argument(size));
 }
 
 fn __zirk_list_take<T>(source: List<T>, count: Int64): List<T> {

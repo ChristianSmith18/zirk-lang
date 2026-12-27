@@ -2500,6 +2500,27 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
     /// Copies a key or element into a stack slot using its complete LLVM
     /// layout. Floating zero is canonicalized so equality and hashing agree.
+    /// A slot in the current function's entry block: one allocated at the
+    /// point of use would grow the stack on every turn of a loop.
+    fn entry_slot(
+        &self,
+        ty: inkwell::types::BasicTypeEnum<'ctx>,
+        name: &str,
+    ) -> PointerValue<'ctx> {
+        let entry = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .and_then(|function| function.get_first_basic_block())
+            .expect("an instruction is emitted inside a function");
+        let builder = self.context.create_builder();
+        match entry.get_first_instruction() {
+            Some(first) => builder.position_before(&first),
+            None => builder.position_at_end(entry),
+        }
+        builder.build_alloca(ty, name).expect("entry block slot")
+    }
+
     fn collection_value_slot(
         &self,
         operand: ir::Operand,
@@ -2509,10 +2530,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let llvm_ty = self
             .llvm_type(ty)
             .expect("collection key has an LLVM layout");
-        let slot = self
-            .builder
-            .build_alloca(llvm_ty, name)
-            .expect("collection key slot");
+        let slot = self.entry_slot(llvm_ty, name);
         self.store_canonical_collection_value(slot, ty, self.operand(operand));
         (slot, self.byte_size_of(ty))
     }
@@ -15267,10 +15285,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let (key_slot, key_size) = self.collection_value_slot(*key, "map.key.slot");
                 let value_type = instruction.ty;
                 let inner_type = self.llvm_type(value_type).expect("map get value type");
-                let output = self
-                    .builder
-                    .build_alloca(inner_type, "map.value.output")
-                    .expect("Map output slot");
+                let output = self.entry_slot(inner_type, "map.value.output");
+                // Cleared first: an absent key leaves the output unwritten.
+                self.builder
+                    .build_store(output, inner_type.const_zero())
+                    .expect("clear Map output slot");
                 let found = self
                     .builder
                     .build_call(

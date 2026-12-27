@@ -109,6 +109,7 @@ impl FunctionLowering<'_> {
         }
     }
 
+    /// Both sides start with one size, which is returned in a slot.
     fn require_same_length(
         &mut self,
         comparison: &Comparison,
@@ -116,12 +117,15 @@ impl FunctionLowering<'_> {
         left: SlotId,
         right: SlotId,
         span: Span,
-    ) {
+    ) -> SlotId {
         let lengths = [left, right].map(|slot| {
             let value = self.emit(InstKind::Load(slot), ty, span);
             self.collection_length(ty, value, span)
         });
+        let count = self.declare_slot("<contenteq.count>", IrType::Int(IntWidth::U64), span);
+        self.emit_effect(InstKind::Store(count, lengths[0]), span);
         self.require_same(comparison, lengths[0], lengths[1], span);
+        count
     }
 
     fn collection_length(&mut self, ty: IrType, value: Operand, span: Span) -> Operand {
@@ -134,11 +138,16 @@ impl FunctionLowering<'_> {
         self.emit(kind, IrType::Int(IntWidth::U64), span)
     }
 
-    /// Runs `body` for every position of the sequence held in `slot`.
+    /// Runs `body` for the positions below `count`. A comparison may run user
+    /// code (`_equals`), so every turn, and the end of the loop, first
+    /// requires both operands to still have their starting size: operands
+    /// that change size while they are compared are different.
     fn each_index(
         &mut self,
+        comparison: &Comparison,
         ty: IrType,
-        slot: SlotId,
+        operands: [SlotId; 2],
+        count: SlotId,
         span: Span,
         mut body: impl FnMut(&mut Self, SlotId),
     ) {
@@ -152,9 +161,14 @@ impl FunctionLowering<'_> {
         self.terminate(Terminator::Jump(header));
 
         self.current = header;
-        let sequence = self.emit(InstKind::Load(slot), ty, span);
-        let length = self.collection_length(ty, sequence, span);
+        for slot in operands {
+            let operand = self.emit(InstKind::Load(slot), ty, span);
+            let length = self.collection_length(ty, operand, span);
+            let expected = self.emit(InstKind::Load(count), u64_ty, span);
+            self.require_same(comparison, length, expected, span);
+        }
         let position = self.emit(InstKind::Load(index), u64_ty, span);
+        let length = self.emit(InstKind::Load(count), u64_ty, span);
         let more = self.emit(
             InstKind::Binary {
                 op: BinaryOp::Lt,
@@ -210,8 +224,8 @@ impl FunctionLowering<'_> {
         span: Span,
     ) {
         let element = self.array_list_element_type(ty);
-        self.require_same_length(comparison, ty, left, right, span);
-        self.each_index(ty, left, span, |this, index| {
+        let count = self.require_same_length(comparison, ty, left, right, span);
+        self.each_index(comparison, ty, [left, right], count, span, |this, index| {
             let a = this.element_at(ty, element, left, index, span);
             let b = this.element_at(ty, element, right, index, span);
             let same = this.lower_tuple_field_equality(element, a, b, span);
@@ -230,7 +244,7 @@ impl FunctionLowering<'_> {
         right: SlotId,
         span: Span,
     ) {
-        self.require_same_length(comparison, ty, left, right, span);
+        let count = self.require_same_length(comparison, ty, left, right, span);
         let keys_ty = IrType::Array(self.array_id_for(key));
         let source = self.emit(InstKind::Load(left), ty, span);
         let keys = if value.is_some() {
@@ -240,21 +254,24 @@ impl FunctionLowering<'_> {
         };
         let keys = self.emit(keys, keys_ty, span);
         let keys = self.spill(keys, keys_ty, span);
-        self.each_index(keys_ty, keys, span, |this, index| {
-            let found = this.element_at(keys_ty, key, keys, index, span);
-            let other = this.emit(InstKind::Load(right), ty, span);
-            let contains = match value {
-                Some(_) => InstKind::MapContainsKey {
-                    receiver: other,
-                    key: found,
-                },
-                None => InstKind::SetContains {
-                    receiver: other,
-                    value: found,
-                },
-            };
-            let contains = this.emit(contains, IrType::Boolean, span);
-            this.require_equal(comparison, contains);
+        self.each_index(comparison, ty, [left, right], count, span, |this, index| {
+            // An earlier comparison may have removed the key from either side.
+            for slot in [left, right] {
+                let found = this.element_at(keys_ty, key, keys, index, span);
+                let receiver = this.emit(InstKind::Load(slot), ty, span);
+                let contains = match value {
+                    Some(_) => InstKind::MapContainsKey {
+                        receiver,
+                        key: found,
+                    },
+                    None => InstKind::SetContains {
+                        receiver,
+                        value: found,
+                    },
+                };
+                let contains = this.emit(contains, IrType::Boolean, span);
+                this.require_equal(comparison, contains);
+            }
             let Some(value) = value else { return };
             let values = [left, right].map(|slot| {
                 let found = this.element_at(keys_ty, key, keys, index, span);

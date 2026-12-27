@@ -260,5 +260,17 @@ Executable evidence: [native/interpreter collection parity](../../../crates/zirk
 `==` and `!=` compare what two collections hold: arrays, lists, deques, queues
 and stacks element by element in order, sets by membership, maps by key and
 value, and ranges by start, end, step and inclusivity. Both sides have the same
-type, and the elements need equality: a class element declares `_equals`. A
-priority queue is not comparable.
+type, and the elements need equality: a class element declares
+`_equals(other: C): Boolean` (inside a tuple, a class without it compares by
+identity). A priority queue is not comparable. If `_equals` changes the size of
+either operand while they are being compared, they are different.
+
+## Read-only views
+
+`list.view(start, end)` and `array.view(start, end)` read the positions from
+`start` up to `end` in place, and `windows_view(size)` yields one such view per
+window. A view offers `length`, `is_empty`, `get(index)`, `to_list()` and
+`iterator()`, so it can be passed as an `Iterable<T>`. It has no member that
+writes. `length` is fixed when the view is created. Reading a view after the
+list it reads was added to or removed from raises `ViewInvalidatedError`;
+replacing an element does not.

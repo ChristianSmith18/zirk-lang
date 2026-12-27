@@ -12800,3 +12800,50 @@ fn collections_without_element_equality_cannot_be_compared() {
         );
     }
 }
+
+#[test]
+fn collections_views_cannot_be_mutated() {
+    for body in ["view.add(2);", "view.set(0, 2);", "view[0] = 2;"] {
+        let diagnostics = rejected(&format!(
+            "import {{ List }} from std.collections; fn main(): Void {{ mut list: List<Int32> = [1]; mut view = list.view(0, 1); {body} }}"
+        ));
+        assert!(diagnostics.contains("E04"), "{body}: {diagnostics}");
+    }
+}
+
+#[test]
+fn equality_needs_an_equals_method_of_the_right_shape() {
+    for method in [
+        "_equals(): Boolean { return true; }",
+        "_equals(a: Odd, b: Odd): Boolean { return true; }",
+        "_equals(other: String): Boolean { return true; }",
+        "_equals(other: Odd): Int32 { return 1; }",
+    ] {
+        for (declaration, left) in [
+            ("inmut a: Odd = Odd();", "a"),
+            ("inmut a: Tuple<Odd, Int32> = (Odd(), 1);", "a"),
+            ("inmut a: List<Odd> = [Odd()];", "a"),
+            ("mut a: Map<Int32, Odd> = Map((1, Odd()));", "a"),
+            ("inmut a: List<Tuple<Odd, Int32>> = [(Odd(), 1)];", "a"),
+        ] {
+            let diagnostics = rejected(&format!(
+                "import {{ List, Map }} from std.collections; class Odd {{ {method} }} fn main(): Void {{ {declaration} inmut same: Boolean = {left} == {left}; }}"
+            ));
+            assert!(
+                diagnostics.contains(codes::TYPE_MISMATCH.as_str())
+                    && diagnostics.contains("_equals"),
+                "{method} {declaration}: {diagnostics}"
+            );
+        }
+    }
+}
+
+#[test]
+fn contains_needs_an_equals_method_of_the_right_shape() {
+    for search in ["list.contains(Odd())", "list.iterator().contains(Odd())"] {
+        let diagnostics = rejected(&format!(
+            "import {{ List }} from std.collections; class Odd {{ _equals(): Boolean {{ return true; }} }} fn main(): Void {{ mut list: List<Odd> = [Odd()]; inmut found: Boolean = {search}; }}"
+        ));
+        assert!(diagnostics.contains("_equals"), "{search}: {diagnostics}");
+    }
+}

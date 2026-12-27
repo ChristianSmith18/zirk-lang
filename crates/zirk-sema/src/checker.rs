@@ -2069,6 +2069,8 @@ pub struct NativeExceptions {
     pub empty_collection_error: u32,
     /// A collection changed structurally while an iterator was active.
     pub iterator_invalidated: u32,
+    /// `ViewInvalidatedError`: the source of a read-only view changed shape.
+    pub view_invalidated: u32,
     /// `EmptyIterationError`: `reduce` over an empty iterator.
     pub empty_iteration: u32,
     /// `UnequalLengthError`: `zip_exact` over sources of different length.
@@ -4888,6 +4890,7 @@ impl<'a> Checker<'a> {
                     native.allocation_error,
                     native.empty_collection_error,
                     native.iterator_invalidated,
+                    native.view_invalidated,
                     native.empty_iteration,
                     native.unequal_length,
                     native.invalid_date,
@@ -8394,6 +8397,7 @@ impl<'a> Checker<'a> {
             register_native_failure(&mut self.classes, "EmptyCollectionError");
         let iterator_invalidated =
             register_native_failure(&mut self.classes, "IteratorInvalidatedError");
+        let view_invalidated = register_native_failure(&mut self.classes, "ViewInvalidatedError");
         let empty_iteration = register_native_failure(&mut self.classes, "EmptyIterationError");
         let unequal_length = register_native_failure(&mut self.classes, "UnequalLengthError");
         // `date-and-time-types`: the validation errors the `Date`/`Time`
@@ -8496,6 +8500,7 @@ impl<'a> Checker<'a> {
             allocation_error,
             empty_collection_error,
             iterator_invalidated,
+            view_invalidated,
             empty_iteration,
             unequal_length,
             invalid_date,
@@ -20682,7 +20687,7 @@ impl<'a> Checker<'a> {
     /// This mirrors the equality operations that lowering can execute without
     /// falling back to object identity: primitive values, payload-free enums,
     /// tuples of supported values, and classes with `_equals`.
-    fn project_global_equality_supported(&self, ty: Type) -> bool {
+    fn project_global_equality_supported(&mut self, ty: Type) -> bool {
         if ty.nullable {
             return false;
         }
@@ -20713,21 +20718,16 @@ impl<'a> Checker<'a> {
                             .all(|variant| variant.associated.is_empty())
                     })
             }
-            Base::Class(id) => self.classes[id as usize].method("_equals").is_some(),
-            Base::Instance(id) => self
-                .generic_instances
+            Base::Class(_) | Base::Instance(_) => self.equals_accepts(ty, ty),
+            Base::Tuple(id) => self
+                .tuple_types
                 .get(id as usize)
-                .is_some_and(|instance| {
-                    self.classes[instance.class as usize]
-                        .method("_equals")
-                        .is_some()
+                .map(|tuple| tuple.elements.clone())
+                .is_some_and(|elements| {
+                    elements
+                        .into_iter()
+                        .all(|element| self.project_global_equality_supported(element))
                 }),
-            Base::Tuple(id) => self.tuple_types.get(id as usize).is_some_and(|tuple| {
-                tuple
-                    .elements
-                    .iter()
-                    .all(|element| self.project_global_equality_supported(*element))
-            }),
             _ => false,
         }
     }
@@ -24270,8 +24270,10 @@ impl<'a> Checker<'a> {
                     }
                     self.reject_nullable_comparison(left, right, expr);
                     self.reject_closure_comparison(left, right, expr);
-                    self.reject_unstructured_comparison(left, expr);
-                    self.reject_incomparable_contents(left, expr);
+                    if !self.reject_mismatched_equals(left, right, expr) {
+                        self.reject_unstructured_comparison(left, expr);
+                        self.reject_incomparable_contents(left, expr);
+                    }
                 }
                 Type::BOOLEAN
             }
@@ -24489,6 +24491,116 @@ impl<'a> Checker<'a> {
         );
     }
 
+    /// Whether `receiver` declares an `_equals` that `==` can call with an
+    /// `argument`: one parameter taking it, and a `Boolean` result.
+    fn equals_accepts(&mut self, receiver: Type, argument: Type) -> bool {
+        let (class, args) = match receiver.base {
+            Base::Class(id) => (id, Vec::new()),
+            Base::Instance(id) => {
+                let instance = &self.generic_instances[id as usize];
+                (instance.class, instance.args.clone())
+            }
+            _ => return false,
+        };
+        let class = &self.classes[class as usize];
+        let substitutions: Vec<(u32, Type)> = class.type_params.iter().copied().zip(args).collect();
+        let Some(method) = class.method("_equals") else {
+            return false;
+        };
+        let [parameter] = method.params.as_slice() else {
+            return false;
+        };
+        if method.returns != Type::BOOLEAN {
+            return false;
+        }
+        let parameter = parameter.ty;
+        let expected = Type::of(self.substitute_type(parameter, &substitutions).base);
+        let argument = Type::of(argument.base);
+        expected.accepts(argument) || self.is_subclass_of(argument, expected)
+    }
+
+    /// The first class reachable through `ty`'s structural equality whose
+    /// `_equals` does not have the shape `==` calls.
+    fn mismatched_equals(&mut self, ty: Type, seen: &mut Vec<u32>) -> Option<Type> {
+        let ty = Type::of(ty.base);
+        let parts: Vec<Type> = match ty.base {
+            Base::Class(id) => {
+                let class = &self.classes[id as usize];
+                if class.kind == ClassKind::Class {
+                    let declares = class.method("_equals").is_some();
+                    let mismatched = declares && !self.equals_accepts(ty, ty);
+                    return mismatched.then_some(ty);
+                }
+                if seen.contains(&id) {
+                    return None;
+                }
+                seen.push(id);
+                self.classes[id as usize]
+                    .fields
+                    .iter()
+                    .map(|field| field.ty)
+                    .collect()
+            }
+            Base::Instance(id) => {
+                let class = self.generic_instances[id as usize].class;
+                let declares = self.classes[class as usize].method("_equals").is_some();
+                return (declares && !self.equals_accepts(ty, ty)).then_some(ty);
+            }
+            Base::Tuple(id) => self.tuple_types[id as usize].elements.clone(),
+            Base::Array(id) => vec![self.array_types[id as usize]],
+            Base::List(id) | Base::Deque(id) | Base::Queue(id) | Base::Stack(id) => {
+                vec![self.list_types[id as usize]]
+            }
+            Base::Set(id) => vec![self.set_types[id as usize]],
+            Base::Map(id) => vec![self.map_types[id as usize].value],
+            _ => return None,
+        };
+        parts
+            .into_iter()
+            .find_map(|part| self.mismatched_equals(part, seen))
+    }
+
+    /// The same rule for the members that look for an element with `==`.
+    pub(super) fn reject_element_equals(&mut self, element: Type, span: Span) -> bool {
+        let Some(found) = self.mismatched_equals(element, &mut Vec::new()) else {
+            return false;
+        };
+        let name = self.name(Type::of(found.base));
+        self.error(
+            codes::TYPE_MISMATCH,
+            span,
+            format!("`==` cannot call `_equals` on `{name}`"),
+            "`==` passes one value of the compared type and reads a `Boolean`",
+            Some(format!("declare `_equals(other: {name}): Boolean`")),
+        );
+        true
+    }
+
+    fn reject_mismatched_equals(&mut self, left: Type, right: Type, expr: &BinaryExpr) -> bool {
+        let found = match left.base {
+            // Written directly, `_equals` also has to take the right operand.
+            Base::Class(id)
+                if self.classes[id as usize].kind == ClassKind::Class
+                    && self.classes[id as usize].method("_equals").is_some() =>
+            {
+                (!self.equals_accepts(left, right)).then_some(left)
+            }
+            _ => self.mismatched_equals(left, &mut Vec::new()),
+        };
+        let Some(found) = found else {
+            return false;
+        };
+        let name = self.name(Type::of(found.base));
+        self.error(
+            codes::TYPE_MISMATCH,
+            expr.op_span,
+            format!("`==` cannot call `_equals` on `{name}`"),
+            "`==` passes one value of the compared type and reads a `Boolean`",
+            Some(format!("declare `_equals(other: {name}): Boolean`")),
+        );
+        true
+    }
+
     /// `==` on a collection compares what it holds, so that needs equality
     /// too. A priority queue has no ordered content to compare.
     fn reject_incomparable_contents(&mut self, left: Type, expr: &BinaryExpr) {
@@ -24552,7 +24664,8 @@ impl<'a> Checker<'a> {
             }
             Base::Class(id) => {
                 let class = &self.classes[id as usize];
-                class.kind != ClassKind::Class || class.method("_equals").is_some()
+                class.kind != ClassKind::Class
+                    || (class.method("_equals").is_some() && self.equals_accepts(ty, ty))
             }
             Base::Enum(id) => self.enums[id as usize]
                 .variants
@@ -33564,6 +33677,7 @@ impl<'a> Checker<'a> {
                 if !value.is_unknown() && !element.accepts(value) {
                     self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
                 }
+                self.reject_element_equals(element, expr.span);
                 Some(Type::BOOLEAN)
             }
             "reverse" => {

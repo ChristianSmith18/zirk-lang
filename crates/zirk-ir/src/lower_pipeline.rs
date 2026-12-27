@@ -53,6 +53,7 @@ impl FunctionLowering<'_> {
             name,
             "__zirk_version"
                 | "__zirk_fail_invalidated"
+                | "__zirk_fail_view"
                 | "__zirk_fail_argument"
                 | "__zirk_remove_index"
                 | "__zirk_list_length"
@@ -75,6 +76,18 @@ impl FunctionLowering<'_> {
                 self.throw_native_failure(
                     native.iterator_invalidated,
                     "collection changed during iteration",
+                    span,
+                );
+                self.emit(InstKind::Undefined, IrType::Void, span)
+            }
+            "__zirk_fail_view" => {
+                let native = self
+                    .checked
+                    .native_exceptions
+                    .expect("views register their native error");
+                self.throw_native_failure(
+                    native.view_invalidated,
+                    "collection changed under a view",
                     span,
                 );
                 self.emit(InstKind::Undefined, IrType::Void, span)
@@ -183,13 +196,11 @@ impl FunctionLowering<'_> {
                     "__zirk_add" => {
                         self.pipeline_binary(BinaryOp::Add, left_slot, right_slot, element_ty, span)
                     }
-                    "__zirk_equals" => self.pipeline_binary(
-                        BinaryOp::Eq,
-                        left_slot,
-                        right_slot,
-                        IrType::Boolean,
-                        span,
-                    ),
+                    "__zirk_equals" => {
+                        let left = self.emit(InstKind::Load(left_slot), element_ty, span);
+                        let right = self.emit(InstKind::Load(right_slot), element_ty, span);
+                        self.lower_tuple_field_equality(element_ty, left, right, span)
+                    }
                     _ => self.pipeline_compare(left_slot, right_slot, span),
                 }
             }

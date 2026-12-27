@@ -218,6 +218,8 @@ impl Checker<'_> {
                     || (sequence && EAGER_METHODS.contains(&name))
                     || (matches!(family, "array" | "list") && matches!(name, "sort_with" | "fill"))
                     || (family == "list" && matches!(name, "remove_at" | "splice" | "clear"))
+                    || (matches!(family, "array" | "list")
+                        && matches!(name, "view" | "windows_view"))
             }
             (None, None) => false,
         };
@@ -412,6 +414,9 @@ impl Checker<'_> {
     ) -> bool {
         if element.is_unknown() || matches!(element.base, Base::Param(_)) {
             return true;
+        }
+        if name == "contains" && self.reject_element_equals(element, span) {
+            return false;
         }
         let (holds, needs) = match name {
             "sum" => (
