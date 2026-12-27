@@ -26,7 +26,6 @@ const DEFAULT_HTTP3_STREAMS_PER_CONNECTION: usize = 16;
 const MAX_HTTP3_SERVER_CONNECTIONS: usize = 256;
 // Keep slow QUIC handshakes from serializing admission for valid peers.
 const MAX_HTTP3_SERVER_HANDSHAKES: usize = 16;
-const MAX_HTTP3_SERVER_REQUESTS: usize = 65_536;
 // Four in-flight requests can each hold a 16 MiB request and response body.
 // Application body vectors are therefore capped at 128 MiB across this server,
 // alongside Quinn's separately bounded transport windows.
@@ -482,6 +481,7 @@ pub(crate) fn serve_endpoint(
 /// Serves HTTP/3 until the finite admission limit or an external shutdown
 /// signal. Shutdown stops new handshakes and streams immediately, then gives
 /// admitted Zirk handlers the configured cooperative drain interval.
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn serve_endpoint_with_shutdown(
     endpoint: Endpoint,
     max_requests: usize,
@@ -495,7 +495,6 @@ pub(crate) fn serve_endpoint_with_shutdown(
     handler: impl Fn(Request<Vec<u8>>) -> Http3ServerResponse + Clone + Send + 'static,
 ) -> Result<usize, super::http_runtime::HttpRuntimeError> {
     if max_requests == 0
-        || max_requests > MAX_HTTP3_SERVER_REQUESTS
         || max_connections == 0
         || max_connections > MAX_HTTP3_SERVER_CONNECTIONS
         || max_handshakes == 0
@@ -504,8 +503,8 @@ pub(crate) fn serve_endpoint_with_shutdown(
         || max_handler_tasks > 64
         || max_streams_per_connection == 0
         || max_streams_per_connection > MAX_HTTP3_REQUESTS_PER_CONNECTION
-        || max_queued_response_bytes < crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES
-        || max_queued_response_bytes > 128 * 1024 * 1024
+        || !(crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES..=128 * 1024 * 1024)
+            .contains(&max_queued_response_bytes)
         || drain_timeout > Duration::from_secs(3_600)
     {
         endpoint.close(VarInt::from_u32(0), HTTP3_CLOSE_REASON);
@@ -516,12 +515,27 @@ pub(crate) fn serve_endpoint_with_shutdown(
     let _handler_cancellation = ServerHandlerCancellation(Arc::clone(&admission));
     let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handshake_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_handshakes));
-    let mut accepted = 0;
     let mut connection_tasks = std::collections::VecDeque::new();
-    while accepted < max_connections && !admission.is_exhausted() {
+    while !admission.is_exhausted() {
         if *shutdown.borrow() {
             admission.request_shutdown();
             break;
+        }
+        // `max_connections` bounds the connections open at once; the request
+        // limit bounds the whole call.
+        connection_tasks.retain(|&task| {
+            let live = !crate::executor::task_is_terminal(task);
+            if !live {
+                crate::http_runtime::await_server_handler_task(task);
+            }
+            live
+        });
+        if connection_tasks.len() >= max_connections {
+            crate::network_future::block_on_current(async {
+                tokio::time::sleep(Duration::from_millis(2)).await
+            })
+            .map_err(map_network_future_error)?;
+            continue;
         }
         let accept_endpoint = endpoint.clone();
         let request_limit = admission.subscribe_to_limit();
@@ -540,7 +554,6 @@ pub(crate) fn serve_endpoint_with_shutdown(
         .map_err(map_network_future_error)?
         .map_err(|_| super::http_runtime::HttpRuntimeError::Transport)??;
         let Some(incoming) = incoming else { break };
-        accepted += 1;
         let handler = handler.clone();
         let connection_admission = std::sync::Arc::clone(&admission);
         let connection_served = std::sync::Arc::clone(&served);
@@ -672,10 +685,9 @@ async fn accept_http3_connection(
     if *request_limit.borrow() {
         return Ok(None);
     }
+    // Like a TCP listener, an idle endpoint waits for its next peer.
     tokio::select! {
-        accepted = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, endpoint.accept()) => {
-            accepted.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)
-        }
+        accepted = endpoint.accept() => Ok(accepted),
         _ = request_limit.changed() => Ok(None),
     }
 }

@@ -8949,7 +8949,7 @@ fn respond(_request: HTTPRequest): HTTPResponse {{
     return HTTPResponse.from_text(200, "ok");
 }}
 fn main(): Void {{
-    match HTTPServerOptions.create(max_connections: 3, max_handler_tasks: 1, header_timeout_ms: 1500) {{
+    match HTTPServerOptions.create(max_requests: 3, max_handler_tasks: 1, header_timeout_ms: 1500) {{
         Error(_) => stdout.println("options failed");
         Ok(options) => {{
             match HTTPServerControl.create() {{
@@ -8992,6 +8992,59 @@ fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
     );
 
     assert_eq!(fixture_stdout(child), "start\nend\nstart\nend\nserved 3\n");
+}
+
+#[test]
+fn bundled_http_server_connection_limit_of_one_serves_peers_one_at_a_time() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer, HTTPServerControl, HTTPServerOptions }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    match HTTPServerOptions.create(max_connections: 1, max_requests: 3, header_timeout_ms: 1500) {{
+        Error(_) => stdout.println("options failed");
+        Ok(options) => {{
+            match HTTPServerControl.create() {{
+                Error(_) => stdout.println("control failed");
+                Ok(control) => serve(control, options);
+            }}
+        }}
+    }}
+}}
+fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_until_shutdown(listener, control, options, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_one_connection", port, &source);
+
+    // The idle peer holds the only slot until its header deadline.
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut clients = [connect_to_fixture(port), connect_to_fixture(port)];
+    clients.iter_mut().for_each(send_get);
+    for client in &mut clients {
+        let response = read_until_closed(client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    assert!(
+        opened.elapsed() >= std::time::Duration::from_millis(1400),
+        "a second connection was open beside the first: {:?}",
+        opened.elapsed()
+    );
+    read_until_closed(&mut idle);
+
+    assert_eq!(fixture_stdout(child), "served 3\n");
 }
 
 #[test]

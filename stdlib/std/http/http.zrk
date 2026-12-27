@@ -2315,7 +2315,7 @@ share class HTTPServerOptions {
     ): Result<HTTPServerOptions, HTTPError> {
         if max_connections < 1 || max_connections > 256 ||
         max_handshakes < 1 || max_handshakes > 256 ||
-        max_requests < 1 || max_requests > 65536 ||
+        max_requests < 1 ||
         max_handler_tasks < 1 || max_handler_tasks > 64 ||
         max_streams_per_connection < 1 || max_streams_per_connection > 1024 ||
         max_queued_response_bytes < 65536 || max_queued_response_bytes > 134217728 ||
@@ -2479,21 +2479,19 @@ share class HTTPServer {
     }
 
     // Serves TCP connections concurrently until the shared control requests
-    // shutdown or the accepted-connection or request bound is reached, drains
-    // the admitted ones and closes the listener. At most max_connections are
-    // open and max_handler_tasks handlers run at once.
+    // shutdown or max_requests connections (one request each) have been
+    // admitted, drains them and closes the listener. At most max_connections
+    // are open and max_handler_tasks handlers run at once.
     static serve_until_shutdown(
         listener: TCPListener,
         control: HTTPServerControl,
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): Result<UInt64, HTTPError> {
-        mut accepted: UInt64 = options.max_connections();
-        if options.max_requests() < accepted { accepted = options.max_requests(); }
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_listener_native(
             listener,
             control.listener_shutdown_handle(),
-            accepted,
+            options.max_requests(),
             options.max_connections(),
             options.max_handler_tasks(),
             options.header_timeout_ms(),
@@ -2518,12 +2516,10 @@ share class HTTPServer {
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
     ): Result<UInt64, HTTPError> {
-        mut accepted: UInt64 = options.max_connections();
-        if options.max_requests() < accepted { accepted = options.max_requests(); }
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_tls_listener_native(
             listener,
             control.listener_shutdown_handle(),
-            accepted,
+            options.max_requests(),
             options.max_connections(),
             options.max_handler_tasks(),
             options.header_timeout_ms(),
