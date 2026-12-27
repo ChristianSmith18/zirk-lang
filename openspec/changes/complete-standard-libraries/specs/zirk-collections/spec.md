@@ -59,3 +59,55 @@ Every value that implements `Iterator<T>` SHALL provide the lazy adapters `map`,
 #### Scenario: Declared method wins
 - **WHEN** a class that implements `Iterator<T>` declares its own `count()`
 - **THEN** a call to `count()` runs the declared method
+
+### Requirement: Arrays and lists provide the remaining structural operations
+
+`Array` and `List` SHALL provide `fill`, `copy_from`, equal-length slice replacement, and `sort_unstable`. `List` SHALL provide `remove_at`, `splice`, and `clear`. `copy_from` and slice replacement SHALL raise a catchable error for unequal lengths and SHALL behave as if the source were copied first. An operation that fails its checks SHALL leave the receiver unchanged. `remove_at`, `splice`, and `clear` SHALL invalidate live iterators when they change the structure.
+
+#### Scenario: Splice changes the length
+- **WHEN** `splice(1, 2, [9])` is called on the list `1, 2, 3, 4`
+- **THEN** the list holds `1, 9, 4`
+
+#### Scenario: Unequal copy
+- **WHEN** `copy_from` receives a source of another length
+- **THEN** it raises an error and the receiver is unchanged
+
+#### Scenario: Overlapping slices
+- **WHEN** a slice of a list replaces an overlapping slice of the same list
+- **THEN** the written values are those held before the operation
+
+### Requirement: Ranges expose their definition
+
+`Range<T>` SHALL provide `start`, `end`, `is_inclusive`, `is_empty`, `contains`, and `to_string`. `contains` SHALL be true exactly for values the range yields, SHALL take constant time, and SHALL be correct at the limits of `T`.
+
+#### Scenario: Stepped range
+- **WHEN** `0..10:3` tests `6` and `7`
+- **THEN** the results are true and false
+
+### Requirement: Collections compare by content
+
+`==` SHALL compare arrays, lists, deques, queues, and stacks by ordered elements, maps by mappings, sets by membership, and ranges by definition, when the element types have equality. Comparing elements without equality SHALL be a compile-time error. Comparison SHALL NOT mutate either operand.
+
+#### Scenario: Sets in another order
+- **WHEN** two sets hold the same values inserted in different order
+- **THEN** they are equal
+
+### Requirement: Read-only views share storage safely
+
+`Array` and `List` SHALL provide a read-only view of a range, and sequences SHALL provide `windows_view`. A view SHALL read the source's current elements without copying the sequence, SHALL offer no mutation, SHALL keep its source alive, and SHALL raise `ViewInvalidatedError` when used after a structural change of the source.
+
+#### Scenario: Element replaced
+- **WHEN** an element inside a view is replaced through the source
+- **THEN** the view reads the new value
+
+#### Scenario: Source grows
+- **WHEN** the source list grows and the view is read
+- **THEN** it raises `ViewInvalidatedError`
+
+### Requirement: Iteration contracts are covariant
+
+`Iterable<out T>` and `Iterator<out T>` SHALL accept an implementation for a subtype of `T` and SHALL reject the opposite direction at compile time.
+
+#### Scenario: Subtype elements
+- **WHEN** an `Iterable<Dog>` is passed where `Iterable<Animal>` is expected
+- **THEN** the program compiles, and the reverse is rejected

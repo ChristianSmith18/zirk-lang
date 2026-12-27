@@ -15,3 +15,15 @@
 #### Scenario: Component without equality
 - **WHEN** a composition contains a callable
 - **THEN** the program is rejected with a diagnostic that names the callable component
+
+### Requirement: Sets provide the remaining documented members
+
+`Set` SHALL provide construction from values, `filter`, `map`, `to_list`, `to_array`, `clone`, and equality by membership. `filter` SHALL return a `Set`, and `map` SHALL return a `List` because its result may not be hashable. Results SHALL keep insertion order and be independent of the source.
+
+#### Scenario: Construction with duplicates
+- **WHEN** `Set(3, 1, 3)` is created
+- **THEN** it iterates `3, 1`
+
+#### Scenario: Mapping
+- **WHEN** a set of two values is mapped to one equal result
+- **THEN** the returned list holds that result twice
