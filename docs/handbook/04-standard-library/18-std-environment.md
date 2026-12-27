@@ -23,7 +23,7 @@ secret values remain redacted.
 > remain available as explicit convenience methods. The implemented
 > environment subset passes full-workspace native CI on macOS ARM64, Linux
 > x86_64, Linux ARM64, and Windows x86_64 (run 39359107965, compiler revision
-> b28daa7); additional reveal sinks remain staged.
+> b28daa7).
 
 ## Import and basic access
 

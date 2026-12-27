@@ -4,27 +4,11 @@
 periods and clock sources. Every value is immutable; transformations return new
 values. The detailed arithmetic contract belongs to the temporal-type chapters.
 
-> **Implementation status:** `Duration` literals, arithmetic, comparison,
-> `Timer`, `Timer.sleep`, `Timer.after`, `Timer.every`, and the civil `Date`,
-> `Time`, and `DateTime` types are delivered. `Instant` is partially delivered:
-> RFC 3339 parsing, Unix seconds/milliseconds/nanoseconds factories, UTC
-> rendering, exact Unix-unit properties, ordering, exact `Duration` arithmetic,
-> and native `Instant.now()`
-> work in native execution. The browser interpreter denies ambient clock
-> access. `TimeZone` parsing, canonical identifiers, database version, local
-> projection, and instant-specific offset/DST/abbreviation queries are available
-> for pinned IANA names and fixed offsets. `ZonedDateTime` supports checked zoned
-> parsing, conversion from `Instant`, instant-preserving zone changes, local
-> projection, and instant comparison. `Date`, `Time`, and `DateTime` expose
-> explicit-locale formatting with bundled ICU4X 2.4.0 / CLDR 49 data; `DateTime`
-> can resolve local time into a zone with explicit overlap/gap policies and
-> format that local time. Both local-time APIs return `LocaleError` for invalid
-> policies, ambiguous times, or nonexistent times. `Period` exposes constructors,
-> component access, ISO parsing, and formatting. `TimeShift` exposes clock and
-> calendar forms, nullable form-specific fields, and ordered application to a
-> `ZonedDateTime`; native/interpreter behavior has local parity evidence. The
-> supported-host temporal matrix is still open. The examples below describe the
-> target contract wherever the listed API is not marked as delivered.
+> **Implementation status:** the temporal types, clocks, `Duration` construction,
+> parsing and localization, pattern and locale parsing of civil values, `Period`
+> arithmetic, zones, and timer resources are delivered. The browser interpreter
+> denies ambient clocks and does not run timers; a `ManualClock` works there.
+> Zone rules and locale data are pinned (IANA 2025b, ICU4X 2.4.0 / CLDR 49).
 
 ## Getting the current time
 

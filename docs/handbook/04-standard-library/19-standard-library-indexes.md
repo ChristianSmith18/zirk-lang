@@ -24,14 +24,13 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 > emulated runs are not native execution evidence. HTTP
 > supports bounded requests and response streaming, pooling, cookies, proxies,
 > retries, caching, multipart resources, middleware cancellation, and SSE.
-> Remaining gaps include externally triggered long-lived server shutdown and
-> debugger/test/structured-output secret redaction. Generic response-producer
+> Secret values render as `<redacted>` in output, serialization, errors,
+> diagnostics, and debugger views. Generic response-producer
 > backpressure is covered by HTTP/1.1 and HTTP/2 Unix fixtures and HTTP/2 on
 > Windows; the Windows HTTP/1.1 slow-consumer fixture remains Unix-gated. TLS verification is
 > intentionally tied to the URL host; custom verifiers and hostname overrides
-> are not exposed, and public client-certificate authentication remains
-> unavailable. Consult each module
-> chapter before relying on a preview API. Managed multipart uploads have
+> are not exposed. A client can present a TLS identity to listed origins.
+> Consult each module chapter before relying on a preview API. Managed multipart uploads have
 > bounded reads and task-exit cleanup. Server response streaming is available
 > through `HTTPResponse.from_stream`. Native runtime tests cover SSE
 > slow-consumer backpressure under identity/gzip over HTTP/1.1 and TLS/HTTP/2,
@@ -43,8 +42,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 > platform trust roots or caller-supplied DER roots, and opt-in bounded retries
 > for safe methods on transport/timeout failures. TLS identity is always checked
 > against the URL host using platform roots or explicitly supplied DER roots;
-> custom verifiers and hostname overrides are not exposed, and public
-> client-certificate authentication remains unavailable.
+> custom verifiers and hostname overrides are not exposed.
 > The cache remains an explicit module-level API by design. Configurable connect, response-header,
 > and response-idle timeouts compose with direct, proxy, and custom-root
 > clients; compiled-Zirk HTTP tests cover the combinations on macOS and Linux
@@ -52,8 +50,8 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 > The client advertises and incrementally decodes `br`, `gzip`, and `deflate`
 > responses with 16 MiB compressed/expanded bounds, a 1000:1 expansion ceiling,
 > and a cumulative two-second codec CPU budget. Buffered and streaming server
-> responses also negotiate compression; incoming requests decode one supported
-> coding under the same bounds. HTTP/2 reactor response decoding is covered by
+> responses also negotiate compression; incoming requests decode supported
+> codings, stacked ones included, under the same bounds. HTTP/2 reactor response decoding is covered by
 > a compressed loopback response test.
 
 ## Find an API by task
@@ -84,22 +82,22 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 
 | Module or family | Primary public surface | External effect |
 | --- | --- | --- |
-| `std.io` | `stdin`, `stdout`, `stderr`, `ReadResult<T>` | terminal/stream I/O |
+| `std.io` | `stdin`, `stdout`, `stderr`, `ReadResult<T>`, synchronous and `_async` operations | terminal/stream I/O |
 | [`std.terminal`](02a-std-terminal.md) | `Terminal`, `Style`, `Cursor`, `Screen`, `RawMode`, `Progress` | terminal control |
 | `std.encoding` | **Specified, not implemented:** encoding enum and strict/lossy codecs | none by itself |
 | `std.fs` | Delivered core and advanced APIs: `File`, `Directory`, link and temporary resources, locks, watchers, bounded reads/traversal, progressive and async operations, metadata, atomic replacement | `filesystem.read`, `filesystem.write`, `filesystem.metadata`; watch and lock use operation-specific scopes |
-| `std.path` | Partial delivery: immutable `Path`, lexical operations, absolute and canonical queries | `filesystem.read` for absolute paths; `filesystem.metadata` for canonicalization |
+| `std.path` | Immutable `Path`, lexical operations, `PathStyle`, absolute, canonical and `same_file` queries, and file names that are not Unicode | `filesystem.read` for absolute paths; `filesystem.metadata` for canonicalization and identity |
 | `std.process` | **Specified, not implemented:** `Process`, `ChildProcess`, `ProcessResult`, pipelines | process; shell separately |
 | `std.text` | **Partial language surface; no importable package:** regex and selected `String`/`Char` operations are delivered; builder, formatting, and Unicode helpers remain specified | none |
-| `std.collections` | Importable bundled source facade for canonical built-in identities: `Array`, `List`, `Map`, `Set`, `Range`, `Deque`, `Queue`, `Stack`, and `PriorityQueue`; recursive aggregate `Hash`/`Equal` combinations and cross-target evidence remain incomplete | none |
-| `std.time` | Importable aliases for the compiler-owned `Date`, `Time`, `DateTime`, `Duration`, `Instant`, `Period`, `TimeShift`, `TimeZone`, and `ZonedDateTime` types; zone-host evidence and localized parsing remain in progress | clock/time-zone access where scoped |
+| `std.collections` | Importable bundled source facade for canonical built-in identities: `Array`, `List`, `Map`, `Set`, `Range`, `Deque`, `Queue`, `Stack`, and `PriorityQueue`; a union with a tuple, intersection, or generic-enum member does not yet compile as a key, and records are not admitted | none |
+| `std.time` | The `Date`, `Time`, `DateTime`, `Duration`, `Instant`, `Period`, `TimeShift`, `TimeZone`, and `ZonedDateTime` types, clocks, and timer resources | clock/time-zone access where scoped |
 | `std.task` | No delivered public module API; concurrent scopes, `Job<T>`, timers and channels use the current compiler/runtime surface | inherited from work |
 | `std.thread` | **Partial compiler-known surface; no importable package:** `Thread.run` is delivered; general `Thread<T>` creation, join and transfer remain specified | thread/system capability |
 | `std.sync` | **Partial compiler-known language surface; no importable package:** `Mutex<T>.with` and scalar `Atomic<T>` are delivered; read/write lock, semaphore, barrier, once, and condition variable remain specified only | shared-state coordination; see synchronization limitations |
 | CPU parallelism (language surface; no importable `std.parallel` module) | `parallel {}`, `.parallel` collection adapter, `Parallel.each` | inherited from work |
 | `std.net` | **Native preview:** addresses, DNS, TCP/UDP, local sockets, interface snapshots, and authenticated TLS streams/listeners; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
 | `std.http` | **Native preview:** bounded clients/servers, HTTP/1.1, HTTP/2 and optional HTTP/3, URLs, headers, streaming bodies, cookies, SSE, multipart, middleware, and WebSocket paths; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
-| `std.json` | **Partial package:** strict JSON and JSON5 parsing, bounded parse/stringify, manual `JSONCodec<T>`, JSON Pointer/JSONPath, pretty and canonical output, Draft 2020-12 validation, incremental text reader, and pull writer backed by bounded output streaming; generated codecs pass native/interpreter cases on all five hosts and emit for all nine target triples in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962); `std.json::stream` adds source and sink contracts with file adapters | none by itself |
+| `std.json` | Strict JSON and JSON5 parsing, bounded parse/stringify, manual `JSONCodec<T>`, JSON Pointer/JSONPath, pretty and canonical output, Draft 2020-12 validation, incremental text reader, and pull writer backed by bounded output streaming; generated codecs pass native/interpreter cases on all five hosts and emit for all nine target triples in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962); `std.json::stream` adds source and sink contracts with file adapters | none by itself |
 | `std.crypto` | **Specified, not implemented:** CSPRNG, hashes, passwords/KDF, MAC, AEAD, signatures and KEM | providers/storage/network only |
 | `std.testing` | **Implemented:** assertions, suites, hooks, fixtures, cases, snapshots and benchmarks (Unix hosts) | only effects used by test |
 | `std.reflect` | **Specified, not implemented:** safe `Type` identity and `TypeKind` | none |
@@ -118,8 +116,10 @@ This index lists prominent entry types rather than every helper or enum.
 | `Process`, `ChildProcess`, `ProcessResult` | [`std.process`](05-std-process.md) | commands and managed child lifetime |
 | `StringBuilder`, `Regex` | [`std.text`](05a-std-text.md) | efficient construction and safe matching |
 | collection families | [`std.collections`](06-std-collections.md) | owned/reference collections and iterators |
-| `Date`, `Time`, `DateTime`, `Duration` | [`std.time`](07-std-time.md) | delivered civil values and elapsed durations |
-| `Instant`, `ZonedDateTime`, `TimeZone`, `Period`, `TimeShift` | [`std.time`](07-std-time.md) | `Instant` has checked Unix timestamp factories, RFC 3339 parsing/rendering, ordering, exact `Duration` arithmetic, and native `now()`. Partial `TimeZone`/`ZonedDateTime` APIs support pinned zone parsing, offset and local-time queries, zoned parsing, instant-preserving projection, and explicit DST resolution; locale formatting uses ICU4X 2.4.0 / CLDR 49. `Period` provides component construction, ISO parsing, and formatting. `TimeShift` preserves clock day carry, applies calendar periods before exact durations under explicit DST policies, and has native/interpreter local parity. Localized parsing is delivered, and the named temporal runtime/parity cases passed on all five hosts in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). `std.time` re-exports all nine temporal types as canonical aliases. |
+| `Date`, `Time`, `DateTime`, `Duration` | [`std.time`](07-std-time.md) | civil values and elapsed durations |
+| `Clock`, `ManualClock`, `MonotonicInstant`, `Timer.once`, `Timer.ticker` | [`std.time`](07-std-time.md) | explicit time sources and timer resources |
+| `Terminal`, `Style`, `RawMode`, `Progress` | [`std.terminal`](02a-std-terminal.md) | terminal control |
+| `Instant`, `ZonedDateTime`, `TimeZone`, `Period`, `TimeShift` | [`std.time`](07-std-time.md) | `Instant` has checked Unix timestamp factories, RFC 3339 parsing/rendering, ordering, exact `Duration` arithmetic, and native `now()`. Partial `TimeZone`/`ZonedDateTime` APIs support pinned zone parsing, offset and local-time queries, zoned parsing, instant-preserving projection, and explicit DST resolution; locale formatting uses ICU4X 2.4.0 / CLDR 49. `Period` provides component construction, composition, ISO parsing, formatting, and direct `Date`/`DateTime` arithmetic. `TimeShift` preserves clock day carry, applies calendar periods before exact durations under explicit DST policies, and has native/interpreter local parity. Localized parsing is delivered, and the named temporal runtime/parity cases passed on all five hosts in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). `std.time` re-exports all nine temporal types as canonical aliases. |
 | `Channel<T>`, `concurrent`, `Job<T>`, `Timer` | structured-concurrency handbook | delivered structured concurrent work |
 | `Thread<T>` | [`std.thread`](09-std-thread.md) | **Specified, not implemented:** explicit dedicated OS thread |
 | `Mutex<T>` | [`std.sync`](10-std-sync.md) | Delivered compiler-known scoped `with` API; no importable `std.sync` package |
@@ -178,7 +178,7 @@ consent for exact runtime resources is stored separately outside the repo.
 
 | Capability | Used by | Scope notes |
 | --- | --- | --- |
-| terminal/input/output | `std.io`, terminal helpers | channel and control capabilities remain explicit |
+| terminal/input/output | `std.io`, `std.terminal` | no capability to declare; cursor, screen, and raw input need a terminal |
 | filesystem read/write/metadata | `std.fs`, `std.path` | canonical exact-resource grants; full reads include metadata; metadata-only scopes cannot read contents; browser preflight excludes filesystem effects |
 | filesystem metadata | `std.fs::Directory.watch` and metadata APIs | a watcher uses an operation-specific metadata scope for an exact directory or descendants; observation does not grant content reads or mutations; browser preflight excludes filesystem effects |
 | process | `std.process` | executable and allowed argument forms are scoped |
@@ -200,6 +200,7 @@ project-level authorization model.
 | Operation family | Scheduler behavior | Cancellation and cleanup |
 | --- | --- | --- |
 | `std.fs` methods ending in `_async` | suspends the current task and uses the shared managed-blocking pool | queued work is cancellable; running non-interruptible calls reach a safe completion point; watcher waits unregister on cancellation |
+| `std.io` `_async` operations and `std.json::stream` transfers | suspends the current task | a cancelled read takes no input; a cancelled write is still written; a cancelled transfer releases its source |
 | terminal/file/process I/O without `_async` | follows the behavior documented by that API; the general I/O reactor is not implemented | cancellation cannot preempt a blocking native call |
 | blocking operation | runs on the calling thread unless its API documents otherwise | no managed blocking pool or cancellation guarantee is available |
 | `concurrent` scope / `Job<T>` wait | **Delivered:** suspends the current branch or consumes its job result | scope joins or cancels owned branches on exit |
@@ -209,7 +210,7 @@ project-level authorization model.
 | parallel collection work | **Delivered:** managed worker pool | stops scheduling, joins started work, preserves input order where specified |
 | DNS/connect/TLS | **Delivered preview:** bounded DNS/TCP/TLS work suspends the owning task and closes task-owned resources; the 2026-10-22 evidence snapshot has focused native conformance across targets and composite full-suite results | CI evidence is composite across revisions; cancellation and transport cleanup follow `std.net` |
 | HTTP body/pool/server | **Delivered preview:** bounded HTTP/1.1 and TLS HTTP/2 requests, streamed bodies, shared clients, finite listener scopes and cancellation paths are implemented | target evidence and the Windows HTTP/3 WebSocket cleanup failure are recorded in the dated feature-status snapshot; see `std.http` for scope-specific guarantees |
-| timers/sleep | **Delivered:** cooperative timer service | cancellation removes the timer waiter |
+| timers/sleep | **Delivered:** cooperative timer service; `next()` of a timer resource suspends | cancellation removes the timer waiter; `close` ends the waits |
 | filesystem watcher | `std.fs::FileWatcher.next_async` suspends the task on supported native targets | bounded queue reports overflow; Windows lock and watcher support is type-checked but not yet run; browser preflight excludes filesystem effects |
 | test case/fixture | target runner contract | runner-scoped timeout and leak handling are not general guarantees yet |
 
