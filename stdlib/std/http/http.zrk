@@ -2125,6 +2125,17 @@ share class HTTPResponse {
         };
     }
 
+    // The instance form of `decode_json<T>(response)`, with the same steps.
+    json<T from HTTPJsonParsable<T >>(): Result<T, HTTPError> {
+        return match this.text() {
+            Error(error) => Error<T, HTTPError>(error);
+            Ok(document) => match T.parse_json(document) {
+                Ok(value) => Ok<T, HTTPError>(value);
+                Error(_) => Error<T, HTTPError>(HTTPError.InvalidJson);
+            };
+        };
+    }
+
     private static text_error(error: HTTPError): Result<String, HTTPError> {
         return Error<String, HTTPError>(error);
     }

@@ -185,9 +185,9 @@ behavior belong in packages built on this module.
 > `JsonConversionError` for cycles or values without a JSON representation.
 > The text constructor preserves the supplied bytes as text and does not
 > validate JSON syntax.
-> Typed response decoding is available as `decode_json<T>(response)` for types
-> that implement `HTTPJsonParsable<T>` with a static `parse_json(String)`;
-> this generic top-level function uses compile-time specialization. A parser
+> Typed response decoding is available as `response.json<T>()`, or the equivalent
+> `decode_json<T>(response)`, for types that implement `HTTPJsonParsable<T>` with
+> a static `parse_json(String)`; both use compile-time specialization. A parser
 > failure maps to `HTTPError.InvalidJson`, while invalid response UTF-8 remains
 > `HTTPError.InvalidText`.
 > `HTTPHeaders.create()` provides a validated in-memory collection with
@@ -721,10 +721,9 @@ and discards URL fragments.
 These entries contain no request headers or cookies. A response body is
 consumed exactly once through one of:
 
-The current bundled API exposes typed JSON decoding as the top-level
-`decode_json<T>(response)` function. The `response.json<T>()` form below is the
-target instance API; the current compiler does not yet support generic instance
-methods. The current preview returns a bounded buffered body from
+Typed JSON decoding is available as `response.json<T>()` and as the top-level
+`decode_json<T>(response)` function, with the same results and errors. The
+current preview returns a bounded buffered body from
 `HTTPResponse.bytes(): Result<Array<Byte>, HTTPError>` or decodes it through
 `.text()`. Both consume the same body, so calling either after the other
 returns `HTTPError.BodyConsumed`. Incremental reads use `read_chunk(max_bytes)`
@@ -752,7 +751,7 @@ response.stream()
 
 Buffered readers enforce configured size limits. `text` validates the declared
 or selected encoding; the current preview validates UTF-8. Typed JSON decoding
-is available through the top-level `decode_json<T>(response)` function and
+is available through `response.json<T>()` or `decode_json<T>(response)` and
 uses strict JSON decoding. `stream` transfers body ownership to a bounded
 asynchronous byte stream. A second body access returns
 `HTTPError.BodyConsumed`.
