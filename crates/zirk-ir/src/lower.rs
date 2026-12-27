@@ -7356,6 +7356,12 @@ impl<'a> FunctionLowering<'a> {
             return Held::Value(value);
         }
 
+        // A closure keeps the layout it was built with, which the parameter's
+        // callable type does not name.
+        let ty = match (ty, self.type_of_operand(value)) {
+            (IrType::Callable(_), actual @ IrType::Callable(_)) => actual,
+            _ => ty,
+        };
         let slot = self.declare_slot("<arg>", ty, expr.span());
         self.emit_effect(InstKind::Store(slot, value), expr.span());
         Held::Spilled(slot, ty)
