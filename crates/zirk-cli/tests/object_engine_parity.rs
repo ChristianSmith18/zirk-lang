@@ -684,6 +684,15 @@ fn map_key_and_value_snapshots_preserve_insertion_order_in_both_engines() {
 }
 
 #[test]
+fn url_components_and_builder_match_in_both_engines() {
+    assert_parity(
+        "http_url_components",
+        include_str!("corpus/valid/http_url_components.zrk"),
+        include_str!("corpus/valid/http_url_components.out"),
+    );
+}
+
+#[test]
 fn mutable_text_collection_keys_and_elements_use_insertion_snapshots() {
     let program = r#"import { stdout } from std.io;
 fn main(): Void {

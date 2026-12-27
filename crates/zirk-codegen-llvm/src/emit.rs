@@ -12677,6 +12677,61 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_pointer_value();
                 Some(self.build_tagged_outcome(*enum_id, kind, error, normalized, 0, 1))
             }
+            ir::InstKind::HttpValueOperation {
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
+            } => {
+                let op = self.operand(*op);
+                let handle = self.operand(*handle);
+                let text = self.operand(*text);
+                let data = self.operand(*data);
+                let out_ty = self.context.struct_type(
+                    &[
+                        self.context.i32_type().into(),
+                        self.context.i32_type().into(),
+                        self.context.ptr_type(AddressSpace::default()).into(),
+                    ],
+                    false,
+                );
+                let out = self.aligned_alloca(out_ty.into(), "http.value.out");
+                self.builder
+                    .build_call(
+                        self.runtime.http_value_operation,
+                        &[
+                            op.into(),
+                            handle.into(),
+                            text.into(),
+                            data.into(),
+                            out.into(),
+                        ],
+                        "http.value",
+                    )
+                    .expect("call the HTTP value operation");
+                let value = self
+                    .builder
+                    .build_load(out_ty, out, "http.value.load")
+                    .expect("load HTTP value outcome")
+                    .into_struct_value();
+                let kind = self
+                    .builder
+                    .build_extract_value(value, 0, "http.value.kind")
+                    .expect("extract HTTP value tag")
+                    .into_int_value();
+                let error = self
+                    .builder
+                    .build_extract_value(value, 1, "http.value.error")
+                    .expect("extract HTTP value error")
+                    .into_int_value();
+                let result = self
+                    .builder
+                    .build_extract_value(value, 2, "http.value.result")
+                    .expect("extract HTTP value result")
+                    .into_pointer_value();
+                Some(self.build_tagged_outcome(*enum_id, kind, error, result, 0, 1))
+            }
             ir::InstKind::HttpResponseText { body, enum_id } => {
                 let body = self.operand(*body);
                 let out_ty = self.context.struct_type(
@@ -17559,7 +17614,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let layout = &self.module.objects[response_class_id as usize];
         // HTTPResponse adds consumption, client stream, and server producer
         // state plus optional SSE heartbeat metadata after buffered values.
-        debug_assert_eq!(layout.fields.len(), 8);
+        // The final URL and redirect hops stay null in the zeroed allocation.
+        debug_assert_eq!(layout.fields.len(), 10);
         let object_type = object_struct(
             self.context,
             layout,

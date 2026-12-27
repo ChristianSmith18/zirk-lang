@@ -4364,6 +4364,7 @@ impl<'a> Checker<'a> {
             | "std.http.client_request"
             | "std.http.client_enable_cookies"
             | "std.http.client_clear_cookies"
+            | "std.http.value_operation"
             | "std.http.client_close"
             | "std.http.head"
             | "std.http.query"

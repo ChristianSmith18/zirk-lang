@@ -20,9 +20,9 @@ Long-lived HTTP servers expose `HTTPServerControl` and validated `HTTPServerOpti
 
 ## Current compiler-owned host binding inventory
 
-The LLVM runtime registry currently contains 116 distinct `zirk_environment_*`, `zirk_network_*`, and `zirk_http_*` symbols. The exact registered names are listed below by subsystem. This includes utility and resource-lifecycle calls as well as transport calls; a symbol name alone does not imply that its operation is a direct OS syscall.
+The LLVM runtime registry currently contains 117 distinct `zirk_environment_*`, `zirk_network_*`, and `zirk_http_*` symbols. The exact registered names are listed below by subsystem. This includes utility and resource-lifecycle calls as well as transport calls; a symbol name alone does not imply that its operation is a direct OS syscall.
 
-The 116-symbol inventory is covered by the audit matrix below. Each symbol is
+The 117-symbol inventory is covered by the audit matrix below. Each symbol is
 classified by exact name or family, and each family records its host/protocol
 role, input bounds, permission checks, cancellation behavior, and resource
 ownership. The host boundary is limited to OS access, the HTTP protocol engine,
@@ -86,6 +86,7 @@ global registry lock is held while a network operation suspends.
 | `zirk_network_local_connect`, `zirk_network_local_bind`, `zirk_network_local_accept` | Local stream/endpoint creation and bounded accept; canonical endpoint validation and stale-path policy are enforced by `local_transport`. | Connect and listen grants are distinct and checked before touching the endpoint. Creation does not follow symlinks; cleanup removes only the inode created by the listener. Streams/listeners are owner-task resources with cancellation-safe accept and deterministic task-exit close. |
 | Remaining `zirk_network_local_*` operations | Bounded read/write/shutdown/close and closed-state checks. | Owner checks run before I/O; no global lock is held across suspension. Listener cleanup uses inode identity checks; stream close does not delete another listener's path. |
 | `zirk_http_url_normalize`, `zirk_http_url_resolve`, `zirk_http_route_match` | Pure URL/router parsing; validation rejects malformed inputs and route parameters; these operations do not open sockets or invoke callbacks. | No ambient permission is read or granted. Inputs are managed strings; parsers return typed failures and allocate managed results. Route matching remains in the audited protocol engine until the full percent-decoding contract is expressible in Zirk. |
+| `zirk_http_value_operation` | Caller-owned cookie jars and their documents, cookie serialization, attaching a jar or a client certificate to a client, opening a WebSocket with a client's TLS settings, and reading `Retry-After`. Jars are capped at 256, documents at 4 MiB, and identity material at 1 MiB. | Jar operations acquire no authority. A WebSocket requires the exact origin grant. A certificate is presented only to the exact origins listed at client creation; key copies are zeroed after use. |
 | `zirk_http_form_parse`, `zirk_http_multipart_parse`, `zirk_http_response_text`, `zirk_http_response_header_values` | Bounded format decoders over managed request/response values; form parsing caps at 1 MiB/256 fields, multipart at 1 MiB/256 parts/16 KiB part headers, response bodies at 16 MiB, and headers at 64 KiB/256 entries. | No network authority is acquired. Body/header sizes and counts are checked before output allocation; parsing is synchronous and retains no resource. |
 | `zirk_http_upload_read`, `zirk_http_upload_close` | Temporary-file access for multipart uploads; reads are capped at 64 KiB and offsets are checked against file size. | Upload handles are capped at 256 and tied to the creating task. Close/task exit deletes the owned temporary file; foreign-task reads/closes fail without consuming the resource. |
 | `zirk_http_client_create*`, `zirk_http_client_enable_cookies`, `zirk_http_client_clear_cookies`, `zirk_http_client_close` | Client/pool construction and lifecycle; at most 256 clients and 32 origins per client, with validated timeouts, protocol, proxy, TLS, cookie, and request-slot limits. | Construction has no network side effect. Requests revalidate grants even on reuse. Client handles are executor/project/manifest scoped; cookie state is caller-owned and memory-only; close/task exit drops sessions. |
@@ -222,6 +223,7 @@ package tests in `crates/zirk-cli/tests/end_to_end.rs`.
 - `zirk_http_upload_read`
 - `zirk_http_url_normalize`
 - `zirk_http_url_resolve`
+- `zirk_http_value_operation`
 - `zirk_http_websocket_close`
 - `zirk_http_websocket_close_with`
 - `zirk_http_websocket_connect`

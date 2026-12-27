@@ -14332,6 +14332,28 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.value_operation" => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("HTTP value operations return a typed Result enum")
+                            };
+                            let op =
+                                self.lower_expr_as(&e.args[0].value, IrType::Int(IntWidth::I32));
+                            let handle =
+                                self.lower_expr_as(&e.args[1].value, IrType::Int(IntWidth::U64));
+                            let text = self.lower_expr_as(&e.args[2].value, IrType::String);
+                            let data = self.lower_expr(&e.args[3].value);
+                            self.emit(
+                                InstKind::HttpValueOperation {
+                                    op,
+                                    handle,
+                                    text,
+                                    data,
+                                    enum_id,
+                                },
+                                returns,
+                                span,
+                            )
+                        }
                         "std.http.response_text" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("HTTP response text returns a typed Result enum")

@@ -11112,6 +11112,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::HttpClientRequest { .. }
         | InstKind::HttpClientRequestStream { .. }
         | InstKind::HttpClientAction { .. }
+        | InstKind::HttpValueOperation { .. }
         | InstKind::HttpWebSocketConnect { .. }
         | InstKind::HttpWebSocketConnectWithTrustRoots { .. }
         | InstKind::HttpWebSocketSend { .. }

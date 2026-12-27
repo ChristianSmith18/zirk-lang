@@ -358,6 +358,7 @@ pub mod symbols {
     pub const HTTP_STREAM_CLOSE: &str = "zirk_http_stream_close";
     pub const HTTP_URL_NORMALIZE: &str = "zirk_http_url_normalize";
     pub const HTTP_URL_RESOLVE: &str = "zirk_http_url_resolve";
+    pub const HTTP_VALUE_OPERATION: &str = "zirk_http_value_operation";
     pub const HTTP_RESPONSE_TEXT: &str = "zirk_http_response_text";
     pub const HTTP_RESPONSE_HEADER_VALUES: &str = "zirk_http_response_header_values";
     pub const HTTP_ROUTE_MATCH: &str = "zirk_http_route_match";
@@ -950,6 +951,7 @@ pub struct Runtime<'ctx> {
     pub http_stream_close: FunctionValue<'ctx>,
     pub http_url_normalize: FunctionValue<'ctx>,
     pub http_url_resolve: FunctionValue<'ctx>,
+    pub http_value_operation: FunctionValue<'ctx>,
     pub http_response_text: FunctionValue<'ctx>,
     pub http_response_header_values: FunctionValue<'ctx>,
     pub http_route_match: FunctionValue<'ctx>,
@@ -2506,6 +2508,20 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     let http_url_resolve = module.add_function(
         symbols::HTTP_URL_RESOLVE,
         void.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
+        external,
+    );
+    let http_value_operation = module.add_function(
+        symbols::HTTP_VALUE_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
         external,
     );
     let http_response_text = module.add_function(
@@ -4085,6 +4101,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_stream_close,
         http_url_normalize,
         http_url_resolve,
+        http_value_operation,
         http_response_text,
         http_response_header_values,
         http_route_match,
