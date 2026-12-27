@@ -572,6 +572,20 @@ fn unions_with_unlowered_payload_identities_fail_before_backend() {
 }
 
 #[test]
+fn a_value_that_fits_two_union_members_is_reported() {
+    let source = corpus("invalid").join("union_ambiguous_member.zrk");
+    let output = zirk("check", &source, "union_ambiguous_member", &[]);
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`Both` fits more than one member of `A | B`"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
 fn oversized_union_payload_fails_during_layout_validation() {
     let source = corpus("invalid").join("union_oversized_payload.zrk");
     let output = zirk("build", &source, "union_oversized_payload", &[]);
@@ -22796,4 +22810,18 @@ fn main(): Void {{
         ),
     );
     assert_eq!(stdout, "client checked\n", "{stderr}");
+}
+
+#[test]
+fn printing_a_value_that_holds_a_record_is_reported() {
+    let source = corpus("invalid").join("record_text_in_containers.zrk");
+    let output = zirk("check", &source, "record_text_in_containers", &[]);
+    assert_ne!(output.status, 0);
+    assert_eq!(
+        output.stderr.matches("cannot be printed").count(),
+        4,
+        "{}",
+        output.stderr
+    );
+    assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
 }

@@ -43,7 +43,7 @@ impl Checker<'_> {
     }
 
     /// Whether the default text of a value would have to print a record, which
-    /// it cannot yet (task 8.45).
+    /// has no text form.
     pub(super) fn holds_record(&self, ty: Type, seen: &mut HashSet<Base>) -> bool {
         if !seen.insert(ty.base) {
             return false;
@@ -56,6 +56,13 @@ impl Checker<'_> {
                     return false;
                 }
                 class.fields.iter().map(|field| field.ty).collect()
+            }
+            Base::Instance(id)
+                if self.classes[self.generic_instances[id as usize].class as usize]
+                    .method("to_string")
+                    .is_some() =>
+            {
+                return false;
             }
             Base::Enum(id) => self.fields_of(id),
             Base::EnumInstance(id) => {
