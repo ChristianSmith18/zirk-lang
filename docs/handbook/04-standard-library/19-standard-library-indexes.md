@@ -125,7 +125,8 @@ This index lists prominent entry types rather than every helper or enum.
 | `Mutex<T>` | [`std.sync`](10-std-sync.md) | Delivered compiler-known scoped `with` API; no importable `std.sync` package |
 | `RWLock<T>`, `Semaphore`, `Barrier`, `Once<T>`, `ConditionVariable` | [`std.sync`](10-std-sync.md) | Specified, not implemented |
 | `Atomic<T>` | [Atomics](../02-handbook/18-concurrency/13-atomics.md) | Native scalar source API; target-supported Boolean and signed/unsigned integers through 64 bits, GC-inline payload; no pointer atomics |
-| `IPAddress`, `SocketAddress`, `HostPortAddress` | [`std.net`](11-std-net.md) | current immutable address preview |
+| `IPAddress`, `IPv4Address`, `IPv6Address`, `HostName`, `Port`, `NetworkPrefix`, `ScopedIPv6Address`, `SocketAddress`, `HostPortAddress` | [`std.net`](11-std-net.md) | immutable address values |
+| `TCPOptions`, `TCPListenerOptions`, `TLSOptions`, `UDPOptions`, `LocalOptions`, `NetworkCause`, `Net` | [`std.net`](11-std-net.md) | socket options, platform causes, and the namespace form |
 | `DNS`, `TCPStream`, `TCPListener`, `TCPReadResult<T>` | [`std.net`](11-std-net.md) | current resolver and TCP transport preview, including numeric TCP peer addresses and typed stream reads |
 | `TLSStream`, `TLSListener`, `TLSReadResult<T>` | [`std.net`](11-std-net.md) | current authenticated TLS preview with typed stream reads; generic `TLSConfiguration` is not exposed |
 | `UDPSocket`, local-socket and interface APIs | [`std.net`](11-std-net.md) | Delivered in the native preview; consult target evidence in the module chapter |
