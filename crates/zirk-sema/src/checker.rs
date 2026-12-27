@@ -857,8 +857,11 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         "std.net.local.connect" => &["network.local.connect"],
         "std.net.local.bind" => &["network.local.listen"],
         "std.net.interfaces.snapshot" => &["network.inspect.interfaces"],
-        "std.path.Path.absolute" => &["filesystem.read"],
-        "std.path.Path.canonicalize" => &["filesystem.metadata"],
+        "std.path.Path.absolute" | "std.path.Path.absolute_async" => &["filesystem.read"],
+        "std.path.Path.canonicalize"
+        | "std.path.Path.canonicalize_async"
+        | "std.path.Path.same_file"
+        | "std.path.Path.same_file_async" => &["filesystem.metadata"],
         "std.fs.File.read_bytes"
         | "std.fs.File.read_text"
         | "std.fs.File.read_bytes_handle"
@@ -872,7 +875,9 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.Directory.entries_async"
         | "std.fs.Directory.walk"
         | "std.fs.Directory.walk_async"
-        | "std.fs.Directory.is_empty" => &["filesystem.read"],
+        | "std.fs.Directory.is_empty"
+        | "std.fs.Directory.is_empty_async"
+        | "std.fs.File.read_line_async" => &["filesystem.read"],
         "std.fs.File.metadata"
         | "std.fs.File.metadata_for"
         | "std.fs.File.exists"
@@ -880,7 +885,13 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.Link.is_link"
         | "std.fs.Link.read_target"
         | "std.fs.FileWatcher.next"
-        | "std.fs.FileWatcher.next_async" => &["filesystem.metadata"],
+        | "std.fs.FileWatcher.next_async"
+        | "std.fs.File.metadata_async"
+        | "std.fs.File.metadata_for_async"
+        | "std.fs.File.exists_async"
+        | "std.fs.Directory.size_async"
+        | "std.fs.Link.is_link_async"
+        | "std.fs.Link.read_target_async" => &["filesystem.metadata"],
         "std.fs.File.write_bytes"
         | "std.fs.File.write_text"
         | "std.fs.File.write_bytes_async"
@@ -902,14 +913,34 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.Temporary.file"
         | "std.fs.Temporary.directory"
         | "std.fs.TemporaryPath.close"
-        | "std.fs.File.set_readonly" => &["filesystem.write"],
-        "std.fs.Directory.copy" | "std.fs.Directory.move" => {
-            &["filesystem.read", "filesystem.write"]
-        }
+        | "std.fs.File.set_readonly"
+        | "std.fs.File.set_readonly_async"
+        | "std.fs.File.remove"
+        | "std.fs.File.remove_async"
+        | "std.fs.File.write_bytes_atomic_async"
+        | "std.fs.File.write_text_atomic_async"
+        | "std.fs.Directory.create_async"
+        | "std.fs.Directory.create_all_async"
+        | "std.fs.Directory.remove_async"
+        | "std.fs.Directory.remove_all_async"
+        | "std.fs.Link.create_async"
+        | "std.fs.Temporary.file_async"
+        | "std.fs.Temporary.directory_async"
+        | "std.fs.TemporaryPath.close_async" => &["filesystem.write"],
+        "std.fs.Directory.copy"
+        | "std.fs.Directory.move"
+        | "std.fs.Directory.copy_async"
+        | "std.fs.Directory.move_async"
+        | "std.fs.File.copy"
+        | "std.fs.File.copy_async"
+        | "std.fs.File.move"
+        | "std.fs.File.move_async" => &["filesystem.read", "filesystem.write"],
         "std.fs.File.lock" | "std.fs.File.lock_async" | "std.fs.File.unlock" => {
             &["filesystem.read", "filesystem.write"]
         }
-        "std.fs.Directory.watch" => &["filesystem.read", "filesystem.metadata"],
+        "std.fs.Directory.watch" | "std.fs.Directory.watch_async" => {
+            &["filesystem.read", "filesystem.metadata"]
+        }
         // The selected mode is runtime data; the native boundary checks only
         // the read/write effects requested by this OpenOptions value.
         "std.fs.File.open" | "std.fs.File.open_async" => &["filesystem.read", "filesystem.write"],
@@ -4213,6 +4244,10 @@ impl<'a> Checker<'a> {
             | "std.environment.Environment.list_names"
             | "std.path.Path.absolute"
             | "std.path.Path.canonicalize"
+            | "std.path.Path.same_file"
+            | "std.fs.File.copy"
+            | "std.fs.File.move"
+            | "std.fs.File.remove"
             | "std.fs.File.read_bytes"
             | "std.fs.File.read_text"
             | "std.fs.File.write_bytes"
@@ -4248,6 +4283,34 @@ impl<'a> Checker<'a> {
             | "std.fs.Directory.walk_async"
             | "std.fs.DirectoryWalker.next_entry_async"
             | "std.fs.FileWatcher.next_async"
+            | "std.path.Path.absolute_async"
+            | "std.path.Path.canonicalize_async"
+            | "std.path.Path.same_file_async"
+            | "std.fs.File.copy_async"
+            | "std.fs.File.move_async"
+            | "std.fs.File.remove_async"
+            | "std.fs.File.exists_async"
+            | "std.fs.File.metadata_for_async"
+            | "std.fs.File.set_readonly_async"
+            | "std.fs.File.write_bytes_atomic_async"
+            | "std.fs.File.write_text_atomic_async"
+            | "std.fs.File.metadata_async"
+            | "std.fs.File.read_line_async"
+            | "std.fs.Directory.create_async"
+            | "std.fs.Directory.create_all_async"
+            | "std.fs.Directory.is_empty_async"
+            | "std.fs.Directory.size_async"
+            | "std.fs.Directory.copy_async"
+            | "std.fs.Directory.move_async"
+            | "std.fs.Directory.remove_async"
+            | "std.fs.Directory.remove_all_async"
+            | "std.fs.Directory.watch_async"
+            | "std.fs.Link.is_link_async"
+            | "std.fs.Link.read_target_async"
+            | "std.fs.Link.create_async"
+            | "std.fs.Temporary.file_async"
+            | "std.fs.Temporary.directory_async"
+            | "std.fs.TemporaryPath.close_async"
             | "std.net.udp.connect"
             | "std.net.udp.bind" => self.mark_may_suspend(),
             "std.net.udp.send"
