@@ -18,11 +18,16 @@ one of the tags. `--seed` shuffles the order cases run in within each file, the
 same way for the same seed; without it they run in declaration order. Reports
 list files by path and cases in declaration order. `--jobs` bounds how many
 files run at once and defaults to the available parallelism. Selecting no test
-is reported as such.
+is reported as such and exits with status 0.
 
 Each case ends as `passed`, `failed` (an assertion, an uncaught throwable or a
-returned `Error`), `permission_denied` (failed after the runtime refused an
-operation), `crashed` or `timed_out`. A case may run for 60 seconds unless it
+returned `Error`), `permission_denied`, `crashed` or `timed_out`.
+`permission_denied` means the runtime refused an operation and the case ended by
+throwing or returning that permission error. A failed assertion is always
+`failed`. Every status lists the operations the case was refused, up to the
+first 100, and counts the rest.
+
+A case may run for 60 seconds unless it
 declares `timeout:`. After a crash or a timeout the file is started again for
 the cases that have not run; no case runs twice, and the processes a test
 started are ended with it. Standard output and error are reported with the case

@@ -4,24 +4,29 @@
 //! has, and every name the compiler introduces starts with `$`, which no
 //! source can spell.
 
+use std::cell::Cell;
+use std::rc::Rc;
+
 use zirk_ast::*;
 use zirk_diagnostics::{FileId, Span};
 
 pub(crate) struct Synth {
     file: FileId,
-    next: u32,
+    start: u32,
+    /// Shared by every `Synth` that writes into one program.
+    count: Rc<Cell<u32>>,
 }
 
 impl Synth {
-    /// Spans follow `start`, which the caller picks so that they collide with
-    /// no other synthesized node.
-    pub(crate) fn new(file: FileId, start: u32) -> Self {
-        Self { file, next: start }
+    /// Spans follow `start` in the order `count` gives them out.
+    pub(crate) fn new(file: FileId, start: u32, count: Rc<Cell<u32>>) -> Self {
+        Self { file, start, count }
     }
 
     pub(crate) fn span(&mut self) -> Span {
-        self.next += 1;
-        Span::in_file(self.file, self.next, self.next)
+        self.count.set(self.count.get() + 1);
+        let at = self.start + self.count.get();
+        Span::in_file(self.file, at, at)
     }
 
     pub(crate) fn name(&mut self, name: &str) -> Ident {

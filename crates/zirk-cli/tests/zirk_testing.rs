@@ -271,7 +271,7 @@ fn nothing(): Void { }
 #[cfg(unix)]
 const FAILING: &str = r#"
 import { assert } from std.testing;
-import { Environment } from std.environment;
+import { Environment, EnvironmentError } from std.environment;
 import { stdout, stderr } from std.io;
 
 @test
@@ -285,7 +285,21 @@ fn mismatch(): Void {
 fn error(): Result<Void, String> { return Error("went wrong"); }
 
 @test
-fn denied(): Void { assert.is_ok(Environment.require("HOME")); }
+fn denied(): Result<Void, EnvironmentError> {
+    match Environment.require("HOME") {
+        Result.Ok(value) => { }
+        Result.Error(error) => { return Error(error); }
+    }
+    return Ok(nothing());
+}
+
+fn nothing(): Void { }
+
+@test
+fn denial_then_failure(): Void {
+    assert.is_error(Environment.require("HOME"));
+    assert.equal(1, 2);
+}
 
 @test
 fn handles_denial(): Void { assert.is_error(Environment.require("HOME")); }
@@ -352,6 +366,7 @@ fn zirk_test_reports_passes_failures_crashes_and_timeouts() {
         ("mismatch", "failed"),
         ("error", "failed"),
         ("denied", "permission_denied"),
+        ("denial_then_failure", "failed"),
         ("handles_denial", "passed"),
         ("first", "passed"),
         ("index", "crashed"),
@@ -374,7 +389,7 @@ fn zirk_test_reports_passes_failures_crashes_and_timeouts() {
         "fatal error: index out of bounds",
         "about to crash",
         "spinning",
-        "10 selected of 10: 5 passed, 2 failed, 1 denied, 1 crashed, 1 timed out, 0 file errors",
+        "11 selected of 11: 5 passed, 3 failed, 1 denied, 1 crashed, 1 timed out, 0 file errors",
     ] {
         assert!(report.contains(text), "no `{text}` in\n{report}");
     }
@@ -383,7 +398,7 @@ fn zirk_test_reports_passes_failures_crashes_and_timeouts() {
 
     let (_, report) = zirk_test(&directory, &["--report", "junit", "--file", "b.spec.zrk"]);
     assert!(
-        report.contains("tests=\"4\" failures=\"3\" errors=\"0\""),
+        report.contains("tests=\"5\" failures=\"4\" errors=\"0\""),
         "{report}"
     );
 
@@ -450,5 +465,21 @@ fn zirk_test_says_what_it_could_not_run() {
     assert!(report.contains("`@suite` is not supported yet"), "{report}");
     assert!(report.contains("passed plain"), "{report}");
     assert!(!report.contains("$test"), "{report}");
+    let _ = std::fs::remove_dir_all(directory);
+}
+
+#[test]
+fn an_assertion_with_many_checks_does_not_disturb_the_next_one() {
+    let checks = "    (): Void => assert.equal(1, 1),\n".repeat(1000);
+    let source = format!(
+        "import {{ assert, AssertionError }} from std.testing;\n\
+         import {{ stdout }} from std.io;\n\
+         assert.all([\n{checks}]);\n\
+         assert.equal(\"left\", \"left\");\n\
+         try {{\n    assert.equal(\"a\", \"b\");\n}} catch AssertionError(e) {{\n\
+             stdout.println(e.actual() + \" \" + e.expected());\n}}\n"
+    );
+    let directory = fixture("many-checks", &[("many.spec.zrk", &source)]);
+    assert_eq!(run(&directory.join("many.spec.zrk")), "\"a\" \"b\"\n");
     let _ = std::fs::remove_dir_all(directory);
 }

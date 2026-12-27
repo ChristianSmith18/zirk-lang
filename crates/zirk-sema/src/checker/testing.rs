@@ -8,6 +8,8 @@
 //! and those are checked like any others. That keeps one definition of `==`,
 //! of interpolation and of `catch`, and lowering only places the result.
 
+use std::rc::Rc;
+
 use super::*;
 use crate::synth::Synth;
 use crate::testing::{
@@ -347,6 +349,11 @@ impl Checker<'_> {
         self.scopes.push();
         let error = self.evaluate(&mut rewrite, &expr.args[1].value, None);
         let shown = self.shown(&mut rewrite, &error);
+        // Rendering may branch, so it is finished before the call.
+        let text = rewrite.fresh();
+        let declaration = rewrite.declare(Mutability::Immutable, &text, Some("String"), shown);
+        self.check_rewritten(&mut rewrite, declaration);
+        let shown = rewrite.use_of(&text);
         let mut args = vec![
             rewrite.int(protocol::RETURNED_ERROR.into()),
             expr.args[0].value.clone(),
@@ -365,14 +372,13 @@ impl Checker<'_> {
         self.testing_calls.insert(expr.span, block);
     }
 
-    /// Constructors of synthesized nodes whose spans follow every earlier one,
-    /// past the end of the file, so that nothing the checker records for them
-    /// meets the record of another node.
+    /// Constructors of synthesized nodes past the end of the file, numbered by
+    /// one counter so that nothing the checker records for them meets the
+    /// record of another node.
     fn synth_at(&mut self, file: FileId) -> Synth {
         // Room for the test registry, which starts at the end of the file.
         let start = self.sources.file(file).text().len() as u32 + (1 << 24);
-        self.synth_count += 1;
-        Synth::new(file, start + (self.synth_count << 12))
+        Synth::new(file, start, Rc::clone(&self.synth_count))
     }
 
     fn check_rewritten(&mut self, rewrite: &mut Rewrite, statement: Stmt) {

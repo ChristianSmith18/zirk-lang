@@ -43,7 +43,11 @@ pub fn append_test_registry(
         TestFileKind::Benchmark => "bench",
     };
     // Past the end of the file, where no node the user wrote can be.
-    let mut synth = Synth::new(file, sources.file(file).text().len() as u32);
+    let mut synth = Synth::new(
+        file,
+        sources.file(file).text().len() as u32,
+        Default::default(),
+    );
     let case = synth.name("$case");
     // Without `std.testing` loaded no assertion can have thrown.
     let assertion_error = program

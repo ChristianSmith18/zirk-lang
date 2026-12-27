@@ -49,6 +49,8 @@ pub struct CaseReport {
     pub failure: Option<Failure>,
     /// `capability resource` for each operation the runtime refused.
     pub denials: Vec<String>,
+    /// Refusals beyond the ones listed.
+    pub denials_omitted: u64,
     pub stdout: String,
     pub stderr: String,
 }
@@ -137,6 +139,13 @@ pub fn human(files: &[FileReport], seed: Option<u64>) -> String {
             for denial in &case.denials {
                 let _ = writeln!(out, "      denied: {}", escape_display(denial));
             }
+            if case.denials_omitted > 0 {
+                let _ = writeln!(
+                    out,
+                    "      denied: {} more not listed",
+                    case.denials_omitted
+                );
+            }
             for (label, text) in [("stdout", &case.stdout), ("stderr", &case.stderr)] {
                 if !text.is_empty() {
                     let _ = writeln!(out, "      {label}:\n{}", printable(text, "        "));
@@ -191,6 +200,7 @@ pub fn json(files: &[FileReport], seed: Option<u64>) -> String {
                             "expected": failure.expected,
                         })),
                         "denials": case.denials,
+                        "denials_omitted": case.denials_omitted,
                         "stdout": case.stdout,
                         "stderr": case.stderr,
                     })
@@ -292,6 +302,9 @@ pub fn junit(files: &[FileReport]) -> String {
                 for denial in &case.denials {
                     let _ = write!(detail, "\ndenied: {denial}");
                 }
+                if case.denials_omitted > 0 {
+                    let _ = write!(detail, "\ndenied: {} more not listed", case.denials_omitted);
+                }
                 let message = case
                     .failure
                     .as_ref()
@@ -344,6 +357,7 @@ mod tests {
                     ..Failure::default()
                 }),
                 denials: vec![],
+                denials_omitted: 0,
                 stdout: text.into(),
                 stderr: String::new(),
             }],

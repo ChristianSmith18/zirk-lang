@@ -84,9 +84,9 @@ fn dispatch(args: &[String]) -> i32 {
             0
         }
 
-        // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
         Some("test") => test(&args[1..]),
 
+        // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
         Some(later @ ("bench" | "lint" | "new" | "doc")) => {
             let phase = match later {
                 "new" => Phase::SIX,
@@ -1092,7 +1092,6 @@ fn color_choice(args: &[String]) -> Option<String> {
         .find_map(|a| a.strip_prefix("--color=").map(|c| c.to_string()))
 }
 
-/// Emits a diagnostic of the CLI itself and returns the exit code.
 #[cfg(all(feature = "backend", unix))]
 fn test(args: &[String]) -> i32 {
     zirk_cli::test_command::run(args)
@@ -1109,6 +1108,7 @@ fn test(_args: &[String]) -> i32 {
     )
 }
 
+/// Emits a diagnostic of the CLI itself and returns the exit code.
 fn fail(code: zirk_diagnostics::Code, message: &str, cause: &str, help: Option<&str>) -> i32 {
     let mut diagnostic = zirk_diagnostics::Diagnostic::error(code, message).with_cause(cause);
     if let Some(help) = help {

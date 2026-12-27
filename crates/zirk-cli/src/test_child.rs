@@ -25,6 +25,8 @@ const DRAIN_LIMIT: Duration = Duration::from_secs(2);
 /// Most output of each stream a report keeps per case.
 const OUTPUT_LIMIT: usize = 1024 * 1024;
 const OUTPUT_TRUNCATED: &str = "\n[output truncated]\n";
+/// How many refused operations of a case are kept.
+const DENIAL_LIMIT: usize = 100;
 
 #[derive(Clone, Copy, PartialEq)]
 enum Stream {
@@ -43,6 +45,18 @@ struct Captured {
     stdout: Vec<u8>,
     stderr: Vec<u8>,
     denials: Vec<String>,
+    denials_omitted: u64,
+}
+
+impl Captured {
+    /// A program that asks in a loop is refused without end.
+    fn deny(&mut self, denial: String) {
+        if self.denials.len() < DENIAL_LIMIT {
+            self.denials.push(denial);
+        } else {
+            self.denials_omitted += 1;
+        }
+    }
 }
 
 fn keep(buffer: &mut Vec<u8>, bytes: &[u8]) {
@@ -104,7 +118,7 @@ impl Launch<'_> {
         match record.kind {
             protocol::OUTPUT => keep(&mut self.captured().stdout, first.as_bytes()),
             protocol::ERROR_OUTPUT => keep(&mut self.captured().stderr, first.as_bytes()),
-            protocol::DENIED => self.captured().denials.push(format!("{first} {second}")),
+            protocol::DENIED => self.captured().deny(format!("{first} {second}")),
             protocol::STARTED => {
                 if self.running.is_some() || !self.pending.contains(&record.case) {
                     return false;
@@ -142,14 +156,15 @@ impl Launch<'_> {
                         }),
                     ),
                     protocol::THREW => (
-                        Status::Failed,
+                        self.ended_by(second == "E_PERMISSION_DENIED"),
                         Some(Failure {
                             message: format!("uncaught {second}: {first}"),
                             ..Failure::default()
                         }),
                     ),
                     protocol::RETURNED_ERROR => (
-                        Status::Failed,
+                        // The standard error types name the refusal so.
+                        self.ended_by(first.contains("PermissionDenied")),
                         Some(Failure {
                             message: format!("returned Error: {first}"),
                             ..Failure::default()
@@ -164,13 +179,24 @@ impl Launch<'_> {
         true
     }
 
-    fn finish(&mut self, mut status: Status, failure: Option<Failure>) {
+    /// The status of a case that ended with an error: a denial is what ended
+    /// it only when the runtime refused something and the error says so.
+    fn ended_by(&self, permission_error: bool) -> Status {
+        let refused = self
+            .running
+            .as_ref()
+            .is_some_and(|running| !running.captured.denials.is_empty());
+        if refused && permission_error {
+            Status::Denied
+        } else {
+            Status::Failed
+        }
+    }
+
+    fn finish(&mut self, status: Status, failure: Option<Failure>) {
         let Some(running) = self.running.take() else {
             return;
         };
-        if status == Status::Failed && !running.captured.denials.is_empty() {
-            status = Status::Denied;
-        }
         self.pending.retain(|&case| case != running.case);
         self.finished += 1;
         self.reports.insert(
@@ -200,6 +226,7 @@ fn report(
         duration,
         failure,
         denials: captured.denials,
+        denials_omitted: captured.denials_omitted,
         stdout: String::from_utf8_lossy(&captured.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&captured.stderr).into_owned(),
     }
@@ -510,5 +537,64 @@ mod tests {
             let report = run(script, Duration::from_secs(20));
             assert_eq!(report.status, Status::Crashed, "{broken:?}");
         }
+    }
+
+    fn record(kind: u8, first: &str, second: &str) -> String {
+        send(&protocol::encode(kind, 0, [first, second, "", ""]))
+    }
+
+    #[test]
+    fn a_case_is_denied_only_when_the_refusal_ended_it() {
+        let denial = record(protocol::DENIED, "environment.read", "HOME");
+        for (kind, first, second, expected) in [
+            (
+                protocol::THREW,
+                "refused",
+                "E_PERMISSION_DENIED",
+                Status::Denied,
+            ),
+            (
+                protocol::RETURNED_ERROR,
+                "PermissionDenied",
+                "",
+                Status::Denied,
+            ),
+            (
+                protocol::THREW,
+                "refused",
+                "E_INVALID_ARGUMENT",
+                Status::Failed,
+            ),
+            (protocol::RETURNED_ERROR, "NotFound", "", Status::Failed),
+            (
+                protocol::ASSERTION_FAILED,
+                "PermissionDenied",
+                "",
+                Status::Failed,
+            ),
+        ] {
+            let script = format!(
+                "{}{denial}{}",
+                record(protocol::STARTED, "", ""),
+                record(kind, first, second)
+            );
+            let report = run(script, Duration::from_secs(20));
+            assert_eq!(report.status, expected, "{kind} {first} {second}");
+            assert_eq!(report.denials, ["environment.read HOME"]);
+        }
+    }
+
+    #[test]
+    fn refusals_without_end_are_counted_and_not_kept() {
+        let script = format!(
+            "{}for i in {{1..250}}; do {}done\n{}",
+            record(protocol::STARTED, "", ""),
+            record(protocol::DENIED, "environment.read", "HOME"),
+            record(protocol::PASSED, "", "")
+        );
+        let report = run(script, Duration::from_secs(20));
+        assert_eq!(report.status, Status::Passed);
+        assert_eq!(report.denials.len(), DENIAL_LIMIT);
+        assert_eq!(report.denials_omitted, 250 - DENIAL_LIMIT as u64);
     }
 }
