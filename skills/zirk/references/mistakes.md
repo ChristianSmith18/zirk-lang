@@ -185,9 +185,9 @@ if text {}
 inmut n: Int32 = 7 / 2;
 ```
 
-## Indexing a `Map`
+## Writing a `Map` entry by index
 
-<!-- zirk:reject E0451 E0403 -->
+<!-- zirk:reject E0452 -->
 ```zirk
 import { Map } from std.collections;
 

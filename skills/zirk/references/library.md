@@ -197,6 +197,9 @@ true
 1
 ```
 
+`ages["ann"]` also reads an entry, but throws a `RuntimeError` when the key is
+missing; prefer `get`, which returns `null`. Write with `set` only.
+
 Both keep insertion order. `Deque`, `Queue`, `Stack`, and `PriorityQueue` are
 also in `std.collections`.
 

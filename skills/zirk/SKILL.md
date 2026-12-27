@@ -24,14 +24,16 @@ rejects, or fragments, as the hidden comment above each one says.
    only at this step (see "Compiler defects").
 
 `zirk check` also accepts a project directory. `zirk build main.zrk` writes a
-native executable under `build/`.
+native executable under `build/`. In a project, `zirk test` runs the tests and
+`zirk lint` reports likely mistakes; see
+[references/projects.md](references/projects.md).
 
 To look things up instead of guessing:
 
 - `zirk api std.path Path` lists the public API of a standard package, a file,
   or a project (`zirk api .`). Packages: `std.io`, `std.collections`,
   `std.time`, `std.fs`, `std.path`, `std.environment`, `std.json`, `std.net`,
-  `std.http`. Add `--json` for data.
+  `std.http`, `std.terminal`, `std.testing`. Add `--json` for data.
 - `zirk info main.zrk:12:8` describes the name at line 12, column 8: type,
   signature, documentation, and definition.
 
@@ -373,7 +375,7 @@ fallback or a `match`. Never try to grant consent yourself. See
 | `"n: " + 1` | E0403 | `"n: {1}"` |
 | `if text { }` | E0403 | `if !text.is_empty() { }` |
 | `inmut n: Int32 = 7 / 2;` | E0403 | `Int32(7 / 2)` |
-| `map["key"]` | E0451 | `map.get("key")`, `map.set("key", v)` |
+| `map["key"] = v` | E0452 | `map.set("key", v)` |
 | changing a captured `mut` in a lambda | E0417 | return the new value |
 | reusing an outer name in a block | E0431 | pick another name |
 | a bare variant in `match` | E0485 | `Color.Red` |
@@ -385,16 +387,15 @@ Each row is shown as a rejected program in
 ## Compiler defects
 
 Some valid programs are refused. These are bugs, not rules of the language. The
-most common one: inside `if n == 1 { }`, using `n` with an operator or printing
-it gives E0403 about a type such as `Int32(1)`; compute the value before the
-`if`. A message with `E0508`, or a compiler panic, means you met another one.
-The known cases are listed in
+most common one: a method that declares `throws` with your own exception gives
+E0403; throw from a function instead. A message with `E0508`, or a compiler
+panic, means you met another one. The known cases are listed in
 [references/errors.md](references/errors.md). Tell the user when you do.
 
 ## Not available
 
 Do not use these, even where Zirk's specification describes them: generators
-(`fn gen`, `yield`), the pipe `|>`, `zirk test` and `std.testing`, the packages
+(`fn gen`, `yield`), the pipe `|>`, the packages
 `std.process`, `std.text`, `std.crypto`, `std.reflect`, `std.system`,
 `std.thread`, and `std.sync`, and `Result` methods such as `map` or `unwrap`.
 `Thread`, `Mutex`, `Channel`, `Timer`, and `Parallel` are built in and need no

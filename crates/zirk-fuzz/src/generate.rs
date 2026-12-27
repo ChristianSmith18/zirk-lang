@@ -20,7 +20,7 @@ use crate::program::{Expr, IntTy, Item, Part, Program, Stmt, Ty};
 use crate::rng::Rng;
 
 /// Change this when the same seed and size start to give other text.
-pub const GENERATOR_VERSION: u32 = 1;
+pub const GENERATOR_VERSION: u32 = 2;
 
 #[derive(Debug, Clone)]
 pub struct Config {

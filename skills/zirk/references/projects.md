@@ -51,6 +51,27 @@ println(total(250, 4));
 1000
 ```
 
+## Tests
+
+`zirk new shop` creates a project with a test. Unit tests are functions marked
+`@test` in a `.spec.zrk` file next to the code. Run `zirk test` inside the
+project; it lists each test and exits with an error if one fails.
+
+<!-- zirk:fragment -->
+```zirk
+import { assert } from std.testing;
+import { total } from "./price";
+
+@test
+fn multiplies_the_price(): Void {
+    assert.equal(total(250, 4), 1000);
+}
+```
+
+Other assertions: `not_equal`, `is_true`, `is_false`, `is_null`, `contains`,
+`length`, `is_ok`, `is_error`, and
+`assert.throws<Overdrawn>((): Void => { ... })`.
+
 ## Permissions
 
 `requires` lists kinds of operation: `filesystem.read`, `filesystem.write`,

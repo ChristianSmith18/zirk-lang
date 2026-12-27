@@ -30,7 +30,7 @@ fn a_seed_keeps_its_program() {
     assert_eq!(hash, PINNED, "new hash: {hash:#x}");
 }
 
-const PINNED: u64 = 0xcf92_6e2c_51f9_9767;
+const PINNED: u64 = 0x9a4a_1272_f2d5_931b;
 
 /// Text that only the construct with the defect produces.
 fn shows(defect: Defect, program: &str) -> bool {
