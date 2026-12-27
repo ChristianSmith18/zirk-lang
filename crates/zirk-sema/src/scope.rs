@@ -136,6 +136,11 @@ impl Scopes {
             .find_map(|level| level.bindings.iter().rev().find(|b| b.name == name))
     }
 
+    /// Every binding a name written here could be taken for.
+    pub(crate) fn visible(&self) -> impl Iterator<Item = &Binding> {
+        self.levels.iter().flat_map(|level| &level.bindings)
+    }
+
     /// Looks a name up, reporting whether reaching it crossed a function body.
     pub fn resolve(&self, name: &str) -> Option<Resolution> {
         let mut crossed = false;

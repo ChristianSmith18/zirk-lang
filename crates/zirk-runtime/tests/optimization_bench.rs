@@ -34,6 +34,8 @@ mod executor;
 mod failure;
 #[path = "../src/host_signal.rs"]
 mod host_signal;
+#[path = "../src/input.rs"]
+mod input;
 #[path = "../src/io.rs"]
 mod io;
 #[path = "../src/journal.rs"]
@@ -78,6 +80,8 @@ mod scalar;
 mod services;
 #[path = "../src/set.rs"]
 mod set;
+#[path = "../src/stack_limit.rs"]
+mod stack_limit;
 #[path = "../src/string.rs"]
 mod string;
 #[path = "../src/sync_mutex.rs"]
@@ -86,6 +90,10 @@ mod sync_mutex;
 mod task;
 #[path = "../src/temporal.rs"]
 mod temporal;
+mod terminal {
+    // The measured paths never change the terminal.
+    pub(crate) fn restore_terminal() {}
+}
 #[path = "../src/timer.rs"]
 mod timer;
 

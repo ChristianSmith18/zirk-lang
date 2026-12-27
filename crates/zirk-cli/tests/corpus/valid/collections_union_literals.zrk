@@ -1,0 +1,21 @@
+// A literal annotated with a union element type takes values of each member.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn render(value: String | Int32): String {
+    if value is String { return "s:" + value; }
+    return "not text";
+}
+
+fn main(): Void {
+    mut list: List<String | Int32> = ["a", 2, "c"];
+    list.add(4);
+    for value in list {
+        stdout.println(render(value));
+    }
+    inmut fixed: Array<String | Int32> = [1, "b"];
+    stdout.println(render(fixed[0]) + " " + render(fixed[1]));
+    inmut maybe: List<String? | Int32> = ["x", null, 7];
+    stdout.println(maybe.length.to_string());
+}
+main();

@@ -1,0 +1,27 @@
+// `windows_view` over a `Deque` reads it in place.
+import { stdout } from std.io;
+import { Deque } from std.collections;
+
+fn main(): Void {
+    mut ends: Deque<Int32> = Deque();
+    ends.push_back(2);
+    ends.push_back(3);
+    ends.push_front(1);
+    for window in ends.windows_view(2) {
+        stdout.println(window.to_list().to_string());
+    }
+    inmut windows = ends.windows_view(3);
+    match windows.next() {
+        Iteration.Item(window) => {
+            stdout.println(window.get(0).to_string() + " " + window.length.to_string());
+            ends.pop_front();
+            try {
+                stdout.println(window.get(0).to_string());
+            } catch ViewInvalidatedError(error) {
+                stdout.println("invalidated");
+            }
+        },
+        Iteration.Done => { },
+    }
+}
+main();

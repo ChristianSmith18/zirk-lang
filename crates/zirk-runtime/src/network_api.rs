@@ -583,6 +583,52 @@ fn with_stream<T>(
     result.map_err(TcpApiError::Transport)
 }
 
+/// Lends an owner-task listener to the HTTP serving loop. The listener stays
+/// registered to its owner; `None` means it is closed, busy or owned by
+/// another task.
+pub(crate) fn with_listener_for_http<T>(
+    handle: u64,
+    secure: bool,
+    serve: impl FnOnce(&crate::http_serve::Listener) -> T,
+) -> Option<T> {
+    use crate::http_serve::Listener;
+
+    let owner = crate::executor::current_task();
+    let listener = if secure {
+        let mut registry = tls_listeners()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = registry.get_mut(&handle).filter(|e| e.owner == owner)?;
+        Listener::Tls(entry.listener.take()?)
+    } else {
+        let mut registry = listeners()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let entry = registry.get_mut(&handle).filter(|e| e.owner == owner)?;
+        Listener::Tcp(entry.listener.take()?)
+    };
+    let result = serve(&listener);
+    match listener {
+        Listener::Tcp(listener) => {
+            let mut registry = listeners()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = registry.get_mut(&handle) {
+                entry.listener = Some(listener);
+            }
+        }
+        Listener::Tls(listener) => {
+            let mut registry = tls_listeners()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if let Some(entry) = registry.get_mut(&handle) {
+                entry.listener = Some(listener);
+            }
+        }
+    }
+    Some(result)
+}
+
 /// Transfers one owner-task TCP stream into the HTTP server adapter. The
 /// protocol adapter owns and closes it after serving its single request.
 pub(crate) fn take_tcp_stream_for_http(handle: u64) -> Result<TcpStream, i32> {

@@ -85,7 +85,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | Module or family | Primary public surface | External effect |
 | --- | --- | --- |
 | `std.io` | `stdin`, `stdout`, `stderr`, `ReadResult<T>` | terminal/stream I/O |
-| `std.terminal` | **Specified, not implemented:** styles, capabilities, cursor/progress/live regions | terminal control |
+| [`std.terminal`](02a-std-terminal.md) | `Terminal`, `Style`, `Cursor`, `Screen`, `RawMode`, `Progress` | terminal control |
 | `std.encoding` | **Specified, not implemented:** encoding enum and strict/lossy codecs | none by itself |
 | `std.fs` | Delivered core and advanced APIs: `File`, `Directory`, link and temporary resources, locks, watchers, bounded reads/traversal, progressive and async operations, metadata, atomic replacement | `filesystem.read`, `filesystem.write`, `filesystem.metadata`; watch and lock use operation-specific scopes |
 | `std.path` | Partial delivery: immutable `Path`, lexical operations, absolute and canonical queries | `filesystem.read` for absolute paths; `filesystem.metadata` for canonicalization |
@@ -99,7 +99,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | CPU parallelism (language surface; no importable `std.parallel` module) | `parallel {}`, `.parallel` collection adapter, `Parallel.each` | inherited from work |
 | `std.net` | **Native preview:** addresses, DNS, TCP/UDP, local sockets, interface snapshots, and authenticated TLS streams/listeners; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
 | `std.http` | **Native preview:** bounded clients/servers, HTTP/1.1, HTTP/2 and optional HTTP/3, URLs, headers, streaming bodies, cookies, SSE, multipart, middleware, and WebSocket paths; consult the module chapter for target evidence and remaining gaps. | network connect/listen |
-| `std.json` | **Partial package:** strict JSON and JSON5 parsing, bounded parse/stringify, manual `JSONCodec<T>`, JSON Pointer/JSONPath, pretty and canonical output, Draft 2020-12 validation, incremental text reader, and pull writer backed by bounded output streaming; generated codecs pass native/interpreter cases on all five hosts and emit for all nine target triples in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962); a generic bounded sink API remains undelivered | none by itself |
+| `std.json` | **Partial package:** strict JSON and JSON5 parsing, bounded parse/stringify, manual `JSONCodec<T>`, JSON Pointer/JSONPath, pretty and canonical output, Draft 2020-12 validation, incremental text reader, and pull writer backed by bounded output streaming; generated codecs pass native/interpreter cases on all five hosts and emit for all nine target triples in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962); `std.json::stream` adds source and sink contracts with file adapters | none by itself |
 | `std.crypto` | **Specified, not implemented:** CSPRNG, hashes, passwords/KDF, MAC, AEAD, signatures and KEM | providers/storage/network only |
 | `std.testing` | **Specified, not implemented:** assertions, suites, fixtures, snapshots and benchmarks | only effects used by test |
 | `std.reflect` | **Specified, not implemented:** safe `Type` identity and `TypeKind` | none |
@@ -138,6 +138,7 @@ This index lists prominent entry types rather than every helper or enum.
 | `HTTP.get_cached`, `HTTP.request_cached` | [`std.http`](12-std-http.md) | opt-in bounded response cache with freshness and conditional revalidation |
 | `HTTPRouter`, `HTTPRouteHandler`, `HTTPRouteParameters`, `HTTPMiddleware`, `HTTPNext`, `HTTPFormData`, `HTTPMultipartData`, `HTTPMultipartPart`, `HTTPMultipartBuilder` | [`std.http`](12-std-http.md) | bounded routing, route callbacks, middleware, URL-encoded forms, parsed multipart parts, and in-memory multipart bodies |
 | `CookieJar`, `HTTPEventStream`, `HTTPEvent`, `HTTPServerEvent`, `SSEResponse`, `HTTPWebSocket`, `HTTPWebSocketMessage` | [`std.http`](12-std-http.md) | client events, bounded server event framing, state, and typed WebSocket messages |
+| `JSONStream`, `JSONSource`, `JSONSink`, `JSONFileSource`, `JSONFileSink` | [`std.json`](13-std-json.md#sources-sinks-and-files) | suspending document transfer |
 | `JSON`, `JSONCodec<T>`, `JSONLimits`, `JsonConversionError` | [`std.json`](13-std-json.md) | ordinary `Object`/`Dynamic` values, RFC 6901/9535 lookup, bounded conversions, schema validation, and JSON5 |
 | `SecretBytes`, key types and `SealedMessage<A>` | [`std.crypto`](14-std-crypto.md) | secret-safe cryptographic material |
 | `Type`, `TypeKind` | [`std.reflect`](16-std-reflect.md) | representation-independent runtime identity |

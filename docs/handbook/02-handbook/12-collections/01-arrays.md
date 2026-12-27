@@ -126,8 +126,9 @@ inmut sum = values.reduce(0, (acc: Int32, n: Int32): Int32 => acc + n); // Int32
 
 `map` on a fixed-size `T[N]` produces a same-length array; `filter` produces
 an `Array<T>` whose length is determined at runtime. `reverse` mutates the
-array in place. `take` and `skip` remain specified. Use `to_list()` when you
-need a resizable collection once that conversion is available.
+array in place. `take` and `skip` clamp to the length and raise
+`InvalidArgumentError` for a negative count. Use `to_list()` when you need a
+resizable collection.
 
 The compiler lowers `Array.map` directly into one exactly-sized contiguous
 allocation and indexed writes. It does not use a growable `List` buffer, so it
@@ -172,24 +173,32 @@ removed. A managed reference: assignment aliases, `clone()` separates.
 | `a.get(i)` | `Result<T, IndexOutOfBoundsError>` (or `T?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `a[i] = v` | `Void` | Checked element replacement | implemented |
 | `a[start:end:step]` | `Array<T>` | Copying slice (safe code) | implemented |
-| `a.fill(value)` | `Void` | Overwrite every element | specified |
-| `a.copy_from(source)` | `Void` | Equal-length bulk copy | specified |
+| `a.fill(value)` | `Void` | Overwrite every element | implemented |
+| `a.copy_from(source)` | `Void` | Equal-length bulk copy | implemented |
+| `a[start:end:step] = source` | — | Equal-length slice replacement | implemented |
+| `a.sort_unstable()` | `Void` | Sort without a stability guarantee | implemented |
 | `a.contains(value)` | `Boolean` | Membership | implemented |
-| `a.find(predicate)` | `T?` | First matching element | specified |
+| `a.find(predicate)` | `T?` | First matching element | implemented |
+| `a.position(predicate)` | `UInt64?` | Index of the first matching element | implemented |
+| `a.any(predicate)` / `a.all(predicate)` | `Boolean` | Stop at the first deciding element | implemented |
+| `a.zip(other)` | `Array<Tuple<T, U>>` | Pair elements, ending with the shorter input | implemented |
 | `a.map(fn)` | `Array<U>` | Eager transform; result length matches source | implemented |
 | `a.filter(fn)` | `Array<T>` | Eager selection; result length is dynamic | implemented |
 | `a.for_each(fn)` | `Void` | Eager side-effecting traversal | implemented |
-| `a.flat_map(fn)` | `Array<U>` | Map then flatten one level | specified |
+| `a.flat_map(fn)` | `Array<U>` | Map then flatten one level | implemented |
 | `a.reduce(initial, fn)` | `U` | Left fold over elements | implemented |
 | `a.sum()` / `a.count()` | numeric `T` / `Int32` | Numeric sum / element count | implemented |
-| `a.take(n)` | `Array<T>` | First `n` elements | specified |
-| `a.skip(n)` | `Array<T>` | Elements after the first `n` | specified |
+| `a.take(n)` | `Array<T>` | First `n` elements | implemented |
+| `a.skip(n)` | `Array<T>` | Elements after the first `n` | implemented |
 | `a.reverse()` | `Void` | Reverse this array in place | implemented |
 | `a.first()` / `a.last()` | `T?` | Read the first or last element | implemented |
 | `a.sort()` / `a.sort_by(cmp)` | `Void` | Stable natural or comparator sort in place | implemented |
+| `a.sort_with(comparator)` | `Void` | Stable sort by a negative, zero or positive result | implemented |
 | `a.collect()` | `List<T>` | Materialize a sequence pipeline as a list | implemented |
-| `a.to_list()` | `List<T>` | Materializes as a list | specified |
-| `a.to_set()` | `Set<T>` | Materializes as a set | specified |
+| `a.to_list()` | `List<T>` | Materializes as a list | implemented |
+| `a.to_set()` | `Set<T>` | Materializes as a set | implemented |
+| `a.to_array()` | `Array<T>` | Independent copy | implemented |
+| `a.to_map()` | `Map<K, V>` | From two-element tuples; a later key replaces the value | implemented |
 | `a.iterator()` | `Iterator<T>` | Lazy single-pass iterator | implemented |
 | `a.clone()` | `Array<T>` | Independent logical copy | implemented |
 | `a.to_string()` | `String` | Rendering | implemented |

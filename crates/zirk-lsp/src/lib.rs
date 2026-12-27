@@ -3943,6 +3943,25 @@ mod tests {
     }
 
     #[test]
+    fn analysis_reports_source_text_safety_diagnostics() {
+        let dir = scratch("source-text");
+        let path = dir.join("names.zrk");
+        // Two names that differ by a Cyrillic letter, then a bidirectional control.
+        let names = "fn main(): Void { mut pay = 1; mut p\u{0430}y = 2; }\n";
+        for (text, expected) in [
+            (names.to_string(), &["W0215", "W0497"][..]),
+            (format!("{names}// \u{202E}\n"), &["E0214"][..]),
+        ] {
+            let analysis = analyze(&path, &text);
+            let rendered = format!("{:?}", analysis.diagnostics);
+            for code in expected {
+                assert!(rendered.contains(code), "{code}: {rendered}");
+            }
+        }
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
     fn analysis_reports_diagnostics_for_broken_text() {
         let dir = scratch("broken");
         let path = dir.join("broken.zrk");

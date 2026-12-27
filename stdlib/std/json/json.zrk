@@ -87,6 +87,7 @@ share class JSONStreamReader {
     push_chunk(chunk: String): Result<Void, JSONStreamError> {
         if this.cancelled { return Error(JSONStreamError.Cancelled); }
         if this.finished { return Error(JSONStreamError.InvalidState); }
+        if this.handle == 0 { return Error(JSONStreamError.InvalidLimits); }
 
         inmut chunk_bytes = chunk.bytes().length as UInt64;
         if chunk_bytes > 65536 { return Error(JSONStreamError.ChunkTooLarge); }
@@ -105,6 +106,7 @@ share class JSONStreamReader {
     push_bytes(chunk: Array<Byte>): Result<Void, JSONStreamError> {
         if this.cancelled { return Error(JSONStreamError.Cancelled); }
         if this.finished { return Error(JSONStreamError.InvalidState); }
+        if this.handle == 0 { return Error(JSONStreamError.InvalidLimits); }
 
         inmut chunk_bytes = chunk.length as UInt64;
         if chunk_bytes > 65536 { return Error(JSONStreamError.ChunkTooLarge); }

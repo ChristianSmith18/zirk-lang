@@ -2480,7 +2480,7 @@ fn environment_secret_raw_binding_and_diagnostic_sinks_are_restricted() {
         "import { SecretString } from std.environment;\n\
          fn main(): Void {\n\
              mut secret = SecretString(\"do-not-read\");\n\
-             mut raw = secret.value;\n\
+             mut raw = secret.__secret_payload;\n\
              _ = raw;\n\
          }",
     )
@@ -2491,7 +2491,7 @@ fn environment_secret_raw_binding_and_diagnostic_sinks_are_restricted() {
         .output()
         .expect("check private SecretString payload field");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("value"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("__secret_payload"));
 
     std::fs::write(
         dir.join("main.zrk"),

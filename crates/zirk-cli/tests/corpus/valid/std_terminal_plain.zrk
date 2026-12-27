@@ -1,0 +1,42 @@
+// A redirected destination gets plain, escaped text and whole lines only.
+import { stdout } from std.io;
+import { Color, ColorLevel, Progress, StandardStream, Style, Terminal } from std.terminal;
+
+fn main(): Void {
+    stdout.println(Terminal.is_terminal(StandardStream.Stdout));
+    stdout.println(
+        match Terminal.color_level(StandardStream.Stdout) {
+        ColorLevel.Plain => "plain";
+        _ => "color";
+    },
+    );
+    inmut styled = Style().bold().underline().fg(Color.Red).bg(Color.Indexed(200 as UInt8)).apply(
+        "a\r\tb",
+    );
+    stdout.println(styled.render(StandardStream.Stdout));
+    stdout.println(styled);
+    stdout.print_async("suspending", 1);
+    stdout.println_async(" print", 2);
+    _ = stdout.write_async("written\n");
+    _ = stdout.flush_async();
+    match Progress.start(total: 2 as UInt64, label: "copy", stream: StandardStream.Stdout) with bar {
+        Ok(bar) => {
+            _ = bar.advance();
+            _ = bar.println("note");
+            _ = bar.advance();
+            _ = bar.finish();
+            _ = bar.advance();
+        }
+        Error(error) => stdout.println(error.to_string());
+    }
+    match Progress.start(label: "scan", stream: StandardStream.Stdout) with scan {
+        Ok(scan) => {
+            _ = scan.set(7 as UInt64);
+            _ = scan.finish();
+        }
+        Error(error) => stdout.println(error.to_string());
+    }
+    stdout.println("end");
+}
+
+main();

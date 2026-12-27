@@ -173,10 +173,25 @@ pub struct RelatedLocation {
     pub snippet: Option<Snippet>,
 }
 
+/// Whether `c` is one of the Unicode bidirectional controls, which change the
+/// order text is displayed in without changing what it means.
+pub fn is_bidi_control(c: char) -> bool {
+    matches!(
+        c,
+        '\u{061C}' | '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
+    )
+}
+
 impl Snippet {
+    /// Builds a snippet. Bidirectional controls are shown as `U+FFFD`, one
+    /// character wide, so the line reads in the order the compiler reads it.
     pub fn new(line_text: impl Into<String>, width: u32) -> Self {
+        let mut line_text = line_text.into();
+        if line_text.contains(is_bidi_control) {
+            line_text = line_text.replace(is_bidi_control, "\u{FFFD}");
+        }
         Self {
-            line_text: line_text.into(),
+            line_text,
             width: width.max(1),
             label: None,
         }

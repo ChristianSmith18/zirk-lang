@@ -9,8 +9,11 @@
 //! Deriving is not checking. Everything the checker would have rejected never
 //! reaches this point.
 
+use crate::dominators::Dominators;
 use crate::ir::*;
 
+#[path = "lower_equality.rs"]
+mod equality;
 mod temporal_library;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -191,6 +194,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             materialize_specialized_type(&mut checked, Type::of(Base::Function(*id)), substitution);
         }
     }
+    materialize_generic_class_bodies(program, &mut checked);
     let specialized: Vec<ClassType> = checked
         .generic_instances
         .clone()
@@ -434,9 +438,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     for (id, tuple) in checked.tuple_types.iter().enumerate() {
         values.push(ValueLayout {
             name: format!("Tuple({})", id),
+            // A tuple over a generic body's own `T` is never built.
             fields: tuple
                 .elements
                 .iter()
+                .filter(|&&ty| !type_contains_param(checked, ty, &mut HashSet::new()))
                 .enumerate()
                 .map(|(index, &ty)| ObjectField {
                     name: format!("_{index}"),
@@ -1802,6 +1808,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             return_type: IrType::Int(IntWidth::I64),
         },
         ExternFn {
+            name: "zirk_range_contains".to_string(),
+            params: vec![IrType::Range, IrType::Int(IntWidth::I64)],
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
             name: "zirk_range_slice".to_string(),
             params: vec![
                 IrType::Range,
@@ -2776,6 +2787,15 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `specialize_class` built its `ClassType`, so what changes here is
         // only which class id `this`/a field/a method resolves against.
         if !checked.classes[id as usize].type_params.is_empty() {
+            lower_template_static_methods(
+                &mut module,
+                checked,
+                &declarations,
+                class,
+                id,
+                instance_base,
+                enum_instance_base,
+            );
             continue;
         }
 
@@ -2800,7 +2820,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         let original = *class_decls
             .get(&instance.class)
             .expect("a checked class is declared in the program");
-        lower_class_body(
+        lower_class_body_with_substitution(
             &mut module,
             checked,
             &declarations,
@@ -2808,6 +2828,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             specialized_id,
             instance_base,
             enum_instance_base,
+            class_instance_substitution(checked, instance),
         );
     }
 
@@ -2971,79 +2992,7 @@ fn insert_safepoint_polls(module: &mut Module) {
             continue;
         }
         let count = function.blocks.len();
-        let indices: HashMap<BlockId, usize> = function
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| (block.id, index))
-            .collect();
-
-        let mut reachable = HashSet::new();
-        let mut pending = vec![function.entry];
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id) {
-                continue;
-            }
-            if let Some(&index) = indices.get(&id)
-                && let Some(terminator) = &function.blocks[index].terminator
-            {
-                pending.extend(terminator.successors());
-            }
-        }
-
-        let mut predecessors: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-        for block in &function.blocks {
-            if !reachable.contains(&block.id) {
-                continue;
-            }
-            if let Some(terminator) = &block.terminator {
-                for successor in terminator.successors() {
-                    if reachable.contains(&successor) {
-                        predecessors.entry(successor).or_default().push(block.id);
-                    }
-                }
-            }
-        }
-
-        let mut dominators: HashMap<BlockId, HashSet<BlockId>> = reachable
-            .iter()
-            .map(|&id| {
-                (
-                    id,
-                    if id == function.entry {
-                        HashSet::from([id])
-                    } else {
-                        reachable.clone()
-                    },
-                )
-            })
-            .collect();
-        loop {
-            let mut changed = false;
-            for &id in &reachable {
-                if id == function.entry {
-                    continue;
-                }
-                let preds = predecessors.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                let mut next = preds
-                    .first()
-                    .and_then(|pred| dominators.get(pred).cloned())
-                    .unwrap_or_default();
-                for pred in preds.iter().skip(1) {
-                    if let Some(pred_dominators) = dominators.get(pred) {
-                        next.retain(|candidate| pred_dominators.contains(candidate));
-                    }
-                }
-                next.insert(id);
-                if dominators.get(&id) != Some(&next) {
-                    dominators.insert(id, next);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let dominators = Dominators::new(function);
 
         let mut next_id = function
             .blocks
@@ -3055,7 +3004,7 @@ fn insert_safepoint_polls(module: &mut Module) {
         let mut splits = Vec::new();
         for source_index in 0..count {
             let source = function.blocks[source_index].id;
-            if !reachable.contains(&source) {
+            if !dominators.is_reachable(source) {
                 continue;
             }
             let mut back_edges: Vec<BlockId> = function.blocks[source_index]
@@ -3063,11 +3012,7 @@ fn insert_safepoint_polls(module: &mut Module) {
                 .as_ref()
                 .into_iter()
                 .flat_map(Terminator::successors)
-                .filter(|target| {
-                    dominators
-                        .get(&source)
-                        .is_some_and(|set| set.contains(target))
-                })
+                .filter(|&target| dominators.dominates(target, source))
                 .collect();
             back_edges.sort_unstable();
             back_edges.dedup();
@@ -3188,6 +3133,9 @@ fn synthesize_native_failure_bodies<'a>(
         (native.allocation_error, "E_ALLOCATION"),
         (native.empty_collection_error, "E_EMPTY_COLLECTION"),
         (native.iterator_invalidated, "E_ITERATOR_INVALIDATED"),
+        (native.view_invalidated, "E_VIEW_INVALIDATED"),
+        (native.empty_iteration, "E_EMPTY_ITERATION"),
+        (native.unequal_length, "E_UNEQUAL_LENGTH"),
         // `date-and-time-types`: the validation errors the `Date`/`Time`
         // constructors throw.
         (native.invalid_date, "E_INVALID_DATE"),
@@ -3213,6 +3161,7 @@ fn synthesize_native_failure_bodies<'a>(
         (native.service_capacity_error, "E_SERVICE_CAPACITY"),
         (native.service_lifecycle_error, "E_SERVICE_LIFECYCLE"),
         (native.invalid_argument, "E_INVALID_ARGUMENT"),
+        (native.stack_overflow, "E_STACK_OVERFLOW"),
         (native.permission_denied, "E_PERMISSION_DENIED"),
     ];
 
@@ -3262,6 +3211,100 @@ fn synthesize_native_failure_bodies<'a>(
 /// Lowers every constructor and method of one class declaration under `id` —
 /// shared between an ordinary class and a generic one's specialized copy,
 /// which relowers the same AST under its own id (see callers).
+/// A generic class has one copy of each `static` method whose signature does
+/// not depend on the class's type parameters: there is no instance to take
+/// them from.
+fn lower_template_static_methods<'a>(
+    module: &mut Module,
+    checked: &'a CheckedProgram,
+    declarations: &HashMap<&'a str, &'a ast::FnDecl>,
+    class: &ast::ClassDecl,
+    id: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+) {
+    let depends_on_param = |ty| type_contains_param(checked, ty, &mut HashSet::new());
+    for method in &class.methods {
+        let independent = checked.classes[id as usize]
+            .method(&method.name.name)
+            .is_some_and(|info| {
+                info.is_static
+                    && info.type_params.is_empty()
+                    && !depends_on_param(info.returns)
+                    && !info.params.iter().any(|p| depends_on_param(p.ty))
+            });
+        let Some(body) = method.body.as_ref().filter(|_| independent) else {
+            continue;
+        };
+        let lowering = FunctionLowering::new(
+            module,
+            checked,
+            declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let (lowered, lifted) = lowering.run_method(class, method, body, id, None);
+        module.functions.push(lowered);
+        module.functions.extend(lifted);
+    }
+}
+
+fn class_instance_substitution(
+    checked: &CheckedProgram,
+    instance: &zirk_sema::GenericInstance,
+) -> HashMap<u32, Type> {
+    checked.classes[instance.class as usize]
+        .type_params
+        .iter()
+        .copied()
+        .zip(instance.args.iter().copied())
+        .collect()
+}
+
+/// Interns the concrete compound types the body of every generic class
+/// instantiation needs, so that `T` may appear nested (`Fn() => Iteration<T>`).
+fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut CheckedProgram) {
+    if checked.generic_instances.is_empty() {
+        return;
+    }
+    let declarations = class_decls(program, checked);
+    // Materializing one body can intern further instances, so the length is
+    // read again on every pass.
+    let mut index = 0;
+    while index < checked.generic_instances.len() {
+        let instance = checked.generic_instances[index].clone();
+        index += 1;
+        if instance_names_parameter(checked, index - 1) {
+            continue;
+        }
+        let substitution = class_instance_substitution(checked, &instance);
+        let class = &checked.classes[instance.class as usize];
+        let mut types: Vec<Type> = class.fields.iter().map(|field| field.ty).collect();
+        for params in &class.constructors {
+            types.extend(params.iter().map(|parameter| parameter.ty));
+        }
+        for method in &class.methods {
+            types.extend(method.params.iter().map(|parameter| parameter.ty));
+            types.push(method.returns);
+        }
+        if let Some(declaration) = declarations.get(&instance.class) {
+            let span = declaration.span;
+            types.extend(
+                checked
+                    .expr_types
+                    .iter()
+                    .filter(|(at, _)| {
+                        at.file == span.file && at.start >= span.start && at.end <= span.end
+                    })
+                    .map(|(_, ty)| *ty),
+            );
+        }
+        for ty in types {
+            materialize_specialized_type(checked, ty, &substitution);
+        }
+    }
+}
+
 fn lower_class_body<'a>(
     module: &mut Module,
     checked: &'a CheckedProgram,
@@ -3270,6 +3313,29 @@ fn lower_class_body<'a>(
     id: u32,
     instance_base: u32,
     enum_instance_base: u32,
+) {
+    lower_class_body_with_substitution(
+        module,
+        checked,
+        declarations,
+        class,
+        id,
+        instance_base,
+        enum_instance_base,
+        HashMap::new(),
+    );
+}
+
+#[allow(clippy::too_many_arguments)] // The same context as `lower_class_body`.
+fn lower_class_body_with_substitution<'a>(
+    module: &mut Module,
+    checked: &'a CheckedProgram,
+    declarations: &HashMap<&'a str, &'a ast::FnDecl>,
+    class: &ast::ClassDecl,
+    id: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+    substitution: HashMap<u32, Type>,
 ) {
     // `static` fields lower to module-level getter functions, so they are
     // available without an instance.
@@ -3300,7 +3366,8 @@ fn lower_class_body<'a>(
             declarations,
             instance_base,
             enum_instance_base,
-        );
+        )
+        .with_type_substitution(substitution.clone());
         let (lowered, lifted) = lowering.run_constructor(class, constructor, id, index);
         module.functions.push(lowered);
         module.functions.extend(lifted);
@@ -3321,7 +3388,8 @@ fn lower_class_body<'a>(
             declarations,
             instance_base,
             enum_instance_base,
-        );
+        )
+        .with_type_substitution(substitution.clone());
         let (lowered, lifted) = lowering.run_method(class, method, body, id, None);
         module.functions.push(lowered);
         module.functions.extend(lifted);
@@ -4062,10 +4130,11 @@ fn materialize_specialized_type(
     if let Base::Param(id) = ty.base
         && let Some(replacement) = substitution.get(&id).copied()
     {
+        // A `T` bound to a nullable argument stays nullable.
         return if ty.nullable {
             replacement.as_nullable()
         } else {
-            replacement.without_null()
+            replacement
         };
     }
 
@@ -4837,18 +4906,24 @@ fn specialize_class(
         .collect();
     let specialized_id = checked.classes.len() as u32 + index as u32;
 
-    let substitute = |ty: Type| -> Type {
-        if let Base::Param(id) = ty.base
-            && let Some(&(_, replacement)) = subst.iter().find(|(pid, _)| *pid == id)
-        {
-            return if ty.nullable {
-                replacement.as_nullable()
-            } else {
-                replacement
-            };
-        }
-        ty
-    };
+    let map: HashMap<u32, Type> = subst.iter().copied().collect();
+    let substitute = |ty: Type| -> Type { substitute_specialized_type(checked, ty, &map) };
+    // An instance over another template's `T` only holds its id slot: it has
+    // no layout or members, since nothing ever constructs it.
+    if instance_names_parameter(checked, index) {
+        return ClassType {
+            name: format!("{}${}", original.name, index),
+            fields: Vec::new(),
+            constructors: Vec::new(),
+            methods: Vec::new(),
+            contracts: Vec::new(),
+            contract_instances: Vec::new(),
+            base: None,
+            abstract_bases: Vec::new(),
+            type_params: Vec::new(),
+            ..original.clone()
+        };
+    }
 
     ClassType {
         name: format!("{}${}", original.name, index),
@@ -5815,6 +5890,11 @@ struct FunctionLowering<'a> {
     enum_instance_base: u32,
     /// Concrete type arguments for one monomorphized generic function body.
     type_substitution: HashMap<u32, Type>,
+    /// The slots of `inmut` locals.
+    read_only_slots: HashSet<SlotId>,
+    /// While a `?.` access on a runtime type is lowered, the slot holding its
+    /// receiver's present value, keyed by the receiver's span.
+    present_receivers: HashMap<Span, SlotId>,
 
     slots: Vec<Slot>,
     blocks: Vec<Block>,
@@ -5930,11 +6010,6 @@ struct UnsafeFrame {
     /// block and must be journaled (design D1); a slot at or above the
     /// boundary was declared inside the block itself and is exempt.
     slot_boundary: u32,
-    /// Set once a `commit {}` nested directly inside this block has already
-    /// durably committed this journal (design D2): the handle is freed at
-    /// that point, so neither a further `JournalRecord` nor this block's
-    /// own fall-through/rollback exit may touch it again.
-    committed: bool,
     /// Push order relative to `try_stack` frames — see `TryFrame::pushed_at`.
     pushed_at: u64,
 }
@@ -6266,6 +6341,8 @@ impl<'a> FunctionLowering<'a> {
             instance_base,
             enum_instance_base,
             type_substitution: HashMap::new(),
+            read_only_slots: HashSet::new(),
+            present_receivers: HashMap::new(),
             slots: Vec::new(),
             blocks: Vec::new(),
             current: BlockId(0),
@@ -6585,7 +6662,8 @@ impl<'a> FunctionLowering<'a> {
     /// must retain this bit before looking up the checker-interned shape.
     fn resolve_written_type_with_nullability(&self, reference: &ast::TypeRef) -> Type {
         let mut ty = self.resolve_written_type(reference);
-        ty.nullable = reference.nullable;
+        // A name may already stand for a nullable type: a `T` bound to one.
+        ty.nullable |= reference.nullable;
         ty
     }
 
@@ -7066,6 +7144,15 @@ impl<'a> FunctionLowering<'a> {
             if let Some(ty) = Type::from_name(&reference.name) {
                 return ty;
             }
+            // `T` inside a specialized generic body names its concrete argument.
+            if reference.arguments.is_empty()
+                && let Some((_, argument)) = self
+                    .type_substitution
+                    .iter()
+                    .find(|(id, _)| self.checked.type_params[**id as usize].name == reference.name)
+            {
+                return *argument;
+            }
             // A `type` alias is transparent (roadmap Phase 7): it expands to the
             // target it was declared with, resolved here the same way the
             // checker's own `resolve_type` does — cycles were already rejected
@@ -7109,6 +7196,29 @@ impl<'a> FunctionLowering<'a> {
                     .position(|gi| gi.enum_id == id as u32 && gi.args == args)
                     .expect("the checker interned every instantiation it type-checked");
                 return Type::of(Base::EnumInstance(instance as u32));
+            }
+            if !reference.arguments.is_empty()
+                && let Some(id) = self
+                    .checked
+                    .contracts
+                    .iter()
+                    .position(|c| c.name == declared)
+            {
+                let args: Vec<Type> = reference
+                    .arguments
+                    .iter()
+                    .map(|a| self.resolve_written_type_with_nullability(a))
+                    .collect();
+                if let Some(instance) = self
+                    .checked
+                    .contract_instances
+                    .iter()
+                    .position(|ci| ci.contract == id as u32 && ci.args == args)
+                {
+                    let mut ty = Type::of(Base::ContractInstance(instance as u32));
+                    ty.nullable = reference.nullable;
+                    return ty;
+                }
             }
             if let Some(id) = self.checked.classes.iter().position(|c| c.name == declared) {
                 let class = &self.checked.classes[id];
@@ -7308,6 +7418,38 @@ impl<'a> FunctionLowering<'a> {
 
         let slot = self.declare_slot("<arg>", ty, expr.span());
         self.emit_effect(InstKind::Store(slot, value), expr.span());
+        Held::Spilled(slot, ty)
+    }
+
+    /// Fills the parameters a call omits with what `default` lowers for them,
+    /// in declaration order. A default may open blocks, so when one is needed
+    /// every argument is parked in a slot, the ones already computed too.
+    fn hold_omitted(
+        &mut self,
+        arguments: &mut [Option<Held>],
+        span: Span,
+        mut default: impl FnMut(&mut Self, usize) -> (Operand, IrType),
+    ) {
+        if arguments.iter().all(Option::is_some) {
+            return;
+        }
+        for held in arguments.iter_mut().flatten() {
+            if let Held::Value(value) = *held {
+                let ty = self.type_of_operand(value);
+                *held = self.park(value, ty, span);
+            }
+        }
+        for (index, argument) in arguments.iter_mut().enumerate() {
+            if argument.is_none() {
+                let (value, ty) = default(self, index);
+                *argument = Some(self.park(value, ty, span));
+            }
+        }
+    }
+
+    fn park(&mut self, value: Operand, ty: IrType, span: Span) -> Held {
+        let slot = self.declare_slot("<arg>", ty, span);
+        self.emit_effect(InstKind::Store(slot, value), span);
         Held::Spilled(slot, ty)
     }
 
@@ -7973,6 +8115,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = cancelled_entry;
         self.terminate(Terminator::Cancel);
         self.current = body_entry;
+        self.lower_stack_check(function.span);
 
         let has_unmaterialized_decorator_member = self
             .checked
@@ -8078,6 +8221,7 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
 
         self.current_class = Some(id);
+        self.lower_stack_check(constructor.span);
         let this = self.declare_slot("this", IrType::Object(id), class.name.span);
         self.initialize_defaults(this, id, class.name.span);
 
@@ -8218,6 +8362,7 @@ impl<'a> FunctionLowering<'a> {
         let entry = self.new_block();
         self.current = entry;
         self.scopes.push(HashMap::new());
+        self.lower_stack_check(method.span);
 
         let this = self.declare_slot("this", IrType::Contract(id), contract.name.span);
 
@@ -8429,6 +8574,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = entry;
         self.scopes.push(HashMap::new());
         self.current_class = Some(id);
+        self.lower_stack_check(method.span);
 
         // A record's method receives `this` by value too
         // (roadmap task 11.5): there is nothing to point at.
@@ -8808,7 +8954,15 @@ impl<'a> FunctionLowering<'a> {
 
     fn lower_stmt(&mut self, stmt: &ast::Stmt) {
         match stmt {
-            ast::Stmt::Let(s) => self.lower_let(s),
+            ast::Stmt::Let(s) => {
+                self.lower_let(s);
+                if s.mutability != ast::Mutability::Mutable
+                    && let ast::Pattern::Binding(name) = &s.pattern
+                    && let Some(slot) = self.try_lookup_slot(&name.name)
+                {
+                    self.read_only_slots.insert(slot);
+                }
+            }
             ast::Stmt::MultiLet(s) => self.lower_multi_let(s),
             ast::Stmt::Assign(s) => self.lower_assign(s),
             ast::Stmt::MultiAssign(s) => self.lower_multi_assign(s),
@@ -9045,6 +9199,7 @@ impl<'a> FunctionLowering<'a> {
                 }
                 self.native_slice_element_type(receiver_ty)
             }
+            ast::AssignTarget::Slice(slice) => self.type_of(&slice.receiver, slice.receiver.span()),
         }
     }
 
@@ -9063,6 +9218,9 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) {
         match target {
+            ast::AssignTarget::Slice(slice) => {
+                self.lower_slice_assign(slice, None, Some(value), span);
+            }
             ast::AssignTarget::Name(name) => {
                 let slot = self.lookup_slot(&name.name);
                 let ty = self.slot_type(slot);
@@ -9163,7 +9321,13 @@ impl<'a> FunctionLowering<'a> {
                 continue;
             }
 
-            let ty = self.assign_target_type(&stmt.targets[i]);
+            // A slice takes an `Array` or a `List`, so the source keeps its
+            // own type.
+            let ty = if matches!(stmt.targets[i], ast::AssignTarget::Slice(_)) {
+                self.type_of(&stmt.values[i], stmt.values[i].span())
+            } else {
+                self.assign_target_type(&stmt.targets[i])
+            };
             let value = self.lower_expr_as(&stmt.values[i], ty);
             let slot = self.declare_slot("<multi_assign_tmp>", ty, stmt.values[i].span());
             self.emit_effect(InstKind::Store(slot, value), stmt.values[i].span());
@@ -9221,6 +9385,9 @@ impl<'a> FunctionLowering<'a> {
             // one), which is exactly the point (roadmap Phase 4a).
             ast::AssignTarget::Name(name) if name.name == "_" => {
                 self.lower_expr(&stmt.value);
+            }
+            ast::AssignTarget::Slice(slice) => {
+                self.lower_slice_assign(slice, Some(&stmt.value), None, stmt.span);
             }
             ast::AssignTarget::Name(name) => {
                 let slot = self.lookup_slot(&name.name);
@@ -9681,6 +9848,13 @@ impl<'a> FunctionLowering<'a> {
         if let ast::Expr::Range(range) = &stmt.iterable {
             return self.lower_for_in_range(stmt, range);
         }
+        if self
+            .checked
+            .for_in_iterators
+            .contains(&stmt.iterable.span())
+        {
+            return self.lower_for_in_iterable(stmt);
+        }
         let iterable_ty = self.type_of(&stmt.iterable, stmt.iterable.span());
         if iterable_ty == IrType::String {
             return self.lower_for_in_string(stmt);
@@ -9768,7 +9942,14 @@ impl<'a> FunctionLowering<'a> {
             self.emit_effect(InstKind::Store(step, one), span);
             self.terminate(Terminator::Jump(joined));
             self.current = backward;
-            let minus_one = self.const_int_at(-1, element, span);
+            // An unsigned element holds the backward step wrapped.
+            let wrapped = match element {
+                IrType::Int(width) if !width.signed() => {
+                    (u128::MAX >> (128 - width.bits())) as i128
+                }
+                _ => -1,
+            };
+            let minus_one = self.const_int_at(wrapped, element, span);
             self.emit_effect(InstKind::Store(step, minus_one), span);
             self.terminate(Terminator::Jump(joined));
             self.current = joined;
@@ -9787,6 +9968,7 @@ impl<'a> FunctionLowering<'a> {
         );
         let zero_fail = self.new_block();
         let direction_check = self.new_block();
+        let normalized = self.new_block();
         self.terminate(Terminator::Branch {
             condition: zero_step,
             then_block: zero_fail,
@@ -9801,6 +9983,17 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(direction_check));
 
         self.current = direction_check;
+        // An omitted step was inferred from the bounds, so it cannot disagree
+        // with them, and `-1` of an unsigned element is not a negative number.
+        if range.step.is_none() {
+            self.terminate(Terminator::Jump(normalized));
+            self.current = normalized;
+            return (
+                self.emit(InstKind::Load(start), element, span),
+                self.emit(InstKind::Load(end), element, span),
+                self.emit(InstKind::Load(step), element, span),
+            );
+        }
         let start_value = self.emit(InstKind::Load(start), element, span);
         let end_value = self.emit(InstKind::Load(end), element, span);
         let step_value = self.emit(InstKind::Load(step), element, span);
@@ -9869,7 +10062,6 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let direction_fail = self.new_block();
-        let normalized = self.new_block();
         self.terminate(Terminator::Branch {
             condition: wrong_direction,
             then_block: direction_fail,
@@ -9908,10 +10100,12 @@ impl<'a> FunctionLowering<'a> {
                 IrType::Int(IntWidth::I64),
                 stmt.span,
             );
-            if element == IrType::Int(IntWidth::I64) {
+            if name == "zirk_range_step" && element != IrType::Int(IntWidth::I64) {
+                this.emit(InstKind::IntCast(value), element, stmt.span)
+            } else if name == "zirk_range_step" {
                 value
             } else {
-                this.emit(InstKind::IntCast(value), element, stmt.span)
+                this.range_word_to_element(value, element, stmt.span)
             }
         };
         let start = getter(self, "zirk_range_start");
@@ -9996,6 +10190,36 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(ok_block));
         self.current = ok_block;
 
+        // Which way the loop walks. An unsigned element has no negative step
+        // to read it from, so its bounds say it.
+        let walks = self.declare_slot("<range forward>", IrType::Boolean, stmt.span);
+        let forward = if matches!(element, IrType::Int(width) if !width.signed()) {
+            let last = self.emit(InstKind::Load(limit), element, stmt.span);
+            let first = self.emit(InstKind::Load(binding), element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::GtEq,
+                    left: last,
+                    right: first,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        } else {
+            let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
+            let zero = self.const_int_at(0, element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Gt,
+                    left: stride_value,
+                    right: zero,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        };
+        self.emit_effect(InstKind::Store(walks, forward), stmt.span);
+
         let header = self.new_block();
         let body_block = self.new_block();
         let step_block = self.new_block();
@@ -10035,17 +10259,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Boolean,
             stmt.span,
         );
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let zero = self.const_int_at(0, element, stmt.span);
-        let forward = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Gt,
-                left: stride_value,
-                right: zero,
-            },
-            IrType::Boolean,
-            stmt.span,
-        );
+        let forward = self.emit(InstKind::Load(walks), IrType::Boolean, stmt.span);
         let backward = self.emit(
             InstKind::Unary {
                 op: UnaryOp::Not,
@@ -10102,22 +10316,152 @@ impl<'a> FunctionLowering<'a> {
         self.loops.pop();
 
         self.current = step_block;
-        let value = self.emit(InstKind::Load(binding), element, stmt.span);
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let next = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: value,
-                right: stride_value,
-            },
+        self.lower_range_advance(
+            binding,
+            stride,
+            walks,
             element,
+            header,
+            continue_block,
             stmt.span,
         );
-        self.emit_effect(InstKind::Store(binding, next), stmt.span);
-        self.terminate(Terminator::Jump(header));
 
         self.current = continue_block;
         self.scopes.pop();
+    }
+
+    /// Takes the loop one stride further, or ends it when the element type
+    /// has no value that far: a range that reaches the last value of its type
+    /// has nothing further to yield. Nothing here can overflow.
+    #[allow(clippy::too_many_arguments)]
+    fn lower_range_advance(
+        &mut self,
+        binding: SlotId,
+        stride: SlotId,
+        walks: SlotId,
+        element: IrType,
+        header: BlockId,
+        after: BlockId,
+        span: Span,
+    ) {
+        let (bits, signed) = match element {
+            IrType::Int(width) => (width.bits(), width.signed()),
+            _ => (64, true),
+        };
+        let (lowest, highest) = if signed {
+            let highest = i128::MAX >> (128 - bits);
+            (-highest - 1, highest)
+        } else {
+            (0, ((u128::MAX >> (128 - bits)) as i128))
+        };
+        let forward = self.emit(InstKind::Load(walks), IrType::Boolean, span);
+        let ascending = self.new_block();
+        let descending = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: forward,
+            then_block: ascending,
+            else_block: descending,
+        });
+        // Both directions share one back edge, and so one safepoint poll.
+        let again = self.new_block();
+        for (block, is_ascending) in [(ascending, true), (descending, false)] {
+            self.current = block;
+            let load = |this: &mut Self, slot| this.emit(InstKind::Load(slot), element, span);
+            let binary = |this: &mut Self, op, left, right, ty| {
+                this.emit(InstKind::Binary { op, left, right }, ty, span)
+            };
+            // An unsigned stride that walks down is stored wrapped, so its
+            // magnitude is what remains up to the top of the type.
+            let (room, step_op, amount) = if is_ascending {
+                let step = load(self, stride);
+                let top = self.const_int_at(highest, element, span);
+                let edge = binary(self, BinaryOp::Sub, top, step, element);
+                let current = load(self, binding);
+                let room = binary(self, BinaryOp::LtEq, current, edge, IrType::Boolean);
+                (room, BinaryOp::Add, load(self, stride))
+            } else if signed {
+                let step = load(self, stride);
+                let bottom = self.const_int_at(lowest, element, span);
+                let edge = binary(self, BinaryOp::Sub, bottom, step, element);
+                let current = load(self, binding);
+                let room = binary(self, BinaryOp::GtEq, current, edge, IrType::Boolean);
+                (room, BinaryOp::Add, load(self, stride))
+            } else {
+                let step = load(self, stride);
+                let top = self.const_int_at(highest, element, span);
+                let below = binary(self, BinaryOp::Sub, top, step, element);
+                let one = self.const_int_at(1, element, span);
+                let magnitude = binary(self, BinaryOp::Add, below, one, element);
+                let magnitude = self.spill(magnitude, element, span);
+                let edge = load(self, magnitude);
+                let current = load(self, binding);
+                let room = binary(self, BinaryOp::GtEq, current, edge, IrType::Boolean);
+                (room, BinaryOp::Sub, load(self, magnitude))
+            };
+            let amount = self.spill(amount, element, span);
+            let go_on = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: room,
+                then_block: go_on,
+                else_block: after,
+            });
+            self.current = go_on;
+            let current = load(self, binding);
+            let amount = load(self, amount);
+            let next = binary(self, step_op, current, amount, element);
+            self.emit_effect(InstKind::Store(binding, next), span);
+            self.terminate(Terminator::Jump(again));
+        }
+        self.current = again;
+        self.terminate(Terminator::Jump(header));
+    }
+
+    /// The range words are `i64`; a `UInt64` bound is stored biased so that
+    /// signed comparisons order it.
+    fn range_element_to_word(&mut self, value: Operand, element: IrType, span: Span) -> Operand {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        if element == i64_ty {
+            return value;
+        }
+        let value = if element == IrType::Int(IntWidth::U64) {
+            self.flip_top_bit(value, span)
+        } else {
+            value
+        };
+        self.emit(InstKind::IntCast(value), i64_ty, span)
+    }
+
+    /// The element a stored bound stands for. A step is never biased: read it
+    /// with a plain cast.
+    pub(super) fn range_word_to_element(
+        &mut self,
+        word: Operand,
+        element: IrType,
+        span: Span,
+    ) -> Operand {
+        if element == IrType::Int(IntWidth::I64) {
+            return word;
+        }
+        let value = self.emit(InstKind::IntCast(word), element, span);
+        if element == IrType::Int(IntWidth::U64) {
+            self.flip_top_bit(value, span)
+        } else {
+            value
+        }
+    }
+
+    fn flip_top_bit(&mut self, value: Operand, span: Span) -> Operand {
+        let u64_ty = IrType::Int(IntWidth::U64);
+        let top = self.const_int_at(1 << 63, u64_ty, span);
+        self.emit(
+            InstKind::Binary {
+                op: BinaryOp::BitXor,
+                left: value,
+                right: top,
+            },
+            u64_ty,
+            span,
+        )
     }
 
     /// The value-form twin of [`Self::emit_range_loop`]: `inclusive` is
@@ -10180,6 +10524,36 @@ impl<'a> FunctionLowering<'a> {
         self.throw_native_failure(invalid_step, "a range's step cannot be zero", stmt.span);
         self.terminate(Terminator::Jump(ok_block));
         self.current = ok_block;
+
+        // Which way the loop walks. An unsigned element has no negative step
+        // to read it from, so its bounds say it.
+        let walks = self.declare_slot("<range forward>", IrType::Boolean, stmt.span);
+        let forward = if matches!(element, IrType::Int(width) if !width.signed()) {
+            let last = self.emit(InstKind::Load(limit), element, stmt.span);
+            let first = self.emit(InstKind::Load(binding), element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::GtEq,
+                    left: last,
+                    right: first,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        } else {
+            let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
+            let zero = self.const_int_at(0, element, stmt.span);
+            self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Gt,
+                    left: stride_value,
+                    right: zero,
+                },
+                IrType::Boolean,
+                stmt.span,
+            )
+        };
+        self.emit_effect(InstKind::Store(walks, forward), stmt.span);
 
         let header = self.new_block();
         let body_block = self.new_block();
@@ -10296,17 +10670,7 @@ impl<'a> FunctionLowering<'a> {
         );
 
         // The step's sign picks which direction's test answers.
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let zero = self.const_int_at(0, element, stmt.span);
-        let forward = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Gt,
-                left: stride_value,
-                right: zero,
-            },
-            IrType::Boolean,
-            stmt.span,
-        );
+        let forward = self.emit(InstKind::Load(walks), IrType::Boolean, stmt.span);
         let backward = self.emit(
             InstKind::Unary {
                 op: UnaryOp::Not,
@@ -10363,19 +10727,15 @@ impl<'a> FunctionLowering<'a> {
         self.loops.pop();
 
         self.current = step_block;
-        let value = self.emit(InstKind::Load(binding), element, stmt.span);
-        let stride_value = self.emit(InstKind::Load(stride), element, stmt.span);
-        let next = self.emit(
-            InstKind::Binary {
-                op: BinaryOp::Add,
-                left: value,
-                right: stride_value,
-            },
+        self.lower_range_advance(
+            binding,
+            stride,
+            walks,
             element,
+            header,
+            continue_block,
             stmt.span,
         );
-        self.emit_effect(InstKind::Store(binding, next), stmt.span);
-        self.terminate(Terminator::Jump(header));
 
         self.current = continue_block;
         self.scopes.pop();
@@ -10383,10 +10743,28 @@ impl<'a> FunctionLowering<'a> {
 
     /// Lowers `for x in arrayOrList { ... }` using a counter and the
     /// collection's own length instruction.
+    /// Remembers a collection and its structural version at the start of a
+    /// loop over it, so each turn can tell whether it changed shape.
+    fn guard_iteration(
+        &mut self,
+        source: Operand,
+        source_ty: IrType,
+        read_version: fn(Operand) -> InstKind,
+        span: Span,
+    ) -> (SlotId, SlotId, fn(Operand) -> InstKind) {
+        let u64_ty = IrType::Int(IntWidth::U64);
+        let source_slot = self.declare_slot("<iterated source>", source_ty, span);
+        self.emit_effect(InstKind::Store(source_slot, source), span);
+        let version = self.emit(read_version(source), u64_ty, span);
+        let version_slot = self.declare_slot("<iterated version>", u64_ty, span);
+        self.emit_effect(InstKind::Store(version_slot, version), span);
+        (source_slot, version_slot, read_version)
+    }
+
     fn lower_for_in_array_list(&mut self, stmt: &ast::ForInStmt, iterable_ty: IrType) {
         self.scopes.push(HashMap::new());
 
-        let (iterable, stored_ty, element_ty, map_iterator_guard) = if let Some(
+        let (iterable, stored_ty, element_ty, iterator_guard) = if let Some(
             Base::Deque(id) | Base::Queue(id) | Base::Stack(id) | Base::PriorityQueue(id),
         ) = self
             .checked
@@ -10420,12 +10798,25 @@ impl<'a> FunctionLowering<'a> {
                 stmt.span,
             );
             self.emit_effect(InstKind::Store(version_slot, version), stmt.span);
-            let element = self.module.list_types[id as usize];
+            // Inside a specialized generic body the checked id still names
+            // the type parameter; the lowered type has the concrete element.
+            let element = match iterable_ty {
+                IrType::List(concrete) => self.module.list_types[concrete as usize],
+                _ => self.module.list_types[id as usize],
+            };
             (
                 deque,
                 iterable_ty,
                 element,
-                Some((deque_slot, version_slot, true, is_priority_queue)),
+                Some((
+                    deque_slot,
+                    version_slot,
+                    if is_priority_queue {
+                        InstKind::PriorityQueueVersion as fn(Operand) -> InstKind
+                    } else {
+                        InstKind::DequeVersion
+                    },
+                )),
             )
         } else if let IrType::Map(id) = iterable_ty {
             let map = self.lower_expr(&stmt.iterable);
@@ -10468,10 +10859,15 @@ impl<'a> FunctionLowering<'a> {
                 snapshot,
                 IrType::Array(array_id),
                 element,
-                Some((map_slot, version_slot, false, false)),
+                Some((
+                    map_slot,
+                    version_slot,
+                    InstKind::MapVersion as fn(Operand) -> InstKind,
+                )),
             )
         } else if let IrType::Set(id) = iterable_ty {
             let set = self.lower_expr(&stmt.iterable);
+            let guard = self.guard_iteration(set, iterable_ty, InstKind::SetVersion, stmt.span);
             let element = self.module.set_types[id as usize];
             let array_id = self.array_id_for(element);
             let snapshot = self.emit(
@@ -10479,11 +10875,15 @@ impl<'a> FunctionLowering<'a> {
                 IrType::Array(array_id),
                 stmt.iterable.span(),
             );
-            (snapshot, IrType::Array(array_id), element, None)
+            (snapshot, IrType::Array(array_id), element, Some(guard))
         } else {
             let iterable = self.lower_expr(&stmt.iterable);
             let element = self.array_list_element_type(iterable_ty);
-            (iterable, iterable_ty, element, None)
+            // An array cannot change shape, so only a list needs the check.
+            let guard = matches!(iterable_ty, IrType::List(_)).then(|| {
+                self.guard_iteration(iterable, iterable_ty, InstKind::ListVersion, stmt.span)
+            });
+            (iterable, iterable_ty, element, guard)
         };
         let iterable_slot = self.declare_slot("<iterable>", stored_ty, stmt.iterable.span());
         self.emit_effect(InstKind::Store(iterable_slot, iterable), stmt.span);
@@ -10523,21 +10923,10 @@ impl<'a> FunctionLowering<'a> {
 
         self.current = header;
         let condition_block =
-            if let Some((source_slot, version_slot, is_deque, is_priority_queue)) =
-                map_iterator_guard
-            {
+            if let Some((source_slot, version_slot, read_version)) = iterator_guard {
                 let source = self.emit(InstKind::Load(source_slot), iterable_ty, stmt.span);
-                let actual_version = self.emit(
-                    if is_priority_queue {
-                        InstKind::PriorityQueueVersion(source)
-                    } else if is_deque {
-                        InstKind::DequeVersion(source)
-                    } else {
-                        InstKind::MapVersion(source)
-                    },
-                    IrType::Int(IntWidth::U64),
-                    stmt.span,
-                );
+                let actual_version =
+                    self.emit(read_version(source), IrType::Int(IntWidth::U64), stmt.span);
                 let expected_version = self.emit(
                     InstKind::Load(version_slot),
                     IrType::Int(IntWidth::U64),
@@ -10795,24 +11184,35 @@ impl<'a> FunctionLowering<'a> {
         let element_ty = self.module.enums[iteration_id as usize].fields[item_field as usize].ty;
 
         // `it.iterator()`, called once — not on every pass, the same reason
-        // an ordinary range's own end is evaluated once above.
+        // an ordinary range's own end is evaluated once above. A source that
+        // is already an `Iterator<T>` is advanced as it is.
         let iterable = self.lower_expr(&stmt.iterable);
-        let iterator_index = self.checked.contracts[iterable_contract as usize]
-            .method("iterator")
-            .expect("`Iterable<T>` always declares `iterator`")
-            .index as u32;
-        let iterator_ty = IrType::Contract(iterator_contract);
-        let iterator = self.emit(
-            InstKind::CallContract {
-                object: iterable,
-                contract: iterable_contract,
-                index: iterator_index,
-                specialization: None,
-                args: Vec::new(),
-            },
-            iterator_ty,
-            stmt.span,
-        );
+        let (iterator, iterator_ty) = if self
+            .checked
+            .for_in_iterators
+            .contains(&stmt.iterable.span())
+        {
+            (iterable, self.type_of_operand(iterable))
+        } else {
+            let iterator_index = self.checked.contracts[iterable_contract as usize]
+                .method("iterator")
+                .expect("`Iterable<T>` always declares `iterator`")
+                .index as u32;
+            let iterator_ty = IrType::Contract(iterator_contract);
+            let iterator = self.emit(
+                InstKind::CallContract {
+                    object: iterable,
+                    contract: iterable_contract,
+                    index: iterator_index,
+                    specialization: None,
+                    args: Vec::new(),
+                },
+                iterator_ty,
+                stmt.span,
+            );
+            let iterator = self.lower_throws_check(iterator, iterator_ty, stmt.span);
+            (iterator, iterator_ty)
+        };
         let iterator_slot = self.declare_slot("<iterator>", iterator_ty, stmt.span);
         self.emit_effect(InstKind::Store(iterator_slot, iterator), stmt.span);
 
@@ -10843,6 +11243,7 @@ impl<'a> FunctionLowering<'a> {
             iteration_ty,
             stmt.span,
         );
+        let iteration = self.lower_throws_check(iteration, iteration_ty, stmt.span);
         let iteration_slot = self.declare_slot("<iteration>", iteration_ty, stmt.span);
         self.emit_effect(InstKind::Store(iteration_slot, iteration), stmt.span);
 
@@ -10983,6 +11384,10 @@ impl<'a> FunctionLowering<'a> {
     /// their lexical `pushed_at` order, the same as a propagating exception
     /// does (`Self::lower_pending_exception_dispatch`, roadmap Phase 4e,
     /// design D2).
+    ///
+    /// The path that runs this cleanup always leaves the frames it cleans,
+    /// so the live stacks are left as they were: code lowered afterwards
+    /// belongs to other paths, which still hold open journals.
     fn run_exit_cleanup(&mut self, try_depth: usize, unsafe_depth: usize, span: Span) {
         enum Scope {
             Try(TryFrame),
@@ -11010,7 +11415,6 @@ impl<'a> FunctionLowering<'a> {
 
         let full_try_stack = std::mem::take(&mut self.try_stack);
         let full_unsafe_stack = std::mem::take(&mut self.unsafe_stack);
-        let mut rolled_back: Vec<SlotId> = Vec::new();
 
         for index in (0..scopes.len()).rev() {
             let mut outer_try = Vec::new();
@@ -11029,34 +11433,27 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
-                    if !frame.committed {
-                        let journal = self.emit(
-                            InstKind::Load(frame.journal_slot),
-                            IrType::JournalHandle,
-                            span,
-                        );
-                        self.emit_effect(InstKind::JournalRollback(journal), span);
-                        rolled_back.push(frame.journal_slot);
-                    }
+                    let journal = frame.journal_slot;
+                    self.emit_effect(InstKind::JournalRollback { journal }, span);
                 }
             }
         }
 
         self.try_stack = full_try_stack;
         self.unsafe_stack = full_unsafe_stack;
-
-        for slot in rolled_back {
-            for frame in self.unsafe_stack.iter_mut() {
-                if frame.journal_slot == slot {
-                    frame.committed = true;
-                }
-            }
-        }
     }
 
     // --- Expressions ------------------------------------------------------
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
+        if let Some(&slot) = self.present_receivers.get(&expr.span()) {
+            return self.emit(InstKind::Load(slot), self.slot_type(slot), expr.span());
+        }
+        // The one place a narrowed nullable local or field is unwrapped, so
+        // every read of it sees the present value.
+        if let Some(narrowed) = self.narrowed_place_type(expr) {
+            return self.lower_narrowed_read(expr, narrowed);
+        }
         if let ast::Expr::Call(call) = expr
             && self.is_ordered_sequence_method_call(call)
         {
@@ -11433,6 +11830,30 @@ impl<'a> FunctionLowering<'a> {
                     && matches!(self.type_of(&e.left, e.left.span()), IrType::Value(_)) =>
             {
                 self.lower_tuple_equality(e, span)
+            }
+
+            ast::Expr::Binary(e)
+                if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
+                    && !matches!(&*e.right, ast::Expr::Null(_))
+                    && !matches!(&*e.left, ast::Expr::Null(_))
+                    && Self::has_content_equality(self.type_of(&e.left, e.left.span())) =>
+            {
+                let ty = self.type_of(&e.left, e.left.span());
+                let held = self.lower_and_hold(&e.left, self.opens_blocks(&e.right));
+                let right = self.lower_expr_as(&e.right, ty);
+                let left = self.reload(held, e.left.span());
+                let result = self.lower_content_equality(ty, left, right, span);
+                if e.op == ast::BinaryOp::NotEq {
+                    return self.emit(
+                        InstKind::Unary {
+                            op: UnaryOp::Not,
+                            operand: result,
+                        },
+                        IrType::Boolean,
+                        span,
+                    );
+                }
+                result
             }
 
             ast::Expr::Binary(e)
@@ -11926,6 +12347,37 @@ impl<'a> FunctionLowering<'a> {
                         returns,
                         span,
                     );
+                }
+                if let Some(binding) = self.checked.standard_terminal_calls.get(&e.span) {
+                    let semantic = self
+                        .checked
+                        .result_projections
+                        .get(&e.span)
+                        .copied()
+                        .unwrap_or(self.checked.expr_types[&e.span]);
+                    let returns = self.ir_type(semantic);
+                    let argument_types = e
+                        .args
+                        .iter()
+                        .map(|argument| {
+                            self.ir_type(self.checked.expr_types[&argument.value.span()])
+                        })
+                        .collect::<Vec<_>>();
+                    let args = self.lower_held_args(&e.args, &argument_types);
+                    let result = self.emit(
+                        InstKind::StreamCall {
+                            binding: binding.clone(),
+                            args,
+                        },
+                        returns,
+                        span,
+                    );
+                    // A cancelled wait delivers the cancellation here.
+                    return if binding == "std.terminal.read_key_async" {
+                        self.lower_throws_check(result, returns, span)
+                    } else {
+                        result
+                    };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
@@ -13687,8 +14139,8 @@ impl<'a> FunctionLowering<'a> {
                                 [credentials_class_id as usize]
                                 .fields
                                 .iter()
-                                .position(|field| field.name == "value")
-                                .expect("bundled SecretString exposes its private value field")
+                                .position(crate::ir::ObjectField::is_concealed)
+                                .expect("bundled SecretString declares its payload field")
                                 as u32;
                             let proxy_credentials = self.emit(
                                 InstKind::LoadField {
@@ -13998,8 +14450,8 @@ impl<'a> FunctionLowering<'a> {
                             let value_index = secret_layout
                                 .fields
                                 .iter()
-                                .position(|field| field.name == "value")
-                                .expect("bundled SecretString exposes its private value field")
+                                .position(crate::ir::ObjectField::is_concealed)
+                                .expect("bundled SecretString declares its payload field")
                                 as u32;
                             let secret_value = self.emit(
                                 InstKind::LoadField {
@@ -14554,6 +15006,84 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.server.serve_listener" | "std.http.server.serve_tls_listener" => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("HTTP serving returns a typed Result enum")
+                            };
+                            // An argument may call and so move to another
+                            // block: hold each one until all are lowered.
+                            let listener = self.lower_expr(&e.args[0].value);
+                            let listener_ty = self.type_of_operand(listener);
+                            let IrType::Object(listener_class_id) = listener_ty else {
+                                unreachable!("HTTP serving receives a listener object")
+                            };
+                            let listener_slot = self.spill(listener, listener_ty, span);
+                            let u64_ty = IrType::Int(IntWidth::U64);
+                            let mut slots = [listener_slot; 6];
+                            for (slot, arg) in slots.iter_mut().zip(&e.args[1..7]) {
+                                let value = self.lower_expr_as(&arg.value, u64_ty);
+                                *slot = self.spill(value, u64_ty, span);
+                            }
+                            let callback = self.lower_expr(&e.args[7].value);
+                            let [
+                                control_handle,
+                                max_accepted,
+                                max_connections,
+                                max_handlers,
+                                header_timeout_ms,
+                                drain_timeout_ms,
+                            ] = slots.map(|slot| self.emit(InstKind::Load(slot), u64_ty, span));
+                            let listener =
+                                self.emit(InstKind::Load(listener_slot), listener_ty, span);
+                            let handle_index = self.module.objects[listener_class_id as usize]
+                                .fields
+                                .iter()
+                                .position(|field| field.name == "handle")
+                                .expect("bundled listeners expose their compiler-owned handle")
+                                as u32;
+                            let listener_handle = self.emit(
+                                InstKind::LoadField {
+                                    object: listener,
+                                    index: handle_index,
+                                },
+                                u64_ty,
+                                span,
+                            );
+                            let IrType::Callable(callback_layout) = self.type_of_operand(callback)
+                            else {
+                                unreachable!("HTTP server handler is a callable")
+                            };
+                            let callback_signature =
+                                &self.module.closures[callback_layout as usize];
+                            let [IrType::Object(request_class_id)] =
+                                callback_signature.params.as_slice()
+                            else {
+                                unreachable!("HTTP handler takes one HTTPRequest")
+                            };
+                            let IrType::Object(response_class_id) = callback_signature.returns
+                            else {
+                                unreachable!("HTTP handler returns an HTTPResponse")
+                            };
+                            self.emit(
+                                InstKind::HttpServerServeListener {
+                                    listener_handle,
+                                    secure: binding == "std.http.server.serve_tls_listener",
+                                    control_handle,
+                                    max_accepted,
+                                    max_connections,
+                                    max_handlers,
+                                    header_timeout_ms,
+                                    drain_timeout_ms,
+                                    callback,
+                                    callback_layout,
+                                    request_class_id: *request_class_id,
+                                    response_class_id,
+                                    enum_id,
+                                },
+                                returns,
+                                span,
+                            )
+                        }
                         "std.http.server.serve_once"
                         | "std.http.server.serve_tls_once"
                         | "std.http.server.serve_tls_requests" => {
@@ -14859,6 +15389,12 @@ impl<'a> FunctionLowering<'a> {
                     let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
                     return self.lower_throws_check(result, returns, span);
                 }
+                if let Some(operand) = self.lower_pipeline_call(e, span) {
+                    return operand;
+                }
+                if let Some(operand) = self.lower_pipeline_intrinsic(e, span) {
+                    return operand;
+                }
                 // `Outer.Nested(...)` / `o.Inner(...)`: a construction whose
                 // callee is a field access. The method-call lowerers below
                 // would try `Outer`/`o` as a value first — `Outer` names a
@@ -15079,7 +15615,17 @@ impl<'a> FunctionLowering<'a> {
     /// zero or contradictory dynamic steps before the object exists.
     fn lower_range_value(&mut self, range: &ast::RangeExpr, span: Span) -> Operand {
         let i64_ty = IrType::Int(IntWidth::I64);
-        let (start, end, step) = self.lower_normalized_range(range, i64_ty, span);
+        let unsigned_words = IrType::Int(IntWidth::U64);
+        let element = self.range_loop_element_type(range.span);
+        let (start, end, step) = if element == unsigned_words {
+            // Normalized as `UInt64`, then stored in the range's own words.
+            let (start, end, step) = self.lower_normalized_range(range, element, span);
+            let start = self.range_element_to_word(start, element, span);
+            let end = self.range_element_to_word(end, element, span);
+            (start, end, self.emit(InstKind::IntCast(step), i64_ty, span))
+        } else {
+            self.lower_normalized_range(range, i64_ty, span)
+        };
         let inclusive = self.const_i64(range.inclusive as i128, span);
         self.emit(
             InstKind::Call {
@@ -15280,10 +15826,21 @@ impl<'a> FunctionLowering<'a> {
     ) -> Operand {
         match field_ty {
             IrType::Value(id) => self.lower_tuple_field_conjunction(id, left, right, span),
+            ty if Self::has_content_equality(ty) => {
+                self.lower_content_equality(ty, left, right, span)
+            }
+            IrType::Nullable(_) => self.lower_nullable_equality(field_ty, left, right, span),
             IrType::Object(id) => {
                 if let Some(method) = self.checked.classes[id as usize].method("_equals") {
                     let symbol = class_body_symbol(self.checked, id, method);
                     let returns = self.ir_type(method.returns);
+                    let param = method.params.first().map(|p| self.ir_type(p.ty));
+                    let right = match param {
+                        Some(expected @ IrType::Nullable(base)) => {
+                            self.emit(InstKind::Wrap { base, value: right }, expected, span)
+                        }
+                        _ => right,
+                    };
                     self.emit(
                         InstKind::Call {
                             callee: symbol,
@@ -20342,6 +20899,7 @@ impl<'a> FunctionLowering<'a> {
         let entry = inner.new_block();
         inner.current = entry;
         inner.scopes.push(HashMap::new());
+        inner.lower_stack_check(expr.span);
 
         let slots: Vec<SlotId> = params
             .iter()
@@ -20426,6 +20984,12 @@ impl<'a> FunctionLowering<'a> {
     /// emits a `switch` when the arms are dense, and building the table here
     /// would duplicate an optimization LLVM already does.
     fn lower_match(&mut self, expr: &ast::MatchExpr, span: Span) -> Operand {
+        self.lower_match_arms(expr, span, false)
+    }
+
+    /// `discarded` is a `match` written as a statement: its arms may end in
+    /// expressions of different types, and no value is produced.
+    fn lower_match_arms(&mut self, expr: &ast::MatchExpr, span: Span, discarded: bool) -> Operand {
         if !expr.acquisitions.is_empty() {
             return self.lower_grouped_match(expr, span);
         }
@@ -20474,7 +21038,11 @@ impl<'a> FunctionLowering<'a> {
             };
             self.declare_pattern_types(&first.pattern, first_type);
         }
-        let result_type = self.arm_value_type(expr);
+        let result_type = if discarded {
+            IrType::Void
+        } else {
+            self.arm_value_type(expr)
+        };
         self.scopes.pop();
         let result =
             (result_type != IrType::Void).then(|| self.declare_slot("<match>", result_type, span));
@@ -20686,6 +21254,12 @@ impl<'a> FunctionLowering<'a> {
                 // `stdin.read_line()`'s own `match read_line_result() {
                 // ReadResult.Value(text) => text; ReadResult.End => null;
                 // ... }`, `add-stdin-stdout-standard-library`).
+                ast::ArmBody::Expr(e) if discarded => {
+                    if !matches!(e, ast::Expr::Null(_)) {
+                        self.lower_expr_for_effect(e);
+                    }
+                    self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::I32), span)
+                }
                 ast::ArmBody::Expr(e) => self.lower_expr_as(e, result_type),
                 ast::ArmBody::Block(b) if result_type == IrType::Void => {
                     self.lower_block(b);
@@ -22148,7 +22722,8 @@ impl<'a> FunctionLowering<'a> {
             let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
             let mut args = vec![receiver];
             args.extend(self.lower_args_for_params(call, &method.params));
-            return Some(self.emit(InstKind::Call { callee: name, args }, returns, span));
+            let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
+            return Some(self.lower_throws_check(result, returns, span));
         }
 
         let base = self.enclosing_base()?;
@@ -22164,7 +22739,8 @@ impl<'a> FunctionLowering<'a> {
             let receiver = self.emit(InstKind::Load(this_slot), this_ty, span);
             let mut args = vec![receiver];
             args.extend(self.lower_args_for_params(call, &method.params));
-            return Some(self.emit(InstKind::Call { callee: name, args }, returns, span));
+            let result = self.emit(InstKind::Call { callee: name, args }, returns, span);
+            return Some(self.lower_throws_check(result, returns, span));
         }
 
         if !matches!(&*call.callee, ast::Expr::Super(_)) {
@@ -22184,13 +22760,15 @@ impl<'a> FunctionLowering<'a> {
         args.extend(self.lower_args_for_params(call, &params));
 
         let name = self.checked.classes[base as usize].name.clone();
-        self.emit_effect(
+        let called = self.emit(
             InstKind::Call {
                 callee: constructor_symbol(&name, index),
                 args,
             },
+            IrType::Void,
             span,
         );
+        self.lower_throws_check(called, IrType::Void, span);
 
         // `super(...)` produces nothing: it is run for its effect on `this`.
         Some(self.emit(InstKind::ConstBool(false), IrType::Boolean, span))
@@ -22399,6 +22977,9 @@ impl<'a> FunctionLowering<'a> {
                 || id == n.allocation_error
                 || id == n.empty_collection_error
                 || id == n.iterator_invalidated
+                || id == n.view_invalidated
+                || id == n.empty_iteration
+                || id == n.unequal_length
                 || id == n.invalid_date
                 || id == n.invalid_time
                 || id == n.locale_error
@@ -22454,6 +23035,27 @@ impl<'a> FunctionLowering<'a> {
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
         self.lower_pending_exception_dispatch(span);
+    }
+
+    /// Raises `StackOverflowError` when the running stack cannot take this
+    /// activation. Lowered at the entry of every body written in source, the
+    /// only functions that can form a recursive cycle; no lexical scope is
+    /// active yet, so the throw returns straight to the caller.
+    fn lower_stack_check(&mut self, span: Span) {
+        let Some(native) = self.checked.native_exceptions else {
+            return;
+        };
+        let exhausted = self.emit(InstKind::StackExhausted, IrType::Boolean, span);
+        let overflow = self.new_block();
+        let body = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: exhausted,
+            then_block: overflow,
+            else_block: body,
+        });
+        self.current = overflow;
+        self.throw_native_failure(native.stack_overflow, "stack exhausted", span);
+        self.current = body;
     }
 
     fn lower_collection_allocation_check(&mut self, status: Operand, span: Span) {
@@ -23789,17 +24391,8 @@ impl<'a> FunctionLowering<'a> {
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
-                    // A frame already durably committed by its own nested
-                    // `commit {}` (design D2) has no journal left to roll
-                    // back — its handle was already freed at that point.
-                    if !frame.committed {
-                        let journal = self.emit(
-                            InstKind::Load(frame.journal_slot),
-                            IrType::JournalHandle,
-                            span,
-                        );
-                        self.emit_effect(InstKind::JournalRollback(journal), span);
-                    }
+                    let journal = frame.journal_slot;
+                    self.emit_effect(InstKind::JournalRollback { journal }, span);
                 }
             }
         }
@@ -24373,16 +24966,13 @@ impl<'a> FunctionLowering<'a> {
         self.unsafe_stack.push(UnsafeFrame {
             journal_slot,
             slot_boundary: boundary,
-            committed: false,
             pushed_at,
         });
         journal_slot
     }
 
     /// Pops the innermost `unsafe` frame and, on the block's own normal
-    /// fall-through path — and only if a nested `commit {}` has not already
-    /// durably committed (and freed) this same journal (design D2) —
-    /// durably commits it (design D1). The rollback-on-exception path never
+    /// fall-through path, durably commits its journal (design D1). The rollback-on-exception path never
     /// reaches here: a pending exception already diverted control away
     /// through `Self::lower_pending_exception_dispatch` before this point
     /// (see that function's own handling of `UnsafeFrame`).
@@ -24392,9 +24982,9 @@ impl<'a> FunctionLowering<'a> {
             .pop()
             .expect("begin_unsafe_frame pushed exactly one frame this call pairs with");
         debug_assert_eq!(frame.journal_slot, journal_slot);
-        if !frame.committed && self.block_mut(self.current).terminator.is_none() {
-            let journal = self.emit(InstKind::Load(journal_slot), IrType::JournalHandle, span);
-            self.emit_effect(InstKind::JournalCommit(journal), span);
+        if self.block_mut(self.current).terminator.is_none() {
+            let journal = journal_slot;
+            self.emit_effect(InstKind::JournalCommit { journal }, span);
         }
     }
 
@@ -24757,22 +25347,16 @@ impl<'a> FunctionLowering<'a> {
     /// `commit { ... }`'s own entry (design D2): durably commits the
     /// *enclosing* `unsafe` block's journal so far, before `body` itself is
     /// lowered — publishing every reversible write before the irreversible
-    /// effect the commit boundary exists to guard. A second `commit {}`
-    /// reaching the same already-committed frame (e.g. nested directly
-    /// inside the first) is a no-op: the handle is already freed, and
-    /// nothing more is left to publish.
+    /// effect the commit boundary exists to guard. A `commit {}` that runs
+    /// after the journal was closed, in a loop or nested in another, does
+    /// nothing.
     fn commit_enclosing_unsafe(&mut self, span: Span) {
-        let frame = self
+        let journal = self
             .unsafe_stack
-            .last_mut()
-            .expect("the checker requires `commit {}` only inside an enclosing `unsafe {}`");
-        if frame.committed {
-            return;
-        }
-        let slot = frame.journal_slot;
-        frame.committed = true;
-        let journal = self.emit(InstKind::Load(slot), IrType::JournalHandle, span);
-        self.emit_effect(InstKind::JournalCommit(journal), span);
+            .last()
+            .expect("the checker requires `commit {}` only inside an enclosing `unsafe {}`")
+            .journal_slot;
+        self.emit_effect(InstKind::JournalCommit { journal }, span);
     }
 
     /// `commit { ... }` in statement position.
@@ -24796,7 +25380,7 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// Before a `Store` to `slot` (design D1/D3): emits `JournalRecordSlot`
-    /// against every currently open, not-yet-committed `unsafe` frame whose
+    /// against every enclosing `unsafe` frame whose
     /// own boundary `slot` was declared before — a slot declared inside a
     /// given frame is exempt from *that* frame (nothing outside it could
     /// observe rolling back a write to storage the frame itself allocated),
@@ -24806,7 +25390,7 @@ impl<'a> FunctionLowering<'a> {
         let targets: Vec<SlotId> = self
             .unsafe_stack
             .iter()
-            .filter(|frame| !frame.committed && slot.0 < frame.slot_boundary)
+            .filter(|frame| slot.0 < frame.slot_boundary)
             .map(|frame| frame.journal_slot)
             .collect();
         for journal_slot in targets {
@@ -24816,7 +25400,7 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// Before a `StoreField` (design D1/D3): emits `JournalRecordField`
-    /// against every currently open, not-yet-committed `unsafe` frame — a
+    /// against every enclosing `unsafe` frame — a
     /// field belongs to heap state, not to this function's own lexical
     /// scoping, so (unlike a slot) there is no "declared inside the block"
     /// exemption to apply to it.
@@ -24824,7 +25408,6 @@ impl<'a> FunctionLowering<'a> {
         let targets: Vec<SlotId> = self
             .unsafe_stack
             .iter()
-            .filter(|frame| !frame.committed)
             .map(|frame| frame.journal_slot)
             .collect();
         for journal_slot in targets {
@@ -24847,7 +25430,6 @@ impl<'a> FunctionLowering<'a> {
         let targets: Vec<SlotId> = self
             .unsafe_stack
             .iter()
-            .filter(|frame| !frame.committed)
             .map(|frame| frame.journal_slot)
             .collect();
         for journal_slot in targets {
@@ -25429,6 +26011,8 @@ impl<'a> FunctionLowering<'a> {
             return true;
         }
         match ty.base {
+            // Rendering through a contract calls the implementation.
+            zirk_sema::Base::Contract(_) | zirk_sema::Base::ContractInstance(_) => true,
             zirk_sema::Base::Array(_)
             | zirk_sema::Base::List(_)
             | zirk_sema::Base::Deque(_)
@@ -25466,8 +26050,8 @@ impl<'a> FunctionLowering<'a> {
     }
 
     /// The `Class`/`Instance` arm of `Self::render_opens_blocks`: a declared
-    /// `to_string` is a plain call that opens nothing in the caller; only
-    /// the default field-by-field render can branch.
+    /// `to_string` is a call, which branches on a pending exception; the
+    /// default field-by-field render branches when one of its fields does.
     fn class_render_opens_blocks(
         &self,
         class_id: u32,
@@ -25475,7 +26059,10 @@ impl<'a> FunctionLowering<'a> {
         seen: &mut HashSet<u32>,
     ) -> bool {
         let class = &self.checked.classes[class_id as usize];
-        if class.method("to_string").is_some() || !seen.insert(class_id) {
+        if class.method("to_string").is_some() {
+            return true;
+        }
+        if !seen.insert(class_id) {
             return false;
         }
         class.fields.iter().any(|f| {
@@ -29647,8 +30234,19 @@ impl<'a> FunctionLowering<'a> {
                 self.lower_sequence_reverse(receiver, receiver_ty, element_ty, span);
                 Some(self.emit(InstKind::Undefined, IrType::Void, span))
             }
-            ("sort", 0, IrType::Array(_) | IrType::List(_)) => {
+            ("sort" | "sort_unstable", 0, IrType::Array(_) | IrType::List(_)) => {
                 self.lower_sequence_sort(call, receiver, receiver_ty, element_ty, span, false);
+                Some(self.emit(InstKind::Undefined, IrType::Void, span))
+            }
+            ("copy_from", 1, IrType::Array(_) | IrType::List(_)) => {
+                let receiver_slot = self.spill(receiver, receiver_ty, span);
+                let source = self.lower_expr(&call.args[0].value);
+                let source_ty = self.type_of_operand(source);
+                let source_slot = self.spill(source, source_ty, span);
+                let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+                let source = self.emit(InstKind::Load(source_slot), source_ty, span);
+                let missing = self.const_i64(i64::MIN as i128, span);
+                self.emit_slice_assign(receiver, source, missing, missing, missing, span);
                 Some(self.emit(InstKind::Undefined, IrType::Void, span))
             }
             ("sort_by", 1, IrType::Array(_) | IrType::List(_)) => {
@@ -29998,16 +30596,10 @@ impl<'a> FunctionLowering<'a> {
         if let IrType::Array(array_id) = receiver_ty {
             let args = vec![
                 list,
-                self.const_int_at(
-                    ir_abi_size(self.module, element_ty) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-                self.const_int_at(
-                    ir_abi_align(self.module, element_ty) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
                 self.emit(
                     InstKind::ConstBool(element_ty.is_managed_reference(self.module)),
                     IrType::Boolean,
@@ -30446,6 +31038,9 @@ impl<'a> FunctionLowering<'a> {
         if receiver_ty != IrType::Range {
             return None;
         }
+        if field.name.name == "contains" {
+            return self.lower_range_contains(call, span);
+        }
         let parallel = self.parallel_depth > 0 || self.sequence_receiver_is_parallel(&field.object);
         let element_ty = self.range_loop_element_type(field.object.span());
         let range = self.lower_expr(&field.object);
@@ -30613,11 +31208,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Int(IntWidth::I64),
             span,
         );
-        let value = if element_ty == IrType::Int(IntWidth::I64) {
-            raw
-        } else {
-            self.emit(InstKind::IntCast(raw), element_ty, span)
-        };
+        let value = self.range_word_to_element(raw, element_ty, span);
         let list = self.emit(InstKind::Load(list_slot), IrType::List(list_id), span);
         self.emit_effect(
             InstKind::ListAdd {
@@ -30838,16 +31429,10 @@ impl<'a> FunctionLowering<'a> {
             let element = self.module.list_types[result_id as usize];
             let args = vec![
                 list,
-                self.const_int_at(
-                    ir_abi_size(self.module, element) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-                self.const_int_at(
-                    ir_abi_align(self.module, element) as i128,
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
+                // Codegen supplies this from the element's layout.
+                self.const_int_at(0, IrType::Int(IntWidth::U64), span),
                 self.emit(
                     InstKind::ConstBool(element.is_managed_reference(self.module)),
                     IrType::Boolean,
@@ -31546,16 +32131,8 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let equal = Self::emit_ptr(
-            this,
-            InstKind::Binary {
-                op: BinaryOp::Eq,
-                left: value,
-                right: Self::emit_ptr(this, InstKind::Load(needle_slot), element_ty, span),
-            },
-            IrType::Boolean,
-            span,
-        );
+        let needle = Self::emit_ptr(this, InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.lower_tuple_field_equality(element_ty, value, needle, span);
         self.terminate(Terminator::Branch {
             condition: equal,
             then_block: found,
@@ -32445,6 +33022,7 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let &ty = self.checked.expr_types.get(&call.span)?;
+        let ty = substitute_specialized_type(self.checked, ty, &self.type_substitution);
         match (callee.name.as_str(), ty.base) {
             ("Array", Base::Array(id)) if !call.args.is_empty() => {
                 if call.args.len() == 1
@@ -32546,8 +33124,24 @@ impl<'a> FunctionLowering<'a> {
                 }
                 Some(self.emit(InstKind::Load(map_slot), IrType::Map(id), span))
             }
-            ("Set", Base::Set(id)) if call.args.is_empty() => {
-                Some(self.emit(InstKind::SetNew { set_id: id }, IrType::Set(id), span))
+            ("Set", Base::Set(id)) => {
+                let set = self.emit(InstKind::SetNew { set_id: id }, IrType::Set(id), span);
+                let set_slot = self.spill(set, IrType::Set(id), span);
+                let element_ty = self.module.set_types[id as usize];
+                for argument in &call.args {
+                    let at = argument.value.span();
+                    let value = self.lower_expr_as(&argument.value, element_ty);
+                    let value_slot = self.spill(value, element_ty, at);
+                    let receiver = self.emit(InstKind::Load(set_slot), IrType::Set(id), at);
+                    let value = self.emit(InstKind::Load(value_slot), element_ty, at);
+                    let status = self.emit(
+                        InstKind::SetAdd { receiver, value },
+                        IrType::Int(IntWidth::I32),
+                        at,
+                    );
+                    self.lower_collection_allocation_check(status, at);
+                }
+                Some(self.emit(InstKind::Load(set_slot), IrType::Set(id), span))
             }
             ("Channel", Base::Channel(id)) if call.args.len() <= 1 => {
                 let capacity = if let Some(argument) = call.args.first() {
@@ -32812,11 +33406,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Int(IntWidth::I64),
             span,
         );
-        let value = if element_ty == IrType::Int(IntWidth::I64) {
-            value
-        } else {
-            self.emit(InstKind::IntCast(value), element_ty, span)
-        };
+        let value = self.range_word_to_element(value, element_ty, span);
         emit_element(self, value);
         let current = self.emit(InstKind::Load(index), IrType::Int(IntWidth::I64), span);
         let one = self.const_int_at(1, IrType::Int(IntWidth::I64), span);
@@ -33178,12 +33768,13 @@ impl<'a> FunctionLowering<'a> {
             .get(&literal.span)
             .copied()
             .expect("the checker records every collection literal type");
-        match ty.base {
-            Base::Array(id) => {
+        // Inside a generic body the literal's element is the instance's.
+        match self.ir_type(ty) {
+            IrType::Array(id) => {
                 let element = self.module.array_types[id as usize];
                 self.lower_expanded_array(literal.elements.as_slice(), id, element, span)
             }
-            Base::List(id) => {
+            IrType::List(id) => {
                 let element = self.module.list_types[id as usize];
                 self.lower_expanded_list(literal.elements.as_slice(), id, element, span)
             }
@@ -33334,6 +33925,8 @@ impl<'a> FunctionLowering<'a> {
                 // operand held across one of these must go through a slot
                 // exactly like it would across a plain `&&`.
                 (matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
+                    // `null` has no type of its own to ask for.
+                    && !matches!(*e.left, ast::Expr::Null(_))
                     && matches!(
                         self.type_of(&e.left, e.left.span()),
                         IrType::Value(_)
@@ -33382,6 +33975,7 @@ impl<'a> FunctionLowering<'a> {
             // same discriminant in one arm).
             ast::Expr::Field(e) => {
                 e.safe
+                    || self.tests_presence(expr)
                     || self.opens_blocks(&e.object)
                     || self.semantic_type(&e.object).is_some_and(|ty| {
                         matches!(
@@ -33413,6 +34007,7 @@ impl<'a> FunctionLowering<'a> {
                 ast::InterpolatedPart::Expr(inner) => self.to_string_opens_blocks(inner),
                 ast::InterpolatedPart::Literal(_) => false,
             }),
+            ast::Expr::Path(_) => self.tests_presence(expr),
             ast::Expr::Object(r) => r.elements.iter().any(|e| match e {
                 ast::ObjectLiteralElement::Field(f) => {
                     f.dynamic_key
@@ -33599,7 +34194,7 @@ impl<'a> FunctionLowering<'a> {
         // The default constructor is semantic sugar only: no AST member or
         // constructor symbol exists for it, so allocation is its whole body.
         if self.checked.classes[id as usize].constructors.is_empty() {
-            let object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
+            let mut object = self.emit(InstKind::Alloc(id), IrType::Object(id), span);
             // A synthesized subclass constructor delegates to a written
             // zero-argument base constructor.  An implicit base has no
             // symbol; its defaults are handled by the allocation path below.
@@ -33610,13 +34205,18 @@ impl<'a> FunctionLowering<'a> {
                     .position(|params| params.is_empty())
             {
                 let name = self.module.objects[base as usize].name.clone();
-                self.emit_effect(
+                let slot = self.spill(object, IrType::Object(id), span);
+                let argument = self.emit(InstKind::Load(slot), IrType::Object(id), span);
+                let call = self.emit(
                     InstKind::Call {
                         callee: constructor_symbol(&name, index),
-                        args: vec![object],
+                        args: vec![argument],
                     },
+                    IrType::Void,
                     span,
                 );
+                self.lower_throws_check(call, IrType::Void, span);
+                object = self.emit(InstKind::Load(slot), IrType::Object(id), span);
             }
             let fields: Vec<(IrType, Option<ast::Expr>)> = self.module.objects[id as usize]
                 .fields
@@ -33662,11 +34262,6 @@ impl<'a> FunctionLowering<'a> {
             .and_then(|c| c.constructors.get(index))
             .cloned()
             .expect("the checker resolved the constructor");
-        let constructor_declares_throws = self.checked.classes[id as usize]
-            .constructor_throws
-            .get(index)
-            .is_some_and(|throws| !throws.is_empty());
-
         // Arguments are lowered first, so any branch introduced by them (e.g.
         // integer arithmetic overflow checks) is finished before the object is
         // allocated. The object and the `Call` to the constructor are then
@@ -33702,16 +34297,9 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
 
-        // Constructors that declare `throws` (including generated decorator
-        // validation effects) route through the lexical catch/cleanup
-        // dispatcher. Non-throwing constructors keep their original straight
-        // line lowering, so their callers' journal and collection scopes are
-        // not split by an unnecessary pending-exception probe.
-        if constructor_declares_throws {
-            self.lower_throws_check(object, IrType::Object(id), span)
-        } else {
-            object
-        }
+        // Any constructor can raise: `throws` effects, native checks, or
+        // stack exhaustion on entry.
+        self.lower_throws_check(object, IrType::Object(id), span)
     }
 
     /// Lowers an open object literal, preserving source order and applying
@@ -34174,11 +34762,12 @@ impl<'a> FunctionLowering<'a> {
         }
 
         if let IrType::Object(target_class) = target_ir
-            && matches!(actual_ir, IrType::Object(_) | IrType::ObjectAny)
+            && is_reference(actual_ir)
         {
+            let object = self.as_testable_object(value, actual_ir, span);
             return self.emit(
                 InstKind::IsInstance {
-                    object: value,
+                    object,
                     target_class,
                 },
                 IrType::Boolean,
@@ -34189,31 +34778,7 @@ impl<'a> FunctionLowering<'a> {
         if let IrType::Contract(contract) = target_ir
             && matches!(actual_ir, IrType::Object(_) | IrType::ObjectAny)
         {
-            let object = if actual_ir == IrType::ObjectAny {
-                value
-            } else {
-                self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
-            };
-            let requirements = self.contract_object_requirements(contract);
-            let status = self.emit(
-                InstKind::ObjectConform {
-                    object,
-                    contract,
-                    requirements,
-                },
-                IrType::Int(IntWidth::I32),
-                span,
-            );
-            let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
-            return self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Eq,
-                    left: status,
-                    right: zero,
-                },
-                IrType::Boolean,
-                span,
-            );
+            return self.emit_conforms(value, actual_ir, contract, span);
         }
 
         if actual_ir == target_ir {
@@ -34377,19 +34942,18 @@ impl<'a> FunctionLowering<'a> {
         } else {
             &expr.left
         };
-        let value = self.lower_expr(value_expr);
-        let is_nullable = matches!(
-            self.type_of(value_expr, value_expr.span()),
-            IrType::Nullable(_)
-        );
-        let is_null = if is_nullable {
+        // A narrowed place is asked for what it holds now.
+        let (value, ty) = if self.narrowed_place_type(value_expr).is_some() {
+            let value = self.lower_expr_unprojected(value_expr);
+            (value, self.type_of_operand(value))
+        } else {
+            let value = self.lower_expr(value_expr);
+            (value, self.type_of(value_expr, value_expr.span()))
+        };
+        let is_null = if matches!(ty, IrType::Nullable(_)) {
             self.emit(InstKind::IsNull(value), IrType::Boolean, span)
         } else {
-            self.emit(
-                InstKind::ConstBool(matches!(&*expr.left, ast::Expr::Null(_))),
-                IrType::Boolean,
-                span,
-            )
+            self.emit(InstKind::ConstBool(false), IrType::Boolean, span)
         };
         if expr.op == ast::BinaryOp::Eq {
             is_null
@@ -34417,6 +34981,17 @@ impl<'a> FunctionLowering<'a> {
         // nothing to lower here beyond the object itself.
         if self.checked.parallel_adapter_accesses.contains(&expr.span) {
             return self.lower_expr(&expr.object);
+        }
+
+        // Before any lookup by receiver type, which expects a present value.
+        if expr.safe
+            && !self.checked.variant_accesses.contains(&expr.span)
+            && matches!(
+                self.type_of(&expr.object, expr.object.span()),
+                IrType::Nullable(_)
+            )
+        {
+            return self.lower_safe_field(expr, span);
         }
 
         // Universal `.type` member: materialise the type's name as a `String`.
@@ -34715,11 +35290,26 @@ impl<'a> FunctionLowering<'a> {
                 })
                 .map(|element| self.ir_type(element))
                 .unwrap_or(IrType::Int(IntWidth::I64));
-            return if element == IrType::Int(IntWidth::I64) {
+            return if expr.name.name != "step" {
+                self.range_word_to_element(value, element, span)
+            } else if element == IrType::Int(IntWidth::I64) {
                 value
             } else {
                 self.emit(InstKind::IntCast(value), element, span)
             };
+        }
+
+        // `r.is_inclusive`/`r.is_empty`: both read as a non-zero test.
+        if matches!(expr.name.name.as_str(), "is_inclusive" | "is_empty")
+            && self.type_of(&expr.object, expr.object.span()) == IrType::Range
+        {
+            let receiver = self.lower_expr(&expr.object);
+            let (callee, op) = if expr.name.name == "is_empty" {
+                ("zirk_range_length", BinaryOp::Eq)
+            } else {
+                ("zirk_range_inclusive", BinaryOp::NotEq)
+            };
+            return self.lower_range_test(callee, vec![receiver], op, span);
         }
 
         // `.length`/`.is_empty` on `Array<T>`/`List<T>`.
@@ -34876,10 +35466,6 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_dynamic_object_get(object, key, &expr.name.name, span);
         }
 
-        if expr.safe {
-            return self.lower_safe_field(expr, span);
-        }
-
         if let Some(value) = self.lower_structural_union_field(&expr.object, &expr.name.name, span)
         {
             return value;
@@ -34938,29 +35524,25 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::LoadField { object, index }, ty, span)
     }
 
-    /// Lowers `object?.field`: a null check with two blocks, the same shape
-    /// `??` uses (D7). The absent branch answers null; the present branch
-    /// unwraps the receiver, reads the field, and wraps the result — a
-    /// non-nullable field read through `?.` still comes back nullable.
+    /// Lowers `object?.member`: the absent branch answers null; the present
+    /// branch reads the member of the unwrapped receiver exactly as `.` would
+    /// and wraps the result.
     fn lower_safe_field(&mut self, expr: &ast::FieldExpr, span: Span) -> Operand {
-        let (index, field_ty) = self.field_position(&expr.object, &expr.name.name);
-        let result_type = match field_ty {
-            IrType::Nullable(_) => field_ty,
-            _ => IrType::Nullable(
-                Nullable::of(field_ty).expect("a field reachable through `?.` has a nullable form"),
-            ),
-        };
+        let present = ast::Expr::Field(ast::FieldExpr {
+            safe: false,
+            ..expr.clone()
+        });
+        self.lower_on_present_receiver(&expr.object, span, |lowering| lowering.lower_expr(&present))
+    }
 
-        let object_ty = self.type_of(&expr.object, expr.object.span());
-        // `Checker::reject_redundant_safe` rejects `?.` on a non-nullable
-        // receiver unconditionally (including a narrowing-derived one), so
-        // a checked program never reaches lowering with `object_ty` other
-        // than `Nullable` here.
-        debug_assert!(matches!(object_ty, IrType::Nullable(_)));
-
-        let result = self.declare_slot("<safe_field>", result_type, span);
-
-        let receiver = self.lower_expr(&expr.object);
+    fn lower_on_present_receiver(
+        &mut self,
+        object: &ast::Expr,
+        span: Span,
+        access: impl FnOnce(&mut Self) -> Operand,
+    ) -> Operand {
+        let object_ty = self.type_of(object, object.span());
+        let receiver = self.lower_expr(object);
         let test = self.emit(InstKind::IsNull(receiver), IrType::Boolean, span);
 
         // The receiver is needed again in the block that unwraps it, and
@@ -34971,42 +35553,55 @@ impl<'a> FunctionLowering<'a> {
         let absent_block = self.new_block();
         let present_block = self.new_block();
         let continue_block = self.new_block();
-
         self.terminate(Terminator::Branch {
             condition: test,
             then_block: absent_block,
             else_block: present_block,
         });
 
-        self.current = absent_block;
-        let IrType::Nullable(base) = result_type else {
-            unreachable!("computed above")
-        };
-        let absent = self.emit(InstKind::NullValue(base), result_type, span);
-        self.emit_effect(InstKind::Store(result, absent), span);
-        self.terminate(Terminator::Jump(continue_block));
-
         self.current = present_block;
         let held = self.emit(InstKind::Load(holder), object_ty, span);
         let unwrapped = self.emit(InstKind::Unwrap(held), object_ty.unwrapped(), span);
-        let value = self.emit(
-            InstKind::LoadField {
-                object: unwrapped,
-                index,
-            },
-            field_ty,
-            span,
-        );
-        let value = if matches!(field_ty, IrType::Nullable(_)) {
-            value
-        } else {
-            self.emit(InstKind::Wrap { base, value }, result_type, span)
-        };
-        self.emit_effect(InstKind::Store(result, value), span);
+        let present = self.declare_slot("<present_receiver>", object_ty.unwrapped(), span);
+        self.emit_effect(InstKind::Store(present, unwrapped), span);
+        self.present_receivers.insert(object.span(), present);
+        let value = access(self);
+        self.present_receivers.remove(&object.span());
+
+        // `Void` has no nullable form: the call either runs or does not.
+        let value_ty = self.type_of_operand(value);
+        let result = (value_ty != IrType::Void).then(|| {
+            let result_ty = match value_ty {
+                IrType::Nullable(_) => value_ty,
+                _ => IrType::Nullable(
+                    Nullable::of(value_ty).expect("a member reachable through `?.` has a value"),
+                ),
+            };
+            let result = self.declare_slot("<safe_access>", result_ty, span);
+            let value = match (value_ty, result_ty) {
+                (IrType::Nullable(_), _) => value,
+                (_, IrType::Nullable(base)) => {
+                    self.emit(InstKind::Wrap { base, value }, result_ty, span)
+                }
+                _ => unreachable!("computed above"),
+            };
+            self.emit_effect(InstKind::Store(result, value), span);
+            (result, result_ty)
+        });
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = absent_block;
+        if let Some((result, IrType::Nullable(base))) = result {
+            let absent = self.emit(InstKind::NullValue(base), IrType::Nullable(base), span);
+            self.emit_effect(InstKind::Store(result, absent), span);
+        }
         self.terminate(Terminator::Jump(continue_block));
 
         self.current = continue_block;
-        self.emit(InstKind::Load(result), result_type, span)
+        match result {
+            Some((result, result_ty)) => self.emit(InstKind::Load(result), result_ty, span),
+            None => value,
+        }
     }
 
     /// Builds a `String` from a literal, interning it once.
@@ -36108,6 +36703,8 @@ impl<'a> FunctionLowering<'a> {
             args.push(self.lower_expr_as(&arg.value, ty));
         }
 
+        // The universal rendering checks inside its own lowering.
+        let runs_method = !matches!(dispatch, SafeDispatch::ToString);
         let value = match dispatch {
             SafeDispatch::Object {
                 name,
@@ -36155,6 +36752,11 @@ impl<'a> FunctionLowering<'a> {
                     None => self.lower_to_string(unwrapped, unwrapped_ty, span),
                 }
             }
+        };
+        let value = if runs_method {
+            self.lower_throws_check(value, returns, span)
+        } else {
+            value
         };
         if let Some(result) = result {
             let IrType::Nullable(base) = result_type else {
@@ -36532,6 +37134,15 @@ impl<'a> FunctionLowering<'a> {
                         .map(|property| property.ty)
                 })
                 .expect("the checker resolves contract property types");
+            // A generic contract's property is written over its `T`.
+            let property_type = self
+                .type_substitution
+                .get(&match property_type.base {
+                    Base::Param(id) => id,
+                    _ => u32::MAX,
+                })
+                .copied()
+                .unwrap_or(property_type);
             return self.ir_type(property_type);
         }
         let field_ty = self.field_position(&expr.object, &expr.name.name).1;
@@ -36580,6 +37191,13 @@ impl<'a> FunctionLowering<'a> {
             field.name.name.as_str(),
             "read" | "write" | "offset" | "offset_bytes" | "as_slice" | "as_slice_mut"
         ) {
+            return false;
+        }
+        // A name that is no local value is a class: `Type.read(...)` is a
+        // static call, and a class name has no type of its own.
+        if let ast::Expr::Path(ident) = &*field.object
+            && self.try_lookup_slot(&ident.name).is_none()
+        {
             return false;
         }
         matches!(
@@ -36902,6 +37520,7 @@ impl<'a> FunctionLowering<'a> {
         match receiver_ty {
             IrType::NativeSlice(id) => self.module.native_slice_types[id as usize],
             IrType::NativeSliceMut(id) => self.module.native_slice_mut_types[id as usize],
+            IrType::Map(id) => self.module.map_types[id as usize].1,
             _ => unreachable!(
                 "the checker only accepts a NativeSlice/NativeSliceMut receiver for indexing"
             ),
@@ -37413,6 +38032,47 @@ impl<'a> FunctionLowering<'a> {
         self.current = cont;
     }
 
+    /// `map[key]`: the value, or a catchable `LookupError`.
+    fn lower_map_index_read(
+        &mut self,
+        map_slot: SlotId,
+        map_id: u32,
+        key: &ast::Expr,
+        span: Span,
+    ) -> Operand {
+        let map_ty = IrType::Map(map_id);
+        let (key_ty, value_ty) = self.module.map_types[map_id as usize];
+        let key = self.lower_expr_as(key, key_ty);
+        let key_slot = self.spill(key, key_ty, span);
+        let receiver = self.emit(InstKind::Load(map_slot), map_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        let present = self.emit(
+            InstKind::MapContainsKey { receiver, key },
+            IrType::Boolean,
+            span,
+        );
+        let found = self.new_block();
+        let missing = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: present,
+            then_block: found,
+            else_block: missing,
+        });
+        self.current = missing;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a map lookup registers LookupError");
+        self.throw_native_failure(native.lookup_error, "map key not found", span);
+        if !self.is_terminated(self.current) {
+            self.terminate(Terminator::Jump(found));
+        }
+        self.current = found;
+        let receiver = self.emit(InstKind::Load(map_slot), map_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        self.emit(InstKind::MapGet { receiver, key }, value_ty, span)
+    }
+
     /// `receiver[index]` read (design D5).
     ///
     /// `receiver` is spilled immediately after it is lowered, before
@@ -37423,6 +38083,9 @@ impl<'a> FunctionLowering<'a> {
         let receiver_ty = self.type_of_operand(receiver);
         let receiver_slot = self.spill(receiver, receiver_ty, span);
 
+        if let IrType::Map(id) = receiver_ty {
+            return self.lower_map_index_read(receiver_slot, id, &expr.index, span);
+        }
         if receiver_ty == IrType::String {
             return self.lower_string_index_read(receiver_slot, &expr.index, span);
         }
@@ -37564,6 +38227,89 @@ impl<'a> FunctionLowering<'a> {
             IrType::String,
             span,
         )
+    }
+
+    /// `receiver[start:end:step] = source`. The source is either the written
+    /// expression or an operand a multi-assignment has already computed.
+    fn lower_slice_assign(
+        &mut self,
+        slice: &ast::SliceExpr,
+        source: Option<&ast::Expr>,
+        staged: Option<Operand>,
+        span: Span,
+    ) {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let staged = staged.map(|value| {
+            let ty = self.type_of_operand(value);
+            (self.spill(value, ty, span), ty)
+        });
+        let receiver = self.lower_expr(&slice.receiver);
+        let receiver_ty = self.type_of_operand(receiver);
+        let receiver_slot = self.spill(receiver, receiver_ty, span);
+        let bounds = [&slice.start, &slice.end, &slice.step].map(|part| {
+            let operand = match part {
+                Some(e) => self.lower_expr_as(e, i64_ty),
+                None => self.const_i64(i64::MIN as i128, span),
+            };
+            self.spill(operand, i64_ty, span)
+        });
+        let (source_slot, source_ty) = match (source, staged) {
+            (Some(expr), _) => {
+                let value = self.lower_expr(expr);
+                let ty = self.type_of_operand(value);
+                (self.spill(value, ty, span), ty)
+            }
+            (None, Some(staged)) => staged,
+            (None, None) => unreachable!("a slice assignment has a source"),
+        };
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let [start, end, step] = bounds.map(|slot| self.emit(InstKind::Load(slot), i64_ty, span));
+        let source = self.emit(InstKind::Load(source_slot), source_ty, span);
+        self.emit_slice_assign(receiver, source, start, end, step, span);
+    }
+
+    /// Emits the bulk write and the error for unequal lengths.
+    fn emit_slice_assign(
+        &mut self,
+        receiver: Operand,
+        source: Operand,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+        span: Span,
+    ) {
+        let written = self.emit(
+            InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: written,
+            then_block: done,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("an invalid argument registers its native error");
+        self.throw_native_failure(
+            native.invalid_argument,
+            "the replacement must have the same length as the replaced elements",
+            span,
+        );
+        if !self.is_terminated(self.current) {
+            self.terminate(Terminator::Jump(done));
+        }
+        self.current = done;
     }
 
     /// `s[i]` for `String`, returning a `Char` grapheme by copy.
@@ -38385,12 +39131,23 @@ impl<'a> FunctionLowering<'a> {
     /// them would leave a value nobody reads.
     fn lower_expr_for_effect(&mut self, expr: &ast::Expr) {
         match expr {
+            // Ahead of the void-call-by-name arm, which would call the
+            // placeholder body.
+            ast::Expr::Call(e)
+                if self.checked.pipeline_intrinsics.contains(&e.span)
+                    || self.checked.pipeline_calls.contains_key(&e.span) =>
+            {
+                let _ = self.lower_expr(expr);
+            }
             // A static's callee names a type, which no probe below can look up.
             ast::Expr::Call(e) if self.is_native_static_call(e) => {
                 let _ = self.lower_expr(expr);
             }
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
                 let _ = self.lower_exception_intrinsic_call(e, expr.span());
+            }
+            ast::Expr::Match(e) => {
+                let _ = self.lower_match_arms(e, expr.span(), true);
             }
             ast::Expr::Call(e) if self.checked.project_global_calls.contains_key(&e.span) => {
                 let _ = self.lower_expr(expr);
@@ -38556,10 +39313,11 @@ impl<'a> FunctionLowering<'a> {
             // A closure call goes through the value and has its own arm in
             // `lower_expr`; only a direct call is special-cased here.
             ast::Expr::Call(e)
-                if !self.is_callable_call(e) && {
+                if matches!(&*e.callee, ast::Expr::Path(_)) && !self.is_callable_call(e) && {
                     let name = self.callee_name(e);
                     self.signature_return(&name)
-                } == IrType::Void =>
+                }
+                    == IrType::Void =>
             {
                 let span = expr.span();
                 let name = self.callee_name(e).to_string();
@@ -38629,7 +39387,7 @@ impl<'a> FunctionLowering<'a> {
             if let Some(method) = self.checked.classes[id as usize].method("to_string") {
                 let name = class_body_symbol(self.checked, id, method);
                 let virtual_index = method.overridden.then_some(method.index as u32);
-                return match virtual_index {
+                let result = match virtual_index {
                     Some(index) => self.emit(
                         InstKind::CallVirtual {
                             object: operand,
@@ -38648,6 +39406,7 @@ impl<'a> FunctionLowering<'a> {
                         span,
                     ),
                 };
+                return self.lower_throws_check(result, IrType::String, span);
             }
 
             // Same default for classes without their own `to_string` — the
@@ -38679,7 +39438,7 @@ impl<'a> FunctionLowering<'a> {
             && let Some(method) = self.checked.contracts[id as usize].method("to_string")
         {
             let index = method.index as u32;
-            return self.emit(
+            let result = self.emit(
                 InstKind::CallContract {
                     object: operand,
                     contract: id,
@@ -38690,6 +39449,7 @@ impl<'a> FunctionLowering<'a> {
                 IrType::String,
                 span,
             );
+            return self.lower_throws_check(result, IrType::String, span);
         }
 
         if matches!(ty, IrType::Weak(_)) {
@@ -39394,14 +40154,17 @@ impl<'a> FunctionLowering<'a> {
         element: zirk_sema::Type,
         span: Span,
     ) -> Operand {
-        let is_duration = self.const_i64(
-            matches!(element.base, zirk_sema::Base::Duration) as i128,
-            span,
-        );
+        // What the stored words hold, as `Range::format` reads them.
+        let kind = match element.base {
+            zirk_sema::Base::Duration => 1,
+            zirk_sema::Base::Int(zirk_sema::IntWidth::U64) => 2,
+            _ => 0,
+        };
+        let kind = self.const_i64(kind, span);
         self.emit(
             InstKind::Call {
                 callee: "zirk_range_to_string".to_string(),
-                args: vec![operand, is_duration],
+                args: vec![operand, kind],
             },
             IrType::String,
             span,
@@ -39837,7 +40600,39 @@ impl<'a> FunctionLowering<'a> {
             // `read_line` is ordinary Zirk source: its body projects the
             // leaf `read_line_result()` outcome into `String?`. Only that
             // leaf reaches the host runtime.
-            "std.io.stdin.read_line" => return None,
+            "std.io.stdin.read_line"
+            | "std.io.stdin.read_line_async"
+            | "std.io.stdout.print_async"
+            | "std.io.stderr.print_async"
+            | "std.io.stdout.println_async"
+            | "std.io.stderr.println_async" => return None,
+            "std.io.stdin.read_line_result_async"
+            | "std.io.stdin.read_char_async"
+            | "std.io.stdin.read_bytes_async"
+            | "std.io.stdin.read_exact_async"
+            | "std.io.stdout.write_async"
+            | "std.io.stderr.write_async"
+            | "std.io.stdout.write_line_async"
+            | "std.io.stderr.write_line_async"
+            | "std.io.stdout.flush_async"
+            | "std.io.stderr.flush_async" => {
+                let args = e
+                    .args
+                    .iter()
+                    .map(|argument| {
+                        let ty = if binding.ends_with("write_async")
+                            || binding.ends_with("write_line_async")
+                        {
+                            IrType::String
+                        } else {
+                            IrType::Int(IntWidth::U64)
+                        };
+                        self.lower_expr_as(&argument.value, ty)
+                    })
+                    .collect();
+                let binding = binding.to_string();
+                self.emit(InstKind::StreamCall { binding, args }, returns, span)
+            }
             "std.io.stdout.flush" | "std.io.stderr.flush" => {
                 let IrType::Enum(enum_id) = returns else {
                     unreachable!("every intercepted std.io flush returns an enum")
@@ -40148,14 +40943,14 @@ impl<'a> FunctionLowering<'a> {
         }
 
         let declaration = self.declarations.get(name.as_str()).copied();
+        self.hold_omitted(&mut fixed_slots, call.span, |this, index| {
+            let ty = this.ir_type(signature.params[index].ty);
+            (this.lower_default(declaration, index, ty, call.span), ty)
+        });
         let mut args: Vec<Operand> =
             Vec::with_capacity(fixed_count + variadic_info.is_some() as usize);
-        for (index, slot) in fixed_slots.into_iter().enumerate() {
-            let ty = self.ir_type(signature.params[index].ty);
-            args.push(match slot {
-                Some(held) => self.reload(held, call.span),
-                None => self.lower_default(declaration, index, ty, call.span),
-            });
+        for held in fixed_slots.into_iter().flatten() {
+            args.push(self.reload(held, call.span));
         }
         if let Some((list_id, _, _, list_slot)) = variadic_info {
             let list_ty = IrType::List(list_id);
@@ -40281,13 +41076,13 @@ impl<'a> FunctionLowering<'a> {
             }
         }
 
+        self.hold_omitted(&mut fixed_slots, call.span, |this, index| {
+            let ty = this.ir_type(params[index].ty);
+            (this.lower_param_default(&params[index], ty, call.span), ty)
+        });
         let mut args = Vec::with_capacity(fixed_count + variadic_info.is_some() as usize);
-        for (index, slot) in fixed_slots.into_iter().enumerate() {
-            let ty = self.ir_type(params[index].ty);
-            args.push(match slot {
-                Some(held) => self.reload(held, call.span),
-                None => self.lower_param_default(&params[index], ty, call.span),
-            });
+        for held in fixed_slots.into_iter().flatten() {
+            args.push(self.reload(held, call.span));
         }
         if let Some((list_id, _, _, list_slot)) = variadic_info {
             args.push(self.emit(InstKind::Load(list_slot), IrType::List(list_id), call.span));
@@ -40464,11 +41259,9 @@ impl<'a> FunctionLowering<'a> {
         if matches!(field.name.name.as_str(), "length" | "is_empty") {
             return false;
         }
-        if let ast::Expr::Path(ident) = &*field.object
-            && self.try_lookup_slot(&ident.name).is_none()
-        {
-            return false;
-        }
+        // The receiver may be a binding that is not declared yet: the type of
+        // a block used as a value is asked for before its statements run. A
+        // type name has no checked expression type.
         self.checked
             .expr_types
             .get(&field.object.span())
@@ -40513,15 +41306,72 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        // A block used as a value is typed before its statements run, so the
+        // receiver may be a binding that has no slot yet.
         if let ast::Expr::Path(ident) = &*field.object
             && self.try_lookup_slot(&ident.name).is_none()
         {
-            return false;
+            return self
+                .checked
+                .expr_types
+                .get(&field.object.span())
+                .is_some_and(|ty| matches!(ty.base, Base::Range(_)));
         }
         matches!(
             self.type_of(&field.object, field.object.span()),
             IrType::Range
         )
+    }
+
+    /// A range runtime query compared against zero.
+    fn lower_range_test(
+        &mut self,
+        callee: &str,
+        args: Vec<Operand>,
+        op: BinaryOp,
+        span: Span,
+    ) -> Operand {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let answer = self.emit(
+            InstKind::Call {
+                callee: callee.to_string(),
+                args,
+            },
+            i64_ty,
+            span,
+        );
+        let zero = self.const_int_at(0, i64_ty, span);
+        self.emit(
+            InstKind::Binary {
+                op,
+                left: answer,
+                right: zero,
+            },
+            IrType::Boolean,
+            span,
+        )
+    }
+
+    /// `range.contains(value)`; the runtime holds every bound as `i64`.
+    fn lower_range_contains(&mut self, call: &ast::CallExpr, span: Span) -> Option<Operand> {
+        let ast::Expr::Field(field) = &*call.callee else {
+            return None;
+        };
+        if field.name.name != "contains" || call.args.len() != 1 {
+            return None;
+        }
+        let element = self.range_loop_element_type(field.object.span());
+        let receiver = self.lower_expr(&field.object);
+        let slot = self.spill(receiver, IrType::Range, span);
+        let value = self.lower_expr_as(&call.args[0].value, element);
+        let value = self.range_element_to_word(value, element, span);
+        let receiver = self.emit(InstKind::Load(slot), IrType::Range, span);
+        Some(self.lower_range_test(
+            "zirk_range_contains",
+            vec![receiver, value],
+            BinaryOp::NotEq,
+            span,
+        ))
     }
 
     fn is_tuple_method_call(&self, call: &ast::CallExpr) -> bool {
@@ -40558,10 +41408,16 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        // A block used as a value is typed before its statements run, so the
+        // receiver may be a binding that has no slot yet.
         if let ast::Expr::Path(ident) = &*field.object
             && self.try_lookup_slot(&ident.name).is_none()
         {
-            return false;
+            return self
+                .checked
+                .expr_types
+                .get(&field.object.span())
+                .is_some_and(|ty| matches!(ty.base, Base::Map(_) | Base::Set(_)));
         }
         matches!(
             self.type_of(&field.object, field.object.span()),
@@ -40573,10 +41429,16 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        // A block used as a value is typed before its statements run, so the
+        // receiver may be a binding that has no slot yet.
         if let ast::Expr::Path(ident) = &*field.object
             && self.try_lookup_slot(&ident.name).is_none()
         {
-            return false;
+            return self
+                .checked
+                .expr_types
+                .get(&field.object.span())
+                .is_some_and(|ty| matches!(ty.base, Base::Channel(_)));
         }
         matches!(
             self.type_of(&field.object, field.object.span()),
@@ -40691,7 +41553,8 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn is_callable_call(&self, call: &ast::CallExpr) -> bool {
-        if self.checked.project_global_calls.contains_key(&call.span)
+        if self.checked.pipeline_calls.contains_key(&call.span)
+            || self.checked.project_global_calls.contains_key(&call.span)
             || self
                 .checked
                 .project_global_subscription_calls
@@ -40881,11 +41744,281 @@ impl<'a> FunctionLowering<'a> {
             .expect("a verified program only calls declared functions")
     }
 
+    /// Reads a place the checker narrowed, with the value it proved.
+    ///
+    /// The checker's proof only holds by itself for a place nothing can write.
+    /// Any other one is tested again here: a `null`, another union member or
+    /// an object of another type throws `InvalidCastError` instead of being
+    /// read as the narrowed type.
+    fn lower_narrowed_read(&mut self, expr: &ast::Expr, narrowed: IrType) -> Operand {
+        let span = expr.span();
+        let read_only = self.is_read_only_place(expr);
+        if !read_only && self.checked.refined_reads.contains(&span) {
+            self.require_union_member(expr);
+        }
+        let mut value = self.lower_expr_unprojected(expr);
+        let mut ty = self.type_of_operand(value);
+        if let IrType::Nullable(base) = ty {
+            if !narrows_to(base.inner(), narrowed) {
+                return value;
+            }
+            if !read_only {
+                let holder = self.spill(value, ty, span);
+                let held = self.emit(InstKind::Load(holder), ty, span);
+                let absent = self.emit(InstKind::IsNull(held), IrType::Boolean, span);
+                let present = self.emit(
+                    InstKind::Unary {
+                        op: UnaryOp::Not,
+                        operand: absent,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.require_still(present, "a value checked against null is null again", span);
+                value = self.emit(InstKind::Load(holder), ty, span);
+            }
+            ty = base.inner();
+            value = self.emit(InstKind::Unwrap(value), ty, span);
+        }
+        if read_only
+            || !self.checked.refined_reads.contains(&span)
+            || ty == narrowed
+            || !is_reference(ty)
+            || !is_reference(narrowed)
+        {
+            return value;
+        }
+
+        // The stored type is wider than the proven one.
+        let holder = self.spill(value, ty, span);
+        let held = self.emit(InstKind::Load(holder), ty, span);
+        let matches = match narrowed {
+            IrType::Object(target_class) => {
+                let object = self.as_testable_object(held, ty, span);
+                Some(self.emit(
+                    InstKind::IsInstance {
+                        object,
+                        target_class,
+                    },
+                    IrType::Boolean,
+                    span,
+                ))
+            }
+            IrType::Contract(contract) => Some(self.emit_conforms(held, ty, contract, span)),
+            _ => None,
+        };
+        if let Some(matches) = matches {
+            self.require_still(
+                matches,
+                "a value no longer has the type it was tested for",
+                span,
+            );
+        }
+        let held = self.emit(InstKind::Load(holder), ty, span);
+        self.emit(InstKind::Retype(held), narrowed, span)
+    }
+
+    /// Continues when `holds`, and throws `InvalidCastError` otherwise. Values
+    /// emitted before this call must be spilled to be used after it.
+    fn require_still(&mut self, holds: Operand, message: &str, span: Span) {
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: holds,
+            then_block: cont,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("the checker registers the native exception hierarchy");
+        self.throw_native_failure(native.invalid_cast, message, span);
+        self.current = cont;
+    }
+
+    /// A union local narrowed to some of its members is projected out of its
+    /// slot by tag, so the tag is tested before that read.
+    fn require_union_member(&mut self, expr: &ast::Expr) {
+        let ast::Expr::Path(path) = expr else {
+            return;
+        };
+        let Some(slot) = self.try_lookup_slot(&path.name) else {
+            return;
+        };
+        let ty = self.slot_type(slot);
+        let (IrType::Union(_), Some(union_id)) = (ty, self.union_id_for_ir_type(ty)) else {
+            return;
+        };
+        let Some(narrowed) = self.checked.expr_types.get(&path.span).copied() else {
+            return;
+        };
+        let members = match narrowed.base {
+            Base::Union(id) if id == union_id => return,
+            Base::Union(id) => self.checked.unions[id as usize].clone(),
+            base => vec![base],
+        };
+        let alternatives = members
+            .iter()
+            .filter_map(|member| {
+                let key = union_member_canonical_key(*member, self.checked);
+                self.module.union_types[union_id as usize]
+                    .canonical_alternatives
+                    .iter()
+                    .position(|candidate| *candidate == key)
+            })
+            .collect::<Vec<_>>();
+        if alternatives.len() != members.len() {
+            return;
+        }
+
+        let span = path.span;
+        let mut holds_any = None;
+        for alternative in alternatives {
+            let value = self.emit(InstKind::Load(slot), ty, span);
+            let tag = self.emit(InstKind::UnionTag(value), IrType::Int(IntWidth::U32), span);
+            let expected = self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+            let equal = self.emit(
+                InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: tag,
+                    right: expected,
+                },
+                IrType::Boolean,
+                span,
+            );
+            holds_any = Some(match holds_any {
+                None => equal,
+                Some(previous) => self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Or,
+                        left: previous,
+                        right: equal,
+                    },
+                    IrType::Boolean,
+                    span,
+                ),
+            });
+        }
+        if let Some(holds) = holds_any {
+            self.require_still(
+                holds,
+                "a union no longer holds the member it was tested for",
+                span,
+            );
+        }
+    }
+
+    fn as_testable_object(&mut self, value: Operand, ty: IrType, span: Span) -> Operand {
+        if matches!(ty, IrType::Contract(_)) {
+            self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
+        } else {
+            value
+        }
+    }
+
+    /// Whether an object satisfies a contract at run time.
+    fn emit_conforms(&mut self, value: Operand, ty: IrType, contract: u32, span: Span) -> Operand {
+        let object = if ty == IrType::ObjectAny {
+            value
+        } else {
+            self.emit(InstKind::Retype(value), IrType::ObjectAny, span)
+        };
+        let requirements = self.contract_object_requirements(contract);
+        let status = self.emit(
+            InstKind::ObjectConform {
+                object,
+                contract,
+                requirements,
+            },
+            IrType::Int(IntWidth::I32),
+            span,
+        );
+        let zero = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
+        self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: zero,
+            },
+            IrType::Boolean,
+            span,
+        )
+    }
+
+    /// Whether nothing can write the place between a null check and a read: an
+    /// `inmut` local, `this`, or an immutable field reached through those.
+    fn is_read_only_place(&self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::This(_) => true,
+            ast::Expr::Path(path) => self
+                .try_lookup_slot(&path.name)
+                .is_some_and(|slot| self.read_only_slots.contains(&slot)),
+            ast::Expr::Field(field) => {
+                let class = match self.semantic_type(&field.object).map(|ty| ty.base) {
+                    Some(Base::Class(id)) => id,
+                    Some(Base::Instance(id)) => self.checked.generic_instances[id as usize].class,
+                    _ => return false,
+                };
+                self.checked.classes[class as usize]
+                    .field(&field.name.name)
+                    .is_some_and(|info| info.mutability != ast::Mutability::Mutable)
+                    && self.is_read_only_place(&field.object)
+            }
+            _ => false,
+        }
+    }
+
+    /// Whether [`Self::lower_narrowed_read`] branches to test the place.
+    fn tests_presence(&self, expr: &ast::Expr) -> bool {
+        self.narrowed_place_type(expr).is_some() && !self.is_read_only_place(expr)
+    }
+
+    /// The checked type of a read of a local or field, when the checker proved
+    /// it present.
+    fn narrowed_place_type(&self, expr: &ast::Expr) -> Option<IrType> {
+        let span = match expr {
+            ast::Expr::Path(path) if self.try_lookup_slot(&path.name).is_some() => path.span,
+            ast::Expr::Field(field) if !field.safe => field.span,
+            _ => return None,
+        };
+        if self.checked.result_projections.contains_key(&span) {
+            return None;
+        }
+        let ty = substitute_specialized_type(
+            self.checked,
+            *self.checked.expr_types.get(&span)?,
+            &self.type_substitution,
+        );
+        // A class specialization reads `T` and `T?` alike here, so a type
+        // still naming a parameter says nothing about what is stored.
+        if type_contains_param(self.checked, ty, &mut HashSet::new())
+            || ty.is_unknown()
+            || ty.nullable
+            || matches!(ty.base, Base::Null | Base::Never)
+        {
+            return None;
+        }
+        let narrowed = self.ir_type(ty);
+        (!matches!(narrowed, IrType::Nullable(_) | IrType::Void)).then_some(narrowed)
+    }
+
     /// Derives the type of an expression from the shape of the tree.
     ///
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        if let Some(&slot) = self.present_receivers.get(&expr.span()) {
+            return self.slot_type(slot);
+        }
+        // A pipeline method is no member of its receiver, so no rule below
+        // may read it as one.
+        if let ast::Expr::Call(call) = expr
+            && self.checked.pipeline_calls.contains_key(&call.span)
+            && let Some(&ty) = self.checked.expr_types.get(&call.span)
+        {
+            return self.ir_type(ty);
+        }
         // Generated decorator validators use a fresh immutable local to
         // materialize an attribute before reading String metadata. Their AST
         // nodes retain the decorator application span for source provenance,
@@ -42084,48 +43217,6 @@ fn operator_method(op: ast::BinaryOp) -> Option<&'static str> {
     })
 }
 
-fn ir_abi_align(module: &Module, ty: IrType) -> usize {
-    match ty {
-        IrType::Boolean => 1,
-        IrType::Int(width) => (width.bits() as usize / 8).clamp(1, 8),
-        IrType::Float(width) => (width.bits() as usize / 8).clamp(2, 16),
-        IrType::Decimal | IrType::Value(_) => 8,
-        _ => {
-            let _ = module;
-            8
-        }
-    }
-}
-
-fn ir_abi_size(module: &Module, ty: IrType) -> usize {
-    match ty {
-        IrType::Void | IrType::Never => 0,
-        IrType::Boolean => 1,
-        IrType::Int(width) => (width.bits() as usize / 8).max(1),
-        IrType::Float(width) => (width.bits() as usize / 8).max(2),
-        IrType::Decimal => 24,
-        IrType::String
-        | IrType::Char
-        | IrType::Regex
-        | IrType::Object(_)
-        | IrType::Callable(_)
-        | IrType::Closure(_)
-        | IrType::Array(_)
-        | IrType::List(_)
-        | IrType::Map(_)
-        | IrType::Set(_)
-        | IrType::Range
-        | IrType::Job => 8,
-        IrType::Value(id) => module.values[id as usize]
-            .fields
-            .iter()
-            .map(|field| ir_abi_size(module, field.ty))
-            .sum(),
-        IrType::Nullable(nullable) => 1 + ir_abi_size(module, nullable.inner()),
-        _ => 8,
-    }
-}
-
 /// Whether an operator on these operands is one of `String`'s.
 fn is_string_operator(left: IrType, right: IrType, op: ast::BinaryOp) -> bool {
     matches!(
@@ -42228,3 +43319,24 @@ fn callee_ident(call: &ast::CallExpr) -> &ast::Ident {
         _ => unreachable!("a verified program calls a name or a closure value"),
     }
 }
+
+/// Whether a value stored as `present?` can be read as `narrowed` once unwrapped.
+fn narrows_to(present: IrType, narrowed: IrType) -> bool {
+    let reference = |ty| {
+        matches!(
+            ty,
+            IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+        )
+    };
+    present == narrowed || (reference(present) && reference(narrowed))
+}
+
+fn is_reference(ty: IrType) -> bool {
+    matches!(
+        ty,
+        IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
+    )
+}
+
+#[path = "lower_pipeline.rs"]
+mod pipeline;

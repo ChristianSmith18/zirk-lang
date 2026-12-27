@@ -1,0 +1,150 @@
+// `fill`, `copy_from`, `remove_at`, `splice`, `clear`, slice replacement and
+// `sort_unstable`, with the failures that leave the receiver unchanged.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+type Scalar = String | Int32;
+
+fn numbers(): List<Int32> {
+    mut list: List<Int32> = [1, 2, 3, 4];
+    return list;
+}
+
+fn show(label: String, values: List<Int32>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + value.to_string();
+    }
+    stdout.println(text);
+}
+
+fn show_array(label: String, values: Array<Int32>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + value.to_string();
+    }
+    stdout.println(text);
+}
+
+fn show_mixed(label: String, values: List<Scalar>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        if value is String { text = text + " " + value; } else { text = text + " number"; }
+    }
+    stdout.println(text);
+}
+
+fn show_maybe(label: String, values: List<String?>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " +(value ?? "null");
+    }
+    stdout.println(text);
+}
+
+fn main(): Void {
+    mut spliced: List<Int32> = numbers();
+    spliced.splice(1, 2, [9]);
+    show("splice", spliced);
+    spliced.splice(-1, 1, [5, 6, 7]);
+    show("splice from the end", spliced);
+    spliced.splice(5, 0, spliced);
+    show("splice itself", spliced);
+    spliced.splice(0, 9, []);
+    show("splice all", spliced);
+    mut removing: List<Int32> = numbers();
+    stdout.println(
+        "removed " + removing.remove_at(1).to_string() + " and " + removing.remove_at(-1).to_string(),
+    );
+    show("remaining", removing);
+    removing.clear();
+    removing.clear();
+    stdout.println("cleared " + removing.length.to_string());
+
+    mut filled: List<Int32> = numbers();
+    filled.fill(7);
+    show("filled", filled);
+    mut array: Array<Int32> = [1, 2, 3, 4, 5];
+    array.fill(0);
+    show_array("filled array", array);
+
+    array.copy_from([5, 4, 3, 2, 1]);
+    show_array("copied", array);
+    slices();
+}
+
+fn slices(): Void {
+    mut array: Array<Int32> = [1, 2, 3, 4, 5];
+    try { array.copy_from(numbers()); } catch InvalidArgumentError(error) { stdout.println("unequal copy"); }
+    show_array("unchanged array", array);
+    array[1:4] = array[0:3];
+    show_array("overlapping", array);
+    array[::2] = [8, 8, 8];
+    show_array("stepped", array);
+    try { array[0:2] = [1]; } catch InvalidArgumentError(error) { stdout.println("unequal slice"); }
+    show_array("unchanged array", array);
+
+    mut list: List<Int32> = numbers();
+    list[1:4] = list[0:3];
+    show("overlapping list", list);
+    list.copy_from(list[::-1]);
+    show("reversed copy", list);
+    mut copy: List<Int32> = list[1:3];
+    copy[0] = 100;
+    show("slice copy", copy);
+    show("source kept", list);
+    mut other: Int32 = 0;
+    other, list[1:3] = 50, [60, 70];
+    show("together", list);
+
+    mut mixed: List<Scalar> = ["a", 1, 2, "b", "c"];
+    show_mixed("mixed slice", mixed[1:4]);
+    mixed[0:3] = mixed[2:5];
+    show_mixed("mixed replaced", mixed);
+    mixed.splice(1, 2, ["z", 3, 4]);
+    show_mixed("mixed spliced", mixed);
+    inmut taken: Scalar = mixed.remove_at(1);
+    if taken is String { stdout.println("took " + taken); }
+    mixed.fill("f");
+    show_mixed("mixed filled", mixed);
+
+    mut maybe: List<String?> = ["a", null, "b", "c"];
+    show_maybe("nullable slice", maybe[0:2]);
+    maybe[0:2] = maybe[1:3];
+    show_maybe("nullable replaced", maybe);
+    maybe.splice(0, 1, [null, "z"]);
+    show_maybe("nullable spliced", maybe);
+    maybe.fill(null);
+    show_maybe("nullable filled", maybe);
+
+    mut unsorted: List<Int32> = [3, 1, 4, 1, 5];
+    unsorted.sort_unstable();
+    show("sorted", unsorted);
+    mut scrambled: Array<Int32> = [9, 2, 6];
+    scrambled.sort_unstable();
+    show_array("sorted array", scrambled);
+
+    mut live: List<Int32> = numbers();
+    try {
+        for value in live.iterator() {
+            live.splice(0, 1, []);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("splice invalidates");
+    }
+    try {
+        for value in live.iterator() {
+            live.remove_at(0);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("remove_at invalidates");
+    }
+    try {
+        for value in live.iterator() {
+            live.clear();
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("clear invalidates");
+    }
+}
+main();

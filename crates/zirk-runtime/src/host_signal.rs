@@ -256,6 +256,7 @@ impl CliShutdownWatchdog {
                         let grace =
                             Duration::from_nanos(SHUTDOWN_GRACE_NANOS.load(Ordering::Acquire));
                         if started.elapsed() >= grace {
+                            flush_within(Duration::from_millis(100));
                             hard_exit_124();
                         }
                     }
@@ -286,8 +287,22 @@ impl Drop for CliShutdownWatchdog {
     }
 }
 
+/// Tries to deliver buffered output, without letting a reader that stopped
+/// reading postpone the deadline.
+fn flush_within(limit: Duration) {
+    let (done, wait) = std::sync::mpsc::sync_channel(1);
+    let flush = move || {
+        let _ = crate::io::flush_stdout();
+        let _ = done.send(());
+    };
+    if std::thread::Builder::new().spawn(flush).is_ok() {
+        let _ = wait.recv_timeout(limit);
+    }
+}
+
 #[cfg(unix)]
 fn hard_exit_124() -> ! {
+    crate::terminal::restore_terminal();
     // `_exit` bypasses destructors and atexit handlers: the CLI deadline must
     // remain enforceable even when arbitrary native code is stuck.
     unsafe { libc::_exit(124) }
@@ -299,6 +314,7 @@ fn hard_exit_124() -> ! {
     unsafe extern "system" {
         fn ExitProcess(exit_code: u32) -> !;
     }
+    crate::terminal::restore_terminal();
     // SAFETY: this is the process-level hard-deadline policy for generated CLI.
     unsafe { ExitProcess(124) }
 }

@@ -979,6 +979,78 @@ pub struct HttpServerServeHttp3Out {
     pub count: u64,
 }
 
+/// Serves the connections of an owner-task listener concurrently until the
+/// admission bound, the optional shutdown control or an accept failure. A zero
+/// `control_handle` means the call has no shutdown control.
+///
+/// # Safety
+/// `out` must point to writable storage and a non-null callback must satisfy
+/// the [`HttpServerCallback`] ABI until this call returns.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
+    handle: u64,
+    secure: i32,
+    control_handle: u64,
+    max_accepted: u64,
+    max_connections: u64,
+    max_handlers: u64,
+    header_timeout_ms: u64,
+    drain_timeout_ms: u64,
+    callback: Option<HttpServerCallback>,
+    context: *mut c_void,
+    out: *mut HttpServerServeHttp3Out,
+) {
+    use crate::http_runtime::HttpRuntimeError;
+
+    let result = (|| {
+        let callback = callback.ok_or(HttpRuntimeError::Protocol)?;
+        if !(1..=256).contains(&max_connections)
+            || !(1..=64).contains(&max_handlers)
+            || !(1..=3_600_000).contains(&header_timeout_ms)
+            || drain_timeout_ms > 3_600_000
+        {
+            return Err(HttpRuntimeError::InvalidRequest);
+        }
+        let limits = crate::http_serve::Limits {
+            max_accepted,
+            max_connections: max_connections as usize,
+            max_handlers: max_handlers as usize,
+            header_timeout: std::time::Duration::from_millis(header_timeout_ms),
+            drain_timeout: std::time::Duration::from_millis(drain_timeout_ms),
+        };
+        // The sender lives until serving ends, so a call without a control
+        // never observes a shutdown.
+        let (_keep, never) = tokio::sync::watch::channel(false);
+        let shutdown = match control_handle {
+            0 => never,
+            handle => http_server_control_shutdown_receiver(handle)
+                .ok_or(HttpRuntimeError::InvalidRequest)?,
+        };
+        let context = context as usize;
+        let handler =
+            move |request| invoke_http_server_callback(request, callback, context as *mut c_void);
+        crate::network_api::with_listener_for_http(handle, secure != 0, |listener| {
+            crate::http_serve::serve_listener(listener, &limits, shutdown, handler)
+        })
+        .ok_or(HttpRuntimeError::Transport)?
+    })();
+    let outcome = match result {
+        Ok(count) => HttpServerServeHttp3Out {
+            kind: 0,
+            error: 0,
+            count,
+        },
+        Err(error) => HttpServerServeHttp3Out {
+            kind: 1,
+            error: http_server_error_code(error),
+            count: 0,
+        },
+    };
+    if !out.is_null() {
+        unsafe { out.write(outcome) };
+    }
+}
+
 /// Serves one HTTP/1.1 request on an owner-task TCP stream.
 ///
 /// # Safety
@@ -1014,19 +1086,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_once(
                 Ok(()) => HttpServerServeOut { kind: 0, error: 0 },
                 Err(error) => HttpServerServeOut {
                     kind: 1,
-                    error: match error {
-                        crate::http_runtime::HttpRuntimeError::InvalidRequest => 0,
-                        crate::http_runtime::HttpRuntimeError::UnsupportedMethod => 14,
-                        crate::http_runtime::HttpRuntimeError::PermissionDenied => 1,
-                        crate::http_runtime::HttpRuntimeError::Transport => 2,
-                        crate::http_runtime::HttpRuntimeError::Protocol => 3,
-                        crate::http_runtime::HttpRuntimeError::BodyTooLarge => 4,
-                        crate::http_runtime::HttpRuntimeError::InvalidText => 5,
-                        crate::http_runtime::HttpRuntimeError::Timeout => 6,
-                        crate::http_runtime::HttpRuntimeError::Cancelled => 7,
-                        crate::http_runtime::HttpRuntimeError::BodyConsumed => 8,
-                        crate::http_runtime::HttpRuntimeError::InvalidJson => 9,
-                    },
+                    error: http_server_error_code(error),
                 },
             }
         }
@@ -5049,9 +5109,11 @@ pub unsafe extern "C" fn zirk_http_response_header_values(
 }
 
 fn validate_json_document(body: &[u8]) -> Result<(), crate::http_runtime::HttpRuntimeError> {
-    serde_json::from_slice::<serde_json::Value>(body)
-        .map(|_| ())
-        .map_err(|_| crate::http_runtime::HttpRuntimeError::InvalidJson)
+    crate::stack_limit::on_deep_stack(|| {
+        serde_json::from_slice::<serde_json::Value>(body)
+            .map(|_| ())
+            .map_err(|_| crate::http_runtime::HttpRuntimeError::InvalidJson)
+    })
 }
 
 #[cfg(test)]

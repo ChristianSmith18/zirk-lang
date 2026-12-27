@@ -905,8 +905,24 @@ pub(crate) fn wire_portable_package_imports(
 ) -> Result<(), String> {
     let mut rewrite = BTreeMap::new();
     for package in packages {
+        // A declaration whose name the program also uses is lowered here under
+        // the package's qualified name, and the bare name is the program's.
+        let consumer_symbol = |symbol: &str| {
+            let qualified = zirk_sema::isolation::qualified_name(&package.package, symbol);
+            if module.functions.iter().any(|function| {
+                // `Lab` is not the start of `Label`.
+                function.name.strip_prefix(&qualified).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('$') || qualified.ends_with('$')
+                })
+            }) {
+                qualified
+            } else {
+                symbol.to_owned()
+            }
+        };
         for (source_symbol, link_symbol) in &package.exports {
-            if let Some(previous) = rewrite.insert(source_symbol.clone(), link_symbol.clone())
+            if let Some(previous) =
+                rewrite.insert(consumer_symbol(source_symbol), link_symbol.clone())
                 && previous != *link_symbol
             {
                 return Err(format!(
@@ -921,15 +937,15 @@ pub(crate) fn wire_portable_package_imports(
             .map(|function| function.name.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         for function in &module.functions {
-            let Some(_prefix) = package
+            let Some(prefix) = package
                 .generic_prefixes
                 .iter()
-                .find(|prefix| function.name.starts_with(prefix.as_str()))
+                .find(|prefix| function.name.starts_with(&consumer_symbol(prefix)))
             else {
                 continue;
             };
-            let portable_name =
-                crate::zpkg::portable_ir_function_name(&package.package, &function.name);
+            let declared = &function.name[consumer_symbol(prefix).len() - prefix.len()..];
+            let portable_name = crate::zpkg::portable_ir_function_name(&package.package, declared);
             if !portable_functions.contains(portable_name.as_str()) {
                 // An unused generic body is carried as a source-free template
                 // and specialized from the client's checked type arguments.

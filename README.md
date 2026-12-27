@@ -84,7 +84,7 @@ optional execution engine for compatible source, not a native-target replacement
 
 ## Getting started
 
-Requires Rust 1.94+ and **LLVM 20.1** with static libraries. Per-platform installation is in **[docs/TOOLCHAIN.md](docs/TOOLCHAIN.md)** — read it before building, especially on Windows, where the official LLVM `.exe` installer **does not work**.
+Requires Rust 1.97.1 (pinned by `rust-toolchain.toml`) and **LLVM 20.1** with static libraries. Per-platform installation is in **[docs/TOOLCHAIN.md](docs/TOOLCHAIN.md)** — read it before building, especially on Windows, where the official LLVM `.exe` installer **does not work**.
 
 ```sh
 export LLVM_SYS_201_PREFIX=$(brew --prefix llvm@20)   # macOS

@@ -26,7 +26,14 @@ Call `JSON.parse_with_limits(document, limits)` to choose limits for a parse.
 `JSONLimits.defaults()` preserves the standard 16 MiB document and depth-128
 defaults; callers can also set string bytes, per-container item count, and
 numeric token bytes. Values above the runtime hard ceilings fail with a
-catchable `JsonConversionError` before the parsed value is materialized:
+catchable `JsonConversionError` before the parsed value is materialized.
+
+Compiled programs accept a selected depth of up to 512. The interpreter, which
+also runs programs in the browser, refuses documents nested deeper than 128
+even when the caller selects a higher limit, with the same
+`JsonConversionError`.
+
+For example:
 
 ```zirk
 import { JSON, JSONLimits } from std.json;
@@ -199,12 +206,64 @@ worker into a bounded one-chunk channel instead of materializing the serialized
 document. Its output can be consumed by any caller-managed sink; the tested
 filesystem integration demonstrates that a caller may combine synchronous
 chunk pulls with its own I/O strategy. The JSON reader and writer methods are
-synchronous Zirk calls and do not require `task`/`await`; asynchronous JSON
-stream adapters are deferred. Limits, cancellation, terminal state, and
-serialization failures have explicit outcomes. The parser still materializes
-the final JSON value tree, as required by the ordinary `Dynamic` API.
+synchronous Zirk calls; `std.json::stream` provides the suspending transfers.
+Limits, cancellation, terminal state, and serialization failures have explicit
+outcomes. A syntax error is reported by `finish`, not by the push that carried
+it. The parser still materializes the final JSON value tree, as required by the
+ordinary `Dynamic` API.
 
-Executable evidence: [native/interpreter JSON parity](../../../crates/zirk-cli/tests/object_engine_parity.rs), [JSON corpus fixture](../../../crates/zirk-cli/tests/corpus/valid/json_stringify_dynamic.zrk), [public synchronous streaming fixture](../../../crates/zirk-cli/tests/corpus/valid/json_streaming_public_api.zrk), and [runtime-core JSON conformance and stream tests](../../../crates/zirk-runtime-core/src/json.rs).
+## Sources, sinks, and files
+
+`std.json::stream` moves documents between a byte source or sink and JSON
+values. It is a separate module because its file adapters use `std.fs`;
+importing `std.json` or `std.json::json` brings in no filesystem code.
+
+```zirk
+import { JSON, JSONLimits } from std.json;
+import { JSONStream } from std.json::stream;
+import { Path } from std.path::path;
+import { stdout } from std.io;
+
+match JSONStream.read_file(Path("settings.json"), JSONLimits.defaults()) {
+    Ok(value) => {
+        match JSONStream.write_file(Path("copy.json"), value, JSONLimits.defaults()) {
+            Ok(_) => { }
+            Error(_) => stdout.println("not written");
+        };
+    }
+    Error(_) => stdout.println("not read");
+}
+```
+
+| Declaration | Members |
+| --- | --- |
+| `contract JSONSource` | `read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError>`; an empty array is the end |
+| `contract JSONSink` | `write(bytes: Array<Byte>): Result<Void, JSONStreamError>`; takes all of them or fails |
+| `JSONFileSource(file)`, `JSONFileSink(file)` | adapters over an open `File` that the caller closes |
+| `JSONStream.read(source, limits)` | `Result<Dynamic, JSONStreamError>` |
+| `JSONStream.write(sink, value, limits)` | `Result<Void, JSONStreamError>` |
+| `JSONStream.read_file(path, limits)` | `Result<Dynamic, JSONStreamError>` |
+| `JSONStream.write_file(path, value, limits)` | `Result<Void, JSONStreamError>`; creates or replaces the file |
+
+A source or sink may suspend, so other tasks progress during a transfer, and
+cancelling the task releases the reader or writer. An HTTP body or a socket
+adapts by implementing the contract.
+
+`read` applies the limits and syntax of `JSON.parse`, whatever the chunk
+boundaries. A source failure is returned as it is, a rejected document is
+`InvalidDocument`, and one over the document limit is `DocumentTooLarge`; no
+partial value is published. `write` produces the bytes of `JSON.stringify` in
+chunks of at most 64 KiB without holding the whole output. After a failure the
+sink holds part of the document. Reading and writing files needs
+`filesystem.read` and `filesystem.write` approval for them.
+
+In the browser, `JSONStreamReader`, `JSONStreamWriter`, and `JSONStream` run
+without worker threads and give the same values, limits, and errors. There the
+reader parses on `finish` and the writer serializes when created, each bounded
+by the document limit. File adapters are not available, and the browser's
+instruction limit bounds the size of a document that can be transferred.
+
+Executable evidence: [native/interpreter JSON parity](../../../crates/zirk-cli/tests/object_engine_parity.rs), [JSON corpus fixture](../../../crates/zirk-cli/tests/corpus/valid/json_stringify_dynamic.zrk), [public synchronous streaming fixture](../../../crates/zirk-cli/tests/corpus/valid/json_streaming_public_api.zrk), and [runtime-core JSON conformance and stream tests](../../../crates/zirk-runtime-core/src/json.rs), [sources and sinks](../../../crates/zirk-cli/tests/corpus/valid/json_stream_source_sink.zrk), and [file and cancellation tests](../../../crates/zirk-cli/tests/std_json_stream.rs).
 
 ---
 

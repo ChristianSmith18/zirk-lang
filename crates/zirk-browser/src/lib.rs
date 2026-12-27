@@ -262,17 +262,7 @@ fn check_isolated_source(
     let file = sources.add(SourceFile::new(virtual_name, source));
     let mut sink = DiagnosticSink::new();
     let mut program = parse_isolated(&sources, file, "local", isolated, &mut sink);
-    let derives_json_codec = program.classes.iter().any(|class| {
-        class.implements.iter().any(|implemented| {
-            implemented.name == "JSONCodec" && program.imports.iter().any(|import| {
-                matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json")
-                    && import
-                        .names
-                        .iter()
-                        .any(|name| name.name.name == "JSONCodec")
-            })
-        })
-    });
+    let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
     let has_json_binding = program.imports.iter().any(|import| {
         import
             .names
@@ -571,8 +561,16 @@ fn check_isolated_source(
     if sink.has_errors() {
         return (None, sink);
     }
-    let (standard_packages, standard_modules) =
-        bundled_standard_sources(&mut sources, &mut sink, &program.imports, isolated);
+    let uses_pipeline = sources
+        .files()
+        .any(|(_, source)| zirk_sema::stdlib::uses_collection_pipeline(source.text()));
+    let (standard_packages, standard_modules) = bundled_standard_sources(
+        &mut sources,
+        &mut sink,
+        &program.imports,
+        uses_pipeline,
+        isolated,
+    );
     if isolated.is_empty() {
         let programs = std::iter::once(&program)
             .chain(&standard_packages)
@@ -905,6 +903,7 @@ fn bundled_standard_sources(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
     imports: &[zirk_ast::ImportDecl],
+    uses_pipeline: bool,
     isolated: &IsolatedNames,
 ) -> (Vec<zirk_ast::Program>, Vec<ModuleDecl>) {
     let mut required_packages = std::collections::HashSet::from(["io".to_string()]);
@@ -915,11 +914,20 @@ fn bundled_standard_sources(
             let package = package.split("::").next().unwrap_or(package);
             if matches!(
                 package,
-                "environment" | "fs" | "http" | "json" | "net" | "path" | "time"
+                "environment" | "fs" | "http" | "json" | "net" | "path" | "terminal" | "time"
             ) {
                 required_packages.insert(package.to_string());
             }
         }
+    }
+    // The JSON stream module is loaded only when imported by name, as its file
+    // adapters are built on `std.fs`.
+    let json_stream = imports.iter().any(|import| {
+        matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json::stream")
+    });
+    if json_stream {
+        required_packages.insert("fs".into());
+        required_packages.insert("path".into());
     }
     // HTTP's source API is built on the ordinary network and environment
     // packages. Include that dependency closure when HTTP is imported.
@@ -928,7 +936,18 @@ fn bundled_standard_sources(
         required_packages.insert("net".into());
         required_packages.insert("json".into());
     }
+    if uses_pipeline {
+        required_packages.insert("collections".into());
+    }
     let packages = [
+        (
+            "collections",
+            include_str!("../../../stdlib/std/collections/package.zrk"),
+            vec![(
+                "pipeline",
+                include_str!("../../../stdlib/std/collections/pipeline.zrk"),
+            )],
+        ),
         (
             "io",
             include_str!("../../../stdlib/std/io/package.zrk"),
@@ -991,6 +1010,14 @@ fn bundled_standard_sources(
             vec![("path", include_str!("../../../stdlib/std/path/path.zrk"))],
         ),
         (
+            "terminal",
+            include_str!("../../../stdlib/std/terminal/package.zrk"),
+            vec![(
+                "terminal",
+                include_str!("../../../stdlib/std/terminal/terminal.zrk"),
+            )],
+        ),
+        (
             "time",
             include_str!("../../../stdlib/std/time/package.zrk"),
             Vec::new(),
@@ -1016,6 +1043,13 @@ fn bundled_standard_sources(
         let package_program = parse_isolated(sources, package_file, &identity, isolated, sink);
         package_programs.push(package_program);
 
+        let mut package_modules = package_modules;
+        if package == "json" && json_stream {
+            package_modules.push((
+                "stream",
+                include_str!("../../../stdlib/std/json/stream.zrk"),
+            ));
+        }
         for (name, source) in package_modules {
             let module_path = format!("/stdlib/std/{package}/{name}.zrk");
             let module_file = add_bundled_source(
@@ -2330,6 +2364,25 @@ mod tests {
     }
 
     #[test]
+    fn source_text_safety_diagnostics_reach_the_browser() {
+        // A bidirectional control stops analysis, so the two names that differ
+        // by a Cyrillic letter are a separate program.
+        for (source, expected) in [
+            ("// \u{202E}\nfn main(): Void {}", &["E0214"][..]),
+            (
+                "fn main(): Void { mut pay = 1; mut p\u{0430}y = 2; }",
+                &["W0215", "W0497"][..],
+            ),
+        ] {
+            let (_, sink) = check_source(source, "client.zrk");
+            let codes: Vec<&str> = sink.diagnostics().iter().map(|d| d.code.as_str()).collect();
+            for code in expected {
+                assert!(codes.contains(code), "{codes:?}");
+            }
+        }
+    }
+
+    #[test]
     fn package_graph_rejects_unknown_schema_before_frontend_import() {
         let graph = crate::contract::PackageGraph {
             schema_version: 2,
@@ -3275,6 +3328,88 @@ fn main(): Void {
         assert!(response.output.is_empty());
     }
 
+    fn stream_request(source: &str) -> Request {
+        Request {
+            api_version: API_VERSION,
+            trace: None,
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "streams-editor.zrk".into(),
+            limits: None,
+        }
+    }
+
+    #[test]
+    fn browser_renders_styles_as_plain_text_and_runs_suspending_writes() {
+        let response = run(stream_request(include_str!(
+            "../../zirk-cli/tests/corpus/valid/std_terminal_plain.zrk"
+        )));
+        assert!(response.failure.is_none(), "{response:?}");
+        let output: String = response
+            .output
+            .iter()
+            .map(|event| event.text.as_str())
+            .collect();
+        assert_eq!(
+            output,
+            include_str!("../../zirk-cli/tests/corpus/valid/std_terminal_plain.out")
+        );
+    }
+
+    #[test]
+    fn browser_rejects_suspending_input_raw_mode_cursor_and_size() {
+        for source in [
+            "import { stdin, stdout } from std.io;\nfn main(): Void { stdout.println(\"before\"); _ = stdin.read_line_async(); }\nmain();",
+            "import { stdout } from std.io;\nimport { RawMode } from std.terminal;\nfn main(): Void { stdout.println(\"before\"); _ = RawMode.enter(); }\nmain();",
+            "import { stdout } from std.io;\nimport { Cursor } from std.terminal;\nfn main(): Void { stdout.println(\"before\"); _ = Cursor.hide(); }\nmain();",
+            "import { stdout } from std.io;\nimport { StandardStream, Terminal } from std.terminal;\nfn main(): Void { stdout.println(\"before\"); _ = Terminal.size(StandardStream.Stdout); }\nmain();",
+        ] {
+            let response = run(stream_request(source));
+            assert!(
+                matches!(
+                    response.failure,
+                    Some(crate::contract::Failure {
+                        kind: FailureKind::Capability,
+                        ..
+                    })
+                ),
+                "{source}: {response:?}"
+            );
+            assert!(response.output.is_empty(), "{source}");
+        }
+    }
+
+    /// The incremental reader and writer, directly and through the sources and
+    /// sinks of `std.json::stream`, give the output of a native run.
+    #[test]
+    fn browser_runs_incremental_json_like_native() {
+        for (source, expected) in [
+            (
+                include_str!("../../zirk-cli/tests/corpus/valid/json_streaming_public_api.zrk"),
+                include_str!("../../zirk-cli/tests/corpus/valid/json_streaming_public_api.out"),
+            ),
+            (
+                include_str!("../../zirk-cli/tests/corpus/valid/json_stream_source_sink.zrk"),
+                include_str!("../../zirk-cli/tests/corpus/valid/json_stream_source_sink.out"),
+            ),
+        ] {
+            // The browser has no timers; the sleeps only make the native run
+            // suspend inside its sources and sinks.
+            // Copying a large document byte by byte needs more than the
+            // default number of instructions.
+            let mut request = stream_request(&source.replace("Timer.sleep(0ms);", ""));
+            request.limits = Some(crate::contract::Limits::MAX);
+            let response = run(request);
+            assert!(response.failure.is_none(), "{response:?}");
+            let output: String = response
+                .output
+                .iter()
+                .map(|event| event.text.as_str())
+                .collect();
+            assert_eq!(output, expected);
+        }
+    }
+
     #[test]
     fn browser_rejects_reachable_filesystem_access_before_execution() {
         let response = run(Request {
@@ -4074,5 +4209,177 @@ fn main(): Void {
 
         assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
         assert!(frontend.is_some());
+    }
+
+    #[test]
+    fn writing_through_an_object_view_leaves_the_secret_field_alone() {
+        let source = r#"import { stdout } from std.io;
+import { SecretString } from std.environment;
+import { JSON } from std.json;
+class Token extends SecretString { construct(value: String) { super(value); } }
+
+fn overwrite(secret: SecretString): Void {
+    mut open: Object = secret;
+    try {
+        open.__secret_payload = "written";
+        stdout.println("wrote");
+    } catch RuntimeError(_) {
+        stdout.println("rejected");
+    }
+    try {
+        inmut read: String = open.__secret_payload as String;
+        stdout.println(read);
+    } catch RuntimeError(_) {
+        stdout.println("absent");
+    }
+    stdout.println(secret);
+    try {
+        stdout.println(JSON.stringify(secret));
+    } catch JsonConversionError(_) {
+        stdout.println("unrepresentable");
+    }
+}
+fn main(): Void {
+    overwrite(SecretString("PAY" + "LOAD"));
+    overwrite(Token("PAY" + "LOAD"));
+}
+main();
+"#;
+        let response = run(Request {
+            api_version: API_VERSION,
+            trace: None,
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "secret-write.zrk".into(),
+            limits: None,
+        });
+        assert!(response.failure.is_none(), "{response:?}");
+        let printed: String = response
+            .output
+            .iter()
+            .map(|chunk| chunk.text.as_str())
+            .collect();
+        assert_eq!(
+            printed,
+            "wrote\nwritten\n<redacted>\n\"<redacted>\"\nwrote\nwritten\n<redacted>\n\"<redacted>\"\n"
+        );
+    }
+
+    #[test]
+    fn browser_output_and_trace_hold_no_part_of_a_secret() {
+        let source = r#"import { stdout } from std.io;
+import { SecretString } from std.environment;
+import { JSON } from std.json;
+class Holder { inmut token: SecretString; construct(token: SecretString) { this.token = token; } }
+fn main(): Void {
+    inmut secret: SecretString = SecretString("PAY" + "LOAD").with_prefix("Bearer ");
+    stdout.println(secret);
+    stdout.println("v {secret}");
+    stdout.println(Holder(secret));
+    mut list: List<SecretString> = List();
+    list.add(secret);
+    stdout.println(list);
+    inmut captured = (): String => "c {secret}";
+    stdout.println(captured());
+    inmut open: Object = secret;
+    try {
+        inmut read: String = open.__secret_payload as String;
+        stdout.println(read);
+    } catch RuntimeError(_) {
+        stdout.println("absent");
+    }
+    inmut holder: Object = Holder(secret);
+    try {
+        stdout.println(JSON.stringify(open));
+        stdout.println(JSON.stringify(holder));
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+main();
+"#;
+        let response = run(Request {
+            api_version: API_VERSION,
+            trace: Some(Default::default()),
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "secret-editor.zrk".into(),
+            limits: None,
+        });
+        assert!(response.failure.is_none(), "{response:?}");
+        let produced = serde_json::to_string(&response).expect("serialize the response");
+        for payload in ["PAYLOAD", "Bearer "] {
+            assert!(!produced.contains(payload), "{produced}");
+        }
+        // Serializing the secret itself writes the marker as a JSON string.
+        let written = serde_json::to_string(&response.output).expect("serialize the output");
+        assert!(written.contains(r#"\"<redacted>\""#), "{written}");
+        assert!(produced.contains("absent"), "{produced}");
+    }
+
+    /// Takes a debugger snapshot after every interpreter instruction, so each
+    /// frame, including the secret's constructor and methods, is inspected.
+    #[test]
+    fn no_debugger_snapshot_shows_any_part_of_a_secret() {
+        let source = r#"import { SecretString } from std.environment;
+class Holder { inmut token: SecretString; construct(token: SecretString) { this.token = token; } }
+fn main(): Void {
+    inmut secret: SecretString = SecretString("PAY" + "LOAD");
+    inmut derived: SecretString = secret.with_prefix("Bearer ");
+    inmut holder: Holder = Holder(derived);
+    mut list: List<Holder> = List();
+    list.add(holder);
+    inmut maybe: SecretString? = derived;
+    inmut dynamic: Dynamic = derived;
+    inmut pair = (derived, 1);
+}
+main();
+"#;
+        let (frontend, diagnostics) = check_source(source, "browser-secret-debug.zrk");
+        assert!(
+            !diagnostics.has_errors(),
+            "source diagnostics: {:?}",
+            diagnostics.diagnostics()
+        );
+        let frontend = frontend.expect("valid secret fixture");
+        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let module = zirk_ir::lower(&frontend.program, &frontend.checked);
+        let mut interpreter = zirk_interpreter::Interpreter::new(
+            &module,
+            zirk_interpreter::InterpreterLimits::default(),
+        )
+        .expect("verified browser fixture");
+        interpreter.set_bundled_standard_sources(standard_sources);
+        let mut host = zirk_interpreter::CapturedHost::default();
+        interpreter
+            .prepare_main_for_debug(&host)
+            .expect("the fixture can be debugged");
+        let mut secret_frames = 0;
+        for _ in 0..20_000 {
+            let result = interpreter.run_main_with_host_slice(&mut host, 1);
+            let Some(snapshot) = interpreter.debug_snapshot(16, 512, 8) else {
+                break;
+            };
+            for frame in &snapshot.frames {
+                if !frame.function.starts_with("SecretString$") {
+                    continue;
+                }
+                secret_frames += 1;
+                for local in &frame.locals {
+                    assert!(!local.available || local.value == "<redacted>", "{local:?}");
+                }
+            }
+            // Only a secret holds the prefixed text; the parts are the
+            // program's own strings.
+            let rendered = format!("{snapshot:?}");
+            assert!(!rendered.contains("Bearer PAYLOAD"), "{rendered}");
+            if !matches!(result, zirk_interpreter::ExecutionResult::Yielded) {
+                break;
+            }
+        }
+        assert!(
+            secret_frames > 0,
+            "no snapshot reached a secret's own frame"
+        );
     }
 }

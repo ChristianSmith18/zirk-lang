@@ -1,0 +1,86 @@
+// Every family built from a list of unions keeps the managed payloads alive.
+import { stdout } from std.io;
+import { List, Map } from std.collections;
+
+fn build(): List<String | Int32> {
+    mut l: List<String | Int32> = [];
+    mut i: Int32 = 0;
+    while i < 20 {
+        l.add("item-" + i.to_string());
+        l.add(i);
+        i = i + 1;
+    }
+    return l;
+}
+
+fn pairs(): List<Tuple<Int32, String | Int32 >> {
+    mut l: List<Tuple<Int32, String | Int32 >> = [];
+    mut i: Int32 = 0;
+    while i < 20 {
+        inmut value: String | Int32 = "value-" + i.to_string();
+        l.add((i, value));
+        i = i + 1;
+    }
+    return l;
+}
+
+fn churn(): Void {
+    mut i: Int32 = 0;
+    while i < 500 {
+        inmut s: String = "garbage-" + i.to_string();
+        i = i + 1;
+    }
+}
+
+fn joined(values: List<String | Int32>): String {
+    mut text: String = "";
+    for value in values {
+        if value is String { text = text + value + " "; }
+    }
+    return text;
+}
+
+// Each helper returns only the result, so its source list is garbage.
+fn converted(): Array<String | Int32> {
+    return build().to_array();
+}
+
+fn cloned_list(): List<String | Int32> {
+    return build().clone();
+}
+
+fn mapped_array(): Array<String | Int32> {
+    inmut source: Array<String | Int32> = build().to_array();
+    return source.map((value: String | Int32): String | Int32 => value);
+}
+
+fn filtered_array(): Array<String | Int32> {
+    inmut source: Array<String | Int32> = build().to_array();
+    return source.filter((value: String | Int32): Boolean => true);
+}
+
+fn main(): Void {
+    inmut array: Array<String | Int32> = converted();
+    inmut list: List<String | Int32> = build().to_list();
+    inmut cloned: List<String | Int32> = cloned_list();
+    inmut spread: Array<String | Int32> = Array<String | Int32>(... build());
+    inmut mapped_copy: Array<String | Int32> = mapped_array();
+    inmut filtered: Array<String | Int32> = filtered_array();
+    mut mapped: Map<Int32, String | Int32> = pairs().to_map();
+    churn();
+    stdout.println(joined(array.to_list()));
+    stdout.println(joined(list));
+    stdout.println(joined(cloned));
+    stdout.println(joined(spread.to_list()));
+    stdout.println(joined(mapped_copy.to_list()));
+    stdout.println(joined(filtered.to_list()));
+    mut kept: List<String | Int32> = [];
+    mut i: Int32 = 0;
+    while i < 20 {
+        inmut fallback: String | Int32 = 0;
+        kept.add(mapped.get(i) ?? fallback);
+        i = i + 1;
+    }
+    stdout.println(joined(kept));
+}
+main();

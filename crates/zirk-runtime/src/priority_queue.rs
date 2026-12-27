@@ -99,7 +99,6 @@ unsafe fn compare(order: PriorityOrder, left: &[u8], right: &[u8]) -> Ordering {
     }
     match order {
         PriorityOrder::Boolean => unsigned!(u8),
-        PriorityOrder::Char => unsigned!(u32),
         PriorityOrder::I8 => signed!(i8),
         PriorityOrder::I16 => signed!(i16),
         PriorityOrder::I32 => signed!(i32),
@@ -146,7 +145,8 @@ unsafe fn compare(order: PriorityOrder, left: &[u8], right: &[u8]) -> Ordering {
                 .unwrap_or(0)
                 .cmp(&0)
         }
-        PriorityOrder::String => {
+        // A `Char` is a string handle, not a code point.
+        PriorityOrder::Char | PriorityOrder::String => {
             let left = unsafe { left.as_ptr().cast::<*mut c_void>().read_unaligned() };
             let right = unsafe { right.as_ptr().cast::<*mut c_void>().read_unaligned() };
             let left = unsafe { crate::string::payload_ptr(left).as_ref() }

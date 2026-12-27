@@ -421,10 +421,18 @@ fn bundled_standard_package(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
 ) -> zirk_ast::Program {
-    let file = sources.add(SourceFile::new(
+    let mut file = SourceFile::new(
         "std.io/package.zrk",
         include_str!("../../../stdlib/std/io/package.zrk"),
-    ));
+    );
+    // As the loaders do: the library's contracts are known by their package.
+    file.set_identity(zirk_diagnostics::SourceIdentity {
+        package: "std.io".into(),
+        canonical_module_path: String::new(),
+        written_path: "std.io/package.zrk".into(),
+        package_root: "std.io".into(),
+    });
+    let file = sources.add(file);
     let tokens = tokenize(sources.file(file), sink);
     parse(sources.file(file), &tokens, sink)
 }
@@ -12716,4 +12724,194 @@ fn callable_unions_require_all_alternatives_and_intersections_select_one_signatu
         ambiguous.contains("intersection callable selection is ambiguous"),
         "intersection calls need one unique match: {ambiguous}"
     );
+}
+
+#[test]
+fn collections_union_literal_takes_only_members_of_the_element_type() {
+    accepted_body("mut list: List<String | Int32> = [\"a\", 2];");
+    let diagnostics = rejected_body("mut list: List<String | Int32> = [\"a\", true];");
+    assert!(
+        diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+        "{diagnostics}"
+    );
+}
+
+#[test]
+fn collections_structural_operations_check_their_arguments_and_receiver() {
+    accepted_body(
+        "mut list: List<Int32> = [1, 2]; list.copy_from(list); list[0:1] = [3]; list.sort_unstable();",
+    );
+    for (body, code) in [
+        (
+            "mut list: List<Int32> = [1]; list.copy_from([\"a\"]);",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut list: List<Int32> = [1]; list[0:1] = 2;",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut text: String = \"ab\"; text[0:1] = \"c\";",
+            codes::INDEX_NOT_WRITABLE,
+        ),
+        (
+            "inmut::strict list: List<Int32> = [1]; list[0:1] = [2];",
+            codes::STRICT_ALIAS_VIOLATION,
+        ),
+        (
+            "inmut::strict list: List<Int32> = [1]; list.copy_from([2]);",
+            codes::MUTATING_METHOD_ON_STRICT,
+        ),
+    ] {
+        let diagnostics = rejected_body(body);
+        assert!(diagnostics.contains(code.as_str()), "{body}: {diagnostics}");
+    }
+}
+
+#[test]
+fn collections_map_and_set_members_check_keys_and_values() {
+    accepted_body(
+        "inmut set: Set<Int32> = Set(1, 2); mut map: Map<String, Int32> = Map((\"a\", 1)); inmut value: Int32 = map[\"a\"];",
+    );
+    for (body, code) in [
+        (
+            "inmut set: Set<Int32> = Set(1, \"a\");",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut map: Map<String, Int32> = Map((\"a\", 1)); inmut value: Int32 = map[1];",
+            codes::TYPE_MISMATCH,
+        ),
+        (
+            "mut map: Map<String, Int32> = Map((\"a\", 1)); map[\"a\"] = 2;",
+            codes::INDEX_NOT_WRITABLE,
+        ),
+    ] {
+        let diagnostics = rejected_body(body);
+        assert!(diagnostics.contains(code.as_str()), "{body}: {diagnostics}");
+    }
+}
+
+#[test]
+fn collections_without_element_equality_cannot_be_compared() {
+    for body in [
+        "mut a: List<Opaque> = [Opaque()]; mut b: List<Opaque> = [Opaque()]; inmut same: Boolean = a == b;",
+        "mut a: PriorityQueue<Int32> = PriorityQueue(); inmut same: Boolean = a != a;",
+        "inmut r: Range<Int32> = 0..3; inmut found: Boolean = r.contains(\"a\");",
+    ] {
+        let diagnostics = rejected(&format!(
+            "import {{ List, PriorityQueue }} from std.collections; class Opaque {{}} fn main(): Void {{ {body} }}"
+        ));
+        assert!(
+            diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+            "{body}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn collections_views_cannot_be_mutated() {
+    for body in ["view.add(2);", "view.set(0, 2);", "view[0] = 2;"] {
+        let diagnostics = rejected(&format!(
+            "import {{ List }} from std.collections; fn main(): Void {{ mut list: List<Int32> = [1]; mut view = list.view(0, 1); {body} }}"
+        ));
+        assert!(diagnostics.contains("E04"), "{body}: {diagnostics}");
+    }
+}
+
+#[test]
+fn equality_needs_an_equals_method_of_the_right_shape() {
+    for method in [
+        "_equals(): Boolean { return true; }",
+        "_equals(a: Odd, b: Odd): Boolean { return true; }",
+        "_equals(other: String): Boolean { return true; }",
+        "_equals(other: Odd): Int32 { return 1; }",
+    ] {
+        for (declaration, left) in [
+            ("inmut a: Odd = Odd();", "a"),
+            ("inmut a: Tuple<Odd, Int32> = (Odd(), 1);", "a"),
+            ("inmut a: List<Odd> = [Odd()];", "a"),
+            ("mut a: Map<Int32, Odd> = Map((1, Odd()));", "a"),
+            ("inmut a: List<Tuple<Odd, Int32>> = [(Odd(), 1)];", "a"),
+        ] {
+            let diagnostics = rejected(&format!(
+                "import {{ List, Map }} from std.collections; class Odd {{ {method} }} fn main(): Void {{ {declaration} inmut same: Boolean = {left} == {left}; }}"
+            ));
+            assert!(
+                diagnostics.contains(codes::TYPE_MISMATCH.as_str())
+                    && diagnostics.contains("_equals"),
+                "{method} {declaration}: {diagnostics}"
+            );
+        }
+    }
+}
+
+#[test]
+fn contains_needs_an_equals_method_of_the_right_shape() {
+    for search in ["list.contains(Odd())", "list.iterator().contains(Odd())"] {
+        let diagnostics = rejected(&format!(
+            "import {{ List }} from std.collections; class Odd {{ _equals(): Boolean {{ return true; }} }} fn main(): Void {{ mut list: List<Odd> = [Odd()]; inmut found: Boolean = {search}; }}"
+        ));
+        assert!(diagnostics.contains("_equals"), "{search}: {diagnostics}");
+    }
+}
+
+#[test]
+fn iteration_contracts_are_covariant_in_one_direction_only() {
+    let classes = "class Animal { public construct() {} } class Dog extends Animal { public construct() { super(); } } ";
+    for contract in ["Iterable", "Iterator"] {
+        accepted(&format!(
+            "{classes} fn take(source: {contract}<Animal>): Void {{}} fn give(source: {contract}<Dog>): Void {{ take(source); }} fn main(): Void {{}}"
+        ));
+        let diagnostics = rejected(&format!(
+            "{classes} fn take(source: {contract}<Dog>): Void {{}} fn give(source: {contract}<Animal>): Void {{ take(source); }} fn main(): Void {{}}"
+        ));
+        assert!(
+            diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+            "{contract}: {diagnostics}"
+        );
+        let diagnostics = rejected(&format!(
+            "fn take(source: {contract}<Int64>): Void {{}} fn give(source: {contract}<Int32>): Void {{ take(source); }} fn main(): Void {{}}"
+        ));
+        assert!(
+            diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+            "{contract}: {diagnostics}"
+        );
+    }
+}
+
+#[test]
+fn look_alike_names_in_one_scope_warn_and_point_at_both() {
+    for source_text in [
+        "fn main(): Void {\n mut pay = 1;\n mut p\u{0430}y = 2;\n}",
+        "fn main(): Void {\n mut p\u{0430}y = 2;\n mut pay = 1;\n}",
+        "fn main(): Void {\n mut pay = 1;\n if true { mut p\u{0430}y = 2; }\n}",
+        "fn f(pay: Int,\n p\u{0430}y: Int): Void { }\nfn main(): Void { }",
+        "fn pay(): Void { }\nfn p\u{0430}y(): Void { }\nfn main(): Void { }",
+        "class C { pay: Int;\n p\u{0430}y: Int;\n construct() { this.pay = 1; this.p\u{0430}y = 2; } }\nfn main(): Void { }",
+        "fn pay(): Void { }\nfn main(): Void {\n mut p\u{0430}y = 2;\n}",
+    ] {
+        let rendered = accepted_with_warnings(source_text);
+        assert_eq!(
+            rendered.matches("W0497").count(),
+            1,
+            "{source_text}\n{rendered}"
+        );
+        assert!(rendered.contains("is declared here"), "{rendered}");
+    }
+}
+
+#[test]
+fn names_that_cannot_be_mistaken_do_not_warn() {
+    for source_text in [
+        // ASCII resemblances are ordinary spelling.
+        "fn main(): Void { mut rn = 1; mut m = 2; mut l1 = 3; mut ll = 4; }",
+        // A single non-Latin script, with nothing that looks like it.
+        "fn main(): Void { mut \u{0441}\u{0447}\u{0451}\u{0442} = 1; mut total = 2; }",
+        // Separate scopes.
+        "fn f(): Void { mut pay = 1; }\nfn main(): Void { mut p\u{0430}y = 2; }",
+    ] {
+        let rendered = accepted_with_warnings(source_text);
+        assert!(!rendered.contains("W0497"), "{source_text}\n{rendered}");
+    }
 }

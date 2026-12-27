@@ -773,6 +773,11 @@ pub struct ObjectLayout {
 }
 
 impl ObjectLayout {
+    /// Whether instances hold a secret payload, declared here or inherited.
+    pub fn is_secret(&self) -> bool {
+        self.fields.iter().any(ObjectField::is_concealed)
+    }
+
     /// The position of a field in the object, header excluded.
     pub fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|f| f.name == name)
@@ -808,6 +813,14 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
+}
+
+impl ObjectField {
+    /// A secret payload: hidden from dynamic access, serialization, traces,
+    /// and debuggers.
+    pub fn is_concealed(&self) -> bool {
+        self.name == zirk_runtime_core::display::SECRET_PAYLOAD_FIELD
+    }
 }
 
 /// What one tuple holds: its inline elements in declaration order.
@@ -1402,6 +1415,8 @@ pub enum InstKind {
     /// `phase-4c-resources`) — consulted before a resource `close()` action.
     /// Produces `IrType::Boolean`.
     IsCancelled,
+    /// Whether the running stack is too deep for another activation.
+    StackExhausted,
     /// Temporarily suppresses cancellation delivery while generated cleanup
     /// code runs. Enter/exit are paired by cancellation lowering.
     CancelShieldEnter,
@@ -1937,6 +1952,12 @@ pub enum InstKind {
     /// effects before lowering; `binding` is therefore an operation key, not
     /// a user-controlled symbol name.
     FilesystemCall {
+        binding: String,
+        args: Vec<Operand>,
+    },
+    /// Compiler-owned suspending `std.io` operation or `std.terminal`
+    /// operation, keyed by its closed binding like [`Self::FilesystemCall`].
+    StreamCall {
         binding: String,
         args: Vec<Operand>,
     },
@@ -2595,6 +2616,23 @@ pub enum InstKind {
         response_class_id: u32,
         enum_id: u32,
     },
+    /// Serves the connections of a TCP or TLS listener concurrently within the
+    /// given bounds, invoking its callback on one task per connection.
+    HttpServerServeListener {
+        listener_handle: Operand,
+        secure: bool,
+        control_handle: Operand,
+        max_accepted: Operand,
+        max_connections: Operand,
+        max_handlers: Operand,
+        header_timeout_ms: Operand,
+        drain_timeout_ms: Operand,
+        callback: Operand,
+        callback_layout: u32,
+        request_class_id: u32,
+        response_class_id: u32,
+        enum_id: u32,
+    },
     /// Binds and serves HTTP/3 on a permission-checked QUIC endpoint, invoking
     /// its callback on the owning Zirk task.
     HttpServerServeHttp3 {
@@ -3057,17 +3095,26 @@ pub enum InstKind {
         object: Operand,
         index: u32,
     },
-    /// Durably commits `journal`: discards the undo log without restoring,
-    /// and frees the journal itself (design D1) — the success path, taken
+    /// Durably commits the journal held in `journal`: discards the undo log
+    /// without restoring and frees it (design D1) — the success path, taken
     /// both at an `unsafe {}` block's own normal fall-through exit and at
     /// `commit {}`'s own entry, against the *enclosing* `unsafe` block's
-    /// journal (design D2).
-    JournalCommit(Operand),
-    /// Rolls `journal` back: restores every recorded snapshot in reverse
-    /// order, then discards and frees the log (design D1/D2) — the failure
-    /// path, taken instead of [`InstKind::JournalCommit`] at an `unsafe {}`
-    /// block's own exit check point when an exception is pending.
-    JournalRollback(Operand),
+    /// journal (design D2). The slot is left holding no journal.
+    ///
+    /// Whether a journal is still open is a fact of the path that runs, not of
+    /// the instruction: on a closed one this, rollback and the record
+    /// instructions do nothing.
+    JournalCommit {
+        journal: SlotId,
+    },
+    /// Rolls the journal held in `journal` back: restores every recorded
+    /// snapshot in reverse order, then discards and frees the log (design
+    /// D1/D2) — the failure path, taken instead of
+    /// [`InstKind::JournalCommit`] at an `unsafe {}` block's own exit check
+    /// point when an exception is pending. The slot is left holding no journal.
+    JournalRollback {
+        journal: SlotId,
+    },
 
     /// Runs `pointer.as_slice(length)`/`.as_slice_mut(length)`'s runtime
     /// validation (roadmap Phase 4e, `fase-4e-native-slice`, design D3):
@@ -3119,6 +3166,10 @@ pub enum InstKind {
     DequeIsEmpty(Operand),
     /// Structural version used to invalidate active deque iterators.
     DequeVersion(Operand),
+    /// Structural version used to invalidate active list iterators.
+    ListVersion(Operand),
+    /// Structural version used to invalidate active set iterators.
+    SetVersion(Operand),
     /// `view[i]` read (design D5): a bounds-checked load at `pointer + i *
     /// sizeof(T)`. Only ever emitted on the branch a bounds check
     /// (`Self::lower_native_slice_bounds_check`) already proved `i` safe
@@ -3314,6 +3365,17 @@ pub enum InstKind {
     /// elements, following the same bound/negative/step rules as `String` slicing.
     ArraySlice {
         receiver: Operand,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+    },
+
+    /// Writes `source`'s elements over the slice `receiver[start:end:step]`
+    /// of an `Array` or `List`, as if `source` were copied first. Yields
+    /// `false`, changing nothing, when the lengths differ.
+    SliceAssign {
+        receiver: Operand,
+        source: Operand,
         start: Operand,
         end: Operand,
         step: Operand,

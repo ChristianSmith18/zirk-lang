@@ -5,10 +5,18 @@ on:
     branches: ['codex/**']
   workflow_dispatch:
 
+permissions:
+  contents: read
+
 env:
   CARGO_TERM_COLOR: always
   LLVM_VERSION: "20"
   LLVM_FULL_VERSION: "20.1.8"
+  # Digests of every toolchain download. A new version needs a new digest.
+  LLVM_APT_KEY_SHA256: "8b2a587ffd672c4687e7581dad4b2f6c1bb2ad6b480cd9771ba2ff48e0b8c75d"
+  LLVM_WINDOWS_SHA256: "3c662dd6ce77310b2f7b8c44cb0eb996fe75afd91ac45a86f75f81000821e7d8"
+  MICROMAMBA_VERSION: "2.10.0-1"
+  MICROMAMBA_OSX_64_SHA256: "0d6a447ffb45a422089b10da0ee284a975e3c511e8445d561ce527626c542324"
 
 jobs:
   advanced-data:
@@ -31,20 +39,30 @@ jobs:
             runner: macos-15
 
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@master
+        uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31 # master
         with:
-          toolchain: 1.94.1
+          toolchain: 1.97.1
 
       - name: Install LLVM (Linux)
         if: runner.os == 'Linux'
         run: |
-          wget -qO llvm.sh https://apt.llvm.org/llvm.sh
-          chmod +x llvm.sh
-          sudo ./llvm.sh "${LLVM_VERSION}"
-          sudo apt-get install -y "llvm-${LLVM_VERSION}-dev" "libpolly-${LLVM_VERSION}-dev" "lld-${LLVM_VERSION}"
+          wget -qO llvm.asc https://apt.llvm.org/llvm-snapshot.gpg.key
+          echo "${LLVM_APT_KEY_SHA256}  llvm.asc" | sha256sum --check --strict
+          sudo install -D -m 0644 llvm.asc /etc/apt/keyrings/llvm.asc
+          codename="$(. /etc/os-release && echo "$VERSION_CODENAME")"
+          echo "deb [signed-by=/etc/apt/keyrings/llvm.asc] https://apt.llvm.org/${codename}/ llvm-toolchain-${codename}-${LLVM_VERSION} main" |
+            sudo tee /etc/apt/sources.list.d/llvm.list
+          sudo apt-get update
+          sudo apt-get install -y \
+            "clang-${LLVM_VERSION}" \
+            "clangd-${LLVM_VERSION}" \
+            "lldb-${LLVM_VERSION}" \
+            "lld-${LLVM_VERSION}" \
+            "llvm-${LLVM_VERSION}-dev" \
+            "libpolly-${LLVM_VERSION}-dev"
           echo "LLVM_SYS_201_PREFIX=/usr/lib/llvm-${LLVM_VERSION}" >> "$GITHUB_ENV"
 
       - name: Install LLVM (macOS ARM)
@@ -56,10 +74,21 @@ jobs:
       # Homebrew no longer ships Intel bottles for llvm@20, so installing it
       # there compiles LLVM from source for hours. conda-forge still publishes
       # the same version, static libraries included.
+      - name: Download micromamba (macOS Intel)
+        if: runner.os == 'macOS' && runner.arch == 'X64'
+        run: |
+          mkdir -p "$HOME/micromamba-bin"
+          curl --fail --silent --show-error --location -o micromamba \
+            "https://github.com/mamba-org/micromamba-releases/releases/download/${MICROMAMBA_VERSION}/micromamba-osx-64"
+          echo "${MICROMAMBA_OSX_64_SHA256}  micromamba" | shasum -a 256 --check --strict
+          install -m 0755 micromamba "$HOME/micromamba-bin/micromamba"
+
       - name: Install LLVM (macOS Intel)
         if: runner.os == 'macOS' && runner.arch == 'X64'
-        uses: mamba-org/setup-micromamba@v2
+        uses: mamba-org/setup-micromamba@add3a49764cedee8ee24e82dfde87f5bc2914462 # v2.0.7
         with:
+          download-micromamba: false
+          micromamba-binary-path: ~/micromamba-bin/micromamba
           environment-name: llvm
           create-args: >-
             -c conda-forge
@@ -80,10 +109,10 @@ jobs:
       - name: Cache LLVM (Windows)
         if: runner.os == 'Windows'
         id: cache-llvm-windows
-        uses: actions/cache@v4
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
         with:
           path: C:\LLVM
-          key: llvm-${{ env.LLVM_FULL_VERSION }}-windows-x86_64-inkwell
+          key: llvm-${{ env.LLVM_FULL_VERSION }}-windows-x86_64-inkwell-${{ env.LLVM_WINDOWS_SHA256 }}
 
       - name: Install LLVM (Windows)
         if: runner.os == 'Windows' && steps.cache-llvm-windows.outputs.cache-hit != 'true'
@@ -93,6 +122,8 @@ jobs:
           $archive = "LLVM-$env:LLVM_FULL_VERSION-win64.7z"
           $url = "https://github.com/TyrsDev/llvm-package-windows/releases/download/v$env:LLVM_FULL_VERSION/$archive"
           Invoke-WebRequest -Uri $url -OutFile $archive
+          $digest = (Get-FileHash -Algorithm SHA256 -Path $archive).Hash
+          if ($digest -ne $env:LLVM_WINDOWS_SHA256) { throw "unexpected SHA-256 for ${archive}: $digest" }
           7z x $archive -oC:\extracted -y | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "7z failed with exit code $LASTEXITCODE" }
           if (Test-Path C:\extracted\bin\llvm-config.exe) {
@@ -145,7 +176,7 @@ jobs:
           "$msvcBin" | Out-File -FilePath $env:GITHUB_PATH -Append -Encoding utf8
           "CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_LINKER=$msvcLinker" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
 
-      - uses: Swatinem/rust-cache@v2
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           key: advanced-${{ matrix.name }}
 

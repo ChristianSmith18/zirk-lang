@@ -82,6 +82,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("concurrent_task_capacity_ceiling", "structured concurrency"),
     ("dependent_local_only", "type Dependent"),
     ("extern_call", "`unsafe` journal blocks"),
+    ("http_cookie_jar", "native HTTP transport"),
+    ("http_response_set_cookie", "native HTTP transport"),
     ("instant_now", "extern `zirk_rt_instant_now`"),
     ("native_slice_basic", "`unsafe` journal blocks"),
     (
@@ -108,6 +110,11 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("pointer_offset_cast", "`unsafe` journal blocks"),
     ("pointer_read_write", "`unsafe` journal blocks"),
     ("slice_extent_ok", "`unsafe` journal blocks"),
+    ("json_stream_source_sink", "timers"),
+    (
+        "temporal_monotonic_clock",
+        "extern `zirk_rt_datetime_now_local`",
+    ),
     ("timer_every_stops", "structured concurrency"),
     ("timer_sleep_yields", "timers"),
     ("thread_run_managed_result", "managed native threads"),
@@ -146,6 +153,14 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     (
         "unsafe_journal_rollback_two_writes_reverse_order",
+        "`unsafe` journal blocks",
+    ),
+    (
+        "unsafe_journal_commit_follows_the_path",
+        "`unsafe` journal blocks",
+    ),
+    (
+        "unsafe_rollback_after_calls_and_exits",
         "`unsafe` journal blocks",
     ),
 ];

@@ -49,10 +49,6 @@ pub fn settle_private_imports(imports: &mut [ImportDecl]) {
     }
 }
 
-fn qualified(package: &str, name: &str) -> String {
-    format!("{}${name}", package.replace('.', "_"))
-}
-
 /// Chooses which side of each clash is renamed. A type is renamed in the
 /// library, so the program's own name is what it prints and what diagnostics
 /// show. A function is renamed outside the standard library, whose module
@@ -85,7 +81,10 @@ pub fn colliding_library_names(sources: &SourceMap, programs: &[&Program]) -> Is
 
     let mut isolated = IsolatedNames::new();
     for (name, packages) in &declared {
-        if packages.len() < 2 || crate::Type::from_name(name).is_some() {
+        // The pipeline's prefix is reserved: semantic analysis reports the
+        // clash, so it is not hidden by a rename.
+        let reserved = name.starts_with("__zirk_") || name.starts_with("__Zirk");
+        if packages.len() < 2 || reserved || crate::Type::from_name(name).is_some() {
             continue;
         }
         for (&package, &is_function) in packages {
@@ -202,12 +201,38 @@ fn declares_a_member_or_binding(after: &[Token]) -> bool {
     }
 }
 
+/// Whether a class of the file implements `std.json`'s `JSONCodec`, so the
+/// generated codec needs that module's `JSON`.
+pub fn derives_json_codec(program: &Program) -> bool {
+    let bound = program
+        .imports
+        .iter()
+        .filter(|import| {
+            matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json")
+        })
+        .flat_map(|import| &import.names)
+        .filter(|name| zirk_ast::declared_name(&name.name.name) == "JSONCodec")
+        .map(|name| name.bound_name().name.as_str())
+        .collect::<HashSet<_>>();
+    program.classes.iter().any(|class| {
+        class
+            .implements
+            .iter()
+            .any(|implemented| bound.contains(implemented.name.as_str()))
+    })
+}
+
+/// The name `package`'s declaration `name` is read under when it is isolated.
+pub fn qualified_name(package: &str, name: &str) -> String {
+    format!("{}${name}", package.replace('.', "_"))
+}
+
 /// The identifiers a file of `package` reads under another name: the isolated
 /// declarations of its own package and those it imports.
 pub fn renames_for(isolated: &IsolatedNames, package: &str, imports: &[ImportDecl]) -> Renames {
     let mut renames = Renames::new();
     for name in isolated.get(package).into_iter().flatten() {
-        renames.insert(name.to_owned(), qualified(package, name));
+        renames.insert(name.to_owned(), qualified_name(package, name));
     }
     for import in imports {
         let Some(from) = import_package(import) else {
@@ -220,13 +245,13 @@ pub fn renames_for(isolated: &IsolatedNames, package: &str, imports: &[ImportDec
             // alone: only its alias is read as the library's declaration.
             if let Some(alias) = imported.alias.as_ref().filter(|_| is_private(imported)) {
                 let target = if isolated_name {
-                    qualified(from, name)
+                    qualified_name(from, name)
                 } else {
                     name.clone()
                 };
                 renames.insert(alias.name.clone(), target);
             } else if isolated_name {
-                renames.insert(name.to_owned(), qualified(from, name));
+                renames.insert(name.to_owned(), qualified_name(from, name));
             }
         }
     }

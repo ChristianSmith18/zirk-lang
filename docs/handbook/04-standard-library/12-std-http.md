@@ -113,34 +113,44 @@ behavior belong in packages built on this module.
 > `HTTPServer.serve_once(stream, handler)`
 > handles one accepted TCP stream; `HTTPServer.serve_next(listener, handler)`
 > accepts and serves one connection, while
-> `HTTPServer.serve_many(listener, max_requests, handler)` accepts and serves
-> up to a fixed number of connections sequentially and returns the completed
-> count. `HTTPServer.serve_many_and_close` provides the same finite scope and
-> closes its listener after the bound or on a serve error. `HTTPServer.bind_tls(endpoint, chain, key)` creates an explicitly
+> `HTTPServer.serve_many(listener, max_requests, handler)` serves up to a fixed
+> number of connections concurrently and returns how many it served once they
+> have all finished; a connection that fails counts as one of them and does not
+> stop the others. `HTTPServer.serve_many_and_close` provides the same finite
+> scope and then closes its listener. `HTTPServer.bind_tls(endpoint, chain, key)` creates an explicitly
 > identified TLS listener with HTTP ALPN, and `serve_tls_once(stream, handler)`
 > serves one request on an accepted stream. It uses HTTP/2 when ALPN selects
 > `h2` and otherwise falls back to HTTP/1.1; TLS/network permissions remain
-> enforced by `TLSListener`. `HTTPRouter.serve_forever(listener)` and
-> `serve_tls_forever(listener)` accept successive connections until their
-> owner task is cancelled. They process one accepted connection at a time;
-> each HTTP/2 connection may still multiplex up to eight request streams.
+> enforced by `TLSListener`. `HTTPServer.serve_forever(listener, handler)`,
+> `HTTPRouter.serve_forever(listener)` and `serve_tls_forever(listener)` accept
+> connections until their owner task is cancelled. Each connection runs on its
+> own task, TLS handshake included, and handles one request, so an idle or
+> failing peer delays nobody else. Without `HTTPServerOptions`, at most 128
+> connections are open, 4 handlers run at once, a peer has 10 seconds to send
+> its request headers, and a shutdown drains for 30 seconds. Handlers may
+> interleave wherever they suspend, including when they share captured mutable
+> state; set `max_handler_tasks: 1` to run one handler at a time.
 > Cancellation releases the listener. `HTTPRouter.route(method, pattern, handler)` registers bounded,
 > method-aware routes with named `:parameter` segments; duplicate and
 > equal-specificity ambiguous routes are rejected, and matched parameters are
 > percent-decoded. `HTTPRouteParameters.get(name)` returns the optional value
 > for a named parameter; `name(index)` and `value(index)` provide ordered
 > access. `HTTPRouter.serve(listener, max_requests)` uses the same finite
-> connection bound; HTTP/1.1 connections are handled sequentially and
-> negotiated HTTP/2 requests use up to eight independently scheduled handler
-> tasks per connection. Separate concurrent connection admission and an
-> unbounded long-lived listener loop are not available in the preview. A router
+> connection bound and concurrency. A router
 > returns 404 when no route path matches and 405 when the path matches only
 > other methods. Both server entry points require the program's explicit listen
 > permission. Handler cancellation is cooperative at task safe points; CPU-only
 > code is not preempted.
 > For controlled shutdown, create `HTTPServerControl` and a validated
 > `HTTPServerOptions` value, then use `HTTPServer.serve_until_shutdown` or
-> `serve_tls_until_shutdown`. `HTTPRouter` provides matching TCP, TLS, and
+> `serve_tls_until_shutdown`. They hold at most `max_connections` connections
+> open at once and run at most `max_handler_tasks` handlers at once.
+> `max_requests` bounds the requests of the whole call (65536 by default; pass
+> `UInt64.MAX` to serve until shutdown). Each peer has `header_timeout_ms`
+> (default 10000) to send its request headers. Independently of these options,
+> a server gives a peer 60 seconds in total to send a request body and 60
+> seconds to take a response; each chunk of a streaming response must be taken
+> within 60 seconds. `HTTPRouter` provides matching TCP, TLS, and
 > `serve_http3` wrappers. The control is shareable across structured tasks;
 > repeated `request_shutdown()` calls are idempotent. It wakes a pending TCP/TLS
 > accept and stops HTTP/3 admission, which drains active handler tasks up to
@@ -1570,12 +1580,12 @@ connection is closed or reset when reuse could permit request smuggling.
 
 The native server enforces fixed runtime bounds for request lines and URLs,
 header count and bytes, buffered and decoded bodies, form and multipart data,
-uploads, routes, and active protocol streams. The current API does not expose a
-general `HTTPServerOptions` type for changing those limits. Callers can bound
-the number of accepted requests or streams with the `max_requests` arguments
-on finite serving methods; long-lived sequential serving methods admit one
-accepted connection at a time. Handler deadlines are cooperative and can be
-exceeded by a handler that does not reach a cancellation point.
+uploads, routes, and active protocol streams. `HTTPServerOptions` adjusts the
+connection, request, handler and timing limits of the controlled serving
+methods, not those size bounds. Finite serving methods take the number of
+accepted requests or streams in their `max_requests` arguments. Handler
+deadlines are cooperative and can be exceeded by a handler that does not reach
+a cancellation point.
 
 ## Errors and cancellation
 

@@ -1,0 +1,63 @@
+// Ranges are exact up to the last value of their element type.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn words(r: Range<UInt64>, probe: UInt64): Void {
+    stdout.println(
+        r.to_string() + " start=" + r.start.to_string() + " end=" + r.end.to_string() + " empty=" + r.is_empty.to_string() + " has=" + r.contains(probe).to_string(),
+    );
+    for x in r {
+        stdout.println(x.to_string());
+    }
+}
+
+fn main(): Void {
+    inmut high: UInt64 = 18446744073709551615;
+    inmut near: UInt64 = 18446744073709551613;
+    inmut low: UInt64 = 5;
+    words({ near } ..= { high }, high);
+    words({ near } .. { high }:2, near);
+    inmut all: Range<UInt64> = { low } ..= { high };
+    stdout.println(
+        all.to_string() + " " + all.contains(high).to_string() + " " + all.contains(low).to_string() + " " + all.contains(4).to_string(),
+    );
+    inmut same: Range<UInt64> = { low } ..= { high };
+    stdout.println((all == same).to_string());
+    for x in { near } ..= { high } {
+        stdout.println(x.to_string());
+    }
+    inmut ten: UInt32 = 10;
+    inmut seven: UInt32 = 7;
+    for x in { ten } .. { seven } {
+        stdout.println(x.to_string());
+    }
+    inmut down: Range<UInt32> = { ten } ..= { seven };
+    for x in down {
+        stdout.println(x.to_string());
+    }
+    stdout.println(
+        down.to_string() + " " + down.contains(7).to_string() + down.contains(11).to_string(),
+    );
+    inmut bytes: Range<UInt8> = 254 ..= 255;
+    for x in bytes {
+        stdout.println(x.to_string());
+    }
+    inmut small: Range<Int8> = -127 ..= -128;
+    for x in small {
+        stdout.println(x.to_string());
+    }
+    inmut top: Int64 = 9223372036854775807;
+    inmut wide: Range<Int64> = -9223372036854775807 ..= 9223372036854775807;
+    stdout.println(wide.to_string() + " " + wide.contains(top).to_string() + wide.start.to_string());
+    inmut big: Range<Int64> = 3000000000 .. 3000000002;
+    for x in big {
+        stdout.println(x.to_string());
+    }
+    for x in { top - 1 } ..= { top } {
+        stdout.println(x.to_string());
+    }
+    inmut tail: Range<UInt64> = { near } ..= { high };
+    inmut collected: List<UInt64> = tail.collect();
+    stdout.println(collected.to_string());
+}
+main();
