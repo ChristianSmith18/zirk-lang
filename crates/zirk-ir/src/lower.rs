@@ -39805,11 +39805,9 @@ impl<'a> FunctionLowering<'a> {
         if matches!(field.name.name.as_str(), "length" | "is_empty") {
             return false;
         }
-        if let ast::Expr::Path(ident) = &*field.object
-            && self.try_lookup_slot(&ident.name).is_none()
-        {
-            return false;
-        }
+        // The receiver may be a binding that is not declared yet: the type of
+        // a block used as a value is asked for before its statements run. A
+        // type name has no checked expression type.
         self.checked
             .expr_types
             .get(&field.object.span())

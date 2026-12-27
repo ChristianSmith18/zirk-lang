@@ -2259,3 +2259,21 @@ fn collections_conversions_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_conversions.out"),
     );
 }
+
+#[test]
+fn collections_lazy_adapters_match_native_and_interpreter() {
+    assert_parity(
+        "collections_lazy_adapters",
+        include_str!("corpus/valid/collections_lazy_adapters.zrk"),
+        include_str!("corpus/valid/collections_lazy_adapters.out"),
+    );
+}
+
+#[test]
+fn collections_terminals_match_native_and_interpreter() {
+    assert_parity(
+        "collections_terminals",
+        include_str!("corpus/valid/collections_terminals.zrk"),
+        include_str!("corpus/valid/collections_terminals.out"),
+    );
+}

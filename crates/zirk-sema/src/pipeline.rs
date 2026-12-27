@@ -125,7 +125,7 @@ impl Checker<'_> {
     }
 
     /// The element type of a value that is, or implements, `Iterator<T>`.
-    fn iterator_element(&self, ty: Type) -> Option<Type> {
+    fn iterator_element(&mut self, ty: Type) -> Option<Type> {
         if ty.nullable {
             return None;
         }
@@ -153,10 +153,7 @@ impl Checker<'_> {
                     .copied()
                     .zip(instance.args.iter().copied())
                     .collect();
-                match element.base {
-                    Base::Param(id) => substitution.get(&id).copied(),
-                    _ => Some(element),
-                }
+                Some(self.substitute(element, &substitution))
             }
             _ => None,
         }

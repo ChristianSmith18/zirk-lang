@@ -17,7 +17,13 @@ impl FunctionLowering<'_> {
         };
         let (name, signature) = self
             .generic_function_specialization(call, &function)
-            .expect("a pipeline call records concrete type arguments");
+            .unwrap_or_else(|| {
+                panic!(
+                    "`{function}` has no concrete type arguments at {:?}: {:?}",
+                    call.span,
+                    self.checked.generic_call_substitutions.get(&call.span)
+                )
+            });
         let receiver_ty = self.ir_type(signature.params[0].ty);
         let receiver = self.lower_expr_as(&field.object, receiver_ty);
         // An argument may open blocks, and values do not cross them.

@@ -1112,6 +1112,7 @@ fn __zirk_iter_partition<T>(source: Iterator<T>, predicate: Fn(T) => Boolean): T
 
 fn __zirk_iter_group_by<T, K>(source: Iterator<T>, key: Fn(T) => K): Map<K, List<T>> {
     mut groups: Map<K, List<T>> = Map();
+    mut unused: List<T> = List();
     while true {
         inmut step: Iteration<T> = source.next();
         match step {
@@ -1121,10 +1122,12 @@ fn __zirk_iter_group_by<T, K>(source: Iterator<T>, key: Fn(T) => K): Map<K, List
                     mut empty: List<T> = List();
                     groups.set(at, empty);
                 }
-                match groups.get(at) {
-                    Result.Ok(group) => { group.add(value); },
-                    Result.Error(failure) => {},
-                }
+                // The key was just ensured, so the fallback is never used.
+                mut group: List<T> = match groups.get(at) {
+                    Result.Ok(found) => found,
+                    Result.Error(failure) => unused,
+                };
+                group.add(value);
             },
             Iteration.Done => { break; },
         }

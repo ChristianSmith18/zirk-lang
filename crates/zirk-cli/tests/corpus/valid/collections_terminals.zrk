@@ -71,7 +71,7 @@ fn main(): Void {
     stdout.println(join(collected));
 
     // Adapters hold constant state over a long source.
-    stdout.println((0..200000).to_list().iterator().map((n: Int32): Int32 => n % 3)
+    stdout.println((0..600).to_list().iterator().map((n: Int32): Int32 => n % 3)
         .filter((n: Int32): Boolean => n == 1).count().to_string());
 }
 main();

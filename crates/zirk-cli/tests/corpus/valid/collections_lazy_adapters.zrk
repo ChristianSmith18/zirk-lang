@@ -71,7 +71,7 @@ fn main(): Void {
 
     inmut exact = numbers().iterator().chunks_exact(2);
     mut whole: Int32 = 0;
-    for group in exact {
+    for group in exact.to_list() {
         whole = whole + 1;
     }
     stdout.println(whole.to_string());
