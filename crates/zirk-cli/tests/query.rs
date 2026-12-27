@@ -272,6 +272,67 @@ fn info_lists_references() {
 }
 
 #[test]
+fn info_resolves_declarations_at_file_level_and_in_functions() {
+    let dir = workspace("query-file-level");
+    let source = "import { Point } from \"./lib\";\n\
+                  mut total: Int32 = 1;\n\
+                  total = total + 1;\n\
+                  inmut p = Point(total);\n\
+                  fn f(): Int32 { inmut inner = 2; return inner; }\n";
+    std::fs::write(dir.join("top.zrk"), source).unwrap();
+    for (position, name, references) in [
+        (
+            "top.zrk:2:5",
+            "total",
+            json!([[3, 1, "write"], [3, 9, "read"], [4, 17, "read"]]),
+        ),
+        ("top.zrk:4:7", "p", json!([])),
+        ("top.zrk:5:23", "inner", json!([[5, 41, "read"]])),
+    ] {
+        let value = answer(&dir, &["info", position, "--references", "--json"]);
+        assert_eq!(value["symbol"]["name"], name, "{position}");
+        assert_eq!(value["symbol"]["kind"], "variable", "{position}");
+        assert_eq!(places(&value), references, "{position}");
+    }
+}
+
+#[test]
+fn info_lists_the_constructions_of_a_class() {
+    let dir = workspace("query-constructions");
+    let value = answer(&dir, &["info", "lib.zrk:7:13", "--references", "--json"]);
+    assert_eq!(value["symbol"]["name"], "Point");
+    let files: Vec<_> = value["references"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| {
+            Path::new(item["file"].as_str().unwrap())
+                .file_name()
+                .unwrap()
+        })
+        .collect();
+    assert_eq!(files, ["lib.zrk"]);
+    assert_eq!(places(&value), json!([[19, 16, "call"]]));
+
+    // From a file that builds one, the class is asked for by its import.
+    let value = answer(&dir, &["info", "main.zrk:1:18", "--references", "--json"]);
+    assert_eq!(value["symbol"]["name"], "Point");
+    assert_eq!(
+        places(&value),
+        json!([[1, 18, "import"], [7, 15, "call"], [19, 16, "call"]])
+    );
+}
+
+/// The line, column and role of each reference.
+fn places(value: &Value) -> Value {
+    let references = value["references"].as_array().unwrap();
+    references
+        .iter()
+        .map(|item| json!([item["line"], item["column"], item["role"]]))
+        .collect()
+}
+
+#[test]
 fn info_answers_in_a_file_with_an_unrelated_error() {
     let dir = workspace("query-error");
     std::fs::write(

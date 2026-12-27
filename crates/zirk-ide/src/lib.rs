@@ -538,9 +538,15 @@ impl<'a> IdeSnapshot<'a> {
                 is_declaration: true,
             });
         }
+        // A construction resolves to the constructor it selects, and is also a
+        // use of the class.
+        let constructions = self.semantics.references().iter().filter(|reference| {
+            self.semantics.constructed_class(reference.target) == Some(symbol.id)
+        });
         results.extend(
             self.semantics
                 .references_to(symbol.id)
+                .chain(constructions)
                 .filter_map(|reference| {
                     self.location(reference.span)
                         .map(|location| ReferenceLocation {

@@ -58,7 +58,6 @@ pub enum ReferenceRole {
     MemberRead,
     MemberCall,
     Import,
-    PatternBinding,
     TypeUse,
 }
 

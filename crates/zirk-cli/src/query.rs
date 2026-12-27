@@ -226,8 +226,6 @@ pub fn info_answer(
                 snapshot
                     .references(file, position, false)
                     .into_iter()
-                    // The index also records a binding as a use of itself.
-                    .filter(|item| item.location.span != found.selection_span)
                     .map(|item| ReferenceAnswer {
                         position: source_position(&result.sources, item.location.span),
                         role: item.role.map_or("declaration", role_name),
@@ -959,7 +957,6 @@ fn role_name(role: zirk_sema::ReferenceRole) -> &'static str {
         Role::MemberRead => "member read",
         Role::MemberCall => "member call",
         Role::Import => "import",
-        Role::PatternBinding => "pattern binding",
         Role::TypeUse => "type use",
     }
 }

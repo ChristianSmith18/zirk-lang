@@ -151,7 +151,7 @@ and `column`. An unknown value is `null`.
 | `position` | The position that was asked about |
 | `symbol` | `null`, or the object below |
 | `unindexedName` | A name at the position that the compiler does not index, or `null` |
-| `references` | Only with `--references`: positions, each with a `role` (`read`, `write`, `call`, `member read`, `member call`, `import`, `pattern binding`, `type use`) |
+| `references` | Only with `--references`: positions, each with a `role` (`read`, `write`, `call`, `member read`, `member call`, `import`, `type use`) |
 | `diagnostics` | Objects with `severity`, `code`, `message`, and `location` (a position or `null`) |
 
 | `symbol` field | Content |

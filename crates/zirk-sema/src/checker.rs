@@ -2636,7 +2636,6 @@ struct Checker<'a> {
     type_predicate_functions: HashMap<String, (usize, Type)>,
     resolved_semantic_references: Vec<UnresolvedSemanticReference>,
     semantic_owners: HashMap<Span, Span>,
-    pattern_binding_spans: HashSet<Span>,
     /// The constructor each `ClassName(...)` selected, by the name's span,
     /// for the semantic index.
     semantic_constructor_calls: HashMap<Span, usize>,
@@ -3880,7 +3879,6 @@ impl<'a> Checker<'a> {
             type_predicate_functions: HashMap::new(),
             resolved_semantic_references: Vec::new(),
             semantic_owners: HashMap::new(),
-            pattern_binding_spans: HashSet::new(),
             semantic_constructor_calls: HashMap::new(),
             pattern_singletons: HashMap::new(),
             type_alias_spans: HashMap::new(),
@@ -6983,6 +6981,12 @@ impl<'a> Checker<'a> {
                 TypeMapKind::Field => SemanticSymbolKind::Field,
                 TypeMapKind::Expression => continue,
             };
+            // Loading moves the statements of a file into a generated function
+            // that spans all of it. Nobody wrote that name, and its span would
+            // cover every other symbol of the file.
+            if name.starts_with(GENERATED_NAME_PREFIX) {
+                continue;
+            }
             let visibility = visibilities.get(&entry.span).copied().unwrap_or({
                 if matches!(
                     kind,
@@ -7209,15 +7213,6 @@ impl<'a> Checker<'a> {
                     rename_target_span: None,
                 });
             }
-        }
-
-        for span in &self.pattern_binding_spans {
-            semantic_references.push(UnresolvedSemanticReference {
-                span: *span,
-                target_span: *span,
-                role: ReferenceRole::PatternBinding,
-                rename_target_span: None,
-            });
         }
 
         for parameter in &self.type_params {
@@ -27927,7 +27922,6 @@ impl<'a> Checker<'a> {
             Pattern::Wildcard(_) => *has_wildcard = true,
             Pattern::Binding(ident) => {
                 *has_wildcard = true;
-                self.pattern_binding_spans.insert(ident.span);
                 bindings.push(Binding {
                     name: ident.name.clone(),
                     ty: scrutinee,
