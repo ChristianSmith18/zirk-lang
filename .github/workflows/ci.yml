@@ -84,6 +84,9 @@ jobs:
   build:
     name: ${{ matrix.name }}
     runs-on: ${{ matrix.runner }}
+    # A hung test must not hold a runner until GitHub's six-hour limit. The
+    # slowest healthy system is expected to need a little over two hours.
+    timeout-minutes: 180
     strategy:
       # Un fallo en una plataforma no debe ocultar el estado de las demas:
       # necesitamos saber si el problema es de una o de todas.
