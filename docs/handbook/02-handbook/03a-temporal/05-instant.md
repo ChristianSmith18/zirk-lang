@@ -8,7 +8,8 @@ from Unix epoch; physical representation is an implementation detail.
 return `Result<Instant, ArithmeticOverflowError>` and check the implementation's
 supported timeline range. `Instant.parse` requires an explicit `Z` or UTC
 offset. `Instant.now()` reads the native system wall clock and returns its UTC
-timeline point. The browser interpreter denies ambient clock access.
+timeline point, and `Instant.now(clock)` reads a `Clock` value instead. The
+browser interpreter denies ambient clock access.
 Unix-unit properties return whole units rounded down for negative fractional
 timestamps; `unix_nanoseconds` preserves the full `Int128` value.
 
@@ -55,6 +56,7 @@ from the Unix epoch.
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
 | `Instant.now()` | `Instant` | Current wall-clock instant | delivered on native targets |
+| `Instant.now(clock)` | `Instant` | Current instant of a `Clock` | delivered |
 | `Instant.from_unix_seconds(Int64)` | `Result<Instant, ArithmeticOverflowError>` | Checked construction | delivered |
 | `Instant.from_unix_milliseconds(Int64)` | `Result<Instant, ArithmeticOverflowError>` | Checked construction | delivered |
 | `Instant.from_unix_nanoseconds(Int128)` | `Result<Instant, ArithmeticOverflowError>` | Checked construction with exact nanosecond precision | delivered |
@@ -68,8 +70,8 @@ from the Unix epoch.
 | `i.to_string()` | `String` | Canonical UTC RFC 3339 form | delivered |
 
 `Instant` does not accept `Period` — a month has no exact timeline length
-without calendar and zone context. Elapsed measurement should use the monotonic
-clock API, not wall-clock `Instant.now()`.
+without calendar and zone context. Elapsed measurement should use
+`Clock.monotonic`, not wall-clock `Instant.now()`.
 
 ### Examples
 

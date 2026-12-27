@@ -1,0 +1,62 @@
+import { stdout } from std.io;
+import { ManualClock, Period, TimeZone, ZonedDateTime } from std.time;
+
+fn show(result: Result<ZonedDateTime, LocaleError>): Void {
+    match result {
+        Ok(value) => {
+            inmut local = value.format("YYYY-MM-DD HH:mm");
+            stdout.println("{local} {value.offset_seconds}");
+        }
+        Error(error) => { stdout.println(error.message()); }
+    };
+}
+
+fn changes(start: ZonedDateTime): Void {
+    show(start.add(Period.days(1), "reject", "reject"));
+    show(start.add(Period.days(1), "reject", "forward"));
+    show(start.add(Period.days(1), "reject", "backward"));
+    show(start.subtract(Period.days(1), "reject", "reject"));
+    show(start.with_date(Date(2024, 11, 3), "earlier", "reject"));
+    show(start.with_time(Time(12, 0), "reject", "reject"));
+    show(start.add(Period.years(2147483647), "reject", "reject"));
+    show(start.add(Period.days(1), "sometimes", "reject"));
+}
+
+fn main(): Void {
+    stdout.println(TimeZone.UTC.canonical_identifier);
+    match Instant.parse("2026-12-31T23:30:00Z") {
+        Ok(instant) => {
+            stdout.println(instant.utc().offset_seconds);
+            stdout.println(instant.utc().local_datetime);
+            inmut clock = ManualClock(instant);
+            stdout.println(ZonedDateTime.now(TimeZone.UTC, clock).instant == instant);
+        }
+        Error(_) => { }
+    };
+    // 02:30 on the day before the clocks jump from 02:00 to 03:00.
+    match ZonedDateTime.parse("2024-03-09T02:30:00-05:00[America/New_York]") {
+        Ok(start) => {
+            changes(start);
+            stdout.println(start.format("DD/MM/YYYY HH:mm"));
+            match start.format_locale("es", "long") {
+                Ok(text) => { stdout.println(text); }
+                Error(_) => { stdout.println("unsupported"); }
+            };
+            match start.format_locale("qqq", "long") {
+                Ok(_) => { stdout.println("unexpected"); }
+                Error(_) => { stdout.println("unsupported locale"); }
+            };
+        }
+        Error(_) => { }
+    };
+    // The clocks repeat 01:30 on 3 November.
+    match ZonedDateTime.parse("2024-11-02T01:30:00-04:00[America/New_York]") {
+        Ok(start) => {
+            show(start.add(Period.days(1), "reject", "reject"));
+            show(start.add(Period.days(1), "earlier", "reject"));
+            show(start.add(Period.days(1), "later", "reject"));
+        }
+        Error(_) => { }
+    };
+}
+main();

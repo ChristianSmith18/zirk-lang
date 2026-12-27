@@ -278,6 +278,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::EnvironmentContains { .. }
             | InstKind::EnvironmentListNames { .. }
             | InstKind::FilesystemCall { .. }
+            | InstKind::StreamCall { .. }
             | InstKind::NetworkTcpConnect { .. }
             | InstKind::NetworkDnsResolve { .. }
             | InstKind::NetworkInterfacesSnapshot { .. }
@@ -365,6 +366,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpResponseStreamClose { .. }
             | InstKind::HttpUrlNormalize { .. }
             | InstKind::HttpUrlResolve { .. }
+            | InstKind::HttpValueOperation { .. }
             | InstKind::HttpResponseText { .. }
             | InstKind::HttpResponseHeaderValues { .. }
             | InstKind::HttpFormParse { .. }
@@ -430,6 +432,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::SetClear(_)
             | InstKind::SetOperation { .. }
             | InstKind::ArraySlice { .. }
+            | InstKind::SliceAssign { .. }
     )
 }
 
@@ -3682,7 +3685,23 @@ fn verify_instruction(
         // instruction — no body to check argument count against a
         // `Function`'s own slots, only its declared signature.
         InstKind::Call { callee, args } if module.function(callee).is_none() => {
-            match module.externs.iter().find(|e| &e.name == callee) {
+            // One C symbol may be declared once per concrete element type
+            // (`zirk_rt_array_from_list`), so prefer the declaration whose
+            // signature this call uses.
+            let declared = module
+                .externs
+                .iter()
+                .find(|e| {
+                    &e.name == callee
+                        && e.return_type == inst.ty
+                        && e.params.len() == args.len()
+                        && e.params
+                            .iter()
+                            .zip(args)
+                            .all(|(parameter, argument)| type_of(argument) == Some(*parameter))
+                })
+                .or_else(|| module.externs.iter().find(|e| &e.name == callee));
+            match declared {
                 None => report(format!(
                     "{position}: calls `{callee}`, which does not exist"
                 )),
@@ -3901,6 +3920,21 @@ fn verify_instruction(
             if inst.ty == IrType::Void {
                 report(format!(
                     "{position}: FilesystemCall must produce a typed result"
+                ));
+            }
+        }
+
+        InstKind::StreamCall { binding, args } => {
+            if !(binding.starts_with("std.io.") || binding.starts_with("std.terminal."))
+                || args.len() > 8
+            {
+                report(format!(
+                    "{position}: StreamCall must name a registered operation and have at most eight arguments"
+                ));
+            }
+            if inst.ty == IrType::Void {
+                report(format!(
+                    "{position}: StreamCall must produce a typed result"
                 ));
             }
         }
@@ -6096,6 +6130,24 @@ fn verify_instruction(
             }
         }
 
+        InstKind::HttpValueOperation { text, enum_id, .. } => {
+            expect(
+                inst.ty,
+                IrType::Enum(*enum_id),
+                position,
+                "HttpValueOperation",
+                report,
+            );
+            if let Some(actual) = type_of(text)
+                && actual != IrType::String
+            {
+                report(format!(
+                    "{position}: HttpValueOperation receives {} for `text`, expected String",
+                    actual.as_str()
+                ));
+            }
+        }
+
         InstKind::HttpUrlResolve {
             base,
             reference,
@@ -7702,6 +7754,30 @@ fn verify_instruction(
                 report(format!("{position}: DequeIsEmpty receiver is not a Deque"));
             }
         }
+        InstKind::ListVersion(operand) => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::U64),
+                position,
+                "ListVersion",
+                report,
+            );
+            if !matches!(type_of(operand), Some(IrType::List(_))) {
+                report(format!("{position}: ListVersion receiver is not a List"));
+            }
+        }
+        InstKind::SetVersion(operand) => {
+            expect(
+                inst.ty,
+                IrType::Int(IntWidth::U64),
+                position,
+                "SetVersion",
+                report,
+            );
+            if !matches!(type_of(operand), Some(IrType::Set(_))) {
+                report(format!("{position}: SetVersion receiver is not a Set"));
+            }
+        }
         InstKind::DequeVersion(operand) => {
             expect(
                 inst.ty,
@@ -8528,12 +8604,15 @@ fn verify_instruction(
             end,
             step,
         } => {
-            let expected = if let Some(IrType::Array(id)) = type_of(receiver) {
-                IrType::Array(id)
-            } else {
-                report(format!("{position}: ArraySlice receiver is not an Array"));
-                inst.ty
-            };
+            let expected =
+                if let Some(ty @ (IrType::Array(_) | IrType::List(_))) = type_of(receiver) {
+                    ty
+                } else {
+                    report(format!(
+                        "{position}: ArraySlice receiver is not an Array or a List"
+                    ));
+                    inst.ty
+                };
             if inst.ty != expected {
                 report(format!(
                     "{position}: ArraySlice declares {}, expected {}",
@@ -8547,6 +8626,36 @@ fn verify_instruction(
                 {
                     report(format!(
                         "{position}: ArraySlice {name} is {}, expected an integer",
+                        ty.as_str()
+                    ));
+                }
+            }
+        }
+
+        InstKind::SliceAssign {
+            receiver,
+            source,
+            start,
+            end,
+            step,
+        } => {
+            expect(inst.ty, IrType::Boolean, position, "SliceAssign", report);
+            for (name, op) in [("receiver", receiver), ("source", source)] {
+                if let Some(ty) = type_of(op)
+                    && !matches!(ty, IrType::Array(_) | IrType::List(_))
+                {
+                    report(format!(
+                        "{position}: SliceAssign {name} is {}, expected an Array or a List",
+                        ty.as_str()
+                    ));
+                }
+            }
+            for (name, op) in [("start", start), ("end", end), ("step", step)] {
+                if let Some(ty) = type_of(op)
+                    && !matches!(ty, IrType::Int(_))
+                {
+                    report(format!(
+                        "{position}: SliceAssign {name} is {}, expected an integer",
                         ty.as_str()
                     ));
                 }
@@ -9838,7 +9947,7 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::EnvironmentGet { name, .. } | InstKind::EnvironmentContains { name, .. } => {
             vec![*name]
         }
-        InstKind::FilesystemCall { args, .. } => args.clone(),
+        InstKind::FilesystemCall { args, .. } | InstKind::StreamCall { args, .. } => args.clone(),
         InstKind::NetworkTcpConnect { endpoint, .. }
         | InstKind::NetworkDnsResolve { endpoint, .. }
         | InstKind::NetworkTlsConnect { endpoint, .. }
@@ -10166,6 +10275,13 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::HttpUrlResolve {
             base, reference, ..
         } => vec![*base, *reference],
+        InstKind::HttpValueOperation {
+            op,
+            handle,
+            text,
+            data,
+            ..
+        } => vec![*op, *handle, *text, *data],
         InstKind::HttpResponseText { body, .. } => vec![*body],
         InstKind::HttpResponseHeaderValues { headers, name, .. } => vec![*headers, *name],
         InstKind::HttpRouteMatch { pattern, path } => vec![*pattern, *path],
@@ -10330,6 +10446,8 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::DequeLength(receiver)
         | InstKind::DequeIsEmpty(receiver)
         | InstKind::DequeVersion(receiver)
+        | InstKind::ListVersion(receiver)
+        | InstKind::SetVersion(receiver)
         | InstKind::DequeFront(receiver)
         | InstKind::DequeBack(receiver)
         | InstKind::DequePopFront(receiver)
@@ -10391,6 +10509,13 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
             end,
             step,
         } => vec![*receiver, *start, *end, *step],
+        InstKind::SliceAssign {
+            receiver,
+            source,
+            start,
+            end,
+            step,
+        } => vec![*receiver, *source, *start, *end, *step],
         InstKind::ScopeEnter | InstKind::ScopeEnterCollectAll => Vec::new(),
         InstKind::ScopeExit { scope }
         | InstKind::ScopeExitCollectAll { scope }

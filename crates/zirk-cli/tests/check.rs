@@ -2480,7 +2480,7 @@ fn environment_secret_raw_binding_and_diagnostic_sinks_are_restricted() {
         "import { SecretString } from std.environment;\n\
          fn main(): Void {\n\
              mut secret = SecretString(\"do-not-read\");\n\
-             mut raw = secret.value;\n\
+             mut raw = secret.__secret_payload;\n\
              _ = raw;\n\
          }",
     )
@@ -2491,7 +2491,7 @@ fn environment_secret_raw_binding_and_diagnostic_sinks_are_restricted() {
         .output()
         .expect("check private SecretString payload field");
     assert!(!output.status.success());
-    assert!(String::from_utf8_lossy(&output.stderr).contains("value"));
+    assert!(String::from_utf8_lossy(&output.stderr).contains("__secret_payload"));
 
     std::fs::write(
         dir.join("main.zrk"),
@@ -2853,6 +2853,34 @@ fn a_program_with_zrk_extension_still_works() {
         stderr.is_empty(),
         "`zirk check hello.zrk` must not produce diagnostics, got: {stderr}"
     );
+}
+
+#[test]
+fn clock_readings_and_duration_components_reject_mixed_values() {
+    let path = corpus("invalid").join("clock_values_mixed.zrk");
+    let (success, _, stderr) = zirk_check(&path, "clock_values_mixed");
+    assert!(!success, "mixing clock values must be rejected");
+    for expected in [
+        "`-` is not available on Instant and MonotonicInstant",
+        "incompatible types",
+        "`<` on `MonotonicInstant` does not accept Instant",
+        "`Duration` takes named components",
+    ] {
+        assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
+    }
+}
+
+#[test]
+fn temporal_library_members_reject_wrong_arguments() {
+    let path = corpus("invalid").join("temporal_members_misused.zrk");
+    let (success, _, stderr) = zirk_check(&path, "temporal_members_misused");
+    assert!(!success, "misused temporal members must be rejected");
+    for line in [5, 6, 7, 8, 9, 10, 11, 12] {
+        assert!(
+            stderr.contains(&format!("temporal_members_misused.zrk:{line}:")),
+            "missing a diagnostic on line {line}:\n{stderr}"
+        );
+    }
 }
 
 /// An application depending on `acme.native`, whose manifest and source the

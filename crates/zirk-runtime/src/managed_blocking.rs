@@ -634,7 +634,7 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     include!("managed_blocking_bench.rs");
 
     use super::*;
@@ -643,7 +643,7 @@ mod tests {
 
     static POOL_TEST_LOCK: Mutex<()> = Mutex::new(());
 
-    fn lock_pool_tests() -> std::sync::MutexGuard<'static, ()> {
+    pub(crate) fn lock_pool_tests() -> std::sync::MutexGuard<'static, ()> {
         POOL_TEST_LOCK
             .lock()
             .unwrap_or_else(|error| error.into_inner())

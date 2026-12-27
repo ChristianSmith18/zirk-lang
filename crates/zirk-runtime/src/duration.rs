@@ -350,18 +350,110 @@ pub extern "C" fn zirk_duration_format(nanos: i64, template: *const c_void) -> *
     alloc_owned(&core_duration::format_template(nanos, template))
 }
 
-/// `d.humanize(locale, max_units)` — readable, multi-unit description.
-/// The `locale` is currently ignored and English-style labels are used.
+/// `d.humanize(max_units)` — readable, multi-unit English abbreviations.
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_duration_humanize(
+pub extern "C" fn zirk_duration_humanize(nanos: i64, max_units: i32) -> *mut c_void {
+    alloc_owned(&core_duration::humanize(nanos, max_units))
+}
+
+/// Whether `d.humanize(locale, max_units)` has data for `locale`.
+///
+/// # Safety
+/// `locale` must be a valid runtime string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_duration_humanize_locale_ok(
     nanos: i64,
-    _locale: *const c_void,
+    locale: *const c_void,
+    max_units: i32,
+) -> bool {
+    core_duration::humanize_locale(nanos, unsafe { text(locale) }, max_units).is_ok()
+}
+
+/// The localized text; callers check the matching `_ok` function first.
+///
+/// # Safety
+/// `locale` must be a valid runtime string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_duration_humanize_locale_value(
+    nanos: i64,
+    locale: *const c_void,
     max_units: i32,
 ) -> *mut c_void {
-    let locale = unsafe { borrow(_locale) }
+    alloc_owned(
+        &core_duration::humanize_locale(nanos, unsafe { text(locale) }, max_units)
+            .unwrap_or_default(),
+    )
+}
+
+/// # Safety
+/// `value` must be a valid runtime string handle.
+unsafe fn text<'a>(value: *const c_void) -> &'a str {
+    unsafe { borrow(value) }
         .map(|string| unsafe { string.as_str() })
-        .unwrap_or("");
-    alloc_owned(&core_duration::humanize(nanos, locale, max_units))
+        .unwrap_or("")
+}
+
+/// Whether the named components of `Duration(...)` sum to a `Duration`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_duration_components_ok(
+    weeks: i64,
+    days: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+    milliseconds: i64,
+    microseconds: i64,
+    nanoseconds: i64,
+) -> bool {
+    core_duration::from_components([
+        weeks,
+        days,
+        hours,
+        minutes,
+        seconds,
+        milliseconds,
+        microseconds,
+        nanoseconds,
+    ])
+    .is_some()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_duration_components_value(
+    weeks: i64,
+    days: i64,
+    hours: i64,
+    minutes: i64,
+    seconds: i64,
+    milliseconds: i64,
+    microseconds: i64,
+    nanoseconds: i64,
+) -> i64 {
+    core_duration::from_components([
+        weeks,
+        days,
+        hours,
+        minutes,
+        seconds,
+        milliseconds,
+        microseconds,
+        nanoseconds,
+    ])
+    .unwrap_or(0)
+}
+
+/// # Safety
+/// `value` must be a valid runtime string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_duration_parse_ok(value: *const c_void) -> bool {
+    core_duration::parse(unsafe { text(value) }).is_ok()
+}
+
+/// # Safety
+/// `value` must be a valid runtime string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_duration_parse_value(value: *const c_void) -> i64 {
+    core_duration::parse(unsafe { text(value) }).unwrap_or(0)
 }
 
 #[cfg(test)]

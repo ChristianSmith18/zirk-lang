@@ -4389,6 +4389,7 @@ impl<'a> Parser<'a> {
                 AssignTarget::Name(ident) => Expr::Path(ident.clone()),
                 AssignTarget::Field(field) => Expr::Field(field.clone()),
                 AssignTarget::Index(index) => Expr::Index(index.clone()),
+                AssignTarget::Slice(slice) => Expr::Slice(slice.clone()),
             };
             return Some(Stmt::Assign(AssignStmt {
                 target,
@@ -4522,6 +4523,7 @@ impl<'a> Parser<'a> {
             AssignTarget::Name(ident) => Expr::Path(ident.clone()),
             AssignTarget::Field(field) => Expr::Field(field.clone()),
             AssignTarget::Index(index) => Expr::Index(index.clone()),
+            AssignTarget::Slice(slice) => Expr::Slice(slice.clone()),
         };
         let combined = Expr::Binary(BinaryExpr {
             op,
@@ -6450,6 +6452,7 @@ fn as_assignable(expr: &Expr) -> Option<AssignTarget> {
         Expr::Path(ident) => Some(AssignTarget::Name(ident.clone())),
         Expr::Field(field) if !field.safe => Some(AssignTarget::Field(field.clone())),
         Expr::Index(index) => Some(AssignTarget::Index(index.clone())),
+        Expr::Slice(slice) => Some(AssignTarget::Slice(slice.clone())),
         _ => None,
     }
 }

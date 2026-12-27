@@ -1,0 +1,22 @@
+Cookie(ok=<redacted>)
+InvalidName
+InvalidValue
+InvalidDomain
+InvalidPrefix
+Cookie(sid=<redacted>)
+Cookie(sid=<redacted>)
+added
+added
+PublicSuffix
+CookieJar(<redacted>)
+sid app.example.com true /a false false false
+keep example.com false / true true true
+restored 1
+UnsupportedVersion
+true
+closed
+JarClosed
+set
+sid=abc; Path=/; Secure; SameSite=Lax
+sid=abc; Path=/; Secure; SameSite=Lax
+text/plain; charset=utf-8

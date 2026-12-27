@@ -1,0 +1,36 @@
+// A contract's signatures may name enums and classes of the program.
+import { stdout } from std.io;
+
+contract Source {
+    state(): State;
+    tag(): Tag;
+}
+
+enum State {
+    Open,
+    Closed,
+}
+
+class Tag {
+    inmut name: String;
+    construct(name: String) { this.name = name; }
+}
+
+class Door implements Source {
+    state(): State { return State.Closed; }
+    tag(): Tag { return Tag("door"); }
+}
+
+fn describe(source: Source): String {
+    inmut state: String = match source.state() {
+        State.Open => "open";
+        State.Closed => "closed";
+    };
+    return source.tag().name + " " + state;
+}
+
+fn main(): Void {
+    stdout.println(describe(Door()));
+}
+
+main();

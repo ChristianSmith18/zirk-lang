@@ -1,0 +1,18 @@
+list: 9 -1 3 4
+list clone: 9 -1 3 4
+list map: 9 -1 3 4
+list filter: 9 3 4
+union list: b # c d
+union clone: b # c d
+union map: b # c d
+union filter: b # c d
+array: 1 -1 3 4
+array slice: -1 3
+array clone: 1 -1 3 4
+array map: 1 -1 3 4
+array filter: 1 3 4
+union array: x # z w
+union array slice: # z
+union array clone: x # z w
+union array map: x # z w
+union array filter: x # z w

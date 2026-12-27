@@ -32,11 +32,12 @@ pub mod type_budget;
 mod types;
 
 pub use checker::{
-    Capture, CheckedProgram, ConcurrentPlan, EffectSummary, GenericCallInfo, LambdaInfo,
-    OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo, ProjectGlobalInfo,
-    ProjectGlobalOperation, ProjectGlobalSpec, ProjectGlobalSubscriptionCallInfo,
-    ProjectGlobalSubscriptionOperation, ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind,
-    check, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
+    Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, EffectSummary, GenericCallInfo,
+    LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
+    ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
+    ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, ServiceSpawnInfo,
+    SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
+    check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
     check_with_globals_cancellable, substitute_alias_type_ref,
 };

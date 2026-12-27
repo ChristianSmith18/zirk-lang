@@ -1,0 +1,10 @@
+adapters: 4 6 8 10
+adapters again:
+counter 1
+counter 2
+counter 3
+rest: 3 4 5
+body 1
+body failed
+after failure: 3 4 5
+invalidated after 6

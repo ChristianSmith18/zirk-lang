@@ -1,0 +1,23 @@
+monday
+tuesday
+wednesday
+thursday
+friday
+saturday
+sunday
+sunday
+2026-01-01
+2026-08-01
+2026-08-10
+2026-08-15
+not a date unit
+13:59:59.999999999
+local time does not exist
+2024-03-10T03:30:00 -14400
+2024-03-10T01:30:00 -18000
+local time is ambiguous
+2024-11-03T01:30:00 -14400
+2024-11-03T01:30:00 -18000
+true
+2024-03-10T03:30:00
+2024-03-10T03:30:00

@@ -44,21 +44,30 @@ process-wide ceiling of 64 managed workers and a FIFO queue capped at 1,024
 jobs; admission applies cooperative backpressure instead of creating extra
 threads or an unbounded queue.
 
-The API includes `File.read_bytes_async`, `read_text_async`,
-`write_bytes_async`, `write_text_async`, `open_async`, `append_bytes_async`, and
-`append_text_async`; opened files provide `read_async`, `read_exact_async`,
-`write_async`, and `append_async`. `Directory.entries_async` and
-`Directory.walk_async` provide asynchronous open and `next_entry_async`
-operations. Unix targets also provide `lock_shared_async`,
-`lock_exclusive_async`, and `FileWatcher.next_async`. Directory creation, copy,
-move, recursive removal, metadata, link, and temporary operations currently
-have synchronous APIs only.
+Every file, directory, link, temporary, and watcher operation that can block
+has a sibling with the `_async` suffix, the same parameters, and the same
+result:
+
+- `File`: `read_bytes`, `read_text`, `write_bytes`, `write_text`,
+  `write_bytes_atomic`, `write_text_atomic`, `append_bytes`, `append_text`,
+  `open`, `exists`, `metadata_for`, `set_readonly`, `copy`, `move`, `remove`;
+  an open file adds `read`, `read_exact`, `read_line`, `write`, `append`, and
+  `metadata`.
+- `Directory`: `entries`, `walk`, `create`, `create_all`, `is_empty`, `size`,
+  `copy`, `move`, `remove`, `remove_all`, `watch`, and `next_entry`.
+- `Link`: `create`, `is_link`, `read_target`.
+- `Temporary`: `file`, `directory`, and `close` on the returned path.
+
+Unix targets also provide `lock_shared_async`, `lock_exclusive_async`, and
+`FileWatcher.next_async`.
 
 These methods retain the same typed `Result`, path authorization, and size
 bounds as their synchronous counterparts. Cancellation removes work that has
-not started. A host operation already in progress is joined at its safe
-completion point; cancellation does not imply that a partially completed
-write was rolled back. Async lock waiters recheck operation authority while
+not started, which then has no effect. A host operation already in progress is
+joined and reports what it actually did; cancellation does not imply that a
+partially completed write or directory tree operation was rolled back.
+`File.copy_async` is the exception: it stops between blocks and publishes
+nothing. Async lock waiters recheck operation authority while
 retrying, and watcher wait cancellation unregisters the waiter.
 
 ```zirk
@@ -143,6 +152,36 @@ the old target. The contract promises atomic visibility where the target's
 rename semantics provide it; it does not promise durability across sudden power
 loss.
 
+## Copying, moving, and removing files
+
+```zirk
+mut copied = File.copy(Path.of("report.txt"), Path.of("backup.txt"), false);
+mut moved = File.move(Path.of("backup.txt"), Path.of("archive.txt"), true);
+mut removed = File.remove(Path.of("archive.txt"));
+```
+
+`File.copy(source, destination, replace)` returns the number of bytes copied.
+It needs read authority for the source and write authority for the
+destination. The content goes to a temporary file beside the destination and is
+published only when complete, with the source's permission bits and without
+set-user-ID or set-group-ID. A failed or cancelled copy leaves the destination
+as it was. With `replace: false`, an existing destination yields
+`AlreadyExists`, also when another process creates it during the copy.
+Replacing a destination that is a link replaces the link, not its target.
+Copying a file onto itself, through any spelling or link, yields `InvalidPath`
+and keeps the content. A source that is a link or a directory, or a directory
+destination, yields `WrongType`. If the process is killed, a `.zirk-tmp-` file
+can remain beside an unchanged destination.
+
+`File.move(source, destination, replace)` renames when both paths are on one
+device. Across devices it copies and then removes the source. That fallback is
+not atomic: if the removal fails, both files exist and the error is returned.
+It needs write authority for both paths, plus read authority for the source
+when it has to copy.
+
+`File.remove(path)` removes one non-directory entry and needs write authority.
+It removes a link, not its target.
+
 ## Errors and support boundary
 
 `FileError` distinguishes invalid path/options, missing path, denied permission,
@@ -168,6 +207,8 @@ The implementation support matrix is:
 | Capability | macOS ARM64 | Linux x86_64 | Linux ARM64 | Windows x86_64 | Browser |
 | --- | --- | --- | --- | --- | --- |
 | Bounded directory operations, links, metadata | Implemented | Implemented | Implemented | Implemented; 10 focused native filesystem E2Es passed in [Actions run 40260247485](https://github.com/ChristianSmith18/zirk-lang/actions/runs/40260247485) | Unsupported |
+| Single-file copy, move, remove | Implemented | Implemented | Implemented | Implemented, not natively tested; `replace: false` moves use a hard link | Unsupported |
+| `Path.same_file` | Implemented | Implemented | Implemented | `PathError.Unsupported` | Unsupported |
 | Temporary files and directories | Implemented | Implemented | Implemented | `FileError.Unsupported` | Unsupported |
 | Synchronous advisory file locks | Implemented | Implemented | Implemented | `FileError.Unsupported` | Unsupported |
 | No-replace directory move | Implemented | Implemented | Implemented | `FileError.Unsupported` | Unsupported |

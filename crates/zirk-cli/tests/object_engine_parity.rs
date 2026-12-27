@@ -684,6 +684,15 @@ fn map_key_and_value_snapshots_preserve_insertion_order_in_both_engines() {
 }
 
 #[test]
+fn url_components_and_builder_match_in_both_engines() {
+    assert_parity(
+        "http_url_components",
+        include_str!("corpus/valid/http_url_components.zrk"),
+        include_str!("corpus/valid/http_url_components.out"),
+    );
+}
+
+#[test]
 fn mutable_text_collection_keys_and_elements_use_insertion_snapshots() {
     let program = r#"import { stdout } from std.io;
 fn main(): Void {
@@ -2197,6 +2206,145 @@ fn nested_aggregate_union_collections_match_native_and_interpreter() {
 }
 
 #[test]
+fn collections_iterator_adapters_match_native_and_interpreter() {
+    // Deferred execution and the precedence of a declared method.
+    assert_parity(
+        "collections_iterator_adapters",
+        include_str!("corpus/valid/collections_iterator_adapters.zrk"),
+        include_str!("corpus/valid/collections_iterator_adapters.out"),
+    );
+}
+
+#[test]
+fn collections_union_conversions_match_native_and_interpreter() {
+    assert_parity(
+        "collections_union_conversions",
+        include_str!("corpus/valid/collections_union_conversions.zrk"),
+        include_str!("corpus/valid/collections_union_conversions.out"),
+    );
+}
+
+#[test]
+fn collections_wide_elements_match_native_and_interpreter() {
+    assert_parity(
+        "collections_wide_elements",
+        include_str!("corpus/valid/collections_wide_elements.zrk"),
+        include_str!("corpus/valid/collections_wide_elements.out"),
+    );
+}
+
+#[test]
+fn collections_inherited_iterator_match_native_and_interpreter() {
+    assert_parity(
+        "collections_inherited_iterator",
+        include_str!("corpus/valid/collections_inherited_iterator.zrk"),
+        include_str!("corpus/valid/collections_inherited_iterator.out"),
+    );
+}
+
+#[test]
+fn collections_eager_operations_match_native_and_interpreter() {
+    assert_parity(
+        "collections_eager_operations",
+        include_str!("corpus/valid/collections_eager_operations.zrk"),
+        include_str!("corpus/valid/collections_eager_operations.out"),
+    );
+}
+
+#[test]
+fn collections_sort_with_match_native_and_interpreter() {
+    assert_parity(
+        "collections_sort_with",
+        include_str!("corpus/valid/collections_sort_with.zrk"),
+        include_str!("corpus/valid/collections_sort_with.out"),
+    );
+}
+
+#[test]
+fn collections_conversions_match_native_and_interpreter() {
+    assert_parity(
+        "collections_conversions",
+        include_str!("corpus/valid/collections_conversions.zrk"),
+        include_str!("corpus/valid/collections_conversions.out"),
+    );
+}
+
+#[test]
+fn collections_lazy_adapters_match_native_and_interpreter() {
+    assert_parity(
+        "collections_lazy_adapters",
+        include_str!("corpus/valid/collections_lazy_adapters.zrk"),
+        include_str!("corpus/valid/collections_lazy_adapters.out"),
+    );
+}
+
+#[test]
+fn collections_terminals_match_native_and_interpreter() {
+    assert_parity(
+        "collections_terminals",
+        include_str!("corpus/valid/collections_terminals.zrk"),
+        include_str!("corpus/valid/collections_terminals.out"),
+    );
+}
+
+#[test]
+fn temporal_library_programs_match_native_and_interpreter() {
+    for (name, program, expected) in [
+        (
+            "temporal_period_arithmetic",
+            include_str!("corpus/valid/temporal_period_arithmetic.zrk"),
+            include_str!("corpus/valid/temporal_period_arithmetic.out"),
+        ),
+        (
+            "temporal_durations",
+            include_str!("corpus/valid/temporal_durations.zrk"),
+            include_str!("corpus/valid/temporal_durations.out"),
+        ),
+        (
+            "temporal_clocks",
+            include_str!("corpus/valid/temporal_clocks.zrk"),
+            include_str!("corpus/valid/temporal_clocks.out"),
+        ),
+        (
+            "generic_class_built_in_generic_code",
+            include_str!("corpus/valid/generic_class_built_in_generic_code.zrk"),
+            include_str!("corpus/valid/generic_class_built_in_generic_code.out"),
+        ),
+        (
+            "temporal_duration_period_members",
+            include_str!("corpus/valid/temporal_duration_period_members.zrk"),
+            include_str!("corpus/valid/temporal_duration_period_members.out"),
+        ),
+        (
+            "temporal_pattern_parsing",
+            include_str!("corpus/valid/temporal_pattern_parsing.zrk"),
+            include_str!("corpus/valid/temporal_pattern_parsing.out"),
+        ),
+        (
+            "temporal_zones",
+            include_str!("corpus/valid/temporal_zones.zrk"),
+            include_str!("corpus/valid/temporal_zones.out"),
+        ),
+        (
+            "temporal_typed_values",
+            include_str!("corpus/valid/temporal_typed_values.zrk"),
+            include_str!("corpus/valid/temporal_typed_values.out"),
+        ),
+    ] {
+        assert_parity(name, program, &expected.replace("\r\n", "\n"));
+    }
+}
+
+#[test]
+fn collections_match_arm_calls_match_native_and_interpreter() {
+    assert_parity(
+        "collections_match_arm_calls",
+        include_str!("corpus/valid/collections_match_arm_calls.zrk"),
+        include_str!("corpus/valid/collections_match_arm_calls.out"),
+    );
+}
+
+#[test]
 fn tuple_patterns_match_identically_in_native_and_interpreter() {
     assert_parity(
         "tuple_patterns",
@@ -2336,6 +2484,87 @@ main();
 }
 
 #[test]
+fn collections_for_over_iterators_match_native_and_interpreter() {
+    assert_parity(
+        "collections_for_over_iterators",
+        include_str!("corpus/valid/collections_for_over_iterators.zrk"),
+        include_str!("corpus/valid/collections_for_over_iterators.out"),
+    );
+}
+
+#[test]
+fn collections_union_literals_match_native_and_interpreter() {
+    assert_parity(
+        "collections_union_literals",
+        include_str!("corpus/valid/collections_union_literals.zrk"),
+        include_str!("corpus/valid/collections_union_literals.out"),
+    );
+}
+
+#[test]
+fn collections_structural_ops_match_native_and_interpreter() {
+    assert_parity(
+        "collections_structural_ops",
+        include_str!("corpus/valid/collections_structural_ops.zrk"),
+        include_str!("corpus/valid/collections_structural_ops.out"),
+    );
+}
+
+#[test]
+fn collections_generic_lists_match_native_and_interpreter() {
+    assert_parity(
+        "collections_generic_lists",
+        include_str!("corpus/valid/collections_generic_lists.zrk"),
+        include_str!("corpus/valid/collections_generic_lists.out"),
+    );
+}
+
+#[test]
+fn collections_map_set_members_match_native_and_interpreter() {
+    assert_parity(
+        "collections_map_set_members",
+        include_str!("corpus/valid/collections_map_set_members.zrk"),
+        include_str!("corpus/valid/collections_map_set_members.out"),
+    );
+}
+
+#[test]
+fn collections_content_equality_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_content_equality",
+        include_str!("corpus/valid/collections_content_equality.zrk"),
+        include_str!("corpus/valid/collections_content_equality.out"),
+    );
+}
+
+#[test]
+fn collections_views_match_native_and_interpreter() {
+    assert_parity(
+        "collections_views",
+        include_str!("corpus/valid/collections_views.zrk"),
+        include_str!("corpus/valid/collections_views.out"),
+    );
+}
+
+#[test]
+fn collections_equality_under_changes_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_equality_changes",
+        include_str!("corpus/valid/collections_equality_changes.zrk"),
+        include_str!("corpus/valid/collections_equality_changes.out"),
+    );
+}
+
+#[test]
+fn collections_iteration_covariance_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_iteration_covariance",
+        include_str!("corpus/valid/collections_iteration_covariance.zrk"),
+        include_str!("corpus/valid/collections_iteration_covariance.out"),
+    );
+}
+
+#[test]
 fn tuple_patterns_skip_null_at_any_depth_in_native_and_interpreter() {
     assert_parity(
         "tuple_patterns_null",
@@ -2385,5 +2614,50 @@ fn main(): Void {
 main();
 "#,
         "nested null\n10\npayload null\nexplicit null\n5\n3\ndeep null\n8\n",
+    );
+}
+
+#[test]
+fn collections_range_limits_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_range_limits",
+        include_str!("corpus/valid/collections_range_limits.zrk"),
+        include_str!("corpus/valid/collections_range_limits.out"),
+    );
+}
+
+#[test]
+fn collections_natural_order_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_natural_order",
+        include_str!("corpus/valid/collections_natural_order.zrk"),
+        include_str!("corpus/valid/collections_natural_order.out"),
+    );
+}
+
+#[test]
+fn collections_native_for_invalidation_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_native_for_invalidation",
+        include_str!("corpus/valid/collections_native_for_invalidation.zrk"),
+        include_str!("corpus/valid/collections_native_for_invalidation.out"),
+    );
+}
+
+#[test]
+fn collections_views_deque_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_views_deque",
+        include_str!("corpus/valid/collections_views_deque.zrk"),
+        include_str!("corpus/valid/collections_views_deque.out"),
+    );
+}
+
+#[test]
+fn collections_mixed_union_keys_match_native_and_interpreter() {
+    assert_parity(
+        "collections_mixed_union_keys",
+        include_str!("corpus/valid/collections_mixed_union_keys.zrk"),
+        include_str!("corpus/valid/collections_mixed_union_keys.out"),
     );
 }
