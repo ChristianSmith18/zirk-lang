@@ -3264,6 +3264,7 @@ fn lower_class_body<'a>(
     );
 }
 
+#[allow(clippy::too_many_arguments)] // The same context as `lower_class_body`.
 fn lower_class_body_with_substitution<'a>(
     module: &mut Module,
     checked: &'a CheckedProgram,
@@ -7066,9 +7067,10 @@ impl<'a> FunctionLowering<'a> {
             }
             // `T` inside a specialized generic body names its concrete argument.
             if reference.arguments.is_empty()
-                && let Some((_, argument)) = self.type_substitution.iter().find(|(id, _)| {
-                    self.checked.type_params[**id as usize].name == reference.name
-                })
+                && let Some((_, argument)) = self
+                    .type_substitution
+                    .iter()
+                    .find(|(id, _)| self.checked.type_params[**id as usize].name == reference.name)
             {
                 return *argument;
             }
@@ -7117,7 +7119,11 @@ impl<'a> FunctionLowering<'a> {
                 return Type::of(Base::EnumInstance(instance as u32));
             }
             if !reference.arguments.is_empty()
-                && let Some(id) = self.checked.contracts.iter().position(|c| c.name == declared)
+                && let Some(id) = self
+                    .checked
+                    .contracts
+                    .iter()
+                    .position(|c| c.name == declared)
             {
                 let args: Vec<Type> = reference
                     .arguments
@@ -37724,6 +37730,11 @@ impl<'a> FunctionLowering<'a> {
     /// them would leave a value nobody reads.
     fn lower_expr_for_effect(&mut self, expr: &ast::Expr) {
         match expr {
+            // Ahead of the void-call-by-name arm, which would call the
+            // placeholder body.
+            ast::Expr::Call(e) if self.checked.pipeline_intrinsics.contains(&e.span) => {
+                let _ = self.lower_expr(expr);
+            }
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
                 let _ = self.lower_exception_intrinsic_call(e, expr.span());
             }

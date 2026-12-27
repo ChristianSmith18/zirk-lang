@@ -2,7 +2,7 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 1. Collections (wave 1, `lib/collections`)
 
-- [ ] 1.1 Build one lazy adapter end to end on `Iterator<T>`, for a list and for a user class that only implements `next`, and record in `design.md` D2 which mechanism was used; verify deferred execution and declared-method precedence in both engines.
+- [x] 1.1 Build one lazy adapter end to end on `Iterator<T>`, for a list and for a user class that only implements `next`, and record in `design.md` D2 which mechanism was used; verify deferred execution and declared-method precedence in both engines.
 - [ ] 1.2 Add eager `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, and `zip` to `Array`, `List`, and `Range`; verify results, families, clamping, negative counts, and short circuits.
 - [ ] 1.3 Add stable `sort_with`; verify stability, a throwing comparator, and an inconsistent comparator.
 - [ ] 1.4 Add `to_list`, `to_array`, `to_set`, and `to_map` across families; verify order, duplicates, independence, and the diagnostic for keys that are not admitted.

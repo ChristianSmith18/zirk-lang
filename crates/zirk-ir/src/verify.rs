@@ -3642,7 +3642,23 @@ fn verify_instruction(
         // instruction — no body to check argument count against a
         // `Function`'s own slots, only its declared signature.
         InstKind::Call { callee, args } if module.function(callee).is_none() => {
-            match module.externs.iter().find(|e| &e.name == callee) {
+            // One C symbol may be declared once per concrete element type
+            // (`zirk_rt_array_from_list`), so prefer the declaration whose
+            // signature this call uses.
+            let declared = module
+                .externs
+                .iter()
+                .find(|e| {
+                    &e.name == callee
+                        && e.return_type == inst.ty
+                        && e.params.len() == args.len()
+                        && e.params
+                            .iter()
+                            .zip(args)
+                            .all(|(parameter, argument)| type_of(argument) == Some(*parameter))
+                })
+                .or_else(|| module.externs.iter().find(|e| &e.name == callee));
+            match declared {
                 None => report(format!(
                     "{position}: calls `{callee}`, which does not exist"
                 )),

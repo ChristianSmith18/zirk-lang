@@ -13,8 +13,8 @@ fn build(): List<String | Int32> {
     return l;
 }
 
-fn pairs(): List<Tuple<Int32, String | Int32>> {
-    mut l: List<Tuple<Int32, String | Int32>> = [];
+fn pairs(): List<Tuple<Int32, String | Int32 >> {
+    mut l: List<Tuple<Int32, String | Int32 >> = [];
     mut i: Int32 = 0;
     while i < 20 {
         inmut value: String | Int32 = "value-" + i.to_string();
@@ -40,18 +40,40 @@ fn joined(values: List<String | Int32>): String {
     return text;
 }
 
+// Each helper returns only the result, so its source list is garbage.
+fn converted(): Array<String | Int32> {
+    return build().to_array();
+}
+
+fn cloned_list(): List<String | Int32> {
+    return build().clone();
+}
+
+fn mapped_array(): Array<String | Int32> {
+    inmut source: Array<String | Int32> = build().to_array();
+    return source.map((value: String | Int32): String | Int32 => value);
+}
+
+fn filtered_array(): Array<String | Int32> {
+    inmut source: Array<String | Int32> = build().to_array();
+    return source.filter((value: String | Int32): Boolean => true);
+}
+
 fn main(): Void {
-    // Each source list is dropped as soon as its conversion returns.
-    inmut array: Array<String | Int32> = build().to_array();
+    inmut array: Array<String | Int32> = converted();
     inmut list: List<String | Int32> = build().to_list();
-    inmut cloned: List<String | Int32> = build().clone();
-    inmut spread: Array<String | Int32> = Array<String | Int32>(...build());
+    inmut cloned: List<String | Int32> = cloned_list();
+    inmut spread: Array<String | Int32> = Array<String | Int32>(... build());
+    inmut mapped_copy: Array<String | Int32> = mapped_array();
+    inmut filtered: Array<String | Int32> = filtered_array();
     mut mapped: Map<Int32, String | Int32> = pairs().to_map();
     churn();
     stdout.println(joined(array.to_list()));
     stdout.println(joined(list));
     stdout.println(joined(cloned));
     stdout.println(joined(spread.to_list()));
+    stdout.println(joined(mapped_copy.to_list()));
+    stdout.println(joined(filtered.to_list()));
     mut kept: List<String | Int32> = [];
     mut i: Int32 = 0;
     while i < 20 {

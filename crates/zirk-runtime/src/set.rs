@@ -159,8 +159,8 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_layout(
             union_roots: Box::new([]),
             text_fields: Box::new([]),
             element_size,
-                structural_version: 0,
-            });
+            structural_version: 0,
+        });
     }
     object
 }

@@ -17515,3 +17515,27 @@ fn main(): Void {
     );
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
 }
+
+#[test]
+fn collections_prefixed_names_are_reserved_only_beside_the_bundled_pipeline() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         import { List } from std.collections;\n\
+         fn __zirk_iter_map(value: Int32): Int32 { return value; }\n\
+         fn main(): Void {\n\
+             mut list: List<Int32> = [1];\n\
+             for value in list.take(1) { stdout.println(value.to_string()); }\n\
+         }\n\
+         main();\n",
+        "collections_reserved_prefix",
+        &[],
+    );
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`__zirk_iter_map` uses a reserved name"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}

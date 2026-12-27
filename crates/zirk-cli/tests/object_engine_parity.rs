@@ -2195,3 +2195,22 @@ fn nested_aggregate_union_collections_match_native_and_interpreter() {
         "nested union payload\ntrue\n",
     );
 }
+
+#[test]
+fn collections_iterator_adapters_match_native_and_interpreter() {
+    // Deferred execution and the precedence of a declared method.
+    assert_parity(
+        "collections_iterator_adapters",
+        include_str!("corpus/valid/collections_iterator_adapters.zrk"),
+        include_str!("corpus/valid/collections_iterator_adapters.out"),
+    );
+}
+
+#[test]
+fn collections_union_conversions_match_native_and_interpreter() {
+    assert_parity(
+        "collections_union_conversions",
+        include_str!("corpus/valid/collections_union_conversions.zrk"),
+        include_str!("corpus/valid/collections_union_conversions.out"),
+    );
+}

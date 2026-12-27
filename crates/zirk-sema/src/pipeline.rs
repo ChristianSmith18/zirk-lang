@@ -8,8 +8,6 @@
 
 use super::*;
 
-/// Source path suffix of the bundled pipeline.
-
 /// The lazy adapters and terminals every `Iterator<T>` offers.
 const ITERATOR_METHODS: &[&str] = &[
     "map",
@@ -78,9 +76,13 @@ impl Checker<'_> {
     pub(super) fn is_pipeline_source(&self, span: Span) -> bool {
         // The loader's identity, not the path: a project may own a file that
         // happens to be spelled like the bundled one.
-        self.sources.file(span.file).identity().is_some_and(|identity| {
-            identity.package == "std.collections" && identity.canonical_module_path == "pipeline"
-        })
+        self.sources
+            .file(span.file)
+            .identity()
+            .is_some_and(|identity| {
+                identity.package == "std.collections"
+                    && identity.canonical_module_path == "pipeline"
+            })
     }
 
     /// While the bundled pipeline is part of a program, its `__zirk_` prefix
@@ -313,10 +315,10 @@ impl Checker<'_> {
             },
             "reduce" if arguments.len() == 2 => function = "__zirk_iter_fold".into(),
             "collect" => {
-                let target = match expr.type_args.first() {
-                    Some(reference) => Some(self.resolve_type(reference)),
-                    None => None,
-                };
+                let target = expr
+                    .type_args
+                    .first()
+                    .map(|reference| self.resolve_type(reference));
                 function = match target.map(|ty| ty.base) {
                     None | Some(Base::List(_)) => "__zirk_iter_to_list".into(),
                     Some(Base::Array(_)) => "__zirk_iter_to_array".into(),
@@ -459,13 +461,7 @@ impl Checker<'_> {
             } else {
                 expr.args[index - 1].value.span()
             };
-            self.unify_declared_with_actual(
-                parameter.ty,
-                actual,
-                &mut substitution,
-                span,
-                written,
-            );
+            self.unify_declared_with_actual(parameter.ty, actual, &mut substitution, span, written);
         }
         if signature
             .type_params
@@ -494,9 +490,9 @@ impl Checker<'_> {
                 (Base::Function(_), Base::Function(_))
                     if self.callable_assignable(expected, actual)
             );
-            let implements = self.iterator_element(actual).is_some_and(|element| {
-                expected.base == self.iterator_type(element).base
-            });
+            let implements = self
+                .iterator_element(actual)
+                .is_some_and(|element| expected.base == self.iterator_type(element).base);
             if !callback && !implements {
                 self.expect_assignable(
                     expected,

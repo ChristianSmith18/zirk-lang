@@ -70,8 +70,12 @@ mod collection_pipeline_tests {
     #[test]
     fn only_members_and_iterator_names_load_the_pipeline() {
         assert!(uses_collection_pipeline("inmut a = list.take(1);"));
-        assert!(uses_collection_pipeline("class C implements Iterator<Int32> {}"));
-        assert!(!uses_collection_pipeline("inmut take = 1; fn all(): Void {}"));
+        assert!(uses_collection_pipeline(
+            "class C implements Iterator<Int32> {}"
+        ));
+        assert!(!uses_collection_pipeline(
+            "inmut take = 1; fn all(): Void {}"
+        ));
     }
 }
 

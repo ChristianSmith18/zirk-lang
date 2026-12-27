@@ -58,6 +58,21 @@ unsafe fn bump_version(list: *mut c_void) {
     unsafe { write_usize(list, VERSION_OFFSET, version.wrapping_add(1)) };
 }
 
+/// The union-root table of a list's elements, empty when they hold no union.
+/// The slice lives as long as the list.
+unsafe fn union_words<'a>(list: *mut c_void) -> &'a [usize] {
+    let count = unsafe { read_usize(list, UNION_LAYOUT_COUNT_OFFSET) };
+    if count == 0 {
+        return &[];
+    }
+    unsafe {
+        std::slice::from_raw_parts(
+            read_ptr(list, UNION_LAYOUT_PTR_OFFSET).cast::<usize>(),
+            count,
+        )
+    }
+}
+
 /// The structural version that live list iterators compare against.
 ///
 /// # Safety
@@ -576,12 +591,25 @@ pub unsafe extern "C" fn zirk_rt_list_clone(
     let length = unsafe { zirk_rt_list_length(list) };
     let stored_count = unsafe { read_usize(list, LAYOUT_COUNT_OFFSET) };
     let stored_ptr = unsafe { read_ptr(list, LAYOUT_PTR_OFFSET) };
+    let unions = unsafe { union_words(list) };
     let clone = unsafe {
-        zirk_rt_list_new_with_layout(elem_size, elem_align, stored_ptr.cast(), stored_count)
+        zirk_rt_list_new_with_union_layout(
+            elem_size,
+            elem_align,
+            stored_ptr.cast(),
+            stored_count,
+            unions.as_ptr(),
+            unions.len(),
+        )
     };
     let old_data = unsafe { data_pointer(list) };
     if length > 0 && !old_data.is_null() {
+        // Nothing else refers to the clone while its buffer is allocated.
+        let mut clone_root = clone;
+        let mut roots = [&mut clone_root as *mut *mut c_void as *mut c_void];
+        unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
         unsafe { grow_buffer(clone, length, elem_size, elem_align, is_ref) };
+        crate::zirk_rt_pop_frame();
         let new_data = unsafe { data_pointer(clone) };
         unsafe {
             std::ptr::copy_nonoverlapping(
@@ -613,7 +641,13 @@ pub unsafe extern "C" fn zirk_rt_array_from_list(
 ) -> *mut c_void {
     let stored_count = unsafe { read_usize(list, LAYOUT_COUNT_OFFSET) };
     let stored_pointer = unsafe { read_ptr(list, LAYOUT_PTR_OFFSET) } as *const usize;
-    let legacy_offsets = if is_ref { &[0usize][..] } else { &[] };
+    // A union table describes the references itself; offset 0 of such an
+    // element may be a tag.
+    let legacy_offsets = if is_ref && unsafe { union_words(list) }.is_empty() {
+        &[0usize][..]
+    } else {
+        &[]
+    };
     let offsets = if stored_count > 0 {
         unsafe { std::slice::from_raw_parts(stored_pointer, stored_count) }
     } else {
@@ -641,14 +675,21 @@ pub unsafe extern "C" fn zirk_rt_array_from_list_with_layout(
     offsets: *const usize,
     offset_count: usize,
 ) -> *mut c_void {
+    // The stride the list was built with: a union or nullable element is
+    // wider than the size a caller can derive from its type.
+    debug_assert!(elem_size <= unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) });
+    let elem_size = unsafe { read_usize(list, ELEMENT_SIZE_OFFSET) };
     let length = unsafe { zirk_rt_list_length(list) };
+    let unions = unsafe { union_words(list) };
     let array = unsafe {
-        crate::array::zirk_rt_array_new_with_layout(
+        crate::array::zirk_rt_array_new_with_union_layout(
             length,
             elem_size,
             elem_align,
             offsets,
             offset_count,
+            unions.as_ptr(),
+            unions.len(),
         )
     };
     for index in 0..length {

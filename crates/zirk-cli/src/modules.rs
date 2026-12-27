@@ -455,9 +455,9 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "collections/package.zrk" => {
             Some(include_str!("../../../stdlib/std/collections/package.zrk"))
         }
-        "collections/pipeline.zrk" => Some(include_str!(
-            "../../../stdlib/std/collections/pipeline.zrk"
-        )),
+        "collections/pipeline.zrk" => {
+            Some(include_str!("../../../stdlib/std/collections/pipeline.zrk"))
+        }
         "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
         _ => None,
     }
