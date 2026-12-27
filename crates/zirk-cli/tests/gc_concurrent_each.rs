@@ -2,6 +2,9 @@
 //! managed payloads. The low threshold forces collection while results are
 //! held in task result boxes and after they are staged into output lists.
 
+#[path = "common/orphans.rs"]
+mod orphans;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -63,6 +66,8 @@ main();
 "#,
     )
     .expect("write collection-combinator GC fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")

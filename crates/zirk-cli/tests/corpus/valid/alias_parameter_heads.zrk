@@ -1,0 +1,82 @@
+// A type alias whose parameter is the first member of a written union or
+// intersection, and declarations over a type with no values.
+import { stdout } from std.io;
+
+contract Named { label(): String; }
+contract Aged { age(): Int32; }
+class Pet implements Named {
+    public construct() { }
+    public label(): String { return "pet"; }
+}
+class Dog extends Pet implements Aged {
+    public construct() { super(); }
+    public age(): Int32 { return 3; }
+    public bark(): String { return "woof"; }
+}
+
+type Or<T> = T | String;
+type Num = Int32 | Boolean;
+type Wrap<U> = Or<U>;
+type Deep<V> = Wrap<V> | Boolean;
+type Maybe<T> = T? | String;
+type Opt<T> = T?;
+type Labelled<T> = T & Named;
+type Again<U> = Labelled<U> & Pet;
+type Either = Pet | Dog;
+type Nothing = Int32 & String;
+
+fn number(v: Or<Num>): String {
+    if v is Int32 { return "int"; }
+    if v is Boolean { return "bool"; }
+    return "string";
+}
+
+fn optional(v: Or<Int32?>): String {
+    if v == null { return "null"; }
+    if v is String { return "string"; }
+    return "int";
+}
+
+fn maybe(v: Maybe<Int32>): String {
+    if v == null { return "null"; }
+    if v is String { return "string"; }
+    return "int";
+}
+
+fn opt(v: Opt<Num>): String {
+    if v == null { return "null"; }
+    return "number";
+}
+
+fn deep(v: Deep<Int32>): String {
+    if v is Int32 { return "int"; }
+    if v is Boolean { return "bool"; }
+    return "string";
+}
+
+fn labelled(v: Labelled<Either>): String { return v.label(); }
+
+fn again(v: Again<Dog>): String { return v.bark(); }
+
+fn never(x: Int32 & String): Void { stdout.println("never"); }
+
+fn nothing(x: Nothing): Void { stdout.println("never"); }
+
+fn main(): Void {
+    stdout.println(number(4));
+    stdout.println(number(true));
+    stdout.println(number("s"));
+    stdout.println(optional(4));
+    stdout.println(optional(null));
+    stdout.println(optional("s"));
+    stdout.println(maybe(4));
+    stdout.println(maybe(null));
+    stdout.println(opt(true));
+    stdout.println(opt(null));
+    stdout.println(deep(4));
+    stdout.println(deep(false));
+    stdout.println(deep("s"));
+    stdout.println(labelled(Dog()));
+    stdout.println(again(Dog()));
+}
+main();

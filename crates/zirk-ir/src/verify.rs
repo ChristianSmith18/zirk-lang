@@ -376,6 +376,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpUploadClose { .. }
             | InstKind::HttpServerControlCreate
             | InstKind::HttpServerControlRequestShutdown { .. }
+            | InstKind::HttpServerApplyLimits { .. }
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpServerServeOnce { .. }
             | InstKind::HttpServerServeListener { .. }
@@ -6471,6 +6472,35 @@ fn verify_instruction(
             }
         }
 
+        InstKind::HttpServerApplyLimits {
+            header_bytes,
+            header_count,
+            body_bytes,
+            multipart_parts,
+            handler_timeout_ms,
+        } => {
+            expect(
+                inst.ty,
+                IrType::Boolean,
+                position,
+                "HttpServerApplyLimits",
+                report,
+            );
+            for value in [
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            ] {
+                if type_of(value) != Some(IrType::Int(IntWidth::U64)) {
+                    report(format!(
+                        "{position}: HttpServerApplyLimits limits must be UInt64"
+                    ));
+                }
+            }
+        }
+
         InstKind::HttpServerServeOnce {
             stream_handle,
             secure: _,
@@ -10309,6 +10339,19 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::HttpUploadClose { handle } => vec![*handle],
         InstKind::HttpServerControlCreate => vec![],
         InstKind::HttpServerControlRequestShutdown { handle } => vec![*handle],
+        InstKind::HttpServerApplyLimits {
+            header_bytes,
+            header_count,
+            body_bytes,
+            multipart_parts,
+            handler_timeout_ms,
+        } => vec![
+            *header_bytes,
+            *header_count,
+            *body_bytes,
+            *multipart_parts,
+            *handler_timeout_ms,
+        ],
         InstKind::HttpServerServeOnce {
             stream_handle,
             max_requests,

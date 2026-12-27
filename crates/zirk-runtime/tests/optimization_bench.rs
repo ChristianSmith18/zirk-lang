@@ -94,6 +94,8 @@ mod terminal {
     // The measured paths never change the terminal.
     pub(crate) fn restore_terminal() {}
 }
+#[path = "../src/test_channel.rs"]
+mod test_channel;
 #[path = "../src/timer.rs"]
 mod timer;
 

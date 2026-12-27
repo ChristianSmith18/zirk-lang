@@ -19,6 +19,8 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
+mod testing;
+
 use zirk_sema::{
     AssociatedFieldInfo, Base, Capture, CheckedProgram, ClassType, EnumType, EnumVariantInfo,
     FieldInfo, FloatWidth as SemaFloatWidth, FnType, IntWidth as SemaIntWidth, MethodInfo,
@@ -775,6 +777,9 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     // function table).
     let nanos = IrType::Int(IntWidth::I64);
     let f64 = IrType::Float(FloatWidth::F64);
+    if checked.uses_test_runner {
+        module.externs.extend(testing::externs());
+    }
 
     module.externs.extend(temporal_library::externs());
 
@@ -2505,6 +2510,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             name: "zirk_rt_monotonic_nanos".to_string(),
             params: Vec::new(),
             return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_epoch".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_wake".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_park".to_string(),
+            params: vec![IrType::Int(IntWidth::I64), nanos],
+            return_type: IrType::Int(IntWidth::U32),
         },
         ExternFn {
             name: "zirk_rt_local_offset_seconds".to_string(),
@@ -6207,6 +6227,29 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
     }
 }
 
+/// The first member of a written union or intersection, on its own. It is
+/// held by the reference itself, except an object shape, which only the
+/// reference's type expression keeps.
+fn first_written_member(reference: &ast::TypeRef) -> ast::TypeRef {
+    let mut first = reference.clone();
+    if first.intersection_with.is_empty() {
+        first.union_with.clear();
+    } else {
+        first.intersection_with.clear();
+    }
+    let mut expression = reference.expression.as_deref();
+    while let Some(
+        ast::TypeExpr::Union { members, .. } | ast::TypeExpr::Intersection { members, .. },
+    ) = expression
+    {
+        expression = members.first();
+    }
+    first.expression = expression
+        .filter(|expression| matches!(expression, ast::TypeExpr::Object { .. }))
+        .map(|expression| Box::new(expression.clone()));
+    first
+}
+
 impl<'a> FunctionLowering<'a> {
     /// Returns a direct `Concurrent.of` call and its optional timeout duration
     /// from a checked terminal. Lowering reads the original AST so duration
@@ -6667,6 +6710,42 @@ impl<'a> FunctionLowering<'a> {
         ty
     }
 
+    /// The type the checker decided for a written `A & B`, looked up by its
+    /// members after generic substitution. An intersection that still names a
+    /// type parameter is not compilable, so it never gets here.
+    fn resolve_written_intersection(&self, reference: &ast::TypeRef) -> Type {
+        let first = first_written_member(reference);
+        let members: Vec<Base> = std::iter::once(&first)
+            .chain(reference.intersection_with.iter())
+            .map(|member| self.resolve_written_type(member).base)
+            .collect();
+        let intersections = &self.checked.intersections;
+        let written = zirk_sema::flatten_intersection(intersections, &members);
+        let same = |left: &[Base], right: &[Base]| {
+            left.len() == right.len() && left.iter().all(|base| right.contains(base))
+        };
+        let decided = self
+            .checked
+            .intersection_reductions
+            .iter()
+            .find(|(members, _)| same(members, &written))
+            .and_then(|(_, reduced)| match reduced.as_slice() {
+                [single] => Some(*single),
+                reduced => intersections
+                    .iter()
+                    .position(|candidate| {
+                        same(
+                            &zirk_sema::flatten_intersection(intersections, candidate),
+                            reduced,
+                        )
+                    })
+                    .map(|id| Base::Intersection(id as u32)),
+            });
+        Type::of(decided.unwrap_or_else(|| {
+            panic!("internal compiler error: the checker decided no type for {written:?}")
+        }))
+    }
+
     /// Resolves a written type reference the same way the checker's own
     /// `resolve_type` did, but against lowering's tables — needed because a
     /// generic class's annotation (`Box<Int32>`) names its arguments in the
@@ -6776,13 +6855,15 @@ impl<'a> FunctionLowering<'a> {
             return Type::of(Base::Shape(id as u32));
         }
 
+        if !reference.intersection_with.is_empty() {
+            return self.resolve_written_intersection(reference);
+        }
+
         // Transparent aliases can target a source union. Resolve every member
         // against the checker's already-normalized table so layout ids stay
         // identical across signatures, fields, collections, and captures.
         if !reference.union_with.is_empty() {
-            let mut first = reference.clone();
-            first.union_with.clear();
-            first.expression = None;
+            let first = first_written_member(reference);
             let members = std::iter::once(first)
                 .chain(reference.union_with.iter().cloned())
                 .map(|member| self.resolve_written_type(&member))
@@ -7177,7 +7258,8 @@ impl<'a> FunctionLowering<'a> {
                 }
                 let target = zirk_sema::substitute_alias_type_ref(&target, &substitutions);
                 let mut resolved = self.resolve_written_type(&target);
-                resolved.nullable = reference.nullable;
+                // The target may be nullable on its own, as in `T? | String`.
+                resolved.nullable |= reference.nullable || target.nullable;
                 return resolved;
             }
             if let Some(id) = self.checked.enums.iter().position(|e| e.name == declared) {
@@ -7416,6 +7498,12 @@ impl<'a> FunctionLowering<'a> {
             return Held::Value(value);
         }
 
+        // A closure keeps the layout it was built with, which the parameter's
+        // callable type does not name.
+        let ty = match (ty, self.type_of_operand(value)) {
+            (IrType::Callable(_), actual @ IrType::Callable(_)) => actual,
+            _ => ty,
+        };
         let slot = self.declare_slot("<arg>", ty, expr.span());
         self.emit_effect(InstKind::Store(slot, value), expr.span());
         Held::Spilled(slot, ty)
@@ -10416,6 +10504,58 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
     }
 
+    /// A range value keeps its step in a signed word, where a written
+    /// `UInt64` step of 2^63 or more would read as a descending one. Such a
+    /// value is refused when it is created; a `for` over the literal keeps no
+    /// value and takes any step.
+    fn reject_wide_range_step(
+        &mut self,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+        element: IrType,
+        span: Span,
+    ) -> (Operand, Operand, Operand) {
+        let start = self.spill(start, element, span);
+        let end = self.spill(end, element, span);
+        let step = self.spill(step, element, span);
+        let value = self.emit(InstKind::Load(step), element, span);
+        let limit = self.const_int_at(1 << 63, element, span);
+        let too_wide = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::GtEq,
+                left: value,
+                right: limit,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let fits = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: too_wide,
+            then_block: fail,
+            else_block: fits,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a range registered the native failures");
+        self.throw_native_failure(
+            native.invalid_step,
+            "a range value's step must be below 2^63",
+            span,
+        );
+        self.terminate(Terminator::Jump(fits));
+        self.current = fits;
+        (
+            self.emit(InstKind::Load(start), element, span),
+            self.emit(InstKind::Load(end), element, span),
+            self.emit(InstKind::Load(step), element, span),
+        )
+    }
+
     /// The range words are `i64`; a `UInt64` bound is stored biased so that
     /// signed comparisons order it.
     fn range_element_to_word(&mut self, value: Operand, element: IrType, span: Span) -> Operand {
@@ -11819,41 +11959,15 @@ impl<'a> FunctionLowering<'a> {
                 result
             }
 
-            // `x == y` / `x != y` where both operands are tuples: tuple
-            // equality is defined by their elements (the check just above
-            // only ever matches `IrType::Object`, never `IrType::Value`),
-            // so this is the only place its comparison is built — a
-            // conjunction of per-field comparisons, generated at this call
-            // site rather than through a synthesized per-type function.
-            ast::Expr::Binary(e)
-                if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
-                    && matches!(self.type_of(&e.left, e.left.span()), IrType::Value(_)) =>
-            {
-                self.lower_tuple_equality(e, span)
-            }
-
+            // Values with content compare it, whatever their representation.
             ast::Expr::Binary(e)
                 if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
                     && !matches!(&*e.right, ast::Expr::Null(_))
                     && !matches!(&*e.left, ast::Expr::Null(_))
-                    && Self::has_content_equality(self.type_of(&e.left, e.left.span())) =>
+                    && self.value_equality_type(&e.left).is_some() =>
             {
-                let ty = self.type_of(&e.left, e.left.span());
-                let held = self.lower_and_hold(&e.left, self.opens_blocks(&e.right));
-                let right = self.lower_expr_as(&e.right, ty);
-                let left = self.reload(held, e.left.span());
-                let result = self.lower_content_equality(ty, left, right, span);
-                if e.op == ast::BinaryOp::NotEq {
-                    return self.emit(
-                        InstKind::Unary {
-                            op: UnaryOp::Not,
-                            operand: result,
-                        },
-                        IrType::Boolean,
-                        span,
-                    );
-                }
-                result
+                let ty = self.value_equality_type(&e.left).expect("checked above");
+                self.lower_value_equality(e, ty, span)
             }
 
             ast::Expr::Binary(e)
@@ -12032,6 +12146,8 @@ impl<'a> FunctionLowering<'a> {
 
                 self.emit_checked_binary(op, left, right, operand_type, span)
             }
+
+            ast::Expr::Call(e) if self.is_testing_call(e) => self.lower_testing_call(e),
 
             ast::Expr::Call(e)
                 if matches!(&*e.callee, ast::Expr::Field(field)
@@ -12380,8 +12496,21 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    // A `Duration` argument is its nanoseconds.
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_held_args(&e.args, &args);
+                    if callee == "zirk_rt_timer_park" {
+                        let status = self.emit(
+                            InstKind::Call {
+                                callee: callee.to_string(),
+                                args,
+                            },
+                            IrType::Int(IntWidth::U32),
+                            span,
+                        );
+                        self.lower_sleep_status(status, span);
+                        return self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+                    }
                     return self.emit(
                         InstKind::Call {
                             callee: callee.to_string(),
@@ -14945,6 +15074,25 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.server.apply_limits" => {
+                            let mut values = e
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    self.lower_expr_as(&arg.value, IrType::Int(IntWidth::U64))
+                                })
+                                .collect::<Vec<_>>()
+                                .into_iter();
+                            let mut next = || values.next().expect("five server limits");
+                            let inst = InstKind::HttpServerApplyLimits {
+                                header_bytes: next(),
+                                header_count: next(),
+                                body_bytes: next(),
+                                multipart_parts: next(),
+                                handler_timeout_ms: next(),
+                            };
+                            self.emit(inst, returns, span)
+                        }
                         "std.http.server.serve_http3" => {
                             let IrType::Enum(enum_id) = returns else {
                                 unreachable!("HTTP/3 server dispatch returns a typed Result enum")
@@ -15628,7 +15776,10 @@ impl<'a> FunctionLowering<'a> {
         let element = self.range_loop_element_type(range.span);
         let (start, end, step) = if element == unsigned_words {
             // Normalized as `UInt64`, then stored in the range's own words.
-            let (start, end, step) = self.lower_normalized_range(range, element, span);
+            let (mut start, mut end, mut step) = self.lower_normalized_range(range, element, span);
+            if range.step.is_some() {
+                (start, end, step) = self.reject_wide_range_step(start, end, step, element, span);
+            }
             let start = self.range_element_to_word(start, element, span);
             let end = self.range_element_to_word(end, element, span);
             (start, end, self.emit(InstKind::IntCast(step), i64_ty, span))
@@ -15694,192 +15845,6 @@ impl<'a> FunctionLowering<'a> {
 
         self.current = continue_block;
         self.emit(InstKind::Load(result), IrType::Boolean, span)
-    }
-
-    /// Lowers `x == y` / `x != y` between two tuple values: both
-    /// operands are lowered once, then compared field by field through
-    /// [`Self::lower_tuple_field_conjunction`]; `!=` is the same comparison
-    /// negated, the same split every other `Eq`/`NotEq` lowering in this
-    /// file already uses.
-    fn lower_tuple_equality(&mut self, expr: &ast::BinaryExpr, span: Span) -> Operand {
-        let held = self.lower_and_hold(&expr.left, self.opens_blocks(&expr.right));
-        let right = self.lower_expr(&expr.right);
-        let left = self.reload(held, expr.left.span());
-
-        let IrType::Value(id) = self.type_of(&expr.left, expr.left.span()) else {
-            unreachable!("this arm only ever matches a tuple left operand")
-        };
-
-        let result = self.lower_tuple_field_conjunction(id, left, right, span);
-
-        if expr.op == ast::BinaryOp::NotEq {
-            return self.emit(
-                InstKind::Unary {
-                    op: UnaryOp::Not,
-                    operand: result,
-                },
-                IrType::Boolean,
-                span,
-            );
-        }
-        result
-    }
-
-    /// ANDs together every element's equality between tuples of the same
-    /// layout `id`, short-circuiting on the first
-    /// difference — the same block-per-decision shape
-    /// [`Self::lower_short_circuit`] uses for `&&`, generalized here from
-    /// two operands to however many fields the type declares (design D1).
-    ///
-    /// An empty tuple is trivially equal to another empty tuple.
-    fn lower_tuple_field_conjunction(
-        &mut self,
-        id: u32,
-        left: Operand,
-        right: Operand,
-        span: Span,
-    ) -> Operand {
-        let fields = self.module.values[id as usize].fields.clone();
-        if fields.is_empty() {
-            return self.emit(InstKind::ConstBool(true), IrType::Boolean, span);
-        }
-
-        // Every field but the last is read from a different block than the
-        // one before it (the short-circuit branch below moves the
-        // insertion point) — an IR value does not cross blocks in this
-        // representation, so `left`/`right` themselves are spilled to a
-        // slot here and reloaded fresh at each field access, the same
-        // `Self::lower_and_hold`/`reload` pattern used everywhere else an
-        // earlier operand is held across a branch.
-        let value_ty = IrType::Value(id);
-        let left_slot = self.declare_slot("<structeq.left>", value_ty, span);
-        let right_slot = self.declare_slot("<structeq.right>", value_ty, span);
-        self.emit_effect(InstKind::Store(left_slot, left), span);
-        self.emit_effect(InstKind::Store(right_slot, right), span);
-
-        let result = self.declare_slot("<structeq>", IrType::Boolean, span);
-        let continue_block = self.new_block();
-
-        for (index, field) in fields.iter().enumerate() {
-            let left = self.emit(InstKind::Load(left_slot), value_ty, span);
-            let right = self.emit(InstKind::Load(right_slot), value_ty, span);
-            let l_field = self.emit(
-                InstKind::LoadField {
-                    object: left,
-                    index: index as u32,
-                },
-                field.ty,
-                span,
-            );
-            let r_field = self.emit(
-                InstKind::LoadField {
-                    object: right,
-                    index: index as u32,
-                },
-                field.ty,
-                span,
-            );
-            let field_eq = self.lower_tuple_field_equality(field.ty, l_field, r_field, span);
-
-            if index + 1 == fields.len() {
-                // The last field decides the whole result outright, however
-                // it came out — nothing left to short-circuit against.
-                self.emit_effect(InstKind::Store(result, field_eq), span);
-                self.terminate(Terminator::Jump(continue_block));
-            } else {
-                let rest_block = self.new_block();
-                let false_block = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: field_eq,
-                    then_block: rest_block,
-                    else_block: false_block,
-                });
-
-                self.current = false_block;
-                let false_val = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
-                self.emit_effect(InstKind::Store(result, false_val), span);
-                self.terminate(Terminator::Jump(continue_block));
-
-                self.current = rest_block;
-            }
-        }
-
-        self.current = continue_block;
-        self.emit(InstKind::Load(result), IrType::Boolean, span)
-    }
-
-    /// One element's equality, as part of a tuple's
-    /// derived comparison — `left`/`right` are that field already loaded
-    /// from both operands.
-    ///
-    /// A nested tuple element recurses the same way its own
-    /// top-level `==` would (design D1); a `class` reference compares by
-    /// whatever the existing rule for that class's own `==` already is —
-    /// its own `_equals` if declared, `is` identity otherwise (design D2,
-    /// confirmed against `Checker::operator_method_of`'s own resolution —
-    /// there is no error here the way a bare top-level `x == y` between two
-    /// `class` instances with no `_equals` gets: the checker's own
-    /// `structural_equality_unsupported_field` already lets a `class` field
-    /// through unconditionally, precisely because this is what it resolves
-    /// to). Every other field type reaching here (a scalar, `String`,
-    /// `Char`, or a payload-less enum) is exactly what the ordinary
-    /// `Binary { op: Eq }` shape already compares correctly on its own —
-    /// the same instruction the pre-existing generic `Eq`/`NotEq` lowering
-    /// arm emits for those types outside a `record` too.
-    fn lower_tuple_field_equality(
-        &mut self,
-        field_ty: IrType,
-        left: Operand,
-        right: Operand,
-        span: Span,
-    ) -> Operand {
-        match field_ty {
-            IrType::Value(id) => self.lower_tuple_field_conjunction(id, left, right, span),
-            ty if Self::has_content_equality(ty) => {
-                self.lower_content_equality(ty, left, right, span)
-            }
-            IrType::Nullable(_) => self.lower_nullable_equality(field_ty, left, right, span),
-            IrType::Object(id) => {
-                if let Some(method) = self.checked.classes[id as usize].method("_equals") {
-                    let symbol = class_body_symbol(self.checked, id, method);
-                    let returns = self.ir_type(method.returns);
-                    let param = method.params.first().map(|p| self.ir_type(p.ty));
-                    let right = match param {
-                        Some(expected @ IrType::Nullable(base)) => {
-                            self.emit(InstKind::Wrap { base, value: right }, expected, span)
-                        }
-                        _ => right,
-                    };
-                    self.emit(
-                        InstKind::Call {
-                            callee: symbol,
-                            args: vec![left, right],
-                        },
-                        returns,
-                        span,
-                    )
-                } else {
-                    self.emit(
-                        InstKind::Binary {
-                            op: BinaryOp::Identical,
-                            left,
-                            right,
-                        },
-                        IrType::Boolean,
-                        span,
-                    )
-                }
-            }
-            _ => self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Eq,
-                    left,
-                    right,
-                },
-                IrType::Boolean,
-                span,
-            ),
-        }
     }
 
     /// Lowers `a ?? b` into an explicit null check with two blocks.
@@ -20518,6 +20483,76 @@ impl<'a> FunctionLowering<'a> {
         self.lower_throws_check(result, IrType::Void, span)
     }
 
+    /// Turns a sleep status into its error, then reaches the cancellation
+    /// checkpoint.
+    fn lower_sleep_status(&mut self, status: Operand, span: Span) -> Operand {
+        let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
+        let timer_full = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: timer_full_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let timer_error = self.new_block();
+        let check_duration = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: timer_full,
+            then_block: timer_error,
+            else_block: check_duration,
+        });
+        self.current = timer_error;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("native errors are registered");
+        self.throw_native_failure(
+            native.timer_capacity_error,
+            "executor timer capacity reached",
+            span,
+        );
+
+        self.current = check_duration;
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
+        let invalid_duration = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: invalid_duration_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let duration_error = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: invalid_duration,
+            then_block: duration_error,
+            else_block: cont,
+        });
+        self.current = duration_error;
+        self.throw_native_failure(native.native_error, "duration must not be negative", span);
+        self.current = cont;
+        let result = self.emit(InstKind::Undefined, IrType::Void, span);
+        // Unlike timer registration, sleep suspends and can deliver
+        // cancellation. Route it through the ordinary post-call
+        // checkpoint so lexical finally blocks run before Cancel.
+        self.lower_throws_check(result, IrType::Void, span)
+    }
+
     fn is_timer_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if matches!(&*field.object, ast::Expr::Path(base)
@@ -20592,75 +20627,7 @@ impl<'a> FunctionLowering<'a> {
                     IrType::Int(IntWidth::U32),
                     span,
                 );
-                let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
-                let timer_full = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: timer_full_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let timer_error = self.new_block();
-                let check_duration = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: timer_full,
-                    then_block: timer_error,
-                    else_block: check_duration,
-                });
-                self.current = timer_error;
-                let native = self
-                    .checked
-                    .native_exceptions
-                    .expect("native errors are registered");
-                self.throw_native_failure(
-                    native.timer_capacity_error,
-                    "executor timer capacity reached",
-                    span,
-                );
-
-                self.current = check_duration;
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
-                let invalid_duration = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: invalid_duration_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let duration_error = self.new_block();
-                let cont = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: invalid_duration,
-                    then_block: duration_error,
-                    else_block: cont,
-                });
-                self.current = duration_error;
-                self.throw_native_failure(
-                    native.native_error,
-                    "duration must not be negative",
-                    span,
-                );
-                self.current = cont;
-                let result = self.emit(InstKind::Undefined, IrType::Void, span);
-                // Unlike timer registration, sleep suspends and can deliver
-                // cancellation. Route it through the ordinary post-call
-                // checkpoint so lexical finally blocks run before Cancel.
-                self.lower_throws_check(result, IrType::Void, span)
+                self.lower_sleep_status(status, span)
             }
             "after" | "every" => {
                 let kind = if field.name.name == "after" {
@@ -30017,6 +29984,7 @@ impl<'a> FunctionLowering<'a> {
         if !matches!(source_ty.base, Base::Array(_) | Base::List(_)) {
             return None;
         }
+        let element_sema = self.element_sema_type(*source_ty);
         let receiver_ty = self.type_of(&field.object, field.object.span());
         let element_ty = match receiver_ty {
             IrType::Array(_) | IrType::List(_) => self.array_list_element_type(receiver_ty),
@@ -30237,7 +30205,13 @@ impl<'a> FunctionLowering<'a> {
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
                 let needle = self.lower_expr_as(&call.args[0].value, element_ty);
                 let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                Some(self.lower_sequence_contains(receiver, receiver_ty, element_ty, needle, span))
+                Some(self.lower_sequence_contains(
+                    receiver,
+                    receiver_ty,
+                    (element_ty, element_sema),
+                    needle,
+                    span,
+                ))
             }
             ("reverse", 0, IrType::Array(_) | IrType::List(_)) => {
                 self.lower_sequence_reverse(receiver, receiver_ty, element_ty, span);
@@ -30300,26 +30274,46 @@ impl<'a> FunctionLowering<'a> {
             ("remove", 1, IrType::List(_)) => {
                 let receiver_ty = self.value_types[&receiver.0];
                 let element_ty = self.array_list_element_type(receiver_ty);
-                let arg_ty = self.type_of(&call.args[0].value, call.args[0].value.span());
+                // The checked type of an integer argument: a call or a tuple has
+                // no IR type before it is lowered.
+                let integer = self
+                    .checked
+                    .expr_types
+                    .get(&call.args[0].value.span())
+                    .map(|ty| {
+                        substitute_specialized_type(self.checked, *ty, &self.type_substitution)
+                    })
+                    .filter(|ty| matches!(ty.base, Base::Int(_)) && !ty.nullable);
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
-                if arg_ty == element_ty {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
-                        span,
-                    ))
-                } else if matches!(arg_ty, IrType::Int(_)) {
+                // An integer of another type than the elements is a position,
+                // also when a nullable or union element could hold it.
+                let is_index = integer.is_some_and(|ty| self.ir_type(ty) != element_ty);
+                if is_index {
                     let index = self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::I64));
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     Some(self.emit(InstKind::ListRemove { receiver, index }, IrType::Void, span))
                 } else {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
+                    let needle = self.lower_expr_as(&call.args[0].value, element_ty);
+                    // Unions have no `==` to call; the runtime compares them.
+                    if matches!(
+                        element_ty,
+                        IrType::Union(_) | IrType::Nullable(Nullable::Union(_))
+                    ) {
+                        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+                        return Some(self.emit(
+                            InstKind::ListRemoveValue {
+                                receiver,
+                                value: needle,
+                            },
+                            IrType::Boolean,
+                            span,
+                        ));
+                    }
+                    Some(self.lower_sequence_remove_value(
+                        receiver_slot,
+                        receiver_ty,
+                        (element_ty, element_sema),
+                        needle,
                         span,
                     ))
                 }
@@ -32068,7 +32062,7 @@ impl<'a> FunctionLowering<'a> {
         &mut self,
         receiver: Operand,
         receiver_ty: IrType,
-        element_ty: IrType,
+        (element_ty, element_sema): (IrType, Option<Type>),
         needle: Operand,
         span: Span,
     ) -> Operand {
@@ -32140,8 +32134,8 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let needle = Self::emit_ptr(this, InstKind::Load(needle_slot), element_ty, span);
-        let equal = self.lower_tuple_field_equality(element_ty, value, needle, span);
+        let other = self.emit(InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.emit_element_equals((element_ty, element_sema), value, other, span);
         self.terminate(Terminator::Branch {
             condition: equal,
             then_block: found,
@@ -32177,6 +32171,98 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), IrType::Boolean, span)
+    }
+
+    /// `list.remove(value)`: removes the first element that is `==` to
+    /// `needle`, the one `contains` finds, and reports whether there was one.
+    fn lower_sequence_remove_value(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        (element_ty, element_sema): (IrType, Option<Type>),
+        needle: Operand,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let needle_slot = self.spill(needle, element_ty, span);
+        let zero = self.emit(InstKind::ConstInt(0), index_ty, span);
+        let index = self.spill(zero, index_ty, span);
+        let absent = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
+        let removed = self.spill(absent, IrType::Boolean, span);
+        let header = self.new_block();
+        let body = self.new_block();
+        let step = self.new_block();
+        let found = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Jump(header));
+
+        self.current = header;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let length = self.sequence_length(receiver, receiver_ty, span);
+        let more = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: position,
+                right: length,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: more,
+            then_block: body,
+            else_block: done,
+        });
+
+        self.current = body;
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let element = self.sequence_load(receiver, position, element_ty, span);
+        let needle = self.emit(InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.emit_element_equals((element_ty, element_sema), element, needle, span);
+        self.terminate(Terminator::Branch {
+            condition: equal,
+            then_block: found,
+            else_block: step,
+        });
+
+        self.current = found;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let position = self.emit(
+            InstKind::IntCast(position),
+            IrType::Int(IntWidth::I64),
+            span,
+        );
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        self.emit_effect(
+            InstKind::ListRemove {
+                receiver,
+                index: position,
+            },
+            span,
+        );
+        let present = self.emit(InstKind::ConstBool(true), IrType::Boolean, span);
+        self.emit_effect(InstKind::Store(removed, present), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = step;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let one = self.emit(InstKind::ConstInt(1), index_ty, span);
+        let next = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Add,
+                left: position,
+                right: one,
+            },
+            index_ty,
+            span,
+        );
+        self.emit_effect(InstKind::Store(index, next), span);
+        self.terminate(Terminator::Jump(header));
+
+        self.current = done;
+        self.emit(InstKind::Load(removed), IrType::Boolean, span)
     }
 
     fn lower_sequence_reverse(
@@ -39151,6 +39237,9 @@ impl<'a> FunctionLowering<'a> {
             // A static's callee names a type, which no probe below can look up.
             ast::Expr::Call(e) if self.is_native_static_call(e) => {
                 let _ = self.lower_expr(expr);
+            }
+            ast::Expr::Call(e) if self.is_testing_call(e) => {
+                let _ = self.lower_testing_call(e);
             }
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
                 let _ = self.lower_exception_intrinsic_call(e, expr.span());

@@ -914,7 +914,15 @@ fn bundled_standard_sources(
             let package = package.split("::").next().unwrap_or(package);
             if matches!(
                 package,
-                "environment" | "fs" | "http" | "json" | "net" | "path" | "terminal" | "time"
+                "environment"
+                    | "fs"
+                    | "http"
+                    | "json"
+                    | "net"
+                    | "path"
+                    | "terminal"
+                    | "testing"
+                    | "time"
             ) {
                 required_packages.insert(package.to_string());
             }
@@ -1021,6 +1029,11 @@ fn bundled_standard_sources(
             "time",
             include_str!("../../../stdlib/std/time/package.zrk"),
             Vec::new(),
+        ),
+        (
+            "testing",
+            include_str!("../../../stdlib/std/testing/package.zrk"),
+            vec![],
         ),
     ];
 
@@ -2403,6 +2416,33 @@ mod tests {
         });
         assert_eq!(response.failure.unwrap().code, "ZB108");
         assert!(response.diagnostics.is_empty());
+    }
+
+    #[test]
+    fn assertions_report_in_the_browser_runtime_as_they_do_natively() {
+        let response = run(Request {
+            api_version: API_VERSION,
+            source: "import { assert, AssertionError } from std.testing;\n\
+                     import { stdout } from std.io;\n\
+                     fn main(): Void {\n\
+                     try { assert.equal(2, 3); } catch AssertionError(e) { stdout.println(e.message()); }\n\
+                     }\n"
+                .into(),
+            virtual_name: "a.zrk".into(),
+            limits: None,
+            trace: None,
+            package_graph: None,
+        });
+        assert!(response.failure.is_none(), "{:?}", response.diagnostics);
+        let output: String = response
+            .output
+            .iter()
+            .map(|event| event.text.as_str())
+            .collect();
+        assert_eq!(
+            output,
+            "assert.equal failed: expected 3, actual 2 (a.zrk:4:7)\n"
+        );
     }
 
     #[test]

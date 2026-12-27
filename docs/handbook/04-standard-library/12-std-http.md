@@ -195,9 +195,9 @@ behavior belong in packages built on this module.
 > `JsonConversionError` for cycles or values without a JSON representation.
 > The text constructor preserves the supplied bytes as text and does not
 > validate JSON syntax.
-> Typed response decoding is available as `decode_json<T>(response)` for types
-> that implement `HTTPJsonParsable<T>` with a static `parse_json(String)`;
-> this generic top-level function uses compile-time specialization. A parser
+> Typed response decoding is available as `response.json<T>()`, or the equivalent
+> `decode_json<T>(response)`, for types that implement `HTTPJsonParsable<T>` with
+> a static `parse_json(String)`; both use compile-time specialization. A parser
 > failure maps to `HTTPError.InvalidJson`, while invalid response UTF-8 remains
 > `HTTPError.InvalidText`.
 > `HTTPHeaders.create()` provides a validated in-memory collection with
@@ -739,10 +739,9 @@ and discards URL fragments.
 These entries contain no request headers or cookies. A response body is
 consumed exactly once through one of:
 
-The current bundled API exposes typed JSON decoding as the top-level
-`decode_json<T>(response)` function. The `response.json<T>()` form below is the
-target instance API; the current compiler does not yet support generic instance
-methods. The current preview returns a bounded buffered body from
+Typed JSON decoding is available as `response.json<T>()` and as the top-level
+`decode_json<T>(response)` function, with the same results and errors. The
+current preview returns a bounded buffered body from
 `HTTPResponse.bytes(): Result<Array<Byte>, HTTPError>` or decodes it through
 `.text()`. Both consume the same body, so calling either after the other
 returns `HTTPError.BodyConsumed`. Incremental reads use `read_chunk(max_bytes)`
@@ -770,7 +769,7 @@ response.stream()
 
 Buffered readers enforce configured size limits. `text` validates the declared
 or selected encoding; the current preview validates UTF-8. Typed JSON decoding
-is available through the top-level `decode_json<T>(response)` function and
+is available through `response.json<T>()` or `decode_json<T>(response)` and
 uses strict JSON decoding. `stream` transfers body ownership to a bounded
 asynchronous byte stream. A second body access returns
 `HTTPError.BodyConsumed`.
@@ -1173,7 +1172,8 @@ worker and removes `Content-Encoding` and `Content-Length` before returning the
 response. A caller-supplied `Accept-Encoding` is validated, and a response
 using a coding with quality zero fails with `HTTPError.Protocol`. Compressed
 input and expanded output are each limited to 16 MiB; expansion of the whole
-stack is also limited to 1000:1. Decoded chunks pass through a two-item bounded
+stack is also limited to 1000:1. Both limits apply to what every coding layer
+produces, not only the last one. Decoded chunks pass through a two-item bounded
 queue, and each worker iteration yields after at most 64 KiB of output.
 Synchronous codec polling has a cumulative two-second CPU budget per body.
 Invalid and unsupported codings fail closed.
@@ -1188,7 +1188,9 @@ runs on Tokio workers. The codec applies a cumulative two-second CPU budget per
 body, excluding async waits. It returns an empty 406 response when identity
 is forbidden and no supported coding is acceptable. The server incrementally
 decodes stacked `Content-Encoding` layers on incoming requests before
-dispatching them, with the same compressed, expanded, ratio, and queue bounds.
+dispatching them, over HTTP/1.1, HTTP/2 and HTTP/3, with the same compressed,
+expanded, ratio, time and queue bounds; receiving and decoding a request body
+share one 60-second deadline.
 Invalid or truncated coding data fails with a typed protocol error; byte-limit
 and expansion-ratio violations fail with a typed body-limit error.
 
@@ -1580,13 +1582,71 @@ Linux ARM64. Broader HTTP/2 conformance remains pending. A malformed message is 
 connection is closed or reset when reuse could permit request smuggling.
 
 The native server enforces fixed runtime bounds for request lines and URLs,
-header count and bytes, buffered and decoded bodies, form and multipart data,
-uploads, routes, and active protocol streams. `HTTPServerOptions` adjusts the
-connection, request, handler and timing limits of the controlled serving
-methods, not those size bounds. Finite serving methods take the number of
-accepted requests or streams in their `max_requests` arguments. Handler
-deadlines are cooperative and can be exceeded by a handler that does not reach
-a cancellation point.
+form data, uploads, routes, and active protocol streams. `HTTPServerOptions`
+adjusts the connection, request, concurrency and drain limits of the controlled
+serving methods. Finite serving methods take the number of accepted requests or
+streams in their `max_requests` arguments.
+
+### Server limits
+
+`HTTPServerLimits` bounds the headers, body, multipart parts, and handler time
+of each request. It is immutable, and every serving method of `HTTPServer`,
+`HTTPServerControl` and `HTTPRouter` accepts it as its last parameter,
+`limits`. A call without it uses `HTTPServerLimits.defaults()`.
+
+```zirk
+import { HTTPServerLimits } from std.http;
+import { stdout } from std.io;
+
+fn main(): Void {
+    match HTTPServerLimits.create(max_body_bytes: 65536, handler_timeout_ms: 5000) {
+        Ok(limits) => stdout.println(limits.max_body_bytes());
+        Error(error) => stdout.println(error.to_string());
+    }
+}
+```
+
+| Parameter of `create` | Default | Accepted values |
+|---|---|---|
+| `max_header_bytes` | 65536 | 1 to 65536 |
+| `max_header_count` | 256 | 1 to 256 |
+| `max_body_bytes` | 16777216 (16 MiB) | 0 to 16777216 |
+| `max_multipart_parts` | 256 | 1 to 256 |
+| `handler_timeout_ms` | 30000 (30 s) | 1 to 3600000 (1 h) |
+
+A value outside its range gives `HTTPError.InvalidArgument` from `create`, so
+it is reported before anything listens.
+
+**The size limits can only be lowered.** Each maximum equals the default. The
+server holds a request's headers and body in memory, for each of the
+connections it has open at once, so these bounds are what keeps the memory of
+one connection, and of the process, bounded whatever values a program chooses.
+Handler time does not change the memory of a connection, so it can be raised,
+up to one hour, after which a stuck handler still frees its place.
+
+- Header bytes are the sum of the lengths of the field names and values.
+  HTTP/2 and HTTP/3 pseudo-fields do not count. A request over either header
+  limit receives `431`. HTTP/2 also keeps the protocol stack's own bound on
+  the header list, 16 KiB by default.
+- The body limit applies to the body as received and to the decoded body. A
+  request over it, compressed or not, receives `413` and the handler does not
+  run.
+- A `multipart/form-data` request with more parts than a lowered limit
+  receives `413` before the handler runs. With the default of 256, the
+  handler's own multipart parsing reports `TooManyFields`.
+- A refused request ends its HTTP/1.1 connection, so nothing left on it is read
+  as another request. In HTTP/2 and HTTP/3 only its stream ends.
+- A handler that runs past its time is cancelled and the client receives
+  `503`. Cancellation is cooperative: a handler that does not reach a
+  cancellation point runs to its end, although the client already has the
+  `503`. The handler's time does not cut a response that has already started.
+  The task that called the serving method is not cancelled. `serve_once`,
+  `serve_next`, `serve_tls_once` and a `serve_tls_many` of one request then
+  return `HTTPError.Timeout`; a method that serves several requests carries
+  on.
+- A WebSocket method applies only the header limits, to the upgrade request. A
+  session has no handler time limit, and `max_body_bytes`,
+  `max_multipart_parts` and `handler_timeout_ms` do not apply to it.
 
 ## Errors and cancellation
 
@@ -1604,9 +1664,9 @@ origin pool. Cancellation stops pending DNS/connect work, resets or closes the
 affected protocol stream, releases pool capacity, removes temporary resources,
 and never leaves detached handlers.
 
-These client timeout settings are not server limits. The server's protocol
-bounds remain fixed runtime policy; only request/stream counts exposed by a
-serving method are caller-configurable in the current API.
+These client timeout settings are not server limits. The server's limits are
+configured with `HTTPServerLimits` and, for the controlled serving methods,
+`HTTPServerOptions`.
 
 ## Standards baseline
 

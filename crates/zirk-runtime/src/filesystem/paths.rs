@@ -121,6 +121,61 @@ fn lexical_bytes(spelled: &str) -> Vec<u8> {
     decode(spelled).unwrap_or_else(|_| spelled.as_bytes().to_vec())
 }
 
+/// Whether `\\server\share` names a file share: not a device namespace, and not
+/// one of the shares that carry pipes and mailslots.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn windows_share_is_plain(server: &str, share: &str) -> bool {
+    windows_component_is_plain(server)
+        && windows_component_is_plain(share)
+        && !["pipe", "mailslot", "ipc$"]
+            .iter()
+            .any(|reserved| share.eq_ignore_ascii_case(reserved))
+}
+
+/// The `server\share` a Windows path is on, in lower case, or `None` for a
+/// path on a drive.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn windows_network_share(path: &str) -> Option<String> {
+    let path = path.replace('/', r"\").to_lowercase();
+    let rest = match path.strip_prefix(r"\\?\") {
+        Some(verbatim) => verbatim.strip_prefix(r"unc\")?,
+        None => path.strip_prefix(r"\\")?,
+    };
+    let mut parts = rest.split('\\');
+    Some(format!(r"{}\{}", parts.next()?, parts.next()?))
+}
+
+/// Whether a component names exactly the object it spells on Windows. Win32
+/// rewrites or reinterprets the rest: device names, data streams (`:`), and
+/// trailing dots and spaces, which it drops.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn windows_component_is_plain(name: &str) -> bool {
+    if name.is_empty() || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let reserved = |character: char| character.is_control() || r#"<>:"/\|?*"#.contains(character);
+    if name.chars().any(reserved) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let mut rest = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .unwrap_or_default()
+        .chars();
+    !matches!(
+        (rest.next(), rest.next()),
+        (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
+}
+
 /// The host path named by a spelling.
 pub(crate) fn host_path(spelled: &str) -> Result<PathBuf, FsError> {
     let bytes = decode(spelled)?;
@@ -427,6 +482,74 @@ pub(super) fn normalize(path: &str, style: Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_shares_are_told_apart_from_devices_and_drives() {
+        for (server, share) in [("host", "docs"), ("192.0.2.1", "c$"), ("host@8080", "a b")] {
+            assert!(windows_share_is_plain(server, share), "{server} {share}");
+        }
+        for (server, share) in [
+            ("?", "GLOBALROOT"),
+            (".", "PhysicalDrive0"),
+            ("host", ""),
+            ("localhost", "pipe"),
+            ("host", "PIPE"),
+            ("host", "MailSlot"),
+            ("host", "IPC$"),
+        ] {
+            assert!(!windows_share_is_plain(server, share), "{server} {share}");
+        }
+        for path in [r"\\Host\Docs\a.txt", "//host/docs", r"\\?\UNC\HOST\docs\b"] {
+            assert_eq!(windows_network_share(path).as_deref(), Some(r"host\docs"));
+        }
+        for path in [r"C:\a", r"\\?\C:\a", "relative"] {
+            assert_eq!(windows_network_share(path), None);
+        }
+    }
+
+    #[test]
+    fn windows_components_that_name_something_else_are_not_plain() {
+        for name in [
+            "a.txt",
+            ".gitignore",
+            "..a",
+            "console",
+            "com",
+            "COM10",
+            "lpt",
+            "nul_",
+            "a b",
+            "é",
+        ] {
+            assert!(windows_component_is_plain(name), "{name:?}");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "a.",
+            "a ",
+            "a:stream",
+            "a::$DATA",
+            "NUL",
+            "nul.txt",
+            "Con .log",
+            "COM1",
+            "lpt9.x",
+            "COM\u{b9}",
+            "CONIN$",
+            "a*",
+            "a?",
+            "a|b",
+            "a<b",
+            "a\"b",
+            "a\\b",
+            "a/b",
+            "a\u{1}",
+        ] {
+            assert!(!windows_component_is_plain(name), "{name:?}");
+        }
+    }
 
     const SAMPLES: &[&str] = &[
         "",

@@ -1,0 +1,18 @@
+// A generic that calls itself with a larger type must not keep the equality
+// check running.
+import { List } from std.collections;
+
+fn grow<T>(value: T, depth: Int32): Boolean {
+    if depth == 0 {
+        return value == value;
+    }
+    mut wrapped: List<T> = List(value);
+    return grow(wrapped, depth - 1);
+}
+
+fn main(): Void {
+    inmut function = (n: Int32): Int32 => n;
+    grow(function, 3);
+}
+
+main();

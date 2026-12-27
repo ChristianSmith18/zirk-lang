@@ -145,6 +145,27 @@ pub(crate) fn current_requester_scopes() -> ResourceScopes {
     current_scopes().of(&active_requester())
 }
 
+/// Whether the active requester holds a filesystem approval whose resource
+/// satisfies `matches`.
+#[cfg(windows)]
+pub(crate) fn any_filesystem_approval(matches: impl Fn(&str) -> bool) -> bool {
+    let requester = active_requester();
+    let scopes = current_scopes();
+    let own = scopes.of(&requester);
+    [
+        &own.filesystem_read,
+        &own.filesystem_write,
+        &own.filesystem_metadata,
+    ]
+    .into_iter()
+    .flatten()
+    .any(|resource| matches(resource))
+        || scopes
+            .filesystem_operations
+            .iter()
+            .any(|scope| scope.requester == requester && matches(&scope.resource))
+}
+
 #[cfg(test)]
 pub(crate) fn replace_current_scopes_for_test(scopes: PermissionScopes) {
     let live = LIVE_SCOPES.get_or_init(|| RwLock::new(PermissionScopes::default()));
@@ -681,7 +702,18 @@ fn denial_text(attempted: &str, resource: &str, requester: &str) -> String {
     )
 }
 
+/// Every denial reaches a test runner, so that a case that failed after one is
+/// reported as that. The warning below is printed once.
+fn report_denial_to_test_runner(capability: &str, resource: &str) {
+    crate::test_channel::send(
+        zirk_runtime_core::test_protocol::DENIED,
+        0,
+        [capability, resource, "", ""],
+    );
+}
+
 fn warn_denied(capability: &str, resource: &str, requester: &str) {
+    report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mut warned = warned
@@ -699,6 +731,7 @@ fn warn_scoped_denial(
     extent: FilesystemScopeExtent,
     requester: &str,
 ) {
+    report_denial_to_test_runner(capability, resource);
     let key = format!("{capability}\0{resource}\0{operation}\0{extent:?}\0{requester}");
     let warned = WARNED_DENIALS.get_or_init(|| Mutex::new(BTreeSet::new()));
     let mut warned = warned

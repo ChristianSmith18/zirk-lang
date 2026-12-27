@@ -144,6 +144,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.collections",
             module: "collections",
         }),
+        "std.testing" => Some(StandardModule {
+            package: "std.testing",
+            module: "testing",
+        }),
         "std.time" => Some(StandardModule {
             package: "std.time",
             module: "time",
@@ -594,6 +598,7 @@ pub fn compiler_binding_for_http_member(name: &str) -> Option<&'static str> {
         "server_control_request_shutdown_native" => {
             Some("std.http.server.control_request_shutdown")
         }
+        "server_apply_limits_native" => Some("std.http.server.apply_limits"),
         "server_control_serve_http3_native" => Some("std.http.server.serve_http3"),
         "serve_once_native" => Some("std.http.server.serve_once"),
         "serve_http3_native" => Some("std.http.server.serve_http3"),

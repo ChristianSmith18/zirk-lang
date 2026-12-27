@@ -2125,6 +2125,17 @@ share class HTTPResponse {
         };
     }
 
+    // The instance form of `decode_json<T>(response)`, with the same steps.
+    json<T from HTTPJsonParsable<T >>(): Result<T, HTTPError> {
+        return match this.text() {
+            Error(error) => Error<T, HTTPError>(error);
+            Ok(document) => match T.parse_json(document) {
+                Ok(value) => Ok<T, HTTPError>(value);
+                Error(_) => Error<T, HTTPError>(HTTPError.InvalidJson);
+            };
+        };
+    }
+
     private static text_error(error: HTTPError): Result<String, HTTPError> {
         return Error<String, HTTPError>(error);
     }
@@ -3498,7 +3509,9 @@ share class HTTPServerControl {
         private_key_der: Array<Byte>,
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServerControl.server_control_serve_http3_native(
             endpoint,
             certificate_chain_der,
@@ -3619,6 +3632,86 @@ share class HTTPServerOptions {
     header_timeout_ms(): UInt64 { return this.header_timeout; }
 }
 
+// What a serving call accepts from each request and gives its handler. The
+// defaults are the server's fixed bounds; sizes can only be lowered, so no
+// configuration lets a connection hold more memory than the default does.
+share class HTTPServerLimits {
+    private inmut header_byte_limit: UInt64;
+    private inmut header_count_limit: UInt64;
+    private inmut body_byte_limit: UInt64;
+    private inmut part_limit: UInt64;
+    private inmut handler_time: UInt64;
+
+    private construct(
+        header_bytes: UInt64,
+        header_count: UInt64,
+        body_bytes: UInt64,
+        multipart_parts: UInt64,
+        handler_timeout_ms: UInt64,
+    ) {
+        this.header_byte_limit = header_bytes;
+        this.header_count_limit = header_count;
+        this.body_byte_limit = body_bytes;
+        this.part_limit = multipart_parts;
+        this.handler_time = handler_timeout_ms;
+    }
+
+    static create(
+        max_header_bytes: UInt64 = 65536,
+        max_header_count: UInt64 = 256,
+        max_body_bytes: UInt64 = 16777216,
+        max_multipart_parts: UInt64 = 256,
+        handler_timeout_ms: UInt64 = 30000,
+    ): Result<HTTPServerLimits, HTTPError> {
+        if max_header_bytes < 1 || max_header_bytes > 65536 ||
+        max_header_count < 1 || max_header_count > 256 ||
+        max_body_bytes > 16777216 ||
+        max_multipart_parts < 1 || max_multipart_parts > 256 ||
+        handler_timeout_ms < 1 || handler_timeout_ms > 3600000 {
+            return Error<HTTPServerLimits, HTTPError>(HTTPError.InvalidArgument);
+        }
+        return Ok<HTTPServerLimits, HTTPError>(HTTPServerLimits(
+            max_header_bytes,
+            max_header_count,
+            max_body_bytes,
+            max_multipart_parts,
+            handler_timeout_ms,
+        ));
+    }
+
+    static defaults(): HTTPServerLimits {
+        return HTTPServerLimits(65536, 256, 16777216, 256, 30000);
+    }
+
+    max_header_bytes(): UInt64 { return this.header_byte_limit; }
+    max_header_count(): UInt64 { return this.header_count_limit; }
+    max_body_bytes(): UInt64 { return this.body_byte_limit; }
+    max_multipart_parts(): UInt64 { return this.part_limit; }
+    handler_timeout_ms(): UInt64 { return this.handler_time; }
+
+    // Hands these limits to the serving call that follows. Every serving method
+    // does this itself; calling it elsewhere has no effect.
+    activate(): Boolean {
+        return HTTPServerLimits.server_apply_limits_native(
+            this.header_byte_limit,
+            this.header_count_limit,
+            this.body_byte_limit,
+            this.part_limit,
+            this.handler_time,
+        );
+    }
+
+    private static server_apply_limits_native(
+        header_bytes: UInt64,
+        header_count: UInt64,
+        body_bytes: UInt64,
+        multipart_parts: UInt64,
+        handler_timeout_ms: UInt64,
+    ): Boolean {
+        return false;
+    }
+}
+
 share class HTTPServer {
     // Binds through std.net's exact listen-grant check and maps transport
     // failures into the stable HTTP error surface.
@@ -3684,7 +3777,9 @@ share class HTTPServer {
     static serve_once(
         stream: TCPStream,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_once_native(
             stream,
             (request: HTTPRequest): HTTPResponse =>
@@ -3710,10 +3805,12 @@ share class HTTPServer {
         max_requests: UInt64,
         max_connections: UInt64,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         if max_requests == 0 || max_connections == 0 {
             return HTTPServer.serve_http3_error(HTTPError.InvalidArgument);
         }
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_http3_native(
             endpoint,
             certificate_chain_der,
@@ -3761,7 +3858,9 @@ share class HTTPServer {
         control: HTTPServerControl,
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_listener_native(
             listener,
             control.listener_shutdown_handle(),
@@ -3789,7 +3888,9 @@ share class HTTPServer {
         control: HTTPServerControl,
         options: HTTPServerOptions,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_tls_listener_native(
             listener,
             control.listener_shutdown_handle(),
@@ -3849,7 +3950,9 @@ share class HTTPServer {
         max_messages: UInt64,
         handler: Fn(HTTPWebSocket) => Void,
         allow_missing_origin: Boolean = false,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_websocket_once_native(
             stream,
             path,
@@ -3869,7 +3972,9 @@ share class HTTPServer {
         max_messages: UInt64,
         handler: Fn(HTTPWebSocket) => Void,
         allow_missing_origin: Boolean = false,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_tls_websocket_once_native(
             stream,
             path,
@@ -3907,10 +4012,12 @@ share class HTTPServer {
         handler: Fn(HTTPWebSocket) => Void,
         allow_missing_origin: Boolean = false,
         idle_timeout_ms: UInt64 = 30000,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
         if max_messages == 0 || idle_timeout_ms == 0 {
             return Error(HTTPError.InvalidArgument);
         }
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_http3_websocket_once_native(
             endpoint,
             certificate_chain_der,
@@ -3957,7 +4064,9 @@ share class HTTPServer {
     static serve_tls_once(
         stream: TLSStream,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_tls_once_native(
             stream,
             (request: HTTPRequest): HTTPResponse =>
@@ -3979,7 +4088,9 @@ share class HTTPServer {
         stream: TLSStream,
         max_requests: UInt64,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_tls_requests_native(
             stream,
             max_requests,
@@ -4012,9 +4123,10 @@ share class HTTPServer {
     static serve_next(
         listener: TCPListener,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<Void, HTTPError> {
         return match listener.accept() {
-            Ok(stream) => HTTPServer.serve_once(stream, handler);
+            Ok(stream) => HTTPServer.serve_once(stream, handler, limits);
             Error(error) => match error {
                 TCPError.Cancelled => HTTPServer.serve_error(HTTPError.Cancelled);
                 TCPError.PermissionDenied => HTTPServer.serve_error(HTTPError.PermissionDenied);
@@ -4031,7 +4143,9 @@ share class HTTPServer {
         listener: TCPListener,
         max_requests: UInt64,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_listener_native(
             listener,
             0,
@@ -4050,7 +4164,9 @@ share class HTTPServer {
         listener: TLSListener,
         max_requests: UInt64,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
+        mut limits_applied: Boolean = limits.activate();
         return HTTPServer.serve_tls_listener_native(
             listener,
             0,
@@ -4070,8 +4186,9 @@ share class HTTPServer {
         listener: TCPListener,
         max_requests: UInt64,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
-        mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_many(listener, max_requests, handler);
+        mut outcome: Result<UInt64, HTTPError> = HTTPServer.serve_many(listener, max_requests, handler, limits);
         mut close_outcome: Result<Void, TCPResourceError> = listener.close();
         return match outcome {
             Error(error) => HTTPServer.serve_many_error(error);
@@ -4087,8 +4204,9 @@ share class HTTPServer {
     static serve_forever(
         listener: TCPListener,
         handler: Fn(HTTPRequest) => HTTPResponse,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
-        return HTTPServer.serve_many(listener, UInt64.MAX, handler);
+        return HTTPServer.serve_many(listener, UInt64.MAX, handler, limits);
     }
 
     private static map_accept_error_value(error: TCPError): HTTPError {
@@ -4497,7 +4615,11 @@ share class HTTPRouter {
         );
     }
 
-    serve(listener: TCPListener, max_requests: UInt64): Result<UInt64, HTTPError> {
+    serve(
+        listener: TCPListener,
+        max_requests: UInt64,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
         try {
@@ -4505,6 +4627,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4514,7 +4637,11 @@ share class HTTPRouter {
 
     // Finite plain-HTTP service scope; releases the listening socket after
     // the request bound or the first server error.
-    serve_and_close(listener: TCPListener, max_requests: UInt64): Result<UInt64, HTTPError> {
+    serve_and_close(
+        listener: TCPListener,
+        max_requests: UInt64,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
         try {
@@ -4522,6 +4649,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4531,13 +4659,17 @@ share class HTTPRouter {
 
     // Routes every accepted TCP connection until the serving task is
     // cancelled.
-    serve_forever(listener: TCPListener): Result<UInt64, HTTPError> {
+    serve_forever(
+        listener: TCPListener,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
         try {
             outcome = HTTPServer.serve_forever(
                 listener,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4551,6 +4683,7 @@ share class HTTPRouter {
         listener: TCPListener,
         control: HTTPServerControl,
         options: HTTPServerOptions,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
@@ -4560,6 +4693,7 @@ share class HTTPRouter {
                 control,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4571,7 +4705,11 @@ share class HTTPRouter {
     // table, concurrently. Each connection handles one request; TLS ALPN
     // selects HTTP/2 or HTTP/1.1 while the listener remains owned by the
     // caller.
-    serve_tls(listener: TLSListener, max_requests: UInt64): Result<UInt64, HTTPError> {
+    serve_tls(
+        listener: TLSListener,
+        max_requests: UInt64,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
         try {
@@ -4579,6 +4717,7 @@ share class HTTPRouter {
                 listener,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4588,9 +4727,13 @@ share class HTTPRouter {
 
     // Finite TLS service scope; closes the caller-provided listener after
     // the accepted-connection bound or the first accept/connection error.
-    serve_tls_and_close(listener: TLSListener, max_requests: UInt64): Result<UInt64, HTTPError> {
+    serve_tls_and_close(
+        listener: TLSListener,
+        max_requests: UInt64,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
-        mut outcome: Result<UInt64, HTTPError> = this.serve_tls(listener, max_requests);
+        mut outcome: Result<UInt64, HTTPError> = this.serve_tls(listener, max_requests, limits);
         mut close_outcome: Result<Void, TLSResourceError> = listener.close();
         return match outcome {
             Error(error) => HTTPRouter.serve_tls_error(error);
@@ -4604,8 +4747,11 @@ share class HTTPRouter {
     // Long-lived TLS service loop. ALPN selects HTTP/2 or HTTP/1.1 for each
     // accepted connection; it stops when its owner task is cancelled or accept
     // fails.
-    serve_tls_forever(listener: TLSListener): Result<UInt64, HTTPError> {
-        return this.serve_tls(listener, UInt64.MAX);
+    serve_tls_forever(
+        listener: TLSListener,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<UInt64, HTTPError> {
+        return this.serve_tls(listener, UInt64.MAX, limits);
     }
 
     // TLS counterpart to serve_until_shutdown; shutdown also interrupts a
@@ -4614,6 +4760,7 @@ share class HTTPRouter {
         listener: TLSListener,
         control: HTTPServerControl,
         options: HTTPServerOptions,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
@@ -4623,6 +4770,7 @@ share class HTTPRouter {
                 control,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4639,6 +4787,7 @@ share class HTTPRouter {
         certificate_chain_der: Array<Array<Byte >>,
         private_key_der: Array<Byte>,
         options: HTTPServerOptions,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
     ): Result<UInt64, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<UInt64, HTTPError> = Error<UInt64, HTTPError>(HTTPError.Transport);
@@ -4650,6 +4799,7 @@ share class HTTPRouter {
                 private_key_der,
                 options,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();
@@ -4659,7 +4809,11 @@ share class HTTPRouter {
 
     // Handles up to max_requests multiplexed HTTP/2 streams on one accepted
     // TLS connection, invoking every route on the current Zirk task.
-    serve_tls_many(stream: TLSStream, max_requests: UInt64): Result<Void, HTTPError> {
+    serve_tls_many(
+        stream: TLSStream,
+        max_requests: UInt64,
+        limits: HTTPServerLimits = HTTPServerLimits.defaults(),
+    ): Result<Void, HTTPError> {
         mut router: HTTPRouter = this;
         mut outcome: Result<Void, HTTPError> = Error<Void, HTTPError>(HTTPError.Transport);
         try {
@@ -4667,6 +4821,7 @@ share class HTTPRouter {
                 stream,
                 max_requests,
                 (request: HTTPRequest): HTTPResponse => router.dispatch(request),
+                limits,
             );
         } finally {
             router.close_route_table();

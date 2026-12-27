@@ -179,7 +179,9 @@ impl IntegerValue {
             }
             Ok(Self::from_bits(value as u128, width))
         } else {
-            if value < 0 {
+            // A `UInt128` above `Int128`'s maximum arrives as its bit pattern,
+            // which only lowering produces.
+            if value < 0 && width.bits() < 128 {
                 return Err(format!("integer literal {value} does not fit {width:?}"));
             }
             Ok(Self::from_bits(value as u128, width))
@@ -1132,11 +1134,15 @@ fn is_host_clock_extern(name: &str) -> bool {
     )
 }
 
+fn is_timer_signal_extern(name: &str) -> bool {
+    matches!(name, "zirk_rt_timer_epoch" | "zirk_rt_timer_wake")
+}
+
 fn is_browser_intrinsic(name: &str) -> bool {
     if is_host_clock_extern(name) {
         return false;
     }
-    if is_temporal_library_extern(name) {
+    if is_temporal_library_extern(name) || is_timer_signal_extern(name) {
         return true;
     }
     if name.starts_with("zirk_regex_")
@@ -1207,9 +1213,9 @@ fn excluded_feature(kind: &InstKind) -> (String, String) {
         "NetworkInterfacesSnapshot" => "network interface inspection",
         "NetworkIpAddressParse" => "IP address parsing",
         "NetworkTcpOriginNormalize" => "TCP endpoint normalization",
-        "HttpServerControlCreate" | "HttpServerControlRequestShutdown" => {
-            "native HTTP server lifecycle control"
-        }
+        "HttpServerControlCreate"
+        | "HttpServerControlRequestShutdown"
+        | "HttpServerApplyLimits" => "native HTTP server lifecycle control",
         name if name.starts_with("NetworkUdp") => "native UDP sockets",
         name if name.starts_with("NetworkLocal") => "native local sockets",
         name if name.starts_with("NetworkTls") => "native TLS sockets",
@@ -6869,6 +6875,10 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
+        // No timer wait parks here, so there is nothing to count or wake.
+        if is_timer_signal_extern(name) {
+            return self.int_result(0, ty, name);
+        }
         if is_temporal_library_extern(name) {
             return self.execute_temporal_library_intrinsic(name, arguments, ty);
         }
@@ -11499,7 +11509,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::HttpPostBytes { .. } => BrowserSupport::BoundedHost,
         InstKind::HttpServerServeOnce { .. }
         | InstKind::HttpServerControlCreate
-        | InstKind::HttpServerControlRequestShutdown { .. } => BrowserSupport::Excluded,
+        | InstKind::HttpServerControlRequestShutdown { .. }
+        | InstKind::HttpServerApplyLimits { .. } => BrowserSupport::Excluded,
         InstKind::HttpServerServeListener { .. }
         | InstKind::HttpServerServeHttp3 { .. }
         | InstKind::HttpServerWebSocketServeHttp3Once { .. } => BrowserSupport::Excluded,
@@ -12710,6 +12721,7 @@ mod tests {
             "zirk_http_server_serve_once",
             "zirk_http_server_control_create",
             "zirk_http_server_control_request_shutdown",
+            "zirk_http_server_apply_limits",
         ];
         let module = Module {
             externs: names
@@ -13042,6 +13054,13 @@ mod tests {
             InstKind::NetworkInterfacesSnapshot { enum_id: 0 },
             InstKind::HttpServerControlCreate,
             InstKind::HttpServerControlRequestShutdown { handle: value },
+            InstKind::HttpServerApplyLimits {
+                header_bytes: value,
+                header_count: value,
+                body_bytes: value,
+                multipart_parts: value,
+                handler_timeout_ms: value,
+            },
             InstKind::HttpServerWebSocketServeHttp3Once {
                 endpoint: value,
                 certificate_chain_der: value,

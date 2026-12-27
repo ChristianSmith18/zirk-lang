@@ -6195,12 +6195,13 @@ impl<'a> Parser<'a> {
                     // The same applies to the universal `.type` member and to
                     // `collection.parallel` (design D2/D3 of
                     // `parallel-cpu-regions`), the adapter that runs one
-                    // pipeline chain across cores.
+                    // pipeline chain across cores, and to `assert.throws`.
                     let name = if let TokenKind::Keyword(
                         Keyword::From
                         | Keyword::Implements
                         | Keyword::Type
                         | Keyword::Parallel
+                        | Keyword::Throws
                         | Keyword::With,
                     ) = self.peek()
                     {

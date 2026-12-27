@@ -448,6 +448,7 @@ fn standard_package_roots() -> HashMap<String, PathBuf> {
         "collections",
         "time",
         "terminal",
+        "testing",
     ]
     .into_iter()
     .map(|package| {
@@ -527,6 +528,7 @@ fn standard_source(path: &Path) -> Option<&'static str> {
             Some(include_str!("../../../stdlib/std/collections/pipeline.zrk"))
         }
         "time/package.zrk" => Some(include_str!("../../../stdlib/std/time/package.zrk")),
+        "testing/package.zrk" => Some(include_str!("../../../stdlib/std/testing/package.zrk")),
         _ => None,
     }
 }
@@ -981,7 +983,7 @@ mod tests {
             .expect("bundled std.fs source");
         assert!(path_source.contains("share class Path"));
         assert!(fs_source.contains("share class File implements Resource<FileResourceError>"));
-        assert_eq!(standard_package_roots().len(), 10);
+        assert_eq!(standard_package_roots().len(), 11);
         assert!(zirk_sema::stdlib::standard_module("std.collections").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.path::path").is_some());
         assert!(zirk_sema::stdlib::standard_module("std.fs::fs").is_some());

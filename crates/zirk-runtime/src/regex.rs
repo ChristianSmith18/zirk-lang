@@ -25,6 +25,8 @@ use std::collections::HashMap;
 use std::ffi::c_void;
 use std::sync::{LazyLock, Mutex};
 
+use crate::ordered::TemporaryRoots;
+
 use zirk_runtime_core::regex::{self as core_regex, Regex};
 
 const MAX_REGEX_CACHE_ENTRIES: usize = 128;
@@ -200,6 +202,7 @@ pub unsafe extern "C" fn zirk_regex_split(handle: *mut c_void, text: *mut c_void
             true,
         )
     };
+    let _list = TemporaryRoots::keeping(list);
 
     for part in core_regex::split(re, text) {
         let value = crate::string::alloc_owned(&part);
@@ -363,6 +366,8 @@ unsafe fn alloc_regex_match(
     regex: *mut c_void,
 ) -> *mut c_void {
     let size = crate::collector::HEADER_BYTES + std::mem::size_of::<RegexMatch>();
+    let mut fields = TemporaryRoots::keeping(text);
+    fields.keep(haystack);
     let object = unsafe { crate::zirk_rt_alloc(size, std::mem::align_of::<RegexMatch>()) };
     if object.is_null() {
         return std::ptr::null_mut();
@@ -423,6 +428,7 @@ pub unsafe extern "C" fn zirk_regex_find(
     let result = match core_regex::find(re, hay) {
         Some((start, end)) => {
             let text_handle = crate::string::alloc_owned(&hay[start..end]);
+            let _text = TemporaryRoots::keeping(text_handle);
             let haystack_handle = crate::string::alloc_owned(hay);
             let object = unsafe {
                 alloc_regex_match(
@@ -470,6 +476,7 @@ pub unsafe extern "C" fn zirk_regex_find_all(
             true,
         )
     };
+    let mut results = TemporaryRoots::keeping(list);
     if handle.is_null() || text.is_null() {
         return list;
     }
@@ -477,6 +484,7 @@ pub unsafe extern "C" fn zirk_regex_find_all(
     let re = unsafe { &*(handle as *const Regex) };
     let hay = unsafe { regex_string(text) };
     let haystack_handle = crate::string::alloc_owned(hay);
+    results.keep(haystack_handle);
 
     for (start, end) in core_regex::find_all(re, hay) {
         let text_handle = crate::string::alloc_owned(&hay[start..end]);

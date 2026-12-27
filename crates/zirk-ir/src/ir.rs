@@ -614,6 +614,9 @@ pub struct ObjectConformanceRequirement {
 /// A compiled module: everything that came from one source file.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
+    /// Symbols of the content-equality functions already built.
+    #[serde(skip)]
+    pub equality_functions: std::collections::BTreeSet<String>,
     pub functions: Vec<Function>,
     /// The requester each source file's code runs as: the application or a
     /// package name. Standard-library files are absent and inherit their
@@ -2612,6 +2615,15 @@ pub enum InstKind {
     /// Requests idempotent shutdown through a previously created control.
     HttpServerControlRequestShutdown {
         handle: Operand,
+    },
+    /// Sets the request limits of the serving call that follows it on the
+    /// same task.
+    HttpServerApplyLimits {
+        header_bytes: Operand,
+        header_count: Operand,
+        body_bytes: Operand,
+        multipart_parts: Operand,
+        handler_timeout_ms: Operand,
     },
     /// Parses one request from an accepted TCP stream, invokes a generated
     /// Zirk handler on the owning task stack, and serializes its response.

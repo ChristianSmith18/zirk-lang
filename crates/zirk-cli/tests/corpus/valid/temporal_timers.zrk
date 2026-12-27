@@ -1,0 +1,80 @@
+import { stdout } from std.io;
+import { ManualClock, TickerPolicy, TimerCloser, TimerError, Timer, Tick } from std.time;
+
+fn show(result: Result<Tick, TimerError>): Void {
+    match result {
+        Ok(tick) => {
+            stdout.println("due {tick.scheduled} seen {tick.observed} missed {tick.missed}");
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn close_later(closer: TimerCloser): Void {
+    Timer.sleep(5ms);
+    closer.close();
+}
+
+fn policy(clock: ManualClock, chosen: TickerPolicy): Void {
+    match Timer.ticker(1s, chosen, clock) {
+        Ok(ticker) => {
+            clock.advance(1s);
+            show(ticker.next());
+            clock.advance(3s + 500ms);
+            show(ticker.next());
+            clock.advance(1s);
+            show(ticker.next());
+            // Not due and nobody moves the clock: the wait ends when closed.
+            inmut::strict closer = ticker.closer();
+            concurrent {
+                spawn close_later(closer);
+                show(ticker.next());
+            }
+            stdout.println(ticker.is_closed());
+            show(ticker.next());
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn one_shot(clock: ManualClock): Void {
+    match Timer.once(2s, clock) {
+        Ok(timer) => {
+            clock.advance(5s);
+            show(timer.next());
+            show(timer.next());
+            match timer.close() {
+                Ok(_) => { stdout.println("closed"); }
+                Error(_) => { stdout.println("close failed"); }
+            };
+            show(timer.next());
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn rejected(clock: ManualClock): Void {
+    match Timer.ticker(0s, TickerPolicy.FixedRate, clock) {
+        Ok(_) => { stdout.println("unexpected"); }
+        Error(error) => { stdout.println(error); }
+    };
+    match Timer.once(-(1s), clock) {
+        Ok(_) => { stdout.println("unexpected"); }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn main(): Void {
+    match Instant.parse("2026-01-01T00:00:00Z") {
+        Ok(start) => {
+            stdout.println("fixed rate");
+            policy(ManualClock(start), TickerPolicy.FixedRate);
+            stdout.println("fixed delay");
+            policy(ManualClock(start), TickerPolicy.FixedDelay);
+            one_shot(ManualClock(start));
+            rejected(ManualClock(start));
+        }
+        Error(_) => { stdout.println("parse"); }
+    };
+}
+main();

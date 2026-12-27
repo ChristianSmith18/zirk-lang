@@ -12,6 +12,8 @@ use std::ffi::c_void;
 use std::sync::{Mutex, OnceLock};
 use zirk_runtime_core::display::{CONCEALED_FIELD_TAG, REDACTED};
 
+use crate::ordered::TemporaryRoots;
+
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 const WORD: usize = std::mem::size_of::<usize>();
 const JSON_NUMBER_TAG: u32 = 0x10_0000;
@@ -332,6 +334,12 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_new(
             .to_vec()
             .into_boxed_slice()
     };
+    // The box is allocated before it holds the references copied into it.
+    let mut references = TemporaryRoots::new();
+    for &offset in reference_offsets.iter() {
+        let word = payload[offset..].as_ptr().cast::<*mut c_void>();
+        references.keep(unsafe { word.read_unaligned() });
+    }
     let value = unsafe {
         crate::memory::zirk_rt_alloc(
             BODY_OFFSET + std::mem::size_of::<DynamicValueBody>(),
@@ -685,6 +693,7 @@ unsafe fn json5_value_to_dynamic(
             let list = unsafe {
                 crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), 1)
             };
+            let _list = TemporaryRoots::keeping(list);
             for value in values {
                 let item = unsafe {
                     json5_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
@@ -713,8 +722,10 @@ unsafe fn json5_value_to_dynamic(
         }
         zirk_runtime_core::json::Json5Value::Object(values) => {
             let object = zirk_rt_object_new();
+            let _object = TemporaryRoots::keeping(object);
             for (key_text, value) in values {
                 let key = crate::string::alloc_owned(&key_text);
+                let _key = TemporaryRoots::keeping(key);
                 let item = unsafe {
                     json5_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
                 }?;
@@ -1110,6 +1121,7 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_dynamic(
         if list.is_null() {
             return -1;
         }
+        let _list = TemporaryRoots::keeping(list);
         let mut conversion_budget = 100_000usize;
         for value in selected {
             let Ok(item) = (unsafe {
@@ -1226,6 +1238,7 @@ pub unsafe extern "C" fn zirk_rt_json_schema_validate_dynamic(
         if list.is_null() {
             return -1;
         }
+        let _list = TemporaryRoots::keeping(list);
         let mut conversion_budget = 100_000usize;
         for issue in issues {
             let value = serde_json::json!({
@@ -1351,6 +1364,7 @@ unsafe fn json_value_to_dynamic(
             let list = unsafe {
                 crate::list::zirk_rt_list_new_with_layout(WORD, WORD, offsets.as_ptr(), 1)
             };
+            let _list = TemporaryRoots::keeping(list);
             for value in values {
                 let item = unsafe {
                     json_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
@@ -1379,8 +1393,10 @@ unsafe fn json_value_to_dynamic(
         }
         serde_json::Value::Object(values) => {
             let object = zirk_rt_object_new();
+            let _object = TemporaryRoots::keeping(object);
             for (key_text, value) in values {
                 let key = crate::string::alloc_owned(&key_text);
+                let _key = TemporaryRoots::keeping(key);
                 let item = unsafe {
                     json_value_to_dynamic(value, list_dynamic_id, max_depth, depth + 1, budget)
                 }?;
@@ -1567,6 +1583,8 @@ unsafe fn object_json_value(
             active.remove(&(object as usize));
             return Err(());
         }
+        // Reading a nested object allocates its keys.
+        let _child = TemporaryRoots::keeping(child);
         let value = unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }?;
         map.insert(key_text, value);
     }

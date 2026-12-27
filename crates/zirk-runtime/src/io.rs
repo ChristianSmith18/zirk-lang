@@ -21,6 +21,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Condvar, LazyLock, Mutex, MutexGuard, Once, OnceLock, PoisonError, TryLockError};
 use std::time::{Duration, Instant};
 use zirk_runtime_core::stdin as stdin_core;
+use zirk_runtime_core::test_protocol;
 
 const BLOCK_BYTES: usize = 8 * 1024;
 
@@ -38,6 +39,9 @@ fn stdout_is_terminal() -> bool {
 }
 
 fn write_stdout(parts: [&str; 2]) {
+    if crate::test_channel::output(test_protocol::OUTPUT, &parts) {
+        return;
+    }
     // A failed write is not turned into a panic: standard output can
     // legitimately be closed —a pipe that ended— and that is not a program
     // error. An explicit `stdout.flush()` reports it.
@@ -142,6 +146,15 @@ pub(crate) enum Stream {
 
 /// Writes `bytes` at once, after everything printed before them.
 pub(crate) fn write_host(stream: Stream, bytes: &[u8]) -> std::io::Result<()> {
+    let kind = match stream {
+        Stream::Out => test_protocol::OUTPUT,
+        Stream::Error => test_protocol::ERROR_OUTPUT,
+    };
+    if let Ok(text) = std::str::from_utf8(bytes)
+        && crate::test_channel::output(kind, &[text])
+    {
+        return Ok(());
+    }
     match stream {
         Stream::Out => {
             // Taken rather than held: a slow destination must block only this
@@ -384,6 +397,9 @@ pub unsafe extern "C" fn zirk_io_eprintln(handle: *const c_void) {
         None => "",
     };
     wait_queued(Stream::Error);
+    if crate::test_channel::output(test_protocol::ERROR_OUTPUT, &[text, LINE_BREAK]) {
+        return;
+    }
     // Keeps the two streams in program order when they share a destination.
     let _ = flush_stdout();
     let stderr = std::io::stderr();
@@ -404,6 +420,9 @@ pub unsafe extern "C" fn zirk_io_eprint(handle: *const c_void) {
         None => "",
     };
     wait_queued(Stream::Error);
+    if crate::test_channel::output(test_protocol::ERROR_OUTPUT, &[text]) {
+        return;
+    }
     // Keeps the two streams in program order when they share a destination.
     let _ = flush_stdout();
     let stderr = std::io::stderr();

@@ -2661,3 +2661,75 @@ fn collections_mixed_union_keys_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_mixed_union_keys.out"),
     );
 }
+
+#[test]
+fn collections_range_steps_match_native_and_interpreter() {
+    assert_parity(
+        "collections_range_steps",
+        include_str!("corpus/valid/collections_range_steps.zrk"),
+        include_str!("corpus/valid/collections_range_steps.out"),
+    );
+}
+
+#[test]
+fn collections_composed_keys_match_native_and_interpreter() {
+    assert_parity(
+        "collections_composed_keys",
+        include_str!("corpus/valid/collections_composed_keys.zrk"),
+        include_str!("corpus/valid/collections_composed_keys.out"),
+    );
+}
+
+#[test]
+fn collections_map_value_layouts_match_native_and_interpreter() {
+    assert_parity(
+        "collections_map_value_layouts",
+        include_str!("corpus/valid/collections_map_value_layouts.zrk"),
+        include_str!("corpus/valid/collections_map_value_layouts.out"),
+    );
+}
+
+#[test]
+fn reduced_intersections_match_native_and_interpreter() {
+    assert_parity(
+        "reduced_intersections",
+        include_str!("corpus/valid/reduced_intersections.zrk"),
+        include_str!("corpus/valid/reduced_intersections.out"),
+    );
+}
+
+#[test]
+fn alias_parameter_heads_match_native_and_interpreter() {
+    assert_parity(
+        "alias_parameter_heads",
+        include_str!("corpus/valid/alias_parameter_heads.zrk"),
+        include_str!("corpus/valid/alias_parameter_heads.out"),
+    );
+}
+
+#[test]
+fn list_value_removal_match_native_and_interpreter() {
+    assert_parity(
+        "list_value_removal",
+        include_str!("corpus/valid/list_value_removal.zrk"),
+        include_str!("corpus/valid/list_value_removal.out"),
+    );
+}
+
+#[test]
+fn alias_shape_arguments_match_native_and_interpreter() {
+    assert_parity(
+        "alias_shape_arguments",
+        include_str!("corpus/valid/alias_shape_arguments.zrk"),
+        include_str!("corpus/valid/alias_shape_arguments.out"),
+    );
+}
+
+#[test]
+fn range_map_values_match_native_and_interpreter() {
+    assert_parity(
+        "range_map_values",
+        include_str!("corpus/valid/range_map_values.zrk"),
+        include_str!("corpus/valid/range_map_values.out"),
+    );
+}
