@@ -142,6 +142,117 @@ pub(crate) enum NetworkPark {
     CapacityExceeded,
 }
 
+/// Timer resources parked until their deadline or a close. A close wakes every
+/// waiter and each one looks at its own state again, so no waiter is keyed to
+/// the resource it waits on. The epoch moves under the lock with every wake.
+#[derive(Default)]
+struct TimerSignalWaiters {
+    epoch: i64,
+    waiting: Vec<(u64, TaskId, crate::timer::TimerId)>,
+    wakeups: Vec<(u64, TaskId, crate::timer::TimerId)>,
+}
+
+static TIMER_SIGNALS: Mutex<TimerSignalWaiters> = Mutex::new(TimerSignalWaiters {
+    epoch: 0,
+    waiting: Vec::new(),
+    wakeups: Vec::new(),
+});
+
+fn timer_signals() -> std::sync::MutexGuard<'static, TimerSignalWaiters> {
+    TIMER_SIGNALS
+        .lock()
+        .unwrap_or_else(|error| error.into_inner())
+}
+
+/// Read before checking whether a resource is closed, and passed to
+/// [`try_park_timer`], so a close between the two is not lost.
+pub(crate) fn timer_signal_epoch() -> i64 {
+    timer_signals().epoch
+}
+
+/// Wakes the parked timer waits. Callable from any thread.
+pub(crate) fn wake_timer_signals() {
+    {
+        let mut signals = timer_signals();
+        signals.epoch = signals.epoch.wrapping_add(1);
+        let waiting = std::mem::take(&mut signals.waiting);
+        signals.wakeups.extend(waiting);
+    }
+    let (flag, cv) = &POOL_EVENT;
+    *flag.lock().unwrap_or_else(|error| error.into_inner()) = true;
+    cv.notify_all();
+}
+
+/// Parks the current task for `delay_nanos`, or until a timer signal. It arms an
+/// ordinary executor timer, so expiry and cancellation behave as for a sleep.
+/// Returns at once when a signal was sent since `epoch` was read.
+pub(crate) fn try_park_timer(epoch: i64, delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
+    let me = CURRENT_TASK.get().expect("timer wait outside a task body");
+    if current_task_cancel_requested() {
+        return Ok(());
+    }
+    let executor_id = current_executor_id();
+    let timer = {
+        let mut signals = timer_signals();
+        if signals.epoch != epoch {
+            return Ok(());
+        }
+        let timer = with_exec(|exec| {
+            let reserved = exec
+                .registry
+                .get(me)
+                .is_some_and(|task| task.timer_reservation);
+            if reserved {
+                exec.timers.arm_reserved(delay_nanos, me.to_bits())
+            } else {
+                exec.timers.try_arm(delay_nanos, me.to_bits())
+            }
+        })?;
+        signals.waiting.push((executor_id, me, timer));
+        timer
+    };
+    suspend_current(WaitReason::Timer(timer.to_bits()));
+    let entry = (executor_id, me, timer);
+    let mut signals = timer_signals();
+    signals.waiting.retain(|waiter| *waiter != entry);
+    signals.wakeups.retain(|wakeup| *wakeup != entry);
+    drop(signals);
+    with_exec(|exec| exec.timers.disarm(timer));
+    Ok(())
+}
+
+fn drain_timer_signal_wakeups() {
+    let executor_id = with_exec(|exec| exec.id);
+    let wakeups = {
+        let mut signals = timer_signals();
+        let mut local = Vec::new();
+        signals.wakeups.retain(|(id, task, timer)| {
+            if *id == executor_id {
+                local.push((*task, *timer));
+                false
+            } else {
+                true
+            }
+        });
+        local
+    };
+    if !wakeups.is_empty() {
+        with_exec(|exec| {
+            for (task, timer) in wakeups {
+                // The task may already be running again after its deadline.
+                let parked = exec.registry.get(task).is_some_and(|tcb| {
+                    tcb.state == TaskState::Suspended
+                        && tcb.wait == WaitReason::Timer(timer.to_bits())
+                });
+                if parked {
+                    exec.timers.disarm(timer);
+                    exec.make_ready(task);
+                }
+            }
+        });
+    }
+}
+
 /// Only one executor heap may be published at a time. This is process-global
 /// rather than local to `run_with_root` so collector tests can coordinate with
 /// the same ownership boundary.
@@ -1545,6 +1656,7 @@ fn drive(terminate_on_deadline: bool) {
         crate::collector::safepoint_poll();
         drain_pool_task_wakeups();
         drain_network_task_wakeups();
+        drain_timer_signal_wakeups();
         drain_external_cancel_requests();
         while Executor::dispatch_pending_background_failure() {}
         let pool_shutdown_started = managed_pool_shutdown.is_some();
@@ -4239,6 +4351,104 @@ mod tests {
             }),
             9
         );
+    }
+
+    /// Waits as a timer resource does, and returns how often it woke up.
+    fn timer_wait(closed: &std::sync::atomic::AtomicBool, wait: Duration) -> usize {
+        let deadline = Instant::now() + wait;
+        let mut wakeups = 0;
+        loop {
+            let epoch = timer_signal_epoch();
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if closed.load(Ordering::SeqCst) || remaining.is_zero() {
+                return wakeups;
+            }
+            try_park_timer(epoch, remaining.as_nanos() as i64).unwrap();
+            wakeups += 1;
+        }
+    }
+
+    #[test]
+    fn an_idle_timer_wait_wakes_once_when_it_is_due() {
+        run(|| {
+            let started = Instant::now();
+            let open = std::sync::atomic::AtomicBool::new(false);
+            assert_eq!(timer_wait(&open, Duration::from_millis(200)), 1);
+            assert!(started.elapsed() >= Duration::from_millis(200));
+            0
+        });
+    }
+
+    #[test]
+    fn one_signal_ends_several_long_timer_waits() {
+        run(|| {
+            let started = Instant::now();
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let waits: Vec<_> = (0..3)
+                .map(|_| {
+                    let closed = Arc::clone(&closed);
+                    spawn(move || timer_wait(&closed, Duration::from_secs(60)))
+                })
+                .collect();
+            sleep(20_000_000);
+            closed.store(true, Ordering::SeqCst);
+            wake_timer_signals();
+            for wait in waits {
+                assert_eq!(await_task(wait), 1);
+            }
+            assert!(started.elapsed() < Duration::from_secs(10));
+            0
+        });
+    }
+
+    #[test]
+    fn a_signal_sent_before_the_park_is_not_lost() {
+        run(|| {
+            let started = Instant::now();
+            let epoch = timer_signal_epoch();
+            wake_timer_signals();
+            try_park_timer(epoch, 60_000_000_000).unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            0
+        });
+    }
+
+    #[test]
+    fn a_signal_from_another_thread_ends_a_timer_wait() {
+        run(|| {
+            let started = Instant::now();
+            let closed = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let flag = Arc::clone(&closed);
+            let closer = std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(30));
+                flag.store(true, Ordering::SeqCst);
+                wake_timer_signals();
+            });
+            assert!(timer_wait(&closed, Duration::from_secs(60)) <= 1);
+            closer.join().unwrap();
+            assert!(started.elapsed() < Duration::from_secs(10));
+            0
+        });
+    }
+
+    #[test]
+    fn cancellation_ends_a_parked_timer_wait_and_releases_it() {
+        run(|| {
+            let started = Instant::now();
+            let child = spawn(|| {
+                try_park_timer(timer_signal_epoch(), 60_000_000_000).unwrap();
+                0
+            });
+            yield_now();
+            with_exec(|exec| exec.request_cancel(child));
+            let outcome = std::panic::catch_unwind(AssertUnwindSafe(|| await_task(child)));
+            assert!(outcome.is_err(), "cancelled task must not return a value");
+            let executor_id = current_executor_id();
+            assert!(!timer_signals().waiting.iter().any(|w| w.0 == executor_id));
+            with_exec(|exec| assert!(exec.timers.is_empty()));
+            assert!(started.elapsed() < Duration::from_secs(10));
+            0
+        });
     }
 
     #[test]

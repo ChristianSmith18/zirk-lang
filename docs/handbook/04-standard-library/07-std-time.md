@@ -250,8 +250,10 @@ main();
 
 Cancelling the waiting task also ends the wait. Without a `clock`, the resources
 measure with the host's monotonic clock, so correcting the wall clock does not
-move them. With a `ManualClock` they read only that clock: a tick is due when the
-program has advanced it, and they require no ambient clock. A `ManualClock`
+move them. The wait sleeps until the tick is due: a long timer does not wake
+the task while it is idle, and closing it ends the wait. With a `ManualClock` they read only that clock: a tick is due when the
+program has advanced it, and they require no ambient clock. Because advancing it
+wakes nothing, a wait on a manual clock reads the clock again every millisecond. A `ManualClock`
 belongs to one task as well, so advance it before calling `next()`.
 
 ---

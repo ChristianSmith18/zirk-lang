@@ -2507,6 +2507,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             return_type: IrType::Int(IntWidth::I64),
         },
         ExternFn {
+            name: "zirk_rt_timer_epoch".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_wake".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_timer_park".to_string(),
+            params: vec![IrType::Int(IntWidth::I64), nanos],
+            return_type: IrType::Int(IntWidth::U32),
+        },
+        ExternFn {
             name: "zirk_rt_local_offset_seconds".to_string(),
             params: vec![IrType::Int(IntWidth::I64)],
             return_type: IrType::Int(IntWidth::I64),
@@ -12480,8 +12495,21 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    // A `Duration` argument is its nanoseconds.
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_held_args(&e.args, &args);
+                    if callee == "zirk_rt_timer_park" {
+                        let status = self.emit(
+                            InstKind::Call {
+                                callee: callee.to_string(),
+                                args,
+                            },
+                            IrType::Int(IntWidth::U32),
+                            span,
+                        );
+                        self.lower_sleep_status(status, span);
+                        return self.const_int_at(0, IrType::Int(IntWidth::I64), span);
+                    }
                     return self.emit(
                         InstKind::Call {
                             callee: callee.to_string(),
@@ -20609,6 +20637,76 @@ impl<'a> FunctionLowering<'a> {
         self.lower_throws_check(result, IrType::Void, span)
     }
 
+    /// Turns a sleep status into its error, then reaches the cancellation
+    /// checkpoint.
+    fn lower_sleep_status(&mut self, status: Operand, span: Span) -> Operand {
+        let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
+        let timer_full = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: timer_full_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let timer_error = self.new_block();
+        let check_duration = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: timer_full,
+            then_block: timer_error,
+            else_block: check_duration,
+        });
+        self.current = timer_error;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("native errors are registered");
+        self.throw_native_failure(
+            native.timer_capacity_error,
+            "executor timer capacity reached",
+            span,
+        );
+
+        self.current = check_duration;
+        let status = self.emit(
+            InstKind::Load(status_slot),
+            IrType::Int(IntWidth::U32),
+            span,
+        );
+        let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
+        let invalid_duration = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: status,
+                right: invalid_duration_code,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let duration_error = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: invalid_duration,
+            then_block: duration_error,
+            else_block: cont,
+        });
+        self.current = duration_error;
+        self.throw_native_failure(native.native_error, "duration must not be negative", span);
+        self.current = cont;
+        let result = self.emit(InstKind::Undefined, IrType::Void, span);
+        // Unlike timer registration, sleep suspends and can deliver
+        // cancellation. Route it through the ordinary post-call
+        // checkpoint so lexical finally blocks run before Cancel.
+        self.lower_throws_check(result, IrType::Void, span)
+    }
+
     fn is_timer_call(&self, call: &ast::CallExpr) -> bool {
         matches!(&*call.callee, ast::Expr::Field(field)
             if matches!(&*field.object, ast::Expr::Path(base)
@@ -20683,75 +20781,7 @@ impl<'a> FunctionLowering<'a> {
                     IrType::Int(IntWidth::U32),
                     span,
                 );
-                let status_slot = self.spill(status, IrType::Int(IntWidth::U32), span);
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let timer_full_code = self.const_int_at(2, IrType::Int(IntWidth::U32), span);
-                let timer_full = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: timer_full_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let timer_error = self.new_block();
-                let check_duration = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: timer_full,
-                    then_block: timer_error,
-                    else_block: check_duration,
-                });
-                self.current = timer_error;
-                let native = self
-                    .checked
-                    .native_exceptions
-                    .expect("native errors are registered");
-                self.throw_native_failure(
-                    native.timer_capacity_error,
-                    "executor timer capacity reached",
-                    span,
-                );
-
-                self.current = check_duration;
-                let status = self.emit(
-                    InstKind::Load(status_slot),
-                    IrType::Int(IntWidth::U32),
-                    span,
-                );
-                let invalid_duration_code = self.const_int_at(3, IrType::Int(IntWidth::U32), span);
-                let invalid_duration = self.emit(
-                    InstKind::Binary {
-                        op: BinaryOp::Eq,
-                        left: status,
-                        right: invalid_duration_code,
-                    },
-                    IrType::Boolean,
-                    span,
-                );
-                let duration_error = self.new_block();
-                let cont = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: invalid_duration,
-                    then_block: duration_error,
-                    else_block: cont,
-                });
-                self.current = duration_error;
-                self.throw_native_failure(
-                    native.native_error,
-                    "duration must not be negative",
-                    span,
-                );
-                self.current = cont;
-                let result = self.emit(InstKind::Undefined, IrType::Void, span);
-                // Unlike timer registration, sleep suspends and can deliver
-                // cancellation. Route it through the ordinary post-call
-                // checkpoint so lexical finally blocks run before Cancel.
-                self.lower_throws_check(result, IrType::Void, span)
+                self.lower_sleep_status(status, span)
             }
             "after" | "every" => {
                 let kind = if field.name.name == "after" {

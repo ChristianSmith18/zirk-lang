@@ -37023,6 +37023,9 @@ impl<'a> Checker<'a> {
                     let host_clock_read = match method.name.as_str() {
                         "now_native" => Some("zirk_rt_monotonic_nanos"),
                         "utc_offset_native" => Some("zirk_rt_local_offset_seconds"),
+                        "timer_epoch_native" => Some("zirk_rt_timer_epoch"),
+                        "timer_wake_native" => Some("zirk_rt_timer_wake"),
+                        "timer_park_native" => Some("zirk_rt_timer_park"),
                         _ => None,
                     };
                     if let Some(callee) = host_clock_read
@@ -37030,6 +37033,9 @@ impl<'a> Checker<'a> {
                             .as_ref()
                             .is_some_and(|identity| identity.package == "std.time")
                     {
+                        if callee == "zirk_rt_timer_park" {
+                            self.mark_may_suspend();
+                        }
                         self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity

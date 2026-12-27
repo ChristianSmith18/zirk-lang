@@ -964,6 +964,35 @@ pub unsafe extern "C-unwind" fn zirk_rt_sleep_checked(delay_nanos: i64) -> u32 {
     }
 }
 
+/// The count of timer signals sent so far. A timer resource reads it before it
+/// looks at its closed flag and passes it to [`zirk_rt_timer_park`].
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_timer_epoch() -> i64 {
+    executor::timer_signal_epoch()
+}
+
+/// Wakes the waits of timer resources after one of them closed.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_timer_wake() -> i64 {
+    executor::wake_timer_signals();
+    0
+}
+
+/// [`zirk_rt_sleep_checked`] that a timer signal also ends. Returns at once if a
+/// signal was sent since `epoch`. Same statuses and cancellation behavior.
+///
+/// # Safety
+///
+/// Must be called from inside a running task.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn zirk_rt_timer_park(epoch: i64, delay_nanos: i64) -> u32 {
+    match executor::try_park_timer(epoch, delay_nanos) {
+        Ok(()) => 0,
+        Err(crate::timer::TimerError::CapacityExceeded) => 2,
+        Err(crate::timer::TimerError::NegativeDuration) => 3,
+    }
+}
+
 /// Configures the cooperative grace used to cancel and drain `App.background`
 /// when the root task completes. Returns 0 on success and 1 for a negative
 /// duration or if draining has already started. The default remains five seconds.

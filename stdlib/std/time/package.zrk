@@ -220,9 +220,10 @@ contract TimerSource {
     elapsed(): Duration;
     // The instant `elapsed` after the resource was created.
     at(elapsed: Duration): Instant;
-    // Suspends for part of `remaining`, short enough that closing the resource
-    // or moving a manual clock is noticed.
-    pause(remaining: Duration): Void;
+    // Suspends until `remaining` has passed or the resource is closed. It may
+    // return earlier, so the caller looks at the time again. `epoch` was read
+    // before the caller saw the resource open.
+    pause(epoch: Int64, remaining: Duration): Void;
 }
 
 class TimerSupport {
@@ -250,6 +251,11 @@ class TimerSupport {
     }
 
     private static unit(): Void { return; }
+
+    // Runtime operations of the host wait: bound by name in the compiler.
+    static timer_epoch_native(): Int64 { return 0; }
+    static timer_park_native(epoch: Int64, delay: Duration): Int64 { return 0; }
+    static timer_wake_native(): Int64 { return 0; }
 }
 
 // Reads the clock the program gave.
@@ -265,7 +271,9 @@ class ManualTimerSource implements TimerSource {
     start(): Void { }
     elapsed(): Duration { return this.clock.now() - this.origin; }
     at(elapsed: Duration): Instant { return this.origin + elapsed; }
-    pause(remaining: Duration): Void { Timer.sleep(remaining.min(1ms)); }
+    // A manual clock advances without telling the host, so this wait is short and
+    // the clock is read again. That also notices a close.
+    pause(epoch: Int64, remaining: Duration): Void { Timer.sleep(remaining.min(1ms)); }
 }
 
 // Reads the host's monotonic clock, which wall-clock corrections do not move.
@@ -293,7 +301,9 @@ class HostTimerSource implements TimerSource {
         return origin + elapsed;
     }
 
-    pause(remaining: Duration): Void { Timer.sleep(remaining.min(10ms)); }
+    pause(epoch: Int64, remaining: Duration): Void {
+        _ = TimerSupport.timer_park_native(epoch, remaining);
+    }
 }
 
 // Ends the waits of a timer resource from another task. A resource belongs to
@@ -303,7 +313,10 @@ share class TimerCloser {
 
     construct(signal: Atomic<Boolean>) { this.signal = signal; }
 
-    close(): Void { this.signal.store(true); }
+    close(): Void {
+        this.signal.store(true);
+        _ = TimerSupport.timer_wake_native();
+    }
 }
 
 // A timer that delivers one tick.
@@ -323,6 +336,7 @@ share class OneShotTimer implements Resource<TimerCloseError> {
     // Suspends until the delay has passed. Closing the timer ends the wait.
     next(): Result<Tick, TimerError> {
         while true {
+            inmut epoch = TimerSupport.timer_epoch_native();
             if this.signal.load() { return Error<Tick, TimerError>(TimerError.Closed); }
             if this.fired { return Error<Tick, TimerError>(TimerError.Expired); }
             inmut elapsed = this.source.elapsed();
@@ -330,7 +344,7 @@ share class OneShotTimer implements Resource<TimerCloseError> {
                 this.fired = true;
                 return TimerSupport.tick(this.source, this.due, elapsed, 0);
             }
-            this.source.pause(this.due - elapsed);
+            this.source.pause(epoch, this.due - elapsed);
         }
         return Error<Tick, TimerError>(TimerError.Closed);
     }
@@ -339,6 +353,7 @@ share class OneShotTimer implements Resource<TimerCloseError> {
 
     close(): Result<Void, TimerCloseError> {
         this.signal.store(true);
+        _ = TimerSupport.timer_wake_native();
         return TimerSupport.closed();
     }
 
@@ -365,10 +380,11 @@ share class Ticker implements Resource<TimerCloseError> {
     // Suspends until the next tick is due. Closing the ticker ends the wait.
     next(): Result<Tick, TimerError> {
         while true {
+            inmut epoch = TimerSupport.timer_epoch_native();
             if this.signal.load() { return Error<Tick, TimerError>(TimerError.Closed); }
             inmut elapsed = this.source.elapsed();
             if elapsed >= this.due { return this.take(elapsed); }
-            this.source.pause(this.due - elapsed);
+            this.source.pause(epoch, this.due - elapsed);
         }
         return Error<Tick, TimerError>(TimerError.Closed);
     }
@@ -392,6 +408,7 @@ share class Ticker implements Resource<TimerCloseError> {
 
     close(): Result<Void, TimerCloseError> {
         this.signal.store(true);
+        _ = TimerSupport.timer_wake_native();
         return TimerSupport.closed();
     }
 

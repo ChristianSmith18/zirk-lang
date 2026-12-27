@@ -18543,7 +18543,7 @@ fn timer_resources_wait_on_the_host_clock_and_end_on_close_or_cancellation() {
     assert_eq!(output.status, 0, "{}", output.stderr);
     assert_eq!(
         normalize(&output.stdout),
-        "after\ntrue\nClosed\ncancelled\ndone\n"
+        "after\ntrue\nClosed\ncancelled\nClosed\nClosed\nClosed\ntrue\ndone\n"
     );
 }
 

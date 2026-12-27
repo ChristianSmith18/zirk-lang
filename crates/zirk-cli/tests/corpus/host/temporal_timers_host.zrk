@@ -1,5 +1,5 @@
 import { stdout } from std.io;
-import { TickerPolicy, TimerCloser, Timer } from std.time;
+import { Instant, OneShotTimer, TickerPolicy, TimerCloser, Timer } from std.time;
 
 fn close_soon(closer: TimerCloser): Void {
     Timer.sleep(20ms);
@@ -19,7 +19,7 @@ fn delayed(): Void {
 }
 
 fn closed_while_waiting(): Void {
-    match Timer.ticker(10s, TickerPolicy.FixedDelay) {
+    match Timer.ticker(60s, TickerPolicy.FixedDelay) {
         Ok(ticker) => {
             inmut::strict closer = ticker.closer();
             concurrent {
@@ -35,7 +35,7 @@ fn closed_while_waiting(): Void {
 }
 
 fn wait_forever(): Int32 {
-    match Timer.ticker(10s, TickerPolicy.FixedRate) {
+    match Timer.ticker(60s, TickerPolicy.FixedRate) {
         Ok(ticker) => {
             match ticker.next() {
                 Ok(_) => { stdout.println("tick"); }
@@ -59,6 +59,50 @@ fn cancelled(): Void {
     }
 }
 
+fn wait_on(timer: OneShotTimer): Void {
+    match timer.next() {
+        Ok(_) => { stdout.println("tick"); }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn close_both(first: TimerCloser, second: TimerCloser): Void {
+    Timer.sleep(20ms);
+    second.close();
+    first.close();
+}
+
+// Two long waits at once, each ended by its own closer.
+fn several_waits(): Void {
+    match Timer.once(60s) {
+        Ok(first) => {
+            match Timer.once(90s) {
+                Ok(second) => {
+                    inmut::strict one = first.closer();
+                    inmut::strict two = second.closer();
+                    concurrent {
+                        spawn close_both(one, two);
+                        wait_on(first);
+                        wait_on(second);
+                    }
+                }
+                Error(error) => { stdout.println(error); }
+            };
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn closed_before_waiting(): Void {
+    match Timer.once(60s) {
+        Ok(timer) => {
+            timer.closer().close();
+            wait_on(timer);
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
 // The built-in waits stay available in a file that imports `Timer`.
 fn builtin_waits(): Void {
     concurrent {
@@ -68,10 +112,15 @@ fn builtin_waits(): Void {
 }
 
 fn main(): Void {
+    inmut started = Instant.now();
     builtin_waits();
     delayed();
     closed_while_waiting();
     cancelled();
+    several_waits();
+    closed_before_waiting();
+    // Every long wait above ended early.
+    stdout.println(Instant.now() - started < 30s);
     Timer.sleep(1ms);
     stdout.println("done");
 }
