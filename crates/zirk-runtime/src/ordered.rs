@@ -194,11 +194,12 @@ impl CompositeKey {
             } else {
                 None
             };
-            text.push(snapshot);
-            canonical[field.offset..field.offset + std::mem::size_of::<usize>()].fill(0);
-            if !active {
-                raw[field.offset..field.offset + std::mem::size_of::<usize>()].fill(0);
+            // A union's alternatives share one payload: a field that is not
+            // the live one must leave those bytes, another value, alone.
+            if active {
+                canonical[field.offset..field.offset + std::mem::size_of::<usize>()].fill(0);
             }
+            text.push(snapshot);
         }
         Ok(Self {
             raw,
@@ -215,10 +216,10 @@ impl CompositeKey {
     ) -> Result<TemporaryRoots, ()> {
         let mut roots = TemporaryRoots::new();
         for (field, snapshot) in fields.iter().zip(&self.text) {
-            let handle = snapshot
-                .as_deref()
-                .map(crate::string::alloc_owned)
-                .unwrap_or(std::ptr::null_mut());
+            let Some(snapshot) = snapshot.as_deref() else {
+                continue;
+            };
+            let handle = crate::string::alloc_owned(snapshot);
             if !handle.is_null() {
                 roots.push(handle)?;
             }
@@ -241,10 +242,10 @@ impl CompositeKey {
         bytes.extend_from_slice(&self.canonical);
         let mut roots = TemporaryRoots::new();
         for (field, snapshot) in fields.iter().zip(&self.text) {
-            let handle = snapshot
-                .as_deref()
-                .map(crate::string::alloc_owned)
-                .unwrap_or(std::ptr::null_mut());
+            let Some(snapshot) = snapshot.as_deref() else {
+                continue;
+            };
+            let handle = crate::string::alloc_owned(snapshot);
             if !handle.is_null() {
                 roots.push(handle)?;
             }
