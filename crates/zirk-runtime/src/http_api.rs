@@ -980,6 +980,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
     context: *mut c_void,
     out: *mut HttpServerServeHttp3Out,
 ) {
+    let server_limits = crate::http_limits::take();
     use crate::http_runtime::HttpRuntimeError;
 
     let result = (|| {
@@ -997,6 +998,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_listener(
             max_handlers: max_handlers as usize,
             header_timeout: std::time::Duration::from_millis(header_timeout_ms),
             drain_timeout: std::time::Duration::from_millis(drain_timeout_ms),
+            server: server_limits,
         };
         // The sender lives until serving ends, so a call without a control
         // never observes a shutdown.
@@ -1046,6 +1048,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_once(
     context: *mut c_void,
     out: *mut HttpServerServeOut,
 ) {
+    let server_limits = crate::http_limits::take();
     let stream = if secure != 0 {
         crate::network_api::take_tls_server_stream_for_http(handle)
             .map(crate::http_runtime::HttpServerIo::from)
@@ -1060,6 +1063,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_once(
                 secure != 0,
                 max_requests,
                 require_http2 != 0,
+                server_limits,
                 callback,
                 context,
             ) {
@@ -1109,6 +1113,8 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
     context: *mut c_void,
     out: *mut HttpServerServeHttp3Out,
 ) {
+    #[cfg_attr(not(feature = "http3"), allow(unused_variables))]
+    let server_limits = crate::http_limits::take();
     let result: Result<usize, crate::http_runtime::HttpRuntimeError> = (|| {
         #[cfg(not(feature = "http3"))]
         {
@@ -1195,7 +1201,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
                 )
             };
             let context = context as usize;
-            crate::http3_transport::serve_endpoint_with_shutdown(
+            crate::http3_transport::serve_endpoint_with_limits(
                 endpoint,
                 max_requests,
                 max_connections,
@@ -1205,6 +1211,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_serve_http3(
                 max_queued_response_bytes,
                 drain_timeout,
                 shutdown,
+                server_limits,
                 move |request| {
                     let request = match http3_request_values(request) {
                         Ok(request) => request,
@@ -1346,7 +1353,9 @@ fn http_server_error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         crate::http_runtime::HttpRuntimeError::PermissionDenied => 1,
         crate::http_runtime::HttpRuntimeError::Transport => 2,
         crate::http_runtime::HttpRuntimeError::Protocol => 3,
-        crate::http_runtime::HttpRuntimeError::BodyTooLarge => 4,
+        crate::http_runtime::HttpRuntimeError::BodyTooLarge
+        | crate::http_runtime::HttpRuntimeError::HeadersTooLarge
+        | crate::http_runtime::HttpRuntimeError::TooManyParts => 4,
         crate::http_runtime::HttpRuntimeError::InvalidText => 5,
         crate::http_runtime::HttpRuntimeError::Timeout => 6,
         crate::http_runtime::HttpRuntimeError::Cancelled => 7,
@@ -1374,6 +1383,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_once(
     context: *mut c_void,
     out: *mut HttpServerServeOut,
 ) {
+    let server_limits = crate::http_limits::take();
     if out.is_null() {
         return;
     }
@@ -1428,11 +1438,12 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_once(
                 .map(crate::http_runtime::HttpServerIo::from)
         }
         .map_err(|error| if error == 12 { 1 } else { 2 })?;
-        crate::http_runtime::serve_http1_websocket_once(
+        crate::http_runtime::serve_websocket_with_limits(
             stream,
             &path,
             policy,
             max_messages as usize,
+            server_limits,
             move |socket| {
                 let owner = crate::executor::current_task();
                 let mut sockets = http_websockets()
@@ -1499,6 +1510,8 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
     context: *mut c_void,
     out: *mut HttpServerServeOut,
 ) {
+    #[cfg_attr(not(feature = "http3"), allow(unused_variables))]
+    let server_limits = crate::http_limits::take();
     if out.is_null() {
         return;
     }
@@ -1596,8 +1609,13 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_http3_once(
                 crate::http3_transport::bind_server_endpoint(address, &grant, server_config)
                     .map_err(error_code)?;
             let (io, selected, driver, close_drain) =
-                crate::http3_transport::accept_websocket_endpoint(endpoint, path, policy)
-                    .map_err(error_code)?;
+                crate::http3_transport::accept_websocket_endpoint(
+                    endpoint,
+                    path,
+                    policy,
+                    server_limits,
+                )
+                .map_err(error_code)?;
             let socket = crate::http_runtime::HttpWebSocket::from_http3_server_stream(
                 io,
                 selected,
@@ -2020,21 +2038,32 @@ pub(crate) fn serve_once_with_callback(
     secure: bool,
     max_requests: u64,
     require_http2: bool,
+    limits: crate::http_limits::ServerLimits,
     callback: HttpServerCallback,
     context: *mut c_void,
 ) -> Result<(), crate::http_runtime::HttpRuntimeError> {
+    // The handler runs in a task of its own; the context stays rooted on this
+    // caller's stack, which waits for it.
+    let context = context as usize;
+    let handler =
+        move |request| invoke_http_server_callback(request, callback, context as *mut c_void);
     if require_http2 {
-        let context = context as usize;
-        return crate::http_runtime::serve_http2_requests(
+        return crate::http_runtime::serve_http2_requests_with_limits(
             stream,
             secure,
             max_requests,
-            move |request| invoke_http_server_callback(request, callback, context as *mut c_void),
+            limits,
+            handler,
         );
     }
-    crate::http_runtime::serve_once(stream, secure, move |request| {
-        invoke_http_server_callback(request, callback, context)
-    })
+    let stream = stream.into();
+    crate::http_runtime::serve_connection(
+        stream,
+        secure,
+        crate::http_runtime::DEFAULT_HTTP_SERVER_HEADER_TIMEOUT,
+        limits,
+        handler,
+    )
 }
 
 fn invoke_http_server_callback(
@@ -2324,7 +2353,7 @@ fn error_code(error: crate::http_runtime::HttpRuntimeError) -> i32 {
         E::PermissionDenied => 1,
         E::Transport => 2,
         E::Protocol => 3,
-        E::BodyTooLarge => 4,
+        E::BodyTooLarge | E::HeadersTooLarge | E::TooManyParts => 4,
         E::InvalidText => 5,
         E::Timeout => 6,
         E::Cancelled => 7,

@@ -7459,6 +7459,12 @@ impl<'a> FunctionLowering<'a> {
             return Held::Value(value);
         }
 
+        // A closure keeps the layout it was built with, which the parameter's
+        // callable type does not name.
+        let ty = match (ty, self.type_of_operand(value)) {
+            (IrType::Callable(_), actual @ IrType::Callable(_)) => actual,
+            _ => ty,
+        };
         let slot = self.declare_slot("<arg>", ty, expr.span());
         self.emit_effect(InstKind::Store(slot, value), expr.span());
         Held::Spilled(slot, ty)
@@ -15008,6 +15014,25 @@ impl<'a> FunctionLowering<'a> {
                                 returns,
                                 span,
                             )
+                        }
+                        "std.http.server.apply_limits" => {
+                            let mut values = e
+                                .args
+                                .iter()
+                                .map(|arg| {
+                                    self.lower_expr_as(&arg.value, IrType::Int(IntWidth::U64))
+                                })
+                                .collect::<Vec<_>>()
+                                .into_iter();
+                            let mut next = || values.next().expect("five server limits");
+                            let inst = InstKind::HttpServerApplyLimits {
+                                header_bytes: next(),
+                                header_count: next(),
+                                body_bytes: next(),
+                                multipart_parts: next(),
+                                handler_timeout_ms: next(),
+                            };
+                            self.emit(inst, returns, span)
                         }
                         "std.http.server.serve_http3" => {
                             let IrType::Enum(enum_id) = returns else {

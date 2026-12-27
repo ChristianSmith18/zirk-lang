@@ -1567,6 +1567,8 @@ unsafe fn object_json_value(
             active.remove(&(object as usize));
             return Err(());
         }
+        // Reading a nested object allocates its keys.
+        let _child = crate::ordered::TemporaryRoots::keeping(child);
         let value = unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }?;
         map.insert(key_text, value);
     }

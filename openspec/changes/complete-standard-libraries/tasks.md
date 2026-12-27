@@ -24,7 +24,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 2.6 Add pattern parsing to `Date`, `Time`, and `DateTime`, and `month_name`, `add`, `add_strict`, `at`, `to_datetime`, and `today(zone)` to `Date`; verify round trips with `format`, trailing input, repeated fields, and a clamped day.
 - [x] 2.7 Add `TimeZone.UTC`, fallible `TimeZone.system()`, `Instant.utc()`, and the `ZonedDateTime` members for current time, component replacement, `Period` arithmetic, and formatting; verify overlaps, gaps, and a host without a valid zone.
 - [x] 2.8 Add typed weekday, unit, overlap, and gap values accepted beside the current strings; verify equal results for both forms.
-- [ ] 2.9 (wave 2) Add timer and ticker resources; verify both policies, missed counts, cancellation, close while waiting, and a manual clock.
+- [x] 2.9 (wave 2) Add timer and ticker resources; verify both policies, missed counts, cancellation, close while waiting, and a manual clock.
 
 ## 3. Paths and files (wave 1, `lib/files`)
 
@@ -44,8 +44,8 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 4.6 Decode stacked content codings in both directions; verify order, depth, total expansion, truncation, and an unknown coding.
 - [x] 4.7 Expose the final URL and structured redirect hops; verify redaction in rendering, JSON, and errors.
 - [x] 4.8 Add a retry policy with backoff and status selection; verify `Retry-After`, bounds, rejected methods, cancellation while waiting, and unchanged defaults.
-- [ ] 4.9 (wave 2) Add server limits for headers, body, parts, and handler time; verify each limit, invalid values, and unchanged defaults in every serving method.
-- [ ] 4.10 (wave 2) Add `response.json<T>()`; verify equal results and errors to `decode_json<T>(response)`.
+- [x] 4.9 (wave 2) Add server limits for headers, body, parts, and handler time; verify each limit, invalid values, and unchanged defaults in every serving method.
+- [x] 4.10 (wave 2) Add `response.json<T>()`; verify equal results and errors to `decode_json<T>(response)`.
 
 ## 5. Networking (wave 2, `lib/net`)
 
