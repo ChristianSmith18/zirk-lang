@@ -1,0 +1,52 @@
+import { assert, expect, AssertionError } from std.testing;
+import { stdout } from std.io;
+
+class Box { construct(value: Int32) { this.value = value; } value: Int32; }
+class NotFound implements Throwable {
+    construct() { }
+    message(): String { return "missing row"; }
+    code(): String { return "NOT_FOUND"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn fail(): Void throws NotFound { throw NotFound(); }
+fn good(): Result<Int32, String> { return Ok(3); }
+fn bad(): Result<Int32, String> { return Error("no"); }
+inmut box = Box(1);
+inmut other = Box(1);
+inmut absent: Int32? = null;
+inmut present: Int32? = 4;
+inmut nothing: Array<Int32> = [];
+inmut text = "abc";
+fn helper(value: Int32): Void {
+    assert.equal(value, 100);
+}
+try {
+    assert.all([
+        (): Void => assert.equal(2, 3),
+        (): Void => assert.equal(text, "abd"),
+        (): Void => assert.not_equal(4, 4),
+        (): Void => assert.identical(box, other),
+        (): Void => assert.not_identical(box, box),
+        (): Void => assert.is_true(1 > 2),
+        (): Void => assert.is_false(true),
+        (): Void => assert.is_null(present),
+        (): Void => assert.is_not_null(absent),
+        (): Void => assert.contains([1, 2], 7),
+        (): Void => assert.contains("hello", "zz"),
+        (): Void => assert.empty([1]),
+        (): Void => assert.length(nothing, 2),
+        (): Void => assert.sequence_equal([1, 2, 3], [1, 5, 3]),
+        (): Void => assert.sequence_equal([1], [1, 2]),
+        (): Void => assert.approx(1.0, 2.0, tolerance: 0.5),
+        (): Void => assert.is_ok(bad()),
+        (): Void => assert.is_error(good()),
+        (): Void => assert.throws<NotFound>((): Void => { }),
+        (): Void => assert.throws<NotFound>((): Void => { fail(); }, code: "OTHER"),
+        (): Void => helper(1),
+        (): Void => expect(good()).to_be_ok(4),
+    ]);
+} catch AssertionError(e) {
+    stdout.println(e.message());
+    stdout.println(e.location());
+}

@@ -1,0 +1,49 @@
+// `list.remove(value)` removes the first element that is `==` to the value,
+// the one `contains` finds.
+import { stdout } from std.io;
+
+enum E { N(value: Int32), T(value: String), Z }
+type P = { inmut x: Int32, inmut name: String };
+class C {
+    public inmut n: Int32;
+    public construct(n: Int32) { this.n = n; }
+    public _equals(other: C): Boolean { return this.n == other.n; }
+}
+class Id { public construct() { } }
+fn main(): Void {
+    mut e: List<E> = List(E.N(1), E.T("a"), E.N(2), E.Z);
+    stdout.println(
+        e.remove(E.T("a")).to_string() + " " + e.remove(E.T("a")).to_string() + " " + e.length.to_string(),
+    );
+    mut t: List<Tuple<Int32, String >> = List((1, "a"),(2, "b" + "c"));
+    stdout.println(t.remove((2, "bc")).to_string() + " " + t.length.to_string());
+    mut r: List<P> = List({ x: 1, name: "a" }, { x: 2, name: "b" });
+    mut wanted: P = { x: 2, name: "b" };
+    stdout.println(r.remove(wanted).to_string() + " " + r.length.to_string());
+    mut nine: Int32? = 9;
+    mut o: List<Int32?> = List(7, null, 9);
+    stdout.println(
+        o.remove(null).to_string() + " " + o.remove(nine).to_string() + " " + o.length.to_string(),
+    );
+    mut one: List<Int32> = List(1);
+    mut two: List<Int32> = List(2, 3);
+    mut n: List<List<Int32 >> = List(one, two);
+    stdout.println(n.remove(two.clone()).to_string() + " " + n.length.to_string());
+    mut c: List<C> = List(C(1), C(2));
+    stdout.println(
+        c.remove(C(2)).to_string() + " " + c.contains(C(2)).to_string() + " " + c.length.to_string(),
+    );
+    mut first: Id = Id();
+    mut ids: List<Id> = List(Id(), first);
+    stdout.println(ids.contains(Id()).to_string());
+    stdout.println(ids.remove(first).to_string() + " " + ids.length.to_string());
+    mut f: List<Float64> = List(0.0, 1.5);
+    mut negative: Float64 = -0.0;
+    stdout.println(f.remove(negative).to_string() + " " + f.length.to_string());
+    mut i: List<Int32> = List(5, 6, 7);
+    stdout.println(i.remove(6).to_string() + " " + i.length.to_string());
+    mut s: List<String> = List("x", "y");
+    s.remove(0);
+    stdout.println(s.remove("y").to_string() + " " + s.length.to_string());
+}
+main();

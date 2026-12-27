@@ -1,0 +1,57 @@
+// Collections of records and enums compare element by element, and records
+// and enums that hold collections compare their contents.
+import { stdout } from std.io;
+import { List, Map, Set } from std.collections;
+
+type Point = { x: Int32 };
+type Path = { name: String, steps: List<Point> };
+enum Shape { Empty, Dot(at: Point), Line(points: List<Point>) }
+
+fn same<T>(left: T, right: T): Boolean { return left == right; }
+fn all<T>(left: List<T>, right: List<T>): Boolean { return left == right; }
+
+fn main(): Void {
+    inmut p: Point = { x: 1 };
+    inmut q: Point = { x: 1 };
+    inmut r: Point = { x: 2 };
+
+    mut a: List<Point> = List(p);
+    mut b: List<Point> = List(q);
+    mut c: List<Point> = List(r);
+    stdout.println(a == b);
+    stdout.println(a == c);
+    stdout.println(a != c);
+    stdout.println(a.contains(q));
+
+    mut here: Map<Int32, Shape> = Map((1, Shape.Dot(p)));
+    mut there: Map<Int32, Shape> = Map((1, Shape.Dot(q)));
+    mut else_where: Map<Int32, Shape> = Map((1, Shape.Dot(r)));
+    stdout.println(here == there);
+    stdout.println(here == else_where);
+
+    inmut first: Path = { name: "p", steps: a };
+    inmut second: Path = { name: "p", steps: b };
+    inmut third: Path = { name: "p", steps: c };
+    stdout.println(first == second);
+    stdout.println(first == third);
+
+    mut paths: List<Path> = List(first);
+    mut copies: List<Path> = List(second);
+    mut others: List<Path> = List(third);
+    stdout.println(paths == copies);
+    stdout.println(paths == others);
+    stdout.println(Shape.Line(a) == Shape.Line(b));
+    stdout.println(Shape.Line(a) == Shape.Line(c));
+    stdout.println((a, 1) == (b, 1));
+
+    mut grid: List<List<Point>> = List(a, c);
+    mut twin: List<List<Point>> = List(b, c);
+    stdout.println(grid == twin);
+
+    stdout.println(same(first, second));
+    stdout.println(same(a, c));
+    stdout.println(all(paths, copies));
+    stdout.println(all(a, c));
+}
+
+main();

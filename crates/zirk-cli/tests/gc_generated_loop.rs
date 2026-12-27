@@ -2,6 +2,9 @@
 //! runs Zirk through the real CLI and LLVM backend with a deliberately low
 //! collection threshold.
 
+#[path = "common/orphans.rs"]
+mod orphans;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -43,6 +46,8 @@ main();
     )
     .expect("write generated-code fixture");
 
+    orphans::end_programs_if_interrupted();
+
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
         .arg("main.zrk")
@@ -76,6 +81,8 @@ fn generic_outcome_with_nested_managed_payload_survives_gc() {
         include_str!("corpus/valid/concurrency_outcome_nested_payload.zrk"),
     )
     .expect("write generic Outcome fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -133,6 +140,8 @@ main();
 "#,
     )
     .expect("write tagged payload fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -197,6 +206,8 @@ main();
 "#,
     )
     .expect("write union payload fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -265,6 +276,8 @@ main();
     )
     .expect("write nested enum union fixture");
 
+    orphans::end_programs_if_interrupted();
+
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
         .arg("main.zrk")
@@ -328,6 +341,8 @@ main();
     )
     .expect("write union object-field fixture");
 
+    orphans::end_programs_if_interrupted();
+
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
         .arg("main.zrk")
@@ -381,6 +396,8 @@ main();
     )
     .expect("write Atomic GC fixture");
 
+    orphans::end_programs_if_interrupted();
+
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
         .arg("main.zrk")
@@ -414,6 +431,8 @@ fn settled_outcome_preserves_nested_payloads_across_real_gc() {
         include_str!("corpus/valid/concurrent_settled_nested_payload.zrk"),
     )
     .expect("write settled payload fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -494,6 +513,8 @@ main();
     )
     .expect("write first nested-payload fixture");
 
+    orphans::end_programs_if_interrupted();
+
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
         .arg("main.zrk")
@@ -542,6 +563,8 @@ main();
 "#,
     )
     .expect("write captured union fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -594,6 +617,8 @@ main();
 "#,
     )
     .expect("write list-stored union fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -651,6 +676,8 @@ main();
 "#,
     )
     .expect("write channel union fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -714,6 +741,8 @@ main();
 "#,
     )
     .expect("write suspended-task union fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")
@@ -779,6 +808,8 @@ main();
 "#,
     )
     .expect("write exception union fixture");
+
+    orphans::end_programs_if_interrupted();
 
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("run")

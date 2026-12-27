@@ -1,9 +1,8 @@
 # Concurrent Test Safety
 
-> **Status: planned test-runner contract.** The current test runner does not
-> provide concurrent case scheduling, `--jobs`, seeded scheduling, virtual
-> clocks, or timeout leak reports. These requirements describe the intended
-> runner behavior, not capabilities currently exposed by the CLI.
+> **Status:** `zirk test` runs test files concurrently (`--jobs`), with the cases
+> of one file in turn, and `--seed` fixes their order. Concurrent cases within a
+> file, virtual clocks, deterministic facilities and leak reports are planned.
 
 The runner may execute independent tests concurrently. Tests must not share unsynchronized globals, fixed ports, mutable directories, clocks, or random state.
 

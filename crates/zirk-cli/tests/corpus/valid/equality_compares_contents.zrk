@@ -1,0 +1,73 @@
+import { stdout } from std.io;
+
+// `==` compares content: enum cases and their values, and the members of
+// records and tuples.
+
+type Point = { x: Int32, label?: String };
+type Span = { lo: Int32, hi: Int32 };
+enum Hole { At(value: Int32?) }
+enum Shape { Empty, Dot(at: Point), Path(name: String, steps: Span) }
+
+class Id {
+    public inmut n: Int32;
+    public construct(n: Int32) { this.n = n; }
+    public _equals(other: Id): Boolean { return this.n == other.n; }
+}
+
+fn same<T>(a: T, b: T): Boolean { return a == b; }
+fn differ<T>(a: T, b: T): Boolean { return same(a, b) == false; }
+
+fn say(value: Boolean): Void { stdout.println(value); }
+
+fn main(): Void {
+    // Records, with an optional member.
+    inmut p: Point = { x: 1 };
+    mut q: Point = { x: 1 };
+    inmut named: Point = { x: 1, label: "a" + "b" };
+    inmut again: Point = { x: 1, label: "ab" };
+    say(p == q);
+    say(p != named);
+    say(named == again);
+
+    // Enum values, through records and tuples.
+    inmut here = Shape.Dot(p);
+    inmut there = Shape.Dot(q);
+    say(here == there);
+    say(here != Shape.Empty);
+    say(Shape.Empty == Shape.Empty);
+    inmut one_two: Span = { lo: 1, hi: 2 };
+    inmut one_three: Span = { lo: 1, hi: 3 };
+    say(Shape.Path("p", one_two) == Shape.Path("p", one_two));
+    say(Shape.Path("p", one_two) == Shape.Path("p", one_three));
+    say((here, "a") == (there, "a"));
+
+    // `contains` compares elements as `==` does.
+    mut paths: List<Shape> = List(Shape.Path("p", one_two));
+    inmut same_span: Span = { lo: 1, hi: 2 };
+    say(paths.contains(Shape.Path("p", same_span)));
+    say(paths.contains(Shape.Empty));
+
+    // Absent members, floating point and exact decimals.
+    inmut holes = Hole.At(null);
+    inmut gaps = Hole.At(null);
+    inmut full = Hole.At(2);
+    say(holes == gaps);
+    say(holes == full);
+    inmut zero: Float64 = 0.0;
+    inmut minus: Float64 = -0.0;
+    say((zero, 1) == (minus, 1));
+    inmut decimals = (1.50, 2);
+    inmut same_value = (1.5, 2);
+    say(decimals == same_value);
+
+    // Members that are class references compare with `_equals`.
+    say((Id(1), 2) == (Id(1), 2));
+
+    // Through type parameters.
+    say(same(one_two, one_two));
+    say(same(here, there));
+    say(differ("a", "b"));
+    say(same(Id(2), Id(2)));
+}
+
+main();

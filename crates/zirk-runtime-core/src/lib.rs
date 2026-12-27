@@ -53,5 +53,6 @@ pub mod stdin;
 pub mod temporal;
 pub mod temporal_library;
 pub mod terminal;
+pub mod test_protocol;
 pub mod text;
 pub mod zoned_temporal;

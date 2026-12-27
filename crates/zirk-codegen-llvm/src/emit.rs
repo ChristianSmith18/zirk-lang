@@ -227,7 +227,7 @@ fn closure_signature<'ctx>(
         .iter()
         .chain(&layout.params)
         .map(|ty| {
-            llvm_type_in(context, *ty, closures, values, enums)
+            storage_type_in(context, *ty, closures, values, enums)
                 .expect("a capture or parameter cannot be Void")
                 .into()
         })
@@ -252,7 +252,7 @@ fn callable_dispatch_signature<'ctx>(
     let mut params = vec![context.ptr_type(AddressSpace::default()).into()];
     for ty in &layout.params {
         params.push(
-            llvm_type_in(context, *ty, closures, values, enums)
+            storage_type_in(context, *ty, closures, values, enums)
                 .expect("a callable parameter cannot be Void")
                 .into(),
         );
@@ -892,6 +892,21 @@ fn debug_type<'ctx>(builder: &DebugInfoBuilder<'ctx>, ty: ir::IrType) -> DIType<
         .create_basic_type(name, size, encoding, DIFlags::PUBLIC)
         .expect("Zirk debug type has a non-empty name")
         .as_type()
+}
+
+/// The type of a slot or parameter. `Never` has no value, but `fn f(x: Never)`
+/// is a valid declaration that nothing can call, so it takes an empty one.
+fn storage_type_in<'ctx>(
+    context: &'ctx Context,
+    ty: ir::IrType,
+    closures: &[ir::ClosureLayout],
+    values: &[ir::ValueLayout],
+    enums: &[ir::EnumLayout],
+) -> Option<BasicTypeEnum<'ctx>> {
+    if ty == ir::IrType::Never {
+        return Some(context.struct_type(&[], false).into());
+    }
+    llvm_type_in(context, ty, closures, values, enums)
 }
 
 /// The LLVM type of an IR type, resolving closure and value layouts against
@@ -1764,7 +1779,7 @@ fn declare_function<'ctx>(
         .params
         .iter()
         .map(|slot| {
-            llvm_type_in(
+            storage_type_in(
                 context,
                 function.slots[slot.0 as usize].ty,
                 closures,
@@ -2141,7 +2156,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // unnecessary (design D2).
         self.builder.position_at_end(self.blocks[&function.entry]);
         for (index, slot) in function.slots.iter().enumerate() {
-            let ty = llvm_type_in(
+            let ty = storage_type_in(
                 self.context,
                 slot.ty,
                 &self.module.closures,

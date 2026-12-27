@@ -1,0 +1,69 @@
+import { assert, expect, AssertionError } from std.testing;
+import { stdout } from std.io;
+
+class Box { construct(value: Int32) { this.value = value; } value: Int32; }
+class NotFound implements Throwable {
+    construct() { }
+    message(): String { return "missing row"; }
+    code(): String { return "NOT_FOUND"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+fn fail(): Void throws NotFound { throw NotFound(); }
+type Spot = { x: Int32 };
+enum Mark { At(spot: Int32) }
+fn matching<T>(left: T, right: T): Void { assert.equal(left, right); }
+fn good(): Result<Int32, String> { return Ok(3); }
+fn bad(): Result<Int32, String> { return Error("no"); }
+
+inmut nothing: Array<Int32> = [];
+inmut big: UInt64 = 3;
+inmut box = Box(1);
+inmut same = box;
+inmut other = Box(1);
+inmut absent: Int32? = null;
+inmut present: Int32? = 4;
+assert.equal(2 + 1, 3);
+assert.equal(big, 3);
+assert.not_equal("a", "b");
+assert.equal((1, "a"), (1, "a"));
+assert.equal([1, 2], [1, 2]);
+assert.not_equal([1, 2], [2, 1]);
+assert.equal(Mark.At(1), Mark.At(1));
+inmut spot: Spot = { x: 1 };
+assert.equal(spot, spot);
+matching(Mark.At(2), Mark.At(2));
+matching([spot], [spot]);
+assert.identical(box, same);
+assert.not_identical(box, other);
+assert.is_true(1 < 2);
+assert.is_false(2 < 1);
+assert.is_null(absent);
+assert.is_not_null(present);
+assert.contains([1, 2, 3], 2);
+assert.contains("hello", "ell");
+assert.empty(nothing);
+assert.length([1, 2], 2);
+assert.sequence_equal([1, 2, 3], [1, 2, 3]);
+assert.approx(0.1 + 0.2, 0.3, tolerance: 0.000001);
+assert.is_ok(good());
+assert.is_error(bad());
+assert.throws<NotFound>((): Void => { fail(); });
+assert.throws<NotFound>((): Void => { fail(); }, code: "NOT_FOUND", message: "missing row");
+assert.all([
+    (): Void => assert.equal(1, 1),
+    (): Void => assert.is_true(true),
+]);
+expect(3).to_equal(3);
+expect(3).to_not_equal(4);
+expect(true).to_be_true();
+expect(false).to_be_false();
+expect(absent).to_be_null();
+expect(present).to_not_be_null();
+expect([1, 2]).to_contain(1);
+expect(nothing).to_be_empty();
+expect([1]).to_have_length(1);
+expect(good()).to_be_ok(3);
+expect(bad()).to_be_error();
+expect((): Void => { fail(); }).to_throw<NotFound>();
+stdout.println("all passed");
