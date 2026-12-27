@@ -1089,10 +1089,7 @@ impl Checker<'_> {
     fn snapshot(&mut self, rewrite: &mut Rewrite, subject: &Expr) {
         let value = self.evaluate(rewrite, subject, None);
         let ty = value.ty.without_null();
-        if value.literal.is_none()
-            && !ty.is_unknown()
-            && !self.has_scalar_text(ty)
-        {
+        if value.literal.is_none() && !ty.is_unknown() && !self.has_scalar_text(ty) {
             let name = self.name(value.ty);
             self.error(
                 codes::ASSERTION,

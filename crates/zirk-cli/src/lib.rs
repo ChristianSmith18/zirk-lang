@@ -16,6 +16,7 @@ pub mod frontend;
 #[cfg(feature = "backend")]
 pub mod generator;
 pub mod initializer;
+pub mod lint;
 mod manifest_edit;
 mod manifest_parser;
 pub mod modules;

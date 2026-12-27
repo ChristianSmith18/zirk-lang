@@ -263,7 +263,10 @@ fn a_snapshot_of_a_value_without_text_is_a_compile_error() {
     );
     let (accepted, errors) = check(&directory, "a.spec.zrk");
     assert!(!accepted);
-    assert!(errors.contains("has no text to store in a snapshot"), "{errors}");
+    assert!(
+        errors.contains("has no text to store in a snapshot"),
+        "{errors}"
+    );
     let _ = std::fs::remove_dir_all(directory);
 }
 

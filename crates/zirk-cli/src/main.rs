@@ -18,7 +18,6 @@ use std::io::IsTerminal;
 #[cfg(feature = "backend")]
 use std::path::PathBuf;
 use zirk_cli::{codes, frontend};
-use zirk_diagnostics::Phase;
 use zirk_runtime_core::display::escape_display;
 
 #[cfg(feature = "backend")]
@@ -86,26 +85,19 @@ fn dispatch(args: &[String]) -> i32 {
         }
 
         Some("new") => new_project(&args[1..]),
+        Some("lint") => lint(&args[1..]),
         Some("add") => add(&args[1..]),
         Some("remove") => remove(&args[1..]),
         Some("test") => test(&args[1..]),
         Some("bench") => bench(&args[1..]),
 
-        // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
-        Some(later @ ("lint" | "doc")) => {
-            let phase = match later {
-                "lint" => Phase::NINE,
-                _ => Phase::SEVEN,
-            };
-            fail(
-                codes::NOT_IMPLEMENTED,
-                &format!("`zirk {later}` is not implemented yet"),
-                "the subcommand exists in the specification but arrives later",
-                Some(&format!(
-                    "it arrives in Phase {phase}; see docs/init/ZIRK_ROADMAP.md"
-                )),
-            )
-        }
+        // In the specification and not delivered yet.
+        Some("doc") => fail(
+            codes::NOT_IMPLEMENTED,
+            "`zirk doc` is not implemented yet",
+            "the subcommand exists in the specification but arrives later",
+            None,
+        ),
 
         Some(other) => fail(
             codes::INVALID_USAGE,
@@ -739,6 +731,69 @@ fn collect_format_targets(path: &std::path::Path, output: &mut Vec<std::path::Pa
             output.push(child);
         }
     }
+}
+
+fn lint(args: &[String]) -> i32 {
+    let mut json = false;
+    let mut fail_on_warning = true;
+    let mut targets = Vec::new();
+    for arg in args {
+        match arg.as_str() {
+            "--json" => json = true,
+            "--fail-on=warning" => fail_on_warning = true,
+            "--fail-on=error" => fail_on_warning = false,
+            other if other.starts_with("--color=") => {}
+            other if other.starts_with('-') => {
+                return fail(
+                    codes::INVALID_USAGE,
+                    "unknown option",
+                    &format!("`zirk lint` has no option `{}`", escape_display(other)),
+                    Some("write `zirk lint [--json] [--fail-on=warning|error] [path]...`"),
+                );
+            }
+            other => targets.push(std::path::PathBuf::from(other)),
+        }
+    }
+    if targets.is_empty() {
+        targets.push(".".into());
+    }
+    let color = frontend::resolve_color(color_choice(args).as_deref());
+    let mut paths = Vec::new();
+    for target in &targets {
+        if let Err(error) = zirk_cli::lint::sources_of(target, &mut paths) {
+            return fail(
+                codes::UNREADABLE_FILE,
+                "could not list the sources",
+                &escape_display(&format!("{}: {error}", target.display())),
+                None,
+            );
+        }
+    }
+    let mut sources = zirk_diagnostics::SourceMap::new();
+    let mut sink = zirk_diagnostics::DiagnosticSink::new();
+    for path in paths {
+        let name = path
+            .strip_prefix(".")
+            .unwrap_or(&path)
+            .display()
+            .to_string();
+        let name = escape_display(&name).into_owned();
+        match std::fs::read_to_string(&path) {
+            Ok(text) => zirk_cli::lint::lint(&mut sources, name, text, &mut sink),
+            Err(error) => {
+                return fail(
+                    codes::UNREADABLE_FILE,
+                    "could not read a source file",
+                    &format!("{name}: {error}"),
+                    None,
+                );
+            }
+        }
+    }
+    if !sink.is_empty() {
+        eprint!("{}", frontend::render(&sink, json, color));
+    }
+    i32::from(sink.has_errors() || (fail_on_warning && !sink.is_empty()))
 }
 
 fn check(args: &[String]) -> i32 {
@@ -1481,6 +1536,7 @@ fn help() {
     println!();
     println!("Subcommands:");
     println!("  check <file>       validate the frontend only");
+    println!("  lint [path]...     report likely mistakes (--json, --fail-on=error)");
     println!("  openapi [project-or-source] [--output FILE]  emit checked route API metadata");
     #[cfg(feature = "backend")]
     println!("  generate [project] [--check]  run locked project generators explicitly");

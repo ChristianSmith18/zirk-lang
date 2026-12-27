@@ -1,6 +1,6 @@
 # CLI
 
-The implemented CLI includes `init`, `new`, `add`, `remove`, `run`, `build`,
+The implemented CLI includes `init`, `new`, `add`, `remove`, `lint`, `run`, `build`,
 `check`, `test`, `bench`, `format`, `migrate`,
 `package create|verify`, `publish`, dependency resolution commands, and
 `permissions inspect|diff|approve|revoke|history`.
@@ -65,6 +65,27 @@ Creates the directory `<name>` with an application manifest, `src/main.zrk`, a
 module it imports, one test and a `.gitignore`, so that `zirk run` and
 `zirk test` work inside it. The name is one directory name; a directory that
 exists and is not empty is refused. The project appears whole or not at all.
+
+## Lint sources
+
+```bash
+zirk lint [--json] [--fail-on=warning|error] [path]...
+```
+
+`lint` reads the `.zrk` files under each path, the current directory by
+default, without their dependencies and without running them. A file that does
+not parse gets its syntax errors. Findings are warnings in the same form as
+`check` diagnostics, and by default any of them gives a nonzero status.
+
+| Rule | Reports |
+| --- | --- |
+| `unused-binding` | a `mut` or `inmut` name that is never read; `_name` is exempt |
+| `unused-import` | an imported name the file never mentions |
+| `empty-catch` | a `catch` with no statements and no comment saying why |
+
+`// lint: allow(rule, rule)` allows those rules on its line, or on the next one
+when the comment stands alone. A suppression that hides nothing is reported as
+`unused-suppression`.
 
 ## Run declared framework generators
 

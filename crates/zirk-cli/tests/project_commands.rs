@@ -56,6 +56,8 @@ fn a_new_project_runs_passes_its_test_and_is_canonical() {
     assert!(output.contains("1 passed"), "{output}");
     let (status, output) = zirk(&project, &["format", "--check", "src"]);
     assert_eq!(status, 0, "{output}");
+    let (status, output) = zirk(&project, &["lint"]);
+    assert_eq!((status, output.as_str()), (0, ""), "{output}");
     let _ = std::fs::remove_dir_all(parent);
 }
 
@@ -207,4 +209,32 @@ fn a_change_that_fails_leaves_both_files_as_they_were() {
     assert_eq!(status, 0, "{output}");
     check((read(&app, ".zkinit"), read(&app, "zirk.lock")));
     let _ = std::fs::remove_dir_all(root);
+}
+
+#[test]
+fn lint_reports_findings_in_both_forms_and_chooses_what_fails() {
+    let project = directory("lint");
+    std::fs::write(
+        project.join("a.zrk"),
+        "fn f(): Void {\n    inmut unread = 1;\n}\n",
+    )
+    .expect("write");
+
+    let (status, output) = zirk(&project, &["lint"]);
+    assert_eq!(status, 1, "{output}");
+    assert!(
+        output.contains("unused-binding") && output.contains("a.zrk:2:11"),
+        "{output}"
+    );
+    let (status, output) = zirk(&project, &["lint", "--json", "a.zrk"]);
+    assert_eq!(status, 1, "{output}");
+    assert!(output.contains("\"code\":\"unused-binding\""), "{output}");
+    let (status, output) = zirk(&project, &["lint", "--fail-on=error"]);
+    assert_eq!(status, 0, "{output}");
+    assert!(output.contains("unused-binding"), "{output}");
+
+    std::fs::write(project.join("b.zrk"), "fn (\n").expect("write");
+    let (status, output) = zirk(&project, &["lint", "--fail-on=error"]);
+    assert_eq!(status, 1, "{output}");
+    let _ = std::fs::remove_dir_all(project);
 }
