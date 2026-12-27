@@ -5,7 +5,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 1.1 Build one lazy adapter end to end on `Iterator<T>`, for a list and for a user class that only implements `next`, and record in `design.md` D2 which mechanism was used; verify deferred execution and declared-method precedence in both engines.
 - [x] 1.2 Add eager `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, and `zip` to `Array`, `List`, and `Range`; verify results, families, clamping, negative counts, and short circuits.
 - [x] 1.3 Add stable `sort_with`; verify stability, a throwing comparator, and an inconsistent comparator.
-- [ ] 1.4 Add `to_list`, `to_array`, `to_set`, and `to_map` across families; verify order, duplicates, independence, and the diagnostic for keys that are not admitted.
+- [x] 1.4 Add `to_list`, `to_array`, `to_set`, and `to_map` across families; verify order, duplicates, independence, and the diagnostic for keys that are not admitted.
 - [ ] 1.5 Deliver the lazy adapters; verify laziness, single pass, permanent `Done`, invalidation, chunk remainders, and collector stress.
 - [ ] 1.6 Deliver the iterator terminals; verify empty sources, `EmptyIterationError`, unequal `zip_exact`, and constant adapter storage over a long source.
 - [ ] 1.7 Deliver the remaining `Array` and `List` members: `fill`, `copy_from`, `remove_at`, `splice`, `clear`, slice replacement, and `sort_unstable`; verify bounds, unequal lengths, overlapping sources, and unchanged contents after a failure.

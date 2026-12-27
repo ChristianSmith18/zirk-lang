@@ -179,20 +179,26 @@ Dynamically sized ordered sequence; keeps insertion order and supports eager cha
 | `l.clear()` | `Void` | Logical emptying; no capacity promise | specified |
 | `l.get(i)` | `Result<T, IndexOutOfBoundsError>` (or `T?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `l.contains(v)` | `Boolean` | Membership | implemented |
-| `l.find(pred)` | `T?` | First matching element | specified |
+| `l.find(pred)` | `T?` | First matching element | implemented |
+| `l.position(predicate)` | `UInt64?` | Index of the first matching element | implemented |
+| `l.any(predicate)` / `l.all(predicate)` | `Boolean` | Stop at the first deciding element | implemented |
+| `l.zip(other)` | `List<Tuple<T, U>>` | Pair elements, ending with the shorter input | implemented |
 | `l.map(fn)` | `List<U>` | Eager transform; `U` from `fn` return | implemented |
 | `l.filter(fn)` | `List<T>` | Eager selection | implemented |
 | `l.for_each(fn)` | `Void` | Eager side-effecting traversal | implemented |
-| `l.flat_map(fn)` | `List<U>` | Map then flatten one level | specified |
+| `l.flat_map(fn)` | `List<U>` | Map then flatten one level | implemented |
 | `l.reduce(initial, fn)` | `U` | Left fold over elements | implemented |
 | `l.sum()` / `l.count()` | numeric `T` / `Int32` | Numeric sum / element count | implemented |
-| `l.take(n)` | `List<T>` | First `n` elements, or fewer | specified |
-| `l.skip(n)` | `List<T>` | Elements after the first `n` | specified |
+| `l.take(n)` | `List<T>` | First `n` elements, or fewer | implemented |
+| `l.skip(n)` | `List<T>` | Elements after the first `n` | implemented |
 | `l.reverse()` | `Void` | Reverse this list in place | implemented |
 | `l.first()` / `l.last()` / `l.pop()` | `T?` | Read endpoints or remove the last item | implemented |
-| `l.to_array()` | `Array<T>` | Materializes as a fixed array | specified |
-| `l.to_set()` | `Set<T>` | Materializes as a set (`T` must satisfy `Hash` + `Equal`) | specified |
+| `l.to_array()` | `Array<T>` | Materializes as a fixed array | implemented |
+| `l.to_set()` | `Set<T>` | Materializes as a set (`T` must satisfy `Hash` + `Equal`) | implemented |
+| `l.to_list()` | `List<T>` | Independent copy | implemented |
+| `l.to_map()` | `Map<K, V>` | From two-element tuples; a later key replaces the value | implemented |
 | `l.sort()` / `l.sort_by(cmp)` | `Void` | Stable natural or comparator sort in place | implemented |
+| `l.sort_with(comparator)` | `Void` | Stable sort by a negative, zero or positive result | implemented |
 | `l.collect()` | `List<T>` | Materialize a sequence pipeline as a list | implemented |
 | `l.iterator()` | `Iterator<T>` | Lazy single-pass iterator | implemented |
 | `l.clone()` | `List<T>` | Independent logical copy | implemented |
@@ -230,8 +236,10 @@ inmut eager_from_lazy: List<String> = users
 > `is_empty`, and `for ... in`. Pre-populated `List(e0, …)` literals are also
 > implemented. Eager `map`, `filter`, `for_each`, `reduce`, `sum`, `count`,
 > in-place `reverse`/`sort`, `first`, `last`, `pop`, and sequence `collect()`
-> are delivered. `flat_map`, `take`, `skip`, and family conversions
-> (`to_array`, `to_set`) remain specified.
+> are delivered, as are `flat_map`, `take`, `skip`, `zip`, `any`, `all`,
+> `find`, `position`, `sort_with`, and the family conversions (`to_list`,
+> `to_array`, `to_set`, `to_map`). `take` and `skip` clamp to the length and
+> raise `InvalidArgumentError` for a negative count.
 
 ---
 

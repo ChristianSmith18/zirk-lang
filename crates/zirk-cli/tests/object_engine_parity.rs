@@ -2250,3 +2250,12 @@ fn collections_sort_with_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_sort_with.out"),
     );
 }
+
+#[test]
+fn collections_conversions_match_native_and_interpreter() {
+    assert_parity(
+        "collections_conversions",
+        include_str!("corpus/valid/collections_conversions.zrk"),
+        include_str!("corpus/valid/collections_conversions.out"),
+    );
+}

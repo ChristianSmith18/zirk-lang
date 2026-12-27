@@ -62,8 +62,8 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 | `s.is_subset_of(other)` / `is_superset_of(other)` / `is_disjoint(other)` | `Boolean` | Relation queries | implemented |
 | `s.filter(fn)` | `Set<T>` | Eager selection | specified |
 | `s.map(fn)` | `List<U>` | Eager transform (returns `List` because `U` may not be hashable) | specified |
-| `s.to_list()` | `List<T>` | Materializes as a list | specified |
-| `s.to_array()` | `Array<T>` | Materializes as an array | specified |
+| `s.to_list()` | `List<T>` | Materializes as a list | implemented |
+| `s.to_array()` | `Array<T>` | Materializes as an array | implemented |
 | `for value in s` | `T` per iteration | Insertion-order snapshot | implemented |
 | `s.clone()` | `Set<T>` | Independent set | specified |
 | `s.to_string()` | `String` | Rendering | implemented |

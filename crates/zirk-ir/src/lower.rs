@@ -10456,7 +10456,12 @@ impl<'a> FunctionLowering<'a> {
                 stmt.span,
             );
             self.emit_effect(InstKind::Store(version_slot, version), stmt.span);
-            let element = self.module.list_types[id as usize];
+            // Inside a specialized generic body the checked id still names
+            // the type parameter; the lowered type has the concrete element.
+            let element = match iterable_ty {
+                IrType::List(concrete) => self.module.list_types[concrete as usize],
+                _ => self.module.list_types[id as usize],
+            };
             (
                 deque,
                 iterable_ty,

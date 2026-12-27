@@ -17539,3 +17539,31 @@ fn collections_prefixed_names_are_reserved_only_beside_the_bundled_pipeline() {
         output.stderr
     );
 }
+
+#[test]
+fn collections_conversions_reject_keys_that_are_not_admitted() {
+    let output = zirk_with_env(
+        "import { List } from std.collections;\n\
+         fn main(): Void {\n\
+             mut inner: List<Int32> = [1];\n\
+             mut outer: List<List<Int32>> = [inner];\n\
+             mut pairs: List<Tuple<List<Int32>, Int32>> = [(inner, 1)];\n\
+             inmut set: Set<List<Int32>> = outer.to_set();\n\
+             inmut map: Map<List<Int32>, Int32> = pairs.to_map();\n\
+         }\n\
+         main();\n",
+        "collections_unadmitted_keys",
+        &[],
+    );
+    assert_ne!(output.status, 0);
+    for expected in [
+        "`Set` cannot use `List<Int32>` as its element type",
+        "`Map` cannot use `List<Int32>` as its key type",
+    ] {
+        assert!(
+            output.stderr.contains(expected),
+            "stderr:\n{}",
+            output.stderr
+        );
+    }
+}

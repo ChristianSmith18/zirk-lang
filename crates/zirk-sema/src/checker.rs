@@ -11640,6 +11640,21 @@ impl<'a> Checker<'a> {
                 self.array_types[expected_id as usize],
                 subst,
             ),
+            (Base::Set(actual_id), Base::Set(expected_id)) => self.type_matches_with_subst(
+                self.set_types[actual_id as usize],
+                self.set_types[expected_id as usize],
+                subst,
+            ),
+            // These share the element table of `List`.
+            (Base::Deque(actual_id), Base::Deque(expected_id))
+            | (Base::Queue(actual_id), Base::Queue(expected_id))
+            | (Base::Stack(actual_id), Base::Stack(expected_id))
+            | (Base::PriorityQueue(actual_id), Base::PriorityQueue(expected_id)) => self
+                .type_matches_with_subst(
+                    self.list_types[actual_id as usize],
+                    self.list_types[expected_id as usize],
+                    subst,
+                ),
             (Base::Tuple(actual_id), Base::Tuple(expected_id)) => {
                 let actual_elements = &self.tuple_types[actual_id as usize].elements;
                 let expected_elements = &self.tuple_types[expected_id as usize].elements;
@@ -38257,6 +38272,24 @@ impl<'a> Checker<'a> {
                         call_span,
                         name,
                     );
+                }
+            }
+            // These share the element table of `List`; the family still has
+            // to be the declared one.
+            Base::Deque(element)
+            | Base::Queue(element)
+            | Base::Stack(element)
+            | Base::PriorityQueue(element) => {
+                let actual = actual.without_null().base;
+                if let Base::Deque(found)
+                | Base::Queue(found)
+                | Base::Stack(found)
+                | Base::PriorityQueue(found) = actual
+                    && std::mem::discriminant(&actual) == std::mem::discriminant(&declared.base)
+                {
+                    let declared = self.list_types[element as usize];
+                    let found = self.list_types[found as usize];
+                    self.unify_declared_with_actual(declared, found, substitution, call_span, name);
                 }
             }
             Base::Range(declared) => {
