@@ -20194,6 +20194,27 @@ fn a_precompiled_package_keeps_its_names_apart_from_the_programs() {
 }
 
 #[test]
+fn a_precompiled_package_and_the_program_compare_their_own_records() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_equality",
+        "",
+        "type Label = { text: String };\n\
+         share fn alike(): Boolean { inmut a: Label = { text: \"a\" }; inmut b: Label = { text: \"a\" }; return a == b; }\n",
+        "import { alike } from acme.pre;\n\
+         import { stdout } from std.io;\n\
+         type Size = { width: Int32 };\n\
+         fn differ(): Boolean { inmut a: Size = { width: 1 }; inmut b: Size = { width: 2 }; return a != b; }\n\
+         stdout.println(alike());\n\
+         stdout.println(differ());\n",
+    );
+
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\ntrue\n");
+}
+
+#[test]
 fn a_program_contract_named_like_a_library_contract_is_the_programs_own() {
     let output = zirk_with_env(
         "import { stdout } from std.io;\n\

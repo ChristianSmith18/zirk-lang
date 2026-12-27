@@ -55,6 +55,11 @@ only compatible properties and methods common to all alternatives are
 available. A stable discriminant can narrow a branch; writes or effects that
 may mutate the tested path invalidate the refinement.
 
+A value narrowed to a literal is used as its base type: it can be printed,
+computed with, converted and passed as an `Int32`, a `String` and so on. The
+literal still counts for exhaustiveness, for assignment to a literal union and
+for rejecting a comparison between values narrowed to different literals.
+
 ## API
 
 A union admits a value of any listed alternative; `T?` is `T | Null`. The

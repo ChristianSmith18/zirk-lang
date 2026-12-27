@@ -11824,41 +11824,15 @@ impl<'a> FunctionLowering<'a> {
                 result
             }
 
-            // `x == y` / `x != y` where both operands are tuples: tuple
-            // equality is defined by their elements (the check just above
-            // only ever matches `IrType::Object`, never `IrType::Value`),
-            // so this is the only place its comparison is built — a
-            // conjunction of per-field comparisons, generated at this call
-            // site rather than through a synthesized per-type function.
-            ast::Expr::Binary(e)
-                if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
-                    && matches!(self.type_of(&e.left, e.left.span()), IrType::Value(_)) =>
-            {
-                self.lower_tuple_equality(e, span)
-            }
-
+            // Values with content compare it, whatever their representation.
             ast::Expr::Binary(e)
                 if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
                     && !matches!(&*e.right, ast::Expr::Null(_))
                     && !matches!(&*e.left, ast::Expr::Null(_))
-                    && Self::has_content_equality(self.type_of(&e.left, e.left.span())) =>
+                    && self.value_equality_type(&e.left).is_some() =>
             {
-                let ty = self.type_of(&e.left, e.left.span());
-                let held = self.lower_and_hold(&e.left, self.opens_blocks(&e.right));
-                let right = self.lower_expr_as(&e.right, ty);
-                let left = self.reload(held, e.left.span());
-                let result = self.lower_content_equality(ty, left, right, span);
-                if e.op == ast::BinaryOp::NotEq {
-                    return self.emit(
-                        InstKind::Unary {
-                            op: UnaryOp::Not,
-                            operand: result,
-                        },
-                        IrType::Boolean,
-                        span,
-                    );
-                }
-                result
+                let ty = self.value_equality_type(&e.left).expect("checked above");
+                self.lower_value_equality(e, ty, span)
             }
 
             ast::Expr::Binary(e)
@@ -15670,192 +15644,6 @@ impl<'a> FunctionLowering<'a> {
 
         self.current = continue_block;
         self.emit(InstKind::Load(result), IrType::Boolean, span)
-    }
-
-    /// Lowers `x == y` / `x != y` between two tuple values: both
-    /// operands are lowered once, then compared field by field through
-    /// [`Self::lower_tuple_field_conjunction`]; `!=` is the same comparison
-    /// negated, the same split every other `Eq`/`NotEq` lowering in this
-    /// file already uses.
-    fn lower_tuple_equality(&mut self, expr: &ast::BinaryExpr, span: Span) -> Operand {
-        let held = self.lower_and_hold(&expr.left, self.opens_blocks(&expr.right));
-        let right = self.lower_expr(&expr.right);
-        let left = self.reload(held, expr.left.span());
-
-        let IrType::Value(id) = self.type_of(&expr.left, expr.left.span()) else {
-            unreachable!("this arm only ever matches a tuple left operand")
-        };
-
-        let result = self.lower_tuple_field_conjunction(id, left, right, span);
-
-        if expr.op == ast::BinaryOp::NotEq {
-            return self.emit(
-                InstKind::Unary {
-                    op: UnaryOp::Not,
-                    operand: result,
-                },
-                IrType::Boolean,
-                span,
-            );
-        }
-        result
-    }
-
-    /// ANDs together every element's equality between tuples of the same
-    /// layout `id`, short-circuiting on the first
-    /// difference — the same block-per-decision shape
-    /// [`Self::lower_short_circuit`] uses for `&&`, generalized here from
-    /// two operands to however many fields the type declares (design D1).
-    ///
-    /// An empty tuple is trivially equal to another empty tuple.
-    fn lower_tuple_field_conjunction(
-        &mut self,
-        id: u32,
-        left: Operand,
-        right: Operand,
-        span: Span,
-    ) -> Operand {
-        let fields = self.module.values[id as usize].fields.clone();
-        if fields.is_empty() {
-            return self.emit(InstKind::ConstBool(true), IrType::Boolean, span);
-        }
-
-        // Every field but the last is read from a different block than the
-        // one before it (the short-circuit branch below moves the
-        // insertion point) — an IR value does not cross blocks in this
-        // representation, so `left`/`right` themselves are spilled to a
-        // slot here and reloaded fresh at each field access, the same
-        // `Self::lower_and_hold`/`reload` pattern used everywhere else an
-        // earlier operand is held across a branch.
-        let value_ty = IrType::Value(id);
-        let left_slot = self.declare_slot("<structeq.left>", value_ty, span);
-        let right_slot = self.declare_slot("<structeq.right>", value_ty, span);
-        self.emit_effect(InstKind::Store(left_slot, left), span);
-        self.emit_effect(InstKind::Store(right_slot, right), span);
-
-        let result = self.declare_slot("<structeq>", IrType::Boolean, span);
-        let continue_block = self.new_block();
-
-        for (index, field) in fields.iter().enumerate() {
-            let left = self.emit(InstKind::Load(left_slot), value_ty, span);
-            let right = self.emit(InstKind::Load(right_slot), value_ty, span);
-            let l_field = self.emit(
-                InstKind::LoadField {
-                    object: left,
-                    index: index as u32,
-                },
-                field.ty,
-                span,
-            );
-            let r_field = self.emit(
-                InstKind::LoadField {
-                    object: right,
-                    index: index as u32,
-                },
-                field.ty,
-                span,
-            );
-            let field_eq = self.lower_tuple_field_equality(field.ty, l_field, r_field, span);
-
-            if index + 1 == fields.len() {
-                // The last field decides the whole result outright, however
-                // it came out — nothing left to short-circuit against.
-                self.emit_effect(InstKind::Store(result, field_eq), span);
-                self.terminate(Terminator::Jump(continue_block));
-            } else {
-                let rest_block = self.new_block();
-                let false_block = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: field_eq,
-                    then_block: rest_block,
-                    else_block: false_block,
-                });
-
-                self.current = false_block;
-                let false_val = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
-                self.emit_effect(InstKind::Store(result, false_val), span);
-                self.terminate(Terminator::Jump(continue_block));
-
-                self.current = rest_block;
-            }
-        }
-
-        self.current = continue_block;
-        self.emit(InstKind::Load(result), IrType::Boolean, span)
-    }
-
-    /// One element's equality, as part of a tuple's
-    /// derived comparison — `left`/`right` are that field already loaded
-    /// from both operands.
-    ///
-    /// A nested tuple element recurses the same way its own
-    /// top-level `==` would (design D1); a `class` reference compares by
-    /// whatever the existing rule for that class's own `==` already is —
-    /// its own `_equals` if declared, `is` identity otherwise (design D2,
-    /// confirmed against `Checker::operator_method_of`'s own resolution —
-    /// there is no error here the way a bare top-level `x == y` between two
-    /// `class` instances with no `_equals` gets: the checker's own
-    /// `structural_equality_unsupported_field` already lets a `class` field
-    /// through unconditionally, precisely because this is what it resolves
-    /// to). Every other field type reaching here (a scalar, `String`,
-    /// `Char`, or a payload-less enum) is exactly what the ordinary
-    /// `Binary { op: Eq }` shape already compares correctly on its own —
-    /// the same instruction the pre-existing generic `Eq`/`NotEq` lowering
-    /// arm emits for those types outside a `record` too.
-    fn lower_tuple_field_equality(
-        &mut self,
-        field_ty: IrType,
-        left: Operand,
-        right: Operand,
-        span: Span,
-    ) -> Operand {
-        match field_ty {
-            IrType::Value(id) => self.lower_tuple_field_conjunction(id, left, right, span),
-            ty if Self::has_content_equality(ty) => {
-                self.lower_content_equality(ty, left, right, span)
-            }
-            IrType::Nullable(_) => self.lower_nullable_equality(field_ty, left, right, span),
-            IrType::Object(id) => {
-                if let Some(method) = self.checked.classes[id as usize].method("_equals") {
-                    let symbol = class_body_symbol(self.checked, id, method);
-                    let returns = self.ir_type(method.returns);
-                    let param = method.params.first().map(|p| self.ir_type(p.ty));
-                    let right = match param {
-                        Some(expected @ IrType::Nullable(base)) => {
-                            self.emit(InstKind::Wrap { base, value: right }, expected, span)
-                        }
-                        _ => right,
-                    };
-                    self.emit(
-                        InstKind::Call {
-                            callee: symbol,
-                            args: vec![left, right],
-                        },
-                        returns,
-                        span,
-                    )
-                } else {
-                    self.emit(
-                        InstKind::Binary {
-                            op: BinaryOp::Identical,
-                            left,
-                            right,
-                        },
-                        IrType::Boolean,
-                        span,
-                    )
-                }
-            }
-            _ => self.emit(
-                InstKind::Binary {
-                    op: BinaryOp::Eq,
-                    left,
-                    right,
-                },
-                IrType::Boolean,
-                span,
-            ),
-        }
     }
 
     /// Lowers `a ?? b` into an explicit null check with two blocks.
@@ -29993,6 +29781,7 @@ impl<'a> FunctionLowering<'a> {
         if !matches!(source_ty.base, Base::Array(_) | Base::List(_)) {
             return None;
         }
+        let element_sema = self.element_sema_type(*source_ty);
         let receiver_ty = self.type_of(&field.object, field.object.span());
         let element_ty = match receiver_ty {
             IrType::Array(_) | IrType::List(_) => self.array_list_element_type(receiver_ty),
@@ -30213,7 +30002,13 @@ impl<'a> FunctionLowering<'a> {
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
                 let needle = self.lower_expr_as(&call.args[0].value, element_ty);
                 let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                Some(self.lower_sequence_contains(receiver, receiver_ty, element_ty, needle, span))
+                Some(self.lower_sequence_contains(
+                    receiver,
+                    receiver_ty,
+                    (element_ty, element_sema),
+                    needle,
+                    span,
+                ))
             }
             ("reverse", 0, IrType::Array(_) | IrType::List(_)) => {
                 self.lower_sequence_reverse(receiver, receiver_ty, element_ty, span);
@@ -32044,7 +31839,7 @@ impl<'a> FunctionLowering<'a> {
         &mut self,
         receiver: Operand,
         receiver_ty: IrType,
-        element_ty: IrType,
+        (element_ty, element_sema): (IrType, Option<Type>),
         needle: Operand,
         span: Span,
     ) -> Operand {
@@ -32116,8 +31911,8 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
-        let needle = Self::emit_ptr(this, InstKind::Load(needle_slot), element_ty, span);
-        let equal = self.lower_tuple_field_equality(element_ty, value, needle, span);
+        let other = self.emit(InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.emit_element_equals((element_ty, element_sema), value, other, span);
         self.terminate(Terminator::Branch {
             condition: equal,
             then_block: found,

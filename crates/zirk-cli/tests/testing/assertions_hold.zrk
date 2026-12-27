@@ -10,6 +10,9 @@ class NotFound implements Throwable {
     stack_trace(): StackTrace { return StackTrace(); }
 }
 fn fail(): Void throws NotFound { throw NotFound(); }
+type Spot = { x: Int32 };
+enum Mark { At(spot: Int32) }
+fn matching<T>(left: T, right: T): Void { assert.equal(left, right); }
 fn good(): Result<Int32, String> { return Ok(3); }
 fn bad(): Result<Int32, String> { return Error("no"); }
 
@@ -24,6 +27,13 @@ assert.equal(2 + 1, 3);
 assert.equal(big, 3);
 assert.not_equal("a", "b");
 assert.equal((1, "a"), (1, "a"));
+assert.equal([1, 2], [1, 2]);
+assert.not_equal([1, 2], [2, 1]);
+assert.equal(Mark.At(1), Mark.At(1));
+inmut spot: Spot = { x: 1 };
+assert.equal(spot, spot);
+matching(Mark.At(2), Mark.At(2));
+matching([spot], [spot]);
 assert.identical(box, same);
 assert.not_identical(box, other);
 assert.is_true(1 < 2);

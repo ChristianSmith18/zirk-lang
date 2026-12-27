@@ -79,9 +79,7 @@ impl Checker<'_> {
 
 /// Why a value of some type cannot take part in `==` inside an assertion,
 /// beyond what `==` itself already rejects.
-const NO_GENERIC_EQUALITY: &str = "a type parameter has no equality an assertion can rely on";
-const NO_COLLECTION_EQUALITY: &str = "collections are compared element by element";
-const NO_PAYLOAD_EQUALITY: &str = "a variant with data cannot be compared with `==`";
+const NO_EQUALITY: &str = "`==` has nothing to compare in this type";
 
 /// The statements one `std.testing` call expands to, with what they need to be
 /// built: fresh spans and names inside the call.
@@ -292,31 +290,14 @@ impl Checker<'_> {
         rewrite.interpolated(vec![InterpolatedPart::Expr(operand.expr.clone())])
     }
 
-    fn unsupported_equality(&self, ty: Type) -> Option<&'static str> {
-        match ty.base {
-            Base::Param(_) => Some(NO_GENERIC_EQUALITY),
-            Base::Array(_) | Base::List(_) | Base::Map(_) | Base::Set(_) => {
-                Some(NO_COLLECTION_EQUALITY)
-            }
-            Base::Enum(id) => self.enums[id as usize]
-                .variants
-                .iter()
-                .any(|variant| !variant.associated.is_empty())
-                .then_some(NO_PAYLOAD_EQUALITY),
-            Base::EnumInstance(id) => {
-                let id = self.enum_instances[id as usize].enum_id;
-                self.enums[id as usize]
-                    .variants
-                    .iter()
-                    .any(|variant| !variant.associated.is_empty())
-                    .then_some(NO_PAYLOAD_EQUALITY)
-            }
-            Base::Tuple(id) => self.tuple_types[id as usize]
-                .elements
-                .iter()
-                .find_map(|element| self.unsupported_equality(*element)),
-            _ => None,
+    /// The rule `==` applies; a comparison over type parameters is left to
+    /// the check of the `==` the assertion becomes.
+    fn unsupported_equality(&mut self, ty: Type) -> Option<&'static str> {
+        if self.mentions_type_param(ty, &mut HashSet::new()) {
+            return None;
         }
+        self.lacks_equality(ty, &mut Vec::new(), equality::Compared::Operand)
+            .map(|_| NO_EQUALITY)
     }
 
     /// `left == right` as the assertion needs it, or `false` after reporting

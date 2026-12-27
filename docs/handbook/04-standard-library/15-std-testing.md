@@ -109,10 +109,8 @@ assert.sequence_equal(collection, [1, 2]);
 ```
 
 Equality is the type's ordinary `==`, and identity is `is`. A type without
-equality is a compile error, as it is for `==`. Equality of `Array`, `List`,
-`Map`, `Set`, type parameters and variants with data is also rejected: compare
-ordered collections with `assert.sequence_equal`, and match a variant before
-asserting its data. A failure shows the expected and actual values; a literal is
+equality is a compile error, as it is for `==`; `assert.sequence_equal` compares
+an `Array` with a `List`, or reports the first position that differs. A failure shows the expected and actual values; a literal is
 shown as written, a value without a text form as `<value>`, and a secret as
 `<redacted>`.
 

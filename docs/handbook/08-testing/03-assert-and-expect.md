@@ -23,9 +23,9 @@ when the assertion is inside a helper. Secret values stay `<redacted>`.
 Throwable assertions execute an explicit closure and may check the type, `code:`
 and `message:`.
 
-Equality of `Array`, `List`, `Map`, `Set`, type parameters and variants with data
-is a compile error: use `assert.sequence_equal` for ordered collections, or
-match the variant.
+`assert.equal` accepts exactly the values `==` accepts. `assert.sequence_equal`
+also compares an `Array` with a `List` and reports the first position that
+differs.
 
 ---
 
