@@ -668,9 +668,14 @@ fn a_cancelled_task_stops_waiting_for_a_handler() {
                     crate::executor::current_task_cancel_requested(),
                     Ordering::SeqCst,
                 );
+                // A handler can take a while to end once cancelled.
+                for _ in 0..50 {
+                    crate::executor::yield_now();
+                }
                 0
             });
             join_handler_task(child);
+            assert!(crate::executor::task_is_terminal(child));
             report.store(true, Ordering::SeqCst);
             0
         });

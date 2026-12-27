@@ -180,12 +180,29 @@ fn an_inner_layer_is_held_to_the_expansion_limit() {
 fn input_that_yields_nothing_is_held_to_the_time_budget() {
     // One poll of the codec would read all of it.
     let body = empty_blocks(200_000);
-    let result = bounded(drain(
-        vec![ContentCoding::Gzip],
-        body,
-        Duration::from_millis(1),
-    ));
+    let length = body.len();
+    let (result, read) = bounded(async move {
+        let (input, compressed) = HttpBodyReader::new(HttpStreamingBody::Buffered {
+            bytes: Bytes::from(body),
+            offset: 0,
+        });
+        let budget = Duration::from_millis(1);
+        let mut decoder = decoder_stack(
+            vec![ContentCoding::Gzip],
+            input,
+            Arc::clone(&compressed),
+            budget,
+        );
+        let mut bytes = [0; 1024];
+        let mut spent = Duration::ZERO;
+        let result = read_with_cpu_budget(&mut decoder, &mut bytes, &mut spent, budget)
+            .await
+            .map_err(|error| map_body_reader_error(&error));
+        (result, compressed.load(Ordering::Relaxed))
+    });
     assert_eq!(result, Err(HttpRuntimeError::Timeout));
+    // The budget stopped the codec partway, not once it was done.
+    assert!(read < length / 2, "{read} of {length}");
 }
 
 #[test]
