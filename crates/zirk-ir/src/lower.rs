@@ -6792,13 +6792,11 @@ impl<'a> FunctionLowering<'a> {
                 candidate.iter().all(|base| members.contains(base))
                     && members.iter().all(|base| candidate.contains(base))
             };
-            let id = self
-                .checked
-                .intersections
-                .iter()
-                .position(same)
-                .expect("the checker interned every intersection it type-checked");
-            return Type::of(Base::Intersection(id as u32));
+            // None is interned when a member subsumes the others, as a class
+            // does its contracts: the first written member stands for it.
+            if let Some(id) = self.checked.intersections.iter().position(same) {
+                return Type::of(Base::Intersection(id as u32));
+            }
         }
 
         // Transparent aliases can target a source union. Resolve every member
