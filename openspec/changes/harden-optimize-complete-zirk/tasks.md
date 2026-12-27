@@ -50,15 +50,19 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 8. Compiler defects and examples
 
-- [ ] 8.1 Fix inferred bindings of `Concurrent.of` terminals; verify `first` and its siblings without annotations.
-- [ ] 8.2 Compile tuple patterns in native and interpreted execution with exhaustiveness; verify nested, literal, wildcard, and enum-payload cases.
-- [ ] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
-- [ ] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
+- [x] 8.1 Fix inferred bindings of `Concurrent.of` terminals; verify `first` and its siblings without annotations.
+- [x] 8.2 Compile tuple patterns in native and interpreted execution with exhaustiveness; verify nested, literal, wildcard, and enum-payload cases.
+- [x] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
+- [x] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
 - [ ] 8.5 Reproduce and correct member access on a narrowed nullable scalar, returning a closure that captures variables, and block match arms that end in a discarded call; verify each in native and interpreted execution.
 - [ ] 8.6 Keep declarations a program did not import from colliding with its own: a program class named like an unimported library class must compile, and the library must keep using its own class; verify with `HTTPHeaders` beside `std.http` and `Clock` beside `std.time`, for classes, enums, contracts, aliases, and functions, in native and interpreted execution.
 - [ ] 8.7 Correct reading a nullable member after an early `return` narrows its object, which stores `String?` into a `String`; verify both `if x == null { return; }` and `if x != null { ... }`.
 - [ ] 8.8 Make the runtime-symbol list test cover every symbol lowering can emit, including names built with `format!` and submodules, by comparing the list with the functions the runtime exports; verify that removing an entry fails it.
 - [ ] 8.9 Replace the compiler crashes on calling a method on a `Job`, on `match` over a `Result` in a trait default or field initializer, and on a field initializer inherited from a dependency; verify each compiles or reports a source diagnostic.
+- [ ] 8.10 Honor `?` on built-in generic types such as `List<Int32>?` and `Tuple<..>?` instead of dropping it; verify assignment, narrowing, and rejection of unhandled null.
+- [ ] 8.11 Accept `Int64` literal patterns beyond the `Int32` range and bare literals inside variant payloads, reject adjacent string literals in an expression, and stop the cascading E0415 after a wrong-arity tuple pattern; verify each with a check test.
+- [ ] 8.12 Reconcile the `#override to_string` diagnostics for `Printable` classes and the printing of `Dynamic` values with the string-rendering specification.
+- [ ] 8.13 Verify the demo 60 consumer with a locally published, signed package.
 
 ## 9. Testing tools
 
