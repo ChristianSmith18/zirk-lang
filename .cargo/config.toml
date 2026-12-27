@@ -3,3 +3,8 @@
 # cannot exhaust wasm's default stack and trap with an out-of-bounds memory error.
 [target.wasm32-unknown-unknown]
 rustflags = ["-C", "link-arg=-zstack-size=8388608"]
+
+# Windows gives the main thread 1 MiB, against 8 MiB on Linux and macOS, and
+# compiling the bundled HTTP library overflows it.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "link-arg=/STACK:8388608"]
