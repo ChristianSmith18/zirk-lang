@@ -21,6 +21,9 @@ use zirk_sema::{
     describe,
 };
 
+/// The runtime consent check emitted before a package's native call.
+const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
+
 /// The symbol every `abstract class`'s own method-table slot names (roadmap
 /// Phase 4b) — see `lower`'s own doc comment on the dummy function it
 /// points to.
@@ -498,7 +501,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
 
     let mut module = Module {
         objects,
-        capability_requesters: checked.protected_api_requesters.clone(),
+        source_packages: checked.source_packages.clone(),
         contracts: checked
             .contracts
             .iter()
@@ -3122,6 +3125,7 @@ fn synthesize_native_failure_bodies<'a>(
         (native.service_capacity_error, "E_SERVICE_CAPACITY"),
         (native.service_lifecycle_error, "E_SERVICE_LIFECYCLE"),
         (native.invalid_argument, "E_INVALID_ARGUMENT"),
+        (native.permission_denied, "E_PERMISSION_DENIED"),
     ];
 
     for (class_id, code) in classes {
@@ -7233,11 +7237,6 @@ impl<'a> FunctionLowering<'a> {
     /// the IR performs implicitly: this is where the widening becomes an
     /// instruction.
     fn lower_expr_as(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
-        if let ast::Expr::Call(call) = expr
-            && self.checked.first_plans.contains_key(&call.span)
-        {
-            return self.lower_concurrent_first(call, call.span);
-        }
         if let Some(union_id) = self.union_id_for_ir_type(expected)
             && let Some(actual) = self.checked.expr_types.get(&expr.span()).copied()
         {
@@ -14861,10 +14860,27 @@ impl<'a> FunctionLowering<'a> {
                 let IrType::Value(layout_id) = ty else {
                     unreachable!("a tuple literal has a value layout")
                 };
-                let mut fields = Vec::with_capacity(tuple.elements.len());
-                for element in &tuple.elements {
-                    fields.push(self.lower_expr(element));
-                }
+                // An element may open blocks of its own (a guard, a call that
+                // throws), and values do not cross them: each one waits in a
+                // slot until all are evaluated.
+                let field_tys: Vec<IrType> = self.module.values[layout_id as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty)
+                    .collect();
+                let slots: Vec<(SlotId, IrType)> = tuple
+                    .elements
+                    .iter()
+                    .zip(field_tys)
+                    .map(|(element, field_ty)| {
+                        let value = self.lower_expr_as(element, field_ty);
+                        (self.spill(value, field_ty, element.span()), field_ty)
+                    })
+                    .collect();
+                let fields = slots
+                    .into_iter()
+                    .map(|(slot, field_ty)| self.emit(InstKind::Load(slot), field_ty, span))
+                    .collect();
                 self.emit(
                     InstKind::BuildValue {
                         class: layout_id,
@@ -20291,13 +20307,33 @@ impl<'a> FunctionLowering<'a> {
         let continue_block = self.new_block();
         let mut reachable = false;
 
-        for arm in &expr.arms {
+        // A match that destructures tuples was proven exhaustive over the
+        // combined element patterns: its last arm takes whatever is left.
+        let tuple_match = self.checked.tuple_matches.contains(&expr.span);
+
+        for (arm_index, arm) in expr.arms.iter().enumerate() {
             // An irrefutable pattern takes the value unconditionally, and
-            // anything after it is unreachable.
-            let body_block = if arm.pattern.is_irrefutable() {
+            // anything after it is unreachable. A tuple pattern is not one
+            // for a nullable scrutinee, since it never matches `null`.
+            let unconditional = self.pattern_is_irrefutable(&arm.pattern, scrutinee_type)
+                || (tuple_match && arm_index + 1 == expr.arms.len());
+            let body_block = if unconditional {
                 let block = self.new_block();
                 self.terminate(Terminator::Jump(block));
                 block
+            } else if matches!(arm.pattern, ast::Pattern::Tuple(_)) {
+                let next_block = self.new_block();
+                self.lower_deep_pattern_test(
+                    &arm.pattern,
+                    scrutinee,
+                    scrutinee_type,
+                    next_block,
+                    span,
+                );
+                let body_block = self.new_block();
+                self.terminate(Terminator::Jump(body_block));
+                self.current = next_block;
+                body_block
             } else {
                 let test = self.lower_pattern_test(
                     &arm.pattern,
@@ -20314,6 +20350,52 @@ impl<'a> FunctionLowering<'a> {
                     then_block: body_block,
                     else_block: next_block,
                 });
+                // A variant whose tag matched may still have a tuple payload
+                // to test.
+                let body_block = match &arm.pattern {
+                    ast::Pattern::Variant(v)
+                        if v.bindings.iter().any(|p| {
+                            !matches!(p, ast::Pattern::Binding(_) | ast::Pattern::Wildcard(_))
+                        }) =>
+                    {
+                        self.current = body_block;
+                        let (module_id, variant, object) = self.project_variant_payload(
+                            v,
+                            &arm.pattern,
+                            scrutinee,
+                            scrutinee_type,
+                            narrowed_type,
+                            span,
+                        );
+                        let object_ty = IrType::Enum(module_id);
+                        let object_slot = self.spill(object, object_ty, span);
+                        let indices = self.module.enums[module_id as usize].variants
+                            [variant as usize]
+                            .clone();
+                        for (sub_pattern, index) in v.bindings.iter().zip(indices) {
+                            let field_ty =
+                                self.module.enums[module_id as usize].fields[index as usize].ty;
+                            if self.pattern_is_irrefutable(sub_pattern, field_ty) {
+                                continue;
+                            }
+                            let object = self.emit(InstKind::Load(object_slot), object_ty, span);
+                            let value =
+                                self.emit(InstKind::LoadField { object, index }, field_ty, span);
+                            let slot = self.spill(value, field_ty, span);
+                            self.lower_deep_pattern_test(
+                                sub_pattern,
+                                slot,
+                                field_ty,
+                                next_block,
+                                span,
+                            );
+                        }
+                        let tested = self.new_block();
+                        self.terminate(Terminator::Jump(tested));
+                        tested
+                    }
+                    _ => body_block,
+                };
                 self.current = next_block;
                 body_block
             };
@@ -20355,11 +20437,12 @@ impl<'a> FunctionLowering<'a> {
             // A tuple pattern destructures its elements into the names each
             // sub-pattern binds (roadmap Phase 3b).
             if let ast::Pattern::Tuple(_) = &arm.pattern {
+                let tuple_ty = scrutinee_type.unwrapped();
                 let current =
-                    self.load_scrutinee_narrowed(scrutinee, scrutinee_type, narrowed_type, span);
-                let slot = self.declare_slot("<tuple>", narrowed_type, span);
+                    self.load_scrutinee_narrowed(scrutinee, scrutinee_type, tuple_ty, span);
+                let slot = self.declare_slot("<tuple>", tuple_ty, span);
                 self.emit_effect(InstKind::Store(slot, current), span);
-                self.lower_pattern_bindings(&arm.pattern, slot, narrowed_type, span);
+                self.lower_pattern_bindings(&arm.pattern, slot, tuple_ty, span);
             }
             // A variant pattern destructures its own associated fields, each
             // into the name its sub-pattern binds (roadmap task 11.4) — the
@@ -20368,89 +20451,28 @@ impl<'a> FunctionLowering<'a> {
             if let ast::Pattern::Variant(v) = &arm.pattern
                 && !v.bindings.is_empty()
             {
-                // The discriminant's own order is identical between a
-                // generic enum's template and any of its specializations
-                // (`specialize_enum` copies variants verbatim), so the
-                // *template* id is right for it — but the module-level
-                // `EnumLayout` (field indices, concrete field types) is not:
-                // a generic template's own layout is an empty placeholder
-                // (roadmap task 13.5's specialization pass builds the real
-                // one per instantiation), so that id has to come from the
-                // scrutinee's own already-specialized `IrType::Enum`
-                // instead of re-resolving the pattern's bare written name
-                // (roadmap Phase 4a, found via `Result<T,E>`, the first
-                // generic enum a program ever matches by hand — `for ... in`
-                // over `Iteration<T>` never went through this path).
-                let template_id = self.enum_id_of(&v.enum_name);
-                let variant = self
-                    .checked
-                    .enums
-                    .get(template_id as usize)
-                    .and_then(|e| e.discriminant(&v.variant.name))
-                    .expect("the checker resolved this variant");
-                // The checked arm type is the enum alternative selected from
-                // a heterogeneous union. Project it only after the variant
-                // test has established that the union tag matches.
-                let arm_semantic_type = self
-                    .checked
-                    .match_arm_types
-                    .get(&arm.pattern.span())
-                    .copied()
-                    .expect("checked variant arm has a refined semantic type");
-                let arm_ir_type = self.ir_type(arm_semantic_type);
-                let (module_id, object) = match narrowed_type {
-                    IrType::Union(_) => {
-                        let enum_id = match arm_ir_type {
-                            IrType::Enum(enum_id) => enum_id,
-                            _ => unreachable!("a union variant arm narrows to an enum payload"),
-                        };
-                        let union_id = self
-                            .union_id_for_ir_type(narrowed_type)
-                            .expect("union type has a canonical layout");
-                        let alternative = self.module.union_types[union_id as usize]
-                            .alternatives
-                            .iter()
-                            .position(|alternative| *alternative == arm_ir_type)
-                            .expect("refined enum is a union alternative");
-                        let union_value = self.load_scrutinee_narrowed(
-                            scrutinee,
-                            scrutinee_type,
-                            narrowed_type,
-                            span,
-                        );
-                        let object = self.emit(
-                            InstKind::UnionProject {
-                                value: union_value,
-                                union_id,
-                                alternative: alternative as u32,
-                            },
-                            arm_ir_type,
-                            span,
-                        );
-                        (enum_id, object)
-                    }
-                    IrType::Enum(enum_id) => {
-                        let object = self.load_scrutinee_narrowed(
-                            scrutinee,
-                            scrutinee_type,
-                            narrowed_type,
-                            span,
-                        );
-                        (enum_id, object)
-                    }
-                    _ => unreachable!("a variant pattern with bindings narrows to an enum"),
-                };
+                let (module_id, variant, object) = self.project_variant_payload(
+                    v,
+                    &arm.pattern,
+                    scrutinee,
+                    scrutinee_type,
+                    narrowed_type,
+                    span,
+                );
+                let object_ty = IrType::Enum(module_id);
+                let object_slot = self.spill(object, object_ty, span);
                 let indices =
                     self.module.enums[module_id as usize].variants[variant as usize].clone();
                 for (sub_pattern, index) in v.bindings.iter().zip(indices) {
-                    let ast::Pattern::Binding(ident) = sub_pattern else {
-                        continue;
-                    };
                     let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
-                    let value =
-                        self.emit(InstKind::LoadField { object, index }, field_ty, ident.span);
-                    let slot = self.declare_slot(&ident.name, field_ty, ident.span);
-                    self.emit_effect(InstKind::Store(slot, value), ident.span);
+                    self.lower_element_binding(
+                        sub_pattern,
+                        object_slot,
+                        object_ty,
+                        index,
+                        field_ty,
+                        span,
+                    );
                 }
             }
 
@@ -20512,7 +20534,7 @@ impl<'a> FunctionLowering<'a> {
             reachable = true;
 
             self.current = resume;
-            if arm.pattern.is_irrefutable() {
+            if unconditional {
                 break;
             }
         }
@@ -20534,6 +20556,244 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// The enum object a variant arm destructures, with its module layout id
+    /// and variant index. Only valid once the variant test has succeeded.
+    fn project_variant_payload(
+        &mut self,
+        v: &ast::VariantPattern,
+        pattern: &ast::Pattern,
+        scrutinee: SlotId,
+        scrutinee_type: IrType,
+        narrowed_type: IrType,
+        span: Span,
+    ) -> (u32, u32, Operand) {
+        // The discriminant's own order is identical between a
+        // generic enum's template and any of its specializations
+        // (`specialize_enum` copies variants verbatim), so the
+        // *template* id is right for it — but the module-level
+        // `EnumLayout` (field indices, concrete field types) is not:
+        // a generic template's own layout is an empty placeholder
+        // (roadmap task 13.5's specialization pass builds the real
+        // one per instantiation), so that id has to come from the
+        // scrutinee's own already-specialized `IrType::Enum`
+        // instead of re-resolving the pattern's bare written name
+        // (roadmap Phase 4a, found via `Result<T,E>`, the first
+        // generic enum a program ever matches by hand — `for ... in`
+        // over `Iteration<T>` never went through this path).
+        let template_id = self.enum_id_of(&v.enum_name);
+        let variant = self
+            .checked
+            .enums
+            .get(template_id as usize)
+            .and_then(|e| e.discriminant(&v.variant.name))
+            .expect("the checker resolved this variant");
+        // The checked arm type is the enum alternative selected from
+        // a heterogeneous union. Project it only after the variant
+        // test has established that the union tag matches.
+        let arm_semantic_type = self
+            .checked
+            .match_arm_types
+            .get(&pattern.span())
+            .copied()
+            .expect("checked variant arm has a refined semantic type");
+        let arm_ir_type = self.ir_type(arm_semantic_type);
+        let (module_id, object) = match narrowed_type {
+            IrType::Union(_) => {
+                let enum_id = match arm_ir_type {
+                    IrType::Enum(enum_id) => enum_id,
+                    _ => unreachable!("a union variant arm narrows to an enum payload"),
+                };
+                let union_id = self
+                    .union_id_for_ir_type(narrowed_type)
+                    .expect("union type has a canonical layout");
+                let alternative = self.module.union_types[union_id as usize]
+                    .alternatives
+                    .iter()
+                    .position(|alternative| *alternative == arm_ir_type)
+                    .expect("refined enum is a union alternative");
+                let union_value =
+                    self.load_scrutinee_narrowed(scrutinee, scrutinee_type, narrowed_type, span);
+                let object = self.emit(
+                    InstKind::UnionProject {
+                        value: union_value,
+                        union_id,
+                        alternative: alternative as u32,
+                    },
+                    arm_ir_type,
+                    span,
+                );
+                (enum_id, object)
+            }
+            IrType::Enum(enum_id) => {
+                let object =
+                    self.load_scrutinee_narrowed(scrutinee, scrutinee_type, narrowed_type, span);
+                (enum_id, object)
+            }
+            _ => unreachable!("a variant pattern with bindings narrows to an enum"),
+        };
+        (module_id, variant, object)
+    }
+
+    fn pattern_is_irrefutable(&self, pattern: &ast::Pattern, ty: IrType) -> bool {
+        pattern.is_irrefutable(ty, &|ty: IrType| match ty {
+            IrType::Nullable(_) => ast::PatternShape::Nullable,
+            IrType::Value(id) => ast::PatternShape::Tuple(
+                self.module.values[id as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty)
+                    .collect(),
+            ),
+            IrType::Array(id) => ast::PatternShape::Elements(self.module.array_types[id as usize]),
+            IrType::List(id) => ast::PatternShape::Elements(self.module.list_types[id as usize]),
+            _ => ast::PatternShape::Other,
+        })
+    }
+
+    /// Tests a pattern, however deeply nested, against the value in `slot`.
+    /// Control stays in the current block when it matches and jumps to `fail`
+    /// when it does not; nothing is bound.
+    fn lower_deep_pattern_test(
+        &mut self,
+        pattern: &ast::Pattern,
+        slot: SlotId,
+        ty: IrType,
+        fail: BlockId,
+        span: Span,
+    ) {
+        match pattern {
+            ast::Pattern::Wildcard(_) | ast::Pattern::Binding(_) => {}
+            ast::Pattern::Null(_) => {
+                let value = self.emit(InstKind::Load(slot), ty, span);
+                let is_null = self.emit(InstKind::IsNull(value), IrType::Boolean, span);
+                self.continue_if(is_null, fail);
+            }
+            _ if matches!(ty, IrType::Nullable(_)) => {
+                let value = self.emit(InstKind::Load(slot), ty, span);
+                let is_null = self.emit(InstKind::IsNull(value), IrType::Boolean, span);
+                let present = self.new_block();
+                self.terminate(Terminator::Branch {
+                    condition: is_null,
+                    then_block: fail,
+                    else_block: present,
+                });
+                self.current = present;
+                let inner_ty = ty.unwrapped();
+                let value = self.emit(InstKind::Load(slot), ty, span);
+                let inner = self.emit(InstKind::Unwrap(value), inner_ty, span);
+                let inner_slot = self.spill(inner, inner_ty, span);
+                self.lower_deep_pattern_test(pattern, inner_slot, inner_ty, fail, span);
+            }
+            ast::Pattern::Tuple(t) => {
+                let IrType::Value(layout_id) = ty else {
+                    unreachable!("a checked tuple pattern matches a tuple value")
+                };
+                let fields: Vec<IrType> = self.module.values[layout_id as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty)
+                    .collect();
+                for (index, (sub_pattern, field_ty)) in t.elements.iter().zip(fields).enumerate() {
+                    if matches!(
+                        sub_pattern,
+                        ast::Pattern::Wildcard(_) | ast::Pattern::Binding(_)
+                    ) {
+                        continue;
+                    }
+                    let object = self.emit(InstKind::Load(slot), ty, span);
+                    let value = self.emit(
+                        InstKind::LoadField {
+                            object,
+                            index: index as u32,
+                        },
+                        field_ty,
+                        span,
+                    );
+                    let field_slot = self.spill(value, field_ty, span);
+                    self.lower_deep_pattern_test(sub_pattern, field_slot, field_ty, fail, span);
+                }
+            }
+            ast::Pattern::Variant(v) => {
+                let tag_ty = IrType::Int(IntWidth::I32);
+                let mut value = self.emit(InstKind::Load(slot), ty, span);
+                if let IrType::Enum(_) = ty {
+                    value = self.emit(InstKind::Discriminant(value), tag_ty, span);
+                }
+                let tag = self.discriminant(&v.enum_name, &v.variant.name);
+                let expected = self.emit(InstKind::ConstInt(tag as i128), tag_ty, span);
+                self.continue_if_equal(value, expected, fail, span);
+                let IrType::Enum(module_id) = ty else {
+                    return;
+                };
+                let indices = self.module.enums[module_id as usize].variants[tag as usize].clone();
+                for (sub_pattern, index) in v.bindings.iter().zip(indices) {
+                    let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
+                    if self.pattern_is_irrefutable(sub_pattern, field_ty) {
+                        continue;
+                    }
+                    let object = self.emit(InstKind::Load(slot), ty, span);
+                    let value = self.emit(InstKind::LoadField { object, index }, field_ty, span);
+                    let field_slot = self.spill(value, field_ty, span);
+                    self.lower_deep_pattern_test(sub_pattern, field_slot, field_ty, fail, span);
+                }
+            }
+            literal => {
+                let expected = match literal {
+                    ast::Pattern::Int(lit) => self.emit(InstKind::ConstInt(lit.value), ty, span),
+                    ast::Pattern::Float(lit) => {
+                        let IrType::Float(width) = ty else {
+                            unreachable!("a checked Float pattern matches a Float element")
+                        };
+                        self.emit(InstKind::ConstFloat(width, lit.text.clone()), ty, span)
+                    }
+                    ast::Pattern::Duration(lit) => {
+                        self.emit(InstKind::ConstInt(lit.nanos as i128), ty, span)
+                    }
+                    ast::Pattern::Bool(lit) => self.emit(InstKind::ConstBool(lit.value), ty, span),
+                    ast::Pattern::Str(lit) => {
+                        let id = self.module.intern_string(&lit.value);
+                        self.emit(InstKind::ConstString(id), ty, span)
+                    }
+                    ast::Pattern::Char(lit) => {
+                        let id = self.module.intern_string(&lit.value);
+                        self.emit(InstKind::ConstChar(id), ty, span)
+                    }
+                    ast::Pattern::Constant(expression) => self.lower_expr_as(expression, ty),
+                    _ => unreachable!("the checker rejects other element patterns"),
+                };
+                // Values do not cross blocks, and a constant call opens one.
+                let expected_slot = self.spill(expected, ty, span);
+                let value = self.emit(InstKind::Load(slot), ty, span);
+                let expected = self.emit(InstKind::Load(expected_slot), ty, span);
+                self.continue_if_equal(value, expected, fail, span);
+            }
+        }
+    }
+
+    /// Continues in a new block when `condition` holds, else jumps to `fail`.
+    fn continue_if(&mut self, condition: Operand, fail: BlockId) {
+        let next = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition,
+            then_block: next,
+            else_block: fail,
+        });
+        self.current = next;
+    }
+
+    fn continue_if_equal(&mut self, left: Operand, right: Operand, fail: BlockId, span: Span) {
+        let equal = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left,
+                right,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.continue_if(equal, fail);
+    }
+
     /// Lowers the common literal/wildcard form of a union match through one
     /// tag dispatch. The fallback chain remains responsible for patterns with
     /// bindings, blocks, or semantics this compact path cannot represent.
@@ -20546,7 +20806,7 @@ impl<'a> FunctionLowering<'a> {
         let fallback_index = expr
             .arms
             .iter()
-            .position(|arm| arm.pattern.is_irrefutable());
+            .position(|arm| self.pattern_is_irrefutable(&arm.pattern, scrutinee_type));
         if fallback_index.is_some_and(|index| index + 1 != expr.arms.len())
             || expr
                 .arms
@@ -21559,15 +21819,12 @@ impl<'a> FunctionLowering<'a> {
                 let indices =
                     self.module.enums[module_id as usize].variants[variant as usize].clone();
                 for (sub_pattern, index) in v.bindings.iter().zip(indices) {
-                    if let ast::Pattern::Binding(ident) = sub_pattern {
-                        let field_ty =
-                            self.module.enums[module_id as usize].fields[index as usize].ty;
-                        self.declare_slot(&ident.name, field_ty, ident.span);
-                    }
+                    let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
+                    self.declare_pattern_types(sub_pattern, field_ty);
                 }
             }
             ast::Pattern::Tuple(t) => {
-                let IrType::Value(layout_id) = scrutinee_type else {
+                let IrType::Value(layout_id) = scrutinee_type.unwrapped() else {
                     return;
                 };
                 let fields: Vec<_> = self.module.values[layout_id as usize]
@@ -21986,6 +22243,7 @@ impl<'a> FunctionLowering<'a> {
                 || id == n.service_capacity_error
                 || id == n.service_lifecycle_error
                 || id == n.invalid_argument
+                || id == n.permission_denied
         })
     }
 
@@ -23098,6 +23356,7 @@ impl<'a> FunctionLowering<'a> {
         match pattern {
             ast::Pattern::Binding(ident) => ident.name == name,
             ast::Pattern::Variant(v) => v.bindings.iter().any(|p| Self::pattern_binds(p, name)),
+            ast::Pattern::Tuple(t) => t.elements.iter().any(|p| Self::pattern_binds(p, name)),
             ast::Pattern::Regex(r) => r.binding.as_ref().is_some_and(|b| b.name == name),
             _ => false,
         }
@@ -23238,6 +23497,41 @@ impl<'a> FunctionLowering<'a> {
         self.current = after_close;
     }
 
+    /// Binds what `pattern` names inside one field of the aggregate in
+    /// `source`, a tuple element or an enum payload.
+    fn lower_element_binding(
+        &mut self,
+        pattern: &ast::Pattern,
+        source: SlotId,
+        source_type: IrType,
+        index: u32,
+        field_ty: IrType,
+        span: Span,
+    ) {
+        let nested = matches!(
+            pattern,
+            ast::Pattern::Tuple(_) | ast::Pattern::Variant(_) | ast::Pattern::Collection(_)
+        );
+        let ast::Pattern::Binding(ident) = pattern else {
+            if nested {
+                let object = self.emit(InstKind::Load(source), source_type, span);
+                let mut value = self.emit(InstKind::LoadField { object, index }, field_ty, span);
+                let inner_ty = field_ty.unwrapped();
+                if inner_ty != field_ty {
+                    // A nested pattern only matched a present value.
+                    value = self.emit(InstKind::Unwrap(value), inner_ty, span);
+                }
+                let slot = self.spill(value, inner_ty, span);
+                self.lower_pattern_bindings(pattern, slot, inner_ty, span);
+            }
+            return;
+        };
+        let object = self.emit(InstKind::Load(source), source_type, span);
+        let value = self.emit(InstKind::LoadField { object, index }, field_ty, ident.span);
+        let slot = self.declare_slot(&ident.name, field_ty, ident.span);
+        self.emit_effect(InstKind::Store(slot, value), ident.span);
+    }
+
     /// Lowers the bindings introduced by the `error` branch of a grouped
     /// `match ... with` against a `ResourceFailure` value stored in `scrutinee`.
     fn lower_pattern_bindings(
@@ -23256,29 +23550,20 @@ impl<'a> FunctionLowering<'a> {
             ast::Pattern::Wildcard(_) => {}
             ast::Pattern::Tuple(t) => {
                 let IrType::Value(layout_id) = scrutinee_type else {
-                    return;
+                    unreachable!("a tuple pattern only binds a value known to be present")
                 };
                 let layout = self.module.values[layout_id as usize].clone();
-                let object = self.emit(InstKind::Load(scrutinee), scrutinee_type, span);
                 for (sub_pattern, (index, field)) in
                     t.elements.iter().zip(layout.fields.iter().enumerate())
                 {
-                    let value = self.emit(
-                        InstKind::LoadField {
-                            object,
-                            index: index as u32,
-                        },
+                    self.lower_element_binding(
+                        sub_pattern,
+                        scrutinee,
+                        scrutinee_type,
+                        index as u32,
                         field.ty,
                         span,
                     );
-                    match sub_pattern {
-                        ast::Pattern::Binding(ident) => {
-                            let slot = self.declare_slot(&ident.name, field.ty, ident.span);
-                            self.emit_effect(InstKind::Store(slot, value), ident.span);
-                        }
-                        ast::Pattern::Wildcard(_) => {}
-                        _ => {}
-                    }
                 }
             }
             ast::Pattern::Variant(v) if !v.bindings.is_empty() => {
@@ -23296,18 +23581,16 @@ impl<'a> FunctionLowering<'a> {
                 };
                 let indices =
                     self.module.enums[module_id as usize].variants[variant as usize].clone();
-                let object = self.emit(InstKind::Load(scrutinee), scrutinee_type, span);
                 for (sub_pattern, index) in v.bindings.iter().zip(indices) {
                     let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
-                    let value = self.emit(InstKind::LoadField { object, index }, field_ty, span);
-                    match sub_pattern {
-                        ast::Pattern::Binding(ident) => {
-                            let slot = self.declare_slot(&ident.name, field_ty, ident.span);
-                            self.emit_effect(InstKind::Store(slot, value), ident.span);
-                        }
-                        ast::Pattern::Wildcard(_) => {}
-                        _ => {}
-                    }
+                    self.lower_element_binding(
+                        sub_pattern,
+                        scrutinee,
+                        scrutinee_type,
+                        index,
+                        field_ty,
+                        span,
+                    );
                 }
             }
             ast::Pattern::Collection(c) => {
@@ -37591,6 +37874,12 @@ impl<'a> FunctionLowering<'a> {
             ast::Expr::Call(e) if self.checked.concurrent_each_plans.contains_key(&e.span) => {
                 let _ = self.lower_concurrent_each(e, expr.span());
             }
+            ast::Expr::Call(e) if self.checked.first_plans.contains_key(&e.span) => {
+                let _ = self.lower_concurrent_first(e, expr.span());
+            }
+            ast::Expr::Call(e) if self.checked.settled_plans.contains_key(&e.span) => {
+                let _ = self.lower_concurrent_settled(e, expr.span());
+            }
             ast::Expr::Call(e) if self.is_concurrent_protect_call(e) => {
                 self.lower_concurrent_protect_call(e, expr.span());
             }
@@ -39117,6 +39406,62 @@ impl<'a> FunctionLowering<'a> {
         acc
     }
 
+    /// Asks the runtime whether `package` may call native code and throws
+    /// `PermissionDeniedError` if not. It runs before the arguments, so no
+    /// value has to survive the branch and control never reaches the call.
+    fn lower_native_consent_check(&mut self, package: &str, span: Span) {
+        if !self
+            .module
+            .externs
+            .iter()
+            .any(|external| external.name == NATIVE_CALL_CHECK)
+        {
+            self.module.externs.push(ExternFn {
+                name: NATIVE_CALL_CHECK.into(),
+                params: vec![IrType::String],
+                return_type: IrType::Int(IntWidth::I32),
+            });
+        }
+        let text = self.module.intern_string(package);
+        let package = self.emit(InstKind::ConstString(text), IrType::String, span);
+        let allowed = self.emit(
+            InstKind::Call {
+                callee: NATIVE_CALL_CHECK.into(),
+                args: vec![package],
+            },
+            IrType::Int(IntWidth::I32),
+            span,
+        );
+        let no = self.const_int_at(0, IrType::Int(IntWidth::I32), span);
+        let denied = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: allowed,
+                right: no,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let failure = self.new_block();
+        let continuation = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: denied,
+            then_block: failure,
+            else_block: continuation,
+        });
+        self.current = failure;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("permission errors are registered in the standard hierarchy");
+        self.throw_native_failure(
+            native.permission_denied,
+            "no consent to call native code",
+            span,
+        );
+        self.current = continuation;
+    }
+
     /// Lowers the arguments of a call into the parameters they fill.
     ///
     /// Named arguments are placed by name and omitted ones take their default.
@@ -39131,6 +39476,9 @@ impl<'a> FunctionLowering<'a> {
         // every argument is positional, so this needs none of the
         // held-argument reordering below.
         if let Some(signature) = self.checked.externs.get(&name).cloned() {
+            if let Some(package) = self.checked.native_consent_calls.get(&call.span).cloned() {
+                self.lower_native_consent_check(&package, call.span);
+            }
             let expected: Vec<IrType> = signature
                 .params
                 .iter()
@@ -39815,7 +40163,8 @@ impl<'a> FunctionLowering<'a> {
         {
             return false;
         }
-        if self.checked.settled_plans.contains_key(&call.span)
+        if self.checked.first_plans.contains_key(&call.span)
+            || self.checked.settled_plans.contains_key(&call.span)
             || self.checked.concurrent_each_plans.contains_key(&call.span)
             || self.is_atomic_call(call)
         {

@@ -1,0 +1,8 @@
+before outer
+body
+after outer
+ok
+before outer
+body
+catch outer
+escaped failure

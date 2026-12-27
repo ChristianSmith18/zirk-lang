@@ -241,11 +241,9 @@ pub mod symbols {
     pub const ENVIRONMENT_GET: &str = "zirk_environment_get";
     /// `zirk_environment_get_secret(name, out)`.
     pub const ENVIRONMENT_GET_SECRET: &str = "zirk_environment_get_secret";
-    /// Sets the package identity used to attribute the immediately following
-    /// protected runtime operation.
-    pub const PERMISSION_REQUESTER_SET: &str = "zirk_rt_permission_requester_set";
-    /// Clears the package identity after the protected runtime operation.
-    pub const PERMISSION_REQUESTER_CLEAR: &str = "zirk_rt_permission_requester_clear";
+    /// Makes a package the active permission requester and returns the
+    /// previous one.
+    pub const PERMISSION_REQUESTER_SWAP: &str = "zirk_rt_permission_requester_swap";
     /// `zirk_environment_contains(name, out)`.
     pub const ENVIRONMENT_CONTAINS: &str = "zirk_environment_contains";
     /// `zirk_environment_list_names(out)`.
@@ -849,8 +847,7 @@ pub struct Runtime<'ctx> {
     pub io_stdin_read_exact: FunctionValue<'ctx>,
     pub environment_get: FunctionValue<'ctx>,
     pub environment_get_secret: FunctionValue<'ctx>,
-    pub permission_requester_set: FunctionValue<'ctx>,
-    pub permission_requester_clear: FunctionValue<'ctx>,
+    pub permission_requester_swap: FunctionValue<'ctx>,
     pub environment_contains: FunctionValue<'ctx>,
     pub environment_list_names: FunctionValue<'ctx>,
     pub filesystem_call: FunctionValue<'ctx>,
@@ -1780,14 +1777,9 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         void.fn_type(&[ptr.into(), ptr.into()], false),
         external,
     );
-    let permission_requester_set = module.add_function(
-        symbols::PERMISSION_REQUESTER_SET,
-        void.fn_type(&[ptr.into(), i64.into()], false),
-        external,
-    );
-    let permission_requester_clear = module.add_function(
-        symbols::PERMISSION_REQUESTER_CLEAR,
-        void.fn_type(&[], false),
+    let permission_requester_swap = module.add_function(
+        symbols::PERMISSION_REQUESTER_SWAP,
+        ptr.fn_type(&[ptr.into()], false),
         external,
     );
     let environment_contains = module.add_function(
@@ -3989,8 +3981,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         io_stdin_read_exact,
         environment_get,
         environment_get_secret,
-        permission_requester_set,
-        permission_requester_clear,
+        permission_requester_swap,
         environment_contains,
         environment_list_names,
         filesystem_call,

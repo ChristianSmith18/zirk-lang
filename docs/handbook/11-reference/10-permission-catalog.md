@@ -8,7 +8,7 @@ The manifest exposes one finite capability vocabulary:
 - `network.local.connect`, `network.local.listen`
 - `network.inspect_interfaces`
 - `environment.read`, `environment.list_names`, `secrets.read`
-- `process.execute`, `process.shell`
+- `process.execute`, `process.shell` - `native.call`
 
 Applications and packages declare capabilities in the same `requires` block.
 A requirement is not consent and cannot authorize a concrete resource. At the

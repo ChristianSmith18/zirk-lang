@@ -31,6 +31,7 @@ use std::path::Path;
 use zirk_diagnostics::{FileId, SourceMap, Span};
 use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
+use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 fn uses_direct_text_collection_snapshot(capability: &CollectionHashEq) -> bool {
     match capability {
@@ -658,6 +659,8 @@ fn emit_inner<'ctx>(
             slot_types: HashMap::new(),
             element_scratch_slots: std::collections::BTreeMap::new(),
             current_instruction: 0,
+            requester: None,
+            caller_requester: None,
             blocks: HashMap::new(),
         }
         .emit(function, functions[&function.name]);
@@ -1958,6 +1961,10 @@ struct FunctionEmitter<'ctx, 'a> {
     /// stack on every loop iteration that appends to a collection.
     element_scratch_slots: std::collections::BTreeMap<usize, (PointerValue<'ctx>, ir::IrType)>,
     current_instruction: usize,
+    /// The package this function runs as; `None` inherits the caller's.
+    requester: Option<&'a str>,
+    /// The requester to restore on every return.
+    caller_requester: Option<PointerValue<'ctx>>,
     blocks: HashMap<ir::BlockId, inkwell::basic_block::BasicBlock<'ctx>>,
 }
 
@@ -2340,6 +2347,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     "",
                 )
                 .expect("install tag-aware union roots");
+        }
+
+        // A function runs as the package that wrote it, however it was
+        // reached: a direct call, a callback, a contract method, a task.
+        let module = self.module;
+        self.requester = module.requester_at(function.span);
+        if let Some(package) = self.requester {
+            self.builder.unset_current_debug_location();
+            self.caller_requester = Some(self.swap_requester_to(package));
         }
 
         // Parameters arrive as values and are stored into their slots, so
@@ -5752,30 +5768,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     }
 
     fn emit_instruction(&mut self, instruction: &ir::Instruction) {
-        let requester = self
+        // Package code inlined into another package's function (a default
+        // expression, an inherited field initializer) runs as its author.
+        // The application's never raises a dependency's function to its own.
+        let caller = self
             .module
-            .capability_requesters
-            .get(&instruction.span)
-            .cloned();
-        if let Some(requester) = &requester {
-            let global = self
-                .builder
-                .build_global_string_ptr(requester, "zk.permission.requester")
-                .expect("create protected call-site requester string");
-            self.builder
-                .build_call(
-                    self.runtime.permission_requester_set,
-                    &[
-                        global.as_pointer_value().into(),
-                        self.context
-                            .i64_type()
-                            .const_int(requester.len() as u64, false)
-                            .into(),
-                    ],
-                    "",
-                )
-                .expect("set protected call-site requester");
-        }
+            .requester_at(instruction.span)
+            .filter(|&package| package != APPLICATION_REQUESTER && Some(package) != self.requester)
+            .map(|package| self.swap_requester_to(package));
         let value: Option<BasicValueEnum> = match &instruction.kind {
             ir::InstKind::BorrowViewLoad { view } => {
                 let ty = self.llvm_type(instruction.ty).expect("borrow payload type");
@@ -16510,10 +16510,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
         };
 
-        if requester.is_some() {
-            self.builder
-                .build_call(self.runtime.permission_requester_clear, &[], "")
-                .expect("clear protected call-site requester");
+        if let Some(caller) = caller {
+            self.swap_requester(caller);
         }
 
         if let (Some(result), Some(value)) = (instruction.result, value) {
@@ -18920,7 +18918,33 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// own exceptions propagate through an explicit pending-exception check
     /// and an ordinary early `Return`, never LLVM unwind tables — so this
     /// one call site covers every exit path, early returns included).
+    fn swap_requester(&self, requester: PointerValue<'ctx>) -> PointerValue<'ctx> {
+        self.builder
+            .build_call(
+                self.runtime.permission_requester_swap,
+                &[requester.into()],
+                "zk.requester.previous",
+            )
+            .expect("swap the permission requester")
+            .try_as_basic_value()
+            .basic()
+            .expect("the requester swap returns the previous one")
+            .into_pointer_value()
+    }
+
+    fn swap_requester_to(&self, package: &str) -> PointerValue<'ctx> {
+        let name = self
+            .builder
+            .build_global_string_ptr(package, "zk.permission.requester")
+            .expect("create the requester string")
+            .as_pointer_value();
+        self.swap_requester(name)
+    }
+
     fn pop_gc_frame(&self) {
+        if let Some(caller) = self.caller_requester {
+            self.swap_requester(caller);
+        }
         self.builder
             .build_call(self.runtime.pop_frame, &[], "")
             .expect("pop the gc frame");

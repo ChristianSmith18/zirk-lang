@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use zirk_runtime_core::display::escape_display;
 
 type TestCommand = Command;
 
@@ -137,9 +138,7 @@ fn seed_exact_test_consent(project: &Path, home: &Path) {
 fn test_permission_scopes(
     manifest: &zirk_cli::project::ProjectManifest,
 ) -> zirk_runtime_core::permission_grant::PermissionScopes {
-    use zirk_runtime_core::permission_grant::PermissionScopes;
-
-    PermissionScopes {
+    application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
         environment_read: manifest.environment_permissions.read_names.clone(),
         environment_secrets: manifest.environment_permissions.secret_names.clone(),
         environment_list_names: manifest.environment_permissions.list_names,
@@ -155,8 +154,8 @@ fn test_permission_scopes(
         network_local_connect: manifest.network_permissions.local_connect_endpoints.clone(),
         network_local_listen: manifest.network_permissions.local_listen_endpoints.clone(),
         network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
-        ..PermissionScopes::default()
-    }
+        ..Default::default()
+    })
 }
 
 fn seed_exact_test_consent_with_scopes(
@@ -175,6 +174,28 @@ fn seed_exact_test_consent_with_scopes(
     let key = [0x5a; 32];
     let key_path = security.join("permissions.key");
     std::fs::write(&key_path, key).expect("write fixture approval key");
+    let mut scopes = scopes;
+    let declarations = std::mem::take(&mut scopes.native_declarations);
+    if !declarations.is_empty() {
+        let record = SignedPermissionGrant::sign(
+            runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
+            runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
+            zirk_runtime_core::permission_grant::PermissionScopes {
+                native_declarations: declarations,
+                ..Default::default()
+            },
+            &key,
+        )
+        .expect("sign fixture declarations");
+        std::fs::write(
+            approvals.join(format!(
+                "{}.native.json",
+                runtime["ZIRK_RUNTIME_PROJECT_ID"]
+            )),
+            record.encode_declarations().expect("encode declarations"),
+        )
+        .expect("write fixture declarations");
+    }
     let signed = SignedPermissionGrant::sign(
         runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
         runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
@@ -1903,6 +1924,119 @@ fn crate_of_with_input(name: &str, source: &str, input: &[u8]) -> Output {
         stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
+}
+
+#[test]
+fn concurrent_of_terminals_compile_with_inferred_bindings_in_every_position() {
+    let output = crate_of(
+        "concurrent_of_inferred_terminals",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn show(value: Int32): Void { stdout.println(value); }
+inmut first = Concurrent.of((): Int32 => 1, (): Int32 => 1).first();
+stdout.println(first);
+inmut bounded = Concurrent.of((): Int32 => 2, (): Int32 => 2).within(5s).first();
+stdout.println(bounded + 1);
+inmut nullable: Int32? = Concurrent.of((): Int32 => 4, (): Int32 => 4).first();
+stdout.println(nullable ?? 0);
+stdout.println(Concurrent.of((): String => "a", (): String => "a").first());
+show(Concurrent.of((): Int32 => 5, (): Int32 => 5).first());
+Concurrent.of((): Int32 => 6, (): Int32 => 6).first();
+Concurrent.of((): Int32 => 7, (): Int32 => 7).settled();
+inmut outcomes = Concurrent.of((): Int32 => 8, (): Int32 => 8).settled();
+stdout.println(outcomes.length);
+inmut::strict values: List<Int32> = [1, 2, 3];
+inmut mapped = Concurrent.each(values, (value: Int32): Int32 => value * 2);
+stdout.println(mapped[2]);
+inmut settled = Concurrent.each_settled(values, (value: Int32): Int32 => value);
+stdout.println(settled.length);
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "1\n3\n4\na\n5\n2\n6\n3\n");
+}
+
+#[test]
+fn tuple_match_reports_missing_combinations_and_unreachable_arms() {
+    let cases = [
+        (
+            "match (a, b) { (true, true) => {}, (true, false) => {}, (false, true) => {} }",
+            "no arm matches: (false, false)",
+        ),
+        (
+            "match c { C.Empty => {}, C.Full((0, _)) => {}, C.Full((_, true)) => {} }",
+            "no arm matches: C.Full((_, false))",
+        ),
+        (
+            "match (a, b) { (true, _) => {}, (false, _) => {}, (_, true) => {} }",
+            "this match arm is unreachable",
+        ),
+        (
+            "match t { (0, x) => {}, (1, y) => {} }",
+            "no arm matches: (_, _)",
+        ),
+    ];
+    for (index, (body, expected)) in cases.into_iter().enumerate() {
+        let source = format!(
+            "enum C {{ Empty, Full(value: Tuple<Int32, Boolean>) }}\n\
+             fn f(a: Boolean, b: Boolean, c: C, t: Tuple<Int32, Int32>): Void {{ {body} }}\n"
+        );
+        let output = crate_of(
+            &format!("tuple_match_diagnostic_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{body}");
+        assert!(
+            output.stderr.contains(expected),
+            "{body}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn declarations_reject_tuple_patterns_over_nullable_values_at_any_depth() {
+    let cases = [
+        "inmut (a, b) = pick(0);",
+        "inmut ((a, b), c) = (pick(0), 7);",
+        "inmut (((a, b), d), c) = ((pick(0), 1), 7);",
+        "inmut [(a, b), ...rest] = [pick(0)];",
+    ];
+    for (index, declaration) in cases.into_iter().enumerate() {
+        let source = format!(
+            "fn pick(n: Int32) {{ if n == 0 {{ return null; }} return (n, n); }}\n{declaration}\n"
+        );
+        let output = crate_of(
+            &format!("nullable_tuple_declaration_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{declaration}");
+        assert!(
+            output
+                .stderr
+                .contains("a variable declaration must use an irrefutable pattern"),
+            "{declaration}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn tuple_elements_may_open_blocks_of_their_own() {
+    let output = crate_of(
+        "tuple_elements_with_guards",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn pair(n: Int32): Tuple<Int32, Int32> { return (n, n + 1); }
+match pair(1) { (a, b) => stdout.println(a * 10 + b), }
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "12\n");
 }
 
 #[test]
@@ -7989,7 +8123,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
     )
     .unwrap();
     let mut scopes = test_permission_scopes(&manifest);
-    scopes.network_listen = [address.to_string()].into();
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
     let mut child = TestCommand::new(compiler())
@@ -8108,7 +8242,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     )
     .unwrap();
     let mut scopes = test_permission_scopes(&manifest);
-    scopes.network_listen = [address.to_string()].into();
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
     let mut child = TestCommand::new(compiler())
@@ -10164,10 +10298,10 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             network_listen: [format!("127.0.0.1:{}", address.port())].into(),
             ..Default::default()
-        },
+        }),
     );
 
     let address_for_client = address;
@@ -13072,7 +13206,6 @@ fn public_json_stream_reader_and_writer_obey_chunk_and_document_limits() {
 #[test]
 fn public_json_stream_writer_applies_async_file_backpressure() {
     use std::fs;
-    use zirk_runtime_core::permission_grant::PermissionScopes;
 
     let project = workspace("public_json_stream_writer_async");
     let home = workspace("public_json_stream_writer_async_home");
@@ -13087,15 +13220,15 @@ fn public_json_stream_writer_applies_async_file_backpressure() {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_write: [output_path
                 .canonicalize()
                 .unwrap()
                 .to_string_lossy()
                 .into_owned()]
             .into(),
-            ..PermissionScopes::default()
-        },
+            ..Default::default()
+        }),
     );
     write_entry(
         project.join("src/main.zrk"),
@@ -14997,8 +15130,6 @@ fn bundled_std_net_local_listener_denies_missing_authority_before_path_creation(
 
 #[test]
 fn bundled_std_fs_runs_bounded_reads_writes_lines_chunks_append_and_metadata() {
-    use zirk_runtime_core::permission_grant::PermissionScopes;
-
     let project = workspace("std_fs_core_roundtrip");
     let home = workspace("std_fs_core_roundtrip_home");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -15142,7 +15273,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             // `Path.absolute()` authorizes the lexical absolute spelling;
             // file reads authorize the resolved canonical spelling. On
             // Windows these can differ because canonical paths use the
@@ -15154,8 +15285,8 @@ fn main(): Void {
             ]
             .into(),
             filesystem_write: [output_scope].into(),
-            ..PermissionScopes::default()
-        },
+            ..Default::default()
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -16321,7 +16452,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_write: [file.to_string_lossy().into_owned()].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16330,7 +16460,10 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Directory,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_write: [file.to_string_lossy().into_owned()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16529,8 +16662,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [input_scope.clone(), output_scope.clone()].into(),
-            filesystem_write: [output_scope.clone()].into(),
             filesystem_operations: [
                 FilesystemOperationScope {
                     capability: "filesystem.read".into(),
@@ -16555,7 +16686,11 @@ fn main(): Void {
                 },
             ]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [input_scope.clone(), output_scope.clone()].into(),
+                filesystem_write: [output_scope.clone()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16662,17 +16797,19 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [lock_resource.clone()].into(),
-            filesystem_write: [lock_resource.clone(), progress_resource.clone()].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.write".into(),
                 operation: "file.lock.exclusive".into(),
                 requester: "local".into(),
-                resource: lock_resource,
+                resource: lock_resource.clone(),
                 extent: FilesystemScopeExtent::Exact,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [lock_resource.clone()].into(),
+                filesystem_write: [lock_resource.clone(), progress_resource.clone()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16810,8 +16947,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [root.join("missing.txt").to_string_lossy().into_owned()].into(),
-            filesystem_write: [event_scope].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16820,7 +16955,11 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Directory,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [root.join("missing.txt").to_string_lossy().into_owned()].into(),
+                filesystem_write: [event_scope].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16943,11 +17082,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_write: [
-                inside_file.to_string_lossy().into_owned(),
-                external_file.to_string_lossy().into_owned(),
-            ]
-            .into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16956,7 +17090,14 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Descendants,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_write: [
+                    inside_file.to_string_lossy().into_owned(),
+                    external_file.to_string_lossy().into_owned(),
+                ]
+                .into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17068,9 +17209,11 @@ fn main(): Void {
                 },
             ]
             .into(),
-            filesystem_read: [resource.clone()].into(),
-            filesystem_write: [resource].into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [resource.clone()].into(),
+                filesystem_write: [resource].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17360,7 +17503,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_read: [approved_input
                 .canonicalize()
                 .unwrap()
@@ -17368,7 +17511,7 @@ fn main(): Void {
                 .into_owned()]
             .into(),
             ..Default::default()
-        },
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -17390,11 +17533,11 @@ fn main(): Void {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains(&format!(
         "attempted but denied filesystem.read for {}",
-        input.canonicalize().unwrap().display()
+        escape_display(&input.canonicalize().unwrap().display().to_string())
     )));
     assert!(stderr.contains(&format!(
         "attempted but denied filesystem.write for {}",
-        approved_input.canonicalize().unwrap().display()
+        escape_display(&approved_input.canonicalize().unwrap().display().to_string())
     )));
     assert!(stderr.contains("requested by std.fs.denied.fixture (application)"));
     assert_eq!(std::fs::read_to_string(input).unwrap(), "private input");
@@ -17454,7 +17597,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_metadata: [
                 input.canonicalize().unwrap().to_string_lossy().into_owned(),
                 project
@@ -17466,7 +17609,7 @@ fn main(): Void {
             ]
             .into(),
             ..Default::default()
-        },
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -17488,11 +17631,11 @@ fn main(): Void {
     let unapproved_metadata_scope = project.canonicalize().unwrap().join("src/unapproved.txt");
     assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
         "attempted but denied filesystem.metadata for {}",
-        unapproved_metadata_scope.display()
+        escape_display(&unapproved_metadata_scope.display().to_string())
     )));
     assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
         "attempted but denied filesystem.read for {}",
-        input.canonicalize().unwrap().display()
+        escape_display(&input.canonicalize().unwrap().display().to_string())
     )));
 }
 
@@ -17558,8 +17701,10 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Exact,
             }]
             .into(),
-            filesystem_metadata: [resource].into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_metadata: [resource].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17580,6 +17725,584 @@ fn main(): Void {
         "true\nreadonly-set\ntrue\nreadonly-cleared\n"
     );
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
+}
+
+/// Consent given to the application's own code.
+fn application_scopes(
+    resources: zirk_runtime_core::permission_grant::ResourceScopes,
+) -> zirk_runtime_core::permission_grant::PermissionScopes {
+    zirk_runtime_core::permission_grant::PermissionScopes {
+        requesters: [("local".to_owned(), resources)].into(),
+        ..Default::default()
+    }
+}
+
+/// Writes a project with two local dependencies, locks it, and returns the
+/// project and an isolated home.
+fn two_package_project(name: &str, app: &str, alpha: &str, beta: &str) -> (PathBuf, PathBuf) {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project { name: \"requester.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { environment.read; }\ndependencies { acme.alpha: { from: \"path:vendor/alpha\"; version: \"^1.0\"; } acme.beta: { from: \"path:vendor/beta\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), app).unwrap();
+    for (package, source) in [("alpha", alpha), ("beta", beta)] {
+        let root = project.join("vendor").join(package);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join(".zkinit"),
+            format!(
+                "project {{ name: \"acme.{package}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\nrequires {{ environment.read; }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/package.zrk"),
+            format!("package acme.{package};\n{source}"),
+        )
+        .unwrap();
+    }
+    let install = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock local dependencies");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    (project, home)
+}
+
+fn run_with_shared_value(project: &Path, home: &Path) -> String {
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .env("SHARED_VALUE", "value")
+        .output()
+        .expect("run the requester fixture");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn seed_shared_value_consent(project: &Path, home: &Path, requester: &str) {
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes
+        .of_mut(requester)
+        .environment_read
+        .insert("SHARED_VALUE".into());
+    seed_exact_test_consent_with_scopes(project, home, scopes);
+}
+
+/// Each package reads the same variable directly, from a closure it hands to
+/// the application, from a closure the application hands to it, through a
+/// generic, from a task, and from a default argument evaluated at the
+/// application's call site.
+fn requester_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let package = |prefix: &str| {
+        format!(
+            r#"import {{ Env }} from std.environment;
+import {{ stdout }} from std.io;
+fn {prefix}_report(who: String): Void {{
+    match Env.get("SHARED_VALUE") {{
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }}
+}}
+share fn {prefix}_default(
+    value: String = match Env.get("SHARED_VALUE") {{ Ok(_) => "allowed", Error(_) => "denied" }}
+): Void {{
+    stdout.println("{prefix} default " + value);
+}}
+share fn {prefix}_direct(): Void {{ {prefix}_report("{prefix} direct"); }}
+share fn {prefix}_closure(): Fn() => Void {{
+    return (): Void => {{ {prefix}_report("{prefix} closure"); }};
+}}
+share fn {prefix}_call(action: Fn() => Void): Void {{
+    action();
+    {prefix}_report("{prefix} after callback");
+}}
+share fn {prefix}_generic<T>(value: T): T {{ {prefix}_report("{prefix} generic"); return value; }}
+share fn {prefix}_task(): Void {{
+    concurrent {{
+        spawn {prefix}_report("{prefix} task");
+    }}
+}}
+"#
+        )
+    };
+    let app = r#"import { alpha_direct, alpha_closure, alpha_call, alpha_generic, alpha_task, alpha_default } from acme.alpha;
+import { beta_direct } from acme.beta;
+import { Env } from std.environment;
+import { stdout } from std.io;
+fn report(who: String): Void {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+}
+report("app");
+alpha_direct();
+report("app after package");
+mut closure = alpha_closure();
+closure();
+alpha_call((): Void => { report("app callback"); });
+mut echoed = alpha_generic(1);
+alpha_task();
+alpha_default();
+beta_direct();
+report("app at end");
+"#;
+    two_package_project(name, app, &package("alpha"), &package("beta"))
+}
+
+#[test]
+fn application_consent_does_not_authorize_a_dependency() {
+    let (project, home) = requester_fixture("requester_application_consent");
+    seed_shared_value_consent(&project, &home, "local");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "app allowed\n\
+         alpha direct denied\n\
+         app after package allowed\n\
+         alpha closure denied\n\
+         app callback allowed\n\
+         alpha after callback denied\n\
+         alpha generic denied\n\
+         alpha task denied\n\
+         alpha default denied\n\
+         beta direct denied\n\
+         app at end allowed\n"
+    );
+}
+
+#[test]
+fn dependency_consent_authorizes_neither_the_application_nor_another_dependency() {
+    let (project, home) = requester_fixture("requester_dependency_consent");
+    seed_shared_value_consent(&project, &home, "acme.alpha");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "app denied\n\
+         alpha direct allowed\n\
+         app after package denied\n\
+         alpha closure allowed\n\
+         app callback denied\n\
+         alpha after callback allowed\n\
+         alpha generic allowed\n\
+         alpha task allowed\n\
+         alpha default allowed\n\
+         beta direct denied\n\
+         app at end denied\n"
+    );
+}
+
+/// Each way of reaching a dependency's native `_exit`, which ends the process
+/// with status 7 if it ever runs.
+fn native_consent_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"extern "C" fn _exit(status: Int32): Void;
+share fn quit(): Void { unsafe { commit { _exit(7); } } }
+share fn quitter(): Fn() => Void { return (): Void => { quit(); }; }
+share fn quit_generic<T>(value: T): T { unsafe { commit { _exit(7); } } return value; }
+share fn quit_status(status: Int32): Int32 { unsafe { commit { _exit(status); } } return status; }
+"#;
+    let app = r#"import { quit, quitter, quit_generic, quit_status } from acme.alpha;
+import { stdout } from std.io;
+try { quit(); } catch PermissionDeniedError(_) { stdout.println("direct denied"); }
+mut closure = quitter();
+try { closure(); } catch PermissionDeniedError(_) { stdout.println("closure denied"); }
+try { mut echoed = quit_generic(1); } catch PermissionDeniedError(_) { stdout.println("generic denied"); }
+try { mut sum = 1 + quit_status(7); } catch PermissionDeniedError(_) { stdout.println("expression denied"); }
+try { unsafe { commit { _exit(7); } } } catch PermissionDeniedError(_) { stdout.println("dependency declaration denied"); }
+stdout.println("finished");
+"#;
+    let (project, home) = two_package_project(name, app, alpha, "");
+    let manifest = project.join("vendor/alpha/.zkinit");
+    let source = std::fs::read_to_string(&manifest).unwrap().replace(
+        "requires { environment.read; }",
+        "requires { native.call; }",
+    );
+    std::fs::write(&manifest, source).unwrap();
+    relock(&project, &home);
+    (project, home)
+}
+
+fn relock(project: &Path, home: &Path) {
+    let output = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(project)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock the edited dependency");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_native_consent_fixture(project: &Path, home: &Path) -> std::process::Output {
+    TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .output()
+        .expect("run the native consent fixture")
+}
+
+#[test]
+fn a_dependency_native_call_never_runs_without_consent() {
+    let (project, home) = native_consent_fixture("native_call_denied");
+    // Consent given to the application is not the dependency's.
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?} {stderr}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "direct denied\n\
+         closure denied\n\
+         generic denied\n\
+         expression denied\n\
+         dependency declaration denied\n\
+         finished\n"
+    );
+    assert!(
+        stderr.contains("denied native.call for native functions (requested by acme.alpha"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_approved_dependency_native_call_runs() {
+    let (project, home) = native_consent_fixture("native_call_approved");
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("acme.alpha").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn permissions_report(project: &Path, home: &Path, command: &str) -> String {
+    let output = TestCommand::new(compiler())
+        .args(["permissions", command, "."])
+        .current_dir(project)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run a permissions report");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn inspection_and_diff_report_added_and_removed_native_declarations() {
+    let (project, home) = native_consent_fixture("native_declaration_report");
+    let inspected = permissions_report(&project, &home, "inspect");
+    assert!(
+        inspected.contains("Native declarations:\n  acme.alpha\n    _exit\n"),
+        "{inspected}"
+    );
+
+    // The launcher hands the declarations to the runtime, which signs them
+    // into every approval it saves.
+    let runtime = zirk_cli::approvals::runtime_environment_for_path(&project)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&runtime["ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE"]).unwrap(),
+        r#"{"acme.alpha":["_exit"]}"#
+    );
+    let seeded = {
+        let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+        scopes.of_mut("acme.alpha").native_call = true;
+        scopes
+            .native_declarations
+            .insert("acme.alpha".into(), ["_exit".into()].into());
+        scopes
+    };
+    seed_exact_test_consent_with_scopes(&project, &home, seeded);
+    let unchanged = permissions_report(&project, &home, "diff");
+    assert!(
+        unchanged.contains("Native declarations since the last approval:\n  (no changes)\n"),
+        "{unchanged}"
+    );
+
+    let source = project.join("vendor/alpha/src/package.zrk");
+    let original = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(
+        &source,
+        format!("{original}extern \"C\" fn getpid(): Int32;\n"),
+    )
+    .unwrap();
+    relock(&project, &home);
+    let added = permissions_report(&project, &home, "diff");
+    assert!(added.contains("  added: getpid (acme.alpha)\n"), "{added}");
+    assert!(!added.contains("removed:"), "{added}");
+
+    std::fs::write(&source, "package acme.alpha;\n").unwrap();
+    relock(&project, &home);
+    let removed = permissions_report(&project, &home, "diff");
+    assert!(
+        removed.contains("  removed: _exit (acme.alpha)\n"),
+        "{removed}"
+    );
+    assert!(!removed.contains("added:"), "{removed}");
+}
+
+#[test]
+#[cfg(unix)]
+fn permission_reports_keep_hostile_text_on_its_own_line() {
+    let hostile = "x\n  forged: line\u{1b}[2J\u{2028}\u{202e}y";
+    let visible = r"x\n  forged: line\u{1b}[2J\u{2028}\u{202e}y";
+    let (project, home) = two_package_project("hostile_report_text", "", "", "");
+    let manifest = project.join(".zkinit");
+    let source = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("requester.fixture", "requester\u{202e}fixture");
+    std::fs::write(&manifest, source).unwrap();
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").environment_read = [hostile.to_owned()].into();
+    scopes.of_mut(hostile).environment_read = ["VALUE".into()].into();
+    scopes
+        .native_declarations
+        .insert(hostile.into(), [hostile.to_owned()].into());
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+
+    let mut reports = String::new();
+    for command in ["inspect", "diff"] {
+        let report = permissions_report(&project, &home, command);
+        assert!(report.contains(visible), "{command}: {report}");
+        reports.push_str(&report);
+    }
+    // Revoking writes the saved scopes to history, with the acting user.
+    let revoke = TestCommand::new(compiler())
+        .args(["permissions", "revoke", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("USER", hostile)
+        .output()
+        .expect("revoke the seeded consent");
+    assert!(revoke.status.success());
+    reports.push_str(&String::from_utf8_lossy(&revoke.stdout));
+    let history = permissions_report(&project, &home, "history");
+    assert!(history.contains(&format!("by {visible} ")), "{history}");
+    reports.push_str(&history);
+
+    assert!(reports.contains(r"requester\u{202e}fixture"), "{reports}");
+    assert!(
+        !reports.contains(['\u{1b}', '\u{2028}', '\u{202e}']),
+        "{reports:?}"
+    );
+    assert!(
+        !reports
+            .lines()
+            .any(|line| line.trim_start().starts_with("forged")),
+        "{reports}"
+    );
+}
+
+fn run_zirk(directory: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    TestCommand::new(compiler())
+        .args(args)
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .env("SHARED_VALUE", "present")
+        .output()
+        .expect("run zirk")
+}
+
+fn expect_success(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Publishes `acme.pre` as a `.zpkg` and returns the workspace holding it and
+/// an application `app/` whose `main.zrk` is `app_source`.
+fn precompiled_package_fixture(
+    name: &str,
+    requires: &str,
+    package_source: &str,
+    app_source: &str,
+) -> (PathBuf, PathBuf) {
+    let root = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(root.join("pre/src")).unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("pre/.zkinit"),
+        format!("project {{ name: \"acme.pre\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n{requires}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pre/src/package.zrk"),
+        format!("package acme.pre;\n{package_source}"),
+    )
+    .unwrap();
+    expect_success(&run_zirk(&root.join("pre"), &home, &["install"]));
+    expect_success(&run_zirk(
+        &root,
+        &home,
+        &["package", "create", "pre", "--output", "pre.zpkg"],
+    ));
+    std::fs::write(
+        root.join("app/.zkinit"),
+        "project { name: \"precompiled.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { environment.read; }\ndependencies { acme.pre: { from: \"path:../pre.zpkg\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("app/src/main.zrk"), app_source).unwrap();
+    expect_success(&run_zirk(&root.join("app"), &home, &["install"]));
+    (root, home)
+}
+
+/// Replaces the artifact dependency with an unpacked copy whose compiled
+/// sidecar and manifest the caller may edit, as a hand-made package could.
+fn unpack_precompiled_dependency(
+    root: &Path,
+    home: &Path,
+    edit: impl FnOnce(&mut serde_json::Value, &mut String),
+) {
+    let artifact = zirk_cli::zpkg::decode(&std::fs::read(root.join("pre.zpkg")).unwrap()).unwrap();
+    let unpacked = root.join("unpacked");
+    zirk_cli::zpkg::materialize_api_package(&artifact, &unpacked).unwrap();
+    let sidecar = unpacked.join(".zirk/portable.ir.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    let mut manifest = std::fs::read_to_string(unpacked.join(".zkinit")).unwrap();
+    edit(&mut envelope, &mut manifest);
+    std::fs::write(&sidecar, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    std::fs::write(unpacked.join(".zkinit"), manifest).unwrap();
+    let app = root.join("app/.zkinit");
+    let source = std::fs::read_to_string(&app)
+        .unwrap()
+        .replace("path:../pre.zpkg", "path:../unpacked");
+    std::fs::write(&app, source).unwrap();
+    expect_success(&run_zirk(&root.join("app"), home, &["install"]));
+}
+
+const PRECOMPILED_READER: &str = "import { Env } from std.environment;\nshare fn probe(): String { return match Env.get(\"SHARED_VALUE\") { Ok(_) => \"allowed\", Error(_) => \"denied\" }; }\n";
+const PRECOMPILED_READER_APP: &str =
+    "import { probe } from acme.pre;\nimport { stdout } from std.io;\nstdout.println(probe());\n";
+
+fn precompiled_read_with_consent_for(root: &Path, home: &Path, requester: &str) -> String {
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut(requester).environment_read = ["SHARED_VALUE".into()].into();
+    seed_exact_test_consent_with_scopes(&root.join("app"), home, scopes);
+    let output = run_zirk(&root.join("app"), home, &["run", "."]);
+    expect_success(&output);
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_precompiled_package_reads_only_with_its_own_consent() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_read",
+        "requires { environment.read; }\n",
+        PRECOMPILED_READER,
+        PRECOMPILED_READER_APP,
+    );
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "local"),
+        "denied\n"
+    );
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "acme.pre"),
+        "allowed\n"
+    );
+
+    // Whatever the sidecar says about its own files, the consumer decides.
+    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+        envelope["module"]["source_packages"] =
+            serde_json::json!({ "0": "local", "1": "local", "2": "local" });
+        envelope["module"]["requester"] = serde_json::json!("local");
+    });
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "local"),
+        "denied\n"
+    );
+}
+
+#[test]
+fn a_precompiled_package_cannot_bring_native_code() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_native",
+        "requires { native.call; }\n",
+        "extern \"C\" fn _exit(status: Int32): Void;\nshare fn probe(): String { unsafe { commit { _exit(7); } } return \"ran\"; }\n",
+        PRECOMPILED_READER_APP,
+    );
+    let refused = |expected: &str| {
+        let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert_ne!(output.status.code(), Some(7), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    refused("cannot call native functions from a precompiled package yet");
+
+    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+        *manifest = manifest.replace("native.call;", "");
+    });
+    refused("uses native functions without requiring `native.call`");
+}
+
+#[test]
+fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_entry_points",
+        "requires { environment.read; }\n",
+        PRECOMPILED_READER,
+        PRECOMPILED_READER_APP,
+    );
+    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+        envelope["module"]["externs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "zirk_rt_permission_requester_swap",
+                "params": [],
+                "return_type": "Void"
+            }));
+    });
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
 }
 
 #[test]

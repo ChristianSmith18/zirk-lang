@@ -49,3 +49,5 @@ fn main(): Void {
         Iteration.Done => stdout.println("done");
     }
 }
+
+main();

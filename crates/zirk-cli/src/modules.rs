@@ -284,11 +284,22 @@ fn load_with_project(
                 return None;
             }
         };
+    let mut sources = SourceMap::new();
+    sources.packages_without_native_call = resolved_package_roots
+        .iter()
+        .filter(|(_, entry)| !requires_native_call(entry))
+        .map(|(name, _)| name.clone())
+        .collect();
+    if manifest.kind == project::ProjectKind::Package
+        && !manifest.requires.contains(&project::Capability::NativeCall)
+    {
+        sources.packages_without_native_call.insert("local".into());
+    }
     let mut package_roots = standard_package_roots();
     package_roots.extend(resolved_package_roots);
     let local_root = absolute_normalize(root);
     let mut loader = Loader {
-        sources: SourceMap::new(),
+        sources,
         units: Vec::new(),
         by_path: HashMap::new(),
         loading_stack: Vec::new(),
@@ -412,6 +423,17 @@ fn standard_package_roots() -> HashMap<String, PathBuf> {
     .collect()
 }
 
+/// Whether the manifest of the package entered through `entry` requires
+/// `native.call`.
+fn requires_native_call(entry: &Path) -> bool {
+    entry
+        .ancestors()
+        .map(|directory| directory.join(".zkinit"))
+        .find(|manifest| manifest.is_file())
+        .and_then(|manifest| project::read_manifest(&manifest).ok())
+        .is_some_and(|manifest| manifest.requires.contains(&project::Capability::NativeCall))
+}
+
 /// Bundled source stays available to the browser/WASM frontend without a
 /// filesystem read. Native loading uses the same text, so the package graph is
 /// identical across targets.
@@ -486,6 +508,34 @@ impl Loader<'_> {
     ///
     /// `from` is the span of the `import` that asked for it, so a missing file
     /// is reported where it was requested rather than at the top of nowhere.
+    /// The package that wrote `path`, which decides what its code may do. The
+    /// innermost root wins when packages nest. A file outside every root is
+    /// its importer's, so a package cannot reach code that runs as the
+    /// application by importing from outside its own directory.
+    fn owning_package(
+        &self,
+        path: &Path,
+        importer: Option<&zirk_diagnostics::SourceIdentity>,
+    ) -> (String, PathBuf) {
+        let local_root =
+            std::fs::canonicalize(&self.local_root).unwrap_or_else(|_| self.local_root.clone());
+        let innermost = self
+            .package_roots
+            .iter()
+            .filter_map(|(name, entry)| Some((name.as_str(), entry.parent()?)))
+            .chain([("local", local_root.as_path())])
+            .filter(|(_, root)| path.starts_with(root))
+            .max_by_key(|(name, root)| (root.components().count(), *name != "local"));
+        match (innermost, importer) {
+            (Some((name, root)), _) => (name.to_owned(), root.to_path_buf()),
+            (None, Some(importer)) if !importer.package.starts_with("std.") => (
+                importer.package.clone(),
+                PathBuf::from(&importer.package_root),
+            ),
+            (None, _) => ("local".into(), self.local_root.clone()),
+        }
+    }
+
     fn load(
         &mut self,
         path: &Path,
@@ -555,16 +605,8 @@ impl Loader<'_> {
             return None;
         };
 
-        let (package, package_root) = self
-            .package_roots
-            .iter()
-            .find_map(|(name, entry)| {
-                let root = entry.parent()?;
-                identity_path
-                    .starts_with(root)
-                    .then(|| (name.clone(), root.to_path_buf()))
-            })
-            .unwrap_or_else(|| ("local".into(), self.local_root.clone()));
+        let importer = from.and_then(|(file, _)| self.sources.file(file).identity().cloned());
+        let (package, package_root) = self.owning_package(&identity_path, importer.as_ref());
         let canonical_package_root =
             std::fs::canonicalize(&package_root).unwrap_or_else(|_| package_root.clone());
         let canonical_module_path = identity_path
@@ -1048,21 +1090,6 @@ mod tests {
             frontend.checked.protected_api_effects.get(&native_metadata),
             Some(&"filesystem.metadata".to_owned())
         );
-        let app_requester =
-            frontend
-                .checked
-                .protected_api_requesters
-                .iter()
-                .find_map(|(span, requester)| {
-                    (requester.as_str() == "local"
-                        && frontend
-                            .sources
-                            .file(span.file)
-                            .identity()
-                            .is_some_and(|identity| identity.package == "local"))
-                    .then_some(requester.as_str())
-                });
-        assert_eq!(app_requester, Some("local"));
     }
 
     #[test]

@@ -2,11 +2,13 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 1. Consent and native code
 
-- [ ] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
-- [ ] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
-- [ ] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
-- [ ] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
-- [ ] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
+- [x] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
+- [x] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
+- [x] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
+- [x] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
+- [x] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
+- [ ] 1.6 Require the native capability and consent before a package's `unsafe` memory operations, and refuse them in precompiled packages; verify undeclared, denied, and approved cases.
+- [ ] 1.7 Verify requester attribution for decorator-generated code, trait defaults, and inherited field initializers that come from a dependency; correct any that run as the application.
 
 ## 2. Source text safety
 
@@ -34,6 +36,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
 - [ ] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
+- [ ] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 
 ## 6. Compiler scalability
 
@@ -47,10 +50,19 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 8. Compiler defects and examples
 
-- [ ] 8.1 Fix inferred bindings of `Concurrent.of` terminals; verify `first` and its siblings without annotations.
-- [ ] 8.2 Compile tuple patterns in native and interpreted execution with exhaustiveness; verify nested, literal, wildcard, and enum-payload cases.
-- [ ] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
-- [ ] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
+- [x] 8.1 Fix inferred bindings of `Concurrent.of` terminals; verify `first` and its siblings without annotations.
+- [x] 8.2 Compile tuple patterns in native and interpreted execution with exhaustiveness; verify nested, literal, wildcard, and enum-payload cases.
+- [x] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
+- [x] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
+- [ ] 8.5 Reproduce and correct member access on a narrowed nullable scalar, returning a closure that captures variables, and block match arms that end in a discarded call; verify each in native and interpreted execution.
+- [ ] 8.6 Keep declarations a program did not import from colliding with its own: a program class named like an unimported library class must compile, and the library must keep using its own class; verify with `HTTPHeaders` beside `std.http` and `Clock` beside `std.time`, for classes, enums, contracts, aliases, and functions, in native and interpreted execution.
+- [ ] 8.7 Correct reading a nullable member after an early `return` narrows its object, which stores `String?` into a `String`; verify both `if x == null { return; }` and `if x != null { ... }`.
+- [ ] 8.8 Make the runtime-symbol list test cover every symbol lowering can emit, including names built with `format!` and submodules, by comparing the list with the functions the runtime exports; verify that removing an entry fails it.
+- [ ] 8.9 Replace the compiler crashes on calling a method on a `Job`, on `match` over a `Result` in a trait default or field initializer, and on a field initializer inherited from a dependency; verify each compiles or reports a source diagnostic.
+- [ ] 8.10 Honor `?` on built-in generic types such as `List<Int32>?` and `Tuple<..>?` instead of dropping it; verify assignment, narrowing, and rejection of unhandled null.
+- [ ] 8.11 Accept `Int64` literal patterns beyond the `Int32` range and bare literals inside variant payloads, reject adjacent string literals in an expression, and stop the cascading E0415 after a wrong-arity tuple pattern; verify each with a check test.
+- [ ] 8.12 Reconcile the `#override to_string` diagnostics for `Printable` classes and the printing of `Dynamic` values with the string-rendering specification.
+- [ ] 8.13 Verify the demo 60 consumer with a locally published, signed package.
 
 ## 9. Testing tools
 
@@ -81,11 +93,8 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 13. Partial areas
 
-- [ ] 13.1 Add `Period` arithmetic and localized parsing; verify month ends, leap years, and zone transitions.
-- [ ] 13.2 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
-- [ ] 13.3 Admit the rejected union compositions in collections; verify each new row of the admission matrix in both engines.
-- [ ] 13.4 Support decorators on generic constructors and generic contract methods; verify with the wrapper parity suite.
-- [ ] 13.5 Close the catalogued gaps of `std.json`, `std.environment`, `std.net`, and `std.http`; verify each row with a named test.
+- [ ] 13.1 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
+- [ ] 13.2 Support decorators on generic constructors and generic contract methods; verify with the wrapper parity suite.
 
 ## 14. Consolidation and publication
 
