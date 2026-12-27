@@ -12,6 +12,7 @@
 use crate::dominators::Dominators;
 use crate::ir::*;
 
+mod carry;
 #[path = "lower_equality.rs"]
 mod equality;
 mod temporal_library;
@@ -2980,6 +2981,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         }
     }
 
+    carry::carry_values_across_blocks(&mut module);
     insert_safepoint_polls(&mut module);
     module
 }
