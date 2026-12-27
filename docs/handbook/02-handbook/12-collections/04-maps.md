@@ -73,7 +73,7 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | `m.to_array()` | `Array<Tuple(K, V)>` | Materializes all entries | implemented |
 | `m.clear()` | `Void` | Logical emptying | implemented |
 | `m.clone()` | `Map<K,V>` | Independent map per key/value clone contracts | implemented |
-| `m.to_string()` | `String` | Rendering | implemented |
+| `m.to_string()` | `String` | Rendering, with entries sorted by key | implemented |
 
 ### Examples
 

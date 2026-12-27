@@ -32536,7 +32536,7 @@ impl<'a> Checker<'a> {
         // `List(a, b)` takes its element type from the first value, as `Set` does.
         let mut inferred = 0;
         let expected = expected.or_else(|| {
-            if !!expr.args.is_empty() {
+            if expr.args.is_empty() {
                 return None;
             }
             inferred = 1;

@@ -69,7 +69,7 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 | `s.to_array()` | `Array<T>` | Materializes as an array | implemented |
 | `for value in s` | `T` per iteration | Insertion-order snapshot | implemented |
 | `s.clone()` | `Set<T>` | Independent set | implemented |
-| `s.to_string()` | `String` | Rendering | implemented |
+| `s.to_string()` | `String` | Rendering, with elements sorted | implemented |
 
 Mutable class elements use identity, so changing their fields does not change
 membership. `to_set`, `to_map` and `get_or_insert_with` follow the same

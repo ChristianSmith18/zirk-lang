@@ -2788,8 +2788,7 @@ fn generated_nested_collection_keys_match_native_and_interpreter() {
         // Not built yet for any value, key or not: a union of a tuple, an
         // intersection or a generic enum, and widening a union or a nullable
         // into a larger union.
-        let mut unionable = !leaf_type.starts_with("Tuple")
-            && !leaf_type.contains(['&', '|', '?']);
+        let mut unionable = !leaf_type.starts_with("Tuple") && !leaf_type.contains(['&', '|', '?']);
         if wrappers.iter().any(|wrapper| {
             let unsupported =
                 (*wrapper == "nullable" && nullable) || (*wrapper == "union" && !unionable);
