@@ -260,3 +260,31 @@ fn doc_writes_the_page_of_a_project_inside_its_build_folder() {
     );
     let _ = std::fs::remove_dir_all(parent);
 }
+
+#[test]
+fn what_a_report_cannot_show_still_fails_and_never_drives_the_terminal() {
+    let project = directory("report-limits");
+    let many = (0..150)
+        .map(|index| format!("    inmut unread{index} = 1;\n"))
+        .collect::<String>();
+    std::fs::write(
+        project.join("a.zrk"),
+        format!("fn f(): Void {{\n{many}}}\n"),
+    )
+    .expect("write");
+    std::fs::write(project.join("z.zrk"), "fn (\n").expect("write");
+    let (status, output) = zirk(&project, &["lint", "--fail-on=error"]);
+    assert_eq!(status, 1, "{output}");
+    assert!(
+        output.contains("more problem(s) were not shown"),
+        "{output}"
+    );
+
+    std::fs::write(project.join("e.zrk"), "inmut a: Int32 = \"\u{1b}[2J\";\n").expect("write");
+    for command in ["check", "lint"] {
+        let (status, output) = zirk(&project, &[command, "e.zrk"]);
+        assert_ne!(status, 0, "{output}");
+        assert!(!output.contains('\u{1b}'), "{command}: {output:?}");
+    }
+    let _ = std::fs::remove_dir_all(project);
+}

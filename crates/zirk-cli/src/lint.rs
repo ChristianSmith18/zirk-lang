@@ -67,6 +67,7 @@ pub fn lint(sources: &mut SourceMap, name: String, text: String, sink: &mut Diag
         for diagnostic in own.diagnostics() {
             sink.emit(diagnostic.clone());
         }
+        sink.carry_dropped(&own);
         return;
     }
     let Ok(tree) = serde_json::to_value(&program) else {

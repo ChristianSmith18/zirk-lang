@@ -165,12 +165,19 @@ pub fn is_bidi_control(c: char) -> bool {
 }
 
 impl Snippet {
-    /// Builds a snippet. Bidirectional controls are shown as `U+FFFD`, one
-    /// character wide, so the line reads in the order the compiler reads it.
+    /// Builds a snippet. Control characters other than tabs, and bidirectional
+    /// controls, are shown as `U+FFFD`, one character wide: the columns stay,
+    /// the line reads in the order the compiler reads it, and nothing in it
+    /// drives the terminal.
     pub fn new(line_text: impl Into<String>, width: u32) -> Self {
         let mut line_text = line_text.into();
-        if line_text.contains(is_bidi_control) {
-            line_text = line_text.replace(is_bidi_control, "\u{FFFD}");
+        // The carriage return of a CRLF line ending is not part of the line.
+        if line_text.ends_with('\r') {
+            line_text.pop();
+        }
+        let hidden = |c: char| (c.is_control() && c != '\t') || is_bidi_control(c);
+        if line_text.contains(hidden) {
+            line_text = line_text.replace(hidden, "\u{FFFD}");
         }
         Self {
             line_text,
@@ -305,6 +312,9 @@ pub struct DiagnosticSink {
     warnings_as_errors: bool,
     /// How many were dropped once the limit was reached.
     suppressed: usize,
+    /// Whether an error or a warning was ever emitted, kept or not.
+    errored: bool,
+    warned: bool,
 }
 
 /// Diagnostic codes owned by this crate.
@@ -340,6 +350,9 @@ impl DiagnosticSink {
         if self.warnings_as_errors && diagnostic.severity == Severity::Warning {
             diagnostic.severity = Severity::Error;
         }
+        // Before the limit: what is not shown still happened.
+        self.errored |= diagnostic.severity == Severity::Error;
+        self.warned |= diagnostic.severity == Severity::Warning;
 
         if self.diagnostics.len() >= MAX_DIAGNOSTICS {
             self.suppressed += 1;
@@ -361,6 +374,19 @@ impl DiagnosticSink {
         }
     }
 
+    /// Takes over what `from` could not keep, for a caller that emits the
+    /// diagnostics of `from` into this sink one by one.
+    pub fn carry_dropped(&mut self, from: &DiagnosticSink) {
+        self.suppressed += from.suppressed;
+        self.errored |= from.errored;
+        self.warned |= from.warned;
+    }
+
+    /// If at least one warning was emitted, shown or not.
+    pub fn has_warnings(&self) -> bool {
+        self.warned
+    }
+
     /// How many diagnostics were dropped for exceeding the limit.
     pub fn suppressed(&self) -> usize {
         self.suppressed
@@ -380,9 +406,11 @@ impl DiagnosticSink {
 
     /// If there is at least one error, compilation cannot continue.
     pub fn has_errors(&self) -> bool {
-        self.diagnostics
-            .iter()
-            .any(|d| d.severity == Severity::Error)
+        self.errored
+            || self
+                .diagnostics
+                .iter()
+                .any(|d| d.severity == Severity::Error)
     }
 
     pub fn is_empty(&self) -> bool {
@@ -414,6 +442,28 @@ impl DiagnosticSink {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_the_limit_drops_still_counts() {
+        let mut sink = DiagnosticSink::new();
+        for index in 0..MAX_DIAGNOSTICS {
+            sink.emit(Diagnostic::warning(Code::new("W0001"), format!("{index}")));
+        }
+        assert!(!sink.has_errors());
+        sink.emit(Diagnostic::error(Code::new("E0001"), "late"));
+        assert!(sink.has_errors() && sink.has_warnings());
+
+        let mut outer = DiagnosticSink::new();
+        outer.carry_dropped(&sink);
+        assert!(outer.has_errors() && outer.has_warnings());
+        assert_eq!(outer.suppressed(), 1);
+    }
+
+    #[test]
+    fn a_snippet_holds_no_control_characters_and_keeps_its_columns() {
+        let snippet = Snippet::new("\ta\u{1b}[2J\u{7}b\u{9b}\r", 1);
+        assert_eq!(snippet.line_text, "\ta\u{FFFD}[2J\u{FFFD}b\u{FFFD}");
+    }
 
     #[test]
     fn warnings_as_errors_promotes_the_severity() {

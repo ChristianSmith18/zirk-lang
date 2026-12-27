@@ -858,7 +858,7 @@ fn lint(args: &[String]) -> i32 {
     if !sink.is_empty() {
         eprint!("{}", frontend::render(&sink, json, color));
     }
-    i32::from(sink.has_errors() || (fail_on_warning && !sink.is_empty()))
+    i32::from(sink.has_errors() || (fail_on_warning && sink.has_warnings()))
 }
 
 fn check(args: &[String]) -> i32 {
