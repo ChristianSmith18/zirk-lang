@@ -1,6 +1,6 @@
 # Habits from other languages
 
-Every program here is rejected. The table's code comes first; a parse error
+Every program here is rejected, unless its output follows it. The table's code comes first; a parse error
 can bring further ones after it. The table in
 [SKILL.md](../SKILL.md) gives the Zirk form of each.
 
@@ -235,4 +235,59 @@ match color {
 fn work(): Void {}
 
 spawn work();
+```
+
+## A value that fits two members of a union
+
+Store it in a variable of the member's type first. The help suggests `as`,
+which does not compile for contracts yet.
+
+<!-- zirk:reject E0403 -->
+```zirk
+contract Named { name(): String; }
+contract Priced { price(): Int32; }
+
+class Book implements Named, Priced {
+    name(): String { return "Dune"; }
+    price(): Int32 { return 12; }
+}
+
+inmut item: Named | Priced = Book();
+```
+
+<!-- zirk:run -->
+```zirk
+import { println } from std.io::stdout;
+
+contract Named { name(): String; }
+contract Priced { price(): Int32; }
+
+class Book implements Named, Priced {
+    name(): String { return "Dune"; }
+    price(): Int32 { return 12; }
+}
+
+inmut priced: Priced = Book();
+inmut item: Named | Priced = priced;
+if item is Priced { println(item.price()); }
+```
+
+<!-- zirk:output -->
+```text
+12
+```
+
+## Printing an object literal
+
+A class instance prints as `Point(x: 1)`. An object literal typed by a contract
+has no text form; print its fields.
+
+<!-- zirk:reject E0403 -->
+```zirk
+import { println } from std.io::stdout;
+
+contract Shape { sides: Int32; }
+
+inmut square: Shape = { sides: 4 };
+println(square);
 ```

@@ -190,3 +190,6 @@ E0301. Store the parenthesized value in a variable first.
 
 `zirk check` accepts `String(x)` of a fractional value, and using the result
 fails with `E0508`. Interpolate the value itself, `"{x}"`.
+
+Printing a list or tuple that holds an object literal typed by a contract
+passes the check and then makes the compiler panic. Print the fields instead.
