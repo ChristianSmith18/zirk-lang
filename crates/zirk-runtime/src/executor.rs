@@ -1638,6 +1638,14 @@ fn drive(terminate_on_deadline: bool) {
                 }
             }
         });
+        // Before sleeping until something outside the program happens, so a
+        // server's log lines are not held back while it waits for requests.
+        if matches!(
+            next,
+            NextStep::SleepUntil(_) | NextStep::WaitNetwork(_) | NextStep::WaitPool(_)
+        ) {
+            let _ = crate::io::flush_stdout();
+        }
         match next {
             NextStep::Run(task) => run_one_turn(task),
             NextStep::Done => {
@@ -1649,6 +1657,7 @@ fn drive(terminate_on_deadline: bool) {
                 break;
             }
             NextStep::DrainExpired(report) => {
+                crate::io::flush_stdout_at_exit();
                 eprintln!(
                     "background shutdown grace expired; unfinished jobs: {:?}; unfinished services: {:?}; other tasks: {:?}",
                     report.jobs, report.services, report.other_tasks

@@ -204,6 +204,7 @@ pub fn request_resource(capability: &str, resource: &str) -> bool {
     }
 
     let requester = requester_text();
+    let _ = crate::io::flush_stdout();
     eprint!(
         "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n  Requested by: {}\nAllow this exact operation? [y/N] ",
         std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into()),
@@ -312,6 +313,7 @@ pub fn request_filesystem_operation(
         return false;
     }
 
+    let _ = crate::io::flush_stdout();
     eprint!(
         "Zirk permission request\n  Project: {}\n  Operation: {}\n  Capability: {}\n  Resource: {}\n  Extent: {}\n  Requested by: {}\nAllow this scoped operation? [y/N] ",
         std::env::var("ZIRK_RUNTIME_PROJECT_NAME").unwrap_or_else(|_| "standalone program".into()),

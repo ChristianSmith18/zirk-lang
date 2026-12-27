@@ -33,6 +33,29 @@ ending. Arguments are rendered left-to-right, joined by one space, and preserve
 call order. `stdout` and `stderr` have separate destinations. `print()` emits
 nothing; `println()` emits only a line ending.
 
+### Buffering
+
+On a terminal, every completed line is visible at once. When standard output is
+a file or a pipe, it is written in 8 KiB blocks, and whatever is pending is
+delivered:
+
+- on `stdout.flush()`;
+- before every write to standard error, so both keep program order;
+- before reading standard input and before a permission prompt;
+- when the program waits for a timer, the network, or background work;
+- when the program ends: normally, with an uncaught exception, with a fatal
+  runtime error, or at the shutdown deadline (bounded to 100 ms there, so a
+  stalled reader cannot postpone it).
+
+A server that logs to a pipe therefore delivers its lines each time it goes
+idle. One that never waits delivers them block by block: call `stdout.flush()`
+after a line that must be seen immediately. An ending program waits at most one
+second for another thread that is still writing, so a reader that stopped
+reading cannot keep it alive. Pending output is lost in that case, and if the
+process is killed by a signal it does not handle (such as `SIGKILL`) or crashes
+in native code, and native code that writes to the descriptor directly is not
+ordered with it.
+
 `Stringifiable` is a real standard trait: every value-producing type satisfies
 it automatically and receives a base `to_string()` implementation. A class may
 replace that implementation, but must declare `#override`, just as when it

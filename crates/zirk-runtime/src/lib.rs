@@ -205,6 +205,7 @@ pub use string::{
 /// supported.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_init() {
+    io::flush_stdout_when_process_ends();
     collector::reset_registered_object_count();
     // Reset the portable host notification slot before starting the run.
     host_signal::reset();
