@@ -148,9 +148,9 @@ rule, so it cannot be used as an existence side channel.
 `list_names()` returns only names visible under the effective grant, in
 lexicographic order for stable results across platforms. Discovering all
 environment names requires the separate `environment.list_names` capability and explicit
-consent for that operation. The call currently needs that capability: without it
-it returns `PermissionDenied`, also under a grant for some names. It never returns values; temporary process-local
-copies used by `contains()` and `list_names()` are zeroized after inspection.
+consent for that operation. Without that consent, the call lists the names
+approved for reading, or returns `PermissionDenied` when there is none. It never
+returns values; temporary process-local copies used by `contains()` and `list_names()` are zeroized after inspection.
 This does not erase the operating system's environment storage.
 
 Permission approvals remain bound to the project location, requester versions,
