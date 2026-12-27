@@ -11914,7 +11914,9 @@ impl<'a> FunctionLowering<'a> {
                 if matches!(e.op, ast::BinaryOp::Eq | ast::BinaryOp::NotEq)
                     && !matches!(&*e.right, ast::Expr::Null(_))
                     && !matches!(&*e.left, ast::Expr::Null(_))
-                    && self.value_equality_type(&e.left).is_some() =>
+                    && self
+                        .value_equality_type(&e.left)
+                        .is_some_and(|ty| self.compares_with(ty, &e.right)) =>
             {
                 let ty = self.value_equality_type(&e.left).expect("checked above");
                 self.lower_value_equality(e, ty, span)

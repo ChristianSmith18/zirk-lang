@@ -320,7 +320,6 @@ impl Checker<'_> {
         !ty.is_unknown()
             && !matches!(ty.base, Base::Union(_) | Base::Object)
             && self.is_printable(ty)
-            && !self.holds_record(ty, &mut HashSet::new())
     }
 
     /// The rule `==` applies; a comparison over type parameters is left to

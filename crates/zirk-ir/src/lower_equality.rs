@@ -28,6 +28,27 @@ impl FunctionLowering<'_> {
         (ir == self.type_of(operand, operand.span()) && self.has_content(ty, ir)).then_some(ty)
     }
 
+    /// Whether `other` can be one of the two values a comparison of `ty`
+    /// takes. A union takes a union, or a value one of its members holds; a
+    /// literal that tells records apart is compared directly.
+    pub(super) fn compares_with(&self, ty: Type, other: &ast::Expr) -> bool {
+        let IrType::Union(target) = self.ir_type(ty) else {
+            return true;
+        };
+        let Some(&checked) = self.checked.expr_types.get(&other.span()) else {
+            return false;
+        };
+        let other = substitute_specialized_type(self.checked, checked, &self.type_substitution);
+        if matches!(other.base, Base::Union(_)) {
+            return true;
+        }
+        let (_, alternatives) = self.union_alternatives(target);
+        let members: Vec<_> = alternatives.iter().map(|a| a.member).collect();
+        let first = self.checked.enums.len() - self.checked.unions.len();
+        self.member_holding(target - first as u32, &members, other.base)
+            .is_some()
+    }
+
     fn has_content(&self, ty: Type, ir: IrType) -> bool {
         match ir {
             IrType::Value(_)

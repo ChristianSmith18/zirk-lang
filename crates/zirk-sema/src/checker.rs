@@ -7632,7 +7632,13 @@ impl<'a> Checker<'a> {
     /// method itself, `fn to_string(): String`, checked structurally rather
     /// than through a registered contract — the same shape `native_arithmetic`'s
     /// reserved-method dispatch (`_add`, `_subtract`, …) already uses.
-    fn is_printable(&self, ty: Type) -> bool {
+    /// Whether `ty` has a text form: its own kind has one, and so does
+    /// everything that form would print.
+    pub(super) fn is_printable(&self, ty: Type) -> bool {
+        self.has_text_form(ty) && !self.holds_record(ty, &mut HashSet::new())
+    }
+
+    fn has_text_form(&self, ty: Type) -> bool {
         match ty.base {
             Base::Int(_)
             | Base::Boolean
@@ -7729,6 +7735,9 @@ impl<'a> Checker<'a> {
         }
         let ty = if ty.nullable { ty.without_null() } else { ty };
         if self.is_printable(ty) {
+            if self.mentions_type_param(ty, &mut HashSet::new()) {
+                self.obligations.push((span, ty, equality::Need::Text));
+            }
             return;
         }
 

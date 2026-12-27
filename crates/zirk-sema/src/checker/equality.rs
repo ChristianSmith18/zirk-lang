@@ -42,6 +42,8 @@ pub(super) enum Need {
     Hash,
     /// It is a `Map` value.
     MapValue,
+    /// Its text is printed.
+    Text,
 }
 
 /// Where a value being compared sits.
@@ -161,6 +163,19 @@ impl Checker<'_> {
                             format!(
                                 "the generic code used here builds a `Set` or `Map` keyed by `{name}`"
                             ),
+                            None,
+                        );
+                    }
+                    continue;
+                }
+                if need == Need::Text {
+                    if !self.is_printable(solved) && reported.insert((*span, solved)) {
+                        let name = self.name(solved);
+                        self.error(
+                            codes::TYPE_MISMATCH,
+                            *span,
+                            format!("`{name}` cannot be printed"),
+                            format!("the generic code used here prints a `{name}`"),
                             None,
                         );
                     }
