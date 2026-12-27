@@ -1,0 +1,116 @@
+import { URL, Cookie, CookieJar, HTTPSameSite, HTTPCookieError, HTTPResponse } from std.http;
+import { stdout } from std.io;
+
+fn show_error(error: HTTPCookieError): Void { stdout.println(error.to_string()); }
+
+fn make(name: String, value: String, domain: String?): Void {
+    match Cookie.create(name, value, domain: domain) {
+        Ok(cookie) => stdout.println(cookie.to_string());
+        Error(error) => show_error(error);
+    };
+}
+
+fn add(jar: CookieJar, origin: URL, cookie: Cookie): Void {
+    match jar.add(origin, cookie) {
+        Ok(_) => stdout.println("added");
+        Error(error) => show_error(error);
+    };
+}
+
+fn restore(document: String): Void {
+    match CookieJar.create() {
+        Ok(restored) => {
+            match restored.import_document(document) {
+                Ok(count) => stdout.println("restored {count}");
+                Error(error) => show_error(error);
+            };
+            match restored.import_document("\{\"format\":\"zirk-cookie-jar\",\"version\":9,\"cookies\":[]}") {
+                Ok(_) => stdout.println("accepted an unknown version");
+                Error(error) => show_error(error);
+            };
+            match restored.remove("example.com", "keep") {
+                Ok(removed) => stdout.println(removed);
+                Error(error) => show_error(error);
+            };
+            match restored.close() {
+                Ok(_) => stdout.println("closed");
+                Error(error) => show_error(error);
+            };
+            match restored.cookies() {
+                Ok(_) => stdout.println("listed a closed jar");
+                Error(error) => show_error(error);
+            };
+        }
+        Error(error) => show_error(error);
+    };
+}
+
+fn use_jar(jar: CookieJar, site: URL): Void {
+    match Cookie.create("sid", "session-secret") {
+        Ok(cookie) => {
+            stdout.println(cookie);
+            stdout.println("{cookie}");
+            add(jar, site, cookie);
+        }
+        Error(error) => show_error(error);
+    };
+    mut far: Int64 = 4000000000;
+    match Instant.from_unix_seconds(far) {
+        Ok(expiry) => match Cookie.create("keep", "persistent-secret", domain: ".Example.com", path: "/", expires_at: expiry, secure: true, http_only: true, same_site: HTTPSameSite.Strict) {
+            Ok(cookie) => add(jar, site, cookie);
+            Error(error) => show_error(error);
+        };
+        Error(_) => stdout.println("instant");
+    };
+    match Cookie.create("bad", "1", domain: "com") {
+        Ok(cookie) => add(jar, site, cookie);
+        Error(error) => show_error(error);
+    };
+    stdout.println(jar.to_string());
+    match jar.cookies() {
+        Ok(cookies) => {
+            for cookie in cookies {
+                mut expiry: Instant? = cookie.expires_at();
+                stdout.println("{cookie.name()} {cookie.domain()} {cookie.host_only()} {cookie.path()} {cookie.secure()} {cookie.http_only()} {expiry != null}");
+            }
+        }
+        Error(error) => show_error(error);
+    };
+    match jar.export_document() {
+        Ok(document) => restore(document);
+        Error(error) => show_error(error);
+    };
+}
+
+fn main(): Void {
+    make("ok", "\"quoted\"", null);
+    make("a b", "1", null);
+    make("a", "x;y", null);
+    make("a", "1", "exa/mple.com");
+    make("__Host-a", "1", null);
+    match URL.parse("https://app.example.com/a/b") {
+        Ok(site) => match CookieJar.create() {
+            Ok(jar) => use_jar(jar, site);
+            Error(error) => show_error(error);
+        };
+        Error(_) => stdout.println("url");
+    };
+    mut response = HTTPResponse.from_text(200, "ok");
+    match Cookie.create("sid", "abc", path: "/", secure: true) {
+        Ok(cookie) => {
+            _ = response.set_cookie(cookie);
+            _ = response.set_cookie(cookie);
+            stdout.println("set");
+        }
+        Error(error) => show_error(error);
+    };
+    match response.header_values("set-cookie") {
+        Ok(values) => { for value in values { stdout.println(value); } }
+        Error(_) => stdout.println("header");
+    };
+    match response.header_values("content-type") {
+        Ok(values) => { for value in values { stdout.println(value); } }
+        Error(_) => stdout.println("header");
+    };
+}
+main();
