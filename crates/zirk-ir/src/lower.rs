@@ -20506,6 +20506,12 @@ impl<'a> FunctionLowering<'a> {
     /// emits a `switch` when the arms are dense, and building the table here
     /// would duplicate an optimization LLVM already does.
     fn lower_match(&mut self, expr: &ast::MatchExpr, span: Span) -> Operand {
+        self.lower_match_arms(expr, span, false)
+    }
+
+    /// `discarded` is a `match` written as a statement: its arms may end in
+    /// expressions of different types, and no value is produced.
+    fn lower_match_arms(&mut self, expr: &ast::MatchExpr, span: Span, discarded: bool) -> Operand {
         if !expr.acquisitions.is_empty() {
             return self.lower_grouped_match(expr, span);
         }
@@ -20554,7 +20560,11 @@ impl<'a> FunctionLowering<'a> {
             };
             self.declare_pattern_types(&first.pattern, first_type);
         }
-        let result_type = self.arm_value_type(expr);
+        let result_type = if discarded {
+            IrType::Void
+        } else {
+            self.arm_value_type(expr)
+        };
         self.scopes.pop();
         let result =
             (result_type != IrType::Void).then(|| self.declare_slot("<match>", result_type, span));
@@ -20760,6 +20770,12 @@ impl<'a> FunctionLowering<'a> {
                 // `stdin.read_line()`'s own `match read_line_result() {
                 // ReadResult.Value(text) => text; ReadResult.End => null;
                 // ... }`, `add-stdin-stdout-standard-library`).
+                ast::ArmBody::Expr(e) if discarded => {
+                    if !matches!(e, ast::Expr::Null(_)) {
+                        self.lower_expr_for_effect(e);
+                    }
+                    self.emit(InstKind::ConstInt(0), IrType::Int(IntWidth::I32), span)
+                }
                 ast::ArmBody::Expr(e) => self.lower_expr_as(e, result_type),
                 ast::ArmBody::Block(b) if result_type == IrType::Void => {
                     self.lower_block(b);
@@ -38212,6 +38228,9 @@ impl<'a> FunctionLowering<'a> {
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
                 let _ = self.lower_exception_intrinsic_call(e, expr.span());
             }
+            ast::Expr::Match(e) => {
+                let _ = self.lower_match_arms(e, expr.span(), true);
+            }
             ast::Expr::Call(e) if self.checked.project_global_calls.contains_key(&e.span) => {
                 let _ = self.lower_expr(expr);
             }
@@ -40325,10 +40344,16 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        // A block used as a value is typed before its statements run, so the
+        // receiver may be a binding that has no slot yet.
         if let ast::Expr::Path(ident) = &*field.object
             && self.try_lookup_slot(&ident.name).is_none()
         {
-            return false;
+            return self
+                .checked
+                .expr_types
+                .get(&field.object.span())
+                .is_some_and(|ty| matches!(ty.base, Base::Range(_)));
         }
         matches!(
             self.type_of(&field.object, field.object.span()),
@@ -40370,10 +40395,16 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        // A block used as a value is typed before its statements run, so the
+        // receiver may be a binding that has no slot yet.
         if let ast::Expr::Path(ident) = &*field.object
             && self.try_lookup_slot(&ident.name).is_none()
         {
-            return false;
+            return self
+                .checked
+                .expr_types
+                .get(&field.object.span())
+                .is_some_and(|ty| matches!(ty.base, Base::Map(_) | Base::Set(_)));
         }
         matches!(
             self.type_of(&field.object, field.object.span()),
@@ -40385,10 +40416,16 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        // A block used as a value is typed before its statements run, so the
+        // receiver may be a binding that has no slot yet.
         if let ast::Expr::Path(ident) = &*field.object
             && self.try_lookup_slot(&ident.name).is_none()
         {
-            return false;
+            return self
+                .checked
+                .expr_types
+                .get(&field.object.span())
+                .is_some_and(|ty| matches!(ty.base, Base::Channel(_)));
         }
         matches!(
             self.type_of(&field.object, field.object.span()),

@@ -2325,3 +2325,12 @@ fn temporal_library_programs_match_native_and_interpreter() {
         assert_parity(name, program, &expected.replace("\r\n", "\n"));
     }
 }
+
+#[test]
+fn collections_match_arm_calls_match_native_and_interpreter() {
+    assert_parity(
+        "collections_match_arm_calls",
+        include_str!("corpus/valid/collections_match_arm_calls.zrk"),
+        include_str!("corpus/valid/collections_match_arm_calls.out"),
+    );
+}
