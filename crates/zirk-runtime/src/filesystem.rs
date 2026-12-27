@@ -4537,7 +4537,10 @@ mod tests {
     #[cfg(windows)]
     #[test]
     fn windows_watchers_and_sync_locks_are_typed_unsupported() {
-        assert!(matches!(directory_watch(&[]), Err(FsError::Unsupported)));
+        assert!(matches!(
+            directory_watch("C:\\", false, 8),
+            Err(FsError::Unsupported)
+        ));
         assert!(matches!(
             acquire_file_lock(0, false, true),
             Err(FsError::Unsupported)
