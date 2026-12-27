@@ -72,6 +72,30 @@ pub fn civil_from_days_checked(days: i64) -> Option<(i32, i32, i32)> {
     Some((year, m as i32, d as i32))
 }
 
+/// Applies a calendar period to the day count `days`: years and months first,
+/// clamping to the last day of the target month, then weeks and days.
+/// `negate` subtracts the period. `None` when the result's year leaves the
+/// public `Int32` range.
+pub fn add_period_days(days: i64, period: [i32; 4], negate: bool) -> Option<i64> {
+    let sign: i64 = if negate { -1 } else { 1 };
+    let [years, months, weeks, period_days] = period.map(|part| sign * i64::from(part));
+    let (year, month, day) = civil_from_days_checked(days)?;
+    let month_index = i64::from(year) * 12 + i64::from(month - 1) + years * 12 + months;
+    let year = i32::try_from(month_index.div_euclid(12)).ok()?;
+    let month = month_index.rem_euclid(12) as i32 + 1;
+    let day = day.min(days_in_month(year, month));
+    let result = days_from_civil(year, month, day).checked_add(weeks * 7 + period_days)?;
+    civil_from_days_checked(result).map(|_| result)
+}
+
+/// [`add_period_days`] over a packed `DateTime`, which keeps its clock time.
+pub fn add_period_datetime(value: i128, period: [i32; 4], negate: bool) -> Option<i128> {
+    let per_day = i128::from(NANOS_PER_DAY);
+    let days = i64::try_from(value.div_euclid(per_day)).ok()?;
+    let days = add_period_days(days, period, negate)?;
+    Some(i128::from(days) * per_day + value.rem_euclid(per_day))
+}
+
 /// Whether `year`-`month`-`day` is a real calendar day — never normalized.
 pub fn date_is_valid(year: i32, month: i32, day: i32) -> bool {
     (1..=12).contains(&month) && day >= 1 && day <= days_in_month(year, month)

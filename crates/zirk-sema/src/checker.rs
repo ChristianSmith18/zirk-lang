@@ -1201,6 +1201,11 @@ pub struct CheckedProgram {
     /// names a type, not a function — lowering emits the runtime validation
     /// call instead of resolving the path as a value.
     pub temporal_constructions: std::collections::HashSet<Span>,
+    /// Current-value constructors given a clock, such as `Instant.now(clock)`,
+    /// with the class id of `std.time`'s `Clock`.
+    pub clock_reads: HashMap<Span, u32>,
+    /// Calls to the bundled `std.time` monotonic-clock host leaf.
+    pub monotonic_reads: std::collections::HashSet<Span>,
     /// `.parallel` adapter accesses (`collection.parallel`, design D2/D3 of
     /// `parallel-cpu-regions`), by the field expression's span. Typed
     /// identically to `collection` itself (spec `zirk-type-system`, "adapter
@@ -2544,6 +2549,10 @@ struct Checker<'a> {
     enum_static_accesses: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::temporal_constructions`].
     temporal_constructions: std::collections::HashSet<Span>,
+    /// See [`CheckedProgram::clock_reads`].
+    clock_reads: HashMap<Span, u32>,
+    /// See [`CheckedProgram::monotonic_reads`].
+    monotonic_reads: std::collections::HashSet<Span>,
     /// See [`CheckedProgram::parallel_adapter_accesses`].
     parallel_adapter_accesses: std::collections::HashSet<Span>,
     /// Per file, the names it imported: bound name to original name.
@@ -3725,6 +3734,8 @@ impl<'a> Checker<'a> {
             static_type_param_accesses: HashMap::new(),
             enum_static_accesses: std::collections::HashSet::new(),
             temporal_constructions: std::collections::HashSet::new(),
+            clock_reads: HashMap::new(),
+            monotonic_reads: std::collections::HashSet::new(),
             parallel_adapter_accesses: std::collections::HashSet::new(),
             imported: HashMap::new(),
             standard_output_imports: HashMap::new(),
@@ -4880,6 +4891,8 @@ impl<'a> Checker<'a> {
             static_type_param_accesses: self.static_type_param_accesses,
             enum_static_accesses: self.enum_static_accesses,
             temporal_constructions: self.temporal_constructions,
+            clock_reads: self.clock_reads,
+            monotonic_reads: self.monotonic_reads,
             parallel_adapter_accesses: self.parallel_adapter_accesses,
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
@@ -35324,6 +35337,7 @@ impl<'a> Checker<'a> {
                             | Base::Time
                             | Base::DateTime
                             | Base::Instant
+                            | Base::Duration
                             | Base::TimeZone
                             | Base::ZonedDateTime
                     )
@@ -35674,6 +35688,16 @@ impl<'a> Checker<'a> {
             }
         }
 
+        if let Expr::Field(field) = &*expr.callee
+            && let Expr::Path(base) = &*field.object
+            && !field.safe
+            && self.scopes.lookup(&base.name).is_none()
+            && !expr.args.is_empty()
+            && let Some(target) = clock_current_value(&base.name, &field.name.name)
+        {
+            return self.check_clock_current_value(target, field.span, expr);
+        }
+
         // `Pin(obj)` (roadmap Phase 4e, `phase-4e-memory`, design D1): a
         // built-in constructor that pins a mutable reference and returns
         // `Pin<T>`. `Pin` names a type, not an ordinary function.
@@ -35835,6 +35859,13 @@ impl<'a> Checker<'a> {
                         self.standard_json_calls.insert(expr.span, binding.into());
                     }
                     let standard_identity = self.sources.file(class.span.file).identity().cloned();
+                    if method.name == "now_native"
+                        && standard_identity
+                            .as_ref()
+                            .is_some_and(|identity| identity.package == "std.time")
+                    {
+                        self.monotonic_reads.insert(expr.span);
+                    }
                     let standard_module = standard_identity
                         .as_ref()
                         .and_then(|identity| identity.canonical_module_path.rsplit('.').next())
@@ -36500,26 +36531,16 @@ impl<'a> Checker<'a> {
                         }
                         return Type::STRING;
                     }
-                    "humanize" if expr.args.len() == 2 => {
-                        let locale = self.check_expr(&expr.args[0].value);
-                        if !locale.is_unknown() {
-                            self.expect_assignable(
-                                Type::STRING,
-                                locale,
-                                expr.args[0].value.span(),
-                                "the locale",
-                            );
-                        }
-                        let max_units = self.check_expr(&expr.args[1].value);
-                        if !max_units.is_unknown() {
-                            self.expect_assignable(
-                                Type::INT32,
-                                max_units,
-                                expr.args[1].value.span(),
-                                "max_units",
-                            );
-                        }
-                        return Type::STRING;
+                    "humanize" if expr.args.len() <= 2 => {
+                        return self.check_humanize(expr);
+                    }
+                    "humanize_locale" if expr.args.len() == 2 => {
+                        self.check_humanize(expr);
+                        let locale_error = self
+                            .native_exceptions
+                            .expect("the exception hierarchy is registered")
+                            .locale_error;
+                        return self.native_result_with(Type::STRING, locale_error);
                     }
                     _ => {}
                 }
@@ -37360,6 +37381,9 @@ impl<'a> Checker<'a> {
             {
                 return self.check_temporal_construction(target, expr);
             }
+            if callee.name == "Duration" && self.scopes.lookup(&callee.name).is_none() {
+                return self.check_duration_construction(expr);
+            }
 
             if let Some(target) = Type::from_name(&callee.name)
                 && matches!(
@@ -37718,6 +37742,102 @@ impl<'a> Checker<'a> {
         let value = &expr.args[0].value;
         let actual = self.check_expr(value);
         self.expect_scalar_convertible(target, actual, value.span());
+        target
+    }
+
+    /// `Duration(hours: 1, minutes: 30)`: named integer components, each
+    /// optional. Overflow is detected at run time.
+    fn check_duration_construction(&mut self, expr: &CallExpr) -> Type {
+        let mut seen = HashSet::new();
+        for arg in &expr.args {
+            let actual = self.check_expr(&arg.value);
+            let component = arg.name.as_ref().filter(|name| {
+                DURATION_COMPONENTS.contains(&name.name.as_str()) && seen.insert(name.name.clone())
+            });
+            if component.is_none() || arg.is_spread {
+                self.error(
+                    codes::WRONG_ARGUMENT_COUNT,
+                    arg.value.span(),
+                    "`Duration` takes named components",
+                    "expected each of these at most once",
+                    Some(format!("write any of: {}", DURATION_COMPONENTS.join(", "))),
+                );
+            } else if !actual.is_unknown() {
+                self.expect_assignable(
+                    Type::of(Base::Int(IntWidth::I64)),
+                    actual,
+                    arg.value.span(),
+                    "the duration component",
+                );
+            }
+        }
+        self.temporal_constructions.insert(expr.span);
+        Type::DURATION
+    }
+
+    /// The arguments of `d.humanize(...)` and `d.humanize_locale(...)`:
+    /// `()`, `(max_units)` or `(locale, max_units)`.
+    fn check_humanize(&mut self, expr: &CallExpr) -> Type {
+        let expected: &[(Type, &str)] = match expr.args.len() {
+            0 => &[],
+            1 => &[(Type::INT32, "max_units")],
+            _ => &[(Type::STRING, "the locale"), (Type::INT32, "max_units")],
+        };
+        for (arg, &(expected, label)) in expr.args.iter().zip(expected) {
+            let actual = self.check_expr(&arg.value);
+            if !actual.is_unknown() {
+                self.expect_assignable(expected, actual, arg.value.span(), label);
+            }
+        }
+        Type::STRING
+    }
+
+    /// `Instant.now(clock)` and the other current-value constructors given a
+    /// `std.time` `Clock`.
+    fn check_clock_current_value(&mut self, target: Type, callee: Span, expr: &CallExpr) -> Type {
+        let clock = self.classes.iter().position(|class| {
+            class.name == "Clock"
+                && self
+                    .sources
+                    .file(class.span.file)
+                    .identity()
+                    .is_some_and(|identity| identity.package == "std.time")
+        });
+        let arity_ok = expr.args.len() == 1 && expr.args[0].name.is_none();
+        let mut actual = Type::UNKNOWN;
+        for arg in &expr.args {
+            actual = self.check_expr(&arg.value);
+        }
+        if !arity_ok || expr.args[0].is_spread {
+            self.error(
+                codes::WRONG_ARGUMENT_COUNT,
+                expr.span,
+                "this takes at most one positional `Clock`",
+                format!("received {} argument(s)", expr.args.len()),
+                None,
+            );
+            return target;
+        }
+        let Some(clock) = clock else {
+            self.error(
+                codes::TYPE_MISMATCH,
+                expr.args[0].value.span(),
+                "the argument must be a `Clock`",
+                "`Clock` comes from `std.time`",
+                Some("write `import { Clock } from std.time;`".into()),
+            );
+            return target;
+        };
+        if !actual.is_unknown() {
+            let expected = Type::of(Base::Class(clock as u32));
+            if actual.nullable
+                || !(expected.accepts(actual) || self.is_subclass_of(actual, expected))
+            {
+                self.expect_assignable(expected, actual, expr.args[0].value.span(), "the clock");
+            }
+        }
+        self.scalar_static_accesses.insert(callee);
+        self.clock_reads.insert(expr.span, clock as u32);
         target
     }
 
@@ -40067,6 +40187,29 @@ fn constructors_overlap_positionally(left: &[ParamInfo], right: &[ParamInfo]) ->
     (0..arity).all(|index| type_at(left, index) == type_at(right, index))
 }
 
+/// The named components of `Duration(...)`, largest first.
+pub const DURATION_COMPONENTS: [&str; 8] = [
+    "weeks",
+    "days",
+    "hours",
+    "minutes",
+    "seconds",
+    "milliseconds",
+    "microseconds",
+    "nanoseconds",
+];
+
+/// The type of a current-value constructor that accepts a `Clock`.
+fn clock_current_value(base: &str, name: &str) -> Option<Type> {
+    match (base, name) {
+        ("Instant", "now") => Some(Type::INSTANT),
+        ("Date", "today") => Some(Type::DATE),
+        ("Time", "now_local" | "now_utc") => Some(Type::TIME),
+        ("DateTime", "now_local" | "now_utc") => Some(Type::DATETIME),
+        _ => None,
+    }
+}
+
 /// The result of a native arithmetic operator, if the operands are native and
 /// the operator is one they offer.
 ///
@@ -40109,6 +40252,8 @@ fn native_arithmetic(left: Type, right: Type, op: BinaryOp) -> Option<Type> {
         // is a `Time` (wrapping around midnight, civil-style); `Time - Time`
         // is the `Duration` between them. `Date + Time` composes into a
         // `DateTime`.
+        (Base::Date, Base::Period, Add | Sub) => Some(Type::DATE),
+        (Base::DateTime, Base::Period, Add | Sub) => Some(Type::DATETIME),
         (Base::Date, Base::Int(_), Add | Sub) => Some(Type::DATE),
         (Base::Int(_), Base::Date, Add) => Some(Type::DATE),
         (Base::Date, Base::Date, Sub) => Some(Type::of(Base::Int(IntWidth::I64))),

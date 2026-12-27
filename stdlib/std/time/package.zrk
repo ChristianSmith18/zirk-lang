@@ -10,3 +10,127 @@ share type Period = Period;
 share type TimeShift = TimeShift;
 share type TimeZone = TimeZone;
 share type ZonedDateTime = ZonedDateTime;
+
+// A source of wall-clock time. `Instant.now`, `Date.today`, `Time.now_*`, and
+// `DateTime.now_*` accept one. A subclass supplies `now` and, for local civil
+// values, `utc_offset`.
+share class Clock {
+    // The host's wall clock and local zone. The browser denies both.
+    static inmut system: Clock = Clock();
+
+    // The host's monotonic clock, for measuring elapsed time.
+    static inmut monotonic: MonotonicClock = MonotonicClock();
+
+    construct() {}
+
+    now(): Instant {
+        return Instant.now();
+    }
+
+    // How far local civil time is ahead of UTC at `at`.
+    utc_offset(at: Instant): Duration {
+        return (DateTime.now_local() - DateTime.now_utc()).round(1s);
+    }
+}
+
+// A clock that changes only through `set` and `advance`. Its local zone is UTC
+// unless one is given, so it never reads the host.
+share class ManualClock extends Clock {
+    private mut current: Instant;
+    private inmut zone: TimeZone?;
+
+    construct(start: Instant, zone: TimeZone? = null) {
+        super();
+        this.current = start;
+        this.zone = zone;
+    }
+
+    #override
+    now(): Instant {
+        return this.current;
+    }
+
+    #override
+    utc_offset(at: Instant): Duration {
+        match this.zone {
+            null => { return 0s; }
+            zone => { return 1s * zone.offset_seconds_at(at); }
+        };
+        return 0s;
+    }
+
+    set(instant: Instant): Void {
+        this.current = instant;
+    }
+
+    advance(by: Duration): Void {
+        this.current = this.current + by;
+    }
+}
+
+// A reading of the monotonic clock. It has no calendar meaning: it can only be
+// compared with, and subtracted from, another reading.
+share class MonotonicInstant {
+    private inmut nanoseconds: Int64;
+
+    // Constructing one reads the monotonic clock, so no number or `Instant`
+    // can be turned into a reading.
+    construct() {
+        this.nanoseconds = MonotonicInstant.now_native();
+    }
+
+    _subtract(other: MonotonicInstant): Duration {
+        return Duration(nanoseconds: this.nanoseconds - other.nanoseconds);
+    }
+
+    _equals(other: MonotonicInstant): Boolean {
+        return this.nanoseconds == other.nanoseconds;
+    }
+
+    _less(other: MonotonicInstant): Boolean {
+        return this.nanoseconds < other.nanoseconds;
+    }
+
+    _less_equal(other: MonotonicInstant): Boolean {
+        return this.nanoseconds <= other.nanoseconds;
+    }
+
+    _greater(other: MonotonicInstant): Boolean {
+        return this.nanoseconds > other.nanoseconds;
+    }
+
+    _greater_equal(other: MonotonicInstant): Boolean {
+        return this.nanoseconds >= other.nanoseconds;
+    }
+
+    private static now_native(): Int64 {
+        return 0;
+    }
+}
+
+// The value a measured callback returned and how long it took.
+share class Measurement<T> {
+    inmut value: T;
+    inmut elapsed: Duration;
+
+    construct(value: T, elapsed: Duration) {
+        this.value = value;
+        this.elapsed = elapsed;
+    }
+}
+
+share class MonotonicClock {
+    construct() {}
+
+    now(): MonotonicInstant {
+        return MonotonicInstant();
+    }
+
+    // Runs `callback` and times it. An exception from it reaches the caller.
+    measure<T>(callback: Fn() => T): Measurement<T> {
+        inmut started = this.now();
+        inmut value = callback();
+        inmut elapsed = this.now() - started;
+        return Measurement<T>(value, elapsed);
+    }
+}

@@ -144,7 +144,7 @@ fn parse_locale(tag: &str) -> Result<Locale, LocaleError> {
     Locale::from_str(tag).map_err(|_| LocaleError::InvalidTag)
 }
 
-fn require_locale_data(tag: &str) -> Result<Locale, LocaleError> {
+pub(crate) fn require_locale_data(tag: &str) -> Result<Locale, LocaleError> {
     let locale = parse_locale(tag)?;
     if !exact_locale_data::supports(&locale) {
         return Err(LocaleError::UnsupportedLocale);

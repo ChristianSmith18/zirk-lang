@@ -267,7 +267,10 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             // `ir_type` has nothing to substitute here, and its methods'
             // bodies are never lowered (skipped in the loop below), so a
             // symbol in its table would name a function that does not exist.
-            if !class.type_params.is_empty() {
+            if !class.type_params.is_empty()
+                || (id >= instance_base
+                    && instance_names_parameter(checked, (id - instance_base) as usize))
+            {
                 return ObjectLayout {
                     name: class.name.clone(),
                     fields: Vec::new(),
@@ -1353,6 +1356,42 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             return_type: IrType::Int(IntWidth::I128),
         },
         ExternFn {
+            name: "zirk_rt_period_add_date_ok".to_string(),
+            params: vec![
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I128),
+                IrType::Boolean,
+            ],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_period_add_date_value".to_string(),
+            params: vec![
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I128),
+                IrType::Boolean,
+            ],
+            return_type: IrType::Int(IntWidth::I64),
+        },
+        ExternFn {
+            name: "zirk_rt_period_add_datetime_ok".to_string(),
+            params: vec![
+                IrType::Int(IntWidth::I128),
+                IrType::Int(IntWidth::I128),
+                IrType::Boolean,
+            ],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_period_add_datetime_value".to_string(),
+            params: vec![
+                IrType::Int(IntWidth::I128),
+                IrType::Int(IntWidth::I128),
+                IrType::Boolean,
+            ],
+            return_type: IrType::Int(IntWidth::I128),
+        },
+        ExternFn {
             name: "zirk_rt_period_new".to_string(),
             params: vec![
                 IrType::Int(IntWidth::I32),
@@ -2411,8 +2450,43 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         },
         ExternFn {
             name: "zirk_duration_humanize".to_string(),
+            params: vec![nanos, IrType::Int(IntWidth::I32)],
+            return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_duration_humanize_locale_ok".to_string(),
+            params: vec![nanos, IrType::String, IrType::Int(IntWidth::I32)],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_duration_humanize_locale_value".to_string(),
             params: vec![nanos, IrType::String, IrType::Int(IntWidth::I32)],
             return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_duration_components_ok".to_string(),
+            params: vec![nanos; 8],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_duration_components_value".to_string(),
+            params: vec![nanos; 8],
+            return_type: nanos,
+        },
+        ExternFn {
+            name: "zirk_rt_duration_parse_ok".to_string(),
+            params: vec![IrType::String],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_duration_parse_value".to_string(),
+            params: vec![IrType::String],
+            return_type: nanos,
+        },
+        ExternFn {
+            name: "zirk_rt_monotonic_nanos".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Int(IntWidth::I64),
         },
         ExternFn {
             name: "zirk_rt_duration_mul_f64".to_string(),
@@ -2705,6 +2779,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     }
 
     for (index, instance) in checked.generic_instances.iter().enumerate() {
+        // An instantiation written with a generic function's own parameter,
+        // such as `Box<T>`, is a template; only its concrete copies exist.
+        if instance_names_parameter(checked, index) {
+            continue;
+        }
         let specialized_id = instance_base + index as u32;
         let original = *class_decls
             .get(&instance.class)
@@ -4630,6 +4709,19 @@ fn find_type(types: &[Type], target: Type) -> Option<u32> {
         .iter()
         .position(|candidate| *candidate == target)
         .map(|id| id as u32)
+}
+
+/// Whether a generic class instantiation still names a type parameter.
+fn instance_names_parameter(checked: &CheckedProgram, index: usize) -> bool {
+    checked
+        .generic_instances
+        .get(index)
+        .is_some_and(|instance| {
+            instance
+                .args
+                .iter()
+                .any(|argument| type_contains_param(checked, *argument, &mut HashSet::new()))
+        })
 }
 
 fn type_contains_param(checked: &CheckedProgram, ty: Type, seen: &mut HashSet<(u8, u32)>) -> bool {
@@ -11806,6 +11898,16 @@ impl<'a> FunctionLowering<'a> {
                             args,
                         },
                         returns,
+                        span,
+                    );
+                }
+                if self.checked.monotonic_reads.contains(&e.span) {
+                    return self.emit(
+                        InstKind::Call {
+                            callee: "zirk_rt_monotonic_nanos".to_string(),
+                            args: Vec::new(),
+                        },
+                        IrType::Int(IntWidth::I64),
                         span,
                     );
                 }
@@ -22372,6 +22474,310 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Repeat { string, count }, IrType::String, span)
     }
 
+    /// `Date ± Period` and `DateTime ± Period`. A result outside the year
+    /// range throws `ArithmeticOverflowError`, like other civil arithmetic.
+    fn lower_period_arithmetic(
+        &mut self,
+        base: zirk_sema::Base,
+        value: Operand,
+        period: Operand,
+        subtract: bool,
+        span: Span,
+    ) -> Operand {
+        let (kind, ty) = match base {
+            zirk_sema::Base::Date => ("date", IrType::Int(IntWidth::I64)),
+            _ => ("datetime", IrType::Int(IntWidth::I128)),
+        };
+        let period_ty = IrType::Int(IntWidth::I128);
+        let value_slot = self.spill(value, ty, span);
+        let period_slot = self.spill(period, period_ty, span);
+        let negate =
+            |lower: &mut Self| lower.emit(InstKind::ConstBool(subtract), IrType::Boolean, span);
+        let args = vec![
+            self.emit(InstKind::Load(value_slot), ty, span),
+            self.emit(InstKind::Load(period_slot), period_ty, span),
+            negate(self),
+        ];
+        let ok = self.emit(
+            InstKind::Call {
+                callee: format!("zirk_rt_period_add_{kind}_ok"),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: ok,
+            then_block: cont,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with Period arithmetic registered the exception hierarchy");
+        self.throw_native_failure(
+            native.arithmetic_overflow,
+            "the calendar result is outside the supported date range",
+            span,
+        );
+        self.current = cont;
+        let args = vec![
+            self.emit(InstKind::Load(value_slot), ty, span),
+            self.emit(InstKind::Load(period_slot), period_ty, span),
+            negate(self),
+        ];
+        self.emit(
+            InstKind::Call {
+                callee: format!("zirk_rt_period_add_{kind}_value"),
+                args,
+            },
+            ty,
+            span,
+        )
+    }
+
+    /// `Duration(hours: 1, ...)`: arguments are evaluated in source order and
+    /// passed to the runtime by component.
+    fn lower_duration_construction(&mut self, call: &ast::CallExpr, span: Span) -> Operand {
+        let i64ty = IrType::Int(IntWidth::I64);
+        let mut slots: [Option<SlotId>; 8] = [None; 8];
+        for arg in &call.args {
+            let name = &arg
+                .name
+                .as_ref()
+                .expect("checked: components are named")
+                .name;
+            let index = zirk_sema::DURATION_COMPONENTS
+                .iter()
+                .position(|component| component == name)
+                .expect("checked: the component exists");
+            let value = self.lower_expr(&arg.value);
+            let value_ty = self.type_of_operand(value);
+            let value = self.convert_numeric(value, value_ty, i64ty, span);
+            slots[index] = Some(self.spill(value, i64ty, span));
+        }
+        let slots = slots.map(|slot| {
+            slot.unwrap_or_else(|| {
+                let zero = self.const_int_at(0, i64ty, span);
+                self.spill(zero, i64ty, span)
+            })
+        });
+        let load = |lower: &mut Self| {
+            slots
+                .iter()
+                .map(|&slot| lower.emit(InstKind::Load(slot), i64ty, span))
+                .collect::<Vec<_>>()
+        };
+        let args = load(self);
+        let ok = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_duration_components_ok".to_string(),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: ok,
+            then_block: cont,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with a temporal construction registered the exception hierarchy");
+        self.throw_native_failure(
+            native.arithmetic_overflow,
+            "the components exceed the Duration range",
+            span,
+        );
+        self.current = cont;
+        let args = load(self);
+        self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_duration_components_value".to_string(),
+                args,
+            },
+            i64ty,
+            span,
+        )
+    }
+
+    /// `d.humanize(...)` and `d.humanize_locale(...)`. Without a locale the
+    /// text uses the default English abbreviations. With one, `humanize`
+    /// throws `LocaleError` and `humanize_locale` returns it.
+    fn lower_duration_humanize(
+        &mut self,
+        call: &ast::CallExpr,
+        receiver: Operand,
+        span: Span,
+    ) -> Operand {
+        let ast::Expr::Field(field) = &*call.callee else {
+            unreachable!("a method call has a field callee")
+        };
+        let i64ty = IrType::Int(IntWidth::I64);
+        let i32ty = IrType::Int(IntWidth::I32);
+        let receiver_slot = self.spill(receiver, i64ty, span);
+        let mut slots = Vec::new();
+        let types: &[IrType] = match call.args.len() {
+            2 => &[IrType::String, IrType::Int(IntWidth::I32)],
+            _ => &[IrType::Int(IntWidth::I32)],
+        };
+        for (arg, &ty) in call.args.iter().zip(types) {
+            let value = self.lower_expr(&arg.value);
+            slots.push((self.spill(value, ty, span), ty));
+        }
+        if call.args.len() < 2 {
+            let max_units = match slots.first() {
+                Some(&(slot, ty)) => self.emit(InstKind::Load(slot), ty, span),
+                None => self.const_int_at(0, i32ty, span),
+            };
+            let receiver = self.emit(InstKind::Load(receiver_slot), i64ty, span);
+            return self.emit(
+                InstKind::Call {
+                    callee: "zirk_duration_humanize".to_string(),
+                    args: vec![receiver, max_units],
+                },
+                IrType::String,
+                span,
+            );
+        }
+        let load = move |lower: &mut Self| {
+            let mut args = vec![lower.emit(InstKind::Load(receiver_slot), i64ty, span)];
+            for &(slot, ty) in &slots {
+                args.push(lower.emit(InstKind::Load(slot), ty, span));
+            }
+            args
+        };
+        let args = load(self);
+        let ok = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_duration_humanize_locale_ok".to_string(),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        let produce = move |lower: &mut Self| {
+            let args = load(lower);
+            lower.emit(
+                InstKind::Call {
+                    callee: "zirk_rt_duration_humanize_locale_value".to_string(),
+                    args,
+                },
+                IrType::String,
+                span,
+            )
+        };
+        const UNSUPPORTED: &str = "the locale is not supported for durations";
+        if field.name.name == "humanize_locale" {
+            return self.build_result_from_flag(call, span, ok, produce, UNSUPPORTED);
+        }
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: ok,
+            then_block: cont,
+            else_block: fail,
+        });
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("the exception hierarchy is registered");
+        self.throw_native_failure(native.locale_error, UNSUPPORTED, span);
+        self.current = cont;
+        produce(self)
+    }
+
+    /// Calls a `std.time` `Clock` method on the clock held in `slot`,
+    /// dispatching to whatever subclass it is, and propagates its failure.
+    fn call_clock_method(
+        &mut self,
+        class_id: u32,
+        slot: SlotId,
+        name: &str,
+        argument: Option<Operand>,
+        returns: IrType,
+        span: Span,
+    ) -> Operand {
+        let class = &self.checked.classes[class_id as usize];
+        let method = class
+            .method(name)
+            .expect("the bundled Clock declares this method");
+        let receiver = self.emit(InstKind::Load(slot), IrType::Object(class_id), span);
+        let args: Vec<_> = argument.into_iter().collect();
+        let result = if method.overridden {
+            let index = method.index as u32;
+            self.emit(
+                InstKind::CallVirtual {
+                    object: receiver,
+                    index,
+                    args,
+                },
+                returns,
+                span,
+            )
+        } else {
+            let callee = class_body_symbol(self.checked, class_id, method);
+            let args = std::iter::once(receiver).chain(args).collect();
+            self.emit(InstKind::Call { callee, args }, returns, span)
+        };
+        self.lower_throws_check(result, returns, span)
+    }
+
+    /// `Instant.now(clock)`, `Date.today(clock)`, and the other current-value
+    /// constructors given a clock. A `DateTime` shares the `Instant`
+    /// representation in UTC, and local values add the clock's offset.
+    fn lower_clock_read(
+        &mut self,
+        call: &ast::CallExpr,
+        base: &str,
+        name: &str,
+        class_id: u32,
+        span: Span,
+    ) -> Operand {
+        let i128ty = IrType::Int(IntWidth::I128);
+        let i64ty = IrType::Int(IntWidth::I64);
+        let clock = self.lower_expr_as(&call.args[0].value, IrType::Object(class_id));
+        let clock_slot = self.spill(clock, IrType::Object(class_id), span);
+        let now = self.call_clock_method(class_id, clock_slot, "now", None, i128ty, span);
+        if base == "Instant" {
+            return now;
+        }
+        let now_slot = self.spill(now, i128ty, span);
+        if base == "Date" || name == "now_local" {
+            let at = self.emit(InstKind::Load(now_slot), i128ty, span);
+            let offset =
+                self.call_clock_method(class_id, clock_slot, "utc_offset", Some(at), i64ty, span);
+            let offset = self.convert_numeric(offset, i64ty, i128ty, span);
+            let at = self.emit(InstKind::Load(now_slot), i128ty, span);
+            let local =
+                self.emit_checked_binary(binary_op(ast::BinaryOp::Add), at, offset, i128ty, span);
+            self.emit_effect(InstKind::Store(now_slot, local), span);
+        }
+        let value = self.emit(InstKind::Load(now_slot), i128ty, span);
+        let (callee, returns) = match base {
+            "Date" => ("zirk_rt_datetime_days", i64ty),
+            "Time" => ("zirk_rt_datetime_nanos", i64ty),
+            _ => return value,
+        };
+        self.emit(
+            InstKind::Call {
+                callee: callee.to_string(),
+                args: vec![value],
+            },
+            returns,
+            span,
+        )
+    }
+
     /// `Date(y, m, d)` / `Time(h, m, s?, ns?)` / `DateTime(date, time)`
     /// (`date-and-time-types`): lowers the validated constructors. The
     /// calendar/range check runs in the runtime (`zirk_rt_*_is_valid`) on a
@@ -22384,6 +22790,9 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Path(callee) = &*call.callee else {
             unreachable!("the checker only records a path callee")
         };
+        if callee.name == "Duration" {
+            return self.lower_duration_construction(call, span);
+        }
         let native = self
             .checked
             .native_exceptions
@@ -25160,7 +25569,8 @@ impl<'a> FunctionLowering<'a> {
                 | ("truncate", 1)
                 | ("to_iso_string", 0)
                 | ("format", 1)
-                | ("humanize", 2)
+                | ("humanize", 0..=2)
+                | ("humanize_locale", 2)
         ) || field.safe
         {
             return None;
@@ -25291,17 +25701,8 @@ impl<'a> FunctionLowering<'a> {
                     span,
                 ))
             }
-            "humanize" => {
-                let locale = self.lower_expr(&call.args[0].value);
-                let max_units = self.lower_expr(&call.args[1].value);
-                Some(self.emit(
-                    InstKind::Call {
-                        callee: "zirk_duration_humanize".to_string(),
-                        args: vec![receiver, locale, max_units],
-                    },
-                    IrType::String,
-                    span,
-                ))
+            "humanize" | "humanize_locale" => {
+                Some(self.lower_duration_humanize(call, receiver, span))
             }
             _ => unreachable!("name checked above"),
         }
@@ -25343,7 +25744,8 @@ impl<'a> FunctionLowering<'a> {
                 | ("truncate", 1)
                 | ("to_iso_string", 0)
                 | ("format", 1)
-                | ("humanize", 2)
+                | ("humanize", 0..=2)
+                | ("humanize_locale", 2)
         ) || field.safe
         {
             return false;
@@ -27661,6 +28063,9 @@ impl<'a> FunctionLowering<'a> {
                 ));
             }
         }
+        if let Some(&class_id) = self.checked.clock_reads.get(&call.span) {
+            return Some(self.lower_clock_read(call, &base.name, &field.name.name, class_id, span));
+        }
         // `Date.today()` / `Time.now_local()` / `DateTime.now_utc()`
         // (`date-and-time-types`): host-clock constructors lowered to their
         // runtime calls — the base names a type, never a value.
@@ -27798,9 +28203,11 @@ impl<'a> FunctionLowering<'a> {
             | zirk_sema::Base::DateTime
             | zirk_sema::Base::Instant
             | zirk_sema::Base::Period
+            | zirk_sema::Base::Duration
             | zirk_sema::Base::TimeZone
             | zirk_sema::Base::ZonedDateTime => {
                 let (kind, value_ty) = match target.base {
+                    zirk_sema::Base::Duration => ("duration", IrType::Int(IntWidth::I64)),
                     zirk_sema::Base::Date => ("date", IrType::Int(IntWidth::I64)),
                     zirk_sema::Base::Time => ("time", IrType::Int(IntWidth::I64)),
                     zirk_sema::Base::DateTime => ("datetime", IrType::Int(IntWidth::I128)),
@@ -27865,7 +28272,11 @@ impl<'a> FunctionLowering<'a> {
                         span,
                         ok,
                         produce,
-                        "the text is not a valid ISO 8601 temporal value",
+                        if target.base == zirk_sema::Base::Duration {
+                            "the text is not a duration in range: write `1h30m` or `PT1H30M`"
+                        } else {
+                            "the text is not a valid ISO 8601 temporal value"
+                        },
                     ))
                 }
             }
@@ -32745,7 +33156,17 @@ impl<'a> FunctionLowering<'a> {
         // A generic construction resolves to the specialized copy, not the
         // template `check_construction` recorded.
         if let Some(&instance) = self.checked.generic_constructions.get(&call.span) {
-            return Some(self.instance_base + instance);
+            // Inside a monomorphized body, `Box<T>` names the concrete copy
+            // for this substitution.
+            let written = Type::of(Base::Instance(instance));
+            let concrete =
+                match substitute_specialized_type(self.checked, written, &self.type_substitution)
+                    .base
+                {
+                    Base::Instance(concrete) => concrete,
+                    _ => instance,
+                };
+            return Some(self.instance_base + concrete);
         }
         if let Some(&id) = self.checked.resolved_constructions.get(&call.span) {
             return Some(id);
@@ -40624,6 +41045,15 @@ impl<'a> FunctionLowering<'a> {
 
         let left_base = self.temporal_base(&expr.left);
         let right_base = self.temporal_base(&expr.right);
+
+        if matches!(expr.op, Add | Sub)
+            && self
+                .semantic_type(&expr.right)
+                .is_some_and(|ty| ty.base == zirk_sema::Base::Period)
+        {
+            let base = left_base.expect("the checker only admits a civil value before a Period");
+            return self.lower_period_arithmetic(base, left, right, expr.op == Sub, span);
+        }
 
         // `Date + Time` / `Time + Date` composes a `DateTime`: the runtime
         // packs the day count and the day's nanoseconds into the `i128`.

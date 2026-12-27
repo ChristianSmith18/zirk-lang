@@ -76,6 +76,71 @@ pub unsafe extern "C" fn zirk_rt_period_to_string(value: *const i128) -> *mut c_
     alloc_owned(&CorePeriod::decode(unsafe { value.read_unaligned() }).to_iso_string())
 }
 
+/// Whether `Date ± Period` stays in range.
+///
+/// # Safety
+/// `period` must point to a readable `i128`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_period_add_date_ok(
+    days: i64,
+    period: *const i128,
+    subtract: bool,
+) -> bool {
+    let period = CorePeriod::decode(unsafe { period.read_unaligned() });
+    core_temporal::add_period_days(days, period.parts(), subtract).is_some()
+}
+
+/// # Safety
+/// `period` must point to a readable `i128`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_period_add_date_value(
+    days: i64,
+    period: *const i128,
+    subtract: bool,
+) -> i64 {
+    let period = CorePeriod::decode(unsafe { period.read_unaligned() });
+    core_temporal::add_period_days(days, period.parts(), subtract).unwrap_or(0)
+}
+
+/// Whether `DateTime ± Period` stays in range.
+///
+/// # Safety
+/// `value` and `period` must point to readable `i128` values.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_period_add_datetime_ok(
+    value: *const i128,
+    period: *const i128,
+    subtract: bool,
+) -> bool {
+    let (value, period) = unsafe { (value.read_unaligned(), period.read_unaligned()) };
+    core_temporal::add_period_datetime(value, CorePeriod::decode(period).parts(), subtract)
+        .is_some()
+}
+
+/// # Safety
+/// `out` must be writable; `value` and `period` must be readable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_period_add_datetime_value(
+    out: *mut i128,
+    value: *const i128,
+    period: *const i128,
+    subtract: bool,
+) {
+    let (value, period) = unsafe { (value.read_unaligned(), period.read_unaligned()) };
+    let result =
+        core_temporal::add_period_datetime(value, CorePeriod::decode(period).parts(), subtract)
+            .unwrap_or(0);
+    unsafe { out.write(result) };
+}
+
+/// Nanoseconds on a process-wide monotonic clock, for `Clock.monotonic`.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_monotonic_nanos() -> i64 {
+    static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    let start = *START.get_or_init(std::time::Instant::now);
+    i64::try_from(start.elapsed().as_nanos()).unwrap_or_else(|_| crate::failure::zirk_rt_overflow())
+}
+
 unsafe fn timeshift_from_handle(value: *const c_void) -> Result<CoreTimeShift, ZonedTemporalError> {
     CoreTimeShift::from_runtime_token(unsafe { unit_str(value) })
 }
