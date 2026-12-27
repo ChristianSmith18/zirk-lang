@@ -23,6 +23,8 @@ pub mod registry;
 mod registry_http;
 pub mod zpkg;
 
+#[cfg(all(feature = "backend", unix))]
+pub mod bench_command;
 #[cfg(feature = "backend")]
 pub mod driver;
 #[cfg(all(feature = "backend", unix))]

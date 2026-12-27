@@ -732,3 +732,77 @@ class Twice {
     }
     let _ = std::fs::remove_dir_all(directory);
 }
+
+#[cfg(unix)]
+#[test]
+fn zirk_bench_measures_work_the_optimizer_keeps() {
+    let source = r#"
+import { Bench } from std.testing;
+
+fn scramble(rounds: Int32): Int64 {
+    mut state: Int64 = 1;
+    mut round = 0;
+    while round < rounds {
+        state = (state ^ (state << 13)) ^ (state >> 7);
+        round = round + 1;
+    }
+    return state;
+}
+
+@bench
+fn few(bench: Bench): Void {
+    inmut rounds = 10;
+    bench.measure((): Int64 => scramble(rounds));
+}
+
+@bench
+fn many(bench: Bench): Void {
+    inmut rounds = 100000;
+    bench.measure((): Int64 => scramble(rounds));
+}
+
+@bench
+fn constant(bench: Bench): Void {
+    bench.measure((): Int64 => scramble(100000));
+}
+"#;
+    let directory = fixture("bench", &[("work.bench.zrk", source)]);
+    let bench = |args: &[&str]| {
+        orphans::end_programs_if_interrupted();
+        let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+            .arg("bench")
+            .args(args)
+            .current_dir(&directory)
+            .output()
+            .expect("run zirk");
+        (
+            output.status.code().expect("an exit status"),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let (status, json, errors) = bench(&["--report", "json", "--samples", "7"]);
+    assert_eq!(status, 0, "{json}{errors}");
+    let report: serde_json::Value = serde_json::from_str(&json).expect("a JSON report");
+    assert_eq!(report["environment"]["profile"], "release");
+    let median = |case: usize| {
+        let benchmark = &report["benchmarks"][case];
+        assert_eq!(benchmark["samples"], 7, "{json}");
+        benchmark["median_ns"].as_f64().expect("a median")
+    };
+    assert!(median(1) > median(0) * 100.0, "{json}");
+    assert!(median(2) > median(0) * 100.0, "{json}");
+
+    std::fs::write(directory.join("base.json"), &json).expect("write");
+    let (status, output, errors) = bench(&["--baseline", "base.json", "--samples", "5"]);
+    assert_eq!(status, 0, "{output}{errors}");
+    assert!(output.contains("few: "), "{output}");
+
+    let other = json.replace("\"profile\": \"release\"", "\"profile\": \"other\"");
+    std::fs::write(directory.join("other.json"), other).expect("write");
+    let (status, _, errors) = bench(&["--baseline", "other.json"]);
+    assert_eq!(status, 2, "{errors}");
+    assert!(errors.contains("different build or machine"), "{errors}");
+    assert!(!directory.join("build").exists());
+    let _ = std::fs::remove_dir_all(directory);
+}
