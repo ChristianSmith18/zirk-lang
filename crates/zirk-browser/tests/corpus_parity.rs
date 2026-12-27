@@ -34,6 +34,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("atomic_managed_operations", "type Atomic"),
     ("atomic_supported_type", "type Atomic"),
     ("collections_map_channel_values", "type Channel"),
+    ("concurrent_clone_and_drain", "type Channel"),
     ("concurrent_dataflow", "job handles"),
     (
         "concurrent_detach_capacity_and_reuse",
@@ -180,6 +181,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_path", "native filesystem access"),
     ("handbook_time_duration", "timers"),
     ("handbook_time_zones", "zirk_rt_date_today"),
+    ("union_storage_under_collection", "type Channel"),
 ];
 
 fn corpus_dir() -> PathBuf {
