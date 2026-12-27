@@ -2819,6 +2819,11 @@ struct Checker<'a> {
     union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
+    /// Map key and set element types, checked once every signature is known.
+    pending_key_types: Vec<(Type, Span)>,
+    /// Enums whose capability is being derived, so one that names itself
+    /// ends the walk.
+    hashing_enums: Vec<Base>,
     structural_types: Vec<StructuralType>,
     recursive_shape_names: HashMap<u32, String>,
     singleton_values: Vec<CanonicalConst>,
@@ -3889,6 +3894,8 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
+            pending_key_types: Vec::new(),
+            hashing_enums: Vec::new(),
             structural_types: Vec::new(),
             recursive_shape_names: HashMap::new(),
             singleton_values: Vec::new(),
@@ -4860,6 +4867,15 @@ impl<'a> Checker<'a> {
             self.check_function(f);
         }
         self.scopes.pop();
+        // Keys are matched by their own capability, but a `_equals` that `==`
+        // could not call is rejected here as everywhere else.
+        // One report for each type, however often the program writes it.
+        let mut reported = Vec::new();
+        for (key, span) in std::mem::take(&mut self.pending_key_types) {
+            if !reported.contains(&key) && self.reject_element_equals(key, span) {
+                reported.push(key);
+            }
+        }
         self.validate_recursive_generic_specializations();
 
         let suspend_summaries = self.build_suspend_summaries(program);
@@ -15963,6 +15979,20 @@ impl<'a> Checker<'a> {
     /// Semantic eligibility is derived from this descriptor so it can be
     /// passed unchanged to collection lowering and runtime operations.
     fn collection_hash_eq(&mut self, ty: Type) -> Option<CollectionHashEq> {
+        if ty.nullable || !matches!(ty.base, Base::Enum(_) | Base::EnumInstance(_)) {
+            return self.derive_hash_eq(ty);
+        }
+        // Lowering rejects the self-referential enum with its own diagnostic.
+        if self.hashing_enums.contains(&ty.base) {
+            return Some(CollectionHashEq::Identity);
+        }
+        self.hashing_enums.push(ty.base);
+        let capability = self.derive_hash_eq(ty);
+        self.hashing_enums.pop();
+        capability
+    }
+
+    fn derive_hash_eq(&mut self, ty: Type) -> Option<CollectionHashEq> {
         if ty.nullable {
             return Some(CollectionHashEq::Nullable(Box::new(
                 self.collection_hash_eq(Type::of(ty.base))?,
@@ -15992,7 +16022,18 @@ impl<'a> Checker<'a> {
                 bits: 128,
                 signed: true,
             }),
-            Base::Contract(_) => Some(CollectionHashEq::Identity),
+            Base::Contract(_) | Base::ContractInstance(_) => Some(CollectionHashEq::Identity),
+            // An intersection is one reference seen through every member.
+            Base::Intersection(id) => {
+                let members = self.intersections.get(id as usize)?.clone();
+                members
+                    .into_iter()
+                    .all(|member| {
+                        self.collection_hash_eq(Type::of(member))
+                            == Some(CollectionHashEq::Identity)
+                    })
+                    .then_some(CollectionHashEq::Identity)
+            }
             // Mutable reference keys use stable object identity. Their
             // mutable fields never participate in hashing or equality.
             Base::Class(id) => self.classes.get(id as usize).and_then(|class| {
@@ -16095,6 +16136,38 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The innermost part of `ty` that keeps it from being a key, or `ty`
+    /// itself when no part of it is to blame.
+    fn unhashable_component(&mut self, ty: Type) -> Type {
+        let ty_parts: Vec<Type> = match ty.base {
+            _ if ty.nullable => vec![Type::of(ty.base)],
+            Base::Tuple(id) => self.tuple_types[id as usize].elements.clone(),
+            Base::Union(id) => (self.unions[id as usize].iter().copied())
+                .map(Type::of)
+                .collect(),
+            Base::Intersection(id) => (self.intersections[id as usize].iter().copied())
+                .map(Type::of)
+                .collect(),
+            Base::Enum(id) => (self.enums[id as usize].variants.iter())
+                .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                .collect(),
+            _ => Vec::new(),
+        };
+        for part in ty_parts {
+            if part != ty && self.collection_hash_eq(part).is_none() {
+                return self.unhashable_component(part);
+            }
+        }
+        ty
+    }
+
+    fn component_cause(&self, component: Type) -> String {
+        format!(
+            "its component `{}` has no canonical equality and hashing",
+            self.name(component)
+        )
+    }
+
     /// Enum payload text uses active-variant-aware snapshot descriptors in
     /// native codegen/runtime, just like recursively nested tuple fields.
     fn collection_hash_eq_tuple_field(&mut self, ty: Type) -> Option<CollectionHashEq> {
@@ -16159,14 +16232,17 @@ impl<'a> Checker<'a> {
         {
             let found = self.name(key);
             let object_key = matches!(key.base, Base::Object);
+            let component = self.unhashable_component(key);
             self.error(
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Map<{found}, ...>` has an unhashable key type"),
                 if object_key {
-                    "mutable `Object` references do not have immutable structural Hash/Equal semantics"
+                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string()
+                } else if component != key {
+                    self.component_cause(component)
                 } else {
-                    "a `Map` key must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)"
+                    "a `Map` key must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string()
                 },
                 object_key.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
             );
@@ -16184,6 +16260,7 @@ impl<'a> Checker<'a> {
                 Some("use a value type whose absent lookup outcome is representable".into()),
             );
         }
+        self.pending_key_types.push((key, reference.span));
         let id = self.intern_map_type(key, value);
         Type::of(Base::Map(id))
     }
@@ -16207,18 +16284,22 @@ impl<'a> Checker<'a> {
         {
             let found = self.name(element);
             let object_element = matches!(element.base, Base::Object);
+            let component = self.unhashable_component(element);
             self.error(
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Set<{found}>` has an unhashable element type"),
                 if object_element {
-                    "mutable `Object` references do not have immutable structural Hash/Equal semantics"
+                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string()
+                } else if component != element {
+                    self.component_cause(component)
                 } else {
-                    "a `Set` element must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)"
+                    "a `Set` element must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string()
                 },
                 object_element.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
             );
         }
+        self.pending_key_types.push((element, reference.span));
         let id = self.intern_set_type(element);
         Type::of(Base::Set(id))
     }
@@ -32342,6 +32423,7 @@ impl<'a> Checker<'a> {
         if key.is_unknown() || value.is_unknown() {
             return expected_result;
         }
+        self.pending_key_types.push((key, expr.span));
         let id = self.intern_map_type(key, value);
         Type::of(Base::Map(id))
     }
@@ -32372,6 +32454,7 @@ impl<'a> Checker<'a> {
                 );
                 return Type::UNKNOWN;
             }
+            self.pending_key_types.push((element, expr.span));
             let id = self.intern_set_type(element);
             return Type::of(Base::Set(id));
         }
@@ -32412,6 +32495,7 @@ impl<'a> Checker<'a> {
         if element.is_unknown() {
             return expected;
         }
+        self.pending_key_types.push((element, expr.span));
         let id = self.intern_set_type(element);
         Type::of(Base::Set(id))
     }

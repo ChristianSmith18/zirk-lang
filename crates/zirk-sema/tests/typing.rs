@@ -12871,3 +12871,54 @@ fn iteration_contracts_are_covariant_in_one_direction_only() {
         );
     }
 }
+
+#[test]
+fn collection_key_rejection_names_the_component() {
+    let rendered = rejected(&in_main(
+        "mut s: Set<Tuple<Int32, Fn() => Int32 >> = Set();",
+    ));
+    assert!(
+        rendered.contains("its component `() => Int32`"),
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_intersection_of_references_is_admitted() {
+    accepted(
+        "contract Named { name(): String; }\n\
+         contract Aged { age(): Int32; }\n\
+         fn main(): Void {\n\
+             mut s: Set<Named & Aged> = Set();\n\
+             mut m: Map<Named & Aged, Int32> = Map();\n\
+         }",
+    );
+}
+
+#[test]
+fn collection_key_with_an_uncallable_equals_is_reported_once() {
+    let rendered = rejected(
+        "class Key {\n\
+             public construct() {}\n\
+             public _equals(): Boolean { return true; }\n\
+         }\n\
+         fn main(): Void {\n\
+             mut first: Set<Key> = Set();\n\
+             mut second: Set<Key> = Set();\n\
+         }",
+    );
+    assert_eq!(
+        rendered.matches("cannot call `_equals`").count(),
+        1,
+        "{rendered}"
+    );
+}
+
+#[test]
+fn collection_key_of_a_self_referential_enum_ends() {
+    let rendered = rejected(
+        "enum Tree { Leaf, Node(left: Tree, value: Int32) }\n\
+         fn main(): Void { mut s: Set<Tree> = Set(); }",
+    );
+    assert!(!rendered.is_empty());
+}
