@@ -1143,7 +1143,7 @@ fn dec Component() { class(target) { match target.transform { Augment(builder) =
         .find(|diagnostic| diagnostic.message == "component template binding is invalid")
         .expect("invalid template diagnostic");
     let location = diagnostic.location.as_ref().expect("template location");
-    assert!(location.file.ends_with("templates/card.html"));
+    assert!(std::path::Path::new(&location.file).ends_with("templates/card.html"));
     assert_eq!((location.line, location.column), (1, 4));
     assert_eq!(diagnostic.snippet.as_ref().unwrap().width, 13);
     assert_eq!(

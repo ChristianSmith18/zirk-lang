@@ -1,0 +1,64 @@
+import { stdout } from std.io;
+import { List } from std.collections;
+
+// `list.remove` returns the element for a position and a Boolean for a value,
+// and `contains` and `remove` take record literals.
+type Point = { x: Int32, y: Int32 };
+
+class Box { mut id: Int32; construct(id: Int32) { this.id = id; } }
+
+fn take<T>(values: List<T>): T { return values.remove(0); }
+
+fn text(n: Int32): String { return "v" + n.to_string(); }
+
+fn main(): Void {
+    mut numbers: List<Int32> = List(10, 20, 30, 40);
+    stdout.println(numbers.remove(10).to_string() + numbers.to_string());
+
+    mut wide: List<Int64> = List(10, 20, 30, 40);
+    inmut at: Int64 = wide.remove(1);
+    inmut fromEnd: Int64 = wide.remove(-1);
+    numbers.remove(30);
+    wide.remove(0);
+    stdout.println("{at} {fromEnd} {wide.to_string()} {numbers.to_string()}");
+
+    mut names: List<String> = List(text(1), text(2), text(3));
+    inmut name: String = names.remove(1);
+    inmut had: Boolean = names.remove(text(3));
+    stdout.println("{name} {had} {names.to_string()}");
+
+    mut boxes: List<Box> = List(Box(1), Box(2));
+    inmut box: Box = boxes.remove(0);
+    stdout.println("{box.id} {boxes.length}");
+
+    mut pairs: List<Tuple<String, Int32 >> = List((text(4), 4),(text(5), 5));
+    inmut pair = pairs.remove(0);
+    inmut gone: Boolean = pairs.remove((text(5), 5));
+    stdout.println("{pair.to_string()} {gone} {pairs.length}");
+
+    mut mixed: List<Int64 | String> = List<Int64 | String>(text(6), text(7));
+    inmut member: Int64 | String = mixed.remove(1);
+    stdout.println("{mixed.length}");
+
+    mut maybe: List<String?> = List<String?>(text(8), null);
+    inmut absent: String? = maybe.remove(1);
+    stdout.println("{absent ?? text(0)} {maybe.length}");
+
+    mut points: List<Point> = List({ x: 1, y: 2 }, { x: 3, y: 4 });
+    inmut there: Boolean = points.contains({ x: 3, y: 4 });
+    inmut dropped: Boolean = points.remove({ x: 1, y: 2 });
+    inmut point: Point = points.remove(0);
+    stdout.println("{there} {dropped} {point.x} {points.length}");
+
+    // Constructors take the element type from their values.
+    inmut inferred = List("Ada", "Grace");
+    inmut fixed = Array(1, 2);
+    stdout.println(inferred.to_string() + fixed.to_string());
+    stdout.println(
+        inferred.is_empty.to_string() + inferred.is_empty().to_string() + fixed.is_empty().to_string(),
+    );
+
+    mut generic: List<String> = List(text(9), text(10));
+    stdout.println(take(generic) + generic.to_string());
+}
+main();

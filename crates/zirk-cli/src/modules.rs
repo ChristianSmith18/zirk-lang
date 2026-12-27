@@ -26,7 +26,9 @@ use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, Program};
 use zirk_diagnostics::{Diagnostic, DiagnosticSink, FileId, SourceFile, SourceMap, Span};
-use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for};
+use zirk_sema::isolation::{
+    IsolatedNames, colliding_library_names, renames_for, settle_private_imports,
+};
 
 /// The parsed files of one crate.
 pub struct Crate {
@@ -510,6 +512,8 @@ fn standard_source(path: &Path) -> Option<&'static str> {
         "net/tls.zrk" => Some(include_str!("../../../stdlib/std/net/tls.zrk")),
         "net/udp.zrk" => Some(include_str!("../../../stdlib/std/net/udp.zrk")),
         "net/local.zrk" => Some(include_str!("../../../stdlib/std/net/local.zrk")),
+        "net/options.zrk" => Some(include_str!("../../../stdlib/std/net/options.zrk")),
+        "net/cause.zrk" => Some(include_str!("../../../stdlib/std/net/cause.zrk")),
         "net/interfaces.zrk" => Some(include_str!("../../../stdlib/std/net/interfaces.zrk")),
         "path/package.zrk" => Some(include_str!("../../../stdlib/std/path/package.zrk")),
         "path/path.zrk" => Some(include_str!("../../../stdlib/std/path/path.zrk")),
@@ -666,7 +670,7 @@ impl Loader<'_> {
             .with_extension("")
             .display()
             .to_string()
-            .replace('/', ".");
+            .replace(['/', '\\'], ".");
         let mut source = SourceFile::new(path.display().to_string(), text);
         source.set_identity(zirk_diagnostics::SourceIdentity {
             package: package.clone(),
@@ -678,6 +682,7 @@ impl Loader<'_> {
         self.by_path.insert(identity_path.clone(), file);
 
         let tokens = zirk_lexer::tokenize(self.sources.file(file), self.sink);
+        let tokens = zirk_parser::expand_std_net_namespace(tokens);
         let mut program = zirk_parser::parse(self.sources.file(file), &tokens, self.sink);
         let renames = renames_for(self.isolated, &package, &program.imports);
         if !renames.is_empty() {
@@ -689,6 +694,7 @@ impl Loader<'_> {
                 &renames,
             );
         }
+        settle_private_imports(&mut program.imports);
         let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
         let has_json_binding = program.imports.iter().any(|import| {
             import
@@ -1590,7 +1596,7 @@ mod tests {
             frontend
                 .sources
                 .files()
-                .any(|(_, file)| file.name().ends_with("src/settings.zrk"))
+                .any(|(_, file)| Path::new(file.name()).ends_with("src/settings.zrk"))
         );
         assert!(!frontend.program.functions.iter().any(|function| {
             function.name.name.starts_with("$zirk.module.")

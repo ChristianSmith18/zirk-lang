@@ -28,6 +28,12 @@ fn intrinsic(callee: &ast::Expr) -> Option<ExternFn> {
             ],
             IrType::Void,
         ),
+        "$test_snapshot" => (
+            "zirk_rt_test_snapshot",
+            vec![IrType::String, IrType::String],
+            int,
+        ),
+        "$test_bench_batch" => ("zirk_rt_bench_batch", vec![], IrType::Int(IntWidth::I64)),
         _ => return None,
     };
     Some(ExternFn {
@@ -37,22 +43,40 @@ fn intrinsic(callee: &ast::Expr) -> Option<ExternFn> {
     })
 }
 
+/// Keeps the value of its argument, whatever its type.
+fn is_keep(callee: &ast::Expr) -> bool {
+    matches!(callee, ast::Expr::Path(name) if name.name == "$test_keep")
+}
+
 /// The declarations a program that carries a test registry needs.
 pub(super) fn externs() -> impl Iterator<Item = ExternFn> {
-    ["$test_init", "$test_next", "$test_event"]
-        .into_iter()
-        .filter_map(|name| intrinsic(&ast::Expr::Path(ast::Ident::new(name, Span::new(0, 0)))))
+    [
+        "$test_init",
+        "$test_next",
+        "$test_event",
+        "$test_snapshot",
+        "$test_bench_batch",
+    ]
+    .into_iter()
+    .filter_map(|name| intrinsic(&ast::Expr::Path(ast::Ident::new(name, Span::new(0, 0)))))
 }
 
 impl FunctionLowering<'_> {
     pub(super) fn is_testing_call(&self, call: &ast::CallExpr) -> bool {
-        self.checked.testing_calls.contains_key(&call.span) || intrinsic(&call.callee).is_some()
+        self.checked.testing_calls.contains_key(&call.span)
+            || intrinsic(&call.callee).is_some()
+            || is_keep(&call.callee)
     }
 
     pub(super) fn lower_testing_call(&mut self, call: &ast::CallExpr) -> Operand {
         let span = call.span;
-        if let Some(function) = intrinsic(&call.callee) {
-            let args = self.lower_held_args(&call.args, &function.params);
+        if is_keep(&call.callee) {
+            let value = self.lower_expr(&call.args[0].value);
+            if self.type_of_operand(value) != IrType::Void {
+                self.emit_effect(InstKind::Keep(value), span);
+            }
+        } else if let Some(function) = intrinsic(&call.callee) {
+            let args = self.lower_typed_args(&call.args, &function.params);
             let kind = InstKind::Call {
                 callee: function.name,
                 args,

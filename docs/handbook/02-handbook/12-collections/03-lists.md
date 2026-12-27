@@ -32,14 +32,27 @@ inmut numbers: List<Int32> = List(10, 20);
 
 numbers.add(30); // [10, 20, 30]
 numbers.insert(0, 5); // [5, 10, 20, 30]
-numbers.remove(1); // [5, 20, 30]
+numbers.remove_at(1); // [5, 20, 30]
 
 numbers.length; // 3
-numbers.is_empty(); // false
+numbers.is_empty; // false
 ```
 
 Insertion and removal shift the later elements. Indexing is bounds-checked: an
 out-of-range read or write is a controlled error.
+
+`remove` reads its argument by type. An integer whose type differs from the
+element type is a position, and the removed element is returned. Any other
+argument is a value: the first equal element is removed and the result says
+whether there was one. So in a `List<Int32>`, `remove(1)` removes the value
+`1`; use `remove_at(1)` for the position. A `List<Int64>` takes `remove(1)` as
+a position, because `1` is an `Int32`.
+
+```zirk
+inmut names: List<String> = List("Ada", "Grace", "Linus");
+inmut second: String = names.remove(1); // "Grace"
+inmut removed: Boolean = names.remove("Ada"); // true
+```
 
 `List<T>` manages its capacity internally: it grows geometrically while values
 are appended and contracts only after becoming substantially sparse. There is
@@ -172,7 +185,7 @@ Dynamically sized ordered sequence; keeps insertion order and supports eager cha
 | `l[i]` / `l[i] = v` | `T` / `Void` | Checked indexing | implemented — negative-from-end indices resolve as `length + index` |
 | `l.add(value)` | `Void` | Amortized-constant append | implemented |
 | `l.insert(index, value)` | `Void` | Shifting insertion | implemented |
-| `l.remove(index)` | `T` | Removes and returns element at `index` | implemented |
+| `l.remove(index)` | `T` | Removes and returns element at `index`; the index is an integer of a type other than `T` | implemented |
 | `l.remove_at(index)` | `T` | Named form of index removal | implemented |
 | `l.remove(value)` | `Boolean` | Removes first equal element | implemented |
 | `l.splice(start, delete_count, replacement)` | `Void` | General splice | implemented |
@@ -217,7 +230,7 @@ errors.
 mut numbers: List<Int32> = List(10, 20);
 numbers.add(30);                // [10, 20, 30]
 numbers.insert(0, 5);           // [5, 10, 20, 30]
-numbers.remove(1);              // [5, 20, 30]
+numbers.remove_at(1);           // [5, 20, 30]
 
 // Eager chain on the collection itself; the last transform returns a List.
 inmut names: List<String> = users

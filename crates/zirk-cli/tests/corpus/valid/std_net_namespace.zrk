@@ -1,0 +1,31 @@
+// Both import forms name one symbol.
+import { Net } from std.net;
+import { IPAddress } from std.net::address;
+import { stdout } from std.io;
+
+fn show(value: IPAddress): Void {
+    stdout.println(value.as_string());
+}
+
+fn closed(): Net.TCPError { return Net.TCPError.Closed; }
+
+fn invalid(error: Net.TLS.TLSError): Void {
+    match error {
+        Net.TLS.TLSError.InvalidAddress => stdout.println("invalid address");
+        _ => stdout.println(error);
+    };
+}
+
+fn main(): Void {
+    match Net.IPAddress.parse("127.0.0.1") {
+        Ok(value) => show(value);
+        Error(error) => stdout.println(error);
+    };
+    match Net.TCPOptions.create(read_timeout: 0ms) {
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    };
+    stdout.println(closed());
+    invalid(Net.TLS.TLSError.InvalidAddress);
+}
+main();

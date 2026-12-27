@@ -1008,7 +1008,7 @@ pub fn hover_text(entry: &TypeMapEntry) -> String {
         }
         _ => entry.text.clone(),
     };
-    bounded_type_text(&text)
+    bounded_type_text(&zirk_diagnostics::written_names(&text))
 }
 
 const MAX_TYPE_QUERY_DISPLAY_BYTES: usize = 180;
@@ -1256,7 +1256,7 @@ fn recovered_document_symbols(uri: &Url, text: &str) -> Vec<DocumentSymbol> {
     let file_id = sources.add(SourceFile::new(uri.to_string(), text.to_owned()));
     let source = sources.file(file_id);
     let mut sink = DiagnosticSink::new();
-    let tokens = zirk_lexer::tokenize(source, &mut sink);
+    let tokens = zirk_parser::expand_std_net_namespace(zirk_lexer::tokenize(source, &mut sink));
     let program = zirk_parser::parse(source, &tokens, &mut sink);
     document_symbols_in_file(&program, &sources, file_id)
 }
@@ -3575,6 +3575,29 @@ mod tests {
     const EXAMPLE: &str = "import { stdout } from std.io;\n\nfn square(n: Int32) {\n    return n * n;\n}\n\nfn main() {\n    stdout.println(square(7));\n}\n";
 
     #[test]
+    fn lsp_resolves_the_std_net_namespace_form() {
+        let path = std::env::temp_dir().join("zirk-lsp-net-namespace.zrk");
+        let source = "import { Net } from std.net;\n\
+            class Port { construct() {} }\n\
+            fn number(port: Net.Port): Void { _ = port.number(); }\n\
+            fn main(): Void {\n\
+            \x20   match Net.Port.create(80) { Ok(port) => number(port); Error(_) => {} };\n\
+            }\n\
+            main();\n";
+        let analysis = analyze(&path, source);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let frontend = analysis.frontend.expect("checked program");
+        let offset = source.find("port.number").expect("use site") as u32;
+        let entry = best_hover_entry(&frontend.checked.type_map, offset).expect("hover entry");
+        let text = hover_text(entry);
+        assert!(text.contains("Port") && !text.contains('$'), "{text}");
+    }
+
+    #[test]
     fn lsp_diagnostics_expose_decorator_origins_as_related_information() {
         let generated = std::env::temp_dir().join("zirk-generated.zrk");
         let application = std::env::temp_dir().join("zirk-application.zrk");
@@ -5012,7 +5035,9 @@ mod tests {
                 },
             )
             .expect("standard-library calls navigate to the library declaration");
-        assert!(stdlib_definition.path.ends_with("stdlib/std/io/stdout.zrk"));
+        assert!(
+            std::path::Path::new(&stdlib_definition.path).ends_with("stdlib/std/io/stdout.zrk")
+        );
         let module_import_offset =
             text.find("import { stdout }").unwrap() as u32 + "import { ".len() as u32;
         let module_import_position = frontend
@@ -5029,9 +5054,7 @@ mod tests {
             )
             .expect("standard module imports navigate to their module declaration");
         assert!(
-            module_definition
-                .path
-                .ends_with("stdlib/std/io/package.zrk"),
+            std::path::Path::new(&module_definition.path).ends_with("stdlib/std/io/package.zrk"),
             "{}",
             module_definition.path
         );

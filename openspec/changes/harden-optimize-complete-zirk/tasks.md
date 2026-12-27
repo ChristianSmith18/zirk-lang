@@ -76,7 +76,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
 - [ ] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
 - [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
-- [ ] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
+- [x] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
 - [ ] 8.25 Compile a multiple assignment whose targets include an index into a list, map, or field; verify evaluation order natively and interpreted.
 - [ ] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
@@ -84,7 +84,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
-- [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
+- [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 - [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
 - [x] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
@@ -94,6 +94,20 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
 - [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
 - [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
+- [ ] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
+- [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
+- [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
+- [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
+- [ ] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
+- [x] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
+- [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
+- [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
+- [ ] 8.50 Warn when the entry program declares `main` and never calls it.
+- [ ] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
+- [ ] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
+- [ ] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
+- [ ] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
+- [ ] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
 
 ## 9. Testing tools
 
@@ -104,10 +118,10 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 10. Project commands
 
-- [ ] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
-- [ ] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
-- [ ] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
-- [ ] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
+- [x] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
+- [x] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
+- [x] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
+- [x] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
 
 ## 11. Standard library
 

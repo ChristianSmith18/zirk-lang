@@ -974,6 +974,15 @@ fn mutable_reference_collection_keys_use_identity_in_both_engines() {
 }
 
 #[test]
+fn list_remove_results_match_native_and_interpreter() {
+    assert_parity(
+        "collections_list_remove",
+        include_str!("corpus/valid/collections_list_remove.zrk"),
+        include_str!("corpus/valid/collections_list_remove.out"),
+    );
+}
+
+#[test]
 fn contract_reference_set_keys_keep_underlying_object_identity() {
     assert_parity(
         "contract_reference_set_identity",
@@ -2732,4 +2741,129 @@ fn range_map_values_match_native_and_interpreter() {
         include_str!("corpus/valid/range_map_values.zrk"),
         include_str!("corpus/valid/range_map_values.out"),
     );
+}
+
+/// Every admitted key kind, alone and under one and two layers of tuple,
+/// generic enum payload, nullable, union and alias, as a `Set` element and a
+/// `Map` key. Two separately built equal values are one key.
+#[test]
+fn generated_nested_collection_keys_match_native_and_interpreter() {
+    // (type, a value, a different value); text is built at run time.
+    const LEAVES: &[(&str, &str, &str)] = &[
+        ("Int64", "1", "2"),
+        ("String", "text(1)", "text(2)"),
+        ("Decimal", "1.5", "2.5"),
+        ("Tuple<Int32, String>", "(1, text(1))", "(1, text(2))"),
+        ("Payload", "Payload.Text(text(1))", "Payload.Text(text(2))"),
+        ("Int64 | String", "text(1)", "text(2)"),
+        ("Named & Aged", "first", "second"),
+        ("String?", "text(1)", "null"),
+        ("Person | String", "first", "text(1)"),
+    ];
+    const WRAPPERS: &[&str] = &["tuple", "enum", "nullable", "union", "alias"];
+
+    let mut shapes: Vec<(usize, Vec<&str>)> = Vec::new();
+    for leaf in 0..LEAVES.len() {
+        shapes.push((leaf, Vec::new()));
+        for wrapper in WRAPPERS {
+            shapes.push((leaf, vec![*wrapper]));
+        }
+    }
+    for (outer, first) in WRAPPERS.iter().enumerate() {
+        for (inner, second) in WRAPPERS.iter().enumerate() {
+            let leaf = (outer * WRAPPERS.len() + inner) % LEAVES.len();
+            shapes.push((leaf, vec![*first, *second]));
+        }
+    }
+
+    let mut declarations = String::new();
+    let mut functions = String::new();
+    let mut calls = String::new();
+    let mut expected = String::new();
+    let mut count = 0;
+    for (leaf, wrappers) in shapes {
+        let (leaf_type, a, b) = LEAVES[leaf];
+        // `T??` is not a type.
+        let mut nullable = leaf_type.ends_with('?');
+        // Not built yet for any value, key or not: a union of a tuple, an
+        // intersection or a generic enum, and widening a union or a nullable
+        // into a larger union.
+        let mut unionable = !leaf_type.starts_with("Tuple") && !leaf_type.contains(['&', '|', '?']);
+        if wrappers.iter().any(|wrapper| {
+            let unsupported =
+                (*wrapper == "nullable" && nullable) || (*wrapper == "union" && !unionable);
+            nullable |= *wrapper == "nullable";
+            unionable &= *wrapper == "alias";
+            unsupported
+        }) {
+            continue;
+        }
+        let case = count;
+        count += 1;
+        declarations.push_str(&format!("type K{case}x0 = {leaf_type};\n"));
+        let mut body = String::new();
+        for (name, value) in [("a", a), ("again", a), ("b", b)] {
+            body.push_str(&format!("    inmut {name}0: K{case}x0 = {value};\n"));
+        }
+        for (depth, wrapper) in wrappers.iter().enumerate() {
+            let next = depth + 1;
+            let previous = format!("K{case}x{depth}");
+            let (ty, value) = match *wrapper {
+                "tuple" => (format!("Tuple<Boolean, {previous}>"), "(true, {})"),
+                "enum" => (format!("Hold<{previous}>"), "Hold.Some({})"),
+                "nullable" => (format!("{previous}?"), "{}"),
+                "union" => (format!("{previous} | Boolean"), "{}"),
+                _ => (previous.clone(), "{}"),
+            };
+            declarations.push_str(&format!("type K{case}x{next} = {ty};\n"));
+            for name in ["a", "again", "b"] {
+                let value = value.replace("{}", &format!("{name}{depth}"));
+                body.push_str(&format!(
+                    "    inmut {name}{next}: K{case}x{next} = {value};\n"
+                ));
+            }
+        }
+        let depth = wrappers.len();
+        let key = format!("K{case}x{depth}");
+        functions.push_str(&format!(
+            "fn case{case}(first: Person, second: Person): Void {{\n{body}\
+             \x20   mut set: Set<{key}> = Set();\n\
+             \x20   set.add(a{depth});\n\
+             \x20   set.add(again{depth});\n\
+             \x20   set.add(b{depth});\n\
+             \x20   inmut size: UInt64 = set.length;\n\
+             \x20   inmut found: Boolean = set.contains(again{depth});\n\
+             \x20   inmut removed: Boolean = set.remove(again{depth});\n\
+             \x20   mut map: Map<{key}, Int32> = Map();\n\
+             \x20   map.set(a{depth}, 1);\n\
+             \x20   map.set(again{depth}, 2);\n\
+             \x20   map.set(b{depth}, 3);\n\
+             \x20   stdout.println(\"{case} {{size}} {{found}} {{removed}} {{set.length}} {{map.length}} {{map[a{depth}]}} {{map[b{depth}]}}\");\n\
+             }}\n"
+        ));
+        calls.push_str(&format!("    case{case}(first, second);\n"));
+        expected.push_str(&format!("{case} 2 true true 1 2 2 3\n"));
+    }
+
+    let program = format!(
+        "import {{ stdout }} from std.io;\n\
+         contract Named {{ name: String; }}\n\
+         contract Aged {{ age: Int32; }}\n\
+         class Person implements Named, Aged {{\n\
+             mut name: String;\n\
+             mut age: Int32;\n\
+             construct(name: String, age: Int32) {{ this.name = name; this.age = age; }}\n\
+         }}\n\
+         enum Payload {{ Text(value: String), Number(value: Int32) }}\n\
+         enum Hold<T> {{ Some(value: T), Empty }}\n\
+         fn text(n: Int32): String {{ return \"k\" + n.to_string(); }}\n\
+         {declarations}{functions}\
+         fn main(): Void {{\n\
+             inmut first: Person = Person(\"a\", 1);\n\
+             inmut second: Person = Person(\"a\", 1);\n\
+         {calls}}}\n\
+         main();\n"
+    );
+    assert!(count > 60, "generated {count} cases");
+    assert_parity("generated_nested_keys", &program, &expected);
 }

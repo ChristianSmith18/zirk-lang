@@ -1714,8 +1714,16 @@ fn drive(terminate_on_deadline: bool) {
                 {
                     NextStep::Done
                 }
-                None if exec.all_tasks_terminal() && !regions_outstanding => {
+                None if exec.all_tasks_terminal()
+                    && !regions_outstanding
+                    && !pool_shutdown_started =>
+                {
                     NextStep::StartManagedPoolShutdown
+                }
+                // The coordinator cannot announce its own termination, so poll
+                // for it briefly instead of waiting for a pool event.
+                None if exec.all_tasks_terminal() && !regions_outstanding => {
+                    NextStep::WaitPool(Duration::from_millis(1))
                 }
                 None if pool_shutdown_started => NextStep::WaitPool(Duration::from_secs(60)),
                 None if regions_outstanding => NextStep::WaitPool(Duration::from_secs(60)),
@@ -2554,6 +2562,11 @@ pub(crate) fn current_task() -> TaskId {
     CURRENT_TASK
         .get()
         .expect("channel operation outside a task body")
+}
+
+/// The running task, or `None` on a thread that is not inside one.
+pub(crate) fn try_current_task() -> Option<TaskId> {
+    CURRENT_TASK.get()
 }
 
 /// Wakes a task parked by a channel operation. Stale task ids are harmless:

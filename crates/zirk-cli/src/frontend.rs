@@ -302,14 +302,16 @@ pub fn run_frontend_ide_with_overlay_cancellable(
     {
         return None;
     }
-    let only_unresolved_imports = sink
-        .diagnostics()
-        .iter()
-        .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
-        .all(|diagnostic| {
-            diagnostic.code == crate::codes::UNREADABLE_FILE
-                || diagnostic.code == crate::codes::PACKAGE_RESOLUTION
-        });
+    // A dropped error may be of any kind.
+    let only_unresolved_imports = sink.suppressed() == 0
+        && sink
+            .diagnostics()
+            .iter()
+            .filter(|diagnostic| diagnostic.severity == zirk_diagnostics::Severity::Error)
+            .all(|diagnostic| {
+                diagnostic.code == crate::codes::UNREADABLE_FILE
+                    || diagnostic.code == crate::codes::PACKAGE_RESOLUTION
+            });
     if sink.has_errors() && !only_unresolved_imports {
         return None;
     }
@@ -1063,6 +1065,7 @@ fn check_generated_component_templates(
             zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
         }
     };
+    sink.carry_dropped(&generated_diagnostics);
     for diagnostic in generated_diagnostics.diagnostics() {
         let mut diagnostic = diagnostic.clone();
         if let Some(line) = diagnostic
@@ -1684,6 +1687,7 @@ fn check_generated_persistence_mappings(
             zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
         }
     };
+    sink.carry_dropped(&generated_diagnostics);
     for diagnostic in generated_diagnostics.diagnostics() {
         let mut diagnostic = diagnostic.clone();
         if let Some(line) = diagnostic
@@ -2079,6 +2083,7 @@ fn check_generated_provider_factories(
             zirk_sema::check_with_globals(sources, program, globals, &mut generated_diagnostics)
         }
     };
+    sink.carry_dropped(&generated_diagnostics);
     for diagnostic in generated_diagnostics.diagnostics() {
         let mut diagnostic = diagnostic.clone();
         let generated_location = diagnostic

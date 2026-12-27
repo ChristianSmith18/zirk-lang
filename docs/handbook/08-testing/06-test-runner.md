@@ -11,11 +11,13 @@ zirk test --unit                # or --e2e
 zirk test --file test/users.spec.zrk
 zirk test --tag database --seed 481516 --jobs 4
 zirk test --report json         # human (default), json, junit
+zirk test --update-snapshots    # write missing and changed snapshots
 ```
 
 `--file` selects one file and `--tag`, which may repeat, the cases that declare
 one of the tags. `--seed` shuffles the order cases run in within each file, the
-same way for the same seed; without it they run in declaration order. Reports
+same way for the same seed, keeping the cases of a suite together; without it
+they run in declaration order. Reports
 list files by path and cases in declaration order. `--jobs` bounds how many
 files run at once and defaults to the available parallelism. Selecting no test
 is reported as such and exits with status 0.
@@ -28,8 +30,9 @@ throwing or returning that permission error. A failed assertion is always
 first 100, and counts the rest.
 
 A case may run for 60 seconds unless it
-declares `timeout:`. After a crash or a timeout the file is started again for
-the cases that have not run; no case runs twice, and the processes a test
+declares `timeout:`, and so may `@before_all` and `@after_all`. After a crash or a timeout the file is started again for
+the cases that have not run, so `@before_all` of their suite runs again; no
+case runs twice, and the processes a test
 started are ended with it. Standard output and error are reported with the case
 that wrote them.
 
@@ -43,8 +46,8 @@ that wrote them.
 Tests get the permissions the project has been granted and nothing more.
 Standard input is closed, so a missing permission is refused without asking.
 
-Suites, hooks, fixtures, parameterized cases and snapshots are planned; a file
-that declares them reports that they were not run.
+Suites, hooks, fixtures, parameterized cases and snapshots are described in
+[`std.testing`](../04-standard-library/15-std-testing.md).
 
 ---
 

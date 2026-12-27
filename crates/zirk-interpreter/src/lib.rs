@@ -2983,7 +2983,8 @@ impl<'module> Interpreter<'module> {
             // concurrent managed mutators. Polls are therefore semantic
             // no-ops here; native codegen maps the same IR instruction to the
             // runtime collector ABI.
-            InstKind::SafepointPoll => Ok(None),
+            // Nothing is optimized away here.
+            InstKind::SafepointPoll | InstKind::Keep(_) => Ok(None),
             // Job values and the completion-order scheduler are not modeled by
             // this interpreter. Browser preflight rejects this operation; keep
             // a defensive failure here so future execution paths cannot invent

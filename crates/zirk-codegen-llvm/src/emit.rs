@@ -9245,6 +9245,31 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
 
+            ir::InstKind::Keep(operand) => {
+                // Empty assembly that is told it may read the value and
+                // any memory.
+                let value = self.operand(*operand);
+                let slot = self.entry_alloca(value.get_type(), "keep");
+                self.builder.build_store(slot, value).expect("kept value");
+                let signature = self.context.void_type().fn_type(
+                    &[self.context.ptr_type(AddressSpace::default()).into()],
+                    false,
+                );
+                let barrier = self.context.create_inline_asm(
+                    signature,
+                    String::new(),
+                    "r,~{memory}".to_string(),
+                    true,
+                    false,
+                    None,
+                    false,
+                );
+                self.builder
+                    .build_indirect_call(signature, barrier, &[slot.into()], "")
+                    .expect("optimization barrier");
+                None
+            }
+
             ir::InstKind::Store(slot, operand) => {
                 let store = self
                     .builder
@@ -12625,7 +12650,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 text,
                 data,
                 enum_id,
+            }
+            | ir::InstKind::NetworkOperation {
+                entry: _,
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
             } => {
+                let function = match instruction.kind {
+                    ir::InstKind::NetworkOperation { entry, .. } => match entry {
+                        ir::NetworkEntry::General => self.runtime.network_operation,
+                        ir::NetworkEntry::Dns => self.runtime.network_dns_operation,
+                        ir::NetworkEntry::TlsConfiguration => {
+                            self.runtime.network_tls_configuration_operation
+                        }
+                    },
+                    _ => self.runtime.http_value_operation,
+                };
                 let op = self.operand(*op);
                 let handle = self.operand(*handle);
                 let text = self.operand(*text);
@@ -12641,7 +12684,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let out = self.entry_alloca(out_ty, "http.value.out");
                 self.builder
                     .build_call(
-                        self.runtime.http_value_operation,
+                        function,
                         &[
                             op.into(),
                             handle.into(),

@@ -43,8 +43,13 @@ share class AssertionError implements Throwable {
 // assert.all([body, ...])
 share class assert { }
 
+// What a `@bench` function receives. `bench.measure(body)` is compiler-known,
+// like the members of `assert`: it times repeated calls of `body`, whose
+// result is computed even though nothing reads it.
+share class Bench { }
+
 // expect(subject).to_equal(value), .to_not_equal(value), .to_be_true(),
 // .to_be_false(), .to_be_null(), .to_not_be_null(), .to_contain(value),
 // .to_be_empty(), .to_have_length(count), .to_be_ok(value?),
-// .to_be_error(), .to_throw<E>()
+// .to_be_error(), .to_throw<E>(), .to_match_snapshot()
 share fn expect<T>(subject: T): Void { }

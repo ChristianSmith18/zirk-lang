@@ -89,19 +89,25 @@ mod memory;
 mod terminal;
 // Bounded native-work pool foundation; it accepts Rust-owned jobs only and is
 // not yet the launcher for managed Zirk `Thread.run` closures.
+mod dns;
 #[allow(dead_code)]
 mod managed_blocking;
 #[cfg(test)]
 mod native_result_tests;
 mod native_slice;
 pub mod network_api;
+mod network_cause;
 #[allow(dead_code)] // Runtime spike; public transport bindings are delivered in later tasks.
 mod network_future;
 pub(crate) mod network_interfaces;
+mod network_options;
+mod network_race;
 pub mod network_transport;
+mod network_values;
 mod object;
 mod ordered;
 pub mod permissions;
+mod tls_configuration;
 // The `parallel` CPU-region worker pool (`ADR-019`, `parallel-cpu-regions`).
 // Staged at pool size 1 until the stop-the-world safepoint collector lands;
 // the C-ABI surface (`zirk_rt_pool_submit` / `_join` / `zirk_rt_safepoint_poll`)

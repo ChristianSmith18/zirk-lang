@@ -2,13 +2,13 @@ import { stdout } from std.io;
 
 contract Named { id(): String; }
 
-class Animal implements Named { construct() {} id(): String { return "animal"; } }
+class Animal implements Named { construct() { } id(): String { return "animal"; } }
 class Dog extends Animal {
     mut tricks: Int32;
     construct() { this.tricks = 7; }
     bark(): String { return "woof {this.tricks}"; }
 }
-class Cat extends Animal { construct() {} }
+class Cat extends Animal { construct() { } }
 
 class Box {
     mut pet: Animal;

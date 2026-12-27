@@ -45,8 +45,8 @@ fn main(): Void {
         mut list: List<Int32> = List(n);
         list.add(n);
         stdout.println(list.length);
-        inmut pair = (n, "p");
-        stdout.println(pair == (1, "p"));
+        inmut pair =(n, "p");
+        stdout.println(pair ==(1, "p"));
     }
     if n == 1 || n == 2 {
         stdout.println(n * 3);
