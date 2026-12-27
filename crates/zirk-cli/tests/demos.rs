@@ -5,6 +5,9 @@
 //! recording. To record one, run it from the repository root and save its
 //! stdout as `demos_expected/<file name without .zrk>`.
 
+#[path = "common/orphans.rs"]
+mod orphans;
+
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -215,6 +218,7 @@ fn normalize_timers(output: &str) -> String {
 /// Runs the compiler with no terminal and its own configuration directory, and
 /// returns stdout if it succeeds.
 fn zirk(root: &Path, directory: &Path, arguments: &[&str]) -> Result<String, String> {
+    orphans::end_programs_if_interrupted();
     static OUTPUTS: AtomicUsize = AtomicUsize::new(0);
     let id = OUTPUTS.fetch_add(1, Ordering::Relaxed);
     // Files, not pipes, so a chatty program cannot block while being waited on.
