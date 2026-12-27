@@ -2223,3 +2223,12 @@ fn collections_wide_elements_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_wide_elements.out"),
     );
 }
+
+#[test]
+fn collections_inherited_iterator_match_native_and_interpreter() {
+    assert_parity(
+        "collections_inherited_iterator",
+        include_str!("corpus/valid/collections_inherited_iterator.zrk"),
+        include_str!("corpus/valid/collections_inherited_iterator.out"),
+    );
+}
