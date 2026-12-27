@@ -10888,6 +10888,10 @@ impl<'a> FunctionLowering<'a> {
     /// their lexical `pushed_at` order, the same as a propagating exception
     /// does (`Self::lower_pending_exception_dispatch`, roadmap Phase 4e,
     /// design D2).
+    ///
+    /// The path that runs this cleanup always leaves the frames it cleans,
+    /// so the live stacks are left as they were: code lowered afterwards
+    /// belongs to other paths, which still hold open journals.
     fn run_exit_cleanup(&mut self, try_depth: usize, unsafe_depth: usize, span: Span) {
         enum Scope {
             Try(TryFrame),
@@ -10915,7 +10919,6 @@ impl<'a> FunctionLowering<'a> {
 
         let full_try_stack = std::mem::take(&mut self.try_stack);
         let full_unsafe_stack = std::mem::take(&mut self.unsafe_stack);
-        let mut rolled_back: Vec<SlotId> = Vec::new();
 
         for index in (0..scopes.len()).rev() {
             let mut outer_try = Vec::new();
@@ -10941,7 +10944,6 @@ impl<'a> FunctionLowering<'a> {
                             span,
                         );
                         self.emit_effect(InstKind::JournalRollback(journal), span);
-                        rolled_back.push(frame.journal_slot);
                     }
                 }
             }
@@ -10949,14 +10951,6 @@ impl<'a> FunctionLowering<'a> {
 
         self.try_stack = full_try_stack;
         self.unsafe_stack = full_unsafe_stack;
-
-        for slot in rolled_back {
-            for frame in self.unsafe_stack.iter_mut() {
-                if frame.journal_slot == slot {
-                    frame.committed = true;
-                }
-            }
-        }
     }
 
     // --- Expressions ------------------------------------------------------
