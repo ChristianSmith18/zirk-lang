@@ -22825,3 +22825,14 @@ fn printing_a_value_that_holds_a_record_is_reported() {
     );
     assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
 }
+
+#[test]
+fn concurrent_clones_and_drains_survive_collection_at_every_allocation() {
+    let output = zirk_with_env(
+        include_str!("corpus/valid/concurrent_clone_and_drain.zrk"),
+        "gc_concurrent_clone_and_drain",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "950 1090\n270\n");
+}

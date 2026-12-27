@@ -325,8 +325,7 @@ thread_local! {
 
     /// When the executor is running, a function that visits the roots of
     /// *every live task's* frame chain (design D4). `mark` calls it in addition
-    /// to the bootstrap chain, exactly as it already calls
-    /// [`crate::clone::mark_clone_roots`].
+    /// to the bootstrap chain.
     static TASK_ROOT_WALKER: Cell<Option<TaskRootWalker>> =
         const { Cell::new(None) };
 
@@ -1142,6 +1141,63 @@ mod stw {
         }
 
         #[test]
+        fn a_collection_by_another_thread_keeps_an_unfinished_clone() {
+            let _guard = crate::collector::test_support::test_guard();
+            let _gc_world = crate::executor::lock_gc_world_for_test();
+            let mut heap = PublishedHeap::new();
+            publish_executor_heap(&mut *heap as *mut _);
+            let world = enter_executor_world();
+            let descriptor =
+                crate::collector::test_support::descriptor_with_fields_for_tests(&[24]);
+            let descriptor_addr = descriptor.as_ptr() as usize;
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let finished = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_finished = std::sync::Arc::clone(&finished);
+            let worker = std::thread::spawn(move || {
+                let mutator = super::super::register_managed_mutator();
+                let new_link = |next: *mut c_void| unsafe {
+                    let object = crate::collector::test_support::synthetic_object_for_tests(
+                        descriptor_addr as *const c_void,
+                        8,
+                    );
+                    *((object as usize + 24) as *mut *mut c_void) = next;
+                    object
+                };
+                let mut source = new_link(new_link(new_link(std::ptr::null_mut())));
+                let mut roots = [(&raw mut source).cast::<c_void>()];
+                unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+                crate::collector::set_threshold_for_tests(1);
+                ready_tx.send(()).unwrap();
+                // Every allocation of the clone parks here until the other
+                // thread has collected.
+                let mut cloned = unsafe { crate::clone::zirk_rt_clone(source) };
+                let mut chain = Vec::new();
+                while !cloned.is_null() {
+                    chain.push(cloned as usize);
+                    assert!(is_live_for_tests(cloned));
+                    cloned = unsafe { *((cloned as usize + 24) as *mut *mut c_void) };
+                }
+                crate::collector::zirk_rt_pop_frame();
+                thread_finished.store(true, Ordering::SeqCst);
+                drop(mutator);
+                chain.len()
+            });
+
+            ready_rx.recv().unwrap();
+            while !finished.load(Ordering::SeqCst) && !worker.is_finished() {
+                if REQUESTED.load(Ordering::SeqCst) {
+                    coordinate(crate::collector::collect_stw);
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(worker.join().unwrap(), 3);
+
+            unpublish_executor_heap();
+            free_all(&mut heap);
+            drop(world);
+        }
+
+        #[test]
         fn collection_preserves_object_rooted_by_registered_native_thread() {
             let _guard = crate::collector::test_support::test_guard();
             let _gc_world = crate::executor::lock_gc_world_for_test();
@@ -1383,7 +1439,7 @@ pub(crate) fn allocation_align(requested: usize) -> usize {
 }
 
 /// A single-threaded / bootstrap collection: only this thread runs Zirk code,
-/// so only this thread's roots (and the clone-in-progress set) are walked.
+/// so only this thread's roots are walked.
 fn collect() {
     collect_with(false);
 }
@@ -1455,15 +1511,6 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
         walker(&mut enqueue);
     }
 
-    // `zirk-object-memory`'s own "Deep-clone traversal state is
-    // collector-safe for its whole duration" requirement (roadmap Phase
-    // 4e, `fase-4e-clone`, design D3): every destination object a
-    // still-in-progress `clone()` call has produced so far is not yet
-    // reachable from any ordinary shadow-stack root (only the *finished*
-    // top-level result is, once its own instruction result is spilled) —
-    // `crate::clone` tracks them itself and this is its own extra root
-    // set, walked exactly like the shadow stack above.
-    crate::clone::mark_clone_roots(&mut enqueue);
     let mut visited_exception_edges = HashSet::new();
     loop {
         loop {
