@@ -805,6 +805,11 @@ fn generate(args: &[String]) -> i32 {
 fn compile(args: &[String], action: Action) -> i32 {
     let json = args.iter().any(|a| a == "--json");
     let debug_info = args.iter().any(|a| a == "--debug-info");
+    let optimization = if args.iter().any(|a| a == "--release") {
+        driver::CodegenOptimizationLevel::Default
+    } else {
+        driver::CodegenOptimizationLevel::None
+    };
     let color = frontend::resolve_color(color_choice(args).as_deref());
     let mut files = Vec::new();
     let mut explicit_target = None;
@@ -981,9 +986,9 @@ fn compile(args: &[String], action: Action) -> i32 {
 
     let output_dir = PathBuf::from(OUTPUT_DIR);
     let compilation = if debug_info {
-        driver::compile_with_debug_info(&path, &output_dir)
+        driver::compile_with_debug_info(&path, &output_dir, optimization)
     } else {
-        driver::compile(&path, &output_dir)
+        driver::compile_with_optimization(&path, &output_dir, optimization)
     };
 
     if !compilation.sink.is_empty() {
@@ -1325,7 +1330,9 @@ fn help() {
         println!("  build <file>       compile to a native executable");
         println!("      --debug-info   include source-level DWARF for native debugging");
         println!("      --target NAME  select one supported build target");
+        println!("      --release      optimize the generated code");
         println!("  run <file>         compile and run");
+        println!("      --release      optimize the generated code");
     }
     println!();
     println!("Options:");

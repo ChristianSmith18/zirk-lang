@@ -1,0 +1,18 @@
+1. sibling failure
+  about to throw
+  caught: boom
+2. cancellation
+  worker cleanup
+  block joined
+3. joined results
+  Ada / 2 roles
+4. Concurrent.each
+  result 6
+  result 4
+  result 2
+5. combinators
+  first 2
+  fulfilled 3
+  fulfilled 4
+6. timers
+  scope closed

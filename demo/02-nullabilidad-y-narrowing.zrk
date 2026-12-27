@@ -39,3 +39,5 @@ fn main(): Void {
 
     stdout.println(sum(a));
 }
+
+main();

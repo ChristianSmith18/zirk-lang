@@ -61,6 +61,11 @@ import { User, Role -> DomainRole } from "./domain/user";
 import { stdout } from std.io;
 ```
 
+A declaration that a file does not import never collides with one of its own: a
+program may declare `HTTPHeaders` while it imports `URL` from `std.http`, and the
+library keeps using its own `HTTPHeaders`. Importing a declaration and also
+declaring that name is still a duplicate.
+
 An alias changes only the local binding. The exported declaration retains its
 original identity. Imports are lexical dependencies and do not execute module
 code.

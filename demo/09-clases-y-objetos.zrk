@@ -57,3 +57,5 @@ fn main(): Void {
     a.name = "cambiado";
     stdout.println(b.name);
 }
+
+main();

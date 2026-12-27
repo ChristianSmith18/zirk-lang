@@ -57,3 +57,5 @@ fn main(): Void {
         }
     }
 }
+
+main();

@@ -4,8 +4,7 @@ project {
     type: application;
     entry: "main.zrk";
 }
-permissions {
-    environment {
-        read: { names: ["APP_MODE", "WORKERS"]; during: runtime; }
-    }
+
+requires {
+    environment.read;
 }

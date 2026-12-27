@@ -11,3 +11,5 @@ fn main(): Void {
         }
     }
 }
+
+main();

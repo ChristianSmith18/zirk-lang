@@ -32,3 +32,5 @@ fn main(): Void {
     inmut leap = Date(2024, 2, 29);
     stdout.println(leap);
 }
+
+main();

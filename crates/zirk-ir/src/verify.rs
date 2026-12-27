@@ -6353,7 +6353,7 @@ fn verify_instruction(
             if module
                 .enums
                 .get(*enum_id as usize)
-                .is_none_or(|layout| layout.name != "HTTPStreamChunk")
+                .is_none_or(|layout| layout.name.rsplit('$').next() != Some("HTTPStreamChunk"))
             {
                 report(format!(
                     "{position}: HttpUploadRead must return HTTPStreamChunk"

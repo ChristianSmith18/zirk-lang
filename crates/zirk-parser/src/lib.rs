@@ -23,7 +23,7 @@ mod net_namespace;
 mod parser;
 
 pub use net_namespace::expand_std_net_namespace;
-pub use parser::parse;
+pub use parser::{Renames, parse, parse_renaming};
 
 /// Diagnostic codes of the parser.
 pub mod codes {

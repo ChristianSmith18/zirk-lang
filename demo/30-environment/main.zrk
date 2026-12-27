@@ -17,3 +17,5 @@ fn main(): Void {
         Error(error) => stdout.println(error);
     }
 }
+
+main();
