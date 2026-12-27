@@ -19,7 +19,7 @@ fn inspect(value: Choice): Void {
         stdout.println("value {selected}");
         stdout.println(selected.to_string());
         stdout.println(copy);
-        inmut later: Fn() => Int32 = (): Int32 => selected + 2;
+        inmut later: Fn() => Int32 =(): Int32 => selected + 2;
         stdout.println(later());
     }
 }
