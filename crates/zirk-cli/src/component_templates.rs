@@ -45,8 +45,10 @@ pub struct ComponentTemplateError {
 }
 
 /// Validates the bounded v1 template subset and emits ordinary checked Zirk.
-/// Text values are HTML escaped at runtime; event attributes become direct
-/// typed callback adapters and are removed from the serialized markup.
+/// Text values are HTML escaped at runtime and are accepted only where that
+/// escaping is enough (see [`check_interpolation_context`]); event attributes
+/// become direct typed callback adapters and are removed from the serialized
+/// markup.
 pub fn compile_component_template(
     component_type: &str,
     template: &str,
@@ -79,6 +81,8 @@ pub fn compile_component_template(
         .collect::<BTreeMap<_, _>>();
     let render_name = format!("_zirk_render_{component_type}");
     let mut render_parts = Vec::new();
+    // The markup as it will be served, with a `{{}}` for each value.
+    let mut markup = String::new();
     let mut callbacks = BTreeMap::<String, (String, Vec<String>, usize, usize)>::new();
     let mut source_map = Vec::new();
     let mut cursor = 0usize;
@@ -93,6 +97,7 @@ pub fn compile_component_template(
         };
         if next > literal_start {
             render_parts.push(zirk_string_literal(&template[literal_start..next]));
+            markup.push_str(&template[literal_start..next]);
         }
         if Some(next) == interpolation {
             let close = template[next + 2..]
@@ -161,6 +166,9 @@ pub fn compile_component_template(
                     "v1 template interpolation requires a String component attribute",
                 ));
             }
+            check_interpolation_context(&markup)
+                .map_err(|message| error(next, close + 2, Some(member_name.to_owned()), message))?;
+            markup.push_str("{{}}");
             render_parts.push(format!("_zirk_escape_html(component.{member_name})"));
             source_map.push(ComponentTemplateSourceMapEntry {
                 generated_line: 1,
@@ -332,6 +340,203 @@ pub fn compile_component_template(
     Ok(GeneratedComponentTemplate { source, source_map })
 }
 
+/// HTML attributes, besides `data-*` and `aria-*`, whose value is only text.
+const TEXT_ATTRIBUTES: &[&str] = &[
+    "alt",
+    "class",
+    "datetime",
+    "for",
+    "id",
+    "label",
+    "lang",
+    "name",
+    "placeholder",
+    "role",
+    "summary",
+    "title",
+    "value",
+];
+
+const URL_ATTRIBUTES: &[&str] = &[
+    "action",
+    "cite",
+    "formaction",
+    "href",
+    "poster",
+    "src",
+    "xlink:href",
+];
+
+/// Accepts an interpolation after `markup` only in element text, in a quoted
+/// text attribute, or in a quoted URL attribute whose scheme and host are
+/// already written. Anything else, or anything unclear, is rejected: HTML
+/// escaping does not make a value inert there.
+fn check_interpolation_context(markup: &str) -> Result<(), &'static str> {
+    const COMMENT: &str = "interpolation is not allowed in a comment or declaration";
+    const TAG: &str = "interpolation is not allowed in a tag or attribute name";
+    const RAW: &str = "interpolation is not allowed in the body of this element";
+    let is_space = |c: char| c.is_ascii_whitespace();
+    let ends_name = |c: char| c.is_ascii_whitespace() || c == '/' || c == '>';
+
+    let mut rest = markup;
+    while let Some(open) = rest.find('<') {
+        rest = &rest[open + 1..];
+        if let Some(comment) = rest.strip_prefix("!--") {
+            if let Some(after) = comment
+                .strip_prefix('>')
+                .or_else(|| comment.strip_prefix("->"))
+            {
+                rest = after;
+                continue;
+            }
+            let end = [("-->", comment.find("-->")), ("--!>", comment.find("--!>"))]
+                .into_iter()
+                .filter_map(|(close, at)| at.map(|at| at + close.len()))
+                .min()
+                .ok_or(COMMENT)?;
+            rest = &comment[end..];
+            continue;
+        }
+        // CDATA sections and the like do not end at the first `>`.
+        if rest.starts_with("![") {
+            return Err(COMMENT);
+        }
+        let closing = rest.starts_with('/');
+        let name_at = if closing { &rest[1..] } else { rest };
+        if !name_at.is_empty()
+            && !name_at.starts_with(|c: char| c.is_ascii_alphabetic() || c == '{')
+        {
+            if closing || name_at.starts_with(['!', '?']) {
+                rest = &name_at[name_at.find('>').ok_or(COMMENT)? + 1..];
+            }
+            // Otherwise the `<` is text.
+            continue;
+        }
+        let name_end = name_at.find(ends_name).ok_or(TAG)?;
+        let element = name_at[..name_end].to_ascii_lowercase();
+        rest = &name_at[name_end..];
+
+        loop {
+            rest = rest.trim_start_matches(|c: char| is_space(c) || c == '/');
+            if let Some(after) = rest.strip_prefix('>') {
+                rest = after;
+                break;
+            }
+            // The first character belongs to the name even if it is `=`.
+            let first = rest.chars().next().ok_or(TAG)?.len_utf8();
+            let end = rest[first..]
+                .find(|c: char| ends_name(c) || c == '=')
+                .ok_or(TAG)?
+                + first;
+            let attribute = rest[..end].to_ascii_lowercase();
+            rest = rest[end..].trim_start_matches(is_space);
+            let Some(value) = rest.strip_prefix('=') else {
+                if rest.is_empty() || rest.starts_with("{{") {
+                    return Err(TAG);
+                }
+                continue;
+            };
+            let value = value.trim_start_matches(is_space);
+            let Some(quote) = value.chars().next().filter(|c| matches!(c, '"' | '\'')) else {
+                let end = value
+                    .find(|c: char| is_space(c) || c == '>')
+                    .ok_or("interpolation requires a quoted attribute value")?;
+                if value[..end].contains("{{") {
+                    return Err("interpolation requires a quoted attribute value");
+                }
+                rest = &value[end..];
+                continue;
+            };
+            match value[1..].find(quote) {
+                Some(end) => rest = &value[end + 2..],
+                None => {
+                    return check_attribute_value(&element, &attribute, &value[1..], closing);
+                }
+            }
+        }
+
+        if closing {
+            continue;
+        }
+        let raw = matches!(
+            element.as_str(),
+            "script" | "style" | "iframe" | "xmp" | "noembed" | "noframes" | "noscript"
+        );
+        if element == "plaintext" {
+            return Err(RAW);
+        }
+        if raw || matches!(element.as_str(), "textarea" | "title") {
+            let lower = rest.to_ascii_lowercase();
+            let close = format!("</{element}");
+            let end = lower
+                .match_indices(&close)
+                .map(|(at, _)| at)
+                .find(|at| lower[at + close.len()..].starts_with(ends_name));
+            match end {
+                // A script can hide its own end tag behind `<!--`.
+                Some(end) if !(element == "script" && lower[..end].contains("<!--")) => {
+                    rest = &rest[end..];
+                }
+                // Inside SVG a `title` holds markup, so only plain text passes.
+                None if !raw && !rest.contains('<') => return Ok(()),
+                _ => return Err(RAW),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn check_attribute_value(
+    element: &str,
+    attribute: &str,
+    prefix: &str,
+    closing: bool,
+) -> Result<(), &'static str> {
+    // These elements give ordinary-looking attributes another meaning.
+    if closing
+        || matches!(
+            element,
+            "animate" | "animatemotion" | "animatetransform" | "set" | "meta" | "param"
+        )
+    {
+        return Err("interpolation is not allowed in attributes of this element");
+    }
+    if TEXT_ATTRIBUTES.contains(&attribute)
+        || attribute.starts_with("data-")
+        || attribute.starts_with("aria-")
+    {
+        return Ok(());
+    }
+    if !URL_ATTRIBUTES.contains(&attribute) {
+        return Err("interpolation is only allowed in text and URL attributes, \
+                    not in event, style, `srcdoc`, or unknown attributes");
+    }
+    // Here the URL picks the code that runs, or how other URLs resolve.
+    if matches!(
+        element,
+        "base" | "embed" | "frame" | "iframe" | "link" | "object" | "script"
+    ) {
+        return Err("interpolation is not allowed in a URL attribute of this element");
+    }
+    // A value placed earlier was already checked against the same prefix.
+    let prefix = prefix.split("{{").next().unwrap_or_default();
+    let fixed = prefix
+        .strip_prefix("https://")
+        .or_else(|| prefix.strip_prefix("http://"))
+        .and_then(|after| after.find(['/', '?', '#']).map(|end| &after[..end]))
+        .is_some_and(|host| {
+            !host.is_empty()
+                && host
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || ".-:[]".contains(c))
+        });
+    if fixed {
+        Ok(())
+    } else {
+        Err("a URL attribute must start with a fixed `https://host/` before an interpolation")
+    }
+}
+
 fn error(
     template_start: usize,
     template_end: usize,
@@ -354,7 +559,7 @@ fn is_identifier(value: &str) -> bool {
         && bytes.all(|byte| byte == b'_' || byte.is_ascii_alphanumeric())
 }
 
-fn zirk_string_literal(value: &str) -> String {
+pub(crate) fn zirk_string_literal(value: &str) -> String {
     let mut output = String::with_capacity(value.len() + 2);
     output.push('"');
     for character in value.chars() {
@@ -365,6 +570,9 @@ fn zirk_string_literal(value: &str) -> String {
             '\r' => output.push_str("\\r"),
             '\t' => output.push_str("\\t"),
             '\0' => output.push_str("\\0"),
+            // Braces would otherwise open an interpolation.
+            '{' => output.push_str("\\{"),
+            '}' => output.push_str("\\}"),
             value => output.push(value),
         }
     }
@@ -491,5 +699,157 @@ mod tests {
         )
         .unwrap_err();
         assert!(error.message.contains("must not declare parameters"));
+    }
+
+    fn compile(template: &str) -> Result<GeneratedComponentTemplate, ComponentTemplateError> {
+        compile_component_template("Card", template, &bindings(), &members())
+    }
+
+    #[track_caller]
+    fn rejected(template: &str, message: &str) {
+        match compile(template) {
+            Ok(_) => panic!("accepted: {template}"),
+            Err(error) => assert!(
+                error.message.contains(message),
+                "{template}: {}",
+                error.message
+            ),
+        }
+    }
+
+    #[test]
+    fn keeps_braces_in_the_template_as_text() {
+        let result = compile("<style>p { color: red }</style><p>{{ title }}</p>").unwrap();
+        assert!(result.source.contains(r"p \{ color: red \}"));
+        let source = format!(
+            "share class Card {{ construct(public title: String) {{}} }}\n{}",
+            result.source
+        );
+        let mut sink = zirk_diagnostics::DiagnosticSink::new();
+        let mut sources = zirk_diagnostics::SourceMap::new();
+        let file = zirk_diagnostics::SourceFile::new("braces.zrk", source);
+        let id = sources.add(file);
+        let file = sources.file(id);
+        let tokens = zirk_lexer::tokenize(file, &mut sink);
+        let program = zirk_parser::parse(file, &tokens, &mut sink);
+        let _checked = zirk_sema::check(&mut sources, &program, &mut sink);
+        assert!(!sink.has_errors());
+    }
+
+    #[test]
+    fn accepts_element_text_and_quoted_text_attributes() {
+        for template in [
+            "<p>{{ title }}</p>",
+            "1 < 2 {{ title }}",
+            "<!-- note --><!doctype html><p>{{ title }}</p>",
+            "<textarea>{{ title }}</textarea><title>{{ title }}</title>",
+            "<style>a > b {}</style><script>x</script>{{ title }}",
+            "<a title=\"{{ title }}\" class='x {{ title }}'>y</a>",
+            "<input disabled data-name=\"{{ title }}\" aria-label=\"{{ title }}\">",
+        ] {
+            assert!(compile(template).is_ok(), "{template}");
+        }
+    }
+
+    #[test]
+    fn rejects_unquoted_attribute_values() {
+        rejected("<p title={{ title }}>", "quoted attribute value");
+        rejected("<p title=a{{ title }}>", "quoted attribute value");
+    }
+
+    #[test]
+    fn rejects_tag_and_attribute_names() {
+        rejected("<{{ title }}>", "tag or attribute name");
+        rejected("</{{ title }}>", "tag or attribute name");
+        rejected("<h{{ title }}>", "tag or attribute name");
+        rejected("<p {{ title }}>", "tag or attribute name");
+        rejected("<p data-{{ title }}=\"1\">", "tag or attribute name");
+        rejected("<p hidden {{ title }}>", "tag or attribute name");
+    }
+
+    #[test]
+    fn rejects_event_style_srcdoc_and_unknown_attributes() {
+        for attribute in ["onclick", "ONLOAD", "style", "srcdoc", "srcset", "data"] {
+            rejected(
+                &format!("<p {attribute}=\"{{{{ title }}}}\">"),
+                "only allowed in text and URL attributes",
+            );
+        }
+        rejected(
+            "<meta name=\"a\" value=\"{{ title }}\">",
+            "attributes of this element",
+        );
+    }
+
+    #[test]
+    fn rejects_comments_and_declarations() {
+        rejected("<!-- {{ title }} -->", "comment");
+        rejected("<!doctype {{ title }}>", "comment");
+        rejected("<![CDATA[ > {{ title }} ]]>", "comment");
+    }
+
+    #[test]
+    fn rejects_script_style_and_raw_text_bodies() {
+        for template in [
+            "<script>{{ title }}</script>",
+            "<SCRIPT type=\"x\">let a = '</scripts>{{ title }}';</script>",
+            "<script><!--<script></script>{{ title }}",
+            "<style>{{ title }}</style>",
+            "<noscript>{{ title }}</noscript>",
+            "<svg><title><script>{{ title }}</script></title></svg>",
+        ] {
+            rejected(template, "body of this element");
+        }
+    }
+
+    #[test]
+    fn rejects_urls_that_load_code_or_change_url_resolution() {
+        for (element, attribute) in [
+            ("script", "src"),
+            ("SCRIPT", "SRC"),
+            ("iframe", "src"),
+            ("embed", "src"),
+            ("object", "href"),
+            ("frame", "src"),
+            ("link", "href"),
+            ("base", "href"),
+        ] {
+            rejected(
+                &format!(
+                    "<{element} {attribute}=\"https://example.com/{{{{ title }}}}\"></{element}>"
+                ),
+                "URL attribute of this element",
+            );
+        }
+    }
+
+    #[test]
+    fn requires_a_fixed_scheme_and_host_in_url_attributes() {
+        for attribute in [
+            "href",
+            "src",
+            "action",
+            "formaction",
+            "xlink:href",
+            "poster",
+        ] {
+            let template = format!("<a {attribute}=\"{{{{ title }}}}\">");
+            rejected(&template, "fixed `https://host/`");
+        }
+        for prefix in [
+            "/",
+            "//host/",
+            "https://",
+            "https://host",
+            "https://host.",
+            "javascript://host/",
+            "https://user@host/",
+        ] {
+            let template = format!("<a href=\"{prefix}{{{{ title }}}}\">");
+            rejected(&template, "fixed `https://host/`");
+        }
+        assert!(
+            compile("<a href=\"https://example.com/u/{{ title }}?q={{ title }}\">x</a>").is_ok()
+        );
     }
 }
