@@ -83,6 +83,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.29 Convert floating-point values with `String(...)`; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
+- [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments. Ownership is shared with `complete-standard-libraries` and is to be confirmed before starting.
 
 ## 9. Testing tools
 
