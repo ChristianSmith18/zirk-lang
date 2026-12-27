@@ -15,7 +15,7 @@ This editorial inventory maps every normative area in `ZIRK_STDLIB_SPEC.md` to i
 | `std.terminal` | `02-std-io.md` | styles, capability fallback, cursor, progress and coordinated live regions | Added during author review; missing before task 1.2 |
 | `std.encoding` | `02-std-io.md` and `03-std-fs.md` | strict UTF-8 default, explicit encoding enum/codecs and lossy boundaries | Added during author review; missing before task 1.2 |
 | `std.fs` | `03-std-fs.md` | bounded text/byte reads, managed handles, progressive and async file operations, bounded directory traversal/mutation, links, temporary resources, locks, watchers, metadata, atomic replacement, exact path grants | Core and advanced APIs delivered; focused native Windows conformance is verified, while browser filesystem support remains unavailable |
-| `std.path` | `04-std-path.md` | lexical components, join, normalization, absolute and canonical queries | Minimum string-backed Path delivered; native non-Unicode paths and extra path helpers remain deferred |
+| `std.path` | `04-std-path.md` | lexical components, join, normalization, absolute and canonical queries | `Path` with extension helpers, styles, identity, and non-Unicode names delivered |
 | `std.process` | `05-std-process.md` | run/spawn, child resource, streams, environment, cwd, timeout, cancellation, shell separation | Partial |
 | `std.text` and native text contracts | `05a-std-text.md` plus type-system handbook | builder, format, safe regex, Unicode String/Char operations | Added and deepened in task 1.3 |
 | `std.collections` | `06-std-collections.md` plus collections handbook | types, projection copies, mutation, iteration invalidation, views, equality, complexity, allocation | Deepened in task 1.3 |
