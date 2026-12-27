@@ -42,10 +42,10 @@ fn main(): Void {
     stdout.println(paths == others);
     stdout.println(Shape.Line(a) == Shape.Line(b));
     stdout.println(Shape.Line(a) == Shape.Line(c));
-    stdout.println((a, 1) == (b, 1));
+    stdout.println((a, 1) ==(b, 1));
 
-    mut grid: List<List<Point>> = List(a, c);
-    mut twin: List<List<Point>> = List(b, c);
+    mut grid: List<List<Point >> = List(a, c);
+    mut twin: List<List<Point >> = List(b, c);
     stdout.println(grid == twin);
 
     stdout.println(same(first, second));
