@@ -181,7 +181,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_path", "native filesystem access"),
     ("handbook_time_duration", "timers"),
     ("handbook_time_zones", "zirk_rt_date_today"),
-    ("union_storage_under_collection", "type Channel"),
+    ("union_storage_under_collection", "file-body entrypoints"),
 ];
 
 fn corpus_dir() -> PathBuf {
