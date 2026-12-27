@@ -2406,3 +2406,12 @@ fn collections_equality_under_changes_matches_native_and_interpreter() {
         include_str!("corpus/valid/collections_equality_changes.out"),
     );
 }
+
+#[test]
+fn collections_iteration_covariance_matches_native_and_interpreter() {
+    assert_parity(
+        "collections_iteration_covariance",
+        include_str!("corpus/valid/collections_iteration_covariance.zrk"),
+        include_str!("corpus/valid/collections_iteration_covariance.out"),
+    );
+}

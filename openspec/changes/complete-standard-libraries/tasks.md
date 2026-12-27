@@ -12,7 +12,7 @@ Every implementation task includes a test that fails without the change, in nati
 - [x] 1.8 Deliver the remaining `Map` and `Set` members: construction from values, checked `m[key]`, `get_or_insert_with`, `filter`, `map_values`, `map`, conversions, and `clone`; verify order, duplicates, a throwing factory, and independence.
 - [x] 1.9 Deliver the `Range` members and content equality for every family; verify empty, descending, stepped, and extreme ranges, and equality of nested collections.
 - [x] 1.10 Deliver read-only views and `windows_view`; verify shared reads, `ViewInvalidatedError`, a view that outlives its owner's binding, and rejected mutation.
-- [ ] 1.11 Accept `Iterable` and `Iterator` covariantly as documented; verify an assignment that is allowed and one that is rejected.
+- [x] 1.11 Accept `Iterable` and `Iterator` covariantly as documented; verify an assignment that is allowed and one that is rejected.
 
 ## 2. Time (wave 1, `lib/time`)
 

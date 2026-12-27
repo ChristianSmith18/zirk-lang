@@ -12847,3 +12847,27 @@ fn contains_needs_an_equals_method_of_the_right_shape() {
         assert!(diagnostics.contains("_equals"), "{search}: {diagnostics}");
     }
 }
+
+#[test]
+fn iteration_contracts_are_covariant_in_one_direction_only() {
+    let classes = "class Animal { public construct() {} } class Dog extends Animal { public construct() { super(); } } ";
+    for contract in ["Iterable", "Iterator"] {
+        accepted(&format!(
+            "{classes} fn take(source: {contract}<Animal>): Void {{}} fn give(source: {contract}<Dog>): Void {{ take(source); }} fn main(): Void {{}}"
+        ));
+        let diagnostics = rejected(&format!(
+            "{classes} fn take(source: {contract}<Dog>): Void {{}} fn give(source: {contract}<Animal>): Void {{ take(source); }} fn main(): Void {{}}"
+        ));
+        assert!(
+            diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+            "{contract}: {diagnostics}"
+        );
+        let diagnostics = rejected(&format!(
+            "fn take(source: {contract}<Int64>): Void {{}} fn give(source: {contract}<Int32>): Void {{ take(source); }} fn main(): Void {{}}"
+        ));
+        assert!(
+            diagnostics.contains(codes::TYPE_MISMATCH.as_str()),
+            "{contract}: {diagnostics}"
+        );
+    }
+}

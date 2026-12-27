@@ -274,3 +274,10 @@ window. A view offers `length`, `is_empty`, `get(index)`, `to_list()` and
 writes. `length` is fixed when the view is created. Reading a view after the
 list it reads was added to or removed from raises `ViewInvalidatedError`;
 replacing an element does not.
+
+## Covariant iteration
+
+`Iterable<T>` and `Iterator<T>` only give elements out, so an implementation
+for a class is accepted where one for its base class is expected: a class that
+implements `Iterable<Dog>` can be passed as `Iterable<Animal>`. The opposite
+direction, and element types that are not classes, are rejected.

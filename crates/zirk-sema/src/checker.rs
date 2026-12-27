@@ -11922,7 +11922,7 @@ impl<'a> Checker<'a> {
                         Type::of(Base::ContractInstance(id)),
                         Type::of(Base::ContractInstance(target)),
                         &subst,
-                    )
+                    ) || self.iterates_a_subclass(id, target)
                 }),
             // A class satisfies an `abstract class` the same way it
             // satisfies a contract: by naming it in `implements`. Its own
@@ -11945,6 +11945,30 @@ impl<'a> Checker<'a> {
             }
             _ => false,
         }
+    }
+
+    /// `Iterable<out T>` and `Iterator<out T>`: they only give elements out,
+    /// so a source of a subclass is a source of the base class. Only class
+    /// elements qualify, because both sides then hold the same reference; a
+    /// widened number or union would not.
+    fn iterates_a_subclass(&self, actual: u32, expected: u32) -> bool {
+        let actual = &self.contract_instances[actual as usize];
+        let expected = &self.contract_instances[expected as usize];
+        let Some(native) = self.native_iteration else {
+            return false;
+        };
+        if actual.contract != expected.contract
+            || ![native.iterable, native.iterator].contains(&actual.contract)
+        {
+            return false;
+        }
+        let ([actual], [expected]) = (actual.args.as_slice(), expected.args.as_slice()) else {
+            return false;
+        };
+        matches!(actual.base, Base::Class(_))
+            && matches!(expected.base, Base::Class(_))
+            && actual.nullable == expected.nullable
+            && self.is_subclass_of(*actual, *expected)
     }
 
     /// Whether `class` is `target` itself, or (transitively) adopts it
@@ -12230,6 +12254,9 @@ impl<'a> Checker<'a> {
             let Some(contract) = self.contracts.get(expected_instance.contract as usize) else {
                 return Ok(false);
             };
+            if self.iterates_a_subclass(actual_id, expected_id) {
+                return Ok(true);
+            }
             return self.generic_arguments_assignable(
                 &contract.type_params,
                 &expected_instance.args,
