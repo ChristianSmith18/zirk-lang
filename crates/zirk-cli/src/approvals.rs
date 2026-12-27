@@ -488,10 +488,7 @@ fn print_native_changes(
     context: &ApprovalContext,
     security_directory: &Path,
 ) -> Result<(), ApprovalError> {
-    let recorded = match read_record(context, security_directory)? {
-        Record::Verified(grant) => grant.scopes().native_declarations.clone(),
-        Record::Missing | Record::Unverifiable => NativeDeclarations::new(),
-    };
+    let recorded = recorded_native_declarations(context, security_directory)?;
     let current = native_declarations(context)?;
     println!("Native declarations since the last approval:");
     let empty = BTreeSet::new();
@@ -521,6 +518,60 @@ fn print_native_changes(
         println!("  (no changes)");
     }
     Ok(())
+}
+
+/// The declarations recorded with the last approval, whatever graph it was
+/// signed for. A record that cannot be verified counts as none.
+fn recorded_native_declarations(
+    context: &ApprovalContext,
+    security_directory: &Path,
+) -> Result<NativeDeclarations, ApprovalError> {
+    let key_path = security_directory.join("permissions.key");
+    let path = declarations_record_path(security_directory, &context.project_id);
+    let encoded = match std::fs::read_to_string(&path) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(NativeDeclarations::new());
+        }
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not read the native declarations record: {error}"
+            )));
+        }
+    };
+    let key = read_secure_key(&key_path)?;
+    Ok(SignedPermissionGrant::decode_declarations(&encoded)
+        .ok()
+        .and_then(|signed| signed.verify(&key).ok())
+        .filter(|record| record.project_id() == context.project_id)
+        .map(|record| record.scopes().native_declarations.clone())
+        .unwrap_or_default())
+}
+
+fn declarations_record_path(security_directory: &Path, project_id: &str) -> PathBuf {
+    security_directory
+        .join("approvals")
+        .join(format!("{project_id}.native.json"))
+}
+
+/// Writes the declarations of this run where the runtime reads them when it
+/// saves an approval. A large binding would not fit in an environment variable.
+fn write_launch_declarations(
+    security_directory: &Path,
+    project_id: &str,
+    declarations: &NativeDeclarations,
+) -> Result<PathBuf, ApprovalError> {
+    let encoded = serde_json::to_vec(declarations)
+        .map_err(|error| ApprovalError(format!("could not encode native declarations: {error}")))?;
+    let directory = security_directory.join("declarations");
+    ensure_private_directory(security_directory)?;
+    ensure_private_directory(&directory)?;
+    let path = directory.join(format!("{project_id}.json"));
+    let temporary = directory.join(format!("{project_id}.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, encoded)
+        .and_then(|()| std::fs::rename(&temporary, &path))
+        .map_err(|error| ApprovalError(format!("could not save native declarations: {error}")))?;
+    Ok(path)
 }
 
 /// Prints authenticated, user-owned approval and revocation history without
@@ -843,12 +894,12 @@ fn history_path(security_directory: &Path, project_id: &str) -> PathBuf {
 
 fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
     std::fs::create_dir_all(path)
-        .map_err(|error| ApprovalError(format!("could not create permission history: {error}")))?;
+        .map_err(|error| ApprovalError(format!("could not create permission storage: {error}")))?;
     let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| ApprovalError(format!("could not inspect permission history: {error}")))?;
+        .map_err(|error| ApprovalError(format!("could not inspect permission storage: {error}")))?;
     if !metadata.file_type().is_dir() {
         return Err(ApprovalError(
-            "permission history path must be a real directory".into(),
+            "permission storage path must be a real directory".into(),
         ));
     }
     #[cfg(unix)]
@@ -856,11 +907,11 @@ fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(ApprovalError(
-                "permission history is not owned by the current user".into(),
+                "permission storage is not owned by the current user".into(),
             ));
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| ApprovalError(format!("could not secure permission history: {error}")),
+            |error| ApprovalError(format!("could not secure permission storage: {error}")),
         )?;
     }
     Ok(())
@@ -900,13 +951,15 @@ pub fn runtime_environment_for_path(
         .join(",");
     let package_paths = serde_json::to_string(&package_paths)
         .map_err(|error| ApprovalError(format!("could not encode package provenance: {error}")))?;
-    let native_declarations = serde_json::to_string(&native_declarations(&context)?)
-        .map_err(|error| ApprovalError(format!("could not encode native declarations: {error}")))?;
     let mut environment = BTreeMap::new();
-    environment.insert(
-        "ZIRK_RUNTIME_NATIVE_DECLARATIONS".into(),
-        native_declarations,
-    );
+    let declarations = native_declarations(&context)?;
+    if !declarations.is_empty() {
+        let path = write_launch_declarations(&data_root()?, &context.project_id, &declarations)?;
+        environment.insert(
+            "ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE".into(),
+            path.display().to_string(),
+        );
+    }
     environment.insert("ZIRK_RUNTIME_PROJECT_ID".into(), context.project_id);
     environment.insert(
         "ZIRK_RUNTIME_MANIFEST_DIGEST".into(),
@@ -1123,6 +1176,18 @@ pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), Approval
         &security_directory.join("permissions.key"),
         &context.project_id,
     );
+    match std::fs::remove_file(declarations_record_path(
+        security_directory,
+        &context.project_id,
+    )) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not remove the native declarations record: {error}"
+            )));
+        }
+    }
     match std::fs::remove_file(&grant_path) {
         Ok(()) => {
             let mut revoked = match consent {
@@ -1348,6 +1413,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_saved_scope_is_listed() {
+        let one = |value: &str| std::collections::BTreeSet::from([value.to_owned()]);
+        // Without `..`, so a new field must be added here and to the listing.
+        let resources = ResourceScopes {
+            filesystem_read: one("/a"),
+            filesystem_write: one("/b"),
+            filesystem_metadata: one("/c"),
+            environment_read: one("D"),
+            environment_secrets: one("E"),
+            environment_list_names: true,
+            network_connect: one("https://f:443"),
+            network_listen: one("tcp://g:1"),
+            network_udp_destinations: one("udp://h:2"),
+            network_udp_broadcast_destinations: one("udp://255.255.255.255:3"),
+            network_udp_listen: one("udp://i:4"),
+            network_udp_multicast_groups: one("224.0.0.1"),
+            network_local_connect: one("/j"),
+            network_local_listen: one("/k"),
+            network_inspect_interfaces: true,
+            process_execute: one("l"),
+            process_shell: one("m"),
+            native_call: true,
+        };
+        let mut scopes = PermissionScopes::default();
+        *scopes.of_mut(APPLICATION_REQUESTER) = resources;
+        let entries = scope_entries(&scopes);
+        assert_eq!(entries.len(), 18);
+        assert!(entries.iter().any(|entry| {
+            entry.capability == "network.udp.send"
+                && entry.resource == "udp://255.255.255.255:3 [broadcast]"
+        }));
+    }
+
+    #[test]
     fn operation_scopes_are_visible_with_extent_and_requester() {
         let scopes = PermissionScopes {
             filesystem_operations: [
@@ -1418,40 +1517,6 @@ mod tests {
             ["https://api.example:443".to_owned()].into()
         );
         assert_eq!(scopes.network_listen, ["127.0.0.1:8080".to_owned()].into());
-    }
-
-    #[test]
-    fn every_saved_scope_is_listed() {
-        let one = |value: &str| std::collections::BTreeSet::from([value.to_owned()]);
-        // Without `..`, so a new field must be added here and to the listing.
-        let resources = ResourceScopes {
-            filesystem_read: one("/a"),
-            filesystem_write: one("/b"),
-            filesystem_metadata: one("/c"),
-            environment_read: one("D"),
-            environment_secrets: one("E"),
-            environment_list_names: true,
-            network_connect: one("https://f:443"),
-            network_listen: one("tcp://g:1"),
-            network_udp_destinations: one("udp://h:2"),
-            network_udp_broadcast_destinations: one("udp://255.255.255.255:3"),
-            network_udp_listen: one("udp://i:4"),
-            network_udp_multicast_groups: one("224.0.0.1"),
-            network_local_connect: one("/j"),
-            network_local_listen: one("/k"),
-            network_inspect_interfaces: true,
-            process_execute: one("l"),
-            process_shell: one("m"),
-            native_call: true,
-        };
-        let mut scopes = PermissionScopes::default();
-        *scopes.of_mut(APPLICATION_REQUESTER) = resources;
-        let entries = scope_entries(&scopes);
-        assert_eq!(entries.len(), 18);
-        assert!(entries.iter().any(|entry| {
-            entry.capability == "network.udp.send"
-                && entry.resource == "udp://255.255.255.255:3 [broadcast]"
-        }));
     }
 
     #[test]

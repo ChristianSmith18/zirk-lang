@@ -903,14 +903,23 @@ fn persist_scopes(scopes: &PermissionScopes) -> Result<(), ()> {
     secure_directory(&security)?;
     let key_path = security.join("permissions.key");
     let key = load_or_create_key(&key_path)?;
-    let declarations = std::env::var("ZIRK_RUNTIME_NATIVE_DECLARATIONS").ok();
-    let scopes = with_native_declarations(scopes, declarations.as_deref())?;
+    let declarations = std::env::var_os("ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE")
+        .map(|path| std::fs::read_to_string(path).map_err(|_| ()))
+        .transpose()?;
     let signed =
-        SignedPermissionGrant::sign(project_id.clone(), digest, scopes, &key).map_err(|_| ())?;
+        SignedPermissionGrant::sign(project_id.clone(), digest.clone(), scopes.clone(), &key)
+            .map_err(|_| ())?;
     let encoded = signed.encode().map_err(|_| ())?;
     let directory = security.join("approvals");
     std::fs::create_dir_all(&directory).map_err(|_| ())?;
     secure_directory(&directory)?;
+    if let Some(declarations) = declarations {
+        let record = declarations_record(&project_id, digest, &declarations, &key)?;
+        atomic_replace(
+            &directory.join(format!("{project_id}.native.json")),
+            record.as_bytes(),
+        )?;
+    }
     atomic_replace(
         &directory.join(format!("{project_id}.json")),
         encoded.as_bytes(),
@@ -991,17 +1000,23 @@ fn persist_scopes(_: &PermissionScopes) -> Result<(), ()> {
     Err(())
 }
 
-/// The record to sign: the scopes plus the native declarations the launcher
-/// found in the sources of this run.
-fn with_native_declarations(
-    scopes: &PermissionScopes,
-    declarations: Option<&str>,
-) -> Result<PermissionScopes, ()> {
-    let mut scopes = scopes.clone();
-    if let Some(declarations) = declarations {
-        scopes.native_declarations = serde_json::from_str(declarations).map_err(|_| ())?;
-    }
-    Ok(scopes)
+/// The signed record of the native declarations the launcher found in the
+/// sources of this run. It is separate from the approval, which has a small
+/// size limit.
+fn declarations_record(
+    project_id: &str,
+    digest: String,
+    declarations: &str,
+    key: &[u8],
+) -> Result<String, ()> {
+    let scopes = PermissionScopes {
+        native_declarations: serde_json::from_str(declarations).map_err(|_| ())?,
+        ..PermissionScopes::default()
+    };
+    SignedPermissionGrant::sign(project_id.to_owned(), digest, scopes, key)
+        .map_err(|_| ())?
+        .encode_declarations()
+        .map_err(|_| ())
 }
 
 fn secure_directory(path: &Path) -> Result<(), ()> {
@@ -1201,18 +1216,26 @@ mod tests {
     }
 
     #[test]
-    fn a_signed_record_carries_the_launchers_native_declarations() {
-        let mut scopes = PermissionScopes::default();
-        scopes
-            .native_declarations
-            .insert("acme.alpha".into(), ["stale".into()].into());
-        let recorded =
-            with_native_declarations(&scopes, Some(r#"{"acme.alpha":["getpid"]}"#)).unwrap();
-        assert_eq!(
-            recorded.native_declarations["acme.alpha"],
-            ["getpid".to_owned()].into()
-        );
-        assert!(with_native_declarations(&scopes, Some("not json")).is_err());
+    fn a_large_native_binding_is_recorded_without_weighing_on_the_approval() {
+        let names = (0..10_000)
+            .map(|index| format!("binding_function_number_{index:05}"))
+            .collect::<std::collections::BTreeSet<_>>();
+        let declarations = serde_json::to_string(&std::collections::BTreeMap::from([(
+            "acme.alpha".to_owned(),
+            names.clone(),
+        )]))
+        .unwrap();
+        assert!(declarations.len() > 64 * 1024);
+        let key = [7u8; 32];
+        let (project, digest) = ("a".repeat(64), "b".repeat(64));
+        let record = declarations_record(&project, digest.clone(), &declarations, &key).unwrap();
+        let verified = SignedPermissionGrant::decode_declarations(&record)
+            .unwrap()
+            .verify(&key)
+            .unwrap();
+        assert_eq!(verified.scopes().native_declarations["acme.alpha"], names);
+        assert!(verified.scopes().requesters.is_empty());
+        assert!(declarations_record(&project, digest, "not json", &key).is_err());
     }
 
     #[test]

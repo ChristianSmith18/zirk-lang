@@ -174,6 +174,28 @@ fn seed_exact_test_consent_with_scopes(
     let key = [0x5a; 32];
     let key_path = security.join("permissions.key");
     std::fs::write(&key_path, key).expect("write fixture approval key");
+    let mut scopes = scopes;
+    let declarations = std::mem::take(&mut scopes.native_declarations);
+    if !declarations.is_empty() {
+        let record = SignedPermissionGrant::sign(
+            runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
+            runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
+            zirk_runtime_core::permission_grant::PermissionScopes {
+                native_declarations: declarations,
+                ..Default::default()
+            },
+            &key,
+        )
+        .expect("sign fixture declarations");
+        std::fs::write(
+            approvals.join(format!(
+                "{}.native.json",
+                runtime["ZIRK_RUNTIME_PROJECT_ID"]
+            )),
+            record.encode_declarations().expect("encode declarations"),
+        )
+        .expect("write fixture declarations");
+    }
     let signed = SignedPermissionGrant::sign(
         runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
         runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
@@ -17838,7 +17860,7 @@ fn inspection_and_diff_report_added_and_removed_native_declarations() {
         .unwrap()
         .unwrap();
     assert_eq!(
-        runtime["ZIRK_RUNTIME_NATIVE_DECLARATIONS"],
+        std::fs::read_to_string(&runtime["ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE"]).unwrap(),
         r#"{"acme.alpha":["_exit"]}"#
     );
     let seeded = {

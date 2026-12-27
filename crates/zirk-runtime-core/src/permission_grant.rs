@@ -18,6 +18,9 @@ const UNKEYED_GRANT_SCHEMA_VERSION: u32 = 4;
 pub const APPLICATION_REQUESTER: &str = "local";
 const HISTORY_SCHEMA_VERSION: u32 = 1;
 const MAX_GRANT_BYTES: usize = 64 * 1024;
+/// A record of native declarations is as large as the bindings it lists and
+/// never travels in the environment, unlike an approval.
+const MAX_DECLARATIONS_BYTES: usize = 8 * 1024 * 1024;
 const MAX_HISTORY_EVENT_BYTES: usize = 16 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
@@ -37,9 +40,9 @@ pub struct PermissionScopes {
     /// silently become directory, watcher, link, or lock authority.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub filesystem_operations: BTreeSet<FilesystemOperationScope>,
-    /// The native functions each requester declared when the record was
-    /// signed. It grants nothing: it is what a later inspection compares
-    /// against.
+    /// The native functions each requester declared, kept in a record of their
+    /// own beside the approval. They grant nothing: they are what a later
+    /// inspection compares against.
     #[serde(default)]
     pub native_declarations: NativeDeclarations,
 }
@@ -217,15 +220,32 @@ impl SignedPermissionGrant {
     }
 
     pub fn encode(&self) -> Result<String, GrantVerificationError> {
+        self.encode_within(MAX_GRANT_BYTES)
+    }
+
+    /// Encodes a record that carries only native declarations.
+    pub fn encode_declarations(&self) -> Result<String, GrantVerificationError> {
+        self.encode_within(MAX_DECLARATIONS_BYTES)
+    }
+
+    fn encode_within(&self, limit: usize) -> Result<String, GrantVerificationError> {
         let encoded = serde_json::to_string(self).map_err(|_| GrantVerificationError::Malformed)?;
-        if encoded.len() > MAX_GRANT_BYTES {
+        if encoded.len() > limit {
             return Err(GrantVerificationError::TooLarge);
         }
         Ok(encoded)
     }
 
     pub fn decode(encoded: &str) -> Result<Self, GrantVerificationError> {
-        if encoded.len() > MAX_GRANT_BYTES {
+        Self::decode_within(encoded, MAX_GRANT_BYTES)
+    }
+
+    pub fn decode_declarations(encoded: &str) -> Result<Self, GrantVerificationError> {
+        Self::decode_within(encoded, MAX_DECLARATIONS_BYTES)
+    }
+
+    fn decode_within(encoded: &str, limit: usize) -> Result<Self, GrantVerificationError> {
+        if encoded.len() > limit {
             return Err(GrantVerificationError::TooLarge);
         }
         serde_json::from_str(encoded).map_err(|_| {
