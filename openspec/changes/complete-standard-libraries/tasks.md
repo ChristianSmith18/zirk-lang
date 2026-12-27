@@ -86,7 +86,7 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 10. Windows (wave 3, `lib/windows`)
 
-- [ ] 10.1 Implement locks, watchers, temporary resources, and no-replace moves on Windows; verify that the runtime and its tests type-check for `x86_64-pc-windows-msvc`.
+- [x] 10.1 Implement locks, watchers, temporary resources, and no-replace moves on Windows; verify that the runtime and its tests type-check for `x86_64-pc-windows-msvc`.
 - [ ] 10.2 Run the filesystem, path, and terminal suites on Windows; verify a passing run, once the owner authorizes one.
 
 ## 11. Consolidation and publication

@@ -17427,11 +17427,7 @@ fn main(): Void {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    let expected = if cfg!(windows) {
-        "read:source-data\nwrite-ok\nappend-ok\nread-handle\n2\nread-exact\n2\nwrite-handle\n2\nread-after-write\n1\nlock-async-unsupported\nfinal:ABync-append\nentry\nwalk-item\n"
-    } else {
-        "read:source-data\nwrite-ok\nappend-ok\nread-handle\n2\nread-exact\n2\nwrite-handle\n2\nread-after-write\n1\nlock-async-ok\nfinal:ABync-append\nentry\nwalk-item\n"
-    };
+    let expected = "read:source-data\nwrite-ok\nappend-ok\nread-handle\n2\nread-exact\n2\nwrite-handle\n2\nread-after-write\n1\nlock-async-ok\nfinal:ABync-append\nentry\nwalk-item\n";
     assert_eq!(
         normalize(&String::from_utf8_lossy(&run.stdout)),
         expected,
@@ -18094,7 +18090,7 @@ fn main(): Void {
 
 #[cfg(windows)]
 #[test]
-fn bundled_std_fs_windows_no_replace_move_is_typed_unsupported() {
+fn bundled_std_fs_windows_no_replace_move_publishes_the_source() {
     use zirk_runtime_core::permission_grant::{
         FilesystemOperationScope, FilesystemScopeExtent, PermissionScopes,
     };
@@ -18121,8 +18117,7 @@ fn main(): Void {
     match Directory.move(Path.of("src/source.txt"), Path.of("src/destination.txt"), false) {
         Ok(_) => stdout.println("move-succeeded");
         Error(error) => match error {
-            FileError.Unsupported => stdout.println("move-unsupported");
-            _ => stdout.println("move-wrong-error");
+            _ => stdout.println("move-error:" + error.to_string());
         };
     }
 }
@@ -18159,7 +18154,7 @@ fn main(): Void {
     let mut command = TestCommand::new(compiler());
     command.args(["run", "."]).current_dir(&project);
     configure_test_home(&mut command, &home);
-    let run = command.output().expect("run unsupported Windows move");
+    let run = command.output().expect("run Windows move");
     assert!(
         run.status.success(),
         "stdout: {}\nstderr: {}",
@@ -18168,12 +18163,12 @@ fn main(): Void {
     );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&run.stdout)),
-        "move-unsupported\n",
+        "move-succeeded\n",
         "stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    assert_eq!(std::fs::read_to_string(source).unwrap(), "keep-source");
-    assert!(!destination.exists());
+    assert!(!source.exists());
+    assert_eq!(std::fs::read_to_string(destination).unwrap(), "keep-source");
 }
 
 #[test]

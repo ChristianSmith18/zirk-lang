@@ -208,7 +208,7 @@ project-level authorization model.
 | DNS/connect/TLS | **Delivered preview:** bounded DNS/TCP/TLS work suspends the owning task and closes task-owned resources; the 2026-10-22 evidence snapshot has focused native conformance across targets and composite full-suite results | CI evidence is composite across revisions; cancellation and transport cleanup follow `std.net` |
 | HTTP body/pool/server | **Delivered preview:** bounded HTTP/1.1 and TLS HTTP/2 requests, streamed bodies, shared clients, finite listener scopes and cancellation paths are implemented | target evidence and the Windows HTTP/3 WebSocket cleanup failure are recorded in the dated feature-status snapshot; see `std.http` for scope-specific guarantees |
 | timers/sleep | **Delivered:** cooperative timer service | cancellation removes the timer waiter |
-| filesystem watcher | `std.fs::FileWatcher.next_async` suspends the task on supported native targets | bounded queue reports overflow; Windows lock/watch APIs are typed unsupported; browser preflight excludes filesystem effects |
+| filesystem watcher | `std.fs::FileWatcher.next_async` suspends the task on supported native targets | bounded queue reports overflow; Windows lock and watcher support is type-checked but not yet run; browser preflight excludes filesystem effects |
 | test case/fixture | target runner contract | runner-scoped timeout and leak handling are not general guarantees yet |
 
 No API spelled as task-aware implies an `async fn` language feature. The
