@@ -1,0 +1,5 @@
+import { println } from std.io::stdout;
+
+while true {
+    println("padding padding padding padding padding padding");
+}

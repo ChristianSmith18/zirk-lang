@@ -1,0 +1,7 @@
+import { println } from std.io::stdout;
+
+fn total(first: Int32, second: Int32): Int32 {
+    return first + second;
+}
+
+println(total(30, 4));
