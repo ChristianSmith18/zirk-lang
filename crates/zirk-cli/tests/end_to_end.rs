@@ -17735,19 +17735,23 @@ stdout.println("finished");
         "requires { native.call; }",
     );
     std::fs::write(&manifest, source).unwrap();
-    let relock = TestCommand::new(compiler())
+    relock(&project, &home);
+    (project, home)
+}
+
+fn relock(project: &Path, home: &Path) {
+    let output = TestCommand::new(compiler())
         .arg("install")
-        .current_dir(&project)
-        .env("HOME", &home)
+        .current_dir(project)
+        .env("HOME", home)
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
         .expect("lock the edited dependency");
     assert!(
-        relock.status.success(),
+        output.status.success(),
         "{}",
-        String::from_utf8_lossy(&relock.stderr)
+        String::from_utf8_lossy(&output.stderr)
     );
-    (project, home)
 }
 
 fn run_native_consent_fixture(project: &Path, home: &Path) -> std::process::Output {
@@ -17800,4 +17804,75 @@ fn an_approved_dependency_native_call_runs() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
+}
+
+fn permissions_report(project: &Path, home: &Path, command: &str) -> String {
+    let output = TestCommand::new(compiler())
+        .args(["permissions", command, "."])
+        .current_dir(project)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run a permissions report");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn inspection_and_diff_report_added_and_removed_native_declarations() {
+    let (project, home) = native_consent_fixture("native_declaration_report");
+    let inspected = permissions_report(&project, &home, "inspect");
+    assert!(
+        inspected.contains("Native declarations:\n  acme.alpha\n    _exit\n"),
+        "{inspected}"
+    );
+
+    // The launcher hands the declarations to the runtime, which signs them
+    // into every approval it saves.
+    let runtime = zirk_cli::approvals::runtime_environment_for_path(&project)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        runtime["ZIRK_RUNTIME_NATIVE_DECLARATIONS"],
+        r#"{"acme.alpha":["_exit"]}"#
+    );
+    let seeded = {
+        let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+        scopes.of_mut("acme.alpha").native_call = true;
+        scopes
+            .native_declarations
+            .insert("acme.alpha".into(), ["_exit".into()].into());
+        scopes
+    };
+    seed_exact_test_consent_with_scopes(&project, &home, seeded);
+    let unchanged = permissions_report(&project, &home, "diff");
+    assert!(
+        unchanged.contains("Native declarations since the last approval:\n  (no changes)\n"),
+        "{unchanged}"
+    );
+
+    let source = project.join("vendor/alpha/src/package.zrk");
+    let original = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(
+        &source,
+        format!("{original}extern \"C\" fn getpid(): Int32;\n"),
+    )
+    .unwrap();
+    relock(&project, &home);
+    let added = permissions_report(&project, &home, "diff");
+    assert!(added.contains("  added: getpid (acme.alpha)\n"), "{added}");
+    assert!(!added.contains("removed:"), "{added}");
+
+    std::fs::write(&source, "package acme.alpha;\n").unwrap();
+    relock(&project, &home);
+    let removed = permissions_report(&project, &home, "diff");
+    assert!(
+        removed.contains("  removed: _exit (acme.alpha)\n"),
+        "{removed}"
+    );
+    assert!(!removed.contains("added:"), "{removed}");
 }

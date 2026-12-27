@@ -25,6 +25,10 @@ again. `zirk permissions approve` no longer creates a project-wide grant; it
 reports that consent is requested for the exact resource when code reaches the
 operation.
 
+`inspect` also lists the `extern` functions declared by the application and by
+each package. `diff` reports the native functions added or removed since the
+last signed approval; with no approval yet, every one is reported as added.
+
 ## First use
 
 At an unapproved protected operation, an interactive terminal displays the

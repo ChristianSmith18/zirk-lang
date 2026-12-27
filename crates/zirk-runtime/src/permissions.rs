@@ -863,8 +863,10 @@ fn persist_scopes(scopes: &PermissionScopes) -> Result<(), ()> {
     secure_directory(&security)?;
     let key_path = security.join("permissions.key");
     let key = load_or_create_key(&key_path)?;
-    let signed = SignedPermissionGrant::sign(project_id.clone(), digest, scopes.clone(), &key)
-        .map_err(|_| ())?;
+    let declarations = std::env::var("ZIRK_RUNTIME_NATIVE_DECLARATIONS").ok();
+    let scopes = with_native_declarations(scopes, declarations.as_deref())?;
+    let signed =
+        SignedPermissionGrant::sign(project_id.clone(), digest, scopes, &key).map_err(|_| ())?;
     let encoded = signed.encode().map_err(|_| ())?;
     let directory = security.join("approvals");
     std::fs::create_dir_all(&directory).map_err(|_| ())?;
@@ -947,6 +949,19 @@ fn append_approval_history(
 #[cfg(target_arch = "wasm32")]
 fn persist_scopes(_: &PermissionScopes) -> Result<(), ()> {
     Err(())
+}
+
+/// The record to sign: the scopes plus the native declarations the launcher
+/// found in the sources of this run.
+fn with_native_declarations(
+    scopes: &PermissionScopes,
+    declarations: Option<&str>,
+) -> Result<PermissionScopes, ()> {
+    let mut scopes = scopes.clone();
+    if let Some(declarations) = declarations {
+        scopes.native_declarations = serde_json::from_str(declarations).map_err(|_| ())?;
+    }
+    Ok(scopes)
 }
 
 fn secure_directory(path: &Path) -> Result<(), ()> {
@@ -1121,6 +1136,21 @@ fn read_approval_key(path: &std::path::Path) -> Result<Vec<u8>, ()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_signed_record_carries_the_launchers_native_declarations() {
+        let mut scopes = PermissionScopes::default();
+        scopes
+            .native_declarations
+            .insert("acme.alpha".into(), ["stale".into()].into());
+        let recorded =
+            with_native_declarations(&scopes, Some(r#"{"acme.alpha":["getpid"]}"#)).unwrap();
+        assert_eq!(
+            recorded.native_declarations["acme.alpha"],
+            ["getpid".to_owned()].into()
+        );
+        assert!(with_native_declarations(&scopes, Some("not json")).is_err());
+    }
 
     #[test]
     fn direct_requirement_write_distinguishes_application_from_dependency_identity() {

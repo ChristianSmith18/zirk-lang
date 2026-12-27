@@ -22,6 +22,9 @@ const MAX_HISTORY_EVENT_BYTES: usize = 16 * 1024;
 
 type HmacSha256 = Hmac<Sha256>;
 
+/// Native function names by the requester that declares them.
+pub type NativeDeclarations = BTreeMap<String, BTreeSet<String>>;
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 pub struct PermissionScopes {
@@ -34,6 +37,11 @@ pub struct PermissionScopes {
     /// silently become directory, watcher, link, or lock authority.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
     pub filesystem_operations: BTreeSet<FilesystemOperationScope>,
+    /// The native functions each requester declared when the record was
+    /// signed. It grants nothing: it is what a later inspection compares
+    /// against.
+    #[serde(default)]
+    pub native_declarations: NativeDeclarations,
 }
 
 impl PermissionScopes {

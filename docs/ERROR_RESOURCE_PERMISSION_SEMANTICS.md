@@ -302,7 +302,8 @@ zirk permissions revoke .
 ```
 
 `inspect` and `diff` show direct/transitive requirements against exact saved
-resources. `history` verifies signed approval/revocation events and records
+resources. `inspect` also lists each requester's native functions, and `diff`
+reports those added or removed since the last signed approval. `history` verifies signed approval/revocation events and records
 requester, actor, resource, and time without secrets. `revoke` removes the
 project approval before the next protected operation. The former blanket
 `permissions approve` action is intentionally unavailable; the CLI directs

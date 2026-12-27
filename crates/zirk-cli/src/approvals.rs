@@ -9,9 +9,9 @@ use sha2::{Digest, Sha256};
 #[cfg(test)]
 use zirk_runtime_core::permission_grant::ResourceScopes;
 use zirk_runtime_core::permission_grant::{
-    APPLICATION_REQUESTER, FilesystemScopeExtent, GrantVerificationError, PermissionHistoryAction,
-    PermissionScopes, SignedPermissionGrant, SignedPermissionHistoryEvent,
-    VerifiedPermissionHistoryEvent,
+    APPLICATION_REQUESTER, FilesystemScopeExtent, GrantVerificationError, NativeDeclarations,
+    PermissionHistoryAction, PermissionScopes, SignedPermissionGrant, SignedPermissionHistoryEvent,
+    VerifiedPermissionGrant, VerifiedPermissionHistoryEvent,
 };
 
 use crate::project::{self, ProjectError, ProjectKind, ProjectManifest};
@@ -43,10 +43,17 @@ struct ApprovalContext {
 #[derive(Debug, Clone)]
 struct RequirementNode {
     name: String,
+    root: PathBuf,
     version: String,
     integrity: String,
     path: Vec<String>,
     requires: BTreeSet<crate::project::Capability>,
+}
+
+enum Record {
+    Missing,
+    Unverifiable,
+    Verified(Box<VerifiedPermissionGrant>),
 }
 
 enum ConsentState {
@@ -216,6 +223,7 @@ fn collect_package_requirements_from_lock(
         dependency_path.push(package_manifest.name.clone());
         requirement_tree.push(RequirementNode {
             name: package_manifest.name.clone(),
+            root: package_root.clone(),
             version: entry.version.clone(),
             integrity: entry.hash.clone(),
             path: dependency_path.clone(),
@@ -265,6 +273,76 @@ fn collect_package_requirements_from_lock(
     Ok(())
 }
 
+/// The native functions declared by the application and by each locked
+/// package, read from their sources.
+fn native_declarations(context: &ApprovalContext) -> Result<NativeDeclarations, ApprovalError> {
+    let mut declarations = NativeDeclarations::new();
+    let packages = context
+        .requirement_tree
+        .iter()
+        .map(|node| (node.name.as_str(), node.root.as_path()));
+    for (requester, root) in
+        std::iter::once((APPLICATION_REQUESTER, context.root.as_path())).chain(packages)
+    {
+        let mut functions = BTreeSet::new();
+        collect_externs(root, &mut BTreeSet::new(), &mut functions).map_err(|error| {
+            ApprovalError(format!(
+                "could not read sources in `{}`: {error}",
+                root.display()
+            ))
+        })?;
+        if !functions.is_empty() {
+            declarations
+                .entry(requester.to_owned())
+                .or_default()
+                .extend(functions);
+        }
+    }
+    Ok(declarations)
+}
+
+/// Adds the `extern` functions of every source under `directory`, leaving out
+/// build output, hidden directories, and other projects nested inside it.
+fn collect_externs(
+    directory: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+    functions: &mut BTreeSet<String>,
+) -> io::Result<()> {
+    if !visited.insert(directory.canonicalize()?) {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            if !name.starts_with('.') && name != "target" && !path.join(".zkinit").is_file() {
+                collect_externs(&path, visited, functions)?;
+            }
+        } else if path.extension().is_some_and(|extension| extension == "zrk") && path.is_file() {
+            let text = std::fs::read_to_string(&path)?;
+            if !text.contains("extern") {
+                continue;
+            }
+            let mut sources = zirk_diagnostics::SourceMap::new();
+            let file = sources.add(zirk_diagnostics::SourceFile::new(
+                path.display().to_string(),
+                text,
+            ));
+            // Compilation reports what is wrong with a file; this only lists.
+            let mut sink = zirk_diagnostics::DiagnosticSink::default();
+            let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
+            let program = zirk_parser::parse(sources.file(file), &tokens, &mut sink);
+            functions.extend(
+                program
+                    .externs
+                    .into_iter()
+                    .map(|function| function.name.name),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Prints the manifest's finite capability requirements with each locked
 /// requester and dependency path. This is an inventory only; it grants no
 /// authority and never edits the manifest or approval store.
@@ -305,6 +383,17 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
     }
     for capability in &context.effective_requires {
         println!("  {}", capability.as_str());
+    }
+    println!("Native declarations:");
+    let declarations = native_declarations(&context)?;
+    if declarations.is_empty() {
+        println!("  (none)");
+    }
+    for (requester, functions) in &declarations {
+        println!("  {}", requester_label(&context.project_name, requester));
+        for function in functions {
+            println!("    {function}");
+        }
     }
     println!("Saved exact consent:");
     match consent {
@@ -385,6 +474,46 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
             );
         }
     }
+    print_native_changes(&context, &data_root()?)
+}
+
+/// Compares the native functions in the sources with those recorded in the
+/// last signed approval, which stays comparable after it goes stale.
+fn print_native_changes(
+    context: &ApprovalContext,
+    security_directory: &Path,
+) -> Result<(), ApprovalError> {
+    let recorded = match read_record(context, security_directory)? {
+        Record::Verified(grant) => grant.scopes().native_declarations.clone(),
+        Record::Missing | Record::Unverifiable => NativeDeclarations::new(),
+    };
+    let current = native_declarations(context)?;
+    println!("Native declarations since the last approval:");
+    let empty = BTreeSet::new();
+    let requesters = current
+        .keys()
+        .chain(recorded.keys())
+        .collect::<BTreeSet<_>>();
+    let mut changed = false;
+    for requester in requesters {
+        let now = current.get(requester).unwrap_or(&empty);
+        let before = recorded.get(requester).unwrap_or(&empty);
+        for (change, functions) in [
+            ("added", now.difference(before)),
+            ("removed", before.difference(now)),
+        ] {
+            for function in functions {
+                changed = true;
+                println!(
+                    "  {change}: {function} ({})",
+                    requester_label(&context.project_name, requester)
+                );
+            }
+        }
+    }
+    if !changed {
+        println!("  (no changes)");
+    }
     Ok(())
 }
 
@@ -422,10 +551,25 @@ fn load_consent_state(
     context: &ApprovalContext,
     security_directory: &Path,
 ) -> Result<ConsentState, ApprovalError> {
+    Ok(match read_record(context, security_directory)? {
+        Record::Missing => ConsentState::Missing,
+        Record::Verified(grant) if grant.manifest_digest() == context.manifest_digest => {
+            ConsentState::Current(Box::new(grant.scopes().clone()))
+        }
+        Record::Verified(_) | Record::Unverifiable => ConsentState::Stale,
+    })
+}
+
+/// The stored approval record for this project, whatever graph it was signed
+/// for.
+fn read_record(
+    context: &ApprovalContext,
+    security_directory: &Path,
+) -> Result<Record, ApprovalError> {
     let key_path = security_directory.join("permissions.key");
     let key = match std::fs::symlink_metadata(&key_path) {
         Ok(_) => read_secure_key(&key_path)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ConsentState::Missing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::Missing),
         Err(error) => {
             return Err(ApprovalError(format!(
                 "could not inspect approval key: {error}"
@@ -435,7 +579,7 @@ fn load_consent_state(
     let path = grant_path(&key_path, &context.project_id);
     let encoded = match std::fs::read_to_string(&path) {
         Ok(encoded) => encoded,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ConsentState::Missing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::Missing),
         Err(error) => {
             return Err(ApprovalError(format!(
                 "could not read approval record: {error}"
@@ -443,17 +587,15 @@ fn load_consent_state(
         }
     };
     let Ok(signed) = SignedPermissionGrant::decode(&encoded) else {
-        return Ok(ConsentState::Stale);
+        return Ok(Record::Unverifiable);
     };
     let Ok(verified) = signed.verify(&key) else {
-        return Ok(ConsentState::Stale);
+        return Ok(Record::Unverifiable);
     };
-    if verified.project_id() != context.project_id
-        || verified.manifest_digest() != context.manifest_digest
-    {
-        return Ok(ConsentState::Stale);
+    if verified.project_id() != context.project_id {
+        return Ok(Record::Unverifiable);
     }
-    Ok(ConsentState::Current(Box::new(verified.scopes().clone())))
+    Ok(Record::Verified(Box::new(verified)))
 }
 
 fn requesters_for(
@@ -728,7 +870,13 @@ pub fn runtime_environment_for_path(
         .join(",");
     let package_paths = serde_json::to_string(&package_paths)
         .map_err(|error| ApprovalError(format!("could not encode package provenance: {error}")))?;
+    let native_declarations = serde_json::to_string(&native_declarations(&context)?)
+        .map_err(|error| ApprovalError(format!("could not encode native declarations: {error}")))?;
     let mut environment = BTreeMap::new();
+    environment.insert(
+        "ZIRK_RUNTIME_NATIVE_DECLARATIONS".into(),
+        native_declarations,
+    );
     environment.insert("ZIRK_RUNTIME_PROJECT_ID".into(), context.project_id);
     environment.insert(
         "ZIRK_RUNTIME_MANIFEST_DIGEST".into(),
