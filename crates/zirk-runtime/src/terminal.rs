@@ -7,11 +7,10 @@
 
 use crate::filesystem::FilesystemOut;
 use crate::input::{self, Answer, Want};
-use crate::io::{Stream, drain};
+use crate::io::{Stream, wait_queued};
 use crate::string;
 use std::collections::HashMap;
 use std::ffi::c_void;
-use std::io::Write;
 use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{LazyLock, Mutex, MutexGuard};
 use std::time::Instant;
@@ -69,7 +68,9 @@ pub(crate) fn restore_terminal() {
 /// The one place that readies the output streams for direct use of the
 /// terminal: everything queued or buffered must be out first.
 fn prepare_for_direct_terminal() {
-    crate::io::flush();
+    wait_queued(Stream::Out);
+    wait_queued(Stream::Error);
+    let _ = crate::io::flush_stdout();
 }
 
 fn mark_changed(bit: u32) {
@@ -151,18 +152,11 @@ fn write_stream(stream: Stream, text: &str) -> Result<(), i32> {
     if text.is_empty() {
         return Ok(());
     }
-    drain(stream);
-    let result = match stream {
-        Stream::Out => {
-            let mut out = std::io::stdout().lock();
-            out.write_all(text.as_bytes()).and_then(|()| out.flush())
-        }
-        Stream::Error => {
-            let mut out = std::io::stderr().lock();
-            out.write_all(text.as_bytes()).and_then(|()| out.flush())
-        }
-    };
-    result.map_err(|_| errors::IO)
+    wait_queued(stream);
+    if stream == Stream::Error {
+        let _ = crate::io::flush_stdout();
+    }
+    crate::io::write_host(stream, text.as_bytes()).map_err(|_| errors::IO)
 }
 
 fn control(stream: u64, operation: u64, first: u64, second: u64) -> Result<(), i32> {

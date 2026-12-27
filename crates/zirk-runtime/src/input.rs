@@ -377,6 +377,8 @@ fn fill(mut guard: MutexGuard<'static, Input>) -> MutexGuard<'static, Input> {
 
 /// Answers `want`, blocking the calling thread.
 pub(crate) fn read_blocking(want: Want) -> Answer {
+    // A prompt must be visible before the program waits for its answer.
+    let _ = crate::io::flush_stdout();
     let mut input = lock();
     let ticket = input.push(want);
     loop {
@@ -414,6 +416,7 @@ pub(crate) fn read_suspending(want: Want) -> Option<Answer> {
     if !crate::executor::in_executor_task() {
         return Some(read_blocking(want));
     }
+    let _ = crate::io::flush_stdout();
     let ticket = {
         let mut input = lock();
         if !input.reader_started {

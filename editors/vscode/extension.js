@@ -3,6 +3,7 @@ const { spawn, spawnSync } = require('node:child_process');
 const path = require('node:path');
 const fs = require('node:fs');
 const crypto = require('node:crypto');
+const { createExecutableResolver } = require('./executables');
 
 const LANGUAGE_ID = 'zirk';
 const INIT_LANGUAGE_ID = 'zirk-init';
@@ -13,6 +14,9 @@ const CONFIG_SECTION = 'zirk';
 let diagnosticCollection;
 let outputChannel;
 let statusBarItem;
+let workspaceToolItem;
+let executables;
+const activeWorkspaceTools = new Set();
 let tripleQuoteGuide;
 let tripleQuoteEndpoint;
 const lspDiagnostics = new Map();
@@ -233,6 +237,7 @@ async function activate(context) {
     diagnosticCollection = vscode.languages.createDiagnosticCollection(DIAGNOSTIC_SOURCE);
 
     context.subscriptions.push(outputChannel, diagnosticCollection);
+    registerExecutableResolver(context);
     registerDebugAdapter(context);
 
     statusBarItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
@@ -707,6 +712,10 @@ function runBuildOrRun(document, action) {
         return;
     }
 
+    if (refuseInRestrictedMode(action)) {
+        return;
+    }
+
     const executable = findCompiler(document.uri, 'build');
     if (!executable) {
         outputChannel.appendLine(`Cannot ${action}: the full zirk executable was not found.`);
@@ -761,6 +770,54 @@ function runBuildOrRun(document, action) {
 /** Reused across runs; recreated when the user closes the panel. */
 let runTerminal;
 
+function registerExecutableResolver(context) {
+    activeWorkspaceTools.clear();
+    workspaceToolItem = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Left, 0);
+    workspaceToolItem.text = '$(tools) Zirk: workspace build';
+    executables = createExecutableResolver({
+        vscode,
+        memento: context.workspaceState,
+        log: message => outputChannel.appendLine(message),
+        onActive: executable => {
+            if (!activeWorkspaceTools.has(executable)) {
+                activeWorkspaceTools.add(executable);
+                outputChannel.appendLine(`Using workspace executable: ${executable}`);
+            }
+            workspaceToolItem.tooltip = `Running from this workspace:\n${[...activeWorkspaceTools].join('\n')}`;
+            workspaceToolItem.show();
+        },
+        onConfirmed: executable => {
+            if (path.basename(executable).startsWith('zirk-lsp')) {
+                const reload = 'Reload Window';
+                vscode.window.showInformationMessage(`Reload to start the language server ${executable}`, reload)
+                    .then(choice => choice === reload && vscode.commands.executeCommand('workbench.action.reloadWindow'));
+                return;
+            }
+            vscode.window.showInformationMessage(`Zirk now uses ${executable} in this workspace.`);
+            const document = vscode.window.activeTextEditor?.document;
+            if (document) {
+                checkDocument(document);
+            }
+        },
+    });
+    const resetCommand = vscode.commands.registerCommand('zirk.resetWorkspaceExecutables', async () => {
+        await executables.reset();
+        activeWorkspaceTools.clear();
+        workspaceToolItem.hide();
+        vscode.window.showInformationMessage('Zirk forgot the workspace executables confirmed here. Reload the window to apply it to running services.');
+    });
+    context.subscriptions.push(workspaceToolItem, resetCommand);
+}
+
+/** Restricted Mode covers commands that execute the workspace's own program. */
+function refuseInRestrictedMode(action) {
+    if (vscode.workspace.isTrusted !== false) {
+        return false;
+    }
+    vscode.window.showWarningMessage(`Zirk cannot ${action} in Restricted Mode. Trust this workspace first.`);
+    return true;
+}
+
 function shellQuote(value) {
     return `'${value.replace(/'/g, `'\\''`)}'`;
 }
@@ -778,26 +835,21 @@ async function runInTerminal(executable, document) {
 }
 
 /**
- * Finds the `zirk-lsp` executable: `zirk.lspPath`, the extension's bundled
- * binary, repository build roots, then PATH.
+ * Finds the `zirk-lsp` executable: `zirk.lspPath`, a confirmed workspace
+ * build, the extension's bundled binary, then PATH.
  */
 function findLanguageServer(context) {
-    const root = vscode.workspace.workspaceFolders?.[0]?.uri ?? vscode.Uri.file(process.cwd());
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION, root);
-    const configured = config.get('lspPath', '');
-    if (configured) {
-        if (fs.existsSync(configured)) {
-            return configured;
-        }
-        outputChannel.appendLine(`Configured zirk.lspPath not found: ${configured}`);
-    }
+    const folders = vscode.workspace.workspaceFolders?.map(folder => folder.uri)
+        ?? [vscode.Uri.file(process.cwd())];
+    const config = vscode.workspace.getConfiguration(CONFIG_SECTION, folders[0]);
     const executableName = process.platform === 'win32' ? 'zirk-lsp.exe' : 'zirk-lsp';
-    const bundled = path.join(context.extensionPath, 'bin', executableName);
-    if (fs.existsSync(bundled)) {
-        return bundled;
-    }
-    return findInSearchRoots(collectSearchRoots(root), ['zirk-lsp'])
-        ?? findOnAnyPath(['zirk-lsp']);
+    return executables.resolve({
+        setting: 'lspPath',
+        configured: config.get('lspPath', ''),
+        installed: [path.join(context.extensionPath, 'bin', executableName)],
+        names: ['zirk-lsp'],
+        roots: [...new Set(folders.flatMap(collectSearchRoots))],
+    });
 }
 
 /**
@@ -1007,42 +1059,31 @@ function buildNativeDebugProgram(compiler, sourcePath, cwd) {
 function findNativeDebugger(configuration) {
     const program = typeof configuration.program === 'string' ? configuration.program : process.cwd();
     const config = vscode.workspace.getConfiguration(CONFIG_SECTION, vscode.Uri.file(program));
-    const configured = config.get('nativeDebuggerPath', '');
-    if (configured) {
-        if (fs.existsSync(configured)) {
-            return configured;
-        }
-        outputChannel?.appendLine(`Configured zirk.nativeDebuggerPath not found: ${configured}`);
-    }
+    const installed = [];
     if (process.platform === 'darwin') {
         const result = spawnSync('xcrun', ['--find', 'lldb-dap'], { encoding: 'utf8' });
-        const fromXcode = result.status === 0 ? result.stdout.trim() : '';
-        if (fromXcode && fs.existsSync(fromXcode)) {
-            return fromXcode;
-        }
+        installed.push(result.status === 0 ? result.stdout.trim() : '');
     }
-    return findOnAnyPath(['lldb-dap', 'lldb-vscode']);
+    return executables.resolve({
+        setting: 'nativeDebuggerPath',
+        configured: config.get('nativeDebuggerPath', ''),
+        installed,
+        names: ['lldb-dap', 'lldb-vscode'],
+    });
 }
 
 function findDebugAdapter(context, configuration) {
     const program = typeof configuration.program === 'string' ? configuration.program : process.cwd();
     const documentUri = vscode.Uri.file(program);
     const config = vscode.workspace.getConfiguration(CONFIG_SECTION, documentUri);
-    const configured = config.get('dapPath', '');
-    if (configured) {
-        if (fs.existsSync(configured)) {
-            return configured;
-        }
-        outputChannel?.appendLine(`Configured zirk.dapPath not found: ${configured}`);
-    }
-
     const executableName = process.platform === 'win32' ? 'zirk-dap.exe' : 'zirk-dap';
-    const bundled = path.join(context.extensionPath, 'bin', executableName);
-    if (fs.existsSync(bundled)) {
-        return bundled;
-    }
-    return findInSearchRoots(collectSearchRoots(documentUri), ['zirk-dap'])
-        ?? findOnAnyPath(['zirk-dap']);
+    return executables.resolve({
+        setting: 'dapPath',
+        configured: config.get('dapPath', ''),
+        installed: [path.join(context.extensionPath, 'bin', executableName)],
+        names: ['zirk-dap'],
+        roots: collectSearchRoots(documentUri),
+    });
 }
 
 /**
@@ -1189,60 +1230,14 @@ function collectSearchRoots(documentUri) {
     return [...new Set(roots)];
 }
 
-function findCompiler(documentUri, mode) {
+function findCompiler(documentUri, mode, roots = collectSearchRoots(documentUri)) {
     const config = vscode.workspace.getConfiguration(CONFIG_SECTION, documentUri);
-    const configured = config.get('executablePath', '');
-    if (configured) {
-        if (fs.existsSync(configured)) {
-            return configured;
-        }
-        outputChannel.appendLine(`Configured zirk.executablePath not found: ${configured}`);
-    }
-
-    const names = mode === 'check' ? ['zirk-check', 'zirk'] : ['zirk'];
-    return findInSearchRoots(collectSearchRoots(documentUri), names)
-        ?? findOnAnyPath(names);
-}
-
-function findInSearchRoots(roots, names) {
-    for (const root of roots) {
-        for (const name of names) {
-            for (const profile of ['debug', 'release']) {
-                const candidate = path.join(root, 'target', profile, name);
-                if (fs.existsSync(candidate)) {
-                    return candidate;
-                }
-            }
-        }
-    }
-    return undefined;
-}
-
-function findOnAnyPath(names) {
-    const pathDirs = (process.env.PATH || '').split(path.delimiter);
-    for (const name of names) {
-        const found = findOnPath(name, pathDirs);
-        if (found) {
-            return found;
-        }
-    }
-    return undefined;
-}
-
-function findOnPath(name, directories) {
-    const withExt = process.platform === 'win32' ? name + '.exe' : name;
-    for (const directory of directories) {
-        const candidate = path.join(directory, withExt);
-        try {
-            const stat = fs.statSync(candidate);
-            if (stat.isFile()) {
-                return candidate;
-            }
-        } catch {
-            // candidate does not exist; continue
-        }
-    }
-    return undefined;
+    return executables.resolve({
+        setting: 'executablePath',
+        configured: config.get('executablePath', ''),
+        names: mode === 'check' ? ['zirk-check', 'zirk'] : ['zirk'],
+        roots,
+    });
 }
 
 function runCheck(document, executable, filePath, cleanup) {
@@ -1581,8 +1576,11 @@ function resolveZirkTask(task) {
     if (action !== 'build' && action !== 'run') {
         return undefined;
     }
+    if (refuseInRestrictedMode(action)) {
+        return undefined;
+    }
 
-    const executable = findCompilerForTasks(workspaceFolder.uri);
+    const executable = findCompiler(workspaceFolder.uri, 'build', [workspaceFolder.uri.fsPath]);
     if (!executable) {
         return undefined;
     }
@@ -1601,28 +1599,6 @@ function resolveZirkTask(task) {
     );
     resolved.group = action === 'build' ? vscode.TaskGroup.Build : undefined;
     return resolved;
-}
-
-function findCompilerForTasks(workspaceUri) {
-    const config = vscode.workspace.getConfiguration(CONFIG_SECTION, workspaceUri);
-    const configured = config.get('executablePath', '');
-    if (configured && fs.existsSync(configured)) {
-        return configured;
-    }
-
-    const root = workspaceUri.fsPath;
-    const candidates = [
-        path.join(root, 'target', 'debug', 'zirk'),
-        path.join(root, 'target', 'release', 'zirk'),
-    ];
-    for (const candidate of candidates) {
-        if (fs.existsSync(candidate)) {
-            return candidate;
-        }
-    }
-
-    const pathDirs = (process.env.PATH || '').split(path.delimiter);
-    return findOnPath('zirk', pathDirs);
 }
 
 module.exports = {

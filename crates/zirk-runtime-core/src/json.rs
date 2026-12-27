@@ -873,10 +873,7 @@ pub fn parse_reader_with_limits<R: std::io::Read>(
             let mut result = serde_json::Map::new();
             let mut seen = HashSet::new();
             let mut key = Some(first_key);
-            loop {
-                let Some(name) = key.take() else {
-                    break;
-                };
+            while let Some(name) = key.take() {
                 if result.len() >= self.limits.max_container_items {
                     return Err(serde::de::Error::custom("ZIRK_JSON_CONTAINER_LIMIT"));
                 }

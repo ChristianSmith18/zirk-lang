@@ -25,6 +25,7 @@
 //! Phase 1 design.
 
 pub mod atomic;
+mod dominators;
 mod ir;
 mod layout;
 mod lower;
