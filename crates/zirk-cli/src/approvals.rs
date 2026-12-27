@@ -7,12 +7,10 @@ use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
 use zirk_runtime_core::display::escape_display;
-#[cfg(test)]
-use zirk_runtime_core::permission_grant::ResourceScopes;
 use zirk_runtime_core::permission_grant::{
     APPLICATION_REQUESTER, FilesystemScopeExtent, GrantVerificationError, NativeDeclarations,
-    PermissionHistoryAction, PermissionScopes, SignedPermissionGrant, SignedPermissionHistoryEvent,
-    VerifiedPermissionGrant, VerifiedPermissionHistoryEvent,
+    PermissionHistoryAction, PermissionScopes, ResourceScopes, SignedPermissionGrant,
+    SignedPermissionHistoryEvent, VerifiedPermissionGrant, VerifiedPermissionHistoryEvent,
 };
 
 use crate::project::{self, ProjectError, ProjectKind, ProjectManifest};
@@ -644,35 +642,59 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
                 resource,
             });
         };
+        // No `..`: a new kind of scope does not compile until it is listed.
+        let ResourceScopes {
+            filesystem_read,
+            filesystem_write,
+            filesystem_metadata,
+            environment_read,
+            environment_secrets,
+            environment_list_names,
+            network_connect,
+            network_listen,
+            network_udp_destinations,
+            network_udp_broadcast_destinations,
+            network_udp_listen,
+            network_udp_multicast_groups,
+            network_local_connect,
+            network_local_listen,
+            network_inspect_interfaces,
+            process_execute,
+            process_shell,
+            native_call,
+        } = scopes;
         for (capability, values) in [
-            ("filesystem.read", &scopes.filesystem_read),
-            ("filesystem.write", &scopes.filesystem_write),
-            ("filesystem.metadata", &scopes.filesystem_metadata),
-            ("environment.read", &scopes.environment_read),
-            ("secrets.read", &scopes.environment_secrets),
-            ("network.connect", &scopes.network_connect),
-            ("network.listen", &scopes.network_listen),
-            ("network.udp.send", &scopes.network_udp_destinations),
-            ("network.udp.listen", &scopes.network_udp_listen),
-            ("network.local.connect", &scopes.network_local_connect),
-            ("network.local.listen", &scopes.network_local_listen),
-            ("process.execute", &scopes.process_execute),
-            ("process.shell", &scopes.process_shell),
+            ("filesystem.read", filesystem_read),
+            ("filesystem.write", filesystem_write),
+            ("filesystem.metadata", filesystem_metadata),
+            ("environment.read", environment_read),
+            ("secrets.read", environment_secrets),
+            ("network.connect", network_connect),
+            ("network.listen", network_listen),
+            ("network.udp.send", network_udp_destinations),
+            ("network.udp.listen", network_udp_listen),
+            ("network.local.connect", network_local_connect),
+            ("network.local.listen", network_local_listen),
+            ("process.execute", process_execute),
+            ("process.shell", process_shell),
         ] {
             for resource in values {
                 add(capability, resource.clone());
             }
         }
-        for group in &scopes.network_udp_multicast_groups {
+        for destination in network_udp_broadcast_destinations {
+            add("network.udp.send", format!("{destination} [broadcast]"));
+        }
+        for group in network_udp_multicast_groups {
             add("network.udp.send", format!("udp-multicast://{group}"));
         }
-        if scopes.environment_list_names {
+        if *environment_list_names {
             add("environment.list_names", "all environment names".into());
         }
-        if scopes.native_call {
+        if *native_call {
             add("native.call", "native functions".into());
         }
-        if scopes.network_inspect_interfaces {
+        if *network_inspect_interfaces {
             add("network.inspect_interfaces", "network interfaces".into());
         }
     }
@@ -1396,6 +1418,40 @@ mod tests {
             ["https://api.example:443".to_owned()].into()
         );
         assert_eq!(scopes.network_listen, ["127.0.0.1:8080".to_owned()].into());
+    }
+
+    #[test]
+    fn every_saved_scope_is_listed() {
+        let one = |value: &str| std::collections::BTreeSet::from([value.to_owned()]);
+        // Without `..`, so a new field must be added here and to the listing.
+        let resources = ResourceScopes {
+            filesystem_read: one("/a"),
+            filesystem_write: one("/b"),
+            filesystem_metadata: one("/c"),
+            environment_read: one("D"),
+            environment_secrets: one("E"),
+            environment_list_names: true,
+            network_connect: one("https://f:443"),
+            network_listen: one("tcp://g:1"),
+            network_udp_destinations: one("udp://h:2"),
+            network_udp_broadcast_destinations: one("udp://255.255.255.255:3"),
+            network_udp_listen: one("udp://i:4"),
+            network_udp_multicast_groups: one("224.0.0.1"),
+            network_local_connect: one("/j"),
+            network_local_listen: one("/k"),
+            network_inspect_interfaces: true,
+            process_execute: one("l"),
+            process_shell: one("m"),
+            native_call: true,
+        };
+        let mut scopes = PermissionScopes::default();
+        *scopes.of_mut(APPLICATION_REQUESTER) = resources;
+        let entries = scope_entries(&scopes);
+        assert_eq!(entries.len(), 18);
+        assert!(entries.iter().any(|entry| {
+            entry.capability == "network.udp.send"
+                && entry.resource == "udp://255.255.255.255:3 [broadcast]"
+        }));
     }
 
     #[test]
