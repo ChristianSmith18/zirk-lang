@@ -8,6 +8,11 @@ Every implementation task includes a test that fails without the change, in nati
 - [ ] 1.4 Add `to_list`, `to_array`, `to_set`, and `to_map` across families; verify order, duplicates, independence, and the diagnostic for keys that are not admitted.
 - [ ] 1.5 Deliver the lazy adapters; verify laziness, single pass, permanent `Done`, invalidation, chunk remainders, and collector stress.
 - [ ] 1.6 Deliver the iterator terminals; verify empty sources, `EmptyIterationError`, unequal `zip_exact`, and constant adapter storage over a long source.
+- [ ] 1.7 Deliver the remaining `Array` and `List` members: `fill`, `copy_from`, `remove_at`, `splice`, `clear`, slice replacement, and `sort_unstable`; verify bounds, unequal lengths, overlapping sources, and unchanged contents after a failure.
+- [ ] 1.8 Deliver the remaining `Map` and `Set` members: construction from values, checked `m[key]`, `get_or_insert_with`, `filter`, `map_values`, `map`, conversions, and `clone`; verify order, duplicates, a throwing factory, and independence.
+- [ ] 1.9 Deliver the `Range` members and content equality for every family; verify empty, descending, stepped, and extreme ranges, and equality of nested collections.
+- [ ] 1.10 Deliver read-only views and `windows_view`; verify shared reads, `ViewInvalidatedError`, a view that outlives its owner's binding, and rejected mutation.
+- [ ] 1.11 Accept `Iterable` and `Iterator` covariantly as documented; verify an assignment that is allowed and one that is rejected.
 
 ## 2. Time (wave 1, `lib/time`)
 
@@ -15,6 +20,11 @@ Every implementation task includes a test that fails without the change, in nati
 - [ ] 2.2 Add `Clock`, `MonotonicInstant`, `Measurement`, and `ManualClock`, and the optional clock on current-value constructors; verify monotonicity, rejected mixing, manual advance, and browser denial of ambient clocks.
 - [ ] 2.3 Add named `Duration` construction and `Duration.parse`; verify round trips, signs, rejected calendar units, and overflow.
 - [ ] 2.4 Localize durations from bundled data; verify plural rules in at least `en`, `es`, `fr`, `ru`, and `ar`, an unsupported locale, and unchanged default output.
+- [ ] 2.5 Deliver the remaining `Duration` and `Period` members: `min`, `max`, `clamp`, remainder, `Period` addition, subtraction, negation, scaling, and exact length in a calendar context; verify signs, zero divisors, and overflow.
+- [ ] 2.6 Add pattern parsing to `Date`, `Time`, and `DateTime`, and `month_name`, `add`, `add_strict`, `at`, `to_datetime`, and `today(zone)` to `Date`; verify round trips with `format`, trailing input, repeated fields, and a clamped day.
+- [ ] 2.7 Add `TimeZone.UTC`, fallible `TimeZone.system()`, `Instant.utc()`, and the `ZonedDateTime` members for current time, component replacement, `Period` arithmetic, and formatting; verify overlaps, gaps, and a host without a valid zone.
+- [ ] 2.8 Add typed weekday, unit, overlap, and gap values accepted beside the current strings; verify equal results for both forms.
+- [ ] 2.9 (wave 2) Add timer and ticker resources; verify both policies, missed counts, cancellation, close while waiting, and a manual clock.
 
 ## 3. Paths and files (wave 1, `lib/files`)
 
@@ -30,6 +40,12 @@ Every implementation task includes a test that fails without the change, in nati
 - [ ] 4.2 Add query-parameter access and named path parameters with typed reads; verify repetition, malformed encoding, limits, and conflicts between patterns.
 - [ ] 4.3 Add `Cookie` and `CookieJar` with export and import; verify domain and path matching, public suffixes, tampered documents, bounds, and redaction.
 - [ ] 4.4 Add client identity bound to exact origins; verify a mutual-TLS server over HTTP/1.1, HTTP/2, and HTTP/3, redirects, pool isolation, and invalid keys.
+- [ ] 4.5 Extend client identity to WebSocket; verify `wss` over HTTP/1.1 and HTTP/2, and an unlisted origin.
+- [ ] 4.6 Decode stacked content codings in both directions; verify order, depth, total expansion, truncation, and an unknown coding.
+- [ ] 4.7 Expose the final URL and structured redirect hops; verify redaction in rendering, JSON, and errors.
+- [ ] 4.8 Add a retry policy with backoff and status selection; verify `Retry-After`, bounds, rejected methods, cancellation while waiting, and unchanged defaults.
+- [ ] 4.9 (wave 2) Add server limits for headers, body, parts, and handler time; verify each limit, invalid values, and unchanged defaults in every serving method.
+- [ ] 4.10 (wave 2) Add `response.json<T>()`; verify equal results and errors to `decode_json<T>(response)`.
 
 ## 5. Networking (wave 2, `lib/net`)
 
@@ -37,6 +53,13 @@ Every implementation task includes a test that fails without the change, in nati
 - [ ] 5.2 Add typed DNS records and reverse lookup; verify every record type, absence, alias loops, oversized answers, cancellation, and denial against a local fixture resolver.
 - [ ] 5.3 Add socket options and timeouts; verify each option on loopback, invalid values before any effect, and stream use after a read timeout.
 - [ ] 5.4 Add scoped IPv6 connections; verify consent that names the interface, and rejection of an unapproved scope.
+- [ ] 5.5 Add `DNSResolver` with DNS over TLS and over HTTPS, and accept it in queries, connections, and HTTP clients; verify against local servers a wrong certificate, a lost server, no unencrypted fallback, and both consents.
+- [ ] 5.6 Validate DNSSEC locally with the three policies; verify with signed fixture zones a valid chain, a tampered record, an expired signature, an unsigned zone, denial of existence, and a resolver that falsely claims validation.
+- [ ] 5.7 Add the bounded positive and negative cache; verify expiry, bounds, separation by policy, and a revoked consent on a cached name.
+- [ ] 5.8 Race addresses for host-name connections; verify an unreachable first address, cancellation of losers, and that no unapproved address is contacted.
+- [ ] 5.9 Add `TLSConfiguration` with session resumption; verify resumption, isolation between identities and trust settings, an overridden server name that is still checked, and unchanged results of the existing overloads.
+- [ ] 5.10 Add broadcast, multicast, and the required size of a truncated datagram; verify group membership, scope limits, and separate consent.
+- [ ] 5.11 Add the `Net.*` namespace and the platform cause in network errors; verify equal symbols from both import forms and no sensitive data in causes.
 
 ## 6. JSON (wave 2, `lib/json`)
 
@@ -67,6 +90,7 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 11. Consolidation and publication
 
+- [ ] 11.0 Check every reference table of the nine libraries; verify by script that no row is still marked `specified`, `target API`, or `not implemented`.
 - [ ] 11.1 Exercise every library from a program written only against its handbook chapter; verify that each documented operation exists and behaves as described.
 - [ ] 11.2 Reconcile the standard-library specification, handbook, index, feature catalog, limitations, and roadmap with delivered behavior; verify that each changed row names a passing test.
 - [ ] 11.3 Run the full local verification with CI's environment and the filesystem suite in a Linux container; verify that all pass.

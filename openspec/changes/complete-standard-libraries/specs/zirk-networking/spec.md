@@ -2,7 +2,7 @@
 
 ### Requirement: DNS returns typed records
 
-`DNS` SHALL provide typed `A`, `AAAA`, `CNAME`, `MX`, `TXT`, and `SRV` queries and reverse lookup of an `IPAddress`. Queries SHALL use the system's configured resolvers, SHALL be authorized for the exact queried name, and SHALL bound answers, record sizes, alias depth, time, and cache entries. Absence of records SHALL be distinct from a nonexistent name and from failure. A returned name or address SHALL NOT grant authority to connect.
+`DNS` SHALL provide typed `A`, `AAAA`, `CNAME`, `MX`, `TXT`, and `SRV` queries and reverse lookup of an `IPAddress`. Queries SHALL use the system's configured resolvers unless the caller supplies another, SHALL be authorized for the exact queried name, and SHALL bound answers, record sizes, alias depth, time, and cache entries. Absence of records SHALL be distinct from a nonexistent name and from failure. A returned name or address SHALL NOT grant authority to connect.
 
 #### Scenario: Mail records
 - **WHEN** an approved name has two MX records
@@ -43,6 +43,94 @@ TCP, TLS, UDP, and local connections SHALL accept typed options for the connect,
 #### Scenario: Invalid option
 - **WHEN** a negative timeout is configured
 - **THEN** a typed error is returned and no socket is opened
+
+### Requirement: Encrypted DNS resolvers are explicit
+
+`DNSResolver` SHALL offer the system resolver, DNS over TLS, and DNS over HTTPS. DNS queries, host-name connections, and HTTP clients SHALL accept a resolver and SHALL default to the system one. An encrypted resolver SHALL be configured with the server's IP address and certificate name, and its certificate SHALL be validated. The server's origin SHALL require connect authority separately from the queried name. A failure of an encrypted resolver SHALL be a typed error, and the runtime SHALL NOT retry the query without encryption or through another resolver.
+
+#### Scenario: Query over TLS
+- **WHEN** a program queries an approved name through an approved DNS over TLS server
+- **THEN** it receives the typed records and no unencrypted query is sent
+
+#### Scenario: Server certificate does not match
+- **WHEN** the resolver's certificate does not match its configured name
+- **THEN** the query returns a typed error and no other resolver is contacted
+
+#### Scenario: Resolver without consent
+- **WHEN** the queried name is approved but the resolver's origin is not
+- **THEN** the query returns a permission error before any connection
+
+### Requirement: DNSSEC validation is performed locally
+
+A resolver SHALL accept a DNSSEC policy of off, report, or require, with off as the default. With validation on, the runtime SHALL verify signatures from a bundled root trust anchor and SHALL classify each answer, including absence, as secure, insecure, bogus, or indeterminate. A bogus answer SHALL be a typed error that does not expose its records. The require policy SHALL reject every answer that is not secure. A resolver's own claim that an answer was validated SHALL NOT change the classification.
+
+#### Scenario: Valid chain
+- **WHEN** a signed name is queried with the report policy
+- **THEN** the records are returned with the secure classification
+
+#### Scenario: Tampered record
+- **WHEN** a record in a signed zone does not match its signature
+- **THEN** the query returns the bogus error under both the report and the require policy
+
+#### Scenario: Unsigned zone
+- **WHEN** a name in an unsigned zone is queried
+- **THEN** report returns the records as insecure and require returns a typed error
+
+### Requirement: The DNS cache follows record lifetimes and grants nothing
+
+A resolver MAY cache answers for their TTL and absence for the zone's negative TTL, within documented limits of time, entries, and bytes. Cached answers SHALL keep their DNSSEC classification and SHALL NOT be shared between different policies or resolvers. Name authority SHALL be checked before a cached answer is returned.
+
+#### Scenario: Expired entry
+- **WHEN** a cached record's lifetime has passed
+- **THEN** the next query contacts the resolver
+
+#### Scenario: Cached name without consent
+- **WHEN** a requester without consent queries a name that is cached
+- **THEN** it receives a permission error
+
+### Requirement: Host-name connections attempt addresses concurrently
+
+A connection to a host name SHALL interleave address families and start further attempts after a bounded delay or a failure, as RFC 8305 describes, with a bounded number of attempts. Each address SHALL be authorized immediately before its attempt. The first established connection SHALL win and the others SHALL be closed. When all attempts fail, the error SHALL report the failures.
+
+#### Scenario: First address does not answer
+- **WHEN** the IPv6 address of a host does not answer and its IPv4 address does
+- **THEN** the connection uses IPv4 without waiting for the IPv6 timeout
+
+#### Scenario: Answer mixes allowed and forbidden addresses
+- **WHEN** one of the candidate addresses is outside the effective grant
+- **THEN** no connection is attempted to that address
+
+### Requirement: TLS settings form one typed configuration
+
+`TLSConfiguration` SHALL be an immutable validated value that holds protocol bounds, trust roots, optional identity, ALPN protocols, server name, and session resumption, and TLS clients, listeners, and stream upgrades SHALL accept it. The configured server name SHALL be sent and verified. Resumption SHALL be off by default, in memory, and bounded, SHALL NOT cross identities, trust settings, or server names, and SHALL NOT send early data.
+
+#### Scenario: Resumed session
+- **WHEN** two connections use one configuration with resumption enabled against a server that supports it
+- **THEN** the second reports a resumed session with the same verified peer
+
+#### Scenario: Another identity
+- **WHEN** a second configuration differs only in its client identity
+- **THEN** it does not resume the first configuration's session
+
+### Requirement: Broadcast and multicast are explicit
+
+A UDP socket SHALL send broadcast datagrams and join multicast groups only after explicit options and with authority for the exact destination or group and interface. Multicast reach SHALL default to the local network. A datagram larger than the receive limit SHALL return a typed error with the required size when the platform reports it, and SHALL never be truncated silently.
+
+#### Scenario: Broadcast not enabled
+- **WHEN** a socket without the broadcast option sends to a broadcast address
+- **THEN** it returns a typed error and sends nothing
+
+#### Scenario: Leave a group
+- **WHEN** a socket that joined a group is closed
+- **THEN** its membership ends
+
+### Requirement: The network package has a namespace form and platform causes
+
+`Net.*`, including `Net.TLS.*`, SHALL expose the same symbols as the direct imports. Network errors SHALL expose an optional platform cause with a stable category and the operating-system code, without addresses, names, or credentials that the error does not already expose.
+
+#### Scenario: Both import forms
+- **WHEN** a value created through `Net.IPAddress` is passed where the directly imported `IPAddress` is expected
+- **THEN** the program compiles, because both name one type
 
 ## MODIFIED Requirements
 
