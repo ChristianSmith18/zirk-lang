@@ -7,6 +7,8 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
 - [x] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
 - [x] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
+- [ ] 1.6 Require the native capability and consent before a package's `unsafe` memory operations, and refuse them in precompiled packages; verify undeclared, denied, and approved cases.
+- [ ] 1.7 Verify requester attribution for decorator-generated code, trait defaults, and inherited field initializers that come from a dependency; correct any that run as the application.
 
 ## 2. Source text safety
 
@@ -56,6 +58,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.6 Keep declarations a program did not import from colliding with its own: a program class named like an unimported library class must compile, and the library must keep using its own class; verify with `HTTPHeaders` beside `std.http` and `Clock` beside `std.time`, for classes, enums, contracts, aliases, and functions, in native and interpreted execution.
 - [ ] 8.7 Correct reading a nullable member after an early `return` narrows its object, which stores `String?` into a `String`; verify both `if x == null { return; }` and `if x != null { ... }`.
 - [ ] 8.8 Make the runtime-symbol list test cover every symbol lowering can emit, including names built with `format!` and submodules, by comparing the list with the functions the runtime exports; verify that removing an entry fails it.
+- [ ] 8.9 Replace the compiler crashes on calling a method on a `Job`, on `match` over a `Result` in a trait default or field initializer, and on a field initializer inherited from a dependency; verify each compiles or reports a source diagnostic.
 
 ## 9. Testing tools
 
