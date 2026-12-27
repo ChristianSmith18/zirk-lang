@@ -18,9 +18,9 @@ zirk install
 zirk run .
 ```
 
-The app compares the generated render result with the expected HTML and throws
-if any text escaping or event-attribute removal changes it. Successful output:
+The app prints the generated render result, which shows the escaped text and
+no event attribute:
 
 ```text
-<article><h1>Zirk</h1><button>Guardar</button></article>
+<article><h1>Zirk</h1><button >Guardar</button></article>
 ```

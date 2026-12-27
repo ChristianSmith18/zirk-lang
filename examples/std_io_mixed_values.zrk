@@ -17,3 +17,5 @@ fn main(): Void {
     stdout.println("count", 2, true, label);
     println("done", 3.5, null);
 }
+
+main();

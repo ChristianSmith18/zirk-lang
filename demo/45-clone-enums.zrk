@@ -20,3 +20,5 @@ fn main(): Void {
     stdout.println(area(c));
     stdout.println(area(s));
 }
+
+main();

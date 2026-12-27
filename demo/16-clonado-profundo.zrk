@@ -10,3 +10,5 @@ fn main(): Void {
     stdout.println(q.name as String);
     stdout.println(p is q);
 }
+
+main();

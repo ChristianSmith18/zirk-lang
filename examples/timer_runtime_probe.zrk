@@ -1,10 +1,8 @@
 import { stdout } from std.io;
 
 // Runtime probe for the concurrent-blocks-and-timers change.
-// Expected runtime order:
-//   before close
-//   after
-//   tick (one or more times)
+// Timers fire while the block sleeps: `after` once and `tick` repeatedly, in
+// an order that depends on timing, then `before close` and `scope closed`.
 // `every` is ambient, so scope close cancels it and no later tick is allowed.
 
 fn main(): Void {
@@ -18,3 +16,5 @@ fn main(): Void {
 
     stdout.println("scope closed");
 }
+
+main();

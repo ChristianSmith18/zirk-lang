@@ -41,3 +41,5 @@ fn main(): Void {
     stdout.println(describe(rect));
     stdout.println(describe(point));
 }
+
+main();

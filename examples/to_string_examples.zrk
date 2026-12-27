@@ -2,10 +2,9 @@ import { stdout } from std.io;
 
 // to_string() baseline examples
 //
-// This file is executable documentation for the CURRENT `to_string()`
-// surface, before the `universal-to-string-and-multiline-strings` change.
-// Every supported type is exercised below; types without `to_string()`
-// today are listed at the bottom as commented-out compile errors.
+// This file is executable documentation for the `to_string()` surface. Every
+// value-producing type answers it, and `println` and interpolation route
+// through it.
 
 enum Color { Red, Green, Blue }
 
@@ -27,7 +26,7 @@ contract Printable {
 class Doc implements Printable {
     body: String;
     construct(body: String) { this.body = body; }
-    to_string(): String { return "Doc<{this.body}>"; }
+    #override to_string(): String { return "Doc<{this.body}>"; }
 }
 
 class Person {
@@ -116,11 +115,6 @@ fn show_collections(): Void {
 
     inmut t =("Ada", 37, true);
     stdout.println(t.to_string()); // Expected: (Ada, 37, true)
-
-    // KNOWN ASYMMETRY (today): `list.to_string()` compiles but
-    // `println(list)` and `"items: {list}"` are rejected.
-    // stdout.println(numbers);          // error: Array<Int32> cannot be printed
-    // stdout.println("{numbers}");      // error: interpolation rejects it too
 }
 
 fn show_structured(): Void {
@@ -146,19 +140,19 @@ fn show_structured(): Void {
     stdout.println(c.to_string()); // Expected: Green
     stdout.println(Color.to_string()); // Expected: Color
 
-    // Algebraic enum: ONLY the variant name — the payload is not shown.
+    // Algebraic enum: the variant name and its named payload.
     inmut s: Shape = Shape.Circle(5.0);
-    stdout.println(s.to_string()); // Expected: Circle
+    stdout.println(s.to_string()); // Expected: Circle(radius: 5)
 }
 
 fn show_handles(): Void {
     stdout.println("== handles ==");
 
-    // Named functions and lambdas both render <Callable> today.
-    stdout.println(helper.to_string()); // Expected: <Callable>
-    stdout.println("fn: {helper}"); // Expected: fn: <Callable>
+    // Named functions render with their name, lambdas without one.
+    stdout.println(helper.to_string()); // Expected: <Function helper>
+    stdout.println("fn: {helper}"); // Expected: fn: <Function helper>
     inmut lam =(x: Int32): Int32 => x + 1;
-    stdout.println(lam.to_string()); // Expected: <Callable>
+    stdout.println(lam.to_string()); // Expected: <Function>
 
     mut live = Doc("target");
     mut w: Weak<Doc> = Weak.from (live);
@@ -171,15 +165,6 @@ fn main(): Void {
     show_collections();
     show_structured();
     show_handles();
-
-    // Types WITHOUT to_string() today (each is a compile error if
-    // uncommented — they are the gap this proposal closes):
-    //
-    // inmut m = Map("a", 1);            // Map<String, Int32> has no member to_string
-    // inmut st = Set(1, 2);             // Set<Int32> has no member to_string
-    // inmut r = 1..10;                  // Range only exposes start/end/step
-    // inmut re = re'a+';                // Regex has no member to_string
-    // inmut n: Int32? = null;           // Int32? may be absent
-    // stdout.println(null.to_string()); // Null has no members
-    // Job<T>, Channel<T>, Pointer<T>, NativeSlice, Dependent, Pin: no member
 }
+
+main();

@@ -150,3 +150,5 @@ fn main(): Void {
     show_constructor_expansion();
     show_fixed_array_storage();
 }
+
+main();

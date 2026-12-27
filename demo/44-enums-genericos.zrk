@@ -21,3 +21,5 @@ fn main(): Void {
     stdout.println(describe(a));
     stdout.println(describe(b));
 }
+
+main();
