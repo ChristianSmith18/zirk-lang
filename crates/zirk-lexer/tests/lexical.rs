@@ -1117,3 +1117,71 @@ fn invalid_triple_quoted_inline_content_and_close() {
     let output = errors("x = '''x'''");
     assert!(output.contains(codes::STRING_CLOSING_MID_LINE.as_str()));
 }
+
+// --- Source text safety -----------------------------------------------------
+
+const BIDI_CONTROLS: [u32; 12] = [
+    0x061C, 0x200E, 0x200F, 0x202A, 0x202B, 0x202C, 0x202D, 0x202E, 0x2066, 0x2067, 0x2068, 0x2069,
+];
+
+#[test]
+fn bidirectional_controls_are_rejected_everywhere() {
+    for point in BIDI_CONTROLS {
+        let c = char::from_u32(point).unwrap();
+        for source_text in [
+            format!("// a{c}b\n"),
+            format!("/* a{c}b */\n"),
+            format!("\"a{c}b\""),
+            format!("'''\n a{c}b\n '''"),
+            format!("'{c}'"),
+            format!("re'a{c}b'"),
+            format!("a {c} b"),
+            format!("\"{{ x{c} }}\""),
+        ] {
+            let rendered = errors(&source_text);
+            assert!(rendered.contains("E0214"), "{source_text:?}: {rendered}");
+            assert!(
+                rendered.contains(&format!("U+{point:04X}")),
+                "{source_text:?}: {rendered}"
+            );
+            assert!(
+                !rendered.contains(c),
+                "the report must not reproduce the control: {rendered:?}"
+            );
+            assert_eq!(rendered.matches("error[").count(), 1, "{rendered}");
+        }
+    }
+}
+
+#[test]
+fn bidirectional_control_is_located() {
+    let rendered = errors("// ok\n// \u{202E}");
+    assert!(rendered.contains("test.zrk:2:4"), "{rendered}");
+}
+
+#[test]
+fn unicode_escapes_stand_for_any_scalar_value() {
+    assert_eq!(
+        tokens("'''\n\\u{41}\n''' \"a\\u{202E}b\" '\\u{1F600}'"),
+        vec![
+            TokenKind::Str("A".into()),
+            TokenKind::Str("a\u{202E}b".into()),
+            TokenKind::Char("\u{1F600}".into()),
+            TokenKind::Eof,
+        ]
+    );
+}
+
+#[test]
+fn malformed_unicode_escapes_are_rejected() {
+    for source_text in [
+        r#""\u41""#,
+        r#""\u{}""#,
+        r#""\u{D800}""#,
+        r#""\u{110000}""#,
+        r#""\u{0000041}""#,
+        r#""\u{41""#,
+    ] {
+        assert!(errors(source_text).contains("E0203"), "{source_text}");
+    }
+}
