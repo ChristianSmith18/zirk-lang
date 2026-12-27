@@ -1,0 +1,103 @@
+// std.environment, written from docs/handbook/04-standard-library/18-std-environment.md.
+import { stdout, stderr } from std.io;
+import { Env, Environment, EnvironmentParsable, EnvironmentError, SecretError, SecretString } from std.environment;
+import { JSON } from std.json;
+
+class Port implements EnvironmentParsable<Port> {
+    value: String;
+    construct(value: String) { this.value = value; }
+    static parse(text: String): Result<Port, String> {
+        if (text == "") { return Error("port is empty"); }
+        return Ok(Port(text));
+    }
+}
+
+class Holder {
+    secret: SecretString;
+    construct(secret: SecretString) { this.secret = secret; }
+}
+
+fn kind(error: EnvironmentError): String {
+    return match error {
+        EnvironmentError.Missing => "missing";
+        EnvironmentError.Parse => "parse";
+        EnvironmentError.PermissionDenied => "denied";
+        _ => "other";
+    };
+}
+
+fn text(value: Result<String, EnvironmentError>): String {
+    return match value { Ok(found) => "ok {found}"; Error(error) => kind(error); };
+}
+
+fn number(value: Result<Int32, EnvironmentError>): String {
+    return match value { Ok(found) => "ok {found}"; Error(error) => kind(error); };
+}
+
+fn main(): Void {
+    inmut mode = Env.get("APP_MODE") ?? "development";
+    stdout.println(mode);
+    stdout.println(Environment.get("APP_MODE") ?? "development");
+    stdout.println(text(Env.get("APP_MODE")));
+    stdout.println(text(Env.require("APP_MODE")));
+    stdout.println(text(Env.get("ABSENT")));
+    stdout.println(text(Env.require("ABSENT")));
+    stdout.println(text(Env.get("UNAPPROVED")));
+    stdout.println(number(Env.get<Int32>("WORKER_COUNT")));
+    stdout.println(number(Env.get<Int32>("APP_MODE")));
+    stdout.println(number(Env.get_int32("WORKER_COUNT")));
+    inmut timeout: Float64 = Env.get<Float64>("TIMEOUT_SECONDS") ?? 0.0;
+    stdout.println(timeout);
+    inmut explicit: Float64 = Env.get_float64("TIMEOUT_SECONDS") ?? 0.0;
+    stdout.println(explicit);
+    inmut workers: Int32? = Env.get<Int32>("WORKER_COUNT");
+    stdout.println(workers ?? 4);
+    stdout.println(Env.get<Int32>("ABSENT") ?? 4);
+    stdout.println(
+        match Env.get<Port>("PORT") { Ok(port) => port.value; Error(error) => kind(error); },
+    );
+    stdout.println(
+        match Env.get<Port>("EMPTY") { Ok(port) => port.value; Error(error) => kind(error); },
+    );
+    inmut name = "PORT";
+    stdout.println(number(Env.get<Int32>(name:)));
+    for present in ["APP_MODE", "ABSENT", "UNAPPROVED"] {
+        stdout.println(match Env.contains(present) {
+            Ok(found) => "contains {found}";
+            Error(error) => kind(error);
+        });
+    }
+    match Env.list_names() {
+        Ok(names) => {
+            // The host adds names of its own; these two show the order.
+            for listed in names {
+                if listed == "PORT" || listed == "APP_MODE" { stdout.println(listed); }
+            }
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match Env.get_secret("DATABASE_PASSWORD") {
+        Ok(password) => {
+            stdout.println(password);
+            stdout.println(password.to_string());
+            stdout.println("value: {password}");
+            inmut listed: List<SecretString> = [password];
+            stdout.println(listed);
+            stdout.println(password.with_prefix("Bearer "));
+            stdout.println(Holder(password).secret);
+            try { stdout.println(JSON.stringify(password)); }
+            catch JsonConversionError(error) { stdout.println(error.message()); }
+        }
+        Error(error) => { stdout.println("secret error"); }
+    };
+    match Env.get_secret("ABSENT") {
+        Ok(_) => { stdout.println("secret"); }
+        Error(error) => { stdout.println("secret error"); }
+    };
+    match Env.get_secret("UNAPPROVED") {
+        Ok(_) => { stdout.println("secret"); }
+        Error(error) => { stdout.println("secret error"); }
+    };
+}
+
+main();

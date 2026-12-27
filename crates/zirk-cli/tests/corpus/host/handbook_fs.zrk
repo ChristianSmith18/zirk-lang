@@ -1,0 +1,372 @@
+// std.fs and the path queries, written from 03-std-fs.md and 04-std-path.md.
+import { stdout } from std.io;
+import { File, OpenOptions, Encoding, FileError, FileLine, FileChunk, Directory, DirectoryEntry, Link, LinkKind, Temporary, FileWatchEvent } from std.fs::fs;
+import { Path, PathError } from std.path::path;
+import { JSON, JSONLimits } from std.json;
+import { JSONFileSink, JSONFileSource, JSONStream } from std.json::stream;
+
+fn kind(error: FileError): String {
+    return "error {error}";
+}
+
+fn shown_line(line: FileLine): String {
+    return match line { FileLine.Line(text) => "[{text}]"; FileLine.End => "end"; FileLine.Error(error) => kind(error); };
+}
+
+fn entry(value: DirectoryEntry): String {
+    return match value {
+        DirectoryEntry.Item(path, kind) => "{Path.of(path).name() ?? "-"} {kind}";
+        DirectoryEntry.End => "end";
+        DirectoryEntry.Error(error) => "error {error}";
+    };
+}
+
+fn bytes_of(result: Result<Array<Byte>, FileError>): String {
+    return match result { Ok(value) => "{value.length} bytes"; Error(error) => kind(error); };
+}
+
+fn text_of(result: Result<String, FileError>): String {
+    return match result { Ok(value) => "[{value}]"; Error(error) => kind(error); };
+}
+
+fn done<T>(result: Result<T, FileError>): String {
+    return match result { Ok(_) => "ok"; Error(error) => kind(error); };
+}
+
+fn count(result: Result<UInt64, FileError>): String {
+    return match result { Ok(value) => "{value}"; Error(error) => kind(error); };
+}
+
+fn flag(result: Result<Boolean, FileError>): String {
+    return match result { Ok(value) => "{value}"; Error(error) => kind(error); };
+}
+
+fn at(name: String): Path {
+    return Path.of("src/data").join(name);
+}
+
+fn whole_files(): Void {
+    stdout.println(done(File.write_text(at("a.txt"), "one\ntwo\r\n\nfour", Encoding.Utf8)));
+    stdout.println(text_of(File.read_text(at("a.txt"), 1048576, Encoding.Utf8)));
+    stdout.println(text_of(File.read_text(at("a.txt"), 2, Encoding.Utf8)));
+    stdout.println(text_of(File.read_text(at("a.txt"), 1048576)));
+    stdout.println(bytes_of(File.read_bytes(at("a.txt"), 1048576)));
+    stdout.println(bytes_of(File.read_bytes(at("none"), 16)));
+    inmut raw: Array<Byte> = [255 as Byte, 254 as Byte, 0 as Byte];
+    stdout.println(done(File.write_bytes(at("raw.bin"), raw)));
+    stdout.println(text_of(File.read_text(at("raw.bin"), 16, Encoding.Utf8)));
+    stdout.println(done(File.read_text(at("raw.bin"), 16, Encoding.Latin1)));
+    stdout.println(done(File.write_text(at("wide.txt"), "hi", Encoding.Utf16Le)));
+    stdout.println(text_of(File.read_text(at("wide.txt"), 16, Encoding.Utf16Le)));
+    stdout.println(done(File.write_text(at("wide.txt"), "hi", Encoding.Utf16Be)));
+    stdout.println(text_of(File.read_text(at("wide.txt"), 16, Encoding.Utf16Be)));
+    stdout.println(done(File.write_bytes_atomic(at("atomic.txt"), raw)));
+    stdout.println(done(File.write_text_atomic(at("atomic.txt"), "whole")));
+    stdout.println(done(File.append_text(at("atomic.txt"), "+more", Encoding.Utf8)));
+    stdout.println(done(File.append_bytes(at("atomic.txt"), raw)));
+    stdout.println(bytes_of(File.read_bytes(at("atomic.txt"), 64)));
+    stdout.println(flag(File.exists(at("a.txt"))));
+    stdout.println(flag(File.exists(at("none"))));
+    match File.metadata_for(at("a.txt")) {
+        Ok(data) => { stdout.println("{data.size()} {data.is_file()} {data.is_directory()} {data.is_symlink()} {data.is_readonly()} {data.modified_unix_ms() != null}"); }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    stdout.println(done(File.set_readonly(at("atomic.txt"), true)));
+    stdout.println(done(File.set_readonly(at("atomic.txt"), false)));
+    stdout.println(text_of(File.read_text(Path.of("outside.txt"), 16)));
+    stdout.println(done(File.write_text(Path.of("outside.txt"), "x", Encoding.Utf8)));
+}
+
+fn handles(): Void {
+    match File.open(at("a.txt"), OpenOptions.read_only()) with file {
+        Ok(file) => {
+            stdout.println(match file.read_line() { Ok(line) => shown_line(line); Error(error) => kind(error); });
+            stdout.println(bytes_of(file.read(2)));
+            stdout.println(bytes_of(file.read_exact(2)));
+            stdout.println(bytes_of(file.read_exact(1000)));
+            match file.metadata() {
+                Ok(data) => { stdout.println(data.size()); }
+                Error(error) => { stdout.println(kind(error)); }
+            };
+            stdout.println(file.is_closed());
+            _ = file.close();
+            _ = file.close();
+            stdout.println(file.is_closed());
+            stdout.println(bytes_of(file.read(1)));
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    }
+    match File.open(at("a.txt"), OpenOptions.read_only()) with file {
+        Ok(file) => {
+            for line in file.lines() {
+                match line { FileLine.Line(text) => { stdout.println("line [{text}]"); } FileLine.End => { } FileLine.Error(error) => { stdout.println(kind(error)); } };
+            }
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    }
+    match File.open(at("a.txt"), OpenOptions.read_only()) with file {
+        Ok(file) => {
+            match file.chunks(8) { Ok(parts) => { for chunk in parts {
+                        match chunk { FileChunk.Data(part) => { stdout.println("chunk {part.length}"); } FileChunk.Error(error) => { stdout.println(kind(error)); } };
+                    } } Error(error) => { stdout.println(kind(error)); } };
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    }
+    inmut part: Array<Byte> = [33 as Byte];
+    match File.open(at("new.txt"), OpenOptions.creating_new()) with file {
+        Ok(file) => {
+            stdout.println(done(file.write(part)));
+            stdout.println(done(file.append(part)));
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    }
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.creating_new())));
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.none())));
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.appending().with_truncate(true))));
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.read_only().with_create(true))));
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.none().with_read(true))));
+    stdout.println(
+        done(File.open(at("new.txt"), OpenOptions.none().with_write(true).with_truncate(true))),
+    );
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.none().with_append(true))));
+    stdout.println(done(File.open(at("new.txt"), OpenOptions.write_only().with_create_new(true))));
+    match File.open(at("new.txt"), OpenOptions.read_and_write()) with file {
+        Ok(file) => {
+            stdout.println(done(file.lock_shared()));
+            match file.try_lock_shared() {
+                Ok(lock) => { match lock.close() { Ok(_) => { stdout.println("released"); } Error(_) => { stdout.println("release failed"); } }; }
+                Error(error) => { stdout.println(kind(error)); }
+            };
+            stdout.println(done(file.try_lock_exclusive()));
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    }
+}
+
+fn single_file(): Void {
+    stdout.println(done(File.write_text(at("report.txt"), "report", Encoding.Utf8)));
+    stdout.println(count(File.copy(at("report.txt"), at("backup.txt"), false)));
+    stdout.println(count(File.copy(at("report.txt"), at("backup.txt"), false)));
+    stdout.println(count(File.copy(at("report.txt"), at("report.txt"), true)));
+    stdout.println(count(File.copy(at("tree"), at("copy.txt"), true)));
+    stdout.println(done(File.move(at("backup.txt"), at("archive.txt"), true)));
+    stdout.println(done(File.remove(at("archive.txt"))));
+    stdout.println(done(File.remove(at("archive.txt"))));
+}
+
+fn directories(): Void {
+    stdout.println(done(Directory.create(at("tree"))));
+    stdout.println(done(Directory.create(at("tree"))));
+    stdout.println(done(Directory.create_all(at("tree/x/y"))));
+    stdout.println(done(File.write_text(at("tree/x/y/z.txt"), "12345", Encoding.Utf8)));
+    stdout.println(flag(Directory.is_empty(at("tree"))));
+    stdout.println(count(Directory.size(at("tree"), 8, 100, 1000)));
+    match Directory.entries(at("tree")) {
+        Ok(found) => { for item in found { stdout.println(entry(item)); } }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match Directory.walk(at("tree"), 8, 100) {
+        Ok(walker) => { for item in walker { stdout.println(entry(item)); } }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match Directory.entries(at("tree")) {
+        Ok(found) => { stdout.println(entry(found.next_entry())); stdout.println(entry(found.next_entry())); }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    stdout.println(done(Directory.copy(at("tree"), at("copy"), false, 8, 100)));
+    stdout.println(done(Directory.move(at("copy"), at("moved"), false)));
+    stdout.println(done(Directory.remove(at("moved"))));
+    stdout.println(done(Directory.remove_all(at("moved"), 8, 100)));
+    stdout.println(flag(File.exists(at("moved"))));
+}
+
+fn links_and_temporaries(): Void {
+    stdout.println(done(Link.create(Path.of("a.txt"), at("link"), LinkKind.File)));
+    stdout.println(flag(Link.is_link(at("link"))));
+    stdout.println(flag(Link.is_link(at("a.txt"))));
+    stdout.println(
+        match Link.read_target(at("link")) { Ok(target) => target.name() ?? "-"; Error(error) => kind(error); },
+    );
+    stdout.println(done(File.open(at("link"), OpenOptions.read_only())));
+    stdout.println(done(File.remove(at("link"))));
+    stdout.println(flag(File.exists(at("a.txt"))));
+    match Temporary.file(at("tree")) {
+        Ok(path) => {
+            // The random name needs its own consent, which this run does not
+            // have, so the write is denied.
+            match path.path() {
+                Ok(inside) => { stdout.println(done(File.write_text(inside, "temp", Encoding.Utf8))); }
+                Error(error) => { stdout.println(kind(error)); }
+            };
+            match path.close() { Ok(_) => { stdout.println("closed"); } Error(_) => { stdout.println("close failed"); } };
+            stdout.println(path.is_closed());
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match Temporary.file(at("tree")) {
+        Ok(path) => {
+            match path.release() { Ok(_) => { stdout.println("released"); } Error(_) => { stdout.println("release failed"); } };
+            stdout.println(path.is_closed());
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match Temporary.directory(at("tree")) {
+        Ok(path) => { match path.close() { Ok(_) => { stdout.println("closed"); } Error(_) => { stdout.println("close failed"); } }; }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+}
+
+fn queries(): Void {
+    match at("a.txt").absolute() {
+        Ok(path) => { stdout.println(path.name() ?? "-"); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    match at("a.txt").canonicalize() {
+        Ok(path) => { stdout.println(path.name() ?? "-"); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    match at("none").canonicalize() {
+        Ok(_) => { stdout.println("found"); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    match at("a.txt").same_file(at("./a.txt")) {
+        Ok(same) => { stdout.println(same); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    match at("a.txt").same_file(Path.of("outside.txt")) {
+        Ok(same) => { stdout.println(same); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+}
+
+fn suspending(): Void {
+    inmut raw: Array<Byte> = [65 as Byte];
+    stdout.println(done(File.write_bytes_async(at("b.bin"), raw)));
+    stdout.println(done(File.write_text_async(at("b.txt"), "async\n", Encoding.Utf8)));
+    stdout.println(bytes_of(File.read_bytes_async(at("b.bin"), 16)));
+    stdout.println(text_of(File.read_text_async(at("b.txt"), 1048576)));
+    stdout.println(done(File.write_bytes_atomic_async(at("b.bin"), raw)));
+    stdout.println(done(File.write_text_atomic_async(at("b.txt"), "atomic\n")));
+    stdout.println(done(File.append_bytes_async(at("b.bin"), raw)));
+    stdout.println(done(File.append_text_async(at("b.txt"), "more\n", Encoding.Utf8)));
+    stdout.println(flag(File.exists_async(at("b.txt"))));
+    stdout.println(done(File.metadata_for_async(at("b.txt"))));
+    stdout.println(done(File.set_readonly_async(at("b.txt"), false)));
+    stdout.println(count(File.copy_async(at("b.txt"), at("c.txt"), false)));
+    stdout.println(done(File.move_async(at("c.txt"), at("d.txt"), false)));
+    stdout.println(done(File.remove_async(at("d.txt"))));
+    match File.open_async(at("b.txt"), OpenOptions.read_and_write()) with file {
+        Ok(file) => {
+            stdout.println(match file.read_line_async() { Ok(line) => shown_line(line); Error(error) => kind(error); });
+            stdout.println(bytes_of(file.read_async(1)));
+            stdout.println(bytes_of(file.read_exact_async(1)));
+            stdout.println(done(file.write_async(raw)));
+            stdout.println(done(file.append_async(raw)));
+            stdout.println(done(file.metadata_async()));
+            stdout.println(done(file.lock_exclusive_async()));
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    }
+    stdout.println(done(Directory.create_async(at("e"))));
+    stdout.println(done(Directory.create_all_async(at("e/f"))));
+    stdout.println(flag(Directory.is_empty_async(at("e"))));
+    stdout.println(count(Directory.size_async(at("e"), 8, 100, 1000)));
+    stdout.println(done(Directory.entries_async(at("e"))));
+    stdout.println(done(Directory.walk_async(at("e"), 8, 100)));
+    stdout.println(done(Directory.copy_async(at("e"), at("g"), false, 8, 100)));
+    stdout.println(done(Directory.move_async(at("g"), at("h"), false)));
+    stdout.println(done(Directory.remove_async(at("e/f"))));
+    stdout.println(done(Directory.remove_all_async(at("h"), 8, 100)));
+    stdout.println(done(Link.create_async(at("a.txt"), at("link2"), LinkKind.File)));
+    stdout.println(flag(Link.is_link_async(at("link2"))));
+    stdout.println(done(Link.read_target_async(at("link2"))));
+    match Temporary.file_async(at("tree")) {
+        Ok(path) => { match path.close_async() { Ok(_) => { stdout.println("closed"); } Error(_) => { stdout.println("close failed"); } }; }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match Temporary.directory_async(at("tree")) {
+        Ok(path) => { match path.close_async() { Ok(_) => { stdout.println("closed"); } Error(_) => { stdout.println("close failed"); } }; }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+    match at("a.txt").absolute_async() {
+        Ok(path) => { stdout.println(path.name() ?? "-"); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    match at("a.txt").canonicalize_async() {
+        Ok(path) => { stdout.println(path.name() ?? "-"); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+    match at("a.txt").same_file_async(at("a.txt")) {
+        Ok(same) => { stdout.println(same); }
+        Error(error) => { stdout.println("error {error}"); }
+    };
+}
+
+fn watch(): Void {
+    match Directory.watch(at("tree"), true) {
+        Ok(watcher) => {
+            stdout.println(done(File.write_text(at("tree/w.txt"), "w", Encoding.Utf8)));
+            match watcher.next() {
+                Ok(event) => {
+                    stdout.println(match event {
+                        FileWatchEvent.Created(_) => "created";
+                        FileWatchEvent.Modified(_) => "modified";
+                        _ => "another";
+                    });
+                }
+                Error(error) => { stdout.println(kind(error)); }
+            };
+            match watcher.next_async() {
+                Ok(event) => { stdout.println("event"); }
+                Error(error) => { stdout.println(kind(error)); }
+            };
+            _ = watcher.close();
+        }
+        Error(error) => { stdout.println(kind(error)); }
+    };
+}
+
+fn json_files(): Void {
+    inmut limits = JSONLimits.defaults();
+    try {
+        inmut value: Dynamic = JSON.parse("[1,\"two\"]");
+        match JSONStream.write_file(at("a.txt"), value, limits) {
+            Ok(_) => { stdout.println("written"); }
+            Error(error) => { stdout.println(error); }
+        };
+        match JSONStream.read_file(at("a.txt"), limits) {
+            Ok(found) => { stdout.println(JSON.stringify(found)); }
+            Error(error) => { stdout.println(error); }
+        };
+        match File.open(at("atomic.txt"), OpenOptions.write_only().with_truncate(true)) with file {
+            Ok(file) => {
+                match JSONStream.write(JSONFileSink(file), value, limits) {
+                    Ok(_) => { stdout.println("written"); }
+                    Error(error) => { stdout.println(error); }
+                };
+            }
+            Error(error) => { stdout.println(kind(error)); }
+        }
+        match File.open(at("atomic.txt"), OpenOptions.read_only()) with file {
+            Ok(file) => {
+                match JSONStream.read(JSONFileSource(file), limits) {
+                    Ok(found) => { stdout.println(JSON.stringify(found)); }
+                    Error(error) => { stdout.println(error); }
+                };
+            }
+            Error(error) => { stdout.println(kind(error)); }
+        }
+    } catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+fn main(): Void {
+    whole_files(); json_files(); handles(); directories(); single_file(); links_and_temporaries(); queries(
+
+    ); suspending(
+
+    ); watch(
+
+    );
+}
+
+main();

@@ -1,0 +1,42 @@
+project/src/main.zrk
+project/src
+project
+src
+main.zrk
+a/c
+true
+false
+[archive.tar.gz] [archive.tar] [gz]
+[.gitignore] [.gitignore] null
+[name] [name] null
+[foo.] [foo] []
+null null null
+null null null
+a/c.md
+a/c.txt
+a/b.md
+a/b
+error InvalidPath
+error InvalidPath
+error InvalidPath
+error InvalidPath
+error InvalidPath
+error InvalidPath
+error InvalidPath
+a/x:y
+error InvalidPath
+error InvalidPath
+[x]
+C:\data\x.md
+[C:\data\x.txt]
+\\server\share\
+/etc
+[project/src/main.zrk]
+20
+project/src/main.zrk
+project/src/main.zrk
+true
+null
+2
+true
+error InvalidPath
