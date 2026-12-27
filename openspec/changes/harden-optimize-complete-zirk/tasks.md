@@ -70,6 +70,9 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 - [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
+- [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
+- [ ] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
+- [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
 
 ## 9. Testing tools
 
