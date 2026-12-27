@@ -1273,14 +1273,14 @@ impl Resolver {
         }
         git_command()
             .args(["clone", "--quiet", "--no-checkout", "--", repository])
-            .arg(&staged_repo)
+            .arg(git_path(&staged_repo))
             .stdout(Stdio::null())
             .output()
             .map_err(|error| ProjectError(format!("could not start Git: {error}")))
             .and_then(|output| git_result(output, "clone dependency repository"))?;
         git_command()
             .arg("-C")
-            .arg(&staged_repo)
+            .arg(git_path(&staged_repo))
             .args(["checkout", "--quiet", "--detach", requested_revision])
             .stdout(Stdio::null())
             .output()
@@ -1288,7 +1288,7 @@ impl Resolver {
             .and_then(|output| git_result(output, "checkout requested dependency revision"))?;
         let revision = git_command()
             .arg("-C")
-            .arg(&staged_repo)
+            .arg(git_path(&staged_repo))
             .args(["rev-parse", "HEAD"])
             .output()
             .map_err(|error| ProjectError(format!("could not start Git: {error}")))
@@ -2319,7 +2319,7 @@ fn clone_repository(url: &str, destination: &Path, action: &str) -> Result<(), P
     }
     let output = git_command()
         .args(["clone", "--quiet", "--", url])
-        .arg(destination)
+        .arg(git_path(destination))
         .stdout(Stdio::null())
         .output()
         .map_err(|error| ProjectError(format!("could not start Git: {error}")))?;
@@ -2334,7 +2334,7 @@ fn clone_registry_for_publication(url: &str, destination: &Path) -> Result<(), P
     }
     let output = git_publish_command()
         .args(["clone", "--quiet", "--", url])
-        .arg(destination)
+        .arg(git_path(destination))
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .output()
@@ -2346,6 +2346,21 @@ fn clone_registry_for_publication(url: &str, destination: &Path) -> Result<(), P
             "Git could not access the configured registry for publication".into(),
         ))
     }
+}
+
+/// Git for Windows cannot create a work tree under a verbatim (`\\?\`) path,
+/// which is what `canonicalize` returns there.
+fn git_path(path: &Path) -> PathBuf {
+    #[cfg(windows)]
+    if let Some(text) = path.to_str() {
+        if let Some(share) = text.strip_prefix(r"\\?\UNC\") {
+            return PathBuf::from(format!(r"\\{share}"));
+        }
+        if let Some(local) = text.strip_prefix(r"\\?\") {
+            return PathBuf::from(local);
+        }
+    }
+    path.to_path_buf()
 }
 
 fn git_command() -> Command {

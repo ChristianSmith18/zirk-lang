@@ -1319,10 +1319,12 @@ mod tests {
         ));
         assert!(is_canonical_resource("environment.read", "APP_MODE"));
         assert!(!is_canonical_resource("environment.read", "BAD=NAME"));
-        assert!(is_canonical_resource(
-            "filesystem.metadata",
+        let absolute = if cfg!(windows) {
+            r"C:\tmp\zirk-metadata-scope.txt"
+        } else {
             "/tmp/zirk-metadata-scope.txt"
-        ));
+        };
+        assert!(is_canonical_resource("filesystem.metadata", absolute));
         assert!(!is_canonical_resource(
             "filesystem.metadata",
             "../secret.txt"

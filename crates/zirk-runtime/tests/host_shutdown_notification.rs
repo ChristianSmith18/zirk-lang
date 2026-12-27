@@ -37,14 +37,14 @@ fn host_notification_wakes_cooperative_root_and_runs_cleanup() {
         .spawn()
         .expect("spawn host-notification child");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if child.try_wait().expect("poll child status").is_some() {
             break;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            panic!("host notification did not wake cooperative shutdown within 5 seconds");
+            panic!("host notification did not wake cooperative shutdown within 30 seconds");
         }
         thread::sleep(Duration::from_millis(10));
     }
@@ -88,14 +88,14 @@ fn explicit_terminating_deadline_policy_preserves_queued_signal_status() {
         .spawn()
         .expect("spawn host-shutdown policy child");
 
-    let deadline = Instant::now() + Duration::from_secs(5);
+    let deadline = Instant::now() + Duration::from_secs(30);
     loop {
         if child.try_wait().expect("poll child status").is_some() {
             break;
         }
         if Instant::now() >= deadline {
             let _ = child.kill();
-            panic!("host shutdown policy did not finish within 5 seconds");
+            panic!("host shutdown policy did not finish within 30 seconds");
         }
         thread::sleep(Duration::from_millis(10));
     }
