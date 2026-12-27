@@ -4,8 +4,7 @@ project {
     type: application;
     entry: "main.zrk";
 }
-permissions {
-    network {
-        connect: { origins: ["tcp://example.com:443"]; during: runtime; }
-    }
+
+requires {
+    network.connect;
 }

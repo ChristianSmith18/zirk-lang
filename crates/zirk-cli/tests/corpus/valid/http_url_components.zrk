@@ -1,0 +1,127 @@
+import { URL, HTTPParameter, HTTPParameterError, HTTPQueryParameters } from std.http;
+import { stdout } from std.io;
+
+fn segments_of(first: String): List<String> {
+    mut segments: List<String> = List();
+    segments.add(first);
+    segments.add("");
+    return segments;
+}
+
+fn show(url: URL): Void {
+    stdout.println(url.as_string());
+    stdout.println("{url.scheme()}|{url.host()}|{url.port()}|{url.path()}|{url.origin()}");
+    mut explicit: Int32? = url.explicit_port();
+    stdout.println("port {explicit ?? -1}");
+    mut query: String? = url.query();
+    stdout.println(query ?? "no query");
+    mut fragment: String? = url.fragment();
+    stdout.println(fragment ?? "no fragment");
+}
+
+fn main(): Void {
+    match URL.builder().scheme("HTTPS").host("Example.com").port(443).path_segment("a/b c").path_segment("100%").query_parameter(
+        "q&x",
+        "1=2 #",
+    ).query_parameter(
+        "tag",
+        "",
+    ).fragment("top #1").build() {
+        Ok(url) => {
+            show(url);
+            match url.path_segments() {
+                Ok(segments) => { for segment in segments { stdout.println("[{segment}]"); } }
+                Error(_) => stdout.println("bad segments");
+            };
+            match url.query_parameters() {
+                Ok(parameters) => {
+                    mut index: UInt64 = 0;
+                    while index < parameters.length() {
+                        stdout.println("{parameters.name(index)} => {parameters.value(index)}");
+                        index += 1;
+                    }
+                }
+                Error(_) => stdout.println("bad query");
+            };
+            match URL.parse(url.as_string()) {
+                Ok(again) => stdout.println(again.as_string() == url.as_string());
+                Error(_) => stdout.println("no round trip");
+            };
+            match url.with_query("page=2&x=%41 b#c") {
+                Ok(next) => { stdout.println(next.as_string()); stdout.println(url.as_string()); }
+                Error(_) => stdout.println("with_query failed");
+            };
+        }
+        Error(_) => stdout.println("build failed");
+    };
+    match URL.builder().scheme("http").host("::1").port(8080).build() {
+        Ok(url) => show(url);
+        Error(_) => stdout.println("ipv6 failed");
+    };
+    for host in [
+        "user@example.com",
+        "a/b",
+        "exa mple",
+        "example.com:80@evil",
+        "a%41",
+        "",
+        "[example]",
+    ] {
+        match URL.builder().host(host).build() {
+            Ok(url) => stdout.println("accepted {url.as_string()}");
+            Error(_) => stdout.println("rejected host");
+        };
+    }
+    for segment in [".", "..", "a\nb"] {
+        match URL.builder().host("h").path_segment(segment).build() {
+            Ok(url) => stdout.println("accepted {url.as_string()}");
+            Error(_) => stdout.println("rejected segment");
+        };
+    }
+    match URL.parse("http://user:pw@h/") {
+        Ok(_) => stdout.println("accepted credentials");
+        Error(_) => stdout.println("rejected credentials");
+    };
+    match URL.parse("http://h:8/a?x=%zz") {
+        Ok(url) => {
+            match url.with_path("../p q?x#y%2F") { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_host("other.test") { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_port(null) { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_scheme("https") { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_scheme("ftp") { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_fragment("f g") { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_query(null) { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_query_parameter("n", "a&b") { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.with_path_segments(segments_of("x/y")) { Ok(u) => stdout.println(u.as_string()); Error(_) => stdout.println("err"); };
+            match url.query_parameters() {
+                Ok(_) => stdout.println("accepted malformed");
+                Error(error) => match error {
+                    HTTPParameterError.MalformedEncoding => stdout.println("malformed");
+                    _ => stdout.println("other");
+                };
+            };
+        }
+        Error(_) => stdout.println("parse failed");
+    };
+    match HTTPQueryParameters.parse("tag=a&tag=b&empty=&n=42&bad=x&s=a+b%2B") {
+        Ok(parameters) => {
+            for value in parameters.get_all("tag") { stdout.println(value); }
+            stdout.println(parameters.contains("empty"));
+            stdout.println(parameters.contains("missing"));
+            mut space: String? = parameters.get("s");
+            stdout.println(space ?? "");
+            match parameters.get_int32("n") { HTTPParameter.Value(value) => stdout.println(value + 1); _ => stdout.println("?"); };
+            match parameters.get_int32("bad") { HTTPParameter.Invalid => stdout.println("invalid"); _ => stdout.println("?"); };
+            match parameters.get_int32("missing") { HTTPParameter.Absent => stdout.println("absent"); _ => stdout.println("?"); };
+        }
+        Error(_) => stdout.println("parse failed");
+    };
+    mut many = "";
+    mut index: Int32 = 0;
+    while index < 1025 { many = "{many}a&"; index += 1; }
+    match HTTPQueryParameters.parse(many) {
+        Ok(_) => stdout.println("accepted many");
+        Error(_) => stdout.println("too many");
+    };
+}
+main();

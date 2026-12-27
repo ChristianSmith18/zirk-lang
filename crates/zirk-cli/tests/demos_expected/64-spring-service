@@ -1,0 +1,8 @@
+begin
+commit
+saved:42
+transaction-closed
+begin
+rollback
+failed:write failed
+transaction-closed

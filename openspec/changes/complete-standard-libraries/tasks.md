@@ -36,14 +36,14 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 4. HTTP values (wave 1, `lib/http`)
 
-- [ ] 4.1 Add URL component access, the builder, and `with_*`; verify encoding once per component, IPv6 hosts, default ports, rejected credentials, and round trips.
-- [ ] 4.2 Add query-parameter access and named path parameters with typed reads; verify repetition, malformed encoding, limits, and conflicts between patterns.
-- [ ] 4.3 Add `Cookie` and `CookieJar` with export and import; verify domain and path matching, public suffixes, tampered documents, bounds, and redaction.
-- [ ] 4.4 Add client identity bound to exact origins; verify a mutual-TLS server over HTTP/1.1, HTTP/2, and HTTP/3, redirects, pool isolation, and invalid keys.
-- [ ] 4.5 Extend client identity to WebSocket; verify `wss` over HTTP/1.1 and HTTP/2, and an unlisted origin.
-- [ ] 4.6 Decode stacked content codings in both directions; verify order, depth, total expansion, truncation, and an unknown coding.
-- [ ] 4.7 Expose the final URL and structured redirect hops; verify redaction in rendering, JSON, and errors.
-- [ ] 4.8 Add a retry policy with backoff and status selection; verify `Retry-After`, bounds, rejected methods, cancellation while waiting, and unchanged defaults.
+- [x] 4.1 Add URL component access, the builder, and `with_*`; verify encoding once per component, IPv6 hosts, default ports, rejected credentials, and round trips.
+- [x] 4.2 Add query-parameter access and named path parameters with typed reads; verify repetition, malformed encoding, limits, and conflicts between patterns.
+- [x] 4.3 Add `Cookie` and `CookieJar` with export and import; verify domain and path matching, public suffixes, tampered documents, bounds, and redaction.
+- [x] 4.4 Add client identity bound to exact origins; verify a mutual-TLS server over HTTP/1.1, HTTP/2, and HTTP/3, redirects, pool isolation, and invalid keys.
+- [x] 4.5 Extend client identity to WebSocket; verify `wss` over HTTP/1.1 and HTTP/2, and an unlisted origin.
+- [x] 4.6 Decode stacked content codings in both directions; verify order, depth, total expansion, truncation, and an unknown coding.
+- [x] 4.7 Expose the final URL and structured redirect hops; verify redaction in rendering, JSON, and errors.
+- [x] 4.8 Add a retry policy with backoff and status selection; verify `Retry-After`, bounds, rejected methods, cancellation while waiting, and unchanged defaults.
 - [ ] 4.9 (wave 2) Add server limits for headers, body, parts, and handler time; verify each limit, invalid values, and unchanged defaults in every serving method.
 - [ ] 4.10 (wave 2) Add `response.json<T>()`; verify equal results and errors to `decode_json<T>(response)`.
 

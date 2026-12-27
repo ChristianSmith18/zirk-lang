@@ -149,6 +149,7 @@ fn parallel_worker_roots_survive_repeated_real_collections() {
     unsafe {
         std::env::set_var("ZIRK_PARALLEL_CORES", WORKERS.to_string());
         std::env::set_var("ZIRK_GC_THRESHOLD", "1");
+        std::env::set_var("ZIRK_GC_STRESS", "1");
         zirk_rt_init();
         zirk_rt_run_main(run_root_stress);
         zirk_rt_shutdown();

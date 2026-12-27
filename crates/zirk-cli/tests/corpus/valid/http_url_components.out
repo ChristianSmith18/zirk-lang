@@ -1,0 +1,47 @@
+https://example.com/a%2Fb%20c/100%25?q%26x=1%3D2%20%23&tag=#top%20%231
+https|example.com|443|/a%2Fb%20c/100%25|https://example.com
+port -1
+q%26x=1%3D2%20%23&tag=
+top%20%231
+[a/b c]
+[100%]
+q&x => 1=2 #
+tag => 
+true
+https://example.com/a%2Fb%20c/100%25?page=2&x=%41%20b%23c#top%20%231
+https://example.com/a%2Fb%20c/100%25?q%26x=1%3D2%20%23&tag=#top%20%231
+http://[::1]:8080/
+http|::1|8080|/|http://[::1]:8080
+port 8080
+no query
+no fragment
+rejected host
+rejected host
+rejected host
+rejected host
+rejected host
+rejected host
+rejected host
+rejected segment
+rejected segment
+rejected segment
+rejected credentials
+http://h:8/p%20q%3Fx%23y%2F?x=%zz
+http://other.test:8/a?x=%zz
+http://h/a?x=%zz
+https://h:8/a?x=%zz
+err
+http://h:8/a?x=%zz#f%20g
+http://h:8/a
+http://h:8/a?x=%zz&n=a%26b
+http://h:8/x%2Fy/?x=%zz
+malformed
+a
+b
+true
+false
+a b+
+43
+invalid
+absent
+too many

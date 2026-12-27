@@ -2509,6 +2509,15 @@ pub enum InstKind {
         value: Operand,
         enum_id: u32,
     },
+    /// Runs one cookie-jar or HTTP-client operation, returning a `Result`
+    /// whose success value is a `String`.
+    HttpValueOperation {
+        op: Operand,
+        handle: Operand,
+        text: Operand,
+        data: Operand,
+        enum_id: u32,
+    },
     /// Resolves a relative HTTP reference against an immutable absolute URL.
     HttpUrlResolve {
         base: Operand,

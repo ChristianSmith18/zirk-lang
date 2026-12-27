@@ -11,3 +11,5 @@ fn main(): Void {
     inmut sum = squares.parallel.reduce(0, (total: Int32, value: Int32): Int32 => total + value);
     stdout.println(sum);
 }
+
+main();

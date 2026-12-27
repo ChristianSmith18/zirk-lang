@@ -337,6 +337,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpResponseStreamClose { .. }
             | InstKind::HttpUrlNormalize { .. }
             | InstKind::HttpUrlResolve { .. }
+            | InstKind::HttpValueOperation { .. }
             | InstKind::HttpResponseText { .. }
             | InstKind::HttpResponseHeaderValues { .. }
             | InstKind::HttpFormParse { .. }
@@ -6071,6 +6072,24 @@ fn verify_instruction(
             }
         }
 
+        InstKind::HttpValueOperation { text, enum_id, .. } => {
+            expect(
+                inst.ty,
+                IrType::Enum(*enum_id),
+                position,
+                "HttpValueOperation",
+                report,
+            );
+            if let Some(actual) = type_of(text)
+                && actual != IrType::String
+            {
+                report(format!(
+                    "{position}: HttpValueOperation receives {} for `text`, expected String",
+                    actual.as_str()
+                ));
+            }
+        }
+
         InstKind::HttpUrlResolve {
             base,
             reference,
@@ -6349,7 +6368,7 @@ fn verify_instruction(
             if module
                 .enums
                 .get(*enum_id as usize)
-                .is_none_or(|layout| layout.name != "HTTPStreamChunk")
+                .is_none_or(|layout| layout.name.rsplit('$').next() != Some("HTTPStreamChunk"))
             {
                 report(format!(
                     "{position}: HttpUploadRead must return HTTPStreamChunk"
@@ -10137,6 +10156,13 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
         InstKind::HttpUrlResolve {
             base, reference, ..
         } => vec![*base, *reference],
+        InstKind::HttpValueOperation {
+            op,
+            handle,
+            text,
+            data,
+            ..
+        } => vec![*op, *handle, *text, *data],
         InstKind::HttpResponseText { body, .. } => vec![*body],
         InstKind::HttpResponseHeaderValues { headers, name, .. } => vec![*headers, *name],
         InstKind::HttpRouteMatch { pattern, path } => vec![*pattern, *path],

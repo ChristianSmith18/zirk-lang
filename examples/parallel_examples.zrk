@@ -58,3 +58,5 @@ fn main(): Void {
     stdout.println(shifted[0]);
     stdout.println(shifted[7]);
 }
+
+main();

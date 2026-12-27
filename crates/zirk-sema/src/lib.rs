@@ -24,6 +24,7 @@ mod decorator_purity;
 pub mod decorators;
 mod flow;
 mod ide;
+pub mod isolation;
 mod scope;
 pub mod stdlib;
 pub mod type_budget;

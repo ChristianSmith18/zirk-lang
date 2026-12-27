@@ -4899,7 +4899,7 @@ fn portable_literal_expr(expression: &zirk_ast::Expr) -> Option<String> {
         zirk_ast::Expr::Duration(value) => format!("{}ns", value.nanos),
         zirk_ast::Expr::Bool(value) => value.value.to_string(),
         zirk_ast::Expr::Null(_) => "null".into(),
-        zirk_ast::Expr::Str(value) => serde_json::to_string(&value.value).ok()?,
+        zirk_ast::Expr::Str(value) => crate::component_templates::zirk_string_literal(&value.value),
         zirk_ast::Expr::Char(value) => {
             let escaped = value
                 .value
@@ -6012,6 +6012,15 @@ fn integrity_root(index_bytes: &[u8], entries: &BTreeMap<String, (String, Vec<u8
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_portable_string_default_keeps_its_braces_as_text() {
+        let literal = zirk_ast::Expr::Str(zirk_ast::StrLit {
+            value: "{name}".into(),
+            span: zirk_diagnostics::Span::new(0, 0),
+        });
+        assert_eq!(portable_literal_expr(&literal).unwrap(), r#""\{name\}""#);
+    }
 
     fn entries() -> BTreeMap<String, (String, Vec<u8>)> {
         [
