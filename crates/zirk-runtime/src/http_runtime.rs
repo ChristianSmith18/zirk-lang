@@ -103,6 +103,11 @@ const DEFAULT_HTTP_SERVER_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     response_idle: Duration::from_secs(30),
 };
 pub(crate) const DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
+/// Total time a server gives a peer to send a request body, and total time it
+/// gives the peer to take a response. Idle deadlines alone would let a peer
+/// that trickles bytes keep its slot. A streaming response has no total: each
+/// of its chunks has to be taken within this time instead.
+pub(crate) const HTTP_SERVER_TRANSFER_TIMEOUT: Duration = Duration::from_secs(60);
 /// Upper bound for protocol-level draining after the final admitted request.
 /// The connection future owns all remaining Hyper streams; dropping it at the
 /// deadline closes those streams and lets their cancellation guards notify the
@@ -5188,9 +5193,21 @@ pub(crate) fn serve_connection(
         ..DEFAULT_HTTP_SERVER_TIMEOUTS
     };
     if stream.negotiated_http2() {
-        return serve_http2_offloaded(stream, secure, header_timeout, handler);
+        return serve_http2_offloaded(
+            stream,
+            secure,
+            header_timeout,
+            HTTP_SERVER_TRANSFER_TIMEOUT,
+            handler,
+        );
     }
-    serve_once_with_timeouts(stream, secure, timeouts, handler)
+    serve_once_with_timeouts(
+        stream,
+        secure,
+        timeouts,
+        HTTP_SERVER_TRANSFER_TIMEOUT,
+        handler,
+    )
 }
 
 /// Accepts one HTTP/1.1 WebSocket upgrade at an exact path and dispatches
@@ -5637,21 +5654,31 @@ fn serve_http2_offloaded(
     stream: HttpServerIo,
     secure: bool,
     header_timeout: Duration,
+    transfer_timeout: Duration,
     handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
 ) -> Result<(), HttpRuntimeError> {
     let owner_executor = crate::executor::current_executor_id();
     let owner_task = crate::executor::current_task();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
-    // Fired with the one response, so the connection closes once it is
-    // delivered instead of staying open for as long as the peer likes.
+    // Fired once the one request has been answered, whether by the handler or
+    // by the protocol, so the connection closes instead of staying open for as
+    // long as the peer likes.
     let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
     let shutdown_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
+    // Fired when the request headers arrive: the deadline covers the headers,
+    // while the body has its own idle deadline.
+    let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
+    let headers_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(headers_tx)));
+    // A response that reached the protocol is closed from the owner instead,
+    // after its whole body has been produced.
+    let answered_tx = Arc::clone(&shutdown_tx);
     let server = crate::network_future::spawn_on_reactor(async move {
         let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
             let dispatched = Arc::clone(&dispatched);
             let shutdown_tx = Arc::clone(&shutdown_tx);
+            let headers_tx = Arc::clone(&headers_tx);
             async move {
                 if dispatched.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     return Ok::<_, std::convert::Infallible>(to_hyper_response(simple_response(
@@ -5659,10 +5686,13 @@ fn serve_http2_offloaded(
                         b"one request per accepted stream",
                     )));
                 }
+                signal_http2_shutdown_after_final_request(&headers_tx, 0, 1);
+                let answered = Http2ShutdownOnDrop(Some(shutdown_tx));
                 let request = match parse_incoming_request(
                     request,
                     secure,
                     DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
+                    transfer_timeout,
                 )
                 .await
                 {
@@ -5702,7 +5732,9 @@ fn serve_http2_offloaded(
                 let mut cancellation = RequestCancellationGuard::new(owner_executor, owner_task);
                 let response = response_rx.await;
                 cancellation.disarm();
-                signal_http2_shutdown_after_final_request(&shutdown_tx, 0, 1);
+                if response.is_ok() {
+                    answered.disarm();
+                }
                 match response {
                     Ok(response) => Ok(to_hyper_response(
                         prepare_server_response(response, &accepted)
@@ -5726,19 +5758,21 @@ fn serve_http2_offloaded(
                 if signal.is_ok() {
                     connection.as_mut().graceful_shutdown();
                 }
-                await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
+                await_http2_graceful_drain(connection, transfer_timeout).await
             }
         }
     });
 
-    let first = crate::network_future::block_on_current(async {
-        tokio::time::timeout(header_timeout, request_rx.recv()).await
+    let headers = crate::network_future::block_on_current(async {
+        tokio::time::timeout(header_timeout, headers_rx).await
     })
     .map_err(map_network_future)?;
-    let Ok(first) = first else {
+    if headers.is_err() {
         // Dropping the reactor task closes the connection.
         return Err(HttpRuntimeError::Timeout);
-    };
+    }
+    let first =
+        crate::network_future::block_on_current(request_rx.recv()).map_err(map_network_future)?;
     let Some((request, response_tx)) = first else {
         return crate::network_future::block_on_current(server)
             .map_err(|error| match error {
@@ -5756,8 +5790,9 @@ fn serve_http2_offloaded(
         .send(response)
         .map_err(|_| HttpRuntimeError::Cancelled)?;
     if let Some((producer, sender)) = producer {
-        pump_http_response_producer(producer, sender)?;
+        pump_http_response_producer(producer, sender, transfer_timeout)?;
     }
+    signal_http2_shutdown_after_final_request(&answered_tx, 0, 1);
     crate::network_future::block_on_current(server)
         .map_err(|error| match error {
             crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
@@ -5787,6 +5822,7 @@ pub(crate) fn serve_http2_requests(
             stream,
             secure,
             DEFAULT_HTTP_SERVER_TIMEOUTS.response_headers,
+            HTTP_SERVER_TRANSFER_TIMEOUT,
             handler,
         );
     }
@@ -5794,6 +5830,23 @@ pub(crate) fn serve_http2_requests(
 }
 
 type Http2ShutdownSignal = Arc<std::sync::Mutex<Option<tokio::sync::oneshot::Sender<()>>>>;
+
+struct Http2ShutdownOnDrop(Option<Http2ShutdownSignal>);
+
+impl Http2ShutdownOnDrop {
+    /// Leaves the signal for someone else to send.
+    fn disarm(mut self) {
+        self.0 = None;
+    }
+}
+
+impl Drop for Http2ShutdownOnDrop {
+    fn drop(&mut self) {
+        if let Some(signal) = &self.0 {
+            signal_http2_shutdown_after_final_request(signal, 0, 1);
+        }
+    }
+}
 
 fn signal_http2_shutdown_after_final_request(
     shutdown: &Http2ShutdownSignal,
@@ -5840,6 +5893,7 @@ fn serve_http2_many_offloaded(
                     request,
                     secure,
                     DEFAULT_HTTP_SERVER_TIMEOUTS.response_idle,
+                    HTTP_SERVER_TRANSFER_TIMEOUT,
                 )
                 .await
                 {
@@ -5988,7 +6042,8 @@ fn serve_http2_many_offloaded(
                 return 0;
             }
             if let Some((producer, sender)) = producer
-                && let Err(error) = pump_http_response_producer(producer, sender)
+                && let Err(error) =
+                    pump_http_response_producer(producer, sender, HTTP_SERVER_TRANSFER_TIMEOUT)
             {
                 task_failure
                     .lock()
@@ -6110,6 +6165,7 @@ fn serve_once_with_timeouts(
     stream: impl Into<HttpServerIo>,
     secure: bool,
     timeouts: HttpTimeouts,
+    transfer_timeout: Duration,
     handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
 ) -> Result<(), HttpRuntimeError> {
     let owner_executor = crate::executor::current_executor_id();
@@ -6118,7 +6174,9 @@ fn serve_once_with_timeouts(
     let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
         let request_tx = request_tx.clone();
         async move {
-            let parsed = parse_incoming_request(request, secure, timeouts.response_idle).await;
+            let parsed =
+                parse_incoming_request(request, secure, timeouts.response_idle, transfer_timeout)
+                    .await;
             let (request, accepted) = match parsed {
                 Ok(request) => match AcceptEncoding::parse(&request.headers) {
                     Ok(accepted) => (request, accepted),
@@ -6215,21 +6273,21 @@ fn serve_once_with_timeouts(
         .send(response)
         .map_err(|_| HttpRuntimeError::Cancelled)?;
     if let Some((producer, sender)) = producer {
-        pump_http_response_producer(producer, sender)?;
+        pump_http_response_producer(producer, sender, transfer_timeout)?;
     }
 
-    let result = crate::network_future::block_on_current(connection_task)
-        .map_err(|error| match error {
-            crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-            crate::network_future::NetworkFutureError::CapacityExceeded => {
-                HttpRuntimeError::Transport
-            }
-        })?
-        .map_err(|_| HttpRuntimeError::Protocol);
+    // Dropping the connection at the deadline closes it.
+    let result = crate::network_future::block_on_current(async {
+        tokio::time::timeout(transfer_timeout, connection_task).await
+    })
+    .map_err(map_network_future)?
+    .map_err(|_| HttpRuntimeError::Timeout)?
+    .map_err(|_| HttpRuntimeError::Transport)?
+    .map_err(|_| HttpRuntimeError::Protocol);
     if rejected.load(std::sync::atomic::Ordering::Acquire) {
         return Err(HttpRuntimeError::Protocol);
     }
-    result?
+    result
 }
 
 /// Runs an HTTP callback under a cooperative deadline. The watchdog is an
@@ -6387,6 +6445,7 @@ async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
     body_idle_timeout: Duration,
+    body_timeout: Duration,
 ) -> Result<HttpRequestValues, HttpRuntimeError> {
     let method = match request.method().as_str() {
         "GET" => zirk_runtime_core::http_values::HttpMethod::Get,
@@ -6439,16 +6498,21 @@ async fn parse_incoming_request(
     parsed
         .validate_query()
         .map_err(|_| HttpRuntimeError::InvalidRequest)?;
-    loop {
-        let frame = tokio::time::timeout(body_idle_timeout, body.frame())
-            .await
-            .map_err(|_| HttpRuntimeError::Timeout)?;
-        let Some(frame) = frame else { break };
-        let frame = frame.map_err(|_| HttpRuntimeError::Protocol)?;
-        if let Ok(data) = frame.into_data() {
-            append_bounded_body(&mut parsed.body, &data, MAX_HTTP_BUFFERED_BODY_BYTES)?;
+    tokio::time::timeout(body_timeout, async {
+        loop {
+            let frame = tokio::time::timeout(body_idle_timeout, body.frame())
+                .await
+                .map_err(|_| HttpRuntimeError::Timeout)?;
+            let Some(frame) = frame else { break };
+            let frame = frame.map_err(|_| HttpRuntimeError::Protocol)?;
+            if let Ok(data) = frame.into_data() {
+                append_bounded_body(&mut parsed.body, &data, MAX_HTTP_BUFFERED_BODY_BYTES)?;
+            }
         }
-    }
+        Ok::<_, HttpRuntimeError>(())
+    })
+    .await
+    .map_err(|_| HttpRuntimeError::Timeout)??;
     decode_request_content(&mut parsed).await?;
     Ok(parsed)
 }
@@ -6625,6 +6689,7 @@ fn attach_http_response_producer(
 pub(crate) fn pump_http_response_producer(
     mut producer: crate::http_api::HttpServerBodyProducer,
     sender: tokio::sync::mpsc::Sender<Result<Bytes, io::Error>>,
+    stall_timeout: Duration,
 ) -> Result<(), HttpRuntimeError> {
     let heartbeat = producer.sse_heartbeat_interval().map(|interval| {
         let (activity_sender, mut activity_receiver) = tokio::sync::watch::channel(());
@@ -6658,16 +6723,11 @@ pub(crate) fn pump_http_response_producer(
     loop {
         match producer.next_chunk() {
             Ok(Some(chunk)) => {
-                let sent =
-                    crate::network_future::block_on_current(sender.send(Ok(Bytes::from(chunk))))
-                        .map_err(|error| match error {
-                            crate::network_future::NetworkFutureError::Cancelled => {
-                                HttpRuntimeError::Cancelled
-                            }
-                            crate::network_future::NetworkFutureError::CapacityExceeded => {
-                                HttpRuntimeError::Transport
-                            }
-                        })?;
+                let sent = crate::network_future::block_on_current(async {
+                    tokio::time::timeout(stall_timeout, sender.send(Ok(Bytes::from(chunk)))).await
+                })
+                .map_err(map_network_future)?
+                .map_err(|_| HttpRuntimeError::Timeout)?;
                 if sent.is_err() {
                     return Ok(());
                 }
@@ -6742,6 +6802,10 @@ impl Drop for AbortOnDrop {
         self.0.abort();
     }
 }
+
+#[cfg(test)]
+#[path = "http2_hostile_tests.rs"]
+mod hostile_peer_tests;
 
 #[cfg(test)]
 mod tests {
@@ -6909,6 +6973,7 @@ mod tests {
                     stream,
                     false,
                     DEFAULT_HTTP_SERVER_TIMEOUTS,
+                    HTTP_SERVER_TRANSFER_TIMEOUT,
                     move |_| {
                         handler_entered.store(true, std::sync::atomic::Ordering::Release);
                         crate::executor::sleep(10_000_000_000);
@@ -8967,6 +9032,7 @@ mod tests {
                     HttpServerIo::from(accepted),
                     false,
                     HttpTimeouts::default(),
+                    HTTP_SERVER_TRANSFER_TIMEOUT,
                     |_| {
                         let mut headers = Headers::new();
                         headers.insert("content-length", b"4096").unwrap();
@@ -10132,6 +10198,7 @@ mod tests {
                         HttpServerIo::from(accepted),
                         false,
                         Duration::from_secs(5),
+                        HTTP_SERVER_TRANSFER_TIMEOUT,
                         move |_| {
                             handler_called_by_server.store(true, Ordering::SeqCst);
                             simple_response(200, b"handler must not run")
@@ -11479,6 +11546,7 @@ mod tests {
                         response_headers: Duration::from_secs(1),
                         response_idle: Duration::from_millis(20),
                     },
+                    HTTP_SERVER_TRANSFER_TIMEOUT,
                     |_| panic!("handler must not run for an incomplete body"),
                 )
                 .unwrap();
@@ -11522,6 +11590,7 @@ mod tests {
                             response_headers: Duration::from_millis(20),
                             response_idle: Duration::from_secs(1),
                         },
+                        HTTP_SERVER_TRANSFER_TIMEOUT,
                         |_| panic!("handler must not run before complete headers"),
                     ),
                     Err(HttpRuntimeError::Protocol)
