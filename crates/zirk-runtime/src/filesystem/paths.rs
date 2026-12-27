@@ -121,6 +121,37 @@ fn lexical_bytes(spelled: &str) -> Vec<u8> {
     decode(spelled).unwrap_or_else(|_| spelled.as_bytes().to_vec())
 }
 
+/// Whether a component names exactly the object it spells on Windows. Win32
+/// rewrites or reinterprets the rest: device names, data streams (`:`), and
+/// trailing dots and spaces, which it drops.
+#[cfg_attr(not(windows), allow(dead_code))]
+pub(super) fn windows_component_is_plain(name: &str) -> bool {
+    if name.is_empty() || name.ends_with(['.', ' ']) {
+        return false;
+    }
+    let reserved = |character: char| character.is_control() || r#"<>:"/\|?*"#.contains(character);
+    if name.chars().any(reserved) {
+        return false;
+    }
+    let stem = name.split('.').next().unwrap_or(name).trim_end();
+    let stem = stem.to_ascii_uppercase();
+    if matches!(
+        stem.as_str(),
+        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+    ) {
+        return false;
+    }
+    let mut rest = stem
+        .strip_prefix("COM")
+        .or_else(|| stem.strip_prefix("LPT"))
+        .unwrap_or_default()
+        .chars();
+    !matches!(
+        (rest.next(), rest.next()),
+        (Some('0'..='9' | '\u{b9}' | '\u{b2}' | '\u{b3}'), None)
+    )
+}
+
 /// The host path named by a spelling.
 pub(crate) fn host_path(spelled: &str) -> Result<PathBuf, FsError> {
     let bytes = decode(spelled)?;
@@ -427,6 +458,50 @@ pub(super) fn normalize(path: &str, style: Style) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn windows_components_that_name_something_else_are_not_plain() {
+        for name in [
+            "a.txt",
+            ".gitignore",
+            "..a",
+            "console",
+            "com",
+            "COM10",
+            "lpt",
+            "nul_",
+            "a b",
+            "é",
+        ] {
+            assert!(windows_component_is_plain(name), "{name:?}");
+        }
+        for name in [
+            "",
+            ".",
+            "..",
+            "a.",
+            "a ",
+            "a:stream",
+            "a::$DATA",
+            "NUL",
+            "nul.txt",
+            "Con .log",
+            "COM1",
+            "lpt9.x",
+            "COM\u{b9}",
+            "CONIN$",
+            "a*",
+            "a?",
+            "a|b",
+            "a<b",
+            "a\"b",
+            "a\\b",
+            "a/b",
+            "a\u{1}",
+        ] {
+            assert!(!windows_component_is_plain(name), "{name:?}");
+        }
+    }
 
     const SAMPLES: &[&str] = &[
         "",

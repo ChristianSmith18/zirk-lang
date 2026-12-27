@@ -7,7 +7,7 @@
 use std::io::{self, Read, Write};
 use std::path::Path as HostPath;
 
-use cap_fs_ext::MetadataExt as _;
+use cap_fs_ext::{DirExt as _, MetadataExt as _};
 use cap_std::fs::{Dir, OpenOptions};
 use zirk_runtime_core::permission_grant::FilesystemScopeExtent;
 
@@ -164,7 +164,8 @@ impl<'a> Staged<'a> {
             Ok(()) => self.published = true,
             // Without a no-replace rename, a hard link is the atomic way to
             // claim an absent name; dropping `self` removes the staged name.
-            Err(FsError::Unsupported | FsError::InvalidPath | FsError::Io) => {
+            // Windows always has the no-replace rename, so its errors stand.
+            Err(FsError::Unsupported | FsError::InvalidPath | FsError::Io) if !cfg!(windows) => {
                 self.parent
                     .hard_link(temporary, self.parent, name)
                     .map_err(map_io)?;
@@ -178,6 +179,14 @@ impl<'a> Staged<'a> {
 impl Drop for Staged<'_> {
     fn drop(&mut self) {
         if !self.published {
+            // A read-only source leaves a read-only staged file, which
+            // Windows refuses to remove.
+            #[cfg(windows)]
+            if let Ok(metadata) = self.file.metadata() {
+                let mut permissions = metadata.permissions();
+                permissions.set_readonly(false);
+                let _ = self.file.set_permissions(permissions);
+            }
             let _ = self.parent.remove_file(&self.name);
         }
     }
@@ -299,7 +308,7 @@ fn rename_entry(
         &destination.parent,
         &destination.name,
     ) {
-        Err(FsError::Unsupported | FsError::InvalidPath | FsError::Io) => {
+        Err(FsError::Unsupported | FsError::InvalidPath | FsError::Io) if !cfg!(windows) => {
             source
                 .parent
                 .hard_link(&source.name, &destination.parent, &destination.name)
@@ -378,7 +387,10 @@ pub(super) fn remove_file(path: &str, cancelled: Cancelled<'_>) -> Result<(), Fs
         return Err(FsError::WrongType);
     }
     exact("filesystem.write", &scope, "file.remove")?;
-    resolved.parent.remove_file(&resolved.name).map_err(map_io)
+    resolved
+        .parent
+        .remove_file_or_symlink(&resolved.name)
+        .map_err(map_io)
 }
 
 #[cfg(unix)]
@@ -470,10 +482,57 @@ mod identity {
     }
 }
 
+#[cfg(windows)]
+mod identity {
+    use super::super::{
+        FsError, authorize, host_path, lexical_absolute, map_io, open_directory_chain,
+        open_verified_parent, path_scope, win32,
+    };
+    use super::io;
+
+    /// The identity of one object, held open so its file index cannot be
+    /// reused before the comparison.
+    pub(super) struct Object {
+        pub(super) id: win32::Identity,
+        _handle: Option<std::fs::File>,
+    }
+
+    /// Follows links, authorizes metadata for the canonical result (or for
+    /// the requested spelling when it does not exist), then opens the object.
+    pub(super) fn open(path: &str) -> Result<Object, FsError> {
+        let requested = lexical_absolute(&host_path(path)?)?;
+        let canonical = match std::fs::canonicalize(&requested) {
+            Ok(canonical) => canonical,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => {
+                authorize("filesystem.metadata", &path_scope(&requested)?)?;
+                return Err(FsError::NotFound);
+            }
+            Err(error) => return Err(map_io(error)),
+        };
+        authorize("filesystem.metadata", &path_scope(&canonical)?)?;
+        let (Some(parent), Some(name)) = (canonical.parent(), canonical.file_name()) else {
+            return Ok(Object {
+                id: win32::identity(&open_directory_chain(&canonical)?)?,
+                _handle: None,
+            });
+        };
+        let expected = std::fs::metadata(parent).map_err(map_io)?;
+        let entry = win32::open_entry(&open_verified_parent(parent, &expected)?, name, 0)?;
+        // The canonical path had no link left, so one now is a replacement.
+        if win32::is_link(&entry)? {
+            return Err(FsError::InvalidPath);
+        }
+        Ok(Object {
+            id: win32::identity(&entry)?,
+            _handle: Some(entry),
+        })
+    }
+}
+
 /// Whether two paths resolve to the same object. Both are authorized before
 /// anything about either is reported, and a denial wins over other errors.
 pub(super) fn same_file(left: &str, right: &str) -> Result<bool, FsError> {
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     {
         match (identity::open(left), identity::open(right)) {
             (Ok(left), Ok(right)) => Ok(left.id == right.id),
@@ -483,7 +542,7 @@ pub(super) fn same_file(left: &str, right: &str) -> Result<bool, FsError> {
             (Err(error), _) | (_, Err(error)) => Err(error),
         }
     }
-    #[cfg(not(unix))]
+    #[cfg(not(any(unix, windows)))]
     {
         let _ = (left, right);
         Err(FsError::Unsupported)
