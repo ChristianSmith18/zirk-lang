@@ -221,12 +221,22 @@ impl FunctionLowering<'_> {
                     "__zirk_equals" => {
                         let left = self.emit(InstKind::Load(left_slot), element_ty, span);
                         let right = self.emit(InstKind::Load(right_slot), element_ty, span);
-                        self.lower_tuple_field_equality(element_ty, left, right, span)
+                        let element_sema = self.pipeline_argument_type(&call.args[0].value);
+                        self.emit_element_equals((element_ty, element_sema), left, right, span)
                     }
                     _ => self.pipeline_compare(left_slot, right_slot, span),
                 }
             }
         })
+    }
+
+    fn pipeline_argument_type(&self, argument: &ast::Expr) -> Option<Type> {
+        let checked = *self.checked.expr_types.get(&argument.span())?;
+        Some(substitute_specialized_type(
+            self.checked,
+            checked,
+            &self.type_substitution,
+        ))
     }
 
     fn pipeline_binary(

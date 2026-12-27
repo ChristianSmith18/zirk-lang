@@ -989,10 +989,11 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
     let _map = TemporaryRoots::keeping(map);
     let map_body = unsafe { &*body(map) };
     let size = map_body.key_size;
-    let offsets = if matches!(&map_body.entries, MapEntries::Text(_)) && map_body.key_size > WORD {
-        vec![WORD]
-    } else {
-        map_body.key_reference_offsets.to_vec()
+    // A text key is always written as a new String, which the array must trace.
+    let offsets = match &map_body.entries {
+        MapEntries::Text(_) if size > WORD => vec![WORD],
+        MapEntries::Text(_) => vec![0],
+        _ => map_body.key_reference_offsets.to_vec(),
     };
     let mut unions = Vec::new();
     union_words(&map_body.key_union_roots, 0, &mut unions);
@@ -1035,6 +1036,9 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
                 unsafe { key.write_into(&map_body.key_text_fields, array, index, size, 0) };
             }
         }
+    }
+    for (index, text) in texts.iter().enumerate() {
+        write_text_key(array, index, key_size, 0, key_size, text.as_deref());
     }
     array
 }

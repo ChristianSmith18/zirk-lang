@@ -27,9 +27,8 @@ contract or expose a narrow internal testing contract deliberately.
 zirk test --file test/user.spec.zrk
 ```
 
-> **Implementation status:** the decorator and runner API is the normative 1.x
-> target; consult Feature Status before assuming the current compiler executes
-> every testing decorator.
+`zirk test` runs `@test` and `@e2e` functions that take no parameters; suites,
+fixtures and parameterized cases are planned.
 
 ---
 

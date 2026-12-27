@@ -1,3 +1,6 @@
+#[path = "common/orphans.rs"]
+mod orphans;
+
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -5,6 +8,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 static NEXT_WORKSPACE: AtomicU64 = AtomicU64::new(0);
 
 fn compiler() -> PathBuf {
+    orphans::end_programs_if_interrupted();
     PathBuf::from(env!("CARGO_BIN_EXE_zirk"))
 }
 

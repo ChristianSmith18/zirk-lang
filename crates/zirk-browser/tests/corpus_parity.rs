@@ -12,6 +12,10 @@ use std::path::PathBuf;
 
 use zirk_browser::contract::{Completion, FailureKind, Request};
 
+/// Programs that fill the heap to make the native collector run, past what the
+/// browser allows.
+const OVER_THE_HEAP_LIMIT: &[&str] = &["native_results_survive_collection"];
+
 /// Programs the browser deliberately cannot run, with the feature label the
 /// capability diagnostic must name.
 const EXCLUDED: &[(&str, &str)] = &[
@@ -214,6 +218,10 @@ fn native_corpus_runs_in_the_browser_or_is_explicitly_excluded() {
                     passed += 1;
                 }
             }
+            (None, Some(failure))
+                if OVER_THE_HEAP_LIMIT.contains(&name.as_str())
+                    && failure.kind == FailureKind::Limit
+                    && failure.message.ends_with("Heap") => {}
             (None, Some(failure)) => problems.push(format!(
                 "{name}: unlisted browser failure {:?} {}: {}",
                 failure.kind, failure.code, failure.message

@@ -534,12 +534,40 @@ pub unsafe extern "C" fn zirk_rt_list_add(
     is_ref: bool,
 ) {
     let length = unsafe { zirk_rt_list_length(list) };
-    unsafe { grow_buffer(list, length + 1, elem_size, elem_align, is_ref) };
+    if length + 1 > unsafe { list_capacity(list) } {
+        // Growing allocates, and the incoming element is not in the list yet.
+        let _incoming = unsafe { element_roots(list, value, is_ref) };
+        unsafe { grow_buffer(list, length + 1, elem_size, elem_align, is_ref) };
+    }
     let data = unsafe { data_pointer(list) };
     let slot = unsafe { element_pointer(data, length, elem_size) };
     unsafe { std::ptr::copy_nonoverlapping(value as *const u8, slot as *mut u8, elem_size) };
     unsafe { write_usize(list, LENGTH_OFFSET, length + 1) };
     unsafe { bump_version(list) };
+}
+
+/// Roots the references of an element that `list` does not hold yet.
+unsafe fn element_roots(
+    list: *mut c_void,
+    value: *const c_void,
+    is_ref: bool,
+) -> crate::ordered::TemporaryRoots {
+    let count = unsafe { read_usize(list, LAYOUT_COUNT_OFFSET) };
+    let offsets = if count > 0 {
+        unsafe {
+            std::slice::from_raw_parts(read_ptr(list, LAYOUT_PTR_OFFSET) as *const usize, count)
+        }
+    } else if is_ref {
+        &[0usize][..]
+    } else {
+        &[]
+    };
+    let mut roots = crate::ordered::TemporaryRoots::new();
+    for &offset in offsets {
+        let field = unsafe { value.cast::<u8>().add(offset) }.cast::<*mut c_void>();
+        roots.keep(unsafe { field.read_unaligned() });
+    }
+    roots
 }
 
 /// `list.insert(index, value)` — inserts a value at `index`.
@@ -604,12 +632,8 @@ pub unsafe extern "C" fn zirk_rt_list_clone(
     };
     let old_data = unsafe { data_pointer(list) };
     if length > 0 && !old_data.is_null() {
-        // Nothing else refers to the clone while its buffer is allocated.
-        let mut clone_root = clone;
-        let mut roots = [&mut clone_root as *mut *mut c_void as *mut c_void];
-        unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+        let _clone = crate::ordered::TemporaryRoots::keeping(clone);
         unsafe { grow_buffer(clone, length, elem_size, elem_align, is_ref) };
-        crate::zirk_rt_pop_frame();
         let new_data = unsafe { data_pointer(clone) };
         unsafe {
             std::ptr::copy_nonoverlapping(

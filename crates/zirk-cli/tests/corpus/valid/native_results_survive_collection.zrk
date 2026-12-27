@@ -1,0 +1,35 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut text: String = "ab,";
+    mut i: Integer = 0;
+    while (i < 14) {
+        text = text + text;
+        i += 1;
+    }
+
+    mut bad: Integer = 0;
+    inmut split = re','.split(text);
+    for part in split {
+        if (part != "ab" && part != "") { bad += 1; }
+    }
+    stdout.println(split.length.to_string());
+
+    inmut plain = text.split(",");
+    for part in plain {
+        if (part != "ab" && part != "") { bad += 1; }
+    }
+    stdout.println(plain.length.to_string());
+
+    inmut found = re'ab'.find_all(text);
+    for hit in found {
+        if (hit.text != "ab") { bad += 1; }
+    }
+    stdout.println(found.length.to_string());
+
+    inmut chars = text.chars();
+    stdout.println(chars.length.to_string());
+    stdout.println(bad.to_string());
+}
+
+main();

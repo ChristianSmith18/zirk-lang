@@ -31,6 +31,18 @@ pub struct FrontendResult {
 /// On failure it returns `None` and `sink` contains the diagnostics that
 /// explain why. On success it returns the merged program and the checked tree.
 pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendResult> {
+    run_frontend_editing(path, &|_, _| {}, sink)
+}
+
+/// A change to the loaded program made before it is checked.
+pub type ProgramEdit<'a> = &'a dyn Fn(&mut zirk_ast::Program, &SourceMap);
+
+/// [`run_frontend`] with `edit` applied to the merged program.
+pub fn run_frontend_editing(
+    path: &Path,
+    edit: ProgramEdit<'_>,
+    sink: &mut DiagnosticSink,
+) -> Option<FrontendResult> {
     let mut loaded = load_target(path, sink)?;
     if sink.has_errors() {
         // Loading recovered enough to continue, but the errors already make the
@@ -56,6 +68,7 @@ pub fn run_frontend(path: &Path, sink: &mut DiagnosticSink) -> Option<FrontendRe
         );
         return None;
     }
+    edit(&mut program, &loaded.sources);
     if !install_framework_route_factory_placeholder(&mut loaded.sources, &mut program, sink) {
         return None;
     }

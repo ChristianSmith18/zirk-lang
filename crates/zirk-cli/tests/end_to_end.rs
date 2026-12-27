@@ -9,6 +9,9 @@
 //! with its expected output; the invalid ones have their diagnostics captured
 //! as snapshots so a change in wording is visible in review.
 
+#[path = "common/orphans.rs"]
+mod orphans;
+
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -22,6 +25,7 @@ const LOOPBACK_CONNECT_ATTEMPTS: usize = 1_200;
 
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
+    orphans::end_programs_if_interrupted();
     // The test binary lives in `<target>/<profile>/deps/`; the CLI is one level
     // up, next to the runtime static library it needs to link.
     let exe = std::env::current_exe().expect("the test executable");
@@ -1876,7 +1880,6 @@ fn later_subcommands_name_their_phase() {
     for (subcommand, phase) in [
         // The CLI surface belongs to Phase 6, except for `check` which is now
         // implemented and no longer reports a future phase.
-        ("test", "Phase 6"),
         ("new", "Phase 6"),
         ("doc", "Phase 7"),
     ] {
@@ -20263,6 +20266,27 @@ fn a_precompiled_package_keeps_its_names_apart_from_the_programs() {
 }
 
 #[test]
+fn a_precompiled_package_and_the_program_compare_their_own_records() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_equality",
+        "",
+        "type Label = { text: String };\n\
+         share fn alike(): Boolean { inmut a: Label = { text: \"a\" }; inmut b: Label = { text: \"a\" }; return a == b; }\n",
+        "import { alike } from acme.pre;\n\
+         import { stdout } from std.io;\n\
+         type Size = { width: Int32 };\n\
+         fn differ(): Boolean { inmut a: Size = { width: 1 }; inmut b: Size = { width: 2 }; return a != b; }\n\
+         stdout.println(alike());\n\
+         stdout.println(differ());\n",
+    );
+
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\ntrue\n");
+}
+
+#[test]
 fn a_program_contract_named_like_a_library_contract_is_the_programs_own() {
     let output = zirk_with_env(
         "import { stdout } from std.io;\n\
@@ -20848,4 +20872,49 @@ fn main(): Void {
          handled /last\n",
         "stderr: {stderr}"
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn a_program_left_behind_by_an_interrupted_harness_is_ended() {
+    use std::io::{BufRead, BufReader};
+    use std::process::Stdio;
+
+    // Stands in for the test process: it starts a program and never returns.
+    let mut harness = Command::new("/bin/sh")
+        .args(["-c", "sleep 600 >/dev/null & echo $!; wait"])
+        .stdout(Stdio::piped())
+        .spawn()
+        .expect("start the stand-in harness");
+    let mut line = String::new();
+    BufReader::new(harness.stdout.take().expect("piped stdout"))
+        .read_line(&mut line)
+        .expect("the program's process id");
+    let program = line.trim().to_owned();
+    let running = || {
+        Command::new("/bin/kill")
+            .args(["-0", &program])
+            .stderr(Stdio::null())
+            .status()
+            .expect("probe the program")
+            .success()
+    };
+
+    let mut watcher = orphans::watch(harness.id()).expect("start the watcher");
+    // Long enough for the watcher to have seen the program once.
+    std::thread::sleep(std::time::Duration::from_secs(3));
+    assert!(running(), "the program must run while its harness does");
+    harness.kill().expect("interrupt the harness");
+    harness.wait().expect("reap the harness");
+
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+    while running() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+    }
+    let survived = running();
+    if survived {
+        let _ = Command::new("/bin/kill").args(["-9", &program]).status();
+    }
+    watcher.wait().expect("the watcher ends with its harness");
+    assert!(!survived, "the program outlived its harness");
 }

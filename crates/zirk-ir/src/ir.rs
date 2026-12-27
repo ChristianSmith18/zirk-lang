@@ -614,6 +614,9 @@ pub struct ObjectConformanceRequirement {
 /// A compiled module: everything that came from one source file.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
+    /// Symbols of the content-equality functions already built.
+    #[serde(skip)]
+    pub equality_functions: std::collections::BTreeSet<String>,
     pub functions: Vec<Function>,
     /// The requester each source file's code runs as: the application or a
     /// package name. Standard-library files are absent and inherit their
