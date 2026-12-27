@@ -17577,7 +17577,7 @@ fn temporal_library_corpus_programs_run_natively() {
 
 #[test]
 fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
-    let source = corpus("valid").join("temporal_system_zone.zrk");
+    let source = corpus("host").join("temporal_system_zone.zrk");
     for (tz, expected) in [
         ("Europe/Madrid", "Europe/Madrid"),
         ("Not/AZone", "no valid zone"),
@@ -17603,7 +17603,7 @@ fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
 #[cfg(unix)]
 #[test]
 fn a_clock_uses_the_host_offset_of_its_own_instant() {
-    let source = corpus("valid").join("temporal_host_offset.zrk");
+    let source = corpus("host").join("temporal_host_offset.zrk");
     let output = zirk_with_runtime_env(
         "run",
         &source,
