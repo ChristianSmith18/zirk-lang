@@ -7431,7 +7431,7 @@ impl<'a> FunctionLowering<'a> {
     /// instruction.
     fn lower_expr_as(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
         if let Some(union_id) = self.union_id_for_ir_type(expected)
-            && let Some(actual) = self.checked.expr_types.get(&expr.span()).copied()
+            && let Some(actual) = self.alternative_type(expr.span())
         {
             if matches!(actual.base, Base::Union(id) if id == union_id) {
                 let value = self.lower_expr(expr);
@@ -11563,7 +11563,7 @@ impl<'a> FunctionLowering<'a> {
                         let view = self.emit(InstKind::Load(slot), ty, span);
                         self.emit(InstKind::BorrowViewLoad { view }, payload, span)
                     } else if let IrType::Union(_) = ty
-                        && let Some(narrowed) = self.checked.expr_types.get(&span).copied()
+                        && let Some(narrowed) = self.alternative_type(span)
                         && !narrowed.is_unknown()
                         && matches!(narrowed.without_null().base, Base::Union(_))
                         && self.ir_type(narrowed) != ty
@@ -11572,7 +11572,7 @@ impl<'a> FunctionLowering<'a> {
                     {
                         value
                     } else if let IrType::Union(_) = ty
-                        && let Some(narrowed) = self.checked.expr_types.get(&span).copied()
+                        && let Some(narrowed) = self.alternative_type(span)
                         && !narrowed.is_unknown()
                         && !matches!(narrowed.without_null().base, Base::Union(_))
                         && let Some(union_id) = self.union_id_for_ir_type(ty)
@@ -11590,6 +11590,7 @@ impl<'a> FunctionLowering<'a> {
                             .iter()
                             .position(|candidate| *candidate == key)
                         {
+                            let payload = layout.alternatives[alternative];
                             let loaded = self.emit(InstKind::Load(slot), ty, span);
                             self.emit(
                                 InstKind::UnionProject {
@@ -11597,7 +11598,7 @@ impl<'a> FunctionLowering<'a> {
                                     union_id,
                                     alternative: alternative as u32,
                                 },
-                                self.ir_type(narrowed),
+                                payload,
                                 span,
                             )
                         } else {
@@ -41160,6 +41161,35 @@ impl<'a> FunctionLowering<'a> {
             .expect("a verified program only calls declared functions")
     }
 
+    /// The checked type that says which alternative of a union the value read
+    /// at `span` is: its literal, where it is used as the base type.
+    fn alternative_type(&self, span: Span) -> Option<Type> {
+        self.checked
+            .narrowed_literals
+            .get(&span)
+            .or_else(|| self.checked.expr_types.get(&span))
+            .copied()
+    }
+
+    /// Which alternative of the union `stored` a read proven to be one literal
+    /// takes its payload from, when what is read is still the whole union.
+    fn literal_alternative(
+        &self,
+        span: Span,
+        stored: IrType,
+        narrowed: IrType,
+    ) -> Option<(u32, u32)> {
+        let union_id = self.union_id_for_ir_type(stored)?;
+        let literal = self.checked.narrowed_literals.get(&span)?.without_null();
+        let key = union_member_canonical_key(literal.base, self.checked);
+        let layout = &self.module.union_types[union_id as usize];
+        let alternative = layout
+            .canonical_alternatives
+            .iter()
+            .position(|candidate| *candidate == key)?;
+        (layout.alternatives[alternative] == narrowed).then_some((union_id, alternative as u32))
+    }
+
     /// Reads a place the checker narrowed, with the value it proved.
     ///
     /// The checker's proof only holds by itself for a place nothing can write.
@@ -41195,6 +41225,39 @@ impl<'a> FunctionLowering<'a> {
             }
             ty = base.inner();
             value = self.emit(InstKind::Unwrap(value), ty, span);
+        }
+        if let Some((union_id, alternative)) = self.literal_alternative(span, ty, narrowed) {
+            if !read_only {
+                let holder = self.spill(value, ty, span);
+                let held = self.emit(InstKind::Load(holder), ty, span);
+                let tag = self.emit(InstKind::UnionTag(held), IrType::Int(IntWidth::U32), span);
+                let expected =
+                    self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+                let equal = self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: tag,
+                        right: expected,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.require_still(
+                    equal,
+                    "a value no longer has the type it was tested for",
+                    span,
+                );
+                value = self.emit(InstKind::Load(holder), ty, span);
+            }
+            return self.emit(
+                InstKind::UnionProject {
+                    value,
+                    union_id,
+                    alternative,
+                },
+                narrowed,
+                span,
+            );
         }
         if read_only
             || !self.checked.refined_reads.contains(&span)
@@ -41266,7 +41329,7 @@ impl<'a> FunctionLowering<'a> {
         let (IrType::Union(_), Some(union_id)) = (ty, self.union_id_for_ir_type(ty)) else {
             return;
         };
-        let Some(narrowed) = self.checked.expr_types.get(&path.span).copied() else {
+        let Some(narrowed) = self.alternative_type(path.span) else {
             return;
         };
         let members = match narrowed.base {
