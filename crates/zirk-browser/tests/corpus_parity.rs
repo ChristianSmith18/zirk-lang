@@ -171,11 +171,15 @@ const EXCLUDED: &[(&str, &str)] = &[
         "unsafe_rollback_after_calls_and_exits",
         "`unsafe` journal blocks",
     ),
+    ("std_net_address_operations", "instruction NetworkOperation"),
     ("std_net_address_values", "instruction NetworkOperation"),
     ("std_net_namespace", "IP address parsing"),
     ("mutex_map_values", "type Mutex"),
     ("temporal_timers", "timers"),
     ("values_survive_a_channel_send", "type Channel"),
+    ("handbook_path", "native filesystem access"),
+    ("handbook_time_duration", "timers"),
+    ("handbook_time_zones", "zirk_rt_date_today"),
 ];
 
 fn corpus_dir() -> PathBuf {

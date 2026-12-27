@@ -55,8 +55,8 @@ do not assert current compiler availability. Check
 [`ZIRK_FEATURE_STATUS.md`](init/ZIRK_FEATURE_STATUS.md) for delivered modules
 and APIs.
 
-`std.terminal` and `std.encoding` are future packages. This delivery owns only
-the synchronous `std.io` stream surface; strict UTF-8 is its text encoding.
+`std.terminal` is a delivered package for terminal control. `std.encoding` is a
+future package; strict UTF-8 is the stream text encoding.
 
 ## 3. `std.io`
 
@@ -94,8 +94,18 @@ match stdin.read_line_result() { ReadResult.End => {}, _ => {} }
 and `read_exact(count: UInt64): Result<Array<Byte>, IoError>`. Empty lines are
 values, text decoding is strict UTF-8, and premature exact reads return
 `IoError.EndOfStream`. Browser execution retains output capture but rejects
-reachable stdin reads before execution. Async streams and terminal APIs are
-not delivered by this package.
+reachable stdin reads before execution.
+
+Each stream operation has an `_async` form that suspends only the calling task,
+with the same outcomes and bounds. Reads are answered in request order, and a
+cancelled read consumes no input.
+
+`std.terminal` provides capability queries, styles, cursor and screen control,
+raw key input as a `Resource`, and a progress display. Styles degrade to plain
+text when the destination is not a terminal or `NO_COLOR` is set. Cursor,
+screen, and raw input require a terminal. The package is supported on Linux and
+macOS; its Windows implementation is type-checked but has not been run on
+Windows.
 
 ## 4. `std.fs`
 
@@ -130,7 +140,9 @@ an exclusive same-directory temporary, syncs it, then renames it; no power-loss
 durability guarantee is made beyond target evidence. The advanced filesystem
 specification documents bounded directory traversal and mutation, links,
 temporary resources, advisory locks, watchers, and their typed unsupported
-platform results.
+platform results. Single files can be copied, moved, and removed. The Windows
+implementation of locks, watchers, temporary resources, no-replace moves, and
+single-file operations type-checks but has not been run on Windows.
 
 The compiler infers `filesystem.read`, `filesystem.write`, and
 `filesystem.metadata` through call graphs. Runtime authorization is
@@ -140,7 +152,7 @@ Missing consent warns and returns a typed permission failure that code can
 handle; unrelated execution continues. Blocking operations expose `_async`
 counterparts where documented; these suspend Zirk tasks and share the bounded
 managed-blocking pool. The browser rejects reachable filesystem effects during
-capability preflight. Broader native path representations remain future work.
+capability preflight.
 
 ## 5. `std.path`
 
@@ -154,13 +166,18 @@ FILE_PATH.as_string();
 ```
 
 `Path` is an immutable value backed by Zirk `String`. `join`, `components`,
-`parent`, `name`, lexical `normalize`, and lexical `equals` do not access the
-filesystem. `absolute` and `canonicalize` are fallible host queries; they need
-exact path read authorization. Canonicalization resolves filesystem links,
-while lexical normalization only processes path components. Native paths that
-cannot be represented as a Zirk string return a typed invalid-path failure.
-`Path` currently exposes no public `PathBuf`, `PathStyle`, `same_file`, stem,
-or extension operations.
+`parent`, `name`, `stem`, `extension`, the `with_name`/`with_stem`/
+`with_extension` forms, lexical `normalize`, and lexical `equals` do not access
+the filesystem, and `PathStyle` selects POSIX or Windows rules. `absolute`,
+`canonicalize`, and `same_file` are fallible host queries. `absolute` needs
+exact path read authorization; canonicalization resolves filesystem links, while
+lexical normalization only processes path components. `same_file` compares the
+identity of the two objects, not their spellings.
+
+A Unix file name that is not valid UTF-8 keeps its bytes: `as_string()` gives
+readable replacement text, `to_text()` gives `null`, and `native_bytes()` round
+trips. Permission grants cannot name such a path, so an operation that needs
+authorization for it is denied.
 
 ## 6. `std.process`
 
@@ -248,10 +265,11 @@ The collection signatures are:
 Map and Set built-in keys/elements use content equality for String, value
 equality for scalars, normalized equality for floating signed zero, and
 identity equality for mutable class references. NaN remains an invalid scalar
-value. Nullable keys distinguish null from non-null values. Tuples and payload
-enums derive equality only when every field has a canonical stored equality
-layout; tuple text fields requiring content equality, other structural aggregates, and unions are
-rejected at the source type. Equal keys always share the same hash. Map/Set
+value. Nullable keys distinguish null from non-null values. Keys and elements
+are admitted by capability: tuples, payload enums, unions, and intersections of
+components with canonical equality and hashing.
+Records are rejected at any depth, as are resources, callables, and `Dynamic`.
+Equal keys always share the same hash. Map/Set
 growth and sequence growth failures report catchable `AllocationError` without
 partially changing collection contents. Empty sequence reads return the typed
 `EmptyCollectionError` result.
@@ -273,8 +291,9 @@ List resizing uses explicit add/insert/remove/splice APIs; Array never resizes.
 
 Iteration uses `Iterable<out T>`, `Iterator<T>` and
 `Iteration<T>.Item/Done`, yields independent values and fails deterministically
-after structural invalidation. Read-only `view` is explicit shared storage with
-a bounded lifetime; mutable iteration waits for the memory/reference model.
+after structural invalidation. A read-only `view` shares its source without
+copying, keeps it alive, and raises `ViewInvalidatedError` when read after a
+structural change; mutable iteration waits for the memory/reference model.
 Array/List equality is ordered, Map equality compares mappings, Set equality
 compares membership and Range equality compares its definition. Public API
 tables document mutation, constraints, complexity and capacity/allocation
@@ -300,20 +319,23 @@ Elapsed measurements use a monotonic clock. Civil date and duration are distinct
 types; they are not implicitly mixed. There is no general `await` timeout
 operator in the available language surface.
 
-The target contract includes current-time calls on temporal types with an
-optional injectable clock. The currently delivered language surface provides
-native `Instant.now()`, `Date.today()`, `Time.now_local()`, and
-`DateTime.now_local()`; browser interpretation denies ambient wall-clock
-access. Local-zone discovery and injectable clocks remain future work.
-Timer/Ticker are cancelable resources; fixed-rate/fixed-delay policies are
-explicit and ticks report missed intervals. Cron/calendar scheduling is an
-official package.
+A `Clock` is an explicit source of wall-clock time. `Clock.system` reads the
+host, `Clock.monotonic` yields `MonotonicInstant` values that only support
+differences and ordering, and `ManualClock` advances only on request.
+Current-value constructors accept an optional clock. Browser interpretation
+denies ambient clocks. `TimeZone.system()` returns an error when the host zone
+is unknown or missing.
+
+`Timer.once` and `Timer.ticker` return `Resource` values whose `next()` suspends.
+Fixed-rate and fixed-delay policies are explicit, a tick reports missed
+intervals, and ticks are not queued. Cron/calendar scheduling is an official
+package.
 
 - `Date` validates 1-based calendar components, parses/formats explicit and ISO
-  forms, exposes calendar properties, compares chronologically, combines with
-  `Time`, and supports integer-day arithmetic. Calendar `Period` application
-  is available through the calendar form of `TimeShift`; direct `Date ±
-  Period` and `DateTime ± Period` operators are not implemented.
+  forms, parses by pattern, exposes calendar properties, compares
+  chronologically, combines with `Time`, and supports integer-day arithmetic.
+  `Date ± Period` and `DateTime ± Period` apply years and months, clamp to the
+  last valid day, then apply weeks and days.
 - `Time` exposes components through nanoseconds. `Time ± Duration` returns the
   clock form of `TimeShift`, preserving the wrapped time and signed day offset.
 - `TimeShift` is a tagged immutable value. Its clock form comes from `Time ±
@@ -329,8 +351,9 @@ official package.
 - `TimeZone` uses versioned IANA identities/rules; a fixed offset is not a zone.
 - `ZonedDateTime` preserves its instant when converted to another zone and
   distinguishes exact `Duration` arithmetic from calendar `Period` arithmetic.
-- `Duration` supports `ns` through fixed weeks, ISO/compact parsing, components,
-  total/whole units, arithmetic, rounding, formatting and humanization.
+- `Duration` supports `ns` through fixed weeks, named construction, ISO/compact
+  parsing, components, total/whole units, arithmetic, bounds, rounding,
+  formatting and localized humanization.
 - `Period` supports years/months/weeks/days, ISO parsing and calendar-context
   conversion; it has no context-free total seconds or ordering.
 
@@ -393,12 +416,13 @@ DNS, TCP, UDP, local sockets, network-interface snapshots, and TLS. Both the
 uses `Net.TLS.*` and `std.net.tls`. IP parsing never performs DNS, host names use
 IDNA2008, IPv6 scopes are preserved, and ports validate `0..65535`.
 
-DNS uses the system resolver by default, bounded positive/negative TTL caches,
-task-aware cancellation, and typed A/AAAA/CNAME/MX/TXT/SRV/reverse results.
-DoT/DoH are explicit configurations. Each resolved IP is revalidated against
-the permission grant immediately before each connection attempt, preventing
-cached answers or DNS rebinding from escaping scope. Host-name connections use
-Happy Eyeballs v2 behavior.
+DNS uses the system resolver by default. `DNSResolver` gives typed
+A/AAAA/CNAME/MX/TXT/SRV/reverse queries with task-aware cancellation, explicit
+DNS over TLS and over HTTPS, local DNSSEC validation, and a bounded
+positive/negative TTL cache per resolver value. Each resolved IP is revalidated
+against the permission grant immediately before each connection attempt,
+preventing cached answers or DNS rebinding from escaping scope. Host-name
+connections use Happy Eyeballs v2 behavior.
 
 TCP is an ordered byte stream with `ReadResult<Bytes>`, partial `write`,
 backpressured `write_all`, half-close, bounded buffers, listeners, and
@@ -470,8 +494,9 @@ Configurable limits, typed `JSONPath`/`JSONPointer`, generated codecs, streaming
 reader/writer APIs, pretty/canonical output, schema validation, and JSON5 are
 implemented with the documented partial boundaries. The reader accepts text or
 byte chunks and incrementally feeds a bounded parser; the pull writer serializes
-through a bounded channel. See the [JSON handbook](handbook/04-standard-library/13-std-json.md)
-and [feature-status catalog](handbook/11-reference/12-feature-status.md) for the
+through a bounded channel. `std.json::stream` adds source and sink contracts
+with file adapters, whose transfers suspend the calling task. See the
+[JSON handbook](handbook/04-standard-library/13-std-json.md) and [feature-status catalog](handbook/11-reference/12-feature-status.md) for the
 current per-target evidence and generated-codec support limits.
 
 ## 12. `std.crypto`

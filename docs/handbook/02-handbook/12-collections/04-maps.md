@@ -35,10 +35,8 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 > Heterogeneous tuples, payload enums, unions, and intersections of class and
 > contract references are matched by the values they hold, including text. A
 > composition with a part that has no canonical equality and hashing, such as a
-> callable or a record, is rejected with a diagnostic that names that part.
-> A record is not a key even inside a tuple, enum, union or nullable: it can be
-> changed through another alias, also when the declared type shows only
-> immutable properties. Use a tuple of the values that identify it.
+> callable, is rejected with a diagnostic that names that part. A union
+> with a tuple, intersection, or generic-enum member does not compile yet.
 > Values may also be collections, ranges, callables, temporal values, `Regex`,
 > `Channel`, `Mutex`, and `Weak`. For collections other than `List`, `Set`, and
 > `Map`, and for the other kinds just listed, read an entry with `m[k]` or match
@@ -57,7 +55,7 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | Signature | Returns | Description | Status |
 | --- | --- | --- | --- |
 | `Map()` | `Map<K,V>` | Empty map construction | implemented |
-| `Map<K,V>(entries)` | `Map<K,V>` | Construction from entries | implemented |
+| `Map((k0, v0), (k1, v1), …)` | `Map<K,V>` | Construction from entries; a later key replaces the value | implemented |
 | `m[key]` | `V` | Checked lookup; absence is a typed error | implemented |
 | `m.get(key)` | `Result<V, LookupError>` (or `V?` in nullable value context) | Safe lookup; preserve or project absence | implemented |
 | `m.set(key, value)` | `Void` | Inserts or replaces; replacement retains insertion position | implemented |

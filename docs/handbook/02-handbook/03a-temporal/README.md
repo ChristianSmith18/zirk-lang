@@ -38,9 +38,10 @@ composition, operators, parsing, DST and errors across the family.
 > resolution. `Period` exposes construction, components, ISO parsing, and
 > formatting; unified `TimeShift` exposes clock and calendar forms. Localized
 > civil parsing is implemented; the named zone/locale/Period/TimeShift cases
-> passed on all five native hosts in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). Direct `Date`/`DateTime` `Period`
-> operators remain open. The chapters below mark delivered and
-> remaining operations individually.
+> passed on all five native hosts in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962). `Date`/`DateTime` `Period`
+> operators, pattern parsing, clocks, `Duration` construction and localization,
+> and timer resources are delivered too. The chapters below list each
+> operation.
 
 1. [Choosing a Temporal Type](./01-choosing-a-temporal-type.md)
 2. [Date](./02-date.md)

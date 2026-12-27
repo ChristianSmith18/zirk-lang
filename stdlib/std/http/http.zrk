@@ -1785,10 +1785,8 @@ share class HTTPResponse {
         if this.body_consumed {
             return HTTPResponse.stream_error(HTTPError.BodyConsumed);
         }
-        if this.stream_handle != 0 {
-            this.body_consumed = true;
-            return HTTPResponse.stream_ok(this);
-        }
+        // Already stream-backed: its body is still unread.
+        if this.stream_handle != 0 { return HTTPResponse.stream_ok(this); }
         return match HTTPResponse.stream_buffered_native(
             this.status_code_value,
             this.body_value,

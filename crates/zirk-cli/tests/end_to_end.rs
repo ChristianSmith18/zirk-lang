@@ -965,6 +965,22 @@ fn the_channel_examples_program_runs() {
 }
 
 #[test]
+fn a_drained_channel_list_survives_collection() {
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/channel_examples.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "drained_channel_list_survives_collection",
+        "channel_examples.zrk",
+        &[],
+        &COLLECT_ALWAYS,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "6\n60\n4\n16\n");
+}
+
+#[test]
 fn the_parallel_examples_program_runs() {
     // `examples/parallel_examples.zrk` — the normative showcase for
     // `parallel-cpu-regions`.
@@ -11482,6 +11498,7 @@ fn main(): Void {{
     let run = TestCommand::new(compiler())
         .args(["run", "."])
         .current_dir(&project)
+        .envs(COLLECT_ALWAYS)
         .env("HOME", &home)
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
@@ -19264,13 +19281,18 @@ fn run_network_fixture(name: &str, permissions: &str, source: String) -> (PathBu
     (project, home)
 }
 
+/// Makes the program collect at almost every allocation, so a value the
+/// collector cannot see is lost at once instead of once in a while.
+const COLLECT_ALWAYS: [(&str, &str); 2] = [("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")];
+
 fn run_command((project, home): &(PathBuf, PathBuf)) -> TestCommand {
     let mut command = TestCommand::new(compiler());
     command
         .args(["run", "."])
         .current_dir(project)
         .env("HOME", home)
-        .env("LOCALAPPDATA", home.join("AppData/Local"));
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .envs(COLLECT_ALWAYS);
     command
 }
 
@@ -20145,6 +20167,7 @@ fn run_net_program(
     let run = TestCommand::new(compiler())
         .args(["run", "."])
         .current_dir(&project)
+        .envs(COLLECT_ALWAYS)
         .env("HOME", &home)
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .output()
@@ -21944,4 +21967,861 @@ fn printing_a_value_that_holds_a_record_is_reported() {
         output.stderr
     );
     assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
+}
+
+// The transport operations of the `std.net` chapter that no other test calls,
+// against loopback peers. The program prints only the checks that fail.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_chapter_transport_operations() {
+    use std::io::{Read, Write};
+
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_address = tcp.local_addr().unwrap();
+    let tcp_server = std::thread::spawn(move || {
+        // One connection for `connect_to`, one for `connect_to_host`.
+        let (mut stream, _) = tcp.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
+        let mut request = [0; 4];
+        stream.read_exact(&mut request).unwrap();
+        stream.write_all(&request).unwrap();
+        // The client's write-side shutdown ends this read.
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).unwrap();
+        stream.write_all(b"z").unwrap();
+        drop(stream);
+        drop(tcp.accept().unwrap());
+    });
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    let udp_server = std::thread::spawn(move || {
+        let mut buffer = [0; 16];
+        let (length, peer) = udp.recv_from(&mut buffer).unwrap();
+        udp.send_to(&buffer[..length], peer).unwrap();
+    });
+    let free_tcp = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let free_udp = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let client = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut stream = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", free_tcp)) {
+                Ok(stream) => break stream,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                Err(error) => panic!("the Zirk listener did not start: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
+        stream.write_all(b"hi").unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"hi");
+    });
+    let sockets = PathBuf::from("/tmp").join(format!("zk-net-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sockets);
+    std::fs::create_dir_all(&sockets).unwrap();
+    let stale = sockets.join("stale.sock");
+    // Dropping the listener leaves its socket entry behind.
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let live = sockets.join("live.sock");
+    let loopback = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let local = |path: &Path| format!("unix://{}", path.display());
+
+    let (stdout, stderr) = run_net_program(
+        "std_net_chapter_transport",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://{tcp_address}")].into(),
+            network_listen: [format!("127.0.0.1:{free_tcp}")].into(),
+            network_udp_destinations: [format!("udp://{udp_address}")].into(),
+            network_udp_listen: [format!("127.0.0.1:{free_udp}")].into(),
+            network_udp_multicast_groups: [format!("239.1.2.3%{loopback}"), "239.1.2.4".into()]
+                .into(),
+            network_local_connect: [local(&live)].into(),
+            network_local_listen: [local(&live), local(&stale)].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ HostPortAddress, IPAddress, SocketAddress }} from std.net::address;
+import {{ TCPError, TCPListener, TCPReadResult, TCPStream }} from std.net::tcp;
+import {{ UDPDatagram, UDPError, UDPSocket }} from std.net::udp;
+import {{ LocalError, LocalListener, LocalReadResult, LocalStaleEndpointPolicy, LocalStream }} from std.net::local;
+import {{ stdout }} from std.io;
+
+fn check(label: String, ok: Boolean): Void {{
+    if !ok {{ stdout.println("FAIL " + label); }}
+}}
+
+fn failed(label: String): Void {{
+    stdout.println("FAIL " + label);
+}}
+
+fn tcp_next(stream: TCPStream, label: String, length: UInt64): Void {{
+    match stream.read(16 as UInt64) {{
+        TCPReadResult.Value(bytes) => check(label, bytes.length == length);
+        _ => failed(label);
+    }}
+}}
+
+fn tcp_client(address: SocketAddress): Void {{
+    match TCPStream.connect_to(address) {{
+        Ok(stream) => {{
+            match stream.peer_address() {{
+                Ok(peer) => check("peer", peer == "{tcp_address}");
+                Error(error) => failed("peer");
+            }}
+            mut request: Array<Byte> = [1 as Byte, 2 as Byte, 3 as Byte, 4 as Byte];
+            match stream.write(request) {{
+                Ok(count) => check("write count", count == (4 as UInt64));
+                Error(error) => failed("write");
+            }}
+            tcp_next(stream, "echo", 4 as UInt64);
+            match stream.shutdown() {{
+                Ok(_) => {{ }}
+                Error(error) => failed("shutdown");
+            }}
+            tcp_next(stream, "after shutdown", 1 as UInt64);
+            match stream.read(16 as UInt64) {{
+                TCPReadResult.End => {{ }}
+                _ => failed("end");
+            }}
+            match stream.close() {{ Ok(_) => {{ }} Error(error) => failed("close"); }}
+            match stream.close() {{ Ok(_) => {{ }} Error(error) => failed("close twice"); }}
+            match stream.read(1 as UInt64) {{
+                TCPReadResult.Error(error) => check("closed", error == TCPError.Closed);
+                _ => failed("closed");
+            }}
+        }}
+        Error(error) => failed("connect_to");
+    }}
+}}
+
+fn tcp_host(address: HostPortAddress): Void {{
+    check("host", address.host() == "127.0.0.1");
+    match TCPStream.connect_to_host(address) {{
+        Ok(stream) => {{ _ = stream.close(); }}
+        Error(error) => failed("connect_to_host");
+    }}
+}}
+
+fn tcp_serve(address: SocketAddress): Void {{
+    match TCPListener.bind_to(address) {{
+        Ok(listener) => {{
+            match listener.accept() {{
+                Ok(stream) => {{
+                    match stream.peer_address() {{
+                        Ok(peer) => check("accepted peer", peer.starts_with("127.0.0.1:"));
+                        Error(error) => failed("accepted peer");
+                    }}
+                    match stream.read(2 as UInt64) {{
+                        TCPReadResult.Value(bytes) => match stream.write_all(bytes) {{
+                            Ok(_) => {{ }}
+                            Error(error) => failed("reply");
+                        }};
+                        _ => failed("request");
+                    }}
+                    _ = stream.close();
+                }}
+                Error(error) => failed("accept");
+            }}
+            match listener.close() {{ Ok(_) => {{ }} Error(error) => failed("listener close"); }}
+        }}
+        Error(error) => failed("bind_to");
+    }}
+}}
+
+fn udp_exchange(peer: SocketAddress): Void {{
+    match UDPSocket.connect_to(peer) {{
+        Ok(socket) => {{
+            mut ping: Array<Byte> = [7 as Byte, 8 as Byte];
+            match socket.send(ping) {{
+                Ok(count) => check("udp sent", count == (2 as UInt64));
+                Error(error) => failed("udp send");
+            }}
+            match socket.receive_from(16 as UInt64) {{
+                Ok(datagram) => check("udp datagram", datagram.bytes().length == (2 as UInt64) && datagram.peer() == "udp://{udp_address}");
+                Error(error) => failed("udp receive_from");
+            }}
+            match socket.close() {{ Ok(_) => {{ }} Error(error) => failed("udp close"); }}
+        }}
+        Error(error) => failed("udp connect_to");
+    }}
+}}
+
+fn udp_bound(address: SocketAddress): Void {{
+    match UDPSocket.bind_to(address) {{
+        Ok(socket) => {{
+            mut ping: Array<Byte> = [1 as Byte];
+            match socket.send_to(ping, "udp://127.0.0.1:9") {{
+                Ok(_) => failed("unapproved destination");
+                Error(error) => check("udp denied", error == UDPError.PermissionDenied);
+            }}
+            match socket.join_multicast_on(group("239.1.2.3"), "{loopback}") {{
+                Ok(_) => {{ }}
+                Error(error) => failed("join_multicast_on");
+            }}
+            match socket.leave_multicast_on(group("239.1.2.3"), "{loopback}") {{
+                Ok(_) => {{ }}
+                Error(error) => failed("leave_multicast_on");
+            }}
+            match socket.join_multicast("239.1.2.4") {{
+                Ok(_) => match socket.leave_multicast("239.1.2.4") {{
+                    Ok(_) => {{ }}
+                    Error(error) => failed("leave_multicast");
+                }};
+                // A host without a multicast route refuses the membership.
+                Error(error) => {{ }}
+            }}
+            _ = socket.close();
+        }}
+        Error(error) => failed("udp bind_to");
+    }}
+}}
+
+fn group(text: String): IPAddress {{
+    return match IPAddress.parse(text) {{
+        Ok(address) => address;
+        Error(error) => group("239.1.2.3");
+    }};
+}}
+
+fn local_round(listener: LocalListener, client: LocalStream): Void {{
+    match listener.accept() {{
+        Ok(server) => {{
+            mut ping: Array<Byte> = [5 as Byte, 6 as Byte, 7 as Byte];
+            match client.write_all(ping) {{ Ok(_) => {{ }} Error(error) => failed("local write_all"); }}
+            match server.read(16 as UInt64) {{
+                LocalReadResult.Value(bytes) => check("local read", bytes.length == (3 as UInt64) && bytes[0] == (5 as Byte));
+                _ => failed("local read");
+            }}
+            match server.write(ping) {{
+                Ok(count) => check("local write", count == (3 as UInt64));
+                Error(error) => failed("local write");
+            }}
+            match server.shutdown() {{ Ok(_) => {{ }} Error(error) => failed("local shutdown"); }}
+            match client.read(16 as UInt64) {{
+                LocalReadResult.Value(bytes) => check("local reply", bytes.length == (3 as UInt64));
+                _ => failed("local reply");
+            }}
+            match client.read(16 as UInt64) {{
+                LocalReadResult.End => {{ }}
+                _ => failed("local end");
+            }}
+            _ = server.close();
+        }}
+        Error(error) => failed("local accept");
+    }}
+    _ = client.close();
+}}
+
+fn local_live(): Void {{
+    match LocalListener.bind("{live}", LocalStaleEndpointPolicy.RejectExisting) {{
+        Ok(listener) => {{
+            match LocalStream.connect("{live}") {{
+                Ok(client) => local_round(listener, client);
+                Error(error) => failed("local connect");
+            }}
+            match listener.close() {{ Ok(_) => {{ }} Error(error) => failed("local listener close"); }}
+        }}
+        Error(error) => failed("local bind");
+    }}
+}}
+
+fn local_stale(): Void {{
+    match LocalListener.bind("{stale}", LocalStaleEndpointPolicy.RejectExisting) {{
+        Ok(listener) => failed("stale entry accepted");
+        Error(error) => {{ }}
+    }}
+    match LocalListener.bind("{stale}", LocalStaleEndpointPolicy.RemoveStaleSocket) {{
+        Ok(listener) => {{ _ = listener.close(); }}
+        Error(error) => failed("stale entry kept");
+    }}
+}}
+
+fn main(): Void {{
+    match SocketAddress.parse("127.0.0.1", {tcp_port} as UInt16) {{
+        Ok(address) => tcp_client(address);
+        Error(error) => failed("tcp address");
+    }}
+    match HostPortAddress.parse("127.0.0.1", {tcp_port} as UInt16) {{
+        Ok(address) => tcp_host(address);
+        Error(error) => failed("host address");
+    }}
+    match SocketAddress.parse("127.0.0.1", {free_tcp} as UInt16) {{
+        Ok(address) => tcp_serve(address);
+        Error(error) => failed("listen address");
+    }}
+    match SocketAddress.parse("127.0.0.1", {udp_port} as UInt16) {{
+        Ok(address) => udp_exchange(address);
+        Error(error) => failed("udp address");
+    }}
+    match SocketAddress.parse("127.0.0.1", {free_udp} as UInt16) {{
+        Ok(address) => udp_bound(address);
+        Error(error) => failed("udp listen address");
+    }}
+    local_live();
+    local_stale();
+    stdout.println("transport checked");
+}}
+"#,
+            tcp_port = tcp_address.port(),
+            udp_port = udp_address.port(),
+            live = local(&live),
+            stale = local(&stale),
+        ),
+    );
+    let removed = !live.exists() && !stale.exists();
+    let _ = std::fs::remove_dir_all(&sockets);
+    assert_eq!(stdout, "transport checked\n", "{stderr}");
+    assert!(removed, "a closed listener removes its socket entry");
+    tcp_server.join().unwrap();
+    udp_server.join().unwrap();
+    client.join().unwrap();
+}
+
+// A DNS-over-TLS fixture answering hand-built messages: what each record type
+// gives a program, from the query method to the record's members.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_chapter_dns_records() {
+    use std::io::{Read, Write};
+
+    fn wire_name(name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for label in name.split('.').filter(|label| !label.is_empty()) {
+            bytes.push(label.len() as u8);
+            bytes.extend_from_slice(label.as_bytes());
+        }
+        bytes.push(0);
+        bytes
+    }
+    fn answer(query: &[u8]) -> Vec<u8> {
+        let mut at = 12;
+        let mut labels = Vec::new();
+        while query[at] != 0 {
+            let length = usize::from(query[at]);
+            labels.push(String::from_utf8_lossy(&query[at + 1..at + 1 + length]).to_lowercase());
+            at += 1 + length;
+        }
+        let kind = u16::from_be_bytes([query[at + 1], query[at + 2]]);
+        let question = &query[12..at + 5];
+        let name = labels.join(".");
+        let data: Vec<Vec<u8>> = match (name.as_str(), kind) {
+            ("records.test", 1) => vec![vec![192, 0, 2, 1], vec![192, 0, 2, 2]],
+            ("records.test", 28) => vec![
+                std::net::Ipv6Addr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])
+                    .octets()
+                    .to_vec(),
+            ],
+            ("records.test", 5) => vec![wire_name("target.test")],
+            ("records.test", 15) => vec![[vec![0, 10], wire_name("mail.test")].concat()],
+            ("records.test", 16) => vec![b"\x03one\x03two".to_vec()],
+            ("records.test", 33) => {
+                vec![[vec![0, 1, 0, 2, 0x1f, 0x90], wire_name("srv.test")].concat()]
+            }
+            ("1.2.0.192.in-addr.arpa", 12) => vec![wire_name("records.test")],
+            // A globally routable answer is required of a connection.
+            ("loop.test", 1) => vec![vec![127, 0, 0, 1]],
+            _ => Vec::new(),
+        };
+        let code = if name == "absent.test" { 0x83 } else { 0x80 };
+        let mut reply = vec![query[0], query[1], 0x81, code, 0, 1];
+        reply.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&[0, 0, 0, 0]);
+        reply.extend_from_slice(question);
+        for record in data {
+            reply.extend_from_slice(&[0xc0, 0x0c]);
+            reply.extend_from_slice(&kind.to_be_bytes());
+            reply.extend_from_slice(&[0, 1, 0, 0, 0, 120]);
+            reply.extend_from_slice(&(record.len() as u16).to_be_bytes());
+            reply.extend_from_slice(&record);
+        }
+        reply
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    certificate.to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(private_key.to_vec())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            let connection = tokio_rustls::rustls::ServerConnection::new(config.clone()).unwrap();
+            std::thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+                let mut length = [0; 2];
+                while tls.read_exact(&mut length).is_ok() {
+                    let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+                    if tls.read_exact(&mut query).is_err() {
+                        break;
+                    }
+                    let reply = answer(&query);
+                    let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+                    framed.extend_from_slice(&reply);
+                    if tls.write_all(&framed).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der")
+        .iter()
+        .map(|byte| format!("{byte} as Byte"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (stdout, stderr) = run_net_program(
+        "std_net_chapter_dns",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://records.test".to_owned(),
+                "dns://absent.test".to_owned(),
+                "dns://bare.test".to_owned(),
+                "dns://1.2.0.192.in-addr.arpa".to_owned(),
+                "tcp://loop.test:80".to_owned(),
+                format!("tls://127.0.0.1:{port}"),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSQueryError, DNSResolver, DNSSECPolicy, DNSSECStatus }} from std.net::dns;
+import {{ IPAddress, SocketAddress }} from std.net::address;
+import {{ TCPError, TCPStream }} from std.net::tcp;
+import {{ stdout }} from std.io;
+
+fn check(label: String, ok: Boolean): Void {{
+    if !ok {{ stdout.println("FAIL " + label); }}
+}}
+
+fn failed(label: String): Void {{
+    stdout.println("FAIL " + label);
+}}
+
+fn addresses(resolver: DNSResolver): Void {{
+    match resolver.query_a("records.test") {{
+        Ok(answer) => {{
+            mut text: String = "";
+            for entry in answer.records() {{ text = text + entry.as_string() + " "; }}
+            check("a", text == "192.0.2.1 192.0.2.2 ");
+            check("ttl", answer.ttl() > (0 as UInt32) && answer.ttl() <= (120 as UInt32));
+            check("unchecked", answer.dnssec() == DNSSECStatus.Unchecked);
+        }}
+        Error(error) => failed("a");
+    }}
+    match resolver.query_aaaa("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{ check("aaaa", entry.as_string() == "2001:db8::1"); }}
+            check("aaaa count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("aaaa");
+    }}
+}}
+
+fn names(resolver: DNSResolver): Void {{
+    match resolver.query_cname("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{ check("cname", entry.starts_with("target.test")); }}
+            check("cname count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("cname");
+    }}
+    match IPAddress.parse("192.0.2.1") {{
+        Ok(address) => match resolver.reverse(address) {{
+            Ok(answer) => {{
+                for entry in answer.records() {{ check("reverse", entry.starts_with("records.test")); }}
+                check("reverse count", answer.records().length == (1 as UInt64));
+            }}
+            Error(error) => failed("reverse");
+        }};
+        Error(error) => failed("address");
+    }}
+}}
+
+fn others(resolver: DNSResolver): Void {{
+    match resolver.query_mx("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{
+                check("mx", entry.preference() == (10 as UInt16) && entry.exchange().starts_with("mail.test"));
+            }}
+            check("mx count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("mx");
+    }}
+    match resolver.query_txt("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{
+                check("txt strings", entry.strings().length == (2 as UInt64));
+                match entry.text() {{
+                    Ok(text) => check("txt text", text == "onetwo");
+                    Error(error) => failed("txt text");
+                }}
+            }}
+            check("txt count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("txt");
+    }}
+    match resolver.query_srv("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{
+                check("srv", entry.priority() == (1 as UInt16) && entry.weight() == (2 as UInt16) && entry.port() == (8080 as UInt16) && entry.target().starts_with("srv.test"));
+            }}
+            check("srv count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("srv");
+    }}
+}}
+
+fn absence(resolver: DNSResolver): Void {{
+    match resolver.query_a("absent.test") {{
+        Ok(_) => failed("absent");
+        Error(error) => check("name not found", error == DNSQueryError.NameNotFound);
+    }}
+    match resolver.query_a("bare.test") {{
+        Ok(answer) => check("no such type", answer.records().length == (0 as UInt64));
+        Error(error) => failed("bare");
+    }}
+    // The resolver claims validation; an unsigned answer is never `Secure`.
+    match resolver.with_dnssec(DNSSECPolicy.Require).query_a("records.test") {{
+        Ok(_) => failed("require accepted an unsigned answer");
+        Error(error) => {{ }}
+    }}
+    match TCPStream.connect_with_resolver("tcp://loop.test:80", resolver) {{
+        Ok(_) => failed("loopback answer connected");
+        Error(error) => check("loopback refused", error == TCPError.AddressNotAllowed);
+    }}
+}}
+
+fn run(address: IPAddress): Void {{
+    match DNSResolver.over_tls(SocketAddress(address, {port} as UInt16), "localhost") {{
+        Ok(plain) => {{
+            mut root: Array<Byte> = [{root}];
+            inmut resolver = plain.trusting(root);
+            addresses(resolver);
+            names(resolver);
+            others(resolver);
+            absence(resolver);
+        }}
+        Error(error) => failed("over_tls");
+    }}
+}}
+
+fn main(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => run(address);
+        Error(error) => failed("ip");
+    }}
+    stdout.println("records checked");
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "records checked\n", "{stderr}");
+}
+
+// The client operations of the `std.http` chapter that no other test calls,
+// against a loopback server that answers each request with what it received.
+#[cfg(unix)]
+#[test]
+fn bundled_std_http_chapter_client_operations() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            std::thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                let mut reader = BufReader::new(socket);
+                let line = |reader: &mut BufReader<std::net::TcpStream>| {
+                    let mut text = String::new();
+                    reader.read_line(&mut text).unwrap();
+                    text.trim_end().to_owned()
+                };
+                let request = line(&mut reader);
+                let mut parts = request.split(' ');
+                let method = parts.next().unwrap_or_default().to_owned();
+                let target = parts.next().unwrap_or_default().to_owned();
+                if method.is_empty() {
+                    return;
+                }
+                let mut fields = std::collections::HashMap::new();
+                loop {
+                    let field = line(&mut reader);
+                    if field.is_empty() {
+                        break;
+                    }
+                    let (name, value) = field.split_once(':').unwrap();
+                    fields.insert(name.to_lowercase(), value.trim().to_owned());
+                }
+                let mut body = Vec::new();
+                if fields
+                    .get("transfer-encoding")
+                    .is_some_and(|v| v == "chunked")
+                {
+                    loop {
+                        let length = usize::from_str_radix(&line(&mut reader), 16).unwrap();
+                        let mut chunk = vec![0; length + 2];
+                        reader.read_exact(&mut chunk).unwrap();
+                        if length == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..length]);
+                    }
+                } else if let Some(length) = fields.get("content-length") {
+                    body = vec![0; length.parse().unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let form = body.contains("Content-Disposition");
+                let (status, extra, reply) = match target.as_str() {
+                    "/redirect" => ("302 Found", "Location: /echo\r\n", String::new()),
+                    "/see-other" => ("303 See Other", "Location: /echo\r\n", String::new()),
+                    _ => (
+                        "200 OK",
+                        "",
+                        format!(
+                            "{method} {target} [{}] {}",
+                            fields.get("x-probe").cloned().unwrap_or_default(),
+                            if form { "multipart".to_owned() } else { body }
+                        ),
+                    ),
+                };
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            });
+        }
+    });
+    let origin = format!("http://{address}");
+    let (stdout, stderr) = run_net_program(
+        "std_http_chapter_client",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [origin.clone(), "http://origin.test:80".to_owned()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ HTTP, HTTPClient, HTTPError, HTTPFormData, HTTPHeaders, HTTPIndirectResult, HTTPMethod, HTTPMultipartBuilder, HTTPProxy, HTTPRedirectPolicy, HTTPRedirectResult, HTTPResponse, HTTPStatus, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn check(label: String, ok: Boolean): Void {{
+    if !ok {{ stdout.println("FAIL " + label); }}
+}}
+
+fn failed(label: String): Void {{
+    stdout.println("FAIL " + label);
+}}
+
+fn expect(label: String, result: Result<HTTPResponse, HTTPError>, body: String): Void {{
+    match result {{
+        Ok(response) => {{
+            match response.text() {{
+                Ok(text) => check(label + ": " + text, text == body);
+                Error(error) => failed(label);
+            }}
+            _ = response.close();
+        }}
+        Error(error) => failed(label + ": " + error.to_string());
+    }}
+}}
+
+fn chunks(index: UInt64): Array<Byte> {{
+    if index == (0 as UInt64) {{ return [97 as Byte, 98 as Byte]; }}
+    if index == (1 as UInt64) {{ return [99 as Byte]; }}
+    return Array(0);
+}}
+
+fn probe_headers(): HTTPHeaders {{
+    inmut headers = HTTPHeaders.create();
+    _ = headers.add("x-probe", "yes");
+    return headers;
+}}
+
+fn uploads(url: URL): Void {{
+    mut bytes: Array<Byte> = [104 as Byte, 105 as Byte];
+    expect("post_bytes", HTTP.post_bytes(url, bytes), "POST /echo [] hi");
+    inmut form = HTTPFormData.create();
+    _ = form.add("q", "a b");
+    _ = form.add("q", "c+d");
+    match form.encode_urlencoded() {{
+        Ok(encoded) => check("encoded", encoded.length == (13 as UInt64));
+        Error(error) => failed("encode");
+    }}
+    check("form get", (form.get("q") ?? "") == "a b" && form.get_all("q").length == (2 as UInt64));
+    expect("post_form", HTTP.post_form(url, form), "POST /echo [] q=a+b&q=c%2Bd");
+    inmut multipart = HTTPMultipartBuilder.create();
+    match multipart.add("file", bytes, "a.txt", "text/plain") {{
+        Ok(_) => expect("post_multipart", HTTP.post_multipart(url, multipart, "boundary-1"), "POST /echo [] multipart");
+        Error(error) => failed("multipart add");
+    }}
+    expect("request_stream", HTTP.request_stream(HTTPMethod.Put, url, probe_headers(), chunks), "PUT /echo [yes] abc");
+    expect("post_stream", HTTP.post_stream(url, HTTPHeaders.create(), chunks), "POST /echo [] abc");
+    expect("request_named", HTTP.request_named("M-SEARCH", url, bytes, probe_headers()), "M-SEARCH /echo [yes] hi");
+    match HTTP.get_stream_with_headers(url, probe_headers()) {{
+        // Asking a streaming response for its stream leaves the body unread.
+        Ok(response) => expect("get_stream_with_headers", response.stream(), "GET /echo [yes] ");
+        Error(error) => failed("get_stream_with_headers");
+    }}
+}}
+
+fn indirect(url: URL): Void {{
+    match HTTP.get(url) {{
+        Ok(response) => {{
+            check("303", response.status_code() == 303);
+            match response.indirect_result_url(url) {{
+                Ok(result) => match result {{
+                    HTTPIndirectResult.Redirect(next) => check("indirect", next.path() == "/echo");
+                    HTTPIndirectResult.Direct => failed("indirect direct");
+                }};
+                Error(error) => failed("indirect error");
+            }}
+            _ = response.close();
+        }}
+        Error(error) => failed("see other");
+    }}
+}}
+
+fn redirects(client: HTTPClient, url: URL): Void {{
+    mut empty: Array<Byte> = [];
+    match client.request_following(HTTPMethod.Get, url, empty, HTTPHeaders.create(), HTTPRedirectPolicy.Never) {{
+        Ok(response) => {{
+            check("never follows", response.status_code() == 302);
+            _ = response.close();
+        }}
+        Error(error) => failed("never");
+    }}
+    expect("request_following", client.request_following(HTTPMethod.Get, url, empty, HTTPHeaders.create(), HTTPRedirectPolicy.SameOrigin), "GET /echo [] ");
+    match client.request_following_with_history(HTTPMethod.Get, url, empty, HTTPHeaders.create(), HTTPRedirectPolicy.Follow) {{
+        Ok(result) => {{
+            check("history", result.history().length == (1 as UInt64));
+            for hop in result.history() {{ check("hop " + hop, hop.starts_with("GET 302 ")); }}
+            check("history json", result.history_json().starts_with("["));
+            inmut response = result.response();
+            check("final status", response.status_code() == 200);
+            _ = response.close();
+        }}
+        Error(error) => failed("with history");
+    }}
+}}
+
+fn consumed(url: URL): Void {{
+    match HTTP.get(url) {{
+        Ok(response) => {{
+            _ = response.bytes();
+            match response.text() {{
+                Ok(_) => failed("consumed twice");
+                Error(error) => check("body consumed", error == HTTPError.BodyConsumed);
+            }}
+        }}
+        Error(error) => failed("get");
+    }}
+}}
+
+fn proxied(client: HTTPClient, url: URL): Void {{
+    mut empty: Array<Byte> = [];
+    expect("proxy", client.request(HTTPMethod.Get, url, empty, HTTPHeaders.create()), "GET http://origin.test/echo [] ");
+    _ = client.close();
+}}
+
+fn through(proxy_url: URL, target: URL): Void {{
+    match HTTPProxy.create(proxy_url) {{
+        Ok(proxy) => {{
+            check("proxy address", proxy.address().as_string() == proxy_url.as_string());
+            match HTTPClient.create_with_proxy(proxy) {{
+                Ok(client) => proxied(client, target);
+                Error(error) => failed("create_with_proxy");
+            }}
+        }}
+        Error(error) => failed("proxy");
+    }}
+}}
+
+fn properties(): Void {{
+    check("status classes", HTTPStatus.Continue.is_informational && HTTPStatus.Ok.is_success && HTTPStatus.Found.is_redirect && HTTPStatus.NotFound.is_client_error && HTTPStatus.BadGateway.is_server_error && !HTTPStatus.Ok.is_server_error);
+    check("query", HTTPMethod.Query.is_safe && HTTPMethod.Query.is_idempotent);
+    check("post", !HTTPMethod.Post.is_safe && !HTTPMethod.Post.is_idempotent);
+    check("method name", HTTP.method_name(HTTPMethod.Query) == "QUERY");
+}}
+
+fn parsed(text: String): URL? {{
+    return match URL.parse(text) {{
+        Ok(url) => url;
+        Error(error) => null;
+    }};
+}}
+
+fn run(echo: URL, redirect: URL, see_other: URL, proxy: URL, target: URL): Void {{
+    uploads(echo);
+    indirect(see_other);
+    consumed(echo);
+    match HTTPClient.create() {{
+        Ok(client) => {{
+            redirects(client, redirect);
+            _ = client.close();
+        }}
+        Error(error) => failed("client");
+    }}
+    through(proxy, target);
+}}
+
+fn with_urls(echo: URL, redirect: URL, see_other: URL): Void {{
+    match URL.parse("{origin}") {{
+        Ok(proxy) => match URL.parse("http://origin.test/echo") {{
+            Ok(target) => run(echo, redirect, see_other, proxy, target);
+            Error(error) => failed("target");
+        }};
+        Error(error) => failed("proxy url");
+    }}
+}}
+
+fn main(): Void {{
+    properties();
+    match URL.parse("{origin}/echo") {{
+        Ok(echo) => match URL.parse("{origin}/redirect") {{
+            Ok(redirect) => match URL.parse("{origin}/see-other") {{
+                Ok(see_other) => with_urls(echo, redirect, see_other);
+                Error(error) => failed("url");
+            }};
+            Error(error) => failed("url");
+        }};
+        Error(error) => failed("url");
+    }}
+    stdout.println("client checked");
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "client checked\n", "{stderr}");
 }

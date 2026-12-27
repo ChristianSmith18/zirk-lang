@@ -1,0 +1,206 @@
+// Instant, TimeZone, ZonedDateTime, TimeShift and clocks, from the handbook.
+import { stdout } from std.io;
+import { Clock, Date, Duration, DateTime, Gap, Instant, ManualClock, Measurement, Overlap, Period, Time, TimeShift, TimeZone, ZonedDateTime } from std.time;
+
+fn instant(text: String): Instant {
+    return match Instant.parse(text) {
+        Ok(value) => value;
+        Error(_) => Instant.from_unix_seconds(0) ?? Instant.now();
+    };
+}
+
+fn zone(name: String): TimeZone {
+    return match TimeZone.parse(name) {
+        Ok(value) => value;
+        Error(_) => TimeZone.UTC;
+    };
+}
+
+fn zoned(value: Result<ZonedDateTime, LocaleError>): String {
+    return match value {
+        Ok(found) => "{found.local_datetime} {found.offset_seconds} {found.is_dst}";
+        Error(error) => "ambiguous={error is AmbiguousLocalTimeError} missing={error is NonexistentLocalTimeError} policy={error is InvalidDstPolicyError}";
+    };
+}
+
+fn instants(): Void {
+    match Instant.from_unix_seconds(1) {
+        Ok(v) => { stdout.println("{v} {v.unix_seconds} {v.unix_milliseconds} {v.unix_nanoseconds}"); }
+        Error(_) => { stdout.println("range"); }
+    };
+    match Instant.from_unix_milliseconds(0 - 1) {
+        Ok(v) => { stdout.println("{v} {v.unix_seconds} {v.unix_milliseconds} {v.unix_nanoseconds}"); }
+        Error(_) => { stdout.println("range"); }
+    };
+    match Instant.from_unix_nanoseconds(1500000000) {
+        Ok(v) => { stdout.println(v.to_iso_string()); }
+        Error(_) => { stdout.println("range"); }
+    };
+    match Instant.from_unix_seconds(9223372036854775807) {
+        Ok(v) => { stdout.println(v); }
+        Error(_) => { stdout.println("range"); }
+    };
+    match Instant.parse("2026-08-15T18:30:00") {
+        Ok(v) => { stdout.println(v); }
+        Error(_) => { stdout.println("needs an offset"); }
+    };
+    inmut a = instant("2026-08-15T18:30:00Z");
+    inmut b = instant("2026-08-15T15:30:00-04:00");
+    stdout.println(a + 250ms);
+    stdout.println(a - 250ms);
+    stdout.println(b - a);
+    stdout.println("{a.is_before(b)} {a.is_after(b)} {a.is_same(b)} {a == b} {a < b}");
+    stdout.println(a.in_zone(zone("America/Santiago")).local_datetime);
+    stdout.println(a.utc().local_datetime);
+    stdout.println(a.utc().offset_seconds);
+    stdout.println(a.to_string());
+}
+
+fn zones(): Void {
+    stdout.println(TimeZone.database_version());
+    stdout.println(TimeZone.UTC.canonical_identifier);
+    stdout.println(zone("Z").canonical_identifier);
+    stdout.println(zone("-04:00").canonical_identifier);
+    stdout.println(zone("US/Eastern").canonical_identifier);
+    match TimeZone.parse("Mars/Olympus") {
+        Ok(_) => { stdout.println("parsed"); }
+        Error(error) => { stdout.println(error is UnknownTimeZoneError); }
+    };
+    match TimeZone.parse("+99:99") {
+        Ok(_) => { stdout.println("parsed"); }
+        Error(error) => { stdout.println(error is InvalidTimeZoneError); }
+    };
+    inmut santiago = zone("America/Santiago");
+    inmut at = instant("2024-07-15T12:00:00Z");
+    stdout.println(santiago.offset_seconds_at(at));
+    stdout.println(santiago.is_dst_at(at));
+    stdout.println(santiago.abbreviation_at(at));
+    stdout.println(santiago.local_datetime_at(at));
+}
+
+fn zoned_values(): Void {
+    match ZonedDateTime.parse("2024-03-10T03:30:00-04:00[America/New_York]") {
+        Ok(value) => {
+            stdout.println("{value.local_datetime} {value.offset_seconds} {value.is_dst} {value.abbreviation}");
+            stdout.println(value.instant);
+            stdout.println(value.zone.canonical_identifier);
+            inmut moved = value.with_zone(TimeZone.UTC);
+            stdout.println(moved.local_datetime);
+            stdout.println("{value.is_same(moved)} {value.is_before(moved)} {value.is_after(moved)}");
+            stdout.println(value.format("DD/MM/YYYY HH:mm"));
+            match value.format_locale("en-US", "long") {
+                Ok(text) => { stdout.println(text); }
+                Error(_) => { stdout.println("locale error"); }
+            };
+            stdout.println(zoned(value.with_date(Date(2024, 3, 11), "reject", "reject")));
+            stdout.println(zoned(value.with_time(Time(2, 30), "reject", "reject")));
+            stdout.println(zoned(value.with_time(Time(2, 30), "reject", "forward")));
+            stdout.println(zoned(value.add(Period.days(1), "reject", "reject")));
+            stdout.println(zoned(value.subtract(Period.days(1), "reject", "reject")));
+            stdout.println(value - moved);
+        }
+        Error(_) => { stdout.println("invalid zoned timestamp"); }
+    };
+    match ZonedDateTime.parse("2024-03-10T03:30:00-05:00[America/New_York]") {
+        Ok(_) => { stdout.println("accepted"); }
+        Error(_) => { stdout.println("offset mismatch"); }
+    };
+    inmut utc_noon = ZonedDateTime.from_instant(
+        instant("2024-01-01T12:00:00Z"),
+        zone("America/New_York"),
+    );
+    stdout.println(utc_noon.local_datetime);
+
+    inmut ny = zone("America/New_York");
+    inmut overlap = DateTime(Date(2024, 11, 3), Time(1, 30));
+    inmut gap = DateTime(Date(2024, 3, 10), Time(2, 30));
+    stdout.println(zoned(overlap.in_zone(ny, "reject", "reject")));
+    stdout.println(zoned(overlap.in_zone(ny, "earlier", "reject")));
+    stdout.println(zoned(overlap.in_zone(ny, "later", "reject")));
+    stdout.println(zoned(gap.in_zone(ny, "reject", "reject")));
+    stdout.println(zoned(gap.in_zone(ny, "reject", "forward")));
+    stdout.println(zoned(gap.in_zone(ny, "reject", "backward")));
+    stdout.println(zoned(gap.in_zone(ny, "sometimes", "reject")));
+    stdout.println(zoned(overlap.in_zone(ny, Overlap.Later, Gap.Reject)));
+    stdout.println(zoned(overlap.in_zone(ny, Overlap.Earlier, Gap.Backward)));
+    stdout.println(zoned(overlap.in_zone(ny, Overlap.Reject, Gap.Forward)));
+}
+
+fn shifts(): Void {
+    match ZonedDateTime.parse("2024-03-09T02:30:00-05:00[America/New_York]") {
+        Ok(base) => {
+            match TimeShift.calendar(Period.days(1), 0ns, "later", "forward") {
+                Ok(shift) => {
+                    stdout.println("{shift.kind} {shift.time == null} {shift.day_offset == null} {shift.duration}");
+                    stdout.println("{shift.overlap_policy ?? "-"} {shift.gap_policy ?? "-"}");
+                    inmut period: Period = shift.period ?? Period.days(0);
+                    stdout.println(period);
+                    match shift.apply_to(base) {
+                        Ok(result) => { stdout.println(result.local_datetime); }
+                        Error(_) => { stdout.println("shift failed"); }
+                    };
+                    stdout.println(shift.to_string());
+                }
+                Error(_) => { stdout.println("invalid shift"); }
+            };
+            match TimeShift.calendar(Period.days(1), 0ns, "later", "sometimes") {
+                Ok(_) => { stdout.println("built"); }
+                Error(_) => { stdout.println("invalid shift"); }
+            };
+            match (Time(1, 0) + 1h).apply_to(base) {
+                Ok(_) => { stdout.println("applied"); }
+                Error(_) => { stdout.println("clock shift rejected"); }
+            };
+        }
+        Error(_) => { stdout.println("invalid zoned timestamp"); }
+    };
+}
+
+class Frozen extends Clock {
+    at: Instant;
+    construct(at: Instant) { this.at = at; }
+    #override now(): Instant { return this.at; }
+    #override utc_offset(at: Instant): Duration { return 1h; }
+}
+
+fn clocks(): Void throws LocaleError {
+    inmut frozen = Frozen(instant("2024-01-01T23:30:00Z"));
+    stdout.println(Instant.now(frozen));
+    stdout.println(Date.today(frozen));
+    stdout.println(Time.now_local(frozen));
+    inmut clock = ManualClock(instant("2026-12-31T23:30:00Z"));
+    clock.advance(1h);
+    stdout.println(Instant.now(clock));
+    stdout.println(Date.today(clock));
+    stdout.println(Time.now_local(clock));
+    stdout.println(Time.now_utc(clock));
+    stdout.println(DateTime.now_local(clock));
+    stdout.println(DateTime.now_utc(clock));
+    stdout.println(clock.now());
+    stdout.println(clock.utc_offset(clock.now()));
+    clock.set(instant("2024-07-15T12:00:00Z"));
+    stdout.println(clock.now());
+    inmut local = ManualClock(instant("2024-07-15T12:00:00Z"), zone("America/Santiago"));
+    stdout.println(Time.now_local(local));
+    stdout.println(local.utc_offset(local.now()));
+    stdout.println(ZonedDateTime.now(zone("America/Santiago"), local).local_datetime);
+
+    inmut first = Clock.monotonic.now();
+    inmut second = Clock.monotonic.now();
+    stdout.println("{second >= first} {second - first >= 0s}");
+    inmut measured: Measurement<Int32> = Clock.monotonic.measure((): Int32 => 41 + 1);
+    stdout.println("{measured.value} {measured.elapsed >= 0s}");
+
+    stdout.println(Instant.now() > instant("2026-01-01T00:00:00Z"));
+    stdout.println(Instant.now(Clock.system) > instant("2026-01-01T00:00:00Z"));
+    stdout.println(Date.today().year >= 2026);
+    stdout.println(Date.today(TimeZone.UTC).year >= 2026);
+    stdout.println(ZonedDateTime.now(TimeZone.UTC).local_datetime.year >= 2026);
+}
+
+fn main(): Void {
+    try { instants(); zones(); zoned_values(); shifts(); clocks(); }
+    catch Throwable(error) { stdout.println("unexpected: {error.message()}"); }
+}
+
+main();

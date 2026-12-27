@@ -40,6 +40,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
 - [x] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 - [ ] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
+- [ ] 5.7 Measure what function calls, array reads, integer and text maps, and object allocation spend in the runtime, and generate direct code for the paths that dominate; verify each with a before-and-after measurement in release mode and with the whole corpus in both modes.
+- [ ] 5.8 Find the wait of about 14 ms in a program that only prints one line, and remove it; verify wall time against CPU time.
 
 ## 6. Compiler scalability
 
@@ -110,6 +112,13 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
 - [ ] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
 - [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
+- [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
+- [ ] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
+- [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
+- [ ] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
+- [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
+- [ ] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
+- [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
 
 ## 9. Testing tools
 

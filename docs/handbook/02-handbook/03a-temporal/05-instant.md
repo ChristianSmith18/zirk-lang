@@ -65,7 +65,7 @@ from the Unix epoch.
 | `i - other` | `Duration` | Signed elapsed difference | delivered |
 | `i.is_before(other)` / `is_after` / `is_same` | `Boolean` | Timeline ordering | delivered |
 | `i.in_zone(zone)` | `ZonedDateTime` | Projection; preserves the instant | delivered |
-| `i.utc()` | `ZonedDateTime` | `in_zone(TimeZone.UTC)` | target API; use `TimeZone.parse("UTC")` with `in_zone` today |
+| `i.utc()` | `ZonedDateTime` | `in_zone(TimeZone.UTC)` | delivered |
 | `i.to_iso_string()` | `String` | Canonical UTC RFC 3339 form | delivered |
 | `i.to_string()` | `String` | Canonical UTC RFC 3339 form | delivered |
 

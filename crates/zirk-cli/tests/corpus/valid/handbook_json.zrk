@@ -1,0 +1,194 @@
+// std.json, written from docs/handbook/04-standard-library/13-std-json.md.
+import { stdout } from std.io;
+import { JSON, JSONCodec, JSONLimits, JSONStreamChunk, JSONStreamError, JSONStreamReader, JSONStreamWriter } from std.json;
+import { JSONSink, JSONSource, JSONStream } from std.json::stream;
+
+class Person {
+    name: String;
+    construct(name: String) { this.name = name; }
+}
+
+class PersonCodec implements JSONCodec<Person> {
+    decode(value: Dynamic): Person {
+        inmut object: Object = value as Object;
+        return Person(object.name as String);
+    }
+
+    encode(value: Person): Dynamic {
+        inmut object: Object = { name: value.name };
+        return object;
+    }
+}
+
+fn show(value: Dynamic): String throws JsonConversionError {
+    return JSON.stringify(value);
+}
+
+fn parse_fails(document: String): Void {
+    try {
+        inmut value: Dynamic = JSON.parse(document);
+        stdout.println("accepted");
+    } catch JsonConversionError(error) { stdout.println("rejected"); }
+}
+
+class Memory implements JSONSource {
+    private mut pending: Array<Byte>;
+    construct(bytes: Array<Byte>) { this.pending = bytes; }
+    read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError> {
+        inmut chunk = this.pending;
+        mut empty: Array<Byte> = Array(0);
+        this.pending = empty;
+        return Ok(chunk);
+    }
+}
+
+class Collect implements JSONSink {
+    mut total: UInt64 = 0;
+    write(bytes: Array<Byte>): Result<Void, JSONStreamError> {
+        this.total += bytes.length;
+        return Ok(Collect.unit());
+    }
+    private static unit(): Void { return; }
+}
+
+fn read_result(value: Result<Dynamic, JSONStreamError>): String throws JsonConversionError {
+    return match value {
+        Ok(found) => JSON.stringify(found);
+        Error(error) => "{error}";
+    };
+}
+
+fn status(value: Result<Void, JSONStreamError>): String {
+    return match value { Ok(_) => "ok"; Error(error) => "{error}"; };
+}
+
+fn streams(): Void throws JsonConversionError {
+    inmut reader = JSONStreamReader.create(JSONLimits.defaults());
+    stdout.println(status(reader.push_chunk("\{\"a\":")));
+    inmut rest: Array<Byte> = [49 as Byte, 125 as Byte];
+    stdout.println(status(reader.push_bytes(rest)));
+    stdout.println(read_result(reader.finish()));
+    stdout.println(read_result(reader.finish()));
+    inmut cancelled = JSONStreamReader.create(JSONLimits.defaults());
+    cancelled.cancel();
+    stdout.println(status(cancelled.push_chunk("1")));
+    inmut broken = JSONStreamReader.create(JSONLimits.defaults());
+    stdout.println(status(broken.push_chunk("[")));
+    stdout.println(read_result(broken.finish()));
+
+    match JSONStreamWriter.create(JSON.parse("[1,2,3]"), 4, JSONLimits.defaults()) {
+        Ok(writer) => {
+            mut more = true;
+            while more {
+                match writer.next_chunk() {
+                    JSONStreamChunk.Data(chunk) => { stdout.println(chunk); }
+                    JSONStreamChunk.End => { more = false; }
+                    JSONStreamChunk.Error(error) => { stdout.println(error); more = false; }
+                };
+            }
+            writer.cancel();
+        }
+        Error(error) => { stdout.println(error); }
+    };
+    match JSONStreamWriter.create(JSON.parse("1"), 0, JSONLimits.defaults()) {
+        Ok(_) => { stdout.println("created"); }
+        Error(error) => { stdout.println(error); }
+    };
+
+    inmut source_bytes: Array<Byte> = [91 as Byte, 55 as Byte, 93 as Byte];
+    stdout.println(read_result(JSONStream.read(Memory(source_bytes), JSONLimits.defaults())));
+    stdout.println(
+        read_result(JSONStream.read(Memory(source_bytes), JSONLimits(2, 64, 65536, 10000, 1024))),
+    );
+    inmut sink = Collect();
+    stdout.println(status(JSONStream.write(sink, JSON.parse("[1,2,3]"), JSONLimits.defaults())));
+    stdout.println(sink.total);
+    stdout.println(JSON.has_pointer(JSON.parse("[1]"), "/0"));
+    stdout.println(JSON.has_pointer(JSON.parse("[1]"), "/1"));
+}
+
+fn program(): Void throws JsonConversionError {
+    streams();
+    inmut value: Dynamic = JSON.parse(
+        "\{\"name\":\"Ada\",\"active\":true,\"tags\":[1,null],\"big\":9007199254740993\}",
+    );
+    stdout.println(JSON.stringify(value));
+    stdout.println(JSON.stringify_pretty(value));
+    inmut object: Object = value as Object;
+    stdout.println(object.name as String);
+
+    parse_fails("\{");
+    parse_fails("\{\"x\":1,\"\\u0078\":2\}");
+
+    inmut limits: JSONLimits = JSONLimits(1048576, 2, 65536, 10000, 1024);
+    try {
+        inmut deep: Dynamic = JSON.parse_with_limits("[[[1]]]", limits);
+        stdout.println("accepted");
+    } catch JsonConversionError(error) { stdout.println("too deep"); }
+    stdout.println(show(JSON.parse_with_limits("[[1]]", limits)));
+    stdout.println(show(JSON.parse_with_limits("[1]", JSONLimits.defaults())));
+    try {
+        stdout.println(JSON.stringify_with_limits(value, JSONLimits(8, 64, 65536, 10000, 1024)));
+    } catch JsonConversionError(error) { stdout.println("output too long"); }
+    stdout.println(JSON.stringify_with_limits(JSON.parse("[1]"), JSONLimits.defaults()));
+
+    try {
+        stdout.println(JSON.canonicalize(JSON.parse("\{\"b\":1.50,\"a\":\"x\"\}")));
+        stdout.println(JSON.canonicalize(value));
+    } catch JsonConversionError(error) { stdout.println("not canonical"); }
+
+    inmut document: Dynamic = JSON.parse("\{\"users\":[\{\"name\":\"Ada\",\"a/b\":1,\"c~d\":2\}]\}");
+    stdout.println(show(JSON.pointer(document, "/users/0/name")));
+    stdout.println(show(JSON.pointer(document, "/users/0/a~1b")));
+    stdout.println(show(JSON.pointer(document, "/users/0/c~0d")));
+    stdout.println(show(JSON.pointer(document, "")));
+    for bad in ["users", "/users/01", "/missing"] {
+        try {
+            inmut selected: Dynamic = JSON.pointer(document, bad);
+            stdout.println("selected");
+        } catch JsonConversionError(error) { stdout.println("no value"); }
+    }
+
+    inmut names: List<Dynamic> = JSON.query(document, "$.users[*].name");
+    stdout.println(names.length);
+    inmut none: List<Dynamic> = JSON.query(document, "$.nobody");
+    stdout.println(none.length);
+    try {
+        inmut broken: List<Dynamic> = JSON.query(document, "$[");
+        stdout.println("queried");
+    } catch JsonConversionError(error) { stdout.println("bad query"); }
+
+    inmut schema: String = "\{\"type\":\"object\",\"required\":[\"users\"],\"properties\":\{\"users\":\{\"type\":\"string\"\}\}\}";
+    stdout.println(JSON.validate(document, schema).length);
+    inmut ok_schema: String = "\{\"type\":\"object\"\}";
+    stdout.println(JSON.validate(document, ok_schema).length);
+    inmut referring: String = "\{\"$ref\":\"https://example.test/s\"\}";
+    inmut resources: Object = { "https://example.test/s": JSON.parse("\{\"type\":\"array\"\}") };
+    stdout.println(JSON.validate_with_resolver(document, referring, resources).length);
+
+    stdout.println(show(JSON.parse5("\{a: 'x', /* c */ a: +0x10, b: [1,],\}")));
+    parse_fails("\{a: 1\}");
+
+    inmut name = "Ada";
+    inmut body: Object = {
+        status: "ok",
+        "{name}": true
+    };
+    stdout.println(JSON.stringify(body));
+    stdout.println(body["Ada"] as Boolean);
+
+    inmut codec: PersonCodec = PersonCodec();
+    inmut person: Person = JSON.decode<Person>("\{\"name\":\"Ada\"\}", codec);
+    stdout.println(person.name);
+    stdout.println(JSON.encode(person, codec));
+    try {
+        inmut wrong: Person = JSON.decode<Person>("\{\"name\":1\}", codec);
+        stdout.println("decoded");
+    } catch Throwable(error) { stdout.println("wrong type"); }
+}
+
+fn main(): Void {
+    try { program(); } catch JsonConversionError(error) { stdout.println(error.message()); }
+}
+
+main();

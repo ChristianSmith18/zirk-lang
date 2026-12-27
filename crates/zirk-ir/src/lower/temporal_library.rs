@@ -510,7 +510,7 @@ impl FunctionLowering<'_> {
         )
     }
 
-    /// `TimeZone.UTC`.
+    /// `TimeZone.UTC` and `Duration.ZERO`.
     pub(super) fn lower_temporal_library_property(
         &mut self,
         expr: &ast::FieldExpr,
@@ -519,10 +519,14 @@ impl FunctionLowering<'_> {
         let ast::Expr::Path(base) = &*expr.object else {
             return None;
         };
-        (base.name == "TimeZone"
-            && expr.name.name == "UTC"
-            && self.checked.scalar_static_accesses.contains(&expr.span))
-        .then(|| self.utc_zone(span))
+        if !self.checked.scalar_static_accesses.contains(&expr.span) {
+            return None;
+        }
+        match (base.name.as_str(), expr.name.name.as_str()) {
+            ("TimeZone", "UTC") => Some(self.utc_zone(span)),
+            ("Duration", "ZERO") => Some(self.const_int_at(0, IrType::Int(IntWidth::I64), span)),
+            _ => None,
+        }
     }
 
     /// `d.weekday`: the ISO day number as the `std.time` `Weekday`, whose

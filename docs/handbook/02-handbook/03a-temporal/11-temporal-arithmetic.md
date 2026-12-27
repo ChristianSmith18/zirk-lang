@@ -67,9 +67,9 @@ result is returned as `TimeShiftError`.
 ## Differences
 
 `Instant - Instant` and `ZonedDateTime - ZonedDateTime` compare absolute points.
-`Date - Date` counts exact civil days. `Time - Time` and `DateTime - DateTime`
-use their local same-context components and should not be mistaken for a zoned
-elapsed measurement.
+`Date - Date` counts exact civil days. `Time - Time` counts forward around the
+clock, from 0 up to 24 hours. `DateTime - DateTime` uses local components.
+Neither should be mistaken for a zoned elapsed measurement.
 
 Arithmetic returns new immutable values. Overflow and unresolved DST outcomes
 are controlled errors. `Date.add_strict(period)` returns an error where `+` would

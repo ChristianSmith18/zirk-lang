@@ -2266,12 +2266,20 @@ pub unsafe extern "C" fn zirk_network_udp_receive(
             })
         });
     let outcome = match result {
-        Ok((bytes, peer)) => NetworkDatagramOut {
-            kind: 0,
-            error: 0,
-            payload: crate::array::alloc_byte_array(&bytes),
-            peer: crate::string::alloc_owned(&format!("udp://{peer}")),
-        },
+        Ok((bytes, peer)) => {
+            // Rooted while the peer text is allocated, which can collect.
+            let mut payload = crate::array::alloc_byte_array(&bytes);
+            let mut roots = [(&mut payload as *mut *mut c_void).cast()];
+            unsafe { crate::zirk_rt_push_frame(roots.as_mut_ptr(), roots.len() as i64) };
+            let peer = crate::string::alloc_owned(&format!("udp://{peer}"));
+            crate::zirk_rt_pop_frame();
+            NetworkDatagramOut {
+                kind: 0,
+                error: 0,
+                payload,
+                peer,
+            }
+        }
         Err(error) => empty_datagram_out(1, error_code(error)),
     };
     crate::network_cause::settle(outcome.kind != 0);

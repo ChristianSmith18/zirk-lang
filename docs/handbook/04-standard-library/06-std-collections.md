@@ -43,9 +43,9 @@ insertion order.
 > alternatives (including nullable and tuple-contained unions), and mutable
 > reference identity, including enum payloads with `String`/`Char` fields.
 > Intersections of class and contract references are covered. A composition with
-> a part that has no canonical Hash/Equal, such as a callable or a record, is
-> rejected with a diagnostic that names that part. Generated composition, GC-boundary and
-> cross-target evidence is still incomplete. The 4096-byte inline union payload
+> a part that has no canonical Hash/Equal, such as a callable, is
+> rejected with a diagnostic that names that part. A union with a tuple,
+> intersection, or generic-enum member does not compile yet. The 4096-byte inline union payload
 > limit is a defined representation boundary; oversized alternatives must be
 > rejected before backend emission.
 
@@ -73,8 +73,9 @@ shared mutation uses synchronization or channels.
 
 ## Access and mutation
 
-Ordered collections accept negative indices and perform checked access. Direct
-absence raises a typed runtime error; `get` returns `Result`, and nullable
+Ordered collections accept negative indices and perform checked access. A
+missing `Map` key read with `map[key]` raises `LookupError`; an invalid position
+in an `Array` or a `List` stops the program. `get` returns `Result`, and nullable
 value contexts project that same result to the value or null. Slices use
 `[start:end:step]`, Python-style omitted defaults, strict explicit bounds and
 equal-length replacement.
@@ -141,7 +142,7 @@ position stops the program like any invalid index, before the list changes.
 `Map.length` and `Set.length` have type `UInt64`. `Map.set` returns `Void`;
 `Set.add` returns whether it inserted a new value. Updating a Map key preserves
 its position, while removing and reinserting it appends it to the end.
-Set's `for … in` loop visits an insertion-order snapshot.
+Set's `for … in` loop visits elements in insertion order.
 
 Map keys and Set elements require coherent `Hash` and `Equal`; equal values
 must hash equally. Mutable class references use object identity. In the current
@@ -155,11 +156,8 @@ for `String` and `Char`; nullable Decimal and the tested union key/element
 layouts use recursive capabilities. An intersection of class and contract
 references is matched by object identity, as each of its members is. A
 composition with a part that has no canonical Hash/Equal is rejected, and the
-diagnostic names that part. A record is never a key or element, alone or
-inside another type: it can be changed through another alias even when the
-declared type shows only immutable properties, so its content is not stable.
-Use a tuple of the values that identify it. This applies to `Map`, `Set`,
-`to_set`, `to_map` and `get_or_insert_with`. A key class that declares `_equals` with a
+diagnostic names that part. This applies to `Map`, `Set`, `to_set`, `to_map`
+and `get_or_insert_with`. A key class that declares `_equals` with a
 signature `==` could not call is rejected. Set union, intersection,
 difference and symmetric difference preserve deterministic result order
 without mutating their inputs.
@@ -186,13 +184,13 @@ and raise `InvalidArgumentError` for a negative count. For example:
 
 ```zirk
 inmut names: List<String> = users
-    .filter((user) => user.active)
-    .map((user) => user.name);
+.filter((user: User): Boolean => user.active)
+.map((user: User): String => user.name);
 
 inmut unique: Set<String> = users
-    .filter((user) => user.active)
-    .map((user) => user.name)
-    .to_set();
+.filter((user: User): Boolean => user.active)
+.map((user: User): String => user.name)
+.to_set();
 ```
 
 This is the default idiom for in-memory collections: it is readable, the
@@ -205,10 +203,10 @@ the same name. A collection gives such an iterator through `iterator()`:
 
 ```zirk
 inmut names: List<String> = users
-    .iterator()
-    .filter((user) => user.active)
-    .map((user) => user.name)
-    .collect();
+.iterator()
+.filter((user: User): Boolean => user.active)
+.map((user: User): String => user.name)
+.collect();
 ```
 
 Without an expected type, use `collect<List<String>>()`, `to_list`, `to_set` or
@@ -232,7 +230,8 @@ variants, `chunks`, `chunks_exact`, `windows`, `windows_view`, `inspect`,
 `partition`, `group_by`, `find`, `position`, `contains`, `any`, `all`,
 `for_each`, `count`, `min`, `max`, `sum`, `first`, `last`, `nth` and `collect`.
 
-`zip` ends with the shorter input; `zip_exact` reports unequal length.
+`zip` ends with the shorter input. `zip_exact` consumes both inputs and returns
+a `Result` with the `List` of pairs, or an error when their lengths differ.
 `chunks` retains a final partial chunk; `chunks_exact` exposes its remainder.
 `windows` copies independent lists, while `windows_view` explicitly borrows a
 checked view. Empty `reduce` without an initial value returns
@@ -280,7 +279,8 @@ either operand while they are being compared, they are different.
 window. `Deque` also has `windows_view`; `Queue` and `Stack` expose only their
 own end operations and iteration, so they have neither. A view offers `length`, `is_empty`, `get(index)`, `to_list()` and
 `iterator()`, so it can be passed as an `Iterable<T>`. It has no member that
-writes. `length` is fixed when the view is created. Reading a view after the
+writes. `get(index)` of a view returns the element itself and raises
+`InvalidArgumentError` for a position outside the view. `length` is fixed when the view is created. Reading a view after the
 list it reads was added to or removed from raises `ViewInvalidatedError`;
 replacing an element does not.
 
@@ -302,6 +302,14 @@ value ends there. 128-bit integers can be iterated from a range literal, but
 cannot be kept in a `Range<T>` value. Creating a `Range<UInt64>` value with a
 written step of 2^63 or more raises `InvalidStepError`; a `for` over the range
 literal takes any step.
+
+## Passing a collection to a function
+
+A view and a class that implements `Iterable<T>` can be passed where an
+`Iterable<T>` is expected. An `Array`, `List`, `Range` or other built-in
+collection is not yet accepted there, although `for … in` walks it. Name the
+collection type in the parameter, or pass `values.view(0, values.length as Int32)`
+for an `Array` or a `List`.
 
 ## Covariant iteration
 
