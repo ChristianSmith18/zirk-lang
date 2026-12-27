@@ -34,6 +34,8 @@ pub mod zpkg;
 pub mod bench_command;
 #[cfg(feature = "backend")]
 pub mod driver;
+#[cfg(feature = "backend")]
+mod precompiled;
 #[cfg(all(feature = "backend", unix))]
 mod test_child;
 #[cfg(all(feature = "backend", unix))]

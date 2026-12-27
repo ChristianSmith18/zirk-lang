@@ -1,0 +1,998 @@
+//! What the IR of a precompiled package may contain.
+//!
+//! A sidecar module did not necessarily come from our lowering, so nothing is
+//! taken from how lowering would have written it: it holds no raw memory, it
+//! declares a runtime symbol only with the compiler's own signature, calls pass
+//! the types their target declares, and an object is not given another class
+//! without the run-time check.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+use std::sync::OnceLock;
+
+use zirk_ir::{Function, InstKind, IrType, Module, Operand, ValueId};
+
+use crate::driver::PortablePackageLink;
+
+/// Makes every change of an object's class in `module` a checked one.
+///
+/// Lowering retypes a reference once the program has established its class,
+/// which cannot be established again from the IR. The run-time check stays
+/// true for such a module and stops any other.
+pub(crate) fn check_conversions(module: &mut Module) {
+    for function in &mut module.functions {
+        let types = value_types(function);
+        for instruction in function.blocks.iter_mut().flat_map(|b| &mut b.instructions) {
+            let InstKind::Retype(operand) = instruction.kind else {
+                continue;
+            };
+            if let IrType::Object(target_class) = instruction.ty
+                && types.get(&operand.0) != Some(&instruction.ty)
+            {
+                instruction.kind = InstKind::CheckedCast {
+                    object: operand,
+                    target_class,
+                };
+            }
+        }
+    }
+}
+
+/// Every extern of a precompiled module must be a runtime symbol the compiler
+/// declares or a link to a function of a package it depends on. Anything else
+/// is native code. A consent check cannot be added to compiled IR with the
+/// handlers around each call intact, so it is refused rather than run unchecked.
+/// Raw memory operations are native code for the same reason.
+pub(crate) fn refuse_native_code(
+    package: &str,
+    module: &Module,
+    dependencies: &[&PortablePackageLink],
+    declares_native_call: bool,
+) -> Result<(), String> {
+    let linked = dependencies
+        .iter()
+        .flat_map(|other| {
+            let prefix = crate::zpkg::portable_ir_function_name(&other.package, "");
+            other
+                .module
+                .functions
+                .iter()
+                .filter(move |function| function.name.starts_with(&prefix))
+                .map(move |function| (format!("zk_{}", function.name), (&other.module, function)))
+        })
+        .collect::<HashMap<_, _>>();
+
+    if let Some(native) = module.externs.iter().find(|external| {
+        !zirk_ir::runtime_externs::is_runtime_extern(&external.name)
+            && !linked.contains_key(&external.name)
+    }) {
+        return Err(if declares_native_call {
+            format!(
+                "package `{package}` cannot call native functions from a precompiled package yet (`{}`); depend on its sources instead",
+                native.name
+            )
+        } else {
+            format!(
+                "package `{package}` uses native functions without requiring `native.call` (`{}`)",
+                native.name
+            )
+        });
+    }
+    if let Some(function) = module
+        .functions
+        .iter()
+        .find(|function| accesses_native_memory(module, function))
+    {
+        return Err(if declares_native_call {
+            format!(
+                "package `{package}` cannot use unsafe memory operations from a precompiled package yet (`{}`); depend on its sources instead",
+                function.name
+            )
+        } else {
+            format!(
+                "package `{package}` uses unsafe memory operations without requiring `native.call` (`{}`)",
+                function.name
+            )
+        });
+    }
+    for external in &module.externs {
+        let parameters = external.params.iter().copied();
+        let declared = signature_key(module, parameters, external.return_type);
+        let matches = match linked.get(&external.name) {
+            Some((other, function)) => {
+                let parameters = function
+                    .params
+                    .iter()
+                    .filter_map(|&slot| function.slot(slot).map(|slot| slot.ty));
+                declared == signature_key(other, parameters, function.return_type)
+            }
+            None => is_compiler_signature(module, external, &declared),
+        };
+        if !matches {
+            return Err(format!(
+                "package `{package}` declares `{}` with a signature that is not its own",
+                external.name
+            ));
+        }
+    }
+    for function in &module.functions {
+        check_call_arguments(package, module, function)?;
+    }
+    Ok(())
+}
+
+fn value_types(function: &Function) -> HashMap<ValueId, IrType> {
+    function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter_map(|instruction| instruction.result.map(|id| (id, instruction.ty)))
+        .collect()
+}
+
+fn check_call_arguments(package: &str, module: &Module, function: &Function) -> Result<(), String> {
+    let types = value_types(function);
+    for instruction in function.blocks.iter().flat_map(|block| &block.instructions) {
+        let InstKind::Call { callee, args } = &instruction.kind else {
+            continue;
+        };
+        let expected: Vec<IrType> = match module.function(callee) {
+            Some(target) => target
+                .params
+                .iter()
+                .filter_map(|&slot| target.slot(slot).map(|slot| slot.ty))
+                .collect(),
+            // One symbol may be declared once per element type.
+            None => match module
+                .externs
+                .iter()
+                .filter(|external| &external.name == callee)
+                .find(|external| passes(module, &types, args, &external.params))
+                .or_else(|| module.externs.iter().find(|e| &e.name == callee))
+            {
+                Some(external) => external.params.clone(),
+                None => continue, // The verifier reports a missing callee.
+            },
+        };
+        if !passes(module, &types, args, &expected) {
+            return Err(format!(
+                "portable IR for `{package}` calls `{callee}` from `{}` with other types than it declares",
+                function.name
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn passes(
+    module: &Module,
+    types: &HashMap<ValueId, IrType>,
+    arguments: &[Operand],
+    parameters: &[IrType],
+) -> bool {
+    arguments.len() == parameters.len()
+        && arguments
+            .iter()
+            .zip(parameters)
+            .all(|(argument, &expected)| {
+                types.get(&argument.0).is_some_and(|&actual| {
+                    // A `Char` is one grapheme held as a string.
+                    (actual, expected) == (IrType::Char, IrType::String)
+                        || type_key(module, actual) == type_key(module, expected)
+                })
+            })
+}
+
+/// The declarations lowering gives every program, read from the module it
+/// produces for an empty one.
+fn compiler_module() -> &'static Module {
+    static MODULE: OnceLock<Module> = OnceLock::new();
+    MODULE.get_or_init(|| {
+        let mut sources = zirk_diagnostics::SourceMap::new();
+        let id = sources.add(zirk_diagnostics::SourceFile::new(
+            "compiler-declarations.zrk",
+            "fn main(): Void {}\n",
+        ));
+        let mut sink = zirk_diagnostics::DiagnosticSink::new();
+        let tokens = zirk_lexer::tokenize(sources.file(id), &mut sink);
+        let program = zirk_parser::parse(sources.file(id), &tokens, &mut sink);
+        let checked = zirk_sema::check(&mut sources, &program, &mut sink);
+        zirk_ir::lower(&program, &checked)
+    })
+}
+
+fn is_compiler_signature(module: &Module, external: &zirk_ir::ExternFn, declared: &str) -> bool {
+    let reference = compiler_module();
+    if reference.externs.iter().any(|known| {
+        known.name == external.name
+            && signature_key(reference, known.params.iter().copied(), known.return_type) == declared
+    }) {
+        return true;
+    }
+    // The declarations lowering adds only when a program has the list types.
+    let element = |list: u32| module.list_types.get(list as usize).copied();
+    match (external.name.as_str(), external.params.as_slice()) {
+        ("zirk_rt_array_from_list", &[IrType::List(list), from, count, IrType::Boolean]) => {
+            let word = IrType::Int(zirk_ir::IntWidth::U64);
+            let IrType::Array(array) = external.return_type else {
+                return false;
+            };
+            from == word
+                && count == word
+                && element(list)
+                    .zip(module.array_types.get(array as usize).copied())
+                    .is_some_and(|(left, right)| left == right)
+        }
+        ("zirk_regex_split", &[IrType::Regex, IrType::String]) => {
+            matches!(external.return_type, IrType::List(list) if element(list) == Some(IrType::String))
+        }
+        ("zirk_regex_find_all", &[IrType::Regex, IrType::String]) => {
+            matches!(external.return_type, IrType::List(list)
+                if element(list).is_some_and(|item| type_key(module, item) == "Object(RegexMatch)"))
+        }
+        _ => false,
+    }
+}
+
+fn signature_key(
+    module: &Module,
+    parameters: impl Iterator<Item = IrType>,
+    returns: IrType,
+) -> String {
+    let parameters: Vec<String> = parameters.map(|ty| type_key(module, ty)).collect();
+    format!(
+        "({}) -> {}",
+        parameters.join(", "),
+        type_key(module, returns)
+    )
+}
+
+/// A type written so that two modules, each with its own layout tables, agree
+/// on it.
+fn type_key(module: &Module, ty: IrType) -> String {
+    let inner = |table: &[IrType], id: u32| {
+        table
+            .get(id as usize)
+            .map_or_else(|| "?".to_owned(), |&item| type_key(module, item))
+    };
+    let name = |name: Option<&String>| name.map_or("?", String::as_str).to_owned();
+    match ty {
+        IrType::Object(id) => format!(
+            "Object({})",
+            name(module.objects.get(id as usize).map(|o| &o.name))
+        ),
+        IrType::Contract(id) => format!(
+            "Contract({})",
+            name(module.contracts.get(id as usize).map(|c| &c.name))
+        ),
+        IrType::Value(id) => format!(
+            "Value({})",
+            name(module.values.get(id as usize).map(|v| &v.name))
+        ),
+        IrType::Enum(id) => format!(
+            "Enum({})",
+            name(module.enums.get(id as usize).map(|e| &e.name))
+        ),
+        IrType::Closure(id) | IrType::Callable(id) => match module.closures.get(id as usize) {
+            Some(layout) => format!(
+                "Fn{}{:?}",
+                signature_key(module, layout.params.iter().copied(), layout.returns),
+                layout.variadic
+            ),
+            None => "Fn(?)".to_owned(),
+        },
+        IrType::Union(id) => match module.union_types.get(id as usize) {
+            Some(layout) => {
+                let alternatives: Vec<String> = layout
+                    .alternatives
+                    .iter()
+                    .map(|&item| type_key(module, item))
+                    .collect();
+                format!("Union({})", alternatives.join(" | "))
+            }
+            None => "Union(?)".to_owned(),
+        },
+        IrType::Nullable(value) => format!("{}?", type_key(module, value.inner())),
+        IrType::Array(id) => format!("Array({})", inner(&module.array_types, id)),
+        IrType::List(id) => format!("List({})", inner(&module.list_types, id)),
+        IrType::Set(id) => format!("Set({})", inner(&module.set_types, id)),
+        IrType::Map(id) => match module.map_types.get(id as usize) {
+            Some(&(key, value)) => {
+                format!(
+                    "Map({}, {})",
+                    type_key(module, key),
+                    type_key(module, value)
+                )
+            }
+            None => "Map(?)".to_owned(),
+        },
+        IrType::Channel(id) => format!("Channel({})", inner(&module.channel_types, id)),
+        IrType::Mutex(id) => format!("Mutex({})", inner(&module.mutex_types, id)),
+        IrType::Weak(id) => format!("Weak({})", inner(&module.weak_types, id)),
+        IrType::Pin(id) => format!("Pin({})", inner(&module.pin_types, id)),
+        IrType::Dependent(id) => format!("Dependent({})", inner(&module.dependent_types, id)),
+        IrType::Pointer(id) => format!("Pointer({})", inner(&module.pointer_types, id)),
+        IrType::NativeSlice(id) => {
+            format!("NativeSlice({})", inner(&module.native_slice_types, id))
+        }
+        IrType::NativeSliceMut(id) => {
+            format!(
+                "NativeSliceMut({})",
+                inner(&module.native_slice_mut_types, id)
+            )
+        }
+        IrType::BorrowedView { mutex_type, .. } => {
+            format!("View({})", inner(&module.mutex_types, mutex_type))
+        }
+        IrType::Void
+        | IrType::Never
+        | IrType::Int(_)
+        | IrType::Float(_)
+        | IrType::Decimal
+        | IrType::Boolean
+        | IrType::String
+        | IrType::Regex
+        | IrType::Char
+        | IrType::Job
+        | IrType::Atomic(_)
+        | IrType::ObjectAny
+        | IrType::Dynamic
+        | IrType::JournalHandle
+        | IrType::Range => format!("{ty:?}"),
+    }
+}
+
+/// Whether a value of `ty` is, or holds, a raw pointer or a view of raw memory.
+fn holds_pointer(module: &Module, ty: IrType, seen: &mut HashSet<IrType>) -> bool {
+    if !seen.insert(ty) {
+        return false;
+    }
+    let of = |table: &[IrType], id: u32| table.get(id as usize).copied().into_iter().collect();
+    let held: Vec<IrType> = match ty {
+        IrType::Pointer(_) | IrType::NativeSlice(_) | IrType::NativeSliceMut(_) => return true,
+        IrType::Object(id) => module
+            .objects
+            .get(id as usize)
+            .map(|layout| layout.fields.iter().map(|field| field.ty).collect())
+            .unwrap_or_default(),
+        IrType::Value(id) => module
+            .values
+            .get(id as usize)
+            .map(|layout| layout.fields.iter().map(|field| field.ty).collect())
+            .unwrap_or_default(),
+        IrType::Enum(id) => module
+            .enums
+            .get(id as usize)
+            .map(|layout| layout.fields.iter().map(|field| field.ty).collect())
+            .unwrap_or_default(),
+        IrType::Closure(id) | IrType::Callable(id) => module
+            .closures
+            .get(id as usize)
+            .map(|layout| {
+                let mut types = layout.captures.clone();
+                types.extend(&layout.params);
+                types.push(layout.returns);
+                types
+            })
+            .unwrap_or_default(),
+        IrType::Union(id) => module
+            .union_types
+            .get(id as usize)
+            .map(|layout| layout.alternatives.clone())
+            .unwrap_or_default(),
+        IrType::Nullable(value) => vec![value.inner()],
+        IrType::Array(id) => of(&module.array_types, id),
+        IrType::List(id) => of(&module.list_types, id),
+        IrType::Set(id) => of(&module.set_types, id),
+        IrType::Map(id) => module
+            .map_types
+            .get(id as usize)
+            .map(|&(key, value)| vec![key, value])
+            .unwrap_or_default(),
+        IrType::Channel(id) => of(&module.channel_types, id),
+        IrType::Mutex(id) => of(&module.mutex_types, id),
+        IrType::Weak(id) => of(&module.weak_types, id),
+        IrType::Pin(id) => of(&module.pin_types, id),
+        IrType::Dependent(id) => of(&module.dependent_types, id),
+        IrType::BorrowedView { mutex_type, .. } => of(&module.mutex_types, mutex_type),
+        IrType::Void
+        | IrType::Never
+        | IrType::Int(_)
+        | IrType::Float(_)
+        | IrType::Decimal
+        | IrType::Boolean
+        | IrType::String
+        | IrType::Regex
+        | IrType::Char
+        | IrType::Job
+        | IrType::Atomic(_)
+        | IrType::Contract(_)
+        | IrType::ObjectAny
+        | IrType::Dynamic
+        | IrType::JournalHandle
+        | IrType::Range => Vec::new(),
+    };
+    held.into_iter().any(|ty| holds_pointer(module, ty, seen))
+}
+
+/// Whether `function` forms, moves, or follows a raw pointer, or holds one.
+fn accesses_native_memory(module: &Module, function: &Function) -> bool {
+    let mut types: BTreeSet<String> = BTreeSet::new();
+    let mut holds = |ty: IrType| {
+        types.insert(format!("{ty:?}")) && holds_pointer(module, ty, &mut HashSet::new())
+    };
+    holds(function.return_type)
+        || function.slots.iter().any(|slot| holds(slot.ty))
+        || function
+            .blocks
+            .iter()
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| {
+                holds(instruction.ty) || is_native_memory_operation(&instruction.kind)
+            })
+}
+
+/// Every instruction is named, so a new one has to be placed on one side.
+fn is_native_memory_operation(kind: &InstKind) -> bool {
+    match kind {
+        InstKind::WordCast(..)
+        | InstKind::PointerFromSlot(..)
+        | InstKind::PointerFromField { .. }
+        | InstKind::PointerRead(..)
+        | InstKind::PointerWrite { .. }
+        | InstKind::PointerOffset { .. }
+        | InstKind::PointerOffsetBytes { .. }
+        | InstKind::PointerCast(..)
+        | InstKind::PointerIsNull(..)
+        | InstKind::NativeSliceValidate { .. }
+        | InstKind::NativeSliceValue { .. }
+        | InstKind::NativeSliceLength(..)
+        | InstKind::NativeSliceLoad { .. }
+        | InstKind::NativeSliceStore { .. } => true,
+        InstKind::ProjectGlobalInit { .. }
+        | InstKind::ProjectGlobalGet { .. }
+        | InstKind::ProjectGlobalSet { .. }
+        | InstKind::ProjectGlobalWatchSubscribe { .. }
+        | InstKind::ProjectGlobalWatchNext { .. }
+        | InstKind::ProjectGlobalWatchClose { .. }
+        | InstKind::MutexAcquire { .. }
+        | InstKind::MutexRelease { .. }
+        | InstKind::BorrowViewStart { .. }
+        | InstKind::BorrowViewEnd { .. }
+        | InstKind::BorrowViewLoad { .. }
+        | InstKind::BorrowViewStore { .. }
+        | InstKind::BorrowViewFieldLoad { .. }
+        | InstKind::BorrowViewFieldStore { .. }
+        | InstKind::MutexWithCall { .. }
+        | InstKind::MutexNew { .. }
+        | InstKind::SafepointPoll
+        | InstKind::ConstInt(..)
+        | InstKind::ConstBool(..)
+        | InstKind::AtomicNew { .. }
+        | InstKind::AtomicLoad { .. }
+        | InstKind::AtomicStore { .. }
+        | InstKind::AtomicExchange { .. }
+        | InstKind::AtomicFetchAdd { .. }
+        | InstKind::AtomicFetchSub { .. }
+        | InstKind::AtomicCompareExchange { .. }
+        | InstKind::ConstString(..)
+        | InstKind::ConstChar(..)
+        | InstKind::FatalError(..)
+        | InstKind::Throw(..)
+        | InstKind::SetSuppressed { .. }
+        | InstKind::StackTrace(..)
+        | InstKind::Suppressed(..)
+        | InstKind::HasPendingException
+        | InstKind::IsCancelled
+        | InstKind::StackExhausted
+        | InstKind::CancelShieldEnter
+        | InstKind::CancelShieldExit
+        | InstKind::TakePendingException
+        | InstKind::StringGraphemeOffset { .. }
+        | InstKind::GraphemeLenAt { .. }
+        | InstKind::GraphemeSlice { .. }
+        | InstKind::Load(..)
+        | InstKind::Store(..)
+        | InstKind::Alloc(..)
+        | InstKind::BuildValue { .. }
+        | InstKind::BuildEnum { .. }
+        | InstKind::UnionInject { .. }
+        | InstKind::UnionTag(..)
+        | InstKind::UnionProject { .. }
+        | InstKind::Discriminant(..)
+        | InstKind::CheckedCast { .. }
+        | InstKind::Undefined
+        | InstKind::Keep(..)
+        | InstKind::IsInstance { .. }
+        | InstKind::Retype(..)
+        | InstKind::IntCast(..)
+        | InstKind::ConstFloat(..)
+        | InstKind::FloatCast(..)
+        | InstKind::IntToFloat(..)
+        | InstKind::FloatToInt(..)
+        | InstKind::ConstDecimal(..)
+        | InstKind::IntToDecimal(..)
+        | InstKind::DecimalToInt(..)
+        | InstKind::DecimalToFloat(..)
+        | InstKind::FloatToDecimal(..)
+        | InstKind::Concat { .. }
+        | InstKind::Repeat { .. }
+        | InstKind::CallContract { .. }
+        | InstKind::CallVirtual { .. }
+        | InstKind::LoadField { .. }
+        | InstKind::StoreField { .. }
+        | InstKind::ObjectNew
+        | InstKind::ObjectSeal { .. }
+        | InstKind::DynamicObjectUnbox { .. }
+        | InstKind::ObjectConform { .. }
+        | InstKind::DynamicPack { .. }
+        | InstKind::DynamicIsType { .. }
+        | InstKind::DynamicUnbox { .. }
+        | InstKind::ObjectSet { .. }
+        | InstKind::ObjectGet { .. }
+        | InstKind::ObjectMerge { .. }
+        | InstKind::ObjectRest { .. }
+        | InstKind::JsonStringifyDynamic { .. }
+        | InstKind::JsonStringifyDynamicPretty { .. }
+        | InstKind::JsonCanonicalizeDynamic { .. }
+        | InstKind::JsonStringifyDynamicWithLimits { .. }
+        | InstKind::JsonNullDynamic
+        | InstKind::JsonParseDynamic { .. }
+        | InstKind::Json5ParseDynamic { .. }
+        | InstKind::JsonParseDynamicWithLimits { .. }
+        | InstKind::JsonStreamReaderCreate { .. }
+        | InstKind::JsonStreamReaderPush { .. }
+        | InstKind::JsonStreamReaderPushBytes { .. }
+        | InstKind::JsonStreamReaderFinish { .. }
+        | InstKind::JsonStreamReaderCancel { .. }
+        | InstKind::JsonStreamWriterCreate { .. }
+        | InstKind::JsonStreamWriterNextStatus { .. }
+        | InstKind::JsonStreamWriterTake { .. }
+        | InstKind::JsonStreamWriterCancel { .. }
+        | InstKind::JsonPointerDynamic { .. }
+        | InstKind::JsonPointerErrorKind { .. }
+        | InstKind::JsonPathDynamic { .. }
+        | InstKind::JsonPathErrorKind { .. }
+        | InstKind::JsonSchemaValidateDynamic { .. }
+        | InstKind::Unary { .. }
+        | InstKind::Binary { .. }
+        | InstKind::CheckedArithmetic { .. }
+        | InstKind::Call { .. }
+        | InstKind::ToString(..)
+        | InstKind::Float128Format { .. }
+        | InstKind::Println(..)
+        | InstKind::Print(..)
+        | InstKind::PrintlnStderr(..)
+        | InstKind::PrintStderr(..)
+        | InstKind::FlushStdout { .. }
+        | InstKind::FlushStderr { .. }
+        | InstKind::StdinReadLineResult { .. }
+        | InstKind::StdinReadChar { .. }
+        | InstKind::StdinReadBytes { .. }
+        | InstKind::StdinReadExact { .. }
+        | InstKind::EnvironmentGet { .. }
+        | InstKind::EnvironmentContains { .. }
+        | InstKind::EnvironmentListNames { .. }
+        | InstKind::FilesystemCall { .. }
+        | InstKind::StreamCall { .. }
+        | InstKind::NetworkTcpConnect { .. }
+        | InstKind::NetworkDnsResolve { .. }
+        | InstKind::NetworkInterfacesSnapshot { .. }
+        | InstKind::NetworkIpAddressParse { .. }
+        | InstKind::NetworkTcpOriginNormalize { .. }
+        | InstKind::NetworkTlsConnect { .. }
+        | InstKind::NetworkTlsConnectWithRoots { .. }
+        | InstKind::NetworkTlsConnectWithAlpn { .. }
+        | InstKind::NetworkTlsConnectWithClientIdentity { .. }
+        | InstKind::NetworkTlsUpgradeTcp { .. }
+        | InstKind::NetworkTlsListen { .. }
+        | InstKind::NetworkTlsListenWithClientAuth { .. }
+        | InstKind::NetworkTlsAccept { .. }
+        | InstKind::NetworkTlsCloseListener { .. }
+        | InstKind::NetworkTlsListenerIsClosed { .. }
+        | InstKind::NetworkTlsRead { .. }
+        | InstKind::NetworkTlsWriteAll { .. }
+        | InstKind::NetworkTlsShutdown { .. }
+        | InstKind::NetworkTlsClose { .. }
+        | InstKind::NetworkTlsIsClosed { .. }
+        | InstKind::NetworkTlsPeerAddress { .. }
+        | InstKind::NetworkTlsNegotiatedAlpn { .. }
+        | InstKind::NetworkTlsPeerCertificateSha256 { .. }
+        | InstKind::NetworkTcpRead { .. }
+        | InstKind::NetworkTcpWrite { .. }
+        | InstKind::NetworkTcpWriteAll { .. }
+        | InstKind::NetworkTcpShutdown { .. }
+        | InstKind::NetworkTcpClose { .. }
+        | InstKind::NetworkTcpIsClosed { .. }
+        | InstKind::NetworkTcpPeerAddress { .. }
+        | InstKind::NetworkTcpListen { .. }
+        | InstKind::NetworkTcpAccept { .. }
+        | InstKind::NetworkTcpCloseListener { .. }
+        | InstKind::NetworkTcpListenerIsClosed { .. }
+        | InstKind::NetworkUdpConnect { .. }
+        | InstKind::NetworkUdpBind { .. }
+        | InstKind::NetworkUdpSend { .. }
+        | InstKind::NetworkUdpSendTo { .. }
+        | InstKind::NetworkUdpSendBroadcast { .. }
+        | InstKind::NetworkUdpSendMulticast { .. }
+        | InstKind::NetworkUdpJoinMulticast { .. }
+        | InstKind::NetworkUdpLeaveMulticast { .. }
+        | InstKind::NetworkUdpReceive { .. }
+        | InstKind::NetworkUdpClose { .. }
+        | InstKind::NetworkUdpLocalAddress { .. }
+        | InstKind::NetworkUdpIsClosed { .. }
+        | InstKind::NetworkLocalConnect { .. }
+        | InstKind::NetworkLocalBind { .. }
+        | InstKind::NetworkLocalAccept { .. }
+        | InstKind::NetworkLocalRead { .. }
+        | InstKind::NetworkLocalWrite { .. }
+        | InstKind::NetworkLocalShutdown { .. }
+        | InstKind::NetworkLocalClose { .. }
+        | InstKind::NetworkLocalIsClosed { .. }
+        | InstKind::HttpGet { .. }
+        | InstKind::HttpRequest { .. }
+        | InstKind::HttpClientCreate { .. }
+        | InstKind::HttpClientCreateWithOptions { .. }
+        | InstKind::HttpClientCreateWithTrustRoots { .. }
+        | InstKind::HttpClientCreateWithProxy { .. }
+        | InstKind::HttpClientCreateWithProxyAndTrustRoots { .. }
+        | InstKind::HttpClientRequest { .. }
+        | InstKind::HttpClientRequestStream { .. }
+        | InstKind::HttpClientAction { .. }
+        | InstKind::HttpWebSocketConnect { .. }
+        | InstKind::HttpWebSocketConnectWithTrustRoots { .. }
+        | InstKind::HttpWebSocketSend { .. }
+        | InstKind::HttpWebSocketReceive { .. }
+        | InstKind::HttpWebSocketClose { .. }
+        | InstKind::HttpWebSocketCloseWith { .. }
+        | InstKind::HttpRequestSecret { .. }
+        | InstKind::HttpHead { .. }
+        | InstKind::HttpQuery { .. }
+        | InstKind::HttpQueryWithContentType { .. }
+        | InstKind::HttpPost { .. }
+        | InstKind::HttpPostJson { .. }
+        | InstKind::HttpPostBytes { .. }
+        | InstKind::HttpGetStream { .. }
+        | InstKind::HttpResponseToStream { .. }
+        | InstKind::HttpRequestStream { .. }
+        | InstKind::HttpRegisterServerResponseProducer { .. }
+        | InstKind::HttpResponseReadChunk { .. }
+        | InstKind::HttpResponseReadAll { .. }
+        | InstKind::HttpResponseReadSseEvent { .. }
+        | InstKind::HttpResponseSseHeartbeatCount { .. }
+        | InstKind::HttpResponseStreamClose { .. }
+        | InstKind::HttpUrlNormalize { .. }
+        | InstKind::HttpValueOperation { .. }
+        | InstKind::HttpUrlResolve { .. }
+        | InstKind::HttpResponseText { .. }
+        | InstKind::HttpResponseHeaderValues { .. }
+        | InstKind::HttpRouteMatch { .. }
+        | InstKind::HttpFormParse { .. }
+        | InstKind::HttpMultipartParse { .. }
+        | InstKind::HttpUploadRead { .. }
+        | InstKind::HttpUploadClose { .. }
+        | InstKind::HttpServerControlCreate
+        | InstKind::HttpServerControlRequestShutdown { .. }
+        | InstKind::HttpServerServeOnce { .. }
+        | InstKind::HttpServerServeListener { .. }
+        | InstKind::HttpServerServeHttp3 { .. }
+        | InstKind::HttpServerWebSocketServeOnce { .. }
+        | InstKind::HttpServerWebSocketServeHttp3Once { .. }
+        | InstKind::NullValue(..)
+        | InstKind::Wrap { .. }
+        | InstKind::IsNull(..)
+        | InstKind::Unwrap(..)
+        | InstKind::MakeClosure { .. }
+        | InstKind::CallClosure { .. }
+        | InstKind::MakeCallable { .. }
+        | InstKind::CallCallable { .. }
+        | InstKind::ThreadRun { .. }
+        | InstKind::ScopeEnter
+        | InstKind::ScopeEnterCollectAll
+        | InstKind::ScopeExit { .. }
+        | InstKind::ScopeExitCollectAll { .. }
+        | InstKind::ScopeCancel { .. }
+        | InstKind::ScopeOutcomeWaitTake { .. }
+        | InstKind::BranchStart { .. }
+        | InstKind::BackgroundStart { .. }
+        | InstKind::ServiceStart { .. }
+        | InstKind::ServiceReady { .. }
+        | InstKind::ParallelForStart { .. }
+        | InstKind::JobWait { .. }
+        | InstKind::JobWaitAny { .. }
+        | InstKind::JobWaitAnyWithTimer { .. }
+        | InstKind::JobOutcomeWaitTake { .. }
+        | InstKind::JobOutcomeTake { .. }
+        | InstKind::JobResultLoad { .. }
+        | InstKind::JobDone { .. }
+        | InstKind::JobCancel { .. }
+        | InstKind::JobCancelWithCleanupFailure { .. }
+        | InstKind::TimerSleep { .. }
+        | InstKind::AppSetShutdownGrace { .. }
+        | InstKind::AppSetBackgroundError { .. }
+        | InstKind::ChannelNew { .. }
+        | InstKind::ChannelSend { .. }
+        | InstKind::ChannelRecv { .. }
+        | InstKind::ChannelTrySend { .. }
+        | InstKind::ChannelTryRecv { .. }
+        | InstKind::ChannelClose { .. }
+        | InstKind::ChannelLength(..)
+        | InstKind::ChannelIsClosed(..)
+        | InstKind::ChannelCapacity(..)
+        | InstKind::ChannelDrain { .. }
+        | InstKind::WeakFrom(..)
+        | InstKind::WeakUpgrade(..)
+        | InstKind::WeakIsAlive(..)
+        | InstKind::Clone(..)
+        | InstKind::JournalBegin
+        | InstKind::JournalRecordSlot { .. }
+        | InstKind::JournalRecordField { .. }
+        | InstKind::JournalCommit { .. }
+        | InstKind::JournalRollback { .. }
+        | InstKind::ArrayLength(..)
+        | InstKind::ListLength(..)
+        | InstKind::DequeLength(..)
+        | InstKind::DequeIsEmpty(..)
+        | InstKind::DequeVersion(..)
+        | InstKind::ListVersion(..)
+        | InstKind::SetVersion(..)
+        | InstKind::ArrayNew { .. }
+        | InstKind::ListNew { .. }
+        | InstKind::DequeNew { .. }
+        | InstKind::DequePushFront { .. }
+        | InstKind::DequePushBack { .. }
+        | InstKind::DequeFront(..)
+        | InstKind::DequeBack(..)
+        | InstKind::DequePopFront(..)
+        | InstKind::DequePopBack(..)
+        | InstKind::DequeClear(..)
+        | InstKind::PriorityQueueNew { .. }
+        | InstKind::PriorityQueueEnqueue { .. }
+        | InstKind::PriorityQueuePeek(..)
+        | InstKind::PriorityQueueDequeue(..)
+        | InstKind::PriorityQueueLength(..)
+        | InstKind::PriorityQueueIsEmpty(..)
+        | InstKind::PriorityQueueVersion(..)
+        | InstKind::MapNew { .. }
+        | InstKind::SetNew { .. }
+        | InstKind::ArrayListLoad { .. }
+        | InstKind::ArrayListStore { .. }
+        | InstKind::ListAdd { .. }
+        | InstKind::ListInsert { .. }
+        | InstKind::ListRemove { .. }
+        | InstKind::ListRemoveValue { .. }
+        | InstKind::ArrayClone { .. }
+        | InstKind::ListClone { .. }
+        | InstKind::MapLength(..)
+        | InstKind::MapVersion(..)
+        | InstKind::MapKeys(..)
+        | InstKind::MapSortedKeys(..)
+        | InstKind::MapValues(..)
+        | InstKind::MapEntries(..)
+        | InstKind::MapIsEmpty(..)
+        | InstKind::MapSet { .. }
+        | InstKind::MapContainsKey { .. }
+        | InstKind::MapGet { .. }
+        | InstKind::MapRemove { .. }
+        | InstKind::MapClear(..)
+        | InstKind::SetLength(..)
+        | InstKind::SetValues(..)
+        | InstKind::SetSortedElements(..)
+        | InstKind::SetIsEmpty(..)
+        | InstKind::SetAdd { .. }
+        | InstKind::SetContains { .. }
+        | InstKind::SetRemove { .. }
+        | InstKind::SetClear(..)
+        | InstKind::SetOperation { .. }
+        | InstKind::ArraySlice { .. }
+        | InstKind::SliceAssign { .. }
+        | InstKind::ResourceTransfer { .. }
+        | InstKind::DependentFrom { .. }
+        | InstKind::PinObject { .. }
+        | InstKind::UnpinObject { .. } => false,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zirk_diagnostics::Span;
+    use zirk_ir::{
+        Block, BlockId, ExternFn, Instruction, IntWidth, ObjectField, ObjectLayout, Slot, SlotId,
+    };
+
+    const WORD: IrType = IrType::Int(IntWidth::I64);
+
+    fn value(result: u32, ty: IrType, kind: InstKind) -> Instruction {
+        Instruction {
+            result: Some(ValueId(result)),
+            kind,
+            ty,
+            span: Span::new(0, 0),
+        }
+    }
+
+    /// A module built by hand: one function with the given slots and body.
+    fn module(slots: &[IrType], instructions: Vec<Instruction>) -> Module {
+        Module {
+            functions: vec![Function {
+                name: "acme$run".into(),
+                params: Vec::new(),
+                return_type: IrType::Void,
+                slots: slots
+                    .iter()
+                    .map(|&ty| Slot {
+                        name: "value".into(),
+                        ty,
+                        span: Span::new(0, 0),
+                    })
+                    .collect(),
+                blocks: vec![Block {
+                    id: BlockId(0),
+                    instructions,
+                    terminator: None,
+                }],
+                entry: BlockId(0),
+                span: Span::new(0, 0),
+                gc_roots: Vec::new(),
+            }],
+            ..Module::default()
+        }
+    }
+
+    fn refusal(module: &Module) -> String {
+        refuse_native_code("acme", module, &[], false).expect_err("the module is refused")
+    }
+
+    fn declaring(name: &str, params: Vec<IrType>, return_type: IrType) -> Module {
+        Module {
+            externs: vec![ExternFn {
+                name: name.into(),
+                params,
+                return_type,
+            }],
+            ..Module::default()
+        }
+    }
+
+    #[test]
+    fn a_native_slice_load_or_store_alone_is_refused() {
+        let slice = Operand(ValueId(0));
+        for kind in [
+            InstKind::NativeSliceLoad {
+                receiver: slice,
+                index: slice,
+            },
+            InstKind::NativeSliceStore {
+                receiver: slice,
+                index: slice,
+                value: slice,
+            },
+        ] {
+            let module = module(&[], vec![value(1, IrType::Void, kind)]);
+            assert!(refusal(&module).contains("unsafe memory operations"));
+        }
+    }
+
+    #[test]
+    fn a_word_cannot_become_another_value() {
+        let module = module(
+            &[],
+            vec![value(
+                1,
+                IrType::String,
+                InstKind::WordCast(Operand(ValueId(0))),
+            )],
+        );
+        assert!(refusal(&module).contains("unsafe memory operations"));
+    }
+
+    #[test]
+    fn a_pointer_type_is_refused_at_any_depth() {
+        for ty in [
+            IrType::Pointer(0),
+            IrType::NativeSlice(0),
+            IrType::NativeSliceMut(0),
+        ] {
+            let mut direct = module(&[ty], Vec::new());
+            assert!(refusal(&direct).contains("unsafe memory operations"));
+
+            direct.functions[0].slots[0].ty = IrType::List(0);
+            direct.list_types = vec![IrType::Object(0)];
+            direct.objects = vec![ObjectLayout {
+                name: "Holder".into(),
+                fields: vec![ObjectField {
+                    name: "held".into(),
+                    ty,
+                }],
+                contracts: Vec::new(),
+                methods: Vec::new(),
+                ancestors: Vec::new(),
+            }];
+            assert!(refusal(&direct).contains("unsafe memory operations"));
+        }
+    }
+
+    #[test]
+    fn a_runtime_symbol_keeps_the_compilers_signature() {
+        let right = declaring("zirk_str_trim", vec![IrType::String], IrType::String);
+        refuse_native_code("acme", &right, &[], false).unwrap();
+        for (params, returns) in [
+            (vec![WORD], IrType::String),
+            (vec![IrType::String], WORD),
+            (vec![IrType::String, WORD], IrType::String),
+        ] {
+            let wrong = declaring("zirk_str_trim", params, returns);
+            assert!(refusal(&wrong).contains("signature"));
+        }
+    }
+
+    #[test]
+    fn a_runtime_symbol_lowering_never_declares_is_refused() {
+        let module = declaring("zirk_rt_atomic_load", vec![WORD], WORD);
+        assert!(refusal(&module).contains("signature"));
+    }
+
+    #[test]
+    fn a_link_to_a_dependency_keeps_the_dependencys_signature() {
+        let mut dependency = module(&[IrType::String], Vec::new());
+        dependency.functions[0].name = crate::zpkg::portable_ir_function_name("beta", "run");
+        dependency.functions[0].params = vec![SlotId(0)];
+        let symbol = format!("zk_{}", dependency.functions[0].name);
+        let link = PortablePackageLink::for_test("beta", dependency);
+        let right = declaring(&symbol, vec![IrType::String], IrType::Void);
+        refuse_native_code("acme", &right, &[&link], false).unwrap();
+        let wrong = declaring(&symbol, vec![WORD], IrType::Void);
+        let refused = refuse_native_code("acme", &wrong, &[&link], false).unwrap_err();
+        assert!(refused.contains("signature"), "{refused}");
+    }
+
+    #[test]
+    fn a_call_passes_the_types_its_target_declares() {
+        let mut caller = module(
+            &[],
+            vec![
+                value(0, WORD, InstKind::ConstInt(1)),
+                value(
+                    1,
+                    IrType::Void,
+                    InstKind::Call {
+                        callee: "acme$print".into(),
+                        args: vec![Operand(ValueId(0))],
+                    },
+                ),
+            ],
+        );
+        let mut target = module(&[IrType::String], Vec::new()).functions.remove(0);
+        target.name = "acme$print".into();
+        target.params = vec![SlotId(0)];
+        caller.functions.push(target);
+        assert!(refusal(&caller).contains("other types"));
+    }
+
+    #[test]
+    fn a_change_of_class_is_checked_at_run_time() {
+        let operand = Operand(ValueId(0));
+        let mut module = module(
+            &[],
+            vec![
+                value(0, IrType::Object(0), InstKind::ObjectNew),
+                value(1, IrType::Object(1), InstKind::Retype(operand)),
+                value(2, IrType::Object(0), InstKind::Retype(operand)),
+            ],
+        );
+        check_conversions(&mut module);
+        let kinds: Vec<_> = module.functions[0].blocks[0]
+            .instructions
+            .iter()
+            .map(|instruction| &instruction.kind)
+            .collect();
+        assert!(matches!(
+            kinds[1],
+            InstKind::CheckedCast {
+                target_class: 1,
+                ..
+            }
+        ));
+        assert!(matches!(kinds[2], InstKind::Retype(_)));
+    }
+}

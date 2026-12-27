@@ -33,6 +33,14 @@ A package that forms, moves, casts, reads, writes, or slices a `Pointer<T>` SHAL
 - **WHEN** an application depends on a precompiled package that contains one
 - **THEN** the build refuses it, with or without `native.call`
 
+### Requirement: Precompiled IR is checked as untrusted input
+
+A precompiled module SHALL be refused if a function holds or operates on a raw pointer or native slice at any depth, if an extern does not have the signature of the compiler's runtime symbol or of the dependency function it links to, or if a call passes other types than its target declares. A change of an object's class in such a module SHALL be verified at run time, and a `Dynamic` value SHALL be read only as the type it holds.
+
+#### Scenario: Runtime symbol with another signature
+- **WHEN** a precompiled module declares a runtime symbol with parameter types other than the compiler's
+- **THEN** loading the package fails
+
 ### Requirement: Dependency code keeps its package's authority
 
 Code that a dependency wrote SHALL run with that package's requester wherever the compiler places it, including decorator wrappers and generated members, trait defaults, inherited field initializers, and generated codecs. Trait default bodies, and the parameter defaults of a signature without a body, SHALL be checked like any other code, so no operation escapes its declaration or consent by being written there. A function of the application that a dependency calls runs as the application. An `extern` declaration SHALL NOT take a name that begins with `zirk_`, which is reserved for the runtime.

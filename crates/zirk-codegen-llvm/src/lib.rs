@@ -878,6 +878,59 @@ mod tests {
     }
 
     #[test]
+    fn a_dynamic_value_of_another_type_is_never_read() {
+        let context = inkwell::context::Context::create();
+        let span = zirk_diagnostics::Span::new(0, 1);
+        let ir = zirk_ir::Module {
+            functions: vec![zirk_ir::Function {
+                name: "unbox".into(),
+                params: vec![],
+                return_type: zirk_ir::IrType::Void,
+                slots: vec![],
+                blocks: vec![zirk_ir::Block {
+                    id: zirk_ir::BlockId(0),
+                    instructions: vec![
+                        zirk_ir::Instruction {
+                            result: Some(zirk_ir::ValueId(0)),
+                            kind: zirk_ir::InstKind::ConstInt(1),
+                            ty: zirk_ir::IrType::Int(zirk_ir::IntWidth::I64),
+                            span,
+                        },
+                        zirk_ir::Instruction {
+                            result: Some(zirk_ir::ValueId(1)),
+                            kind: zirk_ir::InstKind::DynamicPack {
+                                value: zirk_ir::Operand(zirk_ir::ValueId(0)),
+                            },
+                            ty: zirk_ir::IrType::Dynamic,
+                            span,
+                        },
+                        zirk_ir::Instruction {
+                            result: Some(zirk_ir::ValueId(2)),
+                            kind: zirk_ir::InstKind::DynamicUnbox {
+                                value: zirk_ir::Operand(zirk_ir::ValueId(1)),
+                                tag: zirk_ir::IrType::String.dynamic_tag().unwrap(),
+                            },
+                            ty: zirk_ir::IrType::String,
+                            span,
+                        },
+                    ],
+                    terminator: Some(zirk_ir::Terminator::Return(None)),
+                }],
+                entry: zirk_ir::BlockId(0),
+                span,
+                gc_roots: vec![],
+            }],
+            ..zirk_ir::Module::default()
+        };
+        zirk_ir::verify(&ir).expect("valid IR");
+        let text = emit(&context, &ir, "dynamic_unbox").to_string();
+        assert!(
+            text.contains("br i1 %dynamic_unbox_ok") && text.contains("@zirk_rt_invalid_cast()"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn atomic_cell_abi_emits_exact_external_symbols_and_opaque_pointer_signatures() {
         let context = inkwell::context::Context::create();
         let mut ir = zirk_ir::Module::default();

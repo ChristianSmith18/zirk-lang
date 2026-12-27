@@ -693,6 +693,23 @@ pub(crate) struct PortablePackageLink {
     dependencies: Vec<crate::zpkg::PortableIrDependency>,
 }
 
+#[cfg(test)]
+impl PortablePackageLink {
+    pub(crate) fn for_test(package: &str, module: zirk_ir::Module) -> Self {
+        Self {
+            package: package.to_owned(),
+            version: "1.0.0".to_owned(),
+            api_fingerprint: String::new(),
+            module,
+            object_stem: String::new(),
+            exports: BTreeMap::new(),
+            export_records: Vec::new(),
+            generic_prefixes: Vec::new(),
+            dependencies: Vec::new(),
+        }
+    }
+}
+
 pub(crate) fn load_portable_package_links(
     module_roots: &crate::modules::ModuleRoots,
 ) -> Result<Vec<PortablePackageLink>, String> {
@@ -759,6 +776,7 @@ pub(crate) fn load_portable_package_links(
             .functions
             .retain(|function| function.name != "$zirk.entry");
         attribute_to_package(&mut module, package_name)?;
+        crate::precompiled::check_conversions(&mut module);
         zirk_ir::verify(&module).map_err(|errors| {
             format!(
                 "portable IR for `{package_name}` failed verification: {}",
@@ -817,7 +835,20 @@ pub(crate) fn load_portable_package_links(
         });
     }
     for (link, declared) in links.iter().zip(native_call_required) {
-        refuse_native_functions(link, &links, declared)?;
+        let dependencies: Vec<&PortablePackageLink> = links
+            .iter()
+            .filter(|other| {
+                link.dependencies
+                    .iter()
+                    .any(|dependency| dependency.package == other.package)
+            })
+            .collect();
+        crate::precompiled::refuse_native_code(
+            &link.package,
+            &link.module,
+            &dependencies,
+            declared,
+        )?;
     }
     Ok(links)
 }
@@ -838,93 +869,6 @@ fn attribute_to_package(module: &mut zirk_ir::Module, package: &str) -> Result<(
         ));
     }
     Ok(())
-}
-
-/// Every extern of a precompiled module must be a runtime symbol the compiler
-/// declares or a link to a function of a package it depends on. Anything else
-/// is native code. A consent check cannot be added to compiled IR with the
-/// handlers around each call intact, so it is refused rather than run unchecked.
-fn refuse_native_functions(
-    link: &PortablePackageLink,
-    loaded: &[PortablePackageLink],
-    declares_native_call: bool,
-) -> Result<(), String> {
-    let linked = loaded
-        .iter()
-        .filter(|other| {
-            link.dependencies
-                .iter()
-                .any(|dependency| dependency.package == other.package)
-        })
-        .flat_map(|other| {
-            let prefix = crate::zpkg::portable_ir_function_name(&other.package, "");
-            other
-                .module
-                .functions
-                .iter()
-                .filter(move |function| function.name.starts_with(&prefix))
-                .map(|function| format!("zk_{}", function.name))
-        })
-        .collect::<std::collections::BTreeSet<_>>();
-    let package = &link.package;
-    if let Some(native) = link.module.externs.iter().find(|external| {
-        !zirk_ir::runtime_externs::is_runtime_extern(&external.name)
-            && !linked.contains(&external.name)
-    }) {
-        return Err(if declares_native_call {
-            format!(
-                "package `{package}` cannot call native functions from a precompiled package yet (`{}`); depend on its sources instead",
-                native.name
-            )
-        } else {
-            format!(
-                "package `{package}` uses native functions without requiring `native.call` (`{}`)",
-                native.name
-            )
-        });
-    }
-    if let Some(function) = link
-        .module
-        .functions
-        .iter()
-        .find(|function| accesses_native_memory(function))
-    {
-        return Err(if declares_native_call {
-            format!(
-                "package `{package}` cannot use unsafe memory operations from a precompiled package yet (`{}`); depend on its sources instead",
-                function.name
-            )
-        } else {
-            format!(
-                "package `{package}` uses unsafe memory operations without requiring `native.call` (`{}`)",
-                function.name
-            )
-        });
-    }
-    Ok(())
-}
-
-/// Whether `function` forms, moves, or follows a raw pointer.
-fn accesses_native_memory(function: &zirk_ir::Function) -> bool {
-    use zirk_ir::InstKind;
-    function
-        .blocks
-        .iter()
-        .flat_map(|block| &block.instructions)
-        .any(|instruction| {
-            matches!(
-                instruction.kind,
-                InstKind::PointerFromSlot(_)
-                    | InstKind::PointerFromField { .. }
-                    | InstKind::PointerRead(_)
-                    | InstKind::PointerWrite { .. }
-                    | InstKind::PointerOffset { .. }
-                    | InstKind::PointerOffsetBytes { .. }
-                    | InstKind::PointerCast(_)
-                    | InstKind::NativeSliceValidate { .. }
-                    | InstKind::NativeSliceValue { .. }
-            )
-        })
 }
 
 fn portable_api_generic_prefixes(api: &crate::zpkg::PortableApi) -> Vec<String> {
