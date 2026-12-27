@@ -5763,6 +5763,9 @@ struct FunctionLowering<'a> {
     type_substitution: HashMap<u32, Type>,
     /// The slots of `inmut` locals.
     read_only_slots: HashSet<SlotId>,
+    /// While a `?.` access on a runtime type is lowered, the slot holding its
+    /// receiver's present value, keyed by the receiver's span.
+    present_receivers: HashMap<Span, SlotId>,
 
     slots: Vec<Slot>,
     blocks: Vec<Block>,
@@ -6215,6 +6218,7 @@ impl<'a> FunctionLowering<'a> {
             enum_instance_base,
             type_substitution: HashMap::new(),
             read_only_slots: HashSet::new(),
+            present_receivers: HashMap::new(),
             slots: Vec::new(),
             blocks: Vec::new(),
             current: BlockId(0),
@@ -11014,6 +11018,9 @@ impl<'a> FunctionLowering<'a> {
     // --- Expressions ------------------------------------------------------
 
     fn lower_expr(&mut self, expr: &ast::Expr) -> Operand {
+        if let Some(&slot) = self.present_receivers.get(&expr.span()) {
+            return self.emit(InstKind::Load(slot), self.slot_type(slot), expr.span());
+        }
         // The one place a narrowed nullable local or field is unwrapped, so
         // every read of it sees the present value.
         if let Some(narrowed) = self.narrowed_place_type(expr) {
@@ -33970,6 +33977,17 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_expr(&expr.object);
         }
 
+        // Before any lookup by receiver type, which expects a present value.
+        if expr.safe
+            && !self.checked.variant_accesses.contains(&expr.span)
+            && matches!(
+                self.type_of(&expr.object, expr.object.span()),
+                IrType::Nullable(_)
+            )
+        {
+            return self.lower_safe_field(expr, span);
+        }
+
         // Universal `.type` member: materialise the type's name as a `String`.
         if expr.name.name == "type" {
             let ty = self
@@ -34424,10 +34442,6 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_dynamic_object_get(object, key, &expr.name.name, span);
         }
 
-        if expr.safe {
-            return self.lower_safe_field(expr, span);
-        }
-
         if let Some(value) = self.lower_structural_union_field(&expr.object, &expr.name.name, span)
         {
             return value;
@@ -34486,29 +34500,25 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::LoadField { object, index }, ty, span)
     }
 
-    /// Lowers `object?.field`: a null check with two blocks, the same shape
-    /// `??` uses (D7). The absent branch answers null; the present branch
-    /// unwraps the receiver, reads the field, and wraps the result — a
-    /// non-nullable field read through `?.` still comes back nullable.
+    /// Lowers `object?.member`: the absent branch answers null; the present
+    /// branch reads the member of the unwrapped receiver exactly as `.` would
+    /// and wraps the result.
     fn lower_safe_field(&mut self, expr: &ast::FieldExpr, span: Span) -> Operand {
-        let (index, field_ty) = self.field_position(&expr.object, &expr.name.name);
-        let result_type = match field_ty {
-            IrType::Nullable(_) => field_ty,
-            _ => IrType::Nullable(
-                Nullable::of(field_ty).expect("a field reachable through `?.` has a nullable form"),
-            ),
-        };
+        let present = ast::Expr::Field(ast::FieldExpr {
+            safe: false,
+            ..expr.clone()
+        });
+        self.lower_on_present_receiver(&expr.object, span, |lowering| lowering.lower_expr(&present))
+    }
 
-        let object_ty = self.type_of(&expr.object, expr.object.span());
-        // `Checker::reject_redundant_safe` rejects `?.` on a non-nullable
-        // receiver unconditionally (including a narrowing-derived one), so
-        // a checked program never reaches lowering with `object_ty` other
-        // than `Nullable` here.
-        debug_assert!(matches!(object_ty, IrType::Nullable(_)));
-
-        let result = self.declare_slot("<safe_field>", result_type, span);
-
-        let receiver = self.lower_expr(&expr.object);
+    fn lower_on_present_receiver(
+        &mut self,
+        object: &ast::Expr,
+        span: Span,
+        access: impl FnOnce(&mut Self) -> Operand,
+    ) -> Operand {
+        let object_ty = self.type_of(object, object.span());
+        let receiver = self.lower_expr(object);
         let test = self.emit(InstKind::IsNull(receiver), IrType::Boolean, span);
 
         // The receiver is needed again in the block that unwraps it, and
@@ -34519,42 +34529,55 @@ impl<'a> FunctionLowering<'a> {
         let absent_block = self.new_block();
         let present_block = self.new_block();
         let continue_block = self.new_block();
-
         self.terminate(Terminator::Branch {
             condition: test,
             then_block: absent_block,
             else_block: present_block,
         });
 
-        self.current = absent_block;
-        let IrType::Nullable(base) = result_type else {
-            unreachable!("computed above")
-        };
-        let absent = self.emit(InstKind::NullValue(base), result_type, span);
-        self.emit_effect(InstKind::Store(result, absent), span);
-        self.terminate(Terminator::Jump(continue_block));
-
         self.current = present_block;
         let held = self.emit(InstKind::Load(holder), object_ty, span);
         let unwrapped = self.emit(InstKind::Unwrap(held), object_ty.unwrapped(), span);
-        let value = self.emit(
-            InstKind::LoadField {
-                object: unwrapped,
-                index,
-            },
-            field_ty,
-            span,
-        );
-        let value = if matches!(field_ty, IrType::Nullable(_)) {
-            value
-        } else {
-            self.emit(InstKind::Wrap { base, value }, result_type, span)
-        };
-        self.emit_effect(InstKind::Store(result, value), span);
+        let present = self.declare_slot("<present_receiver>", object_ty.unwrapped(), span);
+        self.emit_effect(InstKind::Store(present, unwrapped), span);
+        self.present_receivers.insert(object.span(), present);
+        let value = access(self);
+        self.present_receivers.remove(&object.span());
+
+        // `Void` has no nullable form: the call either runs or does not.
+        let value_ty = self.type_of_operand(value);
+        let result = (value_ty != IrType::Void).then(|| {
+            let result_ty = match value_ty {
+                IrType::Nullable(_) => value_ty,
+                _ => IrType::Nullable(
+                    Nullable::of(value_ty).expect("a member reachable through `?.` has a value"),
+                ),
+            };
+            let result = self.declare_slot("<safe_access>", result_ty, span);
+            let value = match (value_ty, result_ty) {
+                (IrType::Nullable(_), _) => value,
+                (_, IrType::Nullable(base)) => {
+                    self.emit(InstKind::Wrap { base, value }, result_ty, span)
+                }
+                _ => unreachable!("computed above"),
+            };
+            self.emit_effect(InstKind::Store(result, value), span);
+            (result, result_ty)
+        });
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = absent_block;
+        if let Some((result, IrType::Nullable(base))) = result {
+            let absent = self.emit(InstKind::NullValue(base), IrType::Nullable(base), span);
+            self.emit_effect(InstKind::Store(result, absent), span);
+        }
         self.terminate(Terminator::Jump(continue_block));
 
         self.current = continue_block;
-        self.emit(InstKind::Load(result), result_type, span)
+        match result {
+            Some((result, result_ty)) => self.emit(InstKind::Load(result), result_ty, span),
+            None => value,
+        }
     }
 
     /// Builds a `String` from a literal, interning it once.
@@ -40519,6 +40542,9 @@ impl<'a> FunctionLowering<'a> {
     /// Total on a verified program. It is derivation, not checking: everything
     /// the checker would have rejected never reaches this point.
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
+        if let Some(&slot) = self.present_receivers.get(&expr.span()) {
+            return self.slot_type(slot);
+        }
         // Generated decorator validators use a fresh immutable local to
         // materialize an attribute before reading String metadata. Their AST
         // nodes retain the decorator application span for source provenance,
