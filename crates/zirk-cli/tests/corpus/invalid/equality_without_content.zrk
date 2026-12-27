@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+import { Environment } from std.environment;
+
+class P { public inmut n: Int32; public construct(n: Int32) { this.n = n; } }
+fn ne<T>(a: T, b: T): Boolean { return a != b; }
+fn pick(i: Int32): Int32 | String { if i == 0 { return 1; } return "a"; }
+fn main(): Void {
+    inmut f = (x: Int32): Int32 => x;
+    inmut t = (f, 1);
+    stdout.println(t == t);
+    inmut a: Array<Int32> = [1];
+    stdout.println(a == a);
+    match Environment.get_secret("TOKEN") {
+        Ok(secret) => stdout.println((secret, 1) == (secret, 1));
+        Error(_) => {}
+    }
+    stdout.println(pick(0) == pick(0));
+    stdout.println(ne(P(1), P(1)));
+}
+main();

@@ -24,6 +24,7 @@ use crate::types::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod equality;
 mod tuple_match;
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -2617,6 +2618,8 @@ struct Checker<'a> {
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
+    /// `==`/`!=` sites over type parameters, checked per instantiation.
+    equality_obligations: Vec<(Span, Type)>,
     /// Generic template that owns each nested generic call. Retained through
     /// body checking so recursive type-growing specialization can be rejected
     /// after the full call graph is known.
@@ -3787,6 +3790,7 @@ impl<'a> Checker<'a> {
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
+            equality_obligations: Vec::new(),
             generic_call_owners: HashMap::new(),
             ambiguous_imports: HashMap::new(),
             module_files: HashSet::new(),
@@ -4852,6 +4856,8 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
+
+        self.check_generic_equality();
 
         let type_map = self.build_type_map(program);
         let semantic_index = self.build_semantic_index(program, &type_map);
@@ -24211,6 +24217,7 @@ impl<'a> Checker<'a> {
                     self.reject_nullable_comparison(left, right, expr);
                     self.reject_closure_comparison(left, right, expr);
                     self.reject_unstructured_comparison(left, expr);
+                    self.check_equality(left, expr.op_span);
                 }
                 Type::BOOLEAN
             }
