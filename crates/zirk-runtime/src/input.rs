@@ -263,6 +263,33 @@ enum Read {
     Failed,
 }
 
+/// Whether standard input becomes readable within [`POLL`], or `None` when it
+/// is closed.
+#[cfg(unix)]
+fn select_input() -> Option<bool> {
+    let mut timeout = libc::timeval {
+        tv_sec: 0,
+        tv_usec: POLL.as_micros() as libc::suseconds_t,
+    };
+    // SAFETY: zero is a valid empty set, and descriptor 0 is within its range.
+    let ready = unsafe {
+        let mut set: libc::fd_set = std::mem::zeroed();
+        libc::FD_SET(0, &mut set);
+        libc::select(
+            1,
+            &mut set,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            &mut timeout,
+        )
+    };
+    if ready < 0 {
+        let interrupted = std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted;
+        return interrupted.then_some(false);
+    }
+    Some(ready > 0)
+}
+
 /// Waits at most [`POLL`] for input, and takes what is there.
 #[cfg(unix)]
 fn read_host() -> Read {
@@ -276,8 +303,14 @@ fn read_host() -> Read {
     if ready <= 0 {
         return Read::Nothing;
     }
+    // macOS cannot poll some devices, `/dev/tty` among them, and reports them
+    // as if the descriptor were closed.
     if descriptor.revents & libc::POLLNVAL != 0 {
-        return Read::End;
+        match select_input() {
+            Some(true) => {}
+            Some(false) => return Read::Nothing,
+            None => return Read::End,
+        }
     }
     let mut chunk = vec![0u8; CHUNK];
     // SAFETY: the buffer is writable for its whole length.

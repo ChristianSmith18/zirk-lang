@@ -674,3 +674,48 @@ fn styled_external_content_cannot_drive_the_terminal() {
     let (output, _) = run_piped(&program, b"a\x1b[2Jb\n", &[]);
     assert_eq!(output, "a\\u{1b}[2Jb\n");
 }
+
+/// `program < /dev/tty`, which some hosts cannot poll like other input.
+#[test]
+fn the_controlling_terminal_is_readable_input() {
+    use std::os::unix::process::CommandExt;
+
+    let program = build(
+        "controlling_terminal",
+        r#"import { stdin, stdout } from std.io;
+fn main(): Void {
+    stdout.println("ready");
+    stdout.println("got {stdin.read_line() ?? "end"}");
+    stdout.println("got {stdin.read_line_async() ?? "end"}");
+}
+main();
+"#,
+    );
+    let mut pty = Pty::open();
+    let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
+    let mut command = Command::new(&program);
+    command.stdin(stream()).stdout(stream()).stderr(stream());
+    // SAFETY: only async-signal-safe calls, on the child's own descriptors.
+    unsafe {
+        command.pre_exec(|| {
+            if libc::setsid() == -1 || libc::ioctl(0, libc::TIOCSCTTY as _, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            let terminal = libc::open(c"/dev/tty".as_ptr(), libc::O_RDWR);
+            if terminal == -1 || libc::dup2(terminal, 0) == -1 {
+                return Err(std::io::Error::last_os_error());
+            }
+            Ok(())
+        });
+    }
+    let mut child = command.spawn().unwrap();
+    let output = Transcript::default();
+    output.follow(pty.master.try_clone().unwrap());
+    output.wait_for("ready");
+    std::thread::sleep(Duration::from_millis(100));
+    pty.send(b"first\n");
+    output.wait_for("got first");
+    pty.send(b"second\n");
+    output.wait_for("got second");
+    assert!(wait(&mut child).success());
+}

@@ -52,7 +52,26 @@ struct Queue {
     submitted: u64,
     written: u64,
     failed: HashSet<u64>,
+    /// Unwritten tickets whose task no longer waits for the outcome.
+    unwanted: HashSet<u64>,
     writer_started: bool,
+}
+
+impl Queue {
+    fn abandoned(&mut self, ticket: u64) {
+        if self.written >= ticket {
+            self.failed.remove(&ticket);
+        } else {
+            self.unwanted.insert(ticket);
+        }
+    }
+
+    fn finished(&mut self, ticket: u64, failed: bool) {
+        self.written = ticket;
+        if !self.unwanted.remove(&ticket) && failed {
+            self.failed.insert(ticket);
+        }
+    }
 }
 
 /// Writes handed to a thread, so that only the calling task waits for a slow
@@ -86,10 +105,7 @@ fn writer(stream: Stream) {
         drop(queue);
         let result = write_host(stream, &bytes);
         queue = output.lock();
-        queue.written = ticket;
-        if result.is_err() {
-            queue.failed.insert(ticket);
-        }
+        queue.finished(ticket, result.is_err());
         output.pending.fetch_sub(1, Ordering::AcqRel);
         output.changed.notify_all();
         crate::executor::notify_pool_event();
@@ -155,6 +171,7 @@ fn write_suspending(stream: Stream, bytes: Vec<u8>) -> i32 {
             }
         }
         if crate::executor::current_task_is_cancelled() {
+            output.lock().abandoned(ticket);
             return 1;
         }
         crate::executor::park_current_for_pool_event_if_unchanged(epoch);
@@ -450,6 +467,20 @@ stdin_read!(
 mod tests {
     use super::*;
     use std::io::Cursor;
+
+    #[test]
+    fn an_abandoned_write_leaves_no_record() {
+        let mut queue = Queue::default();
+        queue.finished(1, true);
+        queue.abandoned(1);
+        queue.abandoned(2);
+        queue.finished(2, true);
+        queue.abandoned(3);
+        queue.finished(3, false);
+        assert!(queue.failed.is_empty() && queue.unwanted.is_empty());
+        queue.finished(4, true);
+        assert!(queue.failed.contains(&4));
+    }
 
     #[test]
     fn the_line_break_is_the_platform_one() {
