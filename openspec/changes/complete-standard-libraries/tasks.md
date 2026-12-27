@@ -92,9 +92,9 @@ Every implementation task includes a test that fails without the change, in nati
 
 ## 11. Consolidation and publication
 
-- [ ] 11.0 Check every reference table of the nine libraries; verify by script that no row is still marked `specified`, `target API`, or `not implemented`.
-- [ ] 11.1 Exercise every library from a program written only against its handbook chapter; verify that each documented operation exists and behaves as described.
-- [ ] 11.2 Reconcile the standard-library specification, handbook, index, feature catalog, limitations, and roadmap with delivered behavior; verify that each changed row names a passing test.
+- [x] 11.0 Check every reference table of the nine libraries; verify by script that no row is still marked `specified`, `target API`, or `not implemented`.
+- [x] 11.1 Exercise every library from a program written only against its handbook chapter; verify that each documented operation exists and behaves as described.
+- [x] 11.2 Reconcile the standard-library specification, handbook, index, feature catalog, limitations, and roadmap with delivered behavior; verify that each changed row names a passing test.
 - [ ] 11.3 Run the full local verification with CI's environment and the filesystem suite in a Linux container; verify that all pass.
 - [ ] 11.4 Commit the documentation, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`, review the `zirk-lang-site` diff, and validate both repositories; verify that both revisions are recorded.
 - [ ] 11.5 Remove the worktrees, branches, and build artifacts of this change; verify with `git worktree list` and `./scripts/artifacts.py status`.
