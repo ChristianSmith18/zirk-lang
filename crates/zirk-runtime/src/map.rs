@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 
-use crate::ordered::{CollectionTextField, CompositeKey, OrderedMap};
+use crate::ordered::{CollectionTextField, CompositeKey, OrderedMap, TemporaryRoots};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
@@ -70,9 +70,8 @@ fn text_key(bytes: &[u8]) -> Option<Box<str>> {
 }
 
 fn encode_text_key(size: usize, key: Option<&str>) -> Vec<u8> {
-    let handle = key.map_or(std::ptr::null_mut(), |text| unsafe {
-        crate::string::zirk_str_from_utf8(text.as_ptr(), text.len())
-    });
+    // Copied: the native text does not live as long as the String.
+    let handle = key.map_or(std::ptr::null_mut(), crate::string::alloc_owned);
     if size == WORD {
         return (handle as usize as i64).to_ne_bytes().to_vec();
     }
@@ -472,6 +471,8 @@ pub unsafe extern "C" fn zirk_rt_map_keys(
             reference_offset_count,
         )
     };
+    // Materializing text keys allocates while only this function holds the array.
+    let _result = TemporaryRoots::keeping(result);
     match entries {
         MapEntries::Words(entries) => {
             for (index, (key, _)) in entries.iter().enumerate() {
@@ -585,6 +586,7 @@ pub unsafe extern "C" fn zirk_rt_map_entries(
             reference_offset_count,
         )
     };
+    let _result = TemporaryRoots::keeping(result);
     match entries {
         MapEntries::Words(entries) => {
             for (index, (key, value)) in entries.iter().enumerate() {
@@ -923,6 +925,8 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
         return snapshots_array(&keys);
     }
     let mut snapshot_roots = Vec::new();
+    // Text keys are materialized one by one into the rooted result.
+    let mut texts = Vec::new();
     let (key_size, key_offsets, mut keys): (usize, Vec<usize>, Vec<Vec<u8>>) = if map.is_null() {
         (WORD, Vec::new(), Vec::new())
     } else {
@@ -934,10 +938,8 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
                 if sorted {
                     text_keys.sort();
                 }
-                text_keys
-                    .iter()
-                    .map(|key| encode_text_key(map_body.key_size, key.as_deref()))
-                    .collect()
+                texts = text_keys;
+                vec![vec![0; map_body.key_size]; texts.len()]
             }
             MapEntries::Composite(entries) => entries
                 .iter()
@@ -950,12 +952,12 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
                 })
                 .collect(),
         };
-        let key_offsets =
-            if matches!(&map_body.entries, MapEntries::Text(_)) && map_body.key_size > WORD {
-                vec![WORD]
-            } else {
-                map_body.key_reference_offsets.to_vec()
-            };
+        // A text key is always written as a new String, which the array must trace.
+        let key_offsets = match &map_body.entries {
+            MapEntries::Text(_) if map_body.key_size > WORD => vec![WORD],
+            MapEntries::Text(_) => vec![0],
+            _ => map_body.key_reference_offsets.to_vec(),
+        };
         (map_body.key_size, key_offsets, keys)
     };
     if sorted {
@@ -970,8 +972,12 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
             key_offsets.len(),
         )
     };
+    let _array = TemporaryRoots::keeping(array);
     for (index, key) in keys.iter().enumerate() {
         unsafe { crate::array::write_bytes(array, index, key_size, key) };
+    }
+    for (index, text) in texts.iter().enumerate() {
+        write_text_key(array, index, key_size, 0, key_size, text.as_deref());
     }
     array
 }
