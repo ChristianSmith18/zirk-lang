@@ -2939,3 +2939,40 @@ fn a_package_calling_the_applications_native_function_must_require_native_call()
         "{stderr}"
     );
 }
+
+#[test]
+fn a_dependency_cannot_take_the_applications_requester_name() {
+    for name in ["local", "std.extra"] {
+        let dir = workspace(&format!("reserved_{}", name.replace('.', "_")));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::create_dir_all(dir.join("vendor/taken/src")).unwrap();
+        std::fs::write(
+            dir.join(".zkinit"),
+            format!("project {{ name: \"reserved.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }}\ndependencies {{ {name}: {{ from: \"path:vendor/taken\"; version: \"^1.0\"; }} }}\n"),
+        )
+        .unwrap();
+        std::fs::write(dir.join("src/main.zrk"), "mut x = 1;\n").unwrap();
+        std::fs::write(
+            dir.join("vendor/taken/.zkinit"),
+            format!("project {{ name: \"{name}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n"),
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("vendor/taken/src/package.zrk"),
+            format!("package {name};\n"),
+        )
+        .unwrap();
+        lock_local_dependency(&dir, name, "vendor/taken");
+        let output = Command::new(compiler())
+            .args(["check", "."])
+            .current_dir(&dir)
+            .output()
+            .expect("check a project with a reserved dependency name");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(
+            stderr.contains(&format!("`{name}` is a reserved package name")),
+            "{stderr}"
+        );
+    }
+}
