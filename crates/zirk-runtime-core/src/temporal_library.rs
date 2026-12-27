@@ -2,7 +2,8 @@
 //! pattern parsing, calendar composition, and zoned calendar changes.
 
 use crate::temporal::{
-    add_period_datetime, date_is_valid, datetime_pack, days_from_civil, time_is_valid, time_nanos,
+    add_period_datetime, add_period_days, civil_from_days, date_is_valid, datetime_pack,
+    days_from_civil, time_is_valid, time_nanos,
 };
 use crate::zoned_temporal::{
     DstPolicy, GapPolicy, OverlapPolicy, Period, TemporalError, TimeZone, ZonedDateTime,
@@ -78,8 +79,7 @@ pub fn parse_pattern(text: &str, pattern: &str, kind: CivilKind) -> Option<i128>
         let minute = minute? as i32;
         let second = second.unwrap_or(0) as i32;
         let nanos = millis.unwrap_or(0) * 1_000_000;
-        time_is_valid(hour, minute, second, nanos)
-            .then(|| time_nanos(hour, minute, second, nanos))
+        time_is_valid(hour, minute, second, nanos).then(|| time_nanos(hour, minute, second, nanos))
     };
     let has_date = year.is_some() || month.is_some() || day.is_some();
     let has_time = hour.is_some() || minute.is_some() || second.is_some() || millis.is_some();
@@ -110,6 +110,32 @@ pub fn period_scale(period: i128, factor: i64) -> Option<i128> {
     }
     let [years, months, weeks, days] = parts;
     Some(Period::new(years, months, weeks, days).encode())
+}
+
+/// The string a typed `std.time` value stands for. `table` is 0 for
+/// `CalendarUnit`, 1 for `Overlap`, and 2 for `Gap`; `index` is the variant.
+pub fn temporal_name(table: i32, index: i32) -> &'static str {
+    let names: &[&str] = match table {
+        0 => &["year", "month", "week", "day", "hour", "minute", "second"],
+        1 => &["reject", "earlier", "later"],
+        _ => &["reject", "forward", "backward"],
+    };
+    usize::try_from(index)
+        .ok()
+        .and_then(|index| names.get(index))
+        .copied()
+        .unwrap_or("")
+}
+
+/// `days + period`, or `None` when applying the years and months would clamp
+/// the day of the month, or the result is out of range.
+pub fn add_period_days_strict(days: i64, period: i128) -> Option<i64> {
+    let parts = Period::decode(period).parts();
+    let moved = add_period_days(days, [parts[0], parts[1], 0, 0], false)?;
+    if civil_from_days(moved).2 != civil_from_days(days).2 {
+        return None;
+    }
+    add_period_days(days, parts, false)
 }
 
 /// The policy pair named by the strings the language accepts.
@@ -205,9 +231,7 @@ pub fn system_zone_identifier(
             .and_then(|link| link.split_once("zoneinfo/").map(|(_, name)| name))
             .or_else(|| timezone_file.map(str::trim)),
     }?;
-    let name = name
-        .split_once("zoneinfo/")
-        .map_or(name, |(_, name)| name);
+    let name = name.split_once("zoneinfo/").map_or(name, |(_, name)| name);
     TimeZone::parse_identifier(name)
         .ok()
         .map(TimeZone::canonical_identifier)
@@ -260,6 +284,19 @@ mod tests {
         assert_eq!(
             system_zone_identifier(Some(":Europe/Paris"), link, None).as_deref(),
             Some("Europe/Paris")
+        );
+    }
+
+    #[test]
+    fn strict_addition_rejects_a_clamped_day() {
+        let day = |month, day| days_from_civil(2028, month, day);
+        let month = Period::new(0, 1, 0, 0).encode();
+        assert_eq!(add_period_days_strict(day(1, 31), month), None);
+        assert_eq!(add_period_days_strict(day(1, 29), month), Some(day(2, 29)));
+        let month_and_day = Period::new(0, 1, 0, 1).encode();
+        assert_eq!(
+            add_period_days_strict(day(1, 29), month_and_day),
+            Some(day(3, 1))
         );
     }
 

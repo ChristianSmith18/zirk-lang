@@ -10,6 +10,8 @@
 //! reaches this point.
 
 use crate::ir::*;
+
+mod temporal_library;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
@@ -764,6 +766,8 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     // function table).
     let nanos = IrType::Int(IntWidth::I64);
     let f64 = IrType::Float(FloatWidth::F64);
+
+    module.externs.extend(temporal_library::externs());
 
     module.externs.extend([
         ExternFn {
@@ -11304,6 +11308,14 @@ impl<'a> FunctionLowering<'a> {
                 let operand = self.lower_expr(&e.operand);
                 let ty = self.type_of_operand(operand);
                 match e.op {
+                    ast::UnaryOp::Neg
+                        if self
+                            .semantic_type(&e.operand)
+                            .is_some_and(|ty| ty.base == zirk_sema::Base::Period) =>
+                    {
+                        let factor = self.const_int_at(-1, IrType::Int(IntWidth::I64), span);
+                        self.scale_period(operand, factor, span)
+                    }
                     ast::UnaryOp::Neg if matches!(ty, IrType::Int(_)) => {
                         // Integer negation overflows for `Int.MIN`, so lower it
                         // to a guarded `0 - x` instead of a raw `Unary`.
@@ -11471,6 +11483,16 @@ impl<'a> FunctionLowering<'a> {
                 // rather than producing a bare nanosecond count.
                 if self.is_temporal(&e.left) || self.is_temporal(&e.right) {
                     return self.lower_temporal_binary(e, left, right, span);
+                }
+
+                if matches!(
+                    e.op,
+                    ast::BinaryOp::Add | ast::BinaryOp::Sub | ast::BinaryOp::Mul
+                ) && [&e.left, &e.right].iter().any(|side| {
+                    self.semantic_type(side)
+                        .is_some_and(|ty| ty.base == zirk_sema::Base::Period)
+                }) {
+                    return self.lower_period_composition(e, left, right, span);
                 }
 
                 // `Duration` keeps an `i64` representation but has its own
@@ -25763,6 +25785,13 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Field(field) = &*call.callee else {
             return false;
         };
+        if !field.safe
+            && self.semantic_type(&field.object).is_some_and(|ty| {
+                !ty.nullable && temporal_library::is_member(ty.base, &field.name.name)
+            })
+        {
+            return true;
+        }
         if field.safe
             || !matches!(
                 field.name.name.as_str(),
@@ -25860,6 +25889,9 @@ impl<'a> FunctionLowering<'a> {
         let sema = self.checked.expr_types.get(&field.object.span()).copied()?;
         let sema = substitute_specialized_type(self.checked, sema, &self.type_substitution);
         let base = sema.base;
+        if !sema.nullable && temporal_library::is_member(base, &field.name.name) {
+            return Some(self.lower_temporal_library_member(call, base, span));
+        }
         if base == zirk_sema::Base::TimeShift
             && field.name.name == "apply_to"
             && call.args.len() == 1
@@ -25903,7 +25935,7 @@ impl<'a> FunctionLowering<'a> {
             let receiver_slot = self.spill(receiver, IrType::Int(IntWidth::I128), span);
             let mut argument_slots = Vec::with_capacity(3);
             for argument in &call.args {
-                let value = self.lower_expr(&argument.value);
+                let value = self.lower_name_argument(&argument.value);
                 argument_slots.push(self.spill(value, IrType::String, span));
             }
             let mut args = vec![self.emit(
@@ -26279,7 +26311,7 @@ impl<'a> FunctionLowering<'a> {
                 };
                 let receiver = self.lower_expr(&field.object);
                 let receiver_slot = self.spill(receiver, value_ty, span);
-                let unit = self.lower_expr(&call.args[0].value);
+                let unit = self.lower_name_argument(&call.args[0].value);
                 let unit_slot = self.spill(unit, IrType::String, span);
                 let unit = self.emit(InstKind::Load(unit_slot), IrType::String, span);
                 let ok = self.emit(
@@ -26390,7 +26422,7 @@ impl<'a> FunctionLowering<'a> {
                 let receiver_slot = self.spill(receiver, value_ty, span);
                 let mut argument_slots = Vec::with_capacity(call.args.len());
                 for argument in &call.args {
-                    let value = self.lower_expr(&argument.value);
+                    let value = self.lower_name_argument(&argument.value);
                     argument_slots.push(self.spill(value, IrType::String, span));
                 }
                 let mut args = vec![self.emit(InstKind::Load(receiver_slot), value_ty, span)];
@@ -27863,6 +27895,11 @@ impl<'a> FunctionLowering<'a> {
         let ast::Expr::Path(base) = &*field.object else {
             return None;
         };
+        if let Some(value) =
+            self.lower_temporal_library_static(call, &base.name, &field.name.name, span)
+        {
+            return Some(value);
+        }
         if base.name == "Period" {
             if field.name.name == "parse" && call.args.len() == 1 {
                 let text = self.lower_expr(&call.args[0].value);
@@ -27929,9 +27966,9 @@ impl<'a> FunctionLowering<'a> {
             let period_slot = self.spill(period, IrType::Int(IntWidth::I128), span);
             let duration = self.lower_expr(&call.args[1].value);
             let duration_slot = self.spill(duration, IrType::Int(IntWidth::I64), span);
-            let overlap = self.lower_expr(&call.args[2].value);
+            let overlap = self.lower_name_argument(&call.args[2].value);
             let overlap_slot = self.spill(overlap, IrType::String, span);
-            let gap = self.lower_expr(&call.args[3].value);
+            let gap = self.lower_name_argument(&call.args[3].value);
             let gap_slot = self.spill(gap, IrType::String, span);
             let mut components = Vec::with_capacity(4);
             for index in 0..4 {
@@ -34227,6 +34264,9 @@ impl<'a> FunctionLowering<'a> {
         // and `Enum` `.name`/`.value`/`.to_string` all have no in-memory
         // layout to read; they are produced at compile time or by runtime
         // calls.  The order mirrors `field_type_of`.
+        if let Some(operand) = self.lower_temporal_library_property(expr, span) {
+            return operand;
+        }
         if self.checked.scalar_static_accesses.contains(&expr.span) {
             return self.lower_scalar_static(&expr.object, &expr.name.name, span);
         }
@@ -34884,6 +34924,21 @@ impl<'a> FunctionLowering<'a> {
     ) -> Option<Operand> {
         let ty = *self.checked.expr_types.get(&object.span())?;
         let receiver = self.lower_expr(object);
+        if member == "weekday" && matches!(ty.base, Base::Date | Base::DateTime) {
+            let days = if ty.base == Base::Date {
+                receiver
+            } else {
+                self.emit(
+                    InstKind::Call {
+                        callee: "zirk_rt_datetime_days".to_string(),
+                        args: vec![receiver],
+                    },
+                    IrType::Int(IntWidth::I64),
+                    span,
+                )
+            };
+            return Some(self.lower_weekday(days, span));
+        }
         match ty.base {
             Base::Instant => match member {
                 "unix_nanoseconds" => Some(receiver),
@@ -37994,6 +38049,10 @@ impl<'a> FunctionLowering<'a> {
     /// them would leave a value nobody reads.
     fn lower_expr_for_effect(&mut self, expr: &ast::Expr) {
         match expr {
+            // A static's callee names a type, which no probe below can look up.
+            ast::Expr::Call(e) if self.is_native_static_call(e) => {
+                let _ = self.lower_expr(expr);
+            }
             ast::Expr::Call(e) if self.exception_intrinsic_type(e).is_some() => {
                 let _ = self.lower_exception_intrinsic_call(e, expr.span());
             }

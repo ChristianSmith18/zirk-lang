@@ -35286,6 +35286,10 @@ impl<'a> Checker<'a> {
                     })))
             && !field.safe
             && self.scopes.lookup(&base.name).is_none()
+            // With a pattern, civil values are parsed by `check_temporal_static`.
+            && !(expr.args.len() == 2
+                && field.name.name == "parse"
+                && matches!(base.name.as_str(), "Date" | "Time" | "DateTime"))
         {
             if field.name.name == "parse_locale" {
                 let target = Type::from_name(&base.name)
@@ -36643,16 +36647,10 @@ impl<'a> Checker<'a> {
                 }
                 self.check_name_argument(&expr.args[1].value, "Overlap", "the overlap policy");
                 self.check_name_argument(&expr.args[2].value, "Gap", "the gap policy");
-                for (index, expected, label) in [(0, Type::TIME_ZONE, "the time zone")] {
-                    let actual = self.check_expr(&expr.args[index].value);
-                    if !actual.is_unknown() {
-                        self.expect_assignable(
-                            expected,
-                            actual,
-                            expr.args[index].value.span(),
-                            label,
-                        );
-                    }
+                let zone = &expr.args[0].value;
+                let actual = self.check_expr(zone);
+                if !actual.is_unknown() {
+                    self.expect_assignable(Type::TIME_ZONE, actual, zone.span(), "the time zone");
                 }
                 let native = self
                     .native_exceptions

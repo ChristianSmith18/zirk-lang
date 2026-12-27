@@ -2219,6 +2219,26 @@ fn temporal_library_programs_match_native_and_interpreter() {
             include_str!("corpus/valid/generic_class_built_in_generic_code.zrk"),
             include_str!("corpus/valid/generic_class_built_in_generic_code.out"),
         ),
+        (
+            "temporal_duration_period_members",
+            include_str!("corpus/valid/temporal_duration_period_members.zrk"),
+            include_str!("corpus/valid/temporal_duration_period_members.out"),
+        ),
+        (
+            "temporal_pattern_parsing",
+            include_str!("corpus/valid/temporal_pattern_parsing.zrk"),
+            include_str!("corpus/valid/temporal_pattern_parsing.out"),
+        ),
+        (
+            "temporal_zones",
+            include_str!("corpus/valid/temporal_zones.zrk"),
+            include_str!("corpus/valid/temporal_zones.out"),
+        ),
+        (
+            "temporal_typed_values",
+            include_str!("corpus/valid/temporal_typed_values.zrk"),
+            include_str!("corpus/valid/temporal_typed_values.out"),
+        ),
     ] {
         assert_parity(name, program, &expected.replace("\r\n", "\n"));
     }

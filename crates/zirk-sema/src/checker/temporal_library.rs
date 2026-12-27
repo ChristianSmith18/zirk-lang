@@ -26,8 +26,7 @@ impl Checker<'_> {
         let expected = self.std_time_enum(type_name);
         let actual = self.check_expr(value);
         if actual.is_unknown()
-            || (!actual.nullable
-                && matches!(actual.base, Base::Enum(id) if Some(id) == expected))
+            || (!actual.nullable && matches!(actual.base, Base::Enum(id) if Some(id) == expected))
         {
             return;
         }
@@ -48,7 +47,10 @@ impl Checker<'_> {
             self.error(
                 codes::WRONG_ARGUMENT_COUNT,
                 expr.span,
-                format!("`{member}` takes {} positional argument(s)", parameters.len()),
+                format!(
+                    "`{member}` takes {} positional argument(s)",
+                    parameters.len()
+                ),
                 format!("received {}", expr.args.len()),
                 None,
             );

@@ -1,0 +1,15 @@
+import { stdout } from std.io;
+import { TimeZone, ZonedDateTime } from std.time;
+
+fn main(): Void {
+    stdout.println(Date.today(TimeZone.UTC).is_after(Date(2020, 1, 1)));
+    stdout.println(ZonedDateTime.now(TimeZone.UTC).offset_seconds);
+    // Reads whose value is dropped.
+    Instant.now();
+    Date.today();
+    match TimeZone.system() {
+        Ok(zone) => { stdout.println(zone.canonical_identifier); }
+        Error(_) => { stdout.println("no valid zone"); }
+    };
+}
+main();

@@ -19,6 +19,8 @@ use zirk_ir::{
 };
 use zirk_runtime_core::collections::{CollectionHashEq, CollectionTextKind};
 
+mod temporal_library;
+use temporal_library::is_temporal_library_extern;
 mod compile_time;
 pub use compile_time::{
     CompileTimeBudget, CompileTimeExecution, CompileTimeExecutor, CompileTimeInput,
@@ -1123,12 +1125,17 @@ fn is_host_clock_extern(name: &str) -> bool {
             | "zirk_rt_datetime_now_local"
             | "zirk_rt_instant_now"
             | "zirk_rt_monotonic_nanos"
+            | "zirk_rt_timezone_system_ok"
+            | "zirk_rt_timezone_system_value"
     )
 }
 
 fn is_browser_intrinsic(name: &str) -> bool {
     if is_host_clock_extern(name) {
         return false;
+    }
+    if is_temporal_library_extern(name) {
+        return true;
     }
     if name.starts_with("zirk_regex_")
         || name.starts_with("zirk_char_")
@@ -6552,6 +6559,9 @@ impl<'module> Interpreter<'module> {
         }
         if name.starts_with("zirk_float_") {
             return self.execute_float_intrinsic(name, arguments, ty);
+        }
+        if is_temporal_library_extern(name) {
+            return self.execute_temporal_library_intrinsic(name, arguments, ty);
         }
         if name.starts_with("zirk_rt_date_")
             || name.starts_with("zirk_rt_time_")

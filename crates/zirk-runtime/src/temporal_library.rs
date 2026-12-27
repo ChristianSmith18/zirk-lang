@@ -57,6 +57,18 @@ pub unsafe extern "C" fn zirk_rt_period_scale_value(
     unsafe { out.write(result) };
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_temporal_name(table: i32, index: i32) -> *mut c_void {
+    alloc_owned(library::temporal_name(table, index))
+}
+
+/// # Safety
+/// `period` must point to a `Period` value.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_period_add_date_strict_ok(days: i64, period: *const i128) -> bool {
+    library::add_period_days_strict(days, unsafe { period.read_unaligned() }).is_some()
+}
+
 /// # Safety
 /// The pointers must be 128-bit values and the handles `String`s.
 unsafe fn duration_in_zone(
@@ -178,9 +190,8 @@ pub unsafe extern "C" fn zirk_rt_zoned_datetime_format_locale_value(
     locale: *const c_void,
     style: *const c_void,
 ) -> *mut c_void {
-    let text = unsafe {
-        library::zoned_format_locale(unit_str(value), unit_str(locale), unit_str(style))
-    };
+    let text =
+        unsafe { library::zoned_format_locale(unit_str(value), unit_str(locale), unit_str(style)) };
     alloc_owned(&text.unwrap_or_default())
 }
 

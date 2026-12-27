@@ -2872,3 +2872,16 @@ fn clock_readings_and_duration_components_reject_mixed_values() {
         assert!(stderr.contains(expected), "missing `{expected}`:\n{stderr}");
     }
 }
+
+#[test]
+fn temporal_library_members_reject_wrong_arguments() {
+    let path = corpus("invalid").join("temporal_members_misused.zrk");
+    let (success, _, stderr) = zirk_check(&path, "temporal_members_misused");
+    assert!(!success, "misused temporal members must be rejected");
+    for line in [5, 6, 7, 8, 9, 10, 11, 12] {
+        assert!(
+            stderr.contains(&format!("temporal_members_misused.zrk:{line}:")),
+            "missing a diagnostic on line {line}:\n{stderr}"
+        );
+    }
+}

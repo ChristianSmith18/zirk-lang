@@ -17525,16 +17525,13 @@ fn temporal_library_corpus_programs_run_natively() {
         "temporal_monotonic_clock",
         "generic_class_built_in_generic_code",
         "duration_negation_as_argument",
+        "temporal_duration_period_members",
+        "temporal_pattern_parsing",
+        "temporal_zones",
+        "temporal_typed_values",
     ] {
         let source = corpus("valid").join(format!("{name}.zrk"));
-        let output = zirk_with_runtime_env(
-            "run",
-            &source,
-            name,
-            &format!("{name}.zrk"),
-            &[],
-            &[("ZIRK_GC_THRESHOLD", "1")],
-        );
+        let output = zirk_with_runtime_env("run", &source, name, &format!("{name}.zrk"), &[], &[]);
         assert_eq!(
             output.status, 0,
             "{name}\nstdout:\n{}\nstderr:\n{}",
@@ -17543,5 +17540,30 @@ fn temporal_library_corpus_programs_run_natively() {
         let expected = std::fs::read_to_string(corpus("valid").join(format!("{name}.out")))
             .expect("the program has an expected output");
         assert_eq!(normalize(&output.stdout), normalize(&expected), "{name}");
+    }
+}
+
+#[test]
+fn the_system_time_zone_is_read_from_the_host_and_never_assumed() {
+    let source = corpus("valid").join("temporal_system_zone.zrk");
+    for (tz, expected) in [
+        ("Europe/Madrid", "Europe/Madrid"),
+        ("Not/AZone", "no valid zone"),
+        ("", "no valid zone"),
+    ] {
+        let output = zirk_with_runtime_env(
+            "run",
+            &source,
+            "temporal_system_zone",
+            "temporal_system_zone.zrk",
+            &[],
+            &[("TZ", tz)],
+        );
+        assert_eq!(output.status, 0, "{tz}: {}", output.stderr);
+        assert_eq!(
+            normalize(&output.stdout),
+            format!("true\n0\n{expected}\n"),
+            "{tz}"
+        );
     }
 }

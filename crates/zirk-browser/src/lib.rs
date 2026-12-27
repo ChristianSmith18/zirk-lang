@@ -3318,9 +3318,12 @@ fn main(): Void {
             "Instant.now(Clock.system)",
             "Date.today(Clock.system)",
             "Clock.monotonic.now()",
+            "Date.today(TimeZone.UTC)",
+            "ZonedDateTime.now(TimeZone.UTC)",
+            "TimeZone.system()",
         ] {
             let response = run_std_time(&format!(
-                "import {{ Clock }} from std.time;\nfn main(): Void {{ inmut value = {read}; }}"
+                "import {{ Clock, TimeZone, ZonedDateTime }} from std.time;\nfn main(): Void {{ {read}; }}"
             ));
             assert!(
                 matches!(
