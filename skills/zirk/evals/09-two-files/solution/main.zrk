@@ -1,0 +1,6 @@
+import { fahrenheit } from "./temperature";
+import { println } from std.io::stdout;
+
+for celsius in [100, -40] {
+    println("{celsius} C = {fahrenheit(celsius)} F");
+}

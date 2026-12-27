@@ -1,0 +1,7 @@
+{
+  "stdout": "port 8080\nworkers 4\nstarted\n",
+  "sourceContains": [
+    "APP_PORT",
+    "APP_WORKERS"
+  ]
+}

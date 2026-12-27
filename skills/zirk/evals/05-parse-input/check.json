@@ -1,0 +1,7 @@
+{
+  "stdin": "40\nseven\n2\n",
+  "stdout": "not a number: seven\ntotal: 42\n",
+  "sourceContains": [
+    "Result<"
+  ]
+}

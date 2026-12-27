@@ -1,0 +1,27 @@
+import { println } from std.io::stdout;
+
+class Overdrawn implements Throwable {
+    inmut amount: Int32;
+    construct(amount: Int32) { this.amount = amount; }
+    message(): String { return "overdrawn"; }
+    code(): String { return "OVERDRAWN"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn withdraw(balance: Int32, amount: Int32): Int32 throws Overdrawn {
+    if amount > balance {
+        throw Overdrawn(amount);
+    }
+    return balance - amount;
+}
+
+mut balance: Int32 = 100;
+for amount in [30, 100, 50] {
+    try {
+        balance = withdraw(balance, amount);
+        println(balance);
+    } catch Overdrawn(problem) {
+        println("rejected: {problem.amount}");
+    }
+}

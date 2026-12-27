@@ -1,0 +1,7 @@
+{
+  "stdout": "100 C = 212 F\n-40 C = -40 F\n",
+  "sourceContains": [
+    "share fn",
+    "from \"./temperature\""
+  ]
+}

@@ -1,0 +1,7 @@
+{
+  "stdout": "red\ngreen\nyellow\nred\ngreen\n",
+  "sourceContains": [
+    "enum",
+    "match"
+  ]
+}

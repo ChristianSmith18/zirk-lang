@@ -1,0 +1,6 @@
+{
+  "stdout": "[1, 4, 9, 16, 25, 36]\n",
+  "sourceContains": [
+    "Concurrent.each"
+  ]
+}
