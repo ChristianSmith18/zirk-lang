@@ -123,9 +123,11 @@ pub fn human(files: &[FileReport], seed: Option<u64>) -> String {
             if let Some(failure) = &case.failure {
                 let _ = writeln!(out, "{}", printable(&failure.message, "      "));
                 // An assertion's message already ends with its location.
-                let location = (!failure.message.contains(&failure.location))
-                    .then_some(failure.location.as_str())
-                    .unwrap_or_default();
+                let location = if failure.message.contains(&failure.location) {
+                    ""
+                } else {
+                    &failure.location
+                };
                 for (label, value) in [
                     ("at", location),
                     ("expected", failure.expected.as_str()),

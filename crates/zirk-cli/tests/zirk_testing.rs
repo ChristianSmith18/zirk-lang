@@ -3,6 +3,9 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+#[path = "common/orphans.rs"]
+mod orphans;
+
 fn fixture(name: &str, files: &[(&str, &str)]) -> PathBuf {
     let directory =
         std::env::temp_dir().join(format!("zirk-testing-{name}-{}", std::process::id()));
@@ -87,6 +90,7 @@ fn sample(name: &str) -> PathBuf {
 
 /// Builds and runs a program, returning its standard output.
 fn run(path: &Path) -> String {
+    orphans::end_programs_if_interrupted();
     // `zirk run` leaves its output in the directory it starts in.
     let name = path.file_stem().expect("a file name").to_string_lossy();
     let directory = fixture(&name, &[(".keep", "")]);
@@ -238,6 +242,7 @@ assert.throws<Int32>((): Void => { });
 /// Runs `zirk test` in `directory` and returns its status and output.
 #[cfg(unix)]
 fn zirk_test(directory: &Path, args: &[&str]) -> (i32, String) {
+    orphans::end_programs_if_interrupted();
     let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
         .arg("test")
         .args(args)
