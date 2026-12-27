@@ -711,6 +711,29 @@ pub(crate) unsafe fn gc_union_fields<'a>(descriptor: *const c_void) -> &'a [usiz
     }
 }
 
+/// The union fields of one object, ready to be traced.
+///
+/// # Safety
+/// `descriptor` must be the descriptor of the live object `object`.
+pub(crate) unsafe fn object_union_roots<'a>(
+    object: *mut c_void,
+    descriptor: *const c_void,
+) -> impl Iterator<Item = UnionRoot> + 'a {
+    let union_fields = unsafe { gc_union_fields::<'a>(descriptor) };
+    union_fields.chunks_exact(3).map(move |fields| {
+        let present_offset = fields[2];
+        UnionRoot {
+            base: (object as usize + fields[0]) as *const u8,
+            descriptor: fields[1] as *const usize,
+            present: if present_offset == usize::MAX {
+                std::ptr::null()
+            } else {
+                (object as usize + present_offset) as *const u8
+            },
+        }
+    })
+}
+
 /// Pushes this function activation's shadow-stack frame (design D2) —
 /// codegen calls this once at function entry, after every reference-typed
 /// slot has been zero-initialized (design D5).
@@ -1582,18 +1605,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
                 let child = unsafe { *field_addr };
                 enqueue(child);
             }
-            let union_fields = unsafe { gc_union_fields(descriptor as *const c_void) };
-            for fields in union_fields.chunks_exact(3) {
-                let present_offset = fields[2];
-                let root = UnionRoot {
-                    base: (object as usize + fields[0]) as *const u8,
-                    descriptor: fields[1] as *const usize,
-                    present: if present_offset == usize::MAX {
-                        std::ptr::null()
-                    } else {
-                        (object as usize + present_offset) as *const u8
-                    },
-                };
+            for root in unsafe { object_union_roots(object, descriptor as *const c_void) } {
                 mark_union_root(&root, &mut enqueue);
             }
         }
@@ -1614,7 +1626,9 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
     }
 }
 
-fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
+/// Marks everything one shadow-stack frame holds: its reference slots and the
+/// active alternative of each of its union slots.
+pub(crate) fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
     for index in 0..frame.count {
         let root_addr = unsafe { *frame.roots.add(index) };
         if !root_addr.is_null() {
@@ -1629,6 +1643,12 @@ fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
 }
 
 pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_void)) {
+    visit_union_references(root, &mut |slot| enqueue(unsafe { *slot }));
+}
+
+/// Calls `visit` with the address of every reference slot the union's active
+/// alternative holds, including those of unions nested inside it.
+pub(crate) fn visit_union_references(root: &UnionRoot, visit: &mut dyn FnMut(*mut *mut c_void)) {
     if root.base.is_null() || root.descriptor.is_null() {
         crate::failure::fatal("internal error: a union GC root has missing metadata");
     }
@@ -1655,8 +1675,7 @@ pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_v
             let offset = unsafe { *descriptor.add(cursor) };
             cursor += 1;
             if alternative == tag {
-                let reference = unsafe { *root.base.add(offset).cast::<*mut c_void>() };
-                enqueue(reference);
+                visit(unsafe { root.base.add(offset).cast_mut().cast::<*mut c_void>() });
             }
         }
         let nested_count = unsafe { *descriptor.add(cursor) };
@@ -1702,7 +1721,7 @@ pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_v
                         unsafe { root.base.add(present_offset) }
                     },
                 };
-                mark_union_root(&nested_root, enqueue);
+                visit_union_references(&nested_root, visit);
             }
         }
     }

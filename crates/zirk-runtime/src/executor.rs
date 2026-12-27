@@ -2022,16 +2022,7 @@ fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) {
                 mark_task_outcome_root(outcome, mark);
             }
             for frame in &tcb.roots {
-                for index in 0..frame.count {
-                    // SAFETY: same contract as `zirk_rt_push_frame` — each entry
-                    // is the address of a reference-typed slot outliving the
-                    // frame.
-                    let root_addr = unsafe { *frame.roots.add(index) };
-                    if !root_addr.is_null() {
-                        let object = unsafe { *(root_addr as *mut *mut std::ffi::c_void) };
-                        mark(object);
-                    }
-                }
+                crate::collector::mark_frame_roots(frame, mark);
             }
         }
     });

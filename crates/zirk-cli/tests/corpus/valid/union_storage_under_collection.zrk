@@ -1,0 +1,157 @@
+import { stdout } from std.io;
+
+type Word = Int32 | String;
+
+class Junk {
+    inmut a: Int32;
+    construct(a: Int32) { this.a = a; }
+}
+
+class Name implements Clone {
+    mut text: String;
+    construct(text: String) { this.text = text; }
+}
+
+type Member = Int32 | Name;
+type Wide = Word | Boolean;
+type Pair = Tuple<Word, Word>;
+
+class Holder implements Clone {
+    mut member: Member;
+    construct(member: Member) { this.member = member; }
+}
+
+class Field {
+    inmut word: Word;
+    inmut maybe: Word?;
+    inmut wide: Wide;
+    construct(word: Word, maybe: Word?, wide: Wide) {
+        this.word = word;
+        this.maybe = maybe;
+        this.wide = wide;
+    }
+}
+
+enum Shape {
+    Some(value: Word),
+    None
+}
+
+type Choice = Shape | Boolean;
+
+class Chooser {
+    inmut choice: Choice;
+    construct(choice: Choice) {
+        this.choice = choice;
+    }
+}
+
+fn text(n: Int32): Word {
+    return "item {n}";
+}
+
+fn churn(): Void {
+    for mut i: Int32 = 0; i < 20; i ++ {
+        inmut s = "junk {i}";
+        inmut j = Junk(i);
+    }
+}
+
+fn later(word: Word): Word {
+    churn();
+    return word;
+}
+
+fn produce(channel: Channel<Word>): Void {
+    for mut i: Int32 = 0; i < 6; i ++ {
+        channel.send(text(i));
+    }
+    channel.close();
+}
+
+fn fields(): Void {
+    inmut field = Field(text(1), text(2), text(3));
+    inmut pair: Pair =(text(4), text(5));
+    inmut shape: Shape = Shape.Some(text(6));
+    inmut local: Word = text(7);
+    mut captured: Word = text(8);
+    inmut read =(): Word => captured;
+    inmut chosen: Shape = Shape.Some(text(20));
+    inmut chooser = Chooser(chosen);
+    churn();
+    stdout.println(chooser.choice);
+    stdout.println(field.word);
+    stdout.println(field.maybe);
+    stdout.println(field.wide);
+    stdout.println(pair);
+    stdout.println(shape);
+    stdout.println(local);
+    stdout.println(read());
+}
+
+fn jobs(): Void {
+    concurrent {
+        inmut first: Word = later(text(9));
+        inmut second: Word = later(text(19));
+    }
+    churn();
+    stdout.println(first);
+    stdout.println(second);
+}
+
+fn collections(): Void {
+    mut array: Array<Word> = Array(text(10), text(11));
+    mut copy = array.clone();
+    mut part = array[1:2];
+    mut list: List<Word> = [text(12)];
+    mut deque: Deque<Word> = Deque();
+    deque.push_back(text(13));
+    mut queue: Queue<Word> = Queue();
+    queue.enqueue(text(14));
+    mut stack: Stack<Word> = Stack();
+    stack.push(text(15));
+    mut map: Map<Int32, Word> = Map();
+    map.set(1, text(16));
+    mut set: Set<Word> = Set();
+    set.add(text(17));
+    mut mutex: Mutex<Word> = Mutex(text(18));
+    churn();
+    stdout.println(copy[0]);
+    stdout.println(part[0]);
+    stdout.println(list[0]);
+    stdout.println(deque.pop_front());
+    stdout.println(queue.dequeue());
+    stdout.println(stack.pop());
+    stdout.println(map.get(1));
+    for word in set {
+        stdout.println(word);
+    }
+}
+
+fn channels(): Void {
+    mut channel: Channel<Word> = Channel(2);
+    concurrent {
+        spawn produce(channel);
+        inmut all: List<Word> = channel.drain();
+    }
+    churn();
+    for word in all {
+        stdout.println(word);
+    }
+}
+
+fn clones(): Void {
+    mut name = Name("kept");
+    inmut holder = Holder(name);
+    inmut copy = holder.clone();
+    name.text = "changed";
+    churn();
+    stdout.println(holder.member);
+    stdout.println(copy.member);
+}
+
+fields();
+jobs();
+collections();
+channels();
+clones();
