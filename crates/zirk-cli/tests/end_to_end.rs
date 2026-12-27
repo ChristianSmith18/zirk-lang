@@ -11,6 +11,8 @@
 
 #[path = "common/orphans.rs"]
 mod orphans;
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -174,7 +176,7 @@ fn seed_exact_test_consent_with_scopes(
         .expect("manifest-backed project runtime identity");
     let security = approval_security_directory(home);
     let approvals = security.join("approvals");
-    std::fs::create_dir_all(&approvals).expect("permission fixture approval directory");
+    private_storage::create_dir_all(&approvals).expect("permission fixture approval directory");
     let key = [0x5a; 32];
     let key_path = security.join("permissions.key");
     std::fs::write(&key_path, key).expect("write fixture approval key");

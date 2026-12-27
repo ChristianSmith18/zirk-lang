@@ -1,5 +1,6 @@
 //! Runtime verification of launcher-issued project permission grants.
 
+use crate::private_storage;
 use std::collections::BTreeSet;
 use std::ffi::{CStr, c_char};
 use std::io::{self, IsTerminal, Write};
@@ -756,7 +757,7 @@ fn add_manifest_requirement(capability: &str) -> bool {
         Some(updated) => updated,
         None => return false,
     };
-    atomic_replace(path, updated.as_bytes()).is_ok()
+    atomic_replace(path, updated.as_bytes(), false).is_ok()
 }
 
 fn ensure_manifest_exists() -> bool {
@@ -920,30 +921,32 @@ fn persist_scopes(scopes: &PermissionScopes) -> Result<(), ()> {
     let security = std::env::var("ZIRK_RUNTIME_SECURITY_DIR")
         .map(PathBuf::from)
         .map_err(|_| ())?;
-    std::fs::create_dir_all(&security).map_err(|_| ())?;
+    private_storage::create_dir_all(&security).map_err(refusal)?;
     secure_directory(&security)?;
     let key_path = security.join("permissions.key");
     let key = load_or_create_key(&key_path)?;
     let declarations = std::env::var_os("ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE")
-        .map(|path| std::fs::read_to_string(path).map_err(|_| ()))
+        .map(|path| private_storage::read_to_string(Path::new(&path)).map_err(refusal))
         .transpose()?;
     let signed =
         SignedPermissionGrant::sign(project_id.clone(), digest.clone(), scopes.clone(), &key)
             .map_err(|_| ())?;
     let encoded = signed.encode().map_err(|_| ())?;
     let directory = security.join("approvals");
-    std::fs::create_dir_all(&directory).map_err(|_| ())?;
+    private_storage::create_dir_all(&directory).map_err(refusal)?;
     secure_directory(&directory)?;
     if let Some(declarations) = declarations {
         let record = declarations_record(&project_id, digest, &declarations, &key)?;
         atomic_replace(
             &directory.join(format!("{project_id}.native.json")),
             record.as_bytes(),
+            true,
         )?;
     }
     atomic_replace(
         &directory.join(format!("{project_id}.json")),
         encoded.as_bytes(),
+        true,
     )
 }
 
@@ -961,7 +964,7 @@ fn append_approval_history(
     let security = std::env::var("ZIRK_RUNTIME_SECURITY_DIR")
         .map(PathBuf::from)
         .map_err(|_| ())?;
-    std::fs::create_dir_all(&security).map_err(|_| ())?;
+    private_storage::create_dir_all(&security).map_err(refusal)?;
     secure_directory(&security)?;
     let key = load_or_create_key(&security.join("permissions.key"))?;
     let timestamp_unix_ms = std::time::SystemTime::now()
@@ -985,7 +988,7 @@ fn append_approval_history(
     .map_err(|_| ())?;
     let encoded = format!("{}\n", event.encode().map_err(|_| ())?);
     let directory = security.join("approval-history");
-    std::fs::create_dir_all(&directory).map_err(|_| ())?;
+    private_storage::create_dir_all(&directory).map_err(refusal)?;
     secure_directory(&directory)?;
     let path = directory.join(format!("{project_id}.jsonl"));
     if let Ok(metadata) = std::fs::symlink_metadata(&path)
@@ -1000,7 +1003,7 @@ fn append_approval_history(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options.open(path).map_err(|_| ())?;
+    let mut file = private_storage::append(&options, &path).map_err(refusal)?;
     file.write_all(encoded.as_bytes())
         .and_then(|()| file.sync_data())
         .map_err(|_| ())
@@ -1040,11 +1043,20 @@ fn declarations_record(
         .map_err(|_| ())
 }
 
+/// Says why storage that is not private was not used. Other failures stay as
+/// quiet as the callers leave them.
+fn refusal(error: io::Error) {
+    if cfg!(windows) && error.kind() == io::ErrorKind::PermissionDenied {
+        eprintln!("zirk: {error}");
+    }
+}
+
 fn secure_directory(path: &Path) -> Result<(), ()> {
     let metadata = std::fs::symlink_metadata(path).map_err(|_| ())?;
     if !metadata.file_type().is_dir() {
         return Err(());
     }
+    private_storage::verify(path).map_err(refusal)?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1069,7 +1081,7 @@ fn load_or_create_key(path: &Path) -> Result<Vec<u8>, ()> {
                     return Err(());
                 }
             }
-            let key = std::fs::read(path).map_err(|_| ())?;
+            let key = private_storage::read(path).map_err(refusal)?;
             if key.len() != 32 {
                 return Err(());
             }
@@ -1095,13 +1107,15 @@ fn create_private_file(path: &Path, contents: &[u8]) -> Result<(), ()> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(path).map_err(|_| ())?;
+    let mut file = private_storage::create_new(&options, path).map_err(refusal)?;
     file.write_all(contents)
         .and_then(|()| file.sync_all())
         .map_err(|_| ())
 }
 
-fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), ()> {
+/// Replaces `path` in one step. `private` is for approval storage, not for
+/// files of the project such as its manifest.
+fn atomic_replace(path: &Path, contents: &[u8], private: bool) -> Result<(), ()> {
     let parent = path.parent().ok_or(())?;
     let counter = NEXT_TEMP_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     let temporary = parent.join(format!(
@@ -1127,7 +1141,11 @@ fn atomic_replace(path: &Path, contents: &[u8]) -> Result<(), ()> {
             .unwrap_or(0o600);
         options.mode(mode);
     }
-    let mut file = options.open(&temporary).map_err(|_| ())?;
+    let mut file = if private {
+        private_storage::create_new(&options, &temporary).map_err(refusal)?
+    } else {
+        options.open(&temporary).map_err(|_| ())?
+    };
     file.write_all(contents)
         .and_then(|()| file.sync_all())
         .map_err(|_| ())?;
@@ -1202,7 +1220,7 @@ fn read_approval_key(path: &std::path::Path) -> Result<Vec<u8>, ()> {
             return Err(());
         }
     }
-    let key = std::fs::read(path).map_err(|_| ())?;
+    let key = private_storage::read(path).map_err(refusal)?;
     if key.len() != 32 {
         return Err(());
     }

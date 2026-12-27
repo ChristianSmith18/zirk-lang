@@ -22,6 +22,8 @@ mod manifest_edit;
 mod manifest_parser;
 pub mod modules;
 pub mod packages;
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
 pub mod project;
 pub mod registry;
 mod registry_http;
