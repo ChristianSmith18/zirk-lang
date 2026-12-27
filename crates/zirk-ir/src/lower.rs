@@ -9,6 +9,7 @@
 //! Deriving is not checking. Everything the checker would have rejected never
 //! reaches this point.
 
+use crate::dominators::Dominators;
 use crate::ir::*;
 use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
@@ -2880,79 +2881,7 @@ fn insert_safepoint_polls(module: &mut Module) {
             continue;
         }
         let count = function.blocks.len();
-        let indices: HashMap<BlockId, usize> = function
-            .blocks
-            .iter()
-            .enumerate()
-            .map(|(index, block)| (block.id, index))
-            .collect();
-
-        let mut reachable = HashSet::new();
-        let mut pending = vec![function.entry];
-        while let Some(id) = pending.pop() {
-            if !reachable.insert(id) {
-                continue;
-            }
-            if let Some(&index) = indices.get(&id)
-                && let Some(terminator) = &function.blocks[index].terminator
-            {
-                pending.extend(terminator.successors());
-            }
-        }
-
-        let mut predecessors: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
-        for block in &function.blocks {
-            if !reachable.contains(&block.id) {
-                continue;
-            }
-            if let Some(terminator) = &block.terminator {
-                for successor in terminator.successors() {
-                    if reachable.contains(&successor) {
-                        predecessors.entry(successor).or_default().push(block.id);
-                    }
-                }
-            }
-        }
-
-        let mut dominators: HashMap<BlockId, HashSet<BlockId>> = reachable
-            .iter()
-            .map(|&id| {
-                (
-                    id,
-                    if id == function.entry {
-                        HashSet::from([id])
-                    } else {
-                        reachable.clone()
-                    },
-                )
-            })
-            .collect();
-        loop {
-            let mut changed = false;
-            for &id in &reachable {
-                if id == function.entry {
-                    continue;
-                }
-                let preds = predecessors.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-                let mut next = preds
-                    .first()
-                    .and_then(|pred| dominators.get(pred).cloned())
-                    .unwrap_or_default();
-                for pred in preds.iter().skip(1) {
-                    if let Some(pred_dominators) = dominators.get(pred) {
-                        next.retain(|candidate| pred_dominators.contains(candidate));
-                    }
-                }
-                next.insert(id);
-                if dominators.get(&id) != Some(&next) {
-                    dominators.insert(id, next);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
+        let dominators = Dominators::new(function);
 
         let mut next_id = function
             .blocks
@@ -2964,7 +2893,7 @@ fn insert_safepoint_polls(module: &mut Module) {
         let mut splits = Vec::new();
         for source_index in 0..count {
             let source = function.blocks[source_index].id;
-            if !reachable.contains(&source) {
+            if !dominators.is_reachable(source) {
                 continue;
             }
             let mut back_edges: Vec<BlockId> = function.blocks[source_index]
@@ -2972,11 +2901,7 @@ fn insert_safepoint_polls(module: &mut Module) {
                 .as_ref()
                 .into_iter()
                 .flat_map(Terminator::successors)
-                .filter(|target| {
-                    dominators
-                        .get(&source)
-                        .is_some_and(|set| set.contains(target))
-                })
+                .filter(|&target| dominators.dominates(target, source))
                 .collect();
             back_edges.sort_unstable();
             back_edges.dedup();
