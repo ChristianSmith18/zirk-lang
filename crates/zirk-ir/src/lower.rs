@@ -20311,9 +20311,7 @@ impl<'a> FunctionLowering<'a> {
             // An irrefutable pattern takes the value unconditionally, and
             // anything after it is unreachable. A tuple pattern is not one
             // for a nullable scrutinee, since it never matches `null`.
-            let unconditional = (arm.pattern.is_irrefutable()
-                && !(matches!(arm.pattern, ast::Pattern::Tuple(_))
-                    && matches!(scrutinee_type, IrType::Nullable(_))))
+            let unconditional = self.pattern_is_irrefutable(&arm.pattern, scrutinee_type)
                 || (tuple_match && arm_index + 1 == expr.arms.len());
             let body_block = if unconditional {
                 let block = self.new_block();
@@ -20351,7 +20349,11 @@ impl<'a> FunctionLowering<'a> {
                 // A variant whose tag matched may still have a tuple payload
                 // to test.
                 let body_block = match &arm.pattern {
-                    ast::Pattern::Variant(v) if v.bindings.iter().any(|p| !p.is_irrefutable()) => {
+                    ast::Pattern::Variant(v)
+                        if v.bindings.iter().any(|p| {
+                            !matches!(p, ast::Pattern::Binding(_) | ast::Pattern::Wildcard(_))
+                        }) =>
+                    {
                         self.current = body_block;
                         let (module_id, variant, object) = self.project_variant_payload(
                             v,
@@ -20367,11 +20369,11 @@ impl<'a> FunctionLowering<'a> {
                             [variant as usize]
                             .clone();
                         for (sub_pattern, index) in v.bindings.iter().zip(indices) {
-                            if sub_pattern.is_irrefutable() {
-                                continue;
-                            }
                             let field_ty =
                                 self.module.enums[module_id as usize].fields[index as usize].ty;
+                            if self.pattern_is_irrefutable(sub_pattern, field_ty) {
+                                continue;
+                            }
                             let object = self.emit(InstKind::Load(object_slot), object_ty, span);
                             let value =
                                 self.emit(InstKind::LoadField { object, index }, field_ty, span);
@@ -20458,14 +20460,15 @@ impl<'a> FunctionLowering<'a> {
                 let indices =
                     self.module.enums[module_id as usize].variants[variant as usize].clone();
                 for (sub_pattern, index) in v.bindings.iter().zip(indices) {
-                    if matches!(sub_pattern, ast::Pattern::Wildcard(_)) {
-                        continue;
-                    }
                     let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
-                    let object = self.emit(InstKind::Load(object_slot), object_ty, span);
-                    let value = self.emit(InstKind::LoadField { object, index }, field_ty, span);
-                    let slot = self.spill(value, field_ty, span);
-                    self.lower_pattern_bindings(sub_pattern, slot, field_ty, span);
+                    self.lower_element_binding(
+                        sub_pattern,
+                        object_slot,
+                        object_ty,
+                        index,
+                        field_ty,
+                        span,
+                    );
                 }
             }
 
@@ -20627,6 +20630,22 @@ impl<'a> FunctionLowering<'a> {
         (module_id, variant, object)
     }
 
+    fn pattern_is_irrefutable(&self, pattern: &ast::Pattern, ty: IrType) -> bool {
+        pattern.is_irrefutable(ty, &|ty: IrType| match ty {
+            IrType::Nullable(_) => ast::PatternShape::Nullable,
+            IrType::Value(id) => ast::PatternShape::Tuple(
+                self.module.values[id as usize]
+                    .fields
+                    .iter()
+                    .map(|f| f.ty)
+                    .collect(),
+            ),
+            IrType::Array(id) => ast::PatternShape::Elements(self.module.array_types[id as usize]),
+            IrType::List(id) => ast::PatternShape::Elements(self.module.list_types[id as usize]),
+            _ => ast::PatternShape::Other,
+        })
+    }
+
     /// Tests a pattern, however deeply nested, against the value in `slot`.
     /// Control stays in the current block when it matches and jumps to `fail`
     /// when it does not; nothing is bound.
@@ -20704,10 +20723,10 @@ impl<'a> FunctionLowering<'a> {
                 };
                 let indices = self.module.enums[module_id as usize].variants[tag as usize].clone();
                 for (sub_pattern, index) in v.bindings.iter().zip(indices) {
-                    if sub_pattern.is_irrefutable() {
+                    let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
+                    if self.pattern_is_irrefutable(sub_pattern, field_ty) {
                         continue;
                     }
-                    let field_ty = self.module.enums[module_id as usize].fields[index as usize].ty;
                     let object = self.emit(InstKind::Load(slot), ty, span);
                     let value = self.emit(InstKind::LoadField { object, index }, field_ty, span);
                     let field_slot = self.spill(value, field_ty, span);
@@ -20783,7 +20802,7 @@ impl<'a> FunctionLowering<'a> {
         let fallback_index = expr
             .arms
             .iter()
-            .position(|arm| arm.pattern.is_irrefutable());
+            .position(|arm| self.pattern_is_irrefutable(&arm.pattern, scrutinee_type));
         if fallback_index.is_some_and(|index| index + 1 != expr.arms.len())
             || expr
                 .arms
@@ -23526,7 +23545,7 @@ impl<'a> FunctionLowering<'a> {
             ast::Pattern::Wildcard(_) => {}
             ast::Pattern::Tuple(t) => {
                 let IrType::Value(layout_id) = scrutinee_type else {
-                    return;
+                    unreachable!("a tuple pattern only binds a value known to be present")
                 };
                 let layout = self.module.values[layout_id as usize].clone();
                 for (sub_pattern, (index, field)) in

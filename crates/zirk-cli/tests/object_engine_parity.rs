@@ -2334,3 +2334,56 @@ main();
         "scrutinee evaluated\ntwo\norigin\nx=4\ny=5\npoint 6 7\n3210\nzero a\nx 3\ny=3\nno\nno\ndot\nexact\ngreen 9\nother z\nnone\nno number\nfive\nno text\nboth\n1\n0\none uno\ndos\nnone\nn199s199200\n321\n3\nnull\nother\n",
     );
 }
+
+#[test]
+fn tuple_patterns_skip_null_at_any_depth_in_native_and_interpreter() {
+    assert_parity(
+        "tuple_patterns_null",
+        r#"import { stdout } from std.io;
+enum Box<T> { Some(v: T), None }
+fn pick(n: Int32) {
+    if n == 0 {
+        return null;
+    }
+    return (n, n + 1);
+}
+fn nested(n: Int32): Void {
+    inmut t = (pick(n), 7);
+    match t {
+        ((a, b), c) => stdout.println(a + b + c),
+        _ => stdout.println("nested null"),
+    }
+}
+fn payload(n: Int32): Void {
+    inmut x = Box.Some(pick(n));
+    match x {
+        Box.Some((a, b)) => stdout.println(a + b),
+        _ => stdout.println("payload null"),
+    }
+    match x {
+        Box.Some((2, b)) => stdout.println(b),
+        Box.Some((a, _)) => stdout.println(a),
+        Box.Some(_) => stdout.println("explicit null"),
+        Box.None => stdout.println("none"),
+    }
+}
+fn deep(n: Int32): Void {
+    match Box.Some((pick(n), 7)) {
+        Box.Some(((2, b), _)) => stdout.println(b),
+        Box.Some(((a, _), c)) => stdout.println(a + c),
+        _ => stdout.println("deep null"),
+    }
+}
+fn main(): Void {
+    nested(0);
+    nested(1);
+    payload(0);
+    payload(2);
+    deep(0);
+    deep(1);
+}
+main();
+"#,
+        "nested null\n10\npayload null\nexplicit null\n5\n3\ndeep null\n8\n",
+    );
+}

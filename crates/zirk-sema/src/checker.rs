@@ -19941,17 +19941,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        // Only irrefutable patterns are allowed in a declaration, and a tuple
-        // pattern needs an initializer to destructure.
-        if !stmt.pattern.is_irrefutable() {
-            self.error(
-                codes::TYPE_MISMATCH,
-                stmt.pattern.span(),
-                "a variable declaration must use an irrefutable pattern",
-                "only names, wildcards, and tuple patterns are allowed here",
-                None,
-            );
-        }
+        // A tuple pattern needs an initializer to destructure.
         if matches!(stmt.pattern, Pattern::Tuple(_)) && stmt.init.is_none() {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -20101,6 +20091,7 @@ impl<'a> Checker<'a> {
         let mut covered = Vec::new();
         let mut has_wildcard = false;
         let mut bindings = Vec::new();
+        let diagnostics_before = self.sink.len();
         self.check_pattern(
             &stmt.pattern,
             ty,
@@ -20108,6 +20099,18 @@ impl<'a> Checker<'a> {
             &mut has_wildcard,
             &mut bindings,
         );
+        // Only irrefutable patterns are allowed in a declaration. A pattern
+        // of the wrong type was already reported above.
+        if self.sink.len() == diagnostics_before && !self.pattern_is_irrefutable(&stmt.pattern, ty)
+        {
+            self.error(
+                codes::TYPE_MISMATCH,
+                stmt.pattern.span(),
+                "a variable declaration must use an irrefutable pattern",
+                "only names, wildcards, and tuple patterns are allowed here, and a tuple pattern never matches `null`",
+                Some("handle the `null` case with `match` first".into()),
+            );
+        }
 
         for binding in &mut bindings {
             binding.mutability = stmt.mutability;
@@ -25845,7 +25848,15 @@ impl<'a> Checker<'a> {
 
         // Only an exhaustive match can guarantee anything: with a case left
         // uncovered, execution can fall past it.
-        let covers_everything = expr.arms.iter().any(|a| a.pattern.is_irrefutable())
+        let scrutinee = self
+            .matches
+            .get(&expr.span)
+            .copied()
+            .unwrap_or(Type::UNKNOWN);
+        let covers_everything = expr
+            .arms
+            .iter()
+            .any(|a| self.pattern_is_irrefutable(&a.pattern, scrutinee))
             || self.tuple_matches.contains(&expr.span)
             || self.matches.get(&expr.span).is_some_and(|scrutinee| {
                 matches!(scrutinee.base, Base::Enum(_)) && !scrutinee.nullable
@@ -26011,6 +26022,14 @@ impl<'a> Checker<'a> {
         }
 
         if let Some(error) = &expr.error {
+            // This branch binds its pattern without testing it.
+            if tuple_match::contains_tuple(&error.pattern) {
+                self.not_lowered(
+                    error.pattern.span(),
+                    "a tuple pattern in a resource `error` branch",
+                    "bind the value to a name and destructure it in the branch's body",
+                );
+            }
             let mut covered = Vec::new();
             let mut has_wildcard = false;
             let mut bindings = Vec::new();
@@ -26536,10 +26555,9 @@ impl<'a> Checker<'a> {
                     .and_then(|enum_type| enum_type.variant(&variant.variant.name))
                     .is_some_and(|variant_info| {
                         variant_info.associated.is_empty()
-                            || variant
-                                .bindings
-                                .iter()
-                                .all(|binding| binding.is_irrefutable())
+                            || variant.bindings.iter().all(|binding| {
+                                matches!(binding, Pattern::Binding(_) | Pattern::Wildcard(_))
+                            })
                     })
             }
             _ => false,
@@ -26823,7 +26841,7 @@ impl<'a> Checker<'a> {
                 }
                 // A tuple pattern never matches `null`, so it leaves that
                 // case to a sibling arm and binds the elements as declared.
-                if pattern.is_irrefutable() && !scrutinee.nullable {
+                if self.pattern_is_irrefutable(pattern, scrutinee) {
                     *has_wildcard = true;
                 }
                 for (sub, &element) in t.elements.iter().zip(element_types.iter()) {
@@ -26874,7 +26892,7 @@ impl<'a> Checker<'a> {
                     );
                     return;
                 };
-                if pattern.is_irrefutable() {
+                if self.pattern_is_irrefutable(pattern, scrutinee) {
                     *has_wildcard = true;
                 }
                 let element = if scrutinee.nullable {
@@ -27108,7 +27126,8 @@ impl<'a> Checker<'a> {
             || pattern
                 .bindings
                 .iter()
-                .all(|binding| binding.is_irrefutable());
+                .zip(&associated)
+                .all(|(binding, field)| self.pattern_is_irrefutable(binding, field.ty));
         let coverage_key = Self::enum_variant_coverage_key(index as u32, &pattern.variant.name);
         if covers_variant && !covered.contains(&coverage_key) {
             covered.push(coverage_key);
@@ -27135,6 +27154,24 @@ impl<'a> Checker<'a> {
                 }
             }
         }
+    }
+
+    fn pattern_is_irrefutable(&self, pattern: &Pattern, ty: Type) -> bool {
+        pattern.is_irrefutable(ty, &|ty: Type| {
+            if ty.is_unknown() {
+                PatternShape::Unknown
+            } else if ty.admits_null() {
+                PatternShape::Nullable
+            } else if let Base::Tuple(id) = ty.base {
+                PatternShape::Tuple(self.tuple_types[id as usize].elements.clone())
+            } else if let Base::Array(id) = ty.base {
+                PatternShape::Elements(self.array_types[id as usize])
+            } else if let Base::List(id) = ty.base {
+                PatternShape::Elements(self.list_types[id as usize])
+            } else {
+                PatternShape::Other
+            }
+        })
     }
 
     /// Rejects a refutable element pattern whose value cannot yet be tested.

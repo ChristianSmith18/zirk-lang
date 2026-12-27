@@ -1926,6 +1926,19 @@ impl ArmBody {
     }
 }
 
+/// What [`Pattern::is_irrefutable`] needs to know about a matched type.
+pub enum PatternShape<T> {
+    /// The value may be `null`.
+    Nullable,
+    /// A tuple, with its element types.
+    Tuple(Vec<T>),
+    /// An ordered collection of one element type.
+    Elements(T),
+    /// A type that is already in error.
+    Unknown,
+    Other,
+}
+
 /// A pattern of a `match` arm.
 ///
 /// Destructuring and patterns over unions need records and unions, which are
@@ -1995,14 +2008,42 @@ impl Pattern {
     }
 
     /// Whether the pattern matches every possible value.
-    pub fn is_irrefutable(&self) -> bool {
+    /// Whether this pattern matches every value of `ty`, described by
+    /// `shape`. It depends on the type: a tuple or collection pattern never
+    /// matches `null`, at any depth.
+    pub fn is_irrefutable<T: Copy>(&self, ty: T, shape: &impl Fn(T) -> PatternShape<T>) -> bool {
         match self {
             Pattern::Wildcard(_) | Pattern::Binding(_) => true,
-            Pattern::Tuple(t) => t.elements.iter().all(|p| p.is_irrefutable()),
+            Pattern::Tuple(t) => match shape(ty) {
+                PatternShape::Tuple(elements) => {
+                    elements.len() == t.elements.len()
+                        && t.elements
+                            .iter()
+                            .zip(elements)
+                            .all(|(p, element)| p.is_irrefutable(element, shape))
+                }
+                PatternShape::Unknown => true,
+                _ => false,
+            },
             Pattern::Collection(c) => {
-                c.elements.iter().all(|p| p.is_irrefutable()) && c.rest.is_some()
+                c.rest.is_some()
+                    && match shape(ty) {
+                        PatternShape::Elements(element) => {
+                            c.elements.iter().all(|p| p.is_irrefutable(element, shape))
+                        }
+                        PatternShape::Nullable => false,
+                        PatternShape::Unknown => true,
+                        _ => c
+                            .elements
+                            .iter()
+                            .all(|p| matches!(p, Pattern::Wildcard(_) | Pattern::Binding(_))),
+                    }
             }
-            Pattern::Object(r) => r.fields.iter().all(|f| f.is_irrefutable()) && r.rest.is_some(),
+            Pattern::Object(r) => {
+                !matches!(shape(ty), PatternShape::Nullable)
+                    && r.fields.iter().all(|f| f.is_irrefutable())
+                    && r.rest.is_some()
+            }
             _ => false,
         }
     }

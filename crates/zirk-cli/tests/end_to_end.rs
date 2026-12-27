@@ -1955,6 +1955,33 @@ fn tuple_match_reports_missing_combinations_and_unreachable_arms() {
 }
 
 #[test]
+fn declarations_reject_tuple_patterns_over_nullable_values_at_any_depth() {
+    let cases = [
+        "inmut (a, b) = pick(0);",
+        "inmut ((a, b), c) = (pick(0), 7);",
+        "inmut (((a, b), d), c) = ((pick(0), 1), 7);",
+        "inmut [(a, b), ...rest] = [pick(0)];",
+    ];
+    for (index, declaration) in cases.into_iter().enumerate() {
+        let source = format!(
+            "fn pick(n: Int32) {{ if n == 0 {{ return null; }} return (n, n); }}\n{declaration}\n"
+        );
+        let output = crate_of(
+            &format!("nullable_tuple_declaration_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{declaration}");
+        assert!(
+            output
+                .stderr
+                .contains("a variable declaration must use an irrefutable pattern"),
+            "{declaration}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
 fn tuple_elements_may_open_blocks_of_their_own() {
     let output = crate_of(
         "tuple_elements_with_guards",
