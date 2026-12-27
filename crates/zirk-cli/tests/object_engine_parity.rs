@@ -2706,3 +2706,30 @@ fn alias_parameter_heads_match_native_and_interpreter() {
         include_str!("corpus/valid/alias_parameter_heads.out"),
     );
 }
+
+#[test]
+fn list_value_removal_match_native_and_interpreter() {
+    assert_parity(
+        "list_value_removal",
+        include_str!("corpus/valid/list_value_removal.zrk"),
+        include_str!("corpus/valid/list_value_removal.out"),
+    );
+}
+
+#[test]
+fn alias_shape_arguments_match_native_and_interpreter() {
+    assert_parity(
+        "alias_shape_arguments",
+        include_str!("corpus/valid/alias_shape_arguments.zrk"),
+        include_str!("corpus/valid/alias_shape_arguments.out"),
+    );
+}
+
+#[test]
+fn range_map_values_match_native_and_interpreter() {
+    assert_parity(
+        "range_map_values",
+        include_str!("corpus/valid/range_map_values.zrk"),
+        include_str!("corpus/valid/range_map_values.out"),
+    );
+}

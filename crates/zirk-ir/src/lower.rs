@@ -6212,6 +6212,29 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
     }
 }
 
+/// The first member of a written union or intersection, on its own. It is
+/// held by the reference itself, except an object shape, which only the
+/// reference's type expression keeps.
+fn first_written_member(reference: &ast::TypeRef) -> ast::TypeRef {
+    let mut first = reference.clone();
+    if first.intersection_with.is_empty() {
+        first.union_with.clear();
+    } else {
+        first.intersection_with.clear();
+    }
+    let mut expression = reference.expression.as_deref();
+    while let Some(
+        ast::TypeExpr::Union { members, .. } | ast::TypeExpr::Intersection { members, .. },
+    ) = expression
+    {
+        expression = members.first();
+    }
+    first.expression = expression
+        .filter(|expression| matches!(expression, ast::TypeExpr::Object { .. }))
+        .map(|expression| Box::new(expression.clone()));
+    first
+}
+
 impl<'a> FunctionLowering<'a> {
     /// Returns a direct `Concurrent.of` call and its optional timeout duration
     /// from a checked terminal. Lowering reads the original AST so duration
@@ -6676,9 +6699,7 @@ impl<'a> FunctionLowering<'a> {
     /// members after generic substitution. An intersection that still names a
     /// type parameter is not compilable, so it never gets here.
     fn resolve_written_intersection(&self, reference: &ast::TypeRef) -> Type {
-        let mut first = reference.clone();
-        first.intersection_with.clear();
-        first.expression = None;
+        let first = first_written_member(reference);
         let members: Vec<Base> = std::iter::once(&first)
             .chain(reference.intersection_with.iter())
             .map(|member| self.resolve_written_type(member).base)
@@ -6827,9 +6848,7 @@ impl<'a> FunctionLowering<'a> {
         // against the checker's already-normalized table so layout ids stay
         // identical across signatures, fields, collections, and captures.
         if !reference.union_with.is_empty() {
-            let mut first = reference.clone();
-            first.union_with.clear();
-            first.expression = None;
+            let first = first_written_member(reference);
             let members = std::iter::once(first)
                 .chain(reference.union_with.iter().cloned())
                 .map(|member| self.resolve_written_type(&member))
@@ -30194,26 +30213,46 @@ impl<'a> FunctionLowering<'a> {
             ("remove", 1, IrType::List(_)) => {
                 let receiver_ty = self.value_types[&receiver.0];
                 let element_ty = self.array_list_element_type(receiver_ty);
-                let arg_ty = self.type_of(&call.args[0].value, call.args[0].value.span());
+                // The checked type of an integer argument: a call or a tuple has
+                // no IR type before it is lowered.
+                let integer = self
+                    .checked
+                    .expr_types
+                    .get(&call.args[0].value.span())
+                    .map(|ty| {
+                        substitute_specialized_type(self.checked, *ty, &self.type_substitution)
+                    })
+                    .filter(|ty| matches!(ty.base, Base::Int(_)) && !ty.nullable);
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
-                if arg_ty == element_ty {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
-                        span,
-                    ))
-                } else if matches!(arg_ty, IrType::Int(_)) {
+                // An integer of another type than the elements is a position,
+                // also when a nullable or union element could hold it.
+                let is_index = integer.is_some_and(|ty| self.ir_type(ty) != element_ty);
+                if is_index {
                     let index = self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::I64));
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     Some(self.emit(InstKind::ListRemove { receiver, index }, IrType::Void, span))
                 } else {
-                    let value = self.lower_expr_as(&call.args[0].value, element_ty);
-                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-                    Some(self.emit(
-                        InstKind::ListRemoveValue { receiver, value },
-                        IrType::Boolean,
+                    let needle = self.lower_expr_as(&call.args[0].value, element_ty);
+                    // Unions have no `==` to call; the runtime compares them.
+                    if matches!(
+                        element_ty,
+                        IrType::Union(_) | IrType::Nullable(Nullable::Union(_))
+                    ) {
+                        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+                        return Some(self.emit(
+                            InstKind::ListRemoveValue {
+                                receiver,
+                                value: needle,
+                            },
+                            IrType::Boolean,
+                            span,
+                        ));
+                    }
+                    Some(self.lower_sequence_remove_value(
+                        receiver_slot,
+                        receiver_ty,
+                        (element_ty, element_sema),
+                        needle,
                         span,
                     ))
                 }
@@ -32071,6 +32110,98 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(header));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), IrType::Boolean, span)
+    }
+
+    /// `list.remove(value)`: removes the first element that is `==` to
+    /// `needle`, the one `contains` finds, and reports whether there was one.
+    fn lower_sequence_remove_value(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        (element_ty, element_sema): (IrType, Option<Type>),
+        needle: Operand,
+        span: Span,
+    ) -> Operand {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let needle_slot = self.spill(needle, element_ty, span);
+        let zero = self.emit(InstKind::ConstInt(0), index_ty, span);
+        let index = self.spill(zero, index_ty, span);
+        let absent = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
+        let removed = self.spill(absent, IrType::Boolean, span);
+        let header = self.new_block();
+        let body = self.new_block();
+        let step = self.new_block();
+        let found = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Jump(header));
+
+        self.current = header;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let length = self.sequence_length(receiver, receiver_ty, span);
+        let more = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: position,
+                right: length,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: more,
+            then_block: body,
+            else_block: done,
+        });
+
+        self.current = body;
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let element = self.sequence_load(receiver, position, element_ty, span);
+        let needle = self.emit(InstKind::Load(needle_slot), element_ty, span);
+        let equal = self.emit_element_equals((element_ty, element_sema), element, needle, span);
+        self.terminate(Terminator::Branch {
+            condition: equal,
+            then_block: found,
+            else_block: step,
+        });
+
+        self.current = found;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let position = self.emit(
+            InstKind::IntCast(position),
+            IrType::Int(IntWidth::I64),
+            span,
+        );
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        self.emit_effect(
+            InstKind::ListRemove {
+                receiver,
+                index: position,
+            },
+            span,
+        );
+        let present = self.emit(InstKind::ConstBool(true), IrType::Boolean, span);
+        self.emit_effect(InstKind::Store(removed, present), span);
+        self.terminate(Terminator::Jump(done));
+
+        self.current = step;
+        let position = self.emit(InstKind::Load(index), index_ty, span);
+        let one = self.emit(InstKind::ConstInt(1), index_ty, span);
+        let next = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Add,
+                left: position,
+                right: one,
+            },
+            index_ty,
+            span,
+        );
+        self.emit_effect(InstKind::Store(index, next), span);
+        self.terminate(Terminator::Jump(header));
+
+        self.current = done;
+        self.emit(InstKind::Load(removed), IrType::Boolean, span)
     }
 
     fn lower_sequence_reverse(

@@ -733,7 +733,18 @@ fn substitute_alias_type_expr(
             reference.function = function.clone();
             reference.fixed_size = fixed_size.clone();
             reference.template = template.clone();
-            substitute_alias_type_ref(&reference, bindings).to_type_expr()
+            let substituted = substitute_alias_type_ref(&reference, bindings);
+            let expression = substituted.to_type_expr();
+            // Only a named atom carries `?`, so a composite argument takes
+            // `Null` as a further member.
+            if !substituted.nullable || matches!(expression, TypeExpr::Named { .. }) {
+                return expression;
+            }
+            let null = TypeRef::new("Null".to_string(), *span).to_type_expr();
+            TypeExpr::Union {
+                members: vec![expression, null],
+                span: *span,
+            }
         }
         TypeExpr::Union { members, span } => TypeExpr::Union {
             members: members
@@ -14121,8 +14132,14 @@ impl<'a> Checker<'a> {
     fn resolve_type(&mut self, reference: &TypeRef) -> Type {
         if let Some(expression) = reference.expression.as_deref() {
             match expression {
+                // `T?` is still nullable when `T` stands for a composite.
                 TypeExpr::Union { members, span } => {
-                    return self.resolve_union_expression(members, *span);
+                    let ty = self.resolve_union_expression(members, *span);
+                    return if reference.nullable {
+                        ty.as_nullable()
+                    } else {
+                        ty
+                    };
                 }
                 TypeExpr::Intersection { members, span } => {
                     return self.resolve_intersection_expression(members, *span);
@@ -14131,7 +14148,12 @@ impl<'a> Checker<'a> {
                     return self.resolve_type_expression(expression);
                 }
                 TypeExpr::Object { properties, span } => {
-                    return self.resolve_structural_type(properties, *span);
+                    let ty = self.resolve_structural_type(properties, *span);
+                    return if reference.nullable {
+                        ty.as_nullable()
+                    } else {
+                        ty
+                    };
                 }
                 TypeExpr::Value { value, span } => {
                     return self.resolve_singleton_literal(value, *span);
@@ -14413,6 +14435,12 @@ impl<'a> Checker<'a> {
                 .charge_normalization_member(&mut budget, Self::type_expression_span(expression))
             {
                 return Type::UNKNOWN;
+            }
+            if matches!(expression, TypeExpr::Named { name, arguments, .. }
+                if name == "Null" && arguments.is_empty())
+            {
+                nullable = true;
+                continue;
             }
             let resolved = self.resolve_type_expression(expression);
             if resolved.nullable {
@@ -34382,7 +34410,11 @@ impl<'a> Checker<'a> {
                     return Some(Type::VOID);
                 }
                 let arg = self.check_expr(&expr.args[0].value);
-                if !arg.is_unknown() && !element.accepts(arg) && !matches!(arg.base, Base::Int(_)) {
+                if !arg.is_unknown()
+                    && !matches!(arg.base, Base::Int(_))
+                    && !element.accepts(arg)
+                    && self.assignable_relation(element, arg) != Ok(true)
+                {
                     self.error(
                         codes::TYPE_MISMATCH,
                         expr.args[0].value.span(),
@@ -34390,6 +34422,9 @@ impl<'a> Checker<'a> {
                         format!("found {}", self.name(arg)),
                         None,
                     );
+                }
+                if !arg.is_unknown() && element.accepts(arg) {
+                    self.reject_element_equals(element, expr.span);
                 }
                 Some(Type::BOOLEAN)
             }
