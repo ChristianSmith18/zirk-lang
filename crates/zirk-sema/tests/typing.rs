@@ -13173,3 +13173,26 @@ fn array_and_list_constructors_infer_their_element_type() {
     let output = rejected_body("inmut names = List();");
     assert!(output.contains("needs a known element type"), "{output}");
 }
+
+#[test]
+fn a_nullable_value_cannot_be_looped_over() {
+    let output = rejected(
+        "fn walk(pairs: Result<List<Int32>, LookupError>): Void { for value in pairs { } }\n\
+         fn main(): Void { }",
+    );
+    assert!(
+        output.contains("E0414") || output.contains("E0403"),
+        "{output}"
+    );
+}
+
+#[test]
+fn collections_can_be_compared_by_identity() {
+    accepted(
+        "fn main(): Void {\n\
+             mut a: List<Int32> = [1];\n\
+             mut b: List<Int32> = a;\n\
+             inmut same: Boolean = a is b;\n\
+         }",
+    );
+}

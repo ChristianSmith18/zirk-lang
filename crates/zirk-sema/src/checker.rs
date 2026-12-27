@@ -22690,7 +22690,13 @@ impl<'a> Checker<'a> {
     /// written `implements Iterable<Int32>` it does not have — nothing
     /// changes for it, and Phase 2's corpus keeps compiling unmodified.
     fn element_type(&mut self, iterable: Type, span: Span) -> Type {
-        let mut found = self.element_type_of(iterable);
+        // A value that may be null cannot be looped over; this also covers a
+        // `Result` read where its value is expected.
+        let mut found = if iterable.nullable {
+            None
+        } else {
+            self.element_type_of(iterable)
+        };
         if found.is_none() {
             found = self.iterator_element(iterable);
             if found.is_some() {
@@ -24774,6 +24780,16 @@ impl<'a> Checker<'a> {
                     // is comparing two values of the *same* callable shape,
                     // not deciding cross-shape compatibility.
                     Base::Contract(_) | Base::Object | Base::String | Base::Function(_) => true,
+                    // Collections are managed references: assignment aliases
+                    // them, so two names can be asked whether they share one.
+                    Base::Array(_)
+                    | Base::List(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_) => true,
                     Base::Intersection(id) => {
                         self.intersections[id as usize].iter().all(|member| {
                             matches!(

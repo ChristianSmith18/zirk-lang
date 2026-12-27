@@ -4035,11 +4035,14 @@ impl<'a> Parser<'a> {
             return self.parse_multi_let(start, mutability, first.clone());
         }
 
-        let ty = if self.eat(&TokenKind::Colon) {
+        let mut ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
             None
         };
+        if let Some(ty) = &mut ty {
+            self.parse_parenthesized_array_size(ty);
+        }
 
         let init = if self.eat(&TokenKind::Assign) {
             Some(self.parse_expr()?)
@@ -4076,6 +4079,26 @@ impl<'a> Parser<'a> {
             init,
             span: start.to(end),
         }))
+    }
+
+    /// `Array<T>(n)` in a declaration: the same allocation as `T[n]`. Without
+    /// this, `(n)` would be read as a statement of its own.
+    fn parse_parenthesized_array_size(&mut self, ty: &mut TypeRef) {
+        if ty.name != "Array"
+            || ty.arguments.len() != 1
+            || ty.fixed_size.is_some()
+            || !matches!(self.peek(), TokenKind::LParen)
+            || !matches!(self.peek_at(2), TokenKind::RParen)
+        {
+            return;
+        }
+        let &TokenKind::Integer(value) = self.peek_at(1) else {
+            return;
+        };
+        self.pos += 1; // `(`
+        let span = self.peek_span();
+        self.pos += 2; // the size and `)`
+        ty.fixed_size = Some(IntLit { value, span });
     }
 
     /// `mut first, second: String = a, b;` — the comma-grouped form of

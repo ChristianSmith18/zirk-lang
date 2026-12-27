@@ -20898,6 +20898,13 @@ impl<'a> FunctionLowering<'a> {
         });
 
         match &*expr.body {
+            // A `Void` expression body is run for its effect; it has no value.
+            ast::LambdaBody::Expr(e) if returns == IrType::Void => {
+                if !inner.lower_discarded_result(e, e.span()) {
+                    inner.lower_expr_for_effect(e);
+                }
+                inner.terminate(Terminator::Return(None));
+            }
             ast::LambdaBody::Expr(e) => {
                 let value = inner.lower_expr_as(e, returns);
                 inner.terminate(Terminator::Return(Some(value)));
