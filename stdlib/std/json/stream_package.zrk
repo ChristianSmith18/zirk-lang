@@ -1,0 +1,5 @@
+package std.json;
+
+// Loaded only for an import of `std.json::stream`, so that `std.json::json`
+// brings in no filesystem code.
+share mod stream from "./stream";

@@ -94,6 +94,17 @@ pub enum JsonStreamFormat {
     Canonical,
 }
 
+/// Creates a writer handle that needs no thread, for hosts such as the browser.
+/// The bytes and errors are those of [`stream_writer_create`]; the output is
+/// held in memory, bounded by the document limit.
+pub fn stream_writer_create_inline(
+    value: serde_json::Value,
+    limits: JsonLimits,
+    format: JsonStreamFormat,
+) -> Result<u64, JsonStreamError> {
+    register_writer(JsonStreamWriter::new_inline(value, limits, format)?)
+}
+
 /// Creates a pull-based writer handle. Serialization runs against a bounded
 /// one-chunk channel, so the complete output document is never materialized.
 pub fn stream_writer_create(
@@ -101,7 +112,10 @@ pub fn stream_writer_create(
     limits: JsonLimits,
     format: JsonStreamFormat,
 ) -> Result<u64, JsonStreamError> {
-    let writer = JsonStreamWriter::new(value, limits, format)?;
+    register_writer(JsonStreamWriter::new(value, limits, format)?)
+}
+
+fn register_writer(writer: JsonStreamWriter) -> Result<u64, JsonStreamError> {
     let handle = NEXT_STREAM_WRITER_HANDLE.fetch_add(1, Ordering::Relaxed);
     if handle == 0 || handle >= u64::MAX - 1 {
         return Err(JsonStreamError::Allocation);
@@ -185,7 +199,17 @@ pub fn stream_writer_cancel(handle: u64) -> Result<(), JsonStreamError> {
 /// adapters. Input is parsed as it is pushed and the registry owns at most one
 /// queued chunk plus the final JSON value tree.
 pub fn stream_reader_create(limits: JsonLimits) -> Result<u64, JsonStreamError> {
-    let reader = JsonStreamReader::new(limits)?;
+    register_reader(JsonStreamReader::new(limits)?)
+}
+
+/// Creates a reader handle that needs no thread, for hosts such as the browser.
+/// Values, limits, and errors are those of [`stream_reader_create`]; the input
+/// is held until [`stream_reader_finish`], bounded by the document limit.
+pub fn stream_reader_create_inline(limits: JsonLimits) -> Result<u64, JsonStreamError> {
+    register_reader(JsonStreamReader::new_inline(limits)?)
+}
+
+fn register_reader(reader: JsonStreamReader) -> Result<u64, JsonStreamError> {
     let handle = NEXT_STREAM_READER_HANDLE.fetch_add(1, Ordering::Relaxed);
     if handle == 0 || handle == u64::MAX {
         return Err(JsonStreamError::Allocation);
@@ -242,6 +266,8 @@ pub struct JsonStreamReader {
     cancelled: Arc<AtomicBool>,
     bytes_pushed: usize,
     parser: Option<JoinHandle<Result<serde_json::Value, JsonStreamError>>>,
+    /// The input of a reader without a parser thread, with its limits.
+    held: Option<(Vec<u8>, JsonLimits)>,
     document_limit: usize,
 }
 
@@ -265,6 +291,20 @@ impl JsonStreamReader {
             cancelled,
             bytes_pushed: 0,
             parser: Some(parser),
+            held: None,
+            document_limit: limits.max_document_bytes,
+        })
+    }
+
+    /// A reader that parses on `finish`, on the calling thread.
+    pub fn new_inline(limits: JsonLimits) -> Result<Self, JsonStreamError> {
+        validate_limits(limits).map_err(JsonStreamError::Validation)?;
+        Ok(Self {
+            sender: None,
+            cancelled: Arc::new(AtomicBool::new(false)),
+            bytes_pushed: 0,
+            parser: None,
+            held: Some((Vec::new(), limits)),
             document_limit: limits.max_document_bytes,
         })
     }
@@ -272,7 +312,8 @@ impl JsonStreamReader {
     /// Appends one bounded source chunk. A chunk over 64 KiB or any input
     /// beyond the configured document ceiling is rejected before copying it.
     pub fn push_chunk(&mut self, chunk: &[u8]) -> Result<(), JsonStreamError> {
-        if self.cancelled.load(Ordering::Acquire) || self.sender.is_none() {
+        if self.cancelled.load(Ordering::Acquire) || (self.sender.is_none() && self.held.is_none())
+        {
             return Err(JsonStreamError::Cancelled);
         }
         if chunk.len() > JSON_STREAM_CHUNK_BYTES {
@@ -288,16 +329,25 @@ impl JsonStreamReader {
                 JsonValidationError::DocumentTooLarge,
             ));
         }
+        if let Some((held, _)) = &mut self.held {
+            held.try_reserve(chunk.len())
+                .map_err(|_| JsonStreamError::Allocation)?;
+            held.extend_from_slice(chunk);
+            self.bytes_pushed = total;
+            return Ok(());
+        }
         let mut owned = Vec::new();
         owned
             .try_reserve_exact(chunk.len())
             .map_err(|_| JsonStreamError::Allocation)?;
         owned.extend_from_slice(chunk);
-        self.sender
+        // A parser that already rejected the document stops receiving. Whether
+        // it has done so yet depends on timing, so `finish` alone reports it.
+        let _ = self
+            .sender
             .as_ref()
             .expect("reader sender checked above")
-            .send(Some(owned))
-            .map_err(|_| JsonStreamError::Io)?;
+            .send(Some(owned));
         self.bytes_pushed = total;
         Ok(())
     }
@@ -307,6 +357,7 @@ impl JsonStreamReader {
     pub fn cancel(&mut self) {
         self.cancelled.store(true, Ordering::Release);
         self.sender.take();
+        self.held.take();
     }
 
     /// Completes the input and parses one entire strict JSON document.
@@ -320,6 +371,9 @@ impl JsonStreamReader {
             return Err(JsonStreamError::Cancelled);
         }
         self.sender.take();
+        if let Some((held, limits)) = self.held.take() {
+            return parse_reader_with_limits(&mut held.as_slice(), limits, cancelled);
+        }
         self.parser
             .take()
             .expect("stream parser is present until finish")
@@ -351,6 +405,8 @@ pub struct JsonStreamWriter {
     worker: Option<JoinHandle<()>>,
     pending: VecDeque<u8>,
     pending_chunk: Option<String>,
+    /// The error that ends the output of a writer without a thread.
+    failure: Option<JsonStreamError>,
     finished: bool,
     cancelled: Arc<AtomicBool>,
 }
@@ -398,8 +454,47 @@ impl JsonStreamWriter {
             worker: Some(worker),
             pending: VecDeque::new(),
             pending_chunk: None,
+            failure: None,
             finished: false,
             cancelled,
+        })
+    }
+
+    /// A writer that serializes at once, on the calling thread.
+    pub fn new_inline(
+        value: serde_json::Value,
+        limits: JsonLimits,
+        format: JsonStreamFormat,
+    ) -> Result<Self, JsonStreamError> {
+        validate_limits(limits).map_err(JsonStreamError::Validation)?;
+        validate_value_limits(&value, limits, 0).map_err(JsonStreamError::Validation)?;
+        if matches!(format, JsonStreamFormat::Canonical) {
+            validate_canonical_numbers(&value).map_err(JsonStreamError::Validation)?;
+        }
+        let mut output = Vec::new();
+        let result = match format {
+            JsonStreamFormat::Compact => {
+                write_value_with_limits(&mut output, &value, limits, || false)
+            }
+            JsonStreamFormat::Pretty => {
+                write_pretty_value_with_limits(&mut output, &value, limits, || false)
+            }
+            JsonStreamFormat::Canonical => {
+                write_canonical_value_with_limits(&mut output, &value, limits, || false)
+            }
+        };
+        if result.is_err() {
+            // A threaded writer releases only whole blocks before an error.
+            output.truncate(output.len() / JSON_STREAM_CHUNK_BYTES * JSON_STREAM_CHUNK_BYTES);
+        }
+        Ok(Self {
+            receiver: None,
+            worker: None,
+            pending: output.into(),
+            pending_chunk: None,
+            failure: result.err(),
+            finished: false,
+            cancelled: Arc::new(AtomicBool::new(false)),
         })
     }
 
@@ -443,6 +538,14 @@ impl JsonStreamWriter {
                     Err(error) if error.error_len().is_none() => {}
                     Err(_) => return Err(JsonStreamError::Io),
                 }
+            }
+            if self.receiver.is_none() {
+                self.finished = true;
+                self.pending.clear();
+                return match self.failure.take() {
+                    Some(error) => Err(error),
+                    None => Ok(None),
+                };
             }
             match self
                 .receiver
@@ -3455,5 +3558,103 @@ mod tests {
                 Err(error) => assert_eq!(format!("{error:?}"), expected, "{id}"),
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod inline_stream_tests {
+    use super::*;
+
+    fn read(
+        chunks: &[&[u8]],
+        inline: bool,
+        limits: JsonLimits,
+    ) -> Result<serde_json::Value, JsonStreamError> {
+        let mut reader = if inline {
+            JsonStreamReader::new_inline(limits)?
+        } else {
+            JsonStreamReader::new(limits)?
+        };
+        for chunk in chunks {
+            reader.push_chunk(chunk)?;
+        }
+        reader.finish(|| false)
+    }
+
+    fn write(
+        value: &serde_json::Value,
+        inline: bool,
+        size: usize,
+        limits: JsonLimits,
+    ) -> (String, Option<JsonStreamError>) {
+        let new = if inline {
+            JsonStreamWriter::new_inline
+        } else {
+            JsonStreamWriter::new
+        };
+        let mut writer = match new(value.clone(), limits, JsonStreamFormat::Compact) {
+            Ok(writer) => writer,
+            Err(error) => return (String::new(), Some(error)),
+        };
+        let mut output = String::new();
+        loop {
+            match writer.next_chunk(size) {
+                Ok(Some(chunk)) => output.push_str(&chunk),
+                Ok(None) => return (output, None),
+                Err(error) => return (output, Some(error)),
+            }
+        }
+    }
+
+    #[test]
+    fn both_readers_agree_at_every_split_point_and_on_every_error() {
+        let limits = JsonLimits::default();
+        let document = r#"{"a":"é\u00e9\n","b":[1.5,true,null,"𝄞"]}"#.as_bytes();
+        let whole = read(&[document], false, limits).unwrap();
+        for split in 0..=document.len() {
+            for inline in [false, true] {
+                let chunks = [&document[..split], &document[split..]];
+                assert_eq!(
+                    read(&chunks, inline, limits).unwrap(),
+                    whole,
+                    "split {split}"
+                );
+            }
+        }
+        let small = JsonLimits {
+            max_nesting_depth: 2,
+            max_string_bytes: 3,
+            max_container_items: 2,
+            ..limits
+        };
+        for invalid in ["", "{", "[1,]", "[[[1]]]", "\"long\"", "[1,2,3]", "1 2"] {
+            let chunks = [invalid.as_bytes()];
+            let threaded = read(&chunks, false, small);
+            assert!(threaded.is_err(), "{invalid}");
+            assert_eq!(read(&chunks, true, small), threaded, "{invalid}");
+        }
+    }
+
+    #[test]
+    fn both_writers_produce_the_same_bytes_and_errors() {
+        let value = serde_json::json!({ "text": "é𝄞".repeat(20_000), "items": [1, 2.5, null] });
+        let limits = JsonLimits::default();
+        let expected = serde_json::to_string(&value).unwrap();
+        for size in [7, 4096, JSON_STREAM_CHUNK_BYTES] {
+            for inline in [false, true] {
+                assert_eq!(
+                    write(&value, inline, size, limits),
+                    (expected.clone(), None)
+                );
+            }
+        }
+        let small = JsonLimits {
+            max_document_bytes: 8,
+            ..limits
+        };
+        let short = serde_json::json!([1111, 2222, 3333]);
+        let threaded = write(&short, false, 4, small);
+        assert!(threaded.1.is_some());
+        assert_eq!(write(&short, true, 4, small), threaded);
     }
 }

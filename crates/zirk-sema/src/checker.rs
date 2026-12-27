@@ -1205,6 +1205,7 @@ pub struct CheckedProgram {
     pub standard_filesystem_calls: HashMap<Span, String>,
     /// Compiler-owned `std.path` host calls resolved from the bundled package.
     pub standard_path_calls: HashMap<Span, String>,
+    pub standard_terminal_calls: HashMap<Span, String>,
     /// Concrete type-parameter substitutions inferred for direct generic
     /// calls, keyed by call span. IR specialization consumes this metadata so
     /// generic dispatch stays compile-time and never needs runtime reflection.
@@ -2649,6 +2650,7 @@ struct Checker<'a> {
     standard_json_calls: HashMap<Span, String>,
     standard_filesystem_calls: HashMap<Span, String>,
     standard_path_calls: HashMap<Span, String>,
+    standard_terminal_calls: HashMap<Span, String>,
     protected_api_effects: HashMap<Span, String>,
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
@@ -3819,6 +3821,7 @@ impl<'a> Checker<'a> {
             standard_json_calls: HashMap::new(),
             standard_filesystem_calls: HashMap::new(),
             standard_path_calls: HashMap::new(),
+            standard_terminal_calls: HashMap::new(),
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
@@ -4702,16 +4705,12 @@ impl<'a> Checker<'a> {
         self.record_imports(program);
         self.declare_type_aliases(program);
 
-        // Contracts before classes: a class says which it satisfies, and a
-        // field or signature may name one.
-        for c in &program.contracts {
-            self.declare_contract(c);
-        }
-        self.expand_json_codec_classes(program);
-
-        // A class's own name (and how many type parameters it takes) is
-        // registered before enums resolve their associated field types
-        // below: an algebraic variant may carry a class as its payload
+        // Every class and enum name is registered before contracts, whose
+        // signatures may name one.
+        //
+        // A class's own name (and how many type parameters it takes) comes
+        // before enums resolve their associated field types below: an
+        // algebraic variant may carry a class as its payload
         // (`Event.Login(user: User)`), the same way a class's own field may
         // name an enum. `register_class` only mints the name and arity here
         // — nothing that resolves a type, so nothing about it needs enums,
@@ -4734,6 +4733,13 @@ impl<'a> Checker<'a> {
         for e in &program.enums {
             self.register_enum(e);
         }
+
+        // Contracts before class members: a class says which it satisfies,
+        // and a field or signature may name one.
+        for c in &program.contracts {
+            self.declare_contract(c);
+        }
+        self.expand_json_codec_classes(program);
 
         // Contract inheritance arguments can mention any declared class or
         // enum, including nested applications such as `Container<Box<T>>`.
@@ -4978,6 +4984,7 @@ impl<'a> Checker<'a> {
             standard_json_calls: self.standard_json_calls,
             standard_filesystem_calls: self.standard_filesystem_calls,
             standard_path_calls: self.standard_path_calls,
+            standard_terminal_calls: self.standard_terminal_calls,
             generic_call_substitutions: self.generic_call_substitutions,
             type_params: self.type_params,
             generic_instances: self.generic_instances,
@@ -34975,6 +34982,13 @@ impl<'a> Checker<'a> {
             self.standard_stream_calls.insert(expr.span, binding.into());
         }
 
+        if let Some(binding) = self.standard_stream_calls.get(&expr.span)
+            && binding.starts_with("std.io.")
+            && binding.ends_with("_async")
+        {
+            self.mark_may_suspend();
+        }
+
         // Output functions are variadic `Stringifiable` functions. Their
         // import provenance needs this small early branch, but each argument
         // is checked against the actual standard trait rather than a
@@ -34988,6 +35002,10 @@ impl<'a> Checker<'a> {
                     | "std.io.stdout.println"
                     | "std.io.stderr.print"
                     | "std.io.stderr.println"
+                    | "std.io.stdout.print_async"
+                    | "std.io.stdout.println_async"
+                    | "std.io.stderr.print_async"
+                    | "std.io.stderr.println_async"
             )
         ) {
             if let Expr::Field(field) = &*expr.callee
@@ -36162,6 +36180,18 @@ impl<'a> Checker<'a> {
                     }) {
                         self.mark_standard_library_binding_effect(binding, expr.span);
                         self.standard_path_calls.insert(expr.span, binding.into());
+                    }
+                    if let Some(binding) = standard_identity.as_ref().and_then(|identity| {
+                        crate::stdlib::compiler_binding_for_terminal_member(
+                            &identity.package,
+                            &method.name,
+                        )
+                    }) {
+                        if binding == "std.terminal.read_key_async" {
+                            self.mark_may_suspend();
+                        }
+                        self.standard_terminal_calls
+                            .insert(expr.span, binding.into());
                     }
                     let from_inside = self.this_type == Some(Type::of(Base::Class(class_id)))
                         || self.current_class_body == Some(class_id);

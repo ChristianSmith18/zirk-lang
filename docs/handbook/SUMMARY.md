@@ -258,6 +258,7 @@ This file defines the handbook hierarchy. Linked entries are published in the cu
 - [Standard Library](./04-standard-library/README.md)
   - [Common API Contracts](./04-standard-library/01-common-api-contracts.md)
   - [`std.io`](./04-standard-library/02-std-io.md)
+  - [`std.terminal`](./04-standard-library/02a-std-terminal.md)
   - [`std.fs`](./04-standard-library/03-std-fs.md)
   - [`std.path`](./04-standard-library/04-std-path.md)
   - [`std.process`](./04-standard-library/05-std-process.md)

@@ -213,6 +213,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     }
 
     let requester = requester_text(identity);
+    let _terminal = crate::terminal::prompt_guard();
     eprint!(
         "{}",
         prompt_text(
@@ -319,6 +320,7 @@ pub fn request_filesystem_operation(
         return false;
     }
 
+    let _terminal = crate::terminal::prompt_guard();
     eprint!(
         "{}",
         prompt_text(

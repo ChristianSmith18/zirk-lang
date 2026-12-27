@@ -1,0 +1,676 @@
+//! Suspending standard streams and `std.terminal`, run as compiled programs
+//! against pipes and against a pseudo-terminal of their own. No test reads or
+//! changes the terminal of the host running it.
+#![cfg(unix)]
+
+use std::io::{Read, Write};
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::path::PathBuf;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+const LIMIT: Duration = Duration::from_secs(30);
+
+fn build(name: &str, source: &str) -> PathBuf {
+    let directory = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("streams_{name}"));
+    let _ = std::fs::remove_dir_all(&directory);
+    std::fs::create_dir_all(&directory).unwrap();
+    std::fs::write(directory.join("main.zrk"), source).unwrap();
+    let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+        .args(["build", "main.zrk"])
+        .current_dir(&directory)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    directory.join("build").join("main")
+}
+
+/// What a child has written so far, filled by a reader thread.
+#[derive(Clone, Default)]
+struct Transcript(Arc<Mutex<Vec<u8>>>);
+
+impl Transcript {
+    fn follow(&self, mut source: impl Read + Send + 'static) -> std::thread::JoinHandle<()> {
+        let bytes = self.0.clone();
+        std::thread::spawn(move || {
+            let mut chunk = [0u8; 4096];
+            // A pseudo-terminal reports an error, not an end, once closed.
+            while let Ok(count @ 1..) = source.read(&mut chunk) {
+                bytes.lock().unwrap().extend_from_slice(&chunk[..count]);
+            }
+        })
+    }
+
+    fn text(&self) -> String {
+        String::from_utf8_lossy(&self.0.lock().unwrap()).replace("\r\n", "\n")
+    }
+
+    fn wait_for(&self, needle: &str) -> String {
+        let deadline = Instant::now() + LIMIT;
+        loop {
+            let text = self.text();
+            if text.contains(needle) {
+                return text;
+            }
+            assert!(Instant::now() < deadline, "no {needle:?} in {text:?}");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+}
+
+fn wait(child: &mut Child) -> std::process::ExitStatus {
+    let deadline = Instant::now() + LIMIT;
+    loop {
+        if let Some(status) = child.try_wait().unwrap() {
+            return status;
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            panic!("the program did not finish");
+        }
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+/// A pseudo-terminal that outlives the program using it, so that the mode the
+/// program leaves behind can be read.
+struct Pty {
+    master: std::fs::File,
+    terminal: OwnedFd,
+}
+
+impl Pty {
+    fn open() -> Self {
+        let mut master = -1;
+        let mut terminal = -1;
+        let mut size = libc::winsize {
+            ws_row: 24,
+            ws_col: 80,
+            ws_xpixel: 0,
+            ws_ypixel: 0,
+        };
+        // SAFETY: two writable descriptors and a window size.
+        let status = unsafe {
+            libc::openpty(
+                &mut master,
+                &mut terminal,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                &mut size,
+            )
+        };
+        assert_eq!(status, 0, "openpty");
+        // SAFETY: both descriptors were just opened and are owned here.
+        unsafe {
+            libc::fcntl(master, libc::F_SETFD, libc::FD_CLOEXEC);
+            libc::fcntl(terminal, libc::F_SETFD, libc::FD_CLOEXEC);
+            Self {
+                master: std::fs::File::from_raw_fd(master),
+                terminal: OwnedFd::from_raw_fd(terminal),
+            }
+        }
+    }
+
+    /// The parts of the mode raw input changes.
+    fn mode(&self) -> (libc::tcflag_t, libc::tcflag_t, libc::tcflag_t) {
+        // SAFETY: a terminal descriptor and writable storage.
+        unsafe {
+            let mut mode: libc::termios = std::mem::zeroed();
+            assert_eq!(libc::tcgetattr(self.terminal.as_raw_fd(), &mut mode), 0);
+            (mode.c_iflag, mode.c_oflag, mode.c_lflag & !libc::PENDIN)
+        }
+    }
+
+    fn is_raw(&self) -> bool {
+        self.mode().2 & (libc::ICANON | libc::ECHO | libc::ISIG) == 0
+    }
+
+    fn spawn(&self, program: &PathBuf, environment: &[(&str, &str)]) -> (Child, Transcript) {
+        let stream = || Stdio::from(self.terminal.try_clone().unwrap());
+        let child = Command::new(program)
+            .env_remove("NO_COLOR")
+            .env_remove("COLORTERM")
+            .env("TERM", "xterm-256color")
+            .envs(environment.iter().copied())
+            .stdin(stream())
+            .stdout(stream())
+            .stderr(stream())
+            .spawn()
+            .unwrap();
+        let output = Transcript::default();
+        output.follow(self.master.try_clone().unwrap());
+        (child, output)
+    }
+
+    fn send(&mut self, bytes: &[u8]) {
+        self.master.write_all(bytes).unwrap();
+    }
+}
+
+fn signal(child: &Child, signal: libc::c_int) {
+    // SAFETY: the process was started by this test and has not been reaped.
+    assert_eq!(unsafe { libc::kill(child.id() as libc::pid_t, signal) }, 0);
+}
+
+fn run_piped(program: &PathBuf, input: &[u8], environment: &[(&str, &str)]) -> (String, String) {
+    let mut child = Command::new(program)
+        .envs(environment.iter().copied())
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = Transcript::default();
+    let errors = Transcript::default();
+    let readers = [
+        output.follow(child.stdout.take().unwrap()),
+        errors.follow(child.stderr.take().unwrap()),
+    ];
+    child.stdin.take().unwrap().write_all(input).unwrap();
+    let status = wait(&mut child);
+    for reader in readers {
+        reader.join().unwrap();
+    }
+    assert!(status.success(), "{status:?}: {}", errors.text());
+    (output.text(), errors.text())
+}
+
+const MIXED_READS: &str = r#"
+import { stdin, stdout, stderr, ReadResult } from std.io;
+
+fn show(value: String?): String {
+    return match value { null => "<end>"; text => text; };
+}
+
+fn main(): Void {
+    stdout.print("1 ");
+    stdout.println_async("2", 3);
+    stdout.println("4");
+    _ = stdout.write_async("5\n");
+    stdout.println("6");
+    stderr.println_async("e1");
+    stderr.println("e2");
+    stdout.println(show(stdin.read_line_async()));
+    stdout.println(show(stdin.read_line()));
+    stdout.println(match stdin.read_char_async() {
+        ReadResult.Value(c) => c.to_string();
+        ReadResult.End => "<end>";
+        ReadResult.Error(e) => e.to_string();
+    });
+    stdout.println(match stdin.read_bytes_async(3) {
+        ReadResult.Value(bytes) => bytes.length.to_string();
+        ReadResult.End => "<end>";
+        ReadResult.Error(e) => e.to_string();
+    });
+    stdout.println(match stdin.read_exact_async(4) {
+        Ok(bytes) => bytes.length.to_string();
+        Error(e) => e.to_string();
+    });
+    stdout.println(show(stdin.read_line_async()));
+    stdout.println(show(stdin.read_line_async()));
+    stdout.println(match stdin.read_exact_async(1) {
+        Ok(_) => "unexpected";
+        Error(e) => e.to_string();
+    });
+    _ = stdout.flush_async();
+    _ = stderr.flush_async();
+}
+
+main();
+"#;
+
+#[test]
+fn suspending_and_synchronous_streams_share_order_and_input() {
+    let program = build("mixed", MIXED_READS);
+    let (output, errors) = run_piped(&program, "one\ntwo\néabcwxyzlast".as_bytes(), &[]);
+    assert_eq!(
+        output,
+        "1 2 3\n4\n5\n6\none\ntwo\né\n3\n4\nlast\n<end>\nEndOfStream\n"
+    );
+    assert_eq!(errors, "e1\ne2\n");
+}
+
+const SIBLINGS_AND_CANCELLATION: &str = r#"
+import { stdin, stdout } from std.io;
+
+fn wait_for_line(): Void {
+    inmut line = stdin.read_line_async();
+    stdout.println("cancelled reader saw " + (line ?? "nothing"));
+}
+
+fn cancel_soon(job: Job<Void>): Boolean {
+    Timer.sleep(50ms);
+    stdout.println("sibling ran");
+    job.cancel();
+    return true;
+}
+
+fn next(): String {
+    return stdin.read_line_async() ?? "nothing";
+}
+
+fn main(): Void {
+    concurrent {
+        inmut reader = spawn wait_for_line();
+        inmut cancelled: Boolean = cancel_soon(reader);
+        _ = reader;
+    }
+    stdout.println("cancelled");
+    stdout.println("next " + (stdin.read_line() ?? "nothing"));
+    concurrent {
+        inmut first = next();
+        inmut second = next();
+    }
+    stdout.println("first " + first);
+    stdout.println("second " + second);
+}
+
+main();
+"#;
+
+#[test]
+fn a_cancelled_read_leaves_its_input_and_reads_are_served_in_order() {
+    let program = build("cancel", SIBLINGS_AND_CANCELLATION);
+    let mut child = Command::new(&program)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = Transcript::default();
+    let reader = output.follow(child.stdout.take().unwrap());
+    let mut input = child.stdin.take().unwrap();
+    // Half a line reaches the reader that is then cancelled.
+    input.write_all(b"par").unwrap();
+    output.wait_for("sibling ran");
+    output.wait_for("cancelled\n");
+    input.write_all(b"tial\nA\nB\n").unwrap();
+    drop(input);
+    assert!(wait(&mut child).success());
+    reader.join().unwrap();
+    assert_eq!(
+        output.text(),
+        "sibling ran\ncancelled\nnext partial\nfirst A\nsecond B\n"
+    );
+}
+
+const BLOCKED_OUTPUT: &str = r#"
+import { stdout, stderr } from std.io;
+
+fn flood(): Void {
+    mut line: String = "0123456789012345678901234567890123456789012345678901234567890123";
+    mut i: Int32 = 0;
+    while i < 12 {
+        line = line + line;
+        i = i + 1;
+    }
+    stdout.println_async(line);
+}
+
+fn announce(): Boolean {
+    Timer.sleep(20ms);
+    stderr.println("sibling ran while output was blocked");
+    return true;
+}
+
+fn main(): Void {
+    concurrent {
+        inmut writer = spawn flood();
+        inmut announced: Boolean = announce();
+        _ = writer;
+    }
+    stdout.println("after");
+}
+
+main();
+"#;
+
+#[test]
+fn a_slow_destination_suspends_only_the_writing_task() {
+    let program = build("blocked", BLOCKED_OUTPUT);
+    let mut child = Command::new(&program)
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let errors = Transcript::default();
+    errors.follow(child.stderr.take().unwrap());
+    // Nothing reads standard output yet, and the line exceeds a pipe buffer.
+    errors.wait_for("sibling ran");
+    let output = Transcript::default();
+    let reader = output.follow(child.stdout.take().unwrap());
+    assert!(wait(&mut child).success());
+    reader.join().unwrap();
+    let text = output.text();
+    assert_eq!(text.len(), (64 << 12) + 1 + "after\n".len());
+    assert!(text.ends_with("\nafter\n"));
+}
+
+const RAW: &str = r#"
+import { stdin, stdout } from std.io;
+import { Key, KeyEvent, RawMode, TerminalError } from std.terminal;
+
+fn name(event: KeyEvent): String {
+    inmut key: String = match event.key {
+        Key.Character(value) => value.to_string();
+        Key.Unknown(sequence) => "unknown " + sequence;
+        Key.Function(number) => "F" + number.to_string();
+        Key.Enter => "enter";
+        Key.Escape => "escape";
+        Key.Up => "up";
+        _ => "other";
+    };
+    if event.control { return "ctrl " + key; }
+    if event.alt { return "alt " + key; }
+    return key;
+}
+
+fn next(mode: RawMode): String {
+    return match mode.read_key() {
+        Ok(event) => name(event);
+        Error(error) => error.to_string();
+    };
+}
+
+class Boom implements Throwable {
+    message(): String { return "boom"; }
+    code(): String { return "BOOM"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+fn cancel_soon(job: Job<Void>): Boolean {
+    Timer.sleep(100ms);
+    job.cancel();
+    return true;
+}
+
+fn cancelled_child(): Void {
+    match RawMode.enter() with mode {
+        Ok(mode) => {
+            stdout.println("child raw");
+            _ = mode.read_key_async();
+            stdout.println("unreachable");
+        }
+        Error(error) => stdout.println(error.to_string());
+    }
+}
+
+fn hold(mode: RawMode, choice: String): Void throws Boom {
+    if choice == "t" { throw Boom(); }
+    if choice == "d" {
+        fatalError("stop now");
+    }
+    if choice == "w" {
+        stdout.println("waiting");
+        _ = mode.read_key();
+    }
+    if choice == "a" {
+        stdout.println("waiting");
+        _ = mode.read_key_async();
+    }
+    if choice == "b" {
+        stdout.println(match RawMode.enter() {
+            Ok(_) => "second";
+            Error(error) => error.to_string();
+        });
+    }
+    if choice == "k" {
+        mut i: Int32 = 0;
+        while i < 7 {
+            stdout.println(next(mode));
+            i = i + 1;
+        }
+    }
+}
+
+fn main(): Void throws Boom {
+    inmut choice: String = stdin.read_line() ?? "";
+    if choice == "c" {
+        concurrent {
+            inmut child = spawn cancelled_child();
+            inmut cancelled: Boolean = cancel_soon(child);
+            _ = child;
+        }
+        stdout.println("child gone");
+        _ = stdin.read_line();
+        return;
+    }
+    if choice == "n" {
+        match RawMode.enter() {
+            Ok(mode) => {
+                stdout.println("raw");
+                _ = mode.read_key();
+            }
+            Error(error) => stdout.println(error.to_string());
+        }
+        return;
+    }
+    match RawMode.enter() with mode {
+        Ok(mode) => {
+            stdout.println("raw");
+            hold(mode, choice);
+        }
+        Error(error) => stdout.println(error.to_string());
+    }
+    stdout.println("closed");
+    _ = stdin.read_line();
+}
+
+try { main(); } catch Boom(error) { stdout.println(error.message()); }
+"#;
+
+/// Starts the program on a new pseudo-terminal with the given scenario.
+fn start_raw(program: &PathBuf, choice: &str) -> (Pty, Child, Transcript) {
+    let mut pty = Pty::open();
+    let (child, output) = pty.spawn(program, &[]);
+    pty.send(format!("{choice}\n").as_bytes());
+    (pty, child, output)
+}
+
+#[test]
+fn every_exit_path_restores_the_terminal_mode() {
+    let program = build("raw", RAW);
+    let initial = Pty::open().mode();
+
+    // Scope exit: the program is still running when the mode is checked.
+    let (mut pty, mut child, output) = start_raw(&program, "q");
+    output.wait_for("closed\n");
+    assert_eq!(pty.mode(), initial);
+    pty.send(b"\n");
+    assert!(wait(&mut child).success());
+
+    let (mut pty, mut child, output) = start_raw(&program, "b");
+    let text = output.wait_for("closed\n");
+    assert!(text.contains("raw\nBusy\n"), "{text:?}");
+    pty.send(b"\n");
+    assert!(wait(&mut child).success());
+
+    // A task cancelled while it waits for a key.
+    let (mut pty, mut child, output) = start_raw(&program, "c");
+    let text = output.wait_for("child gone\n");
+    assert!(!text.contains("unreachable"), "{text:?}");
+    assert_eq!(pty.mode(), initial);
+    pty.send(b"\n");
+    assert!(wait(&mut child).success());
+
+    // The program ends without closing the resource.
+    let (mut pty, mut child, output) = start_raw(&program, "n");
+    output.wait_for("raw\n");
+    assert!(pty.is_raw());
+    pty.send(b"x");
+    assert!(wait(&mut child).success());
+    assert_eq!(pty.mode(), initial);
+
+    // A thrown error leaves the scope; a fatal one ends the process.
+    let (mut pty, mut child, output) = start_raw(&program, "t");
+    output.wait_for("boom\n");
+    assert_eq!(pty.mode(), initial);
+    pty.send(b"\n");
+    wait(&mut child);
+    let (pty, mut child, output) = start_raw(&program, "d");
+    output.wait_for("stop now");
+    assert!(!wait(&mut child).success());
+    assert_eq!(pty.mode(), initial);
+
+    for choice in ["w", "a"] {
+        for number in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+            let (pty, mut child, output) = start_raw(&program, choice);
+            output.wait_for("waiting\n");
+            assert!(pty.is_raw());
+            signal(&child, number);
+            assert!(!wait(&mut child).success(), "signal {number}");
+            assert_eq!(pty.mode(), initial, "signal {number}, choice {choice}");
+        }
+    }
+}
+
+#[test]
+fn key_events_are_typed() {
+    let program = build("keys", RAW);
+    let (mut pty, mut child, output) = start_raw(&program, "k");
+    output.wait_for("raw\n");
+    // Ctrl-C is a key in raw mode, not a signal.
+    for (bytes, shown) in [
+        (&b"a"[..], "a\n"),
+        (b"\x03", "ctrl c\n"),
+        (b"\x1b[A", "up\n"),
+        (b"\r", "enter\n"),
+        (b"\x1bOQ", "F2\n"),
+        (b"\x1b", "escape\n"),
+        (b"\x1b[99~", "unknown \\u{1b}[99~\n"),
+    ] {
+        let before = output.text().len();
+        pty.send(bytes);
+        let deadline = Instant::now() + LIMIT;
+        while !output.text()[before..].contains(shown) {
+            assert!(Instant::now() < deadline, "{:?}", output.text());
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    }
+    output.wait_for("closed\n");
+    pty.send(b"\n");
+    assert!(wait(&mut child).success());
+}
+
+const DISPLAY: &str = r#"
+import { stdout } from std.io;
+import { Color, ColorLevel, Cursor, Progress, RawMode, Screen, StandardStream, Style, Terminal } from std.terminal;
+
+fn describe(): String {
+    inmut level: String = match Terminal.color_level(StandardStream.Stdout) {
+        ColorLevel.Plain => "plain";
+        ColorLevel.Basic => "basic";
+        ColorLevel.Ansi256 => "256";
+        ColorLevel.TrueColor => "truecolor";
+    };
+    inmut size: String = match Terminal.size(StandardStream.Stdout) {
+        null => "no size";
+        value => value.columns.to_string() + "x" + value.rows.to_string();
+    };
+    return Terminal.is_terminal(StandardStream.Stdout).to_string() + " " + level + " " + size;
+}
+
+fn main(): Void {
+    stdout.println(describe());
+    inmut styled = Style().bold().fg(Color.Rgb(255 as UInt8, 135 as UInt8, 0 as UInt8)).apply("hi\r");
+    stdout.println(styled.render(StandardStream.Stdout));
+    stdout.println(styled);
+    stdout.println(match Cursor.move_to(0 as UInt64, 0 as UInt64) {
+        Ok(_) => "moved";
+        Error(error) => error.to_string();
+    });
+    stdout.println(match Screen.clear_line() {
+        Ok(_) => "cleared";
+        Error(error) => error.to_string();
+    });
+    stdout.println(match RawMode.enter() {
+        Ok(mode) => "raw";
+        Error(error) => error.to_string();
+    });
+    match Progress.start(total: 3 as UInt64, label: "copy", stream: StandardStream.Stdout) with bar {
+        Ok(bar) => {
+            _ = bar.advance();
+            _ = bar.println("note");
+            _ = bar.advance(2 as UInt64);
+            _ = bar.finish();
+        }
+        Error(error) => stdout.println(error.to_string());
+    }
+    match Progress.start(label: "scan", stream: StandardStream.Stdout) with scan {
+        Ok(scan) => {
+            _ = scan.set(7 as UInt64);
+            _ = scan.finish();
+        }
+        Error(error) => stdout.println(error.to_string());
+    }
+    _ = Cursor.hide();
+    _ = Screen.enter_alternate();
+}
+
+main();
+"#;
+
+#[test]
+fn redirected_output_carries_no_control_sequences() {
+    let program = build("redirected", DISPLAY);
+    let (output, errors) = run_piped(&program, b"", &[("TERM", "xterm-256color")]);
+    assert_eq!(
+        output,
+        "false plain no size\nhi\\r\nhi\\r\nNotATerminal\nNotATerminal\n\
+         NotATerminal\nnote\ncopy: 3/3\nscan: 7 done\n"
+    );
+    assert_eq!(errors, "");
+}
+
+#[test]
+fn a_terminal_gets_styles_that_no_color_removes() {
+    let program = build("styled", DISPLAY);
+    let run = |environment: &[(&str, &str)]| {
+        let pty = Pty::open();
+        let (mut child, output) = pty.spawn(&program, environment);
+        assert!(wait(&mut child).success());
+        // The program ends with a hidden cursor on the alternate screen.
+        output.wait_for("\x1b[?25h");
+        output.wait_for("\x1b[?1049l")
+    };
+    let plain_content = "hi\\r";
+
+    let color = run(&[]);
+    assert!(color.starts_with("true 256 80x24\n"), "{color:?}");
+    assert!(color.contains(&format!(
+        "\x1b[1;38;5;208m{plain_content}\x1b[0m\n{plain_content}\n"
+    )));
+    assert!(
+        color.contains("\x1b[1;1Hmoved\n\r\x1b[2Kcleared\n"),
+        "{color:?}"
+    );
+    assert!(color.contains("33% (1/3)"), "{color:?}");
+    assert!(color.contains("\r\x1b[2Knote\n"), "{color:?}");
+    assert!(color.contains("100% (3/3)\n"), "{color:?}");
+
+    let none = run(&[("NO_COLOR", "1")]);
+    assert!(none.starts_with("true plain 80x24\n"), "{none:?}");
+    assert!(
+        none.contains(&format!("\n{plain_content}\n{plain_content}\n")),
+        "{none:?}"
+    );
+}
+
+const UNTRUSTED: &str = r#"
+import { stdin, stdout } from std.io;
+import { StandardStream, Style } from std.terminal;
+
+stdout.println(Style().bold().apply(stdin.read_line() ?? "").render(StandardStream.Stdout));
+"#;
+
+#[test]
+fn styled_external_content_cannot_drive_the_terminal() {
+    let program = build("untrusted", UNTRUSTED);
+    let (output, _) = run_piped(&program, b"a\x1b[2Jb\n", &[]);
+    assert_eq!(output, "a\\u{1b}[2Jb\n");
+}

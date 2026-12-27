@@ -909,11 +909,20 @@ fn bundled_standard_sources(
             let package = package.split("::").next().unwrap_or(package);
             if matches!(
                 package,
-                "environment" | "fs" | "http" | "json" | "net" | "path" | "time"
+                "environment" | "fs" | "http" | "json" | "net" | "path" | "terminal" | "time"
             ) {
                 required_packages.insert(package.to_string());
             }
         }
+    }
+    // The JSON stream module is loaded only when imported by name, as its file
+    // adapters are built on `std.fs`.
+    let json_stream = imports.iter().any(|import| {
+        matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json::stream")
+    });
+    if json_stream {
+        required_packages.insert("fs".into());
+        required_packages.insert("path".into());
     }
     // HTTP's source API is built on the ordinary network and environment
     // packages. Include that dependency closure when HTTP is imported.
@@ -980,6 +989,14 @@ fn bundled_standard_sources(
             vec![("path", include_str!("../../../stdlib/std/path/path.zrk"))],
         ),
         (
+            "terminal",
+            include_str!("../../../stdlib/std/terminal/package.zrk"),
+            vec![(
+                "terminal",
+                include_str!("../../../stdlib/std/terminal/terminal.zrk"),
+            )],
+        ),
+        (
             "time",
             include_str!("../../../stdlib/std/time/package.zrk"),
             Vec::new(),
@@ -1005,6 +1022,13 @@ fn bundled_standard_sources(
         let package_program = parse_isolated(sources, package_file, &identity, isolated, sink);
         package_programs.push(package_program);
 
+        let mut package_modules = package_modules;
+        if package == "json" && json_stream {
+            package_modules.push((
+                "stream",
+                include_str!("../../../stdlib/std/json/stream.zrk"),
+            ));
+        }
         for (name, source) in package_modules {
             let module_path = format!("/stdlib/std/{package}/{name}.zrk");
             let module_file = add_bundled_source(
@@ -3262,6 +3286,88 @@ fn main(): Void {
             "{response:?}"
         );
         assert!(response.output.is_empty());
+    }
+
+    fn stream_request(source: &str) -> Request {
+        Request {
+            api_version: API_VERSION,
+            trace: None,
+            package_graph: None,
+            source: source.into(),
+            virtual_name: "streams-editor.zrk".into(),
+            limits: None,
+        }
+    }
+
+    #[test]
+    fn browser_renders_styles_as_plain_text_and_runs_suspending_writes() {
+        let response = run(stream_request(include_str!(
+            "../../zirk-cli/tests/corpus/valid/std_terminal_plain.zrk"
+        )));
+        assert!(response.failure.is_none(), "{response:?}");
+        let output: String = response
+            .output
+            .iter()
+            .map(|event| event.text.as_str())
+            .collect();
+        assert_eq!(
+            output,
+            include_str!("../../zirk-cli/tests/corpus/valid/std_terminal_plain.out")
+        );
+    }
+
+    #[test]
+    fn browser_rejects_suspending_input_raw_mode_cursor_and_size() {
+        for source in [
+            "import { stdin, stdout } from std.io;\nfn main(): Void { stdout.println(\"before\"); _ = stdin.read_line_async(); }\nmain();",
+            "import { stdout } from std.io;\nimport { RawMode } from std.terminal;\nfn main(): Void { stdout.println(\"before\"); _ = RawMode.enter(); }\nmain();",
+            "import { stdout } from std.io;\nimport { Cursor } from std.terminal;\nfn main(): Void { stdout.println(\"before\"); _ = Cursor.hide(); }\nmain();",
+            "import { stdout } from std.io;\nimport { StandardStream, Terminal } from std.terminal;\nfn main(): Void { stdout.println(\"before\"); _ = Terminal.size(StandardStream.Stdout); }\nmain();",
+        ] {
+            let response = run(stream_request(source));
+            assert!(
+                matches!(
+                    response.failure,
+                    Some(crate::contract::Failure {
+                        kind: FailureKind::Capability,
+                        ..
+                    })
+                ),
+                "{source}: {response:?}"
+            );
+            assert!(response.output.is_empty(), "{source}");
+        }
+    }
+
+    /// The incremental reader and writer, directly and through the sources and
+    /// sinks of `std.json::stream`, give the output of a native run.
+    #[test]
+    fn browser_runs_incremental_json_like_native() {
+        for (source, expected) in [
+            (
+                include_str!("../../zirk-cli/tests/corpus/valid/json_streaming_public_api.zrk"),
+                include_str!("../../zirk-cli/tests/corpus/valid/json_streaming_public_api.out"),
+            ),
+            (
+                include_str!("../../zirk-cli/tests/corpus/valid/json_stream_source_sink.zrk"),
+                include_str!("../../zirk-cli/tests/corpus/valid/json_stream_source_sink.out"),
+            ),
+        ] {
+            // The browser has no timers; the sleeps only make the native run
+            // suspend inside its sources and sinks.
+            // Copying a large document byte by byte needs more than the
+            // default number of instructions.
+            let mut request = stream_request(&source.replace("Timer.sleep(0ms);", ""));
+            request.limits = Some(crate::contract::Limits::MAX);
+            let response = run(request);
+            assert!(response.failure.is_none(), "{response:?}");
+            let output: String = response
+                .output
+                .iter()
+                .map(|event| event.text.as_str())
+                .collect();
+            assert_eq!(output, expected);
+        }
     }
 
     #[test]

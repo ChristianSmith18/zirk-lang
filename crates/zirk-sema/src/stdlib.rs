@@ -60,9 +60,17 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.http",
             module: "http",
         }),
+        "std.terminal" | "std.terminal::terminal" => Some(StandardModule {
+            package: "std.terminal",
+            module: "terminal",
+        }),
         "std.json" => Some(StandardModule {
             package: "std.json",
             module: "json",
+        }),
+        "std.json::stream" => Some(StandardModule {
+            package: "std.json",
+            module: "stream",
         }),
         "std.json::json" => Some(StandardModule {
             package: "std.json",
@@ -161,6 +169,67 @@ pub fn registry() -> Vec<StandardLibraryEntry> {
             "read_exact",
             "fn read_exact(count: UInt64): Result<Array<Byte>, IoError>",
         ),
+        ("stdin", "read_line_async", "fn read_line_async(): String?"),
+        (
+            "stdin",
+            "read_line_result_async",
+            "fn read_line_result_async(): ReadResult<String>",
+        ),
+        (
+            "stdin",
+            "read_char_async",
+            "fn read_char_async(): ReadResult<Char>",
+        ),
+        (
+            "stdin",
+            "read_bytes_async",
+            "fn read_bytes_async(max: UInt64): ReadResult<Array<Byte>>",
+        ),
+        (
+            "stdin",
+            "read_exact_async",
+            "fn read_exact_async(count: UInt64): Result<Array<Byte>, IoError>",
+        ),
+        (
+            "stdout",
+            "write_async",
+            "fn write_async(text: String): Result<Void, IoError>",
+        ),
+        (
+            "stdout",
+            "print_async",
+            "fn print_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stdout",
+            "println_async",
+            "fn println_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stdout",
+            "flush_async",
+            "fn flush_async(): Result<Void, IoError>",
+        ),
+        (
+            "stderr",
+            "write_async",
+            "fn write_async(text: String): Result<Void, IoError>",
+        ),
+        (
+            "stderr",
+            "print_async",
+            "fn print_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stderr",
+            "println_async",
+            "fn println_async(...args: Stringifiable): Void",
+        ),
+        (
+            "stderr",
+            "flush_async",
+            "fn flush_async(): Result<Void, IoError>",
+        ),
     ]
     .into_iter()
     .map(|(module, name, signature)| StandardLibraryEntry {
@@ -182,6 +251,19 @@ pub fn registry() -> Vec<StandardLibraryEntry> {
             ("stdin", "read_char") => "std.io.stdin.read_char",
             ("stdin", "read_bytes") => "std.io.stdin.read_bytes",
             ("stdin", "read_exact") => "std.io.stdin.read_exact",
+            ("stdin", "read_line_async") => "std.io.stdin.read_line_async",
+            ("stdin", "read_line_result_async") => "std.io.stdin.read_line_result_async",
+            ("stdin", "read_char_async") => "std.io.stdin.read_char_async",
+            ("stdin", "read_bytes_async") => "std.io.stdin.read_bytes_async",
+            ("stdin", "read_exact_async") => "std.io.stdin.read_exact_async",
+            ("stdout", "write_async") => "std.io.stdout.write_async",
+            ("stdout", "print_async") => "std.io.stdout.print_async",
+            ("stdout", "println_async") => "std.io.stdout.println_async",
+            ("stdout", "flush_async") => "std.io.stdout.flush_async",
+            ("stderr", "write_async") => "std.io.stderr.write_async",
+            ("stderr", "print_async") => "std.io.stderr.print_async",
+            ("stderr", "println_async") => "std.io.stderr.println_async",
+            ("stderr", "flush_async") => "std.io.stderr.flush_async",
             _ => unreachable!("the registry table is closed"),
         },
     })
@@ -235,6 +317,12 @@ pub fn compiler_binding_for_member(module: &str, name: &str) -> Option<&'static 
     // These are private implementation leaves, callable only while checking
     // the compiler-bundled source file. They are intentionally absent from
     // `registry()`, which describes the public package surface.
+    if let ("stdout", "write_line_async") = (module, name) {
+        return Some("std.io.stdout.write_line_async");
+    }
+    if let ("stderr", "write_line_async") = (module, name) {
+        return Some("std.io.stderr.write_line_async");
+    }
     if let ("stdout", "write_line") = (module, name) {
         return Some("std.io.stdout.write_line");
     }
@@ -587,6 +675,28 @@ pub fn compiler_binding_for_filesystem_member(
         "create_file_async_native" => Some("std.fs.Temporary.file_async"),
         "create_directory_async_native" => Some("std.fs.Temporary.directory_async"),
         "cleanup_async_native" => Some("std.fs.TemporaryPath.close_async"),
+        _ => None,
+    }
+}
+
+/// Private terminal implementation leaves of the bundled `std.terminal`.
+pub fn compiler_binding_for_terminal_member(package: &str, name: &str) -> Option<&'static str> {
+    if package != "std.terminal" {
+        return None;
+    }
+    match name {
+        "is_terminal_native" => Some("std.terminal.is_terminal"),
+        "color_level_native" => Some("std.terminal.color_level"),
+        "size_native" => Some("std.terminal.size"),
+        "render_native" => Some("std.terminal.render"),
+        "control_native" => Some("std.terminal.control"),
+        "enter_native" => Some("std.terminal.raw_enter"),
+        "leave_native" => Some("std.terminal.raw_leave"),
+        "read_key_native" => Some("std.terminal.read_key"),
+        "read_key_async_native" => Some("std.terminal.read_key_async"),
+        "new_native" => Some("std.terminal.progress_new"),
+        "update_native" => Some("std.terminal.progress_update"),
+        "println_native" => Some("std.terminal.progress_println"),
         _ => None,
     }
 }
