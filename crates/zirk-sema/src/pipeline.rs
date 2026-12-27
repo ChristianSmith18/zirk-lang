@@ -463,15 +463,8 @@ impl Checker<'_> {
         {
             return;
         }
-        let found = self.name(key);
         let role = if family == "Set" { "element" } else { "key" };
-        self.error(
-            codes::TYPE_MISMATCH,
-            span,
-            format!("`{family}` cannot use `{found}` as its {role} type"),
-            format!("a `{family}` {role} must have a coherent Hash and Equal implementation"),
-            None,
-        );
+        self.reject_inferred_key(family, role, key, span);
     }
 
     /// Infers the type arguments of a pipeline function from the receiver and

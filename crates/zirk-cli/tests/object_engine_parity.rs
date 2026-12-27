@@ -2679,3 +2679,12 @@ fn collections_composed_keys_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_composed_keys.out"),
     );
 }
+
+#[test]
+fn collections_map_value_layouts_match_native_and_interpreter() {
+    assert_parity(
+        "collections_map_value_layouts",
+        include_str!("corpus/valid/collections_map_value_layouts.zrk"),
+        include_str!("corpus/valid/collections_map_value_layouts.out"),
+    );
+}

@@ -7442,7 +7442,6 @@ impl<'a> Checker<'a> {
             | Base::Set(_)
             | Base::Range(_)
             | Base::Regex
-            | Base::Job(_)
             | Base::Channel(_)
             | Base::Pointer(_)
             | Base::NativeSlice(_)
@@ -16139,7 +16138,15 @@ impl<'a> Checker<'a> {
     /// The innermost part of `ty` that keeps it from being a key, or `ty`
     /// itself when no part of it is to blame.
     fn unhashable_component(&mut self, ty: Type) -> Type {
-        let ty_parts: Vec<Type> = match ty.base {
+        self.blamed_component(ty, &mut Vec::new()).unwrap_or(ty)
+    }
+
+    /// `None` when every unhashable part of `ty` is a type already walked:
+    /// enums may name themselves or each other, through a nullable or not, so
+    /// the fault is then somewhere else in the type that led here.
+    fn blamed_component(&mut self, ty: Type, visited: &mut Vec<Type>) -> Option<Type> {
+        visited.push(ty);
+        let parts: Vec<Type> = match ty.base {
             _ if ty.nullable => vec![Type::of(ty.base)],
             Base::Tuple(id) => self.tuple_types[id as usize].elements.clone(),
             Base::Union(id) => (self.unions[id as usize].iter().copied())
@@ -16153,12 +16160,35 @@ impl<'a> Checker<'a> {
                 .collect(),
             _ => Vec::new(),
         };
-        for part in ty_parts {
-            if part != ty && self.collection_hash_eq(part).is_none() {
-                return self.unhashable_component(part);
+        let mut walked = false;
+        for part in parts {
+            if visited.contains(&part) {
+                walked = true;
+            } else if self.collection_hash_eq(part).is_none() {
+                match self.blamed_component(part, visited) {
+                    Some(found) => return Some(found),
+                    None => walked = true,
+                }
             }
         }
-        ty
+        (!walked).then_some(ty)
+    }
+
+    fn reject_inferred_key(&mut self, family: &str, role: &str, ty: Type, span: Span) {
+        let component = self.unhashable_component(ty);
+        let cause = if component == ty {
+            format!("a `{family}` {role} must have a coherent Hash and Equal implementation")
+        } else {
+            self.component_cause(component)
+        };
+        let found = self.name(ty);
+        self.error(
+            codes::TYPE_MISMATCH,
+            span,
+            format!("`{family}` cannot use `{found}` as its {role} type"),
+            cause,
+            None,
+        );
     }
 
     fn component_cause(&self, component: Type) -> String {
@@ -16192,6 +16222,20 @@ impl<'a> Checker<'a> {
             | Base::List(_)
             | Base::Map(_)
             | Base::Set(_)
+            | Base::Deque(_)
+            | Base::Queue(_)
+            | Base::Stack(_)
+            | Base::PriorityQueue(_)
+            | Base::Range(_)
+            | Base::Function(_)
+            | Base::Channel(_)
+            | Base::Mutex(_)
+            | Base::Regex
+            | Base::TimeZone
+            | Base::ZonedDateTime
+            | Base::Period
+            | Base::TimeShift
+            | Base::Weak(_)
             | Base::Object
             | Base::Dynamic => true,
             Base::Enum(id) => self.enums.get(id as usize).is_some(),
@@ -32370,10 +32414,31 @@ impl<'a> Checker<'a> {
                     return Type::UNKNOWN;
                 }
                 inferred_first = true;
-                (
-                    self.check_expr(&pair.elements[0]),
-                    self.check_expr(&pair.elements[1]),
-                )
+                let key = self.check_expr(&pair.elements[0]);
+                let value = self.check_expr(&pair.elements[1]);
+                // No written type has checked these.
+                if !key.is_unknown()
+                    && !matches!(key.base, Base::Param(_))
+                    && self.collection_hash_eq(key).is_none()
+                {
+                    self.reject_inferred_key("Map", "key", key, pair.elements[0].span());
+                    return Type::UNKNOWN;
+                }
+                if !value.is_unknown()
+                    && !matches!(value.base, Base::Param(_))
+                    && !self.is_map_storage_value(value)
+                {
+                    let found = self.name(value);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        pair.elements[1].span(),
+                        format!("`Map<..., {found}>` has no supported runtime value layout"),
+                        "a `Map` value must have a supported storage layout and a nullable lookup representation",
+                        None,
+                    );
+                    return Type::UNKNOWN;
+                }
+                (key, value)
             }
         };
 
@@ -32444,14 +32509,7 @@ impl<'a> Checker<'a> {
             }
             if !matches!(element.base, Base::Param(_)) && self.collection_hash_eq(element).is_none()
             {
-                let found = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    first.value.span(),
-                    format!("`Set` cannot use `{found}` as its element type"),
-                    "a `Set` element must have a coherent Hash and Equal implementation",
-                    None,
-                );
+                self.reject_inferred_key("Set", "element", element, first.value.span());
                 return Type::UNKNOWN;
             }
             self.pending_key_types.push((element, expr.span));

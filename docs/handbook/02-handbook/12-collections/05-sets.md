@@ -32,11 +32,11 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 > `for … in` snapshots for all integer widths, binary floats, Decimal, Boolean,
 > text, Duration, Date, Time, DateTime, and reference types admitted by semantic
 > analysis. Nullable values with a defined runtime layout, including nullable
-> text, are supported. Heterogeneous tuples and payload enums derive equality
-> from recursively eligible, byte-canonical fields; embedded `String` and
-> `Char` fields are not yet eligible because their equality is content-based.
-> Nullable Decimal, other structural aggregate elements, and union elements remain
-> unsupported.
+> text, are supported.
+> Heterogeneous tuples, payload enums, unions, and intersections of class and
+> contract references are matched by the values they hold, including text. A
+> composition with a part that has no canonical equality and hashing, such as a
+> callable or a record, is rejected with a diagnostic that names that part.
 
 ### Properties
 
