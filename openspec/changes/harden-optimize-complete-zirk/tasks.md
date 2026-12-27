@@ -66,6 +66,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [ ] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [ ] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
+- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, comparing the variant and its fields as derived equality does, and report enums without the equality capability in the checker; verify native and interpreted runs.
 
 ## 9. Testing tools
 
