@@ -2785,15 +2785,9 @@ fn generated_nested_collection_keys_match_native_and_interpreter() {
         let (leaf_type, a, b) = LEAVES[leaf];
         // `T??` is not a type.
         let mut nullable = leaf_type.ends_with('?');
-        // Not built yet for any value, key or not: a union of a tuple, an
-        // intersection or a generic enum, and widening a union or a nullable
-        // into a larger union.
-        let mut unionable = !leaf_type.starts_with("Tuple") && !leaf_type.contains(['&', '|', '?']);
         if wrappers.iter().any(|wrapper| {
-            let unsupported =
-                (*wrapper == "nullable" && nullable) || (*wrapper == "union" && !unionable);
+            let unsupported = *wrapper == "nullable" && nullable;
             nullable |= *wrapper == "nullable";
-            unionable &= *wrapper == "alias";
             unsupported
         }) {
             continue;

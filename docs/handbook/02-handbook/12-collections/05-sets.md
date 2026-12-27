@@ -36,8 +36,7 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 > Heterogeneous tuples, payload enums, unions, and intersections of class and
 > contract references are matched by the values they hold, including text. A
 > composition with a part that has no canonical equality and hashing, such as a
-> callable, is rejected with a diagnostic that names that part. A union
-> with a tuple, intersection, or generic-enum member does not compile yet.
+> callable, is rejected with a diagnostic that names that part.
 
 ### Properties
 
