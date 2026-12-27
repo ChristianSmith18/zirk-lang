@@ -1,0 +1,18 @@
+// The result of a generic function printed through an imported `println`.
+import { println } from std.io::stdout;
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn first<T>(items: List<T>): T { return items[0]; }
+
+fn main(): Void {
+    inmut numbers: List<Int32> = [1, 2];
+    inmut names: List<String> = ["a", "b"];
+    println(first(numbers));
+    println(first<String>(names));
+    inmut stored: Int32 = first(numbers);
+    println(stored);
+    stdout.println(first(numbers));
+}
+
+main();

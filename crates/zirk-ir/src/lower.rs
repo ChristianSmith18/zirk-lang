@@ -2711,8 +2711,13 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                             .list_types
                             .iter()
                             .position(|candidate| {
-                                ir_type(*candidate, instance_base, enum_instance_base, checked)
-                                    == element
+                                !type_contains_param(checked, *candidate, &mut HashSet::new())
+                                    && ir_type(
+                                        *candidate,
+                                        instance_base,
+                                        enum_instance_base,
+                                        checked,
+                                    ) == element
                             })
                             .expect("the checker interns each variadic callable's List<T>");
                         IrType::List(list_id as u32)
@@ -39975,7 +39980,11 @@ impl<'a> FunctionLowering<'a> {
             .checked
             .list_types
             .iter()
-            .position(|&ty| self.ir_type(ty) == element_ty)
+            .position(|&ty| {
+                // A generic's own `List<T>` has no layout to compare.
+                !type_contains_param(self.checked, ty, &mut HashSet::new())
+                    && self.ir_type(ty) == element_ty
+            })
             .expect("the checker interns the output variadic list") as u32;
         let list_ty = IrType::List(list_id);
         let list = self.emit(
