@@ -17,11 +17,11 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 3. Supply chain and editor
 
-- [ ] 3.1 Update `serde_json` and `url`, and move signature verification to a corrected `curve25519-dalek` line; verify with `cargo audit` and the package-signature suites.
-- [ ] 3.2 Add `cargo deny check advisories` to CI and `check-local.sh`; verify that it passes and that a known-vulnerable version makes it fail.
-- [ ] 3.3 Pin actions to commits, verify the digest of downloaded archives, and declare minimal permissions; verify that every `uses:` has a commit and that the workflows parse.
-- [ ] 3.4 Prefer the installed compiler in the VS Code extension, confirm workspace compilers per path, and give executable settings machine scope; verify with extension unit tests.
-- [ ] 3.5 Establish which LLVM and Rust releases carry the relevant code-generation fix and are available on all platforms, then move the pins or record the exposure in an ADR; verify with the full local suite or the accepted ADR.
+- [x] 3.1 Update `serde_json` and `url`, and move signature verification to a corrected `curve25519-dalek` line; verify with `cargo audit` and the package-signature suites.
+- [x] 3.2 Add `cargo deny check advisories` to CI and `check-local.sh`; verify that it passes and that a known-vulnerable version makes it fail.
+- [x] 3.3 Pin actions to commits, verify the digest of downloaded archives, and declare minimal permissions; verify that every `uses:` has a commit and that the workflows parse.
+- [x] 3.4 Prefer the installed compiler in the VS Code extension, confirm workspace compilers per path, and give executable settings machine scope; verify with extension unit tests.
+- [x] 3.5 Establish which LLVM and Rust releases carry the relevant code-generation fix and are available on all platforms, then move the pins or record the exposure in an ADR; verify with the full local suite or the accepted ADR.
 
 ## 4. HTTP serving and stack limits
 
