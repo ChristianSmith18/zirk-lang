@@ -1,5 +1,6 @@
 //! Explicit, project-bound local permission approvals.
 
+use crate::private_storage;
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
@@ -528,7 +529,7 @@ fn recorded_native_declarations(
 ) -> Result<NativeDeclarations, ApprovalError> {
     let key_path = security_directory.join("permissions.key");
     let path = declarations_record_path(security_directory, &context.project_id);
-    let encoded = match std::fs::read_to_string(&path) {
+    let encoded = match private_storage::read_to_string(&path) {
         Ok(encoded) => encoded,
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             return Ok(NativeDeclarations::new());
@@ -568,7 +569,7 @@ fn write_launch_declarations(
     ensure_private_directory(&directory)?;
     let path = directory.join(format!("{project_id}.json"));
     let temporary = directory.join(format!("{project_id}.{}.tmp", std::process::id()));
-    std::fs::write(&temporary, encoded)
+    private_storage::write(&temporary, &encoded)
         .and_then(|()| std::fs::rename(&temporary, &path))
         .map_err(|error| ApprovalError(format!("could not save native declarations: {error}")))?;
     Ok(path)
@@ -634,7 +635,7 @@ fn read_record(
         }
     };
     let path = grant_path(&key_path, &context.project_id);
-    let encoded = match std::fs::read_to_string(&path) {
+    let encoded = match private_storage::read_to_string(&path) {
         Ok(encoded) => encoded,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::Missing),
         Err(error) => {
@@ -808,7 +809,7 @@ fn read_history(
             "permission history must be a regular file".into(),
         ));
     }
-    let contents = std::fs::read_to_string(&path)
+    let contents = private_storage::read_to_string(&path)
         .map_err(|error| ApprovalError(format!("could not read permission history: {error}")))?;
     let mut events = Vec::new();
     for (line_number, line) in contents.lines().enumerate() {
@@ -876,8 +877,7 @@ fn append_history_event(
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
     }
-    let mut file = options
-        .open(&path)
+    let mut file = private_storage::append(&options, &path)
         .map_err(|error| ApprovalError(format!("could not write permission history: {error}")))?;
     file.write_all(encoded.as_bytes())
         .and_then(|()| file.sync_data())
@@ -893,7 +893,7 @@ fn history_path(security_directory: &Path, project_id: &str) -> PathBuf {
 }
 
 fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
-    std::fs::create_dir_all(path)
+    private_storage::create_dir_all(path)
         .map_err(|error| ApprovalError(format!("could not create permission storage: {error}")))?;
     let metadata = std::fs::symlink_metadata(path)
         .map_err(|error| ApprovalError(format!("could not inspect permission storage: {error}")))?;
@@ -902,6 +902,7 @@ fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
             "permission storage path must be a real directory".into(),
         ));
     }
+    private_storage::verify(path).map_err(|error| ApprovalError(error.to_string()))?;
     #[cfg(unix)]
     {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
@@ -1263,7 +1264,7 @@ pub fn verified_token_in(
         }
     };
     let grant_path = grant_path(&key_path, &context.project_id);
-    let encoded = match std::fs::read_to_string(&grant_path) {
+    let encoded = match private_storage::read_to_string(&grant_path) {
         Ok(encoded) => encoded,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
         Err(error) => {
@@ -1368,7 +1369,7 @@ fn read_secure_key(path: &Path) -> Result<Vec<u8>, ApprovalError> {
             ));
         }
     }
-    let key = std::fs::read(path)
+    let key = private_storage::read(path)
         .map_err(|error| ApprovalError(format!("could not read approval key: {error}")))?;
     if key.len() != 32 {
         return Err(ApprovalError("approval key has an invalid length".into()));
@@ -1471,7 +1472,7 @@ mod tests {
     }
 
     fn write_test_key(path: &Path, key: &[u8]) {
-        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        crate::private_storage::create_dir_all(path.parent().unwrap()).unwrap();
         std::fs::write(path, key).unwrap();
         #[cfg(unix)]
         {
@@ -1612,7 +1613,7 @@ mod tests {
         let project = base.join("project");
         let security = base.join("security");
         std::fs::create_dir_all(&project).unwrap();
-        std::fs::create_dir_all(&security).unwrap();
+        crate::private_storage::create_dir_all(&security).unwrap();
         std::fs::write(
             project.join(".zkinit"),
             "project { name: \"app\"; version: \"0.1.0\"; type: application; }\n",

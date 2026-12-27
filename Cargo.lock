@@ -3642,6 +3642,7 @@ dependencies = [
  "tokio-tungstenite",
  "ureq",
  "url",
+ "windows-sys 0.59.0",
  "zeroize",
  "zirk-ast",
  "zirk-codegen-llvm",

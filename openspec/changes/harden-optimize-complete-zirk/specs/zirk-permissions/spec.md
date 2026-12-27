@@ -17,6 +17,38 @@ A package that declares or calls an `extern` function SHALL list `native.call` i
 - **THEN** the call runs without a prompt
 - **AND** permission inspection lists the application's native functions
 
+### Requirement: Raw memory operations of a package need native authority
+
+A package that forms, moves, casts, reads, writes, or slices a `Pointer<T>` SHALL list `native.call` in its `requires` block; otherwise compilation SHALL fail and identify the package and operation. Each such operation of a dependency SHALL be checked against consent for `native.call` bound to that package before it runs, and a denied operation SHALL raise a catchable `PermissionDeniedError`. A precompiled package that contains such an operation SHALL be refused. Reaching the operation through a type alias, a generic, a closure, a decorator, or an inherited method SHALL NOT avoid the check.
+
+#### Scenario: Package omits the declaration
+- **WHEN** a dependency uses `Pointer.from` and its manifest does not require `native.call`
+- **THEN** compilation fails naming the package, the operation, and the missing capability
+
+#### Scenario: Unapproved dependency accesses memory
+- **WHEN** a dependency that declares `native.call` reaches a pointer operation without saved consent in a non-interactive process
+- **THEN** the operation does not run and `PermissionDeniedError` is raised
+
+#### Scenario: Precompiled package contains a pointer operation
+- **WHEN** an application depends on a precompiled package that contains one
+- **THEN** the build refuses it, with or without `native.call`
+
+### Requirement: Precompiled IR is checked as untrusted input
+
+A precompiled module SHALL be refused if a function holds or operates on a raw pointer or native slice at any depth, if an extern does not have the signature of the compiler's runtime symbol or of the dependency function it links to, or if a call passes other types than its target declares. A change of an object's class in such a module SHALL be verified at run time, a `Dynamic` value SHALL be read only as the type it holds, and the collector roots of each function SHALL be derived when the module is loaded.
+
+#### Scenario: Runtime symbol with another signature
+- **WHEN** a precompiled module declares a runtime symbol with parameter types other than the compiler's
+- **THEN** loading the package fails
+
+### Requirement: Dependency code keeps its package's authority
+
+Code that a dependency wrote SHALL run with that package's requester wherever the compiler places it, including decorator wrappers and generated members, trait defaults, inherited field initializers, and generated codecs. Trait default bodies, and the parameter defaults of a signature without a body, SHALL be checked like any other code, so no operation escapes its declaration or consent by being written there. A function of the application that a dependency calls runs as the application. An `extern` declaration SHALL NOT take a name that begins with `zirk_`, which is reserved for the runtime.
+
+#### Scenario: Wrapper reads in an application function
+- **WHEN** a decorator of a dependency reads a resource from a wrapper around an application function
+- **THEN** the read is decided with the dependency's consent
+
 ### Requirement: Consent is bound to its requester
 
 Every saved scope SHALL record the identity of the requester it was approved for, and a protected operation SHALL match an approval only when capability, resource, and requester all match. Consent given to the application SHALL NOT authorize a dependency, and consent given to one dependency SHALL NOT authorize another. A saved approval that does not identify its requester SHALL grant nothing.

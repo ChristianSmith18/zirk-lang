@@ -24,8 +24,10 @@ use crate::types::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod contract_defaults;
 mod equality;
 mod failure_text;
+mod native_memory;
 mod testing;
 mod testing_declarations;
 mod tuple_match;
@@ -1259,8 +1261,9 @@ pub struct CheckedProgram {
     /// package name. Standard-library files are absent. Empty when no file
     /// belongs to a package.
     pub source_packages: BTreeMap<FileId, String>,
-    /// Each native call a package is responsible for, by call span, with the
-    /// package whose consent it needs before it runs.
+    /// Each native call or raw memory operation a package is responsible for,
+    /// by expression span, with the package whose consent it needs before it
+    /// runs.
     pub native_consent_calls: HashMap<Span, String>,
     /// Transitive capability effects for functions, methods, and closures.
     pub callable_capability_effects: HashMap<Span, BTreeSet<String>>,
@@ -4977,6 +4980,7 @@ impl<'a> Checker<'a> {
         for c in Self::class_decls_flat(program) {
             self.check_class(c);
         }
+        self.check_contract_defaults(program);
         for f in &program.functions {
             // A body the inference pass already ran — in collect mode — is
             // not checked again: each diagnostic surfaces once (2.7).
@@ -6288,10 +6292,16 @@ impl<'a> Checker<'a> {
                     construct_instance = construct_instance,
                     generated_constructor = generated_constructor,
                 );
-                let generated_file_id = checker.sources.add(zirk_diagnostics::SourceFile::new(
+                let mut generated_file = zirk_diagnostics::SourceFile::new(
                     "<generated-json-codec>",
                     generated_source.clone(),
-                ));
+                );
+                // The codec copies the class's own expressions, so it belongs
+                // to the package that wrote the class.
+                if let Some(identity) = checker.sources.file(class.span.file).identity() {
+                    generated_file.set_identity(identity.clone());
+                }
+                let generated_file_id = checker.sources.add(generated_file);
                 checker
                     .generated_source_owners
                     .insert(generated_file_id, class.span.file);
@@ -13365,7 +13375,10 @@ impl<'a> Checker<'a> {
         }
 
         for method in &decl.methods {
-            let Some(body) = &method.body else { continue };
+            let Some(body) = &method.body else {
+                self.check_signature_defaults(class_type, method);
+                continue;
+            };
             // `return-type-inference`: an unannotated method's body already
             // ran — in collect mode — during `infer_return_types`; running
             // it again would print every diagnostic twice (tasks.md 2.7).
@@ -14037,6 +14050,7 @@ impl<'a> Checker<'a> {
     /// return additionally allows `Void`, which [`is_ffi_safe`] itself
     /// deliberately excludes (task 4.3).
     fn declare_extern_fn(&mut self, f: &ExternFnDecl) {
+        self.reject_runtime_symbol(&f.name);
         let params: Vec<Type> = f
             .params
             .iter()
@@ -14126,20 +14140,8 @@ impl<'a> Checker<'a> {
     /// Rejects native code written by a package whose manifest does not say
     /// that it uses any.
     fn require_native_call(&mut self, span: Span, function: &str, verb: &str) {
-        let Some(package) = self
-            .sources
-            .file(span.file)
-            .identity()
-            .map(|identity| identity.package.clone())
-            .or_else(|| Some(APPLICATION_REQUESTER.into()))
-            .filter(|package| self.sources.packages_without_native_call.contains(package))
-        else {
+        let Some(package) = self.package_without_native_call(span.file) else {
             return;
-        };
-        let package = if package == APPLICATION_REQUESTER {
-            "this package".to_owned()
-        } else {
-            format!("package `{package}`")
         };
         self.error(
             codes::NATIVE_CALL_UNDECLARED,
@@ -33213,6 +33215,7 @@ impl<'a> Checker<'a> {
     /// every pointer operation except `.is_null` (`Self::member_type`'s own
     /// branch, exempted per the type-system spec delta).
     fn require_unsafe(&mut self, span: Span, what: &str) {
+        self.require_native_memory(span, what);
         if self.unsafe_depth == 0 {
             self.error(
                 codes::POINTER_OP_OUTSIDE_UNSAFE,

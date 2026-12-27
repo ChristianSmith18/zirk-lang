@@ -1,6 +1,9 @@
 //! `std.path` lexical operations and `std.fs` single-file operations,
 //! including their suspending forms and their authority.
 
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
+
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
@@ -48,7 +51,7 @@ impl Fixture {
         #[cfg(not(windows))]
         let security = self.home.join(".local/share/zirk/security");
         let approvals = security.join("approvals");
-        std::fs::create_dir_all(&approvals).unwrap();
+        private_storage::create_dir_all(&approvals).unwrap();
         let key = [0x5a; 32];
         let id = &runtime["ZIRK_RUNTIME_PROJECT_ID"];
         let signed = SignedPermissionGrant::sign(

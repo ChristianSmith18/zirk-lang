@@ -147,7 +147,7 @@ fn carry(module: &Module, function: &mut Function) {
         contents.instructions = instructions;
     }
 
-    let roots = gc_roots_of(module, &function.slots);
+    let roots = gc_roots(module, &function.slots);
     function.gc_roots.extend(
         roots
             .into_iter()
