@@ -172,3 +172,246 @@ share enum Gap {
     Forward,
     Backward,
 }
+
+// How a ticker chooses the next instant it is due.
+share enum TickerPolicy {
+    // Due at the creation instant plus a whole number of intervals.
+    FixedRate,
+    // Due one interval after the previous tick was taken.
+    FixedDelay,
+}
+
+share enum TimerError {
+    InvalidDelay,
+    InvalidInterval,
+    Closed,
+    // A one-shot timer already delivered its tick.
+    Expired,
+}
+
+// `Resource` requires an error type; closing a timer resource does not fail.
+share class TimerCloseError implements Error {
+    construct() { }
+    message(): String { return "the timer could not be closed"; }
+    code(): String { return "TIMER_RESOURCE"; }
+    cause(): Error? { return null; }
+}
+
+share class Tick {
+    // When the tick was due.
+    inmut scheduled: Instant;
+    // When the waiting task took it.
+    inmut observed: Instant;
+    // Whole intervals that passed without a tick of their own.
+    inmut missed: Int64;
+
+    construct(scheduled: Instant, observed: Instant, missed: Int64) {
+        this.scheduled = scheduled;
+        this.observed = observed;
+        this.missed = missed;
+    }
+}
+
+// The time elapsed since a timer resource was created, and the wait for more of
+// it. A contract keeps the host clock behind dynamic dispatch, so a program that
+// uses a manual clock needs no ambient clock.
+contract TimerSource {
+    start(): Void;
+    elapsed(): Duration;
+    // The instant `elapsed` after the resource was created.
+    at(elapsed: Duration): Instant;
+    // Suspends for part of `remaining`, short enough that closing the resource
+    // or moving a manual clock is noticed.
+    pause(remaining: Duration): Void;
+}
+
+class TimerSupport {
+    static source(clock: Clock?): TimerSource {
+        mut source: TimerSource = HostTimerSource();
+        match clock {
+            null => { }
+            given => { source = ManualTimerSource(given); }
+        };
+        source.start();
+        return source;
+    }
+
+    static tick(
+        source: TimerSource,
+        scheduled: Duration,
+        observed: Duration,
+        missed: Int64,
+    ): Result<Tick, TimerError> {
+        return Ok<Tick, TimerError>(Tick(source.at(scheduled), source.at(observed), missed));
+    }
+
+    static closed(): Result<Void, TimerCloseError> {
+        return Ok(TimerSupport.unit());
+    }
+
+    private static unit(): Void { return; }
+}
+
+// Reads the clock the program gave.
+class ManualTimerSource implements TimerSource {
+    private inmut clock: Clock;
+    private inmut origin: Instant;
+
+    construct(clock: Clock) {
+        this.clock = clock;
+        this.origin = clock.now();
+    }
+
+    start(): Void { }
+    elapsed(): Duration { return this.clock.now() - this.origin; }
+    at(elapsed: Duration): Instant { return this.origin + elapsed; }
+    pause(remaining: Duration): Void { Timer.sleep(remaining.min(1ms)); }
+}
+
+// Reads the host's monotonic clock, which wall-clock corrections do not move.
+class HostTimerSource implements TimerSource {
+    private mut origin: Instant?;
+    private mut started: MonotonicInstant?;
+
+    construct() {
+        this.origin = null;
+        this.started = null;
+    }
+
+    start(): Void {
+        this.origin = Instant.now();
+        this.started = MonotonicInstant();
+    }
+
+    elapsed(): Duration {
+        inmut started = this.started ?? MonotonicInstant();
+        return MonotonicInstant() - started;
+    }
+
+    at(elapsed: Duration): Instant {
+        inmut origin = this.origin ?? Instant.now();
+        return origin + elapsed;
+    }
+
+    pause(remaining: Duration): Void { Timer.sleep(remaining.min(10ms)); }
+}
+
+// Ends the waits of a timer resource from another task. A resource belongs to
+// one task, so the task that closes it holds this handle instead.
+share class TimerCloser {
+    private inmut signal: Atomic<Boolean>;
+
+    construct(signal: Atomic<Boolean>) { this.signal = signal; }
+
+    close(): Void { this.signal.store(true); }
+}
+
+// A timer that delivers one tick.
+share class OneShotTimer implements Resource<TimerCloseError> {
+    private inmut source: TimerSource;
+    private inmut due: Duration;
+    private inmut signal: Atomic<Boolean>;
+    private mut fired: Boolean;
+
+    construct(source: TimerSource, due: Duration) {
+        this.source = source;
+        this.due = due;
+        this.signal = Atomic(false);
+        this.fired = false;
+    }
+
+    // Suspends until the delay has passed. Closing the timer ends the wait.
+    next(): Result<Tick, TimerError> {
+        while true {
+            if this.signal.load() { return Error<Tick, TimerError>(TimerError.Closed); }
+            if this.fired { return Error<Tick, TimerError>(TimerError.Expired); }
+            inmut elapsed = this.source.elapsed();
+            if elapsed >= this.due {
+                this.fired = true;
+                return TimerSupport.tick(this.source, this.due, elapsed, 0);
+            }
+            this.source.pause(this.due - elapsed);
+        }
+        return Error<Tick, TimerError>(TimerError.Closed);
+    }
+
+    closer(): TimerCloser { return TimerCloser(this.signal); }
+
+    close(): Result<Void, TimerCloseError> {
+        this.signal.store(true);
+        return TimerSupport.closed();
+    }
+
+    is_closed(): Boolean { return this.signal.load(); }
+}
+
+// A repeating timer. Ticks are not queued: a late consumer takes one tick that
+// reports how many intervals it missed.
+share class Ticker implements Resource<TimerCloseError> {
+    private inmut source: TimerSource;
+    private inmut interval: Duration;
+    private inmut policy: TickerPolicy;
+    private mut due: Duration;
+    private inmut signal: Atomic<Boolean>;
+
+    construct(source: TimerSource, interval: Duration, policy: TickerPolicy) {
+        this.source = source;
+        this.interval = interval;
+        this.policy = policy;
+        this.due = interval;
+        this.signal = Atomic(false);
+    }
+
+    // Suspends until the next tick is due. Closing the ticker ends the wait.
+    next(): Result<Tick, TimerError> {
+        while true {
+            if this.signal.load() { return Error<Tick, TimerError>(TimerError.Closed); }
+            inmut elapsed = this.source.elapsed();
+            if elapsed >= this.due { return this.take(elapsed); }
+            this.source.pause(this.due - elapsed);
+        }
+        return Error<Tick, TimerError>(TimerError.Closed);
+    }
+
+    private take(elapsed: Duration): Result<Tick, TimerError> {
+        inmut late = elapsed - this.due;
+        inmut whole = late - late % this.interval;
+        inmut missed = (whole / this.interval) as Int64;
+        mut scheduled: Duration = this.due;
+        match this.policy {
+            TickerPolicy.FixedRate => {
+                scheduled = this.due + whole;
+                this.due = scheduled + this.interval;
+            }
+            TickerPolicy.FixedDelay => { this.due = elapsed + this.interval; }
+        };
+        return TimerSupport.tick(this.source, scheduled, elapsed, missed);
+    }
+
+    closer(): TimerCloser { return TimerCloser(this.signal); }
+
+    close(): Result<Void, TimerCloseError> {
+        this.signal.store(true);
+        return TimerSupport.closed();
+    }
+
+    is_closed(): Boolean { return this.signal.load(); }
+}
+
+// Timer resources. `Timer.sleep`, `Timer.after`, and `Timer.every` are built into
+// the language and need no import.
+share class Timer {
+    static once(delay: Duration, clock: Clock? = null): Result<OneShotTimer, TimerError> {
+        if delay < 0s { return Error<OneShotTimer, TimerError>(TimerError.InvalidDelay); }
+        return Ok<OneShotTimer, TimerError>(OneShotTimer(TimerSupport.source(clock), delay));
+    }
+
+    static ticker(
+        interval: Duration,
+        policy: TickerPolicy,
+        clock: Clock? = null,
+    ): Result<Ticker, TimerError> {
+        if interval <= 0s { return Error<Ticker, TimerError>(TimerError.InvalidInterval); }
+        return Ok<Ticker, TimerError>(Ticker(TimerSupport.source(clock), interval, policy));
+    }
+}

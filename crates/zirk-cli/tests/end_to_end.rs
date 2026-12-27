@@ -2815,6 +2815,60 @@ fn main(): Void {
     assert_eq!(normalize(&output.stdout), "42\nInvalidJson\nInvalidText\n");
 }
 
+/// Each body is read once through the function and once through the method, and
+/// both lines must match. A second read fails the same way in both forms.
+#[test]
+fn http_response_json_method_matches_decode_json() {
+    let output = crate_of(
+        "http_response_json_method",
+        &[(
+            "main.zrk",
+            r#"import { HTTPError, HTTPJsonParsable, HTTPResponse, decode_json } from std.http;
+import { stdout } from std.io;
+class ResponseId implements HTTPJsonParsable<ResponseId> {
+    value: Int32;
+    construct(value: Int32) { this.value = value; }
+    static parse_json(document: String): Result<ResponseId, String> {
+        return match Int32.parse(document) {
+            Ok(value) => Ok<ResponseId, String>(ResponseId(value));
+            Error(_) => Error<ResponseId, String>("expected a JSON integer");
+        };
+    }
+}
+fn show(result: Result<ResponseId, HTTPError>): Void {
+    match result {
+        Ok(value) => { stdout.println(value.value); }
+        Error(error) => { stdout.println(error.to_string()); }
+    };
+}
+fn compare(function: HTTPResponse, method: HTTPResponse): Void {
+    show(decode_json<ResponseId>(function));
+    show(method.json<ResponseId>());
+    show(decode_json<ResponseId>(function));
+    show(method.json<ResponseId>());
+}
+fn main(): Void {
+    compare(HTTPResponse.from_json_text(200, "42"), HTTPResponse.from_json_text(200, "42"));
+    compare(HTTPResponse.from_json_text(200, "not-json"), HTTPResponse.from_json_text(200, "not-json"));
+    compare(HTTPResponse.from_bytes(200, [255 as Byte]), HTTPResponse.from_bytes(200, [255 as Byte]));
+}
+main();"#,
+        )],
+    );
+
+    assert_eq!(
+        output.status, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        output.stdout, output.stderr
+    );
+    assert_eq!(
+        normalize(&output.stdout),
+        "42\n42\nBodyConsumed\nBodyConsumed\n\
+         InvalidJson\nInvalidJson\nBodyConsumed\nBodyConsumed\n\
+         InvalidText\nInvalidText\nBodyConsumed\nBodyConsumed\n"
+    );
+}
+
 #[test]
 fn standard_http_headers_validate_and_preserve_repeated_values() {
     let output = crate_of(
@@ -18473,6 +18527,24 @@ fn temporal_library_corpus_programs_run_natively() {
             .expect("the program has an expected output");
         assert_eq!(normalize(&output.stdout), normalize(&expected), "{name}");
     }
+}
+
+#[test]
+fn timer_resources_wait_on_the_host_clock_and_end_on_close_or_cancellation() {
+    let source = corpus("host").join("temporal_timers_host.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "temporal_timers_host",
+        "temporal_timers_host.zrk",
+        &[],
+        &[],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "after\ntrue\nClosed\ncancelled\ndone\n"
+    );
 }
 
 #[test]

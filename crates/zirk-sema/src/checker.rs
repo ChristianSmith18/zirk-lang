@@ -33766,6 +33766,25 @@ impl<'a> Checker<'a> {
         self.scopes.lookup(name).is_none() && self.class_id(name).is_none()
     }
 
+    /// `Timer` names the built-in waits unless a local or a class of the
+    /// program hides it. `std.time` declares a `Timer` class for its timer
+    /// resources, which adds `once` and `ticker` and hides none of them.
+    fn is_builtin_timer_namespace(&self) -> bool {
+        if self.scopes.lookup("Timer").is_some() {
+            return false;
+        }
+        let Some(id) = self.class_id("Timer") else {
+            return true;
+        };
+        let methods = &self.classes[id as usize].methods;
+        let has_static = |name: &str| {
+            methods
+                .iter()
+                .any(|method| method.name == name && method.is_static)
+        };
+        has_static("once") && has_static("ticker") && !has_static("sleep")
+    }
+
     fn check_concurrent_protect_call(&mut self, expr: &CallExpr) -> Type {
         if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
             self.error(
@@ -36058,7 +36077,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Timer"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_timer_namespace()
             && matches!(field.name.name.as_str(), "sleep" | "after" | "every")
         {
             return self.check_timer_call(expr, field);

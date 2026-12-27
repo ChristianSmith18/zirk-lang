@@ -1,0 +1,78 @@
+import { stdout } from std.io;
+import { TickerPolicy, TimerCloser, Timer } from std.time;
+
+fn close_soon(closer: TimerCloser): Void {
+    Timer.sleep(20ms);
+    closer.close();
+}
+
+fn delayed(): Void {
+    match Timer.once(5ms) {
+        Ok(timer) => {
+            match timer.next() {
+                Ok(tick) => { stdout.println(tick.observed >= tick.scheduled); }
+                Error(error) => { stdout.println(error); }
+            };
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn closed_while_waiting(): Void {
+    match Timer.ticker(10s, TickerPolicy.FixedDelay) {
+        Ok(ticker) => {
+            inmut::strict closer = ticker.closer();
+            concurrent {
+                spawn close_soon(closer);
+                match ticker.next() {
+                    Ok(_) => { stdout.println("tick"); }
+                    Error(error) => { stdout.println(error); }
+                };
+            }
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn wait_forever(): Int32 {
+    match Timer.ticker(10s, TickerPolicy.FixedRate) {
+        Ok(ticker) => {
+            match ticker.next() {
+                Ok(_) => { stdout.println("tick"); }
+                Error(_) => { stdout.println("error"); }
+            };
+        }
+        Error(error) => { stdout.println(error); }
+    };
+    return 1;
+}
+
+fn cancelled(): Void {
+    try {
+        mut value: Int32 = Concurrent.of(
+            (): Int32 => wait_forever(),
+            (): Int32 => wait_forever(),
+        ).within(30ms).first();
+        stdout.println(value);
+    } catch TimeoutError(e) {
+        stdout.println("cancelled");
+    }
+}
+
+// The built-in waits stay available in a file that imports `Timer`.
+fn builtin_waits(): Void {
+    concurrent {
+        Timer.after(1ms, (): Void => stdout.println("after"));
+        Timer.sleep(20ms);
+    }
+}
+
+fn main(): Void {
+    builtin_waits();
+    delayed();
+    closed_while_waiting();
+    cancelled();
+    Timer.sleep(1ms);
+    stdout.println("done");
+}
+main();
