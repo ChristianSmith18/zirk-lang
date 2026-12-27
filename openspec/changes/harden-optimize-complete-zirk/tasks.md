@@ -110,6 +110,13 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
 - [ ] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
 - [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
+- [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
+- [ ] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
+- [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
+- [ ] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
+- [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
+- [ ] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
+- [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
 
 ## 9. Testing tools
 
