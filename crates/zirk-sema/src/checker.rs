@@ -24,6 +24,7 @@ use crate::types::{
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod equality;
 mod testing;
 mod tuple_match;
 use std::fmt::{self, Write};
@@ -2687,6 +2688,8 @@ struct Checker<'a> {
     protected_effect_seeds: HashMap<Span, BTreeSet<String>>,
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
+    /// `==`/`!=` sites over type parameters, checked per instantiation.
+    equality_obligations: Vec<(Span, Type)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
@@ -2901,6 +2904,9 @@ struct Checker<'a> {
     mutex_with_calls: HashMap<Span, u32>,
     mutex_view_lambdas: HashMap<Span, u32>,
     refined_reads: HashSet<Span>,
+    /// Reads whose narrowed literal type was widened to its base type, with
+    /// the literal for the checks that depend on it.
+    narrowed_literals: HashMap<Span, Type>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -3877,6 +3883,7 @@ impl<'a> Checker<'a> {
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
+            equality_obligations: Vec::new(),
             pipeline_calls: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
@@ -3943,6 +3950,7 @@ impl<'a> Checker<'a> {
             mutex_with_calls: HashMap::new(),
             mutex_view_lambdas: HashMap::new(),
             refined_reads: HashSet::new(),
+            narrowed_literals: HashMap::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -4985,6 +4993,8 @@ impl<'a> Checker<'a> {
                 ),
             );
         }
+
+        self.check_generic_equality();
 
         let type_map = self.build_type_map(program);
         let semantic_index = self.build_semantic_index(program, &type_map);
@@ -22842,6 +22852,9 @@ impl<'a> Checker<'a> {
         // unless something explicitly sets it again first. See
         // `expected_type`'s own doc comment for why that matters.
         let mut expected = self.expected_type.take();
+        let expects_literal = expected.is_some_and(|ty| {
+            matches!(ty.without_null().base, Base::Singleton(_) | Base::Union(_))
+        });
         let contextual_union_member = expected
             .filter(|ty| matches!(ty.without_null().base, Base::Union(_)))
             .and_then(|ty| self.expected_union_constant_member(expr, ty));
@@ -23124,6 +23137,11 @@ impl<'a> Checker<'a> {
         let ty = contextual_union_member
             .or(contextual_singleton)
             .unwrap_or(ty);
+        let ty = if expects_literal {
+            self.literal_read(expr, ty)
+        } else {
+            ty
+        };
         self.expr_types.insert(expr.span(), ty);
         ty
     }
@@ -24089,8 +24107,66 @@ impl<'a> Checker<'a> {
             if read != declared {
                 self.refined_reads.insert(ident.span);
             }
-            read
+            self.widen_literal_read(ident.span, read, declared)
         }
+    }
+
+    /// A value narrowed to a literal is used as its base type; the literal
+    /// stays recorded for [`Self::literal_read`].
+    fn widen_literal_read(&mut self, span: Span, read: Type, declared: Type) -> Type {
+        // A declared literal type is the programmer's; only narrowing widens.
+        if read == declared {
+            return read;
+        }
+        let base = match read.without_null().base {
+            Base::Singleton(id) => self.literal_base(id),
+            // Narrowed to several literals, such as `n == 1 || n == 2`.
+            Base::Union(id) if !matches!(declared.without_null().base, Base::Union(_)) => {
+                let members = self.unions.get(id as usize).cloned().unwrap_or_default();
+                let bases: Option<Vec<Type>> = members
+                    .into_iter()
+                    .map(|member| match member {
+                        Base::Singleton(id) => self.literal_base(id),
+                        _ => None,
+                    })
+                    .collect();
+                bases.and_then(|bases| {
+                    let first = *bases.first()?;
+                    bases.iter().all(|base| *base == first).then_some(first)
+                })
+            }
+            _ => None,
+        };
+        let Some(base) = base else {
+            return read;
+        };
+        self.narrowed_literals.insert(span, read);
+        if read.nullable {
+            base.as_nullable()
+        } else {
+            base
+        }
+    }
+
+    fn literal_base(&self, id: u32) -> Option<Type> {
+        let value = self.singleton_values.get(id as usize)?;
+        if let ConstValue::Enum { enum_identity, .. } = &value.value {
+            let index = self
+                .enums
+                .iter()
+                .position(|item| item.name == *enum_identity)?;
+            return Some(Type::of(Base::Enum(index as u32)));
+        }
+        Type::from_name(&value.type_identity).map(|owner| Type::of(owner.base))
+    }
+
+    /// The type of `expr` as a literal check sees it: `read`, or the literal
+    /// the value was narrowed to.
+    fn literal_read(&self, expr: &Expr, read: Type) -> Type {
+        self.narrowed_literals
+            .get(&expr.span())
+            .copied()
+            .unwrap_or(read)
     }
 
     fn record_capture(&mut self, binding: &Binding) {
@@ -24461,17 +24537,30 @@ impl<'a> Checker<'a> {
             Eq | NotEq => {
                 let null_check = left.base == Base::Null || right.base == Base::Null;
                 if !null_check {
-                    if left.unify(right).is_none()
-                        && !self.assignable_relation(left, right).unwrap_or(false)
-                        && !self.assignable_relation(right, left).unwrap_or(false)
+                    let literals = [
+                        self.literal_read(&expr.left, left),
+                        self.literal_read(&expr.right, right),
+                    ];
+                    // Two values narrowed to different literals are never equal.
+                    let [first, second] = if literals
+                        .iter()
+                        .all(|ty| matches!(ty.base, Base::Singleton(_)))
                     {
-                        self.expect_same(left, right, expr);
+                        literals
+                    } else {
+                        [left, right]
+                    };
+                    if first.unify(second).is_none()
+                        && !self.assignable_relation(first, second).unwrap_or(false)
+                        && !self.assignable_relation(second, first).unwrap_or(false)
+                    {
+                        self.expect_same(first, second, expr);
                     }
                     self.reject_nullable_comparison(left, right, expr);
                     self.reject_closure_comparison(left, right, expr);
                     if !self.reject_mismatched_equals(left, right, expr) {
                         self.reject_unstructured_comparison(left, expr);
-                        self.reject_incomparable_contents(left, expr);
+                        self.check_equality(left, expr.op_span);
                     }
                 }
                 Type::BOOLEAN
@@ -24798,80 +24887,6 @@ impl<'a> Checker<'a> {
             Some(format!("declare `_equals(other: {name}): Boolean`")),
         );
         true
-    }
-
-    /// `==` on a collection compares what it holds, so that needs equality
-    /// too. A priority queue has no ordered content to compare.
-    fn reject_incomparable_contents(&mut self, left: Type, expr: &BinaryExpr) {
-        let collection = matches!(
-            left.base,
-            Base::Array(_)
-                | Base::List(_)
-                | Base::Deque(_)
-                | Base::Queue(_)
-                | Base::Stack(_)
-                | Base::PriorityQueue(_)
-                | Base::Set(_)
-                | Base::Map(_)
-        );
-        if !collection || self.has_value_equality(left) {
-            return;
-        }
-        let name = self.name(left);
-        self.error(
-            codes::TYPE_MISMATCH,
-            expr.op_span,
-            format!("`{name}` does not define equality"),
-            "`==` compares content, and its elements have no equality",
-            Some("compare identity with `is`, or give the element type `_equals`".into()),
-        );
-    }
-
-    fn has_value_equality(&mut self, ty: Type) -> bool {
-        let ty = Type::of(ty.base);
-        match ty.base {
-            Base::Int(_)
-            | Base::Float(_)
-            | Base::Decimal
-            | Base::Boolean
-            | Base::Char
-            | Base::String
-            | Base::Duration
-            | Base::Date
-            | Base::Time
-            | Base::DateTime
-            | Base::Instant
-            | Base::Range(_)
-            | Base::Param(_) => true,
-            Base::Array(id) => self.has_value_equality(self.array_types[id as usize]),
-            Base::List(id) | Base::Deque(id) => {
-                self.has_value_equality(self.list_types[id as usize])
-            }
-            Base::Queue(id) | Base::Stack(id) => {
-                self.has_value_equality(self.list_types[id as usize])
-            }
-            Base::Set(id) => self.has_value_equality(self.set_types[id as usize]),
-            Base::Map(id) => {
-                let map = self.map_types[id as usize].clone();
-                self.has_value_equality(map.value)
-            }
-            Base::Tuple(id) => {
-                let elements = self.tuple_types[id as usize].elements.clone();
-                elements
-                    .into_iter()
-                    .all(|e| matches!(e.base, Base::Class(_)) || self.has_value_equality(e))
-            }
-            Base::Class(id) => {
-                let class = &self.classes[id as usize];
-                class.kind != ClassKind::Class
-                    || (class.method("_equals").is_some() && self.equals_accepts(ty, ty))
-            }
-            Base::Enum(id) => self.enums[id as usize]
-                .variants
-                .iter()
-                .all(|variant| variant.associated.is_empty()),
-            _ => false,
-        }
     }
 
     /// An arithmetic operator, resolved by what its operands support.
@@ -26734,6 +26749,8 @@ impl<'a> Checker<'a> {
 
         self.preserve_result_exprs.insert(expr.scrutinee.span());
         let scrutinee = self.check_expr(&expr.scrutinee);
+        // Exhaustiveness depends on the literal a value was narrowed to.
+        let scrutinee = self.literal_read(&expr.scrutinee, scrutinee);
         self.matches.insert(expr.span, scrutinee);
         let incoming_flow = self.flow_state.checkpoint();
         let scrutinee_path = self.flow_path_for_expr(&expr.scrutinee);
@@ -28525,7 +28542,7 @@ impl<'a> Checker<'a> {
             if read != result {
                 self.refined_reads.insert(expr.span);
             }
-            read
+            self.widen_literal_read(expr.span, read, result)
         } else {
             result
         };
@@ -40456,6 +40473,11 @@ impl<'a> Checker<'a> {
     /// Checks that a value may be stored where a type is expected.
     fn expect_assignable(&mut self, expected: Type, actual: Type, span: Span, context: &str) {
         if self.decorator_expansion_mode && actual.base == Base::Dynamic {
+            return;
+        }
+        if let Some(&literal) = self.narrowed_literals.get(&span)
+            && self.assignable_relation(expected, literal) == Ok(true)
+        {
             return;
         }
         match self.assignable_relation(expected, actual) {
