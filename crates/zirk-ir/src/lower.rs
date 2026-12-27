@@ -9811,6 +9811,13 @@ impl<'a> FunctionLowering<'a> {
         if let ast::Expr::Range(range) = &stmt.iterable {
             return self.lower_for_in_range(stmt, range);
         }
+        if self
+            .checked
+            .for_in_iterators
+            .contains(&stmt.iterable.span())
+        {
+            return self.lower_for_in_iterable(stmt);
+        }
         let iterable_ty = self.type_of(&stmt.iterable, stmt.iterable.span());
         if iterable_ty == IrType::String {
             return self.lower_for_in_string(stmt);
@@ -10930,24 +10937,35 @@ impl<'a> FunctionLowering<'a> {
         let element_ty = self.module.enums[iteration_id as usize].fields[item_field as usize].ty;
 
         // `it.iterator()`, called once — not on every pass, the same reason
-        // an ordinary range's own end is evaluated once above.
+        // an ordinary range's own end is evaluated once above. A source that
+        // is already an `Iterator<T>` is advanced as it is.
         let iterable = self.lower_expr(&stmt.iterable);
-        let iterator_index = self.checked.contracts[iterable_contract as usize]
-            .method("iterator")
-            .expect("`Iterable<T>` always declares `iterator`")
-            .index as u32;
-        let iterator_ty = IrType::Contract(iterator_contract);
-        let iterator = self.emit(
-            InstKind::CallContract {
-                object: iterable,
-                contract: iterable_contract,
-                index: iterator_index,
-                specialization: None,
-                args: Vec::new(),
-            },
-            iterator_ty,
-            stmt.span,
-        );
+        let (iterator, iterator_ty) = if self
+            .checked
+            .for_in_iterators
+            .contains(&stmt.iterable.span())
+        {
+            (iterable, self.type_of_operand(iterable))
+        } else {
+            let iterator_index = self.checked.contracts[iterable_contract as usize]
+                .method("iterator")
+                .expect("`Iterable<T>` always declares `iterator`")
+                .index as u32;
+            let iterator_ty = IrType::Contract(iterator_contract);
+            let iterator = self.emit(
+                InstKind::CallContract {
+                    object: iterable,
+                    contract: iterable_contract,
+                    index: iterator_index,
+                    specialization: None,
+                    args: Vec::new(),
+                },
+                iterator_ty,
+                stmt.span,
+            );
+            let iterator = self.lower_throws_check(iterator, iterator_ty, stmt.span);
+            (iterator, iterator_ty)
+        };
         let iterator_slot = self.declare_slot("<iterator>", iterator_ty, stmt.span);
         self.emit_effect(InstKind::Store(iterator_slot, iterator), stmt.span);
 
@@ -10978,6 +10996,7 @@ impl<'a> FunctionLowering<'a> {
             iteration_ty,
             stmt.span,
         );
+        let iteration = self.lower_throws_check(iteration, iteration_ty, stmt.span);
         let iteration_slot = self.declare_slot("<iteration>", iteration_ty, stmt.span);
         self.emit_effect(InstKind::Store(iteration_slot, iteration), stmt.span);
 

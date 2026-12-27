@@ -204,7 +204,9 @@ allocates and may fail.
 ## Iterator contract
 
 `Iterable<T>` creates `Iterator<T>`; an iterator is single-pass and returns
-`Iteration.Item(value)` or permanently `Iteration.Done`. Values are independent
+`Iteration.Item(value)` or permanently `Iteration.Done`. `for ... in` accepts either
+one: given an iterator, it advances that value itself, so a second loop over it
+sees nothing, and a loop left with `break` leaves the rest to be consumed. Values are independent
 projection copies. Structural source mutation produces deterministic
 `IteratorInvalidatedError` rather than stale reads. Read-only views share
 storage for a checked lifetime and produce `ViewInvalidatedError` after a

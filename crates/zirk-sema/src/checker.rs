@@ -1406,6 +1406,9 @@ pub struct CheckedProgram {
     /// Absent for a loop whose iterable is a range: those need none of the
     /// `iterator()`/`next()` protocol.
     pub for_in_iteration: std::collections::HashMap<Span, u32>,
+    /// `for ... in` loops whose source is itself an `Iterator<T>`: the loop
+    /// advances it directly instead of asking it for an iterator.
+    pub for_in_iterators: std::collections::HashSet<Span>,
     /// Which `Base::EnumInstance` a generic enum's variant construction
     /// resolved to (`Iteration.Item(value: v)`), keyed by the call's span —
     /// an id into `enum_instances`. The `implements`/construction
@@ -2820,6 +2823,7 @@ struct Checker<'a> {
     native_iteration: Option<NativeIteration>,
     /// See [`CheckedProgram::for_in_iteration`].
     for_in_iteration: HashMap<Span, u32>,
+    for_in_iterators: HashSet<Span>,
     /// See [`CheckedProgram::variant_constructions`].
     variant_constructions: HashMap<Span, u32>,
     /// See [`CheckedProgram::native_result`].
@@ -3880,6 +3884,7 @@ impl<'a> Checker<'a> {
             native_transferable: None,
             native_resource_failure: None,
             for_in_iteration: HashMap::new(),
+            for_in_iterators: HashSet::new(),
             variant_constructions: HashMap::new(),
             pointer_types: Vec::new(),
             weak_types: Vec::new(),
@@ -5004,6 +5009,7 @@ impl<'a> Checker<'a> {
             resolved_constructions: self.resolved_constructions,
             resolved_constructor_indices: self.resolved_constructor_indices,
             for_in_iteration: self.for_in_iteration,
+            for_in_iterators: self.for_in_iterators,
             variant_constructions: self.variant_constructions,
             native_result: self.native_result,
             native_channels: self.native_channels,
@@ -22195,13 +22201,20 @@ impl<'a> Checker<'a> {
     /// written `implements Iterable<Int32>` it does not have — nothing
     /// changes for it, and Phase 2's corpus keeps compiling unmodified.
     fn element_type(&mut self, iterable: Type, span: Span) -> Type {
-        let Some(element) = self.element_type_of(iterable) else {
+        let mut found = self.element_type_of(iterable);
+        if found.is_none() {
+            found = self.iterator_element(iterable);
+            if found.is_some() {
+                self.for_in_iterators.insert(span);
+            }
+        }
+        let Some(element) = found else {
             let name = self.name(iterable);
             self.error(
                 codes::NOT_ITERABLE,
                 span,
                 format!("`{name}` cannot be iterated"),
-                "`for ... in` requires `Iterable<T>`, which this type does not implement",
+                "`for ... in` requires `Iterable<T>` or `Iterator<T>`, which this type does not implement",
                 Some(format!(
                     "add `implements Iterable<T>` to `{name}` and supply `iterator()`"
                 )),
@@ -22211,7 +22224,9 @@ impl<'a> Checker<'a> {
 
         // `Iterable<T>` and `Iterator<T>` loops need the concrete
         // `Iteration<T>` instance recorded for lowering.
-        if matches!(iterable.base, Base::ContractInstance(_) | Base::Class(_)) {
+        if matches!(iterable.base, Base::ContractInstance(_) | Base::Class(_))
+            || self.for_in_iterators.contains(&span)
+        {
             let iteration = self
                 .native_iteration
                 .expect("registered unconditionally before any program declaration")

@@ -125,7 +125,7 @@ impl Checker<'_> {
     }
 
     /// The element type of a value that is, or implements, `Iterator<T>`.
-    fn iterator_element(&mut self, ty: Type) -> Option<Type> {
+    pub(super) fn iterator_element(&mut self, ty: Type) -> Option<Type> {
         if ty.nullable {
             return None;
         }

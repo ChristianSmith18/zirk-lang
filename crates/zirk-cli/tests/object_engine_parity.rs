@@ -2334,3 +2334,12 @@ fn collections_match_arm_calls_match_native_and_interpreter() {
         include_str!("corpus/valid/collections_match_arm_calls.out"),
     );
 }
+
+#[test]
+fn collections_for_over_iterators_match_native_and_interpreter() {
+    assert_parity(
+        "collections_for_over_iterators",
+        include_str!("corpus/valid/collections_for_over_iterators.zrk"),
+        include_str!("corpus/valid/collections_for_over_iterators.out"),
+    );
+}
