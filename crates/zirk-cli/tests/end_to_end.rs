@@ -20090,3 +20090,76 @@ fn main(): Void {{
         "TLSConfiguration(<redacted>)\nfalse\ntrue\nfalse\nfalse\nfalse\nTlsHandshake\nInvalidServerName\nInvalidConfiguration\n"
     );
 }
+
+// A cancelled query closes its connection instead of running out its limit.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_dns_query_ends_when_its_task_is_cancelled() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let accepted = std::time::Instant::now();
+        // Reads the handshake's first bytes and never answers them.
+        let mut buffer = [0; 4096];
+        while std::io::Read::read(&mut stream, &mut buffer).is_ok_and(|read| read > 0) {}
+        accepted.elapsed()
+    });
+    let (stdout, _) = run_net_program(
+        "std_net_dns_cancel",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://allowed.test".to_owned(),
+                format!("tls://127.0.0.1:{port}"),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSResolver }} from std.net::dns;
+import {{ SocketAddress, IPAddress }} from std.net::address;
+import {{ stdout }} from std.io;
+
+fn ask(address: IPAddress): Void {{
+    match DNSResolver.over_tls(SocketAddress(address, {port} as UInt16), "resolver.test") {{
+        Ok(resolver) => {{
+            match resolver.query_a("allowed.test") {{
+                Ok(_) => stdout.println("answered");
+                Error(_) => {{}}
+            }};
+        }}
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn cancel_later(job: Job<Void>): Boolean {{
+    Timer.sleep(500ms);
+    job.cancel();
+    return true;
+}}
+
+fn wait_for_answer(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => ask(address);
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn main(): Void {{
+    concurrent {{
+        inmut job = spawn {{
+            wait_for_answer();
+        }};
+        inmut cancelled: Boolean = cancel_later(job);
+        _ = job;
+    }}
+    stdout.println("cancelled");
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "cancelled\n");
+    let open = server.join().unwrap();
+    // An attempt alone would hold the connection for three seconds.
+    assert!(open < std::time::Duration::from_millis(2500), "{open:?}");
+}
