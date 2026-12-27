@@ -163,7 +163,7 @@ println(area(3, 4));
 Imports always name members in braces. `println` comes from
 `std.io::stdout`, or use `import { stdout } from std.io;` and call
 `stdout.println`. Errors go to `std.io::stderr`; `read_line` comes from
-`std.io::stdin`. An import is renamed with an arrow:
+`std.io::stdin` and returns `String?`, `null` when the input ends. An import is renamed with an arrow:
 `import { area -> size } from "./geometry";`.
 
 A single file needs no manifest. A project has a `.zkinit` file:

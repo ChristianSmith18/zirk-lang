@@ -16,7 +16,7 @@ Builds, tests, and compiled programs run through the shared turn script. Every i
 - [x] 2.1 Write the main page and references under `skills/zirk/`; verify every claim against the compiler and that the main page stays under 4,000 words.
 - [x] 2.2 Test every marked program, rejected example, and output in the guide; verify that changing one expected output or code fails the test with its location.
 - [x] 2.3 Add a set of about ten small tasks with acceptance checks; verify that a reference solution passes each check and an empty one fails.
-- [ ] 2.4 Measure agent runs with and without the guide, after the owner accepts the token cost; record model, attempts, and results.
+- [x] 2.4 Measure agent runs with and without the guide, after the owner accepts the token cost; record model, attempts, and results. (20 runs on 2026-12-27, recorded in `skills/zirk/evals/README.md`.)
 
 ## 3. Differential testing (wave A)
 
