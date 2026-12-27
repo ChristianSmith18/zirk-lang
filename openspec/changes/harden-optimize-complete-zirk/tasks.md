@@ -103,6 +103,9 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
 - [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
 - [ ] 8.50 Warn when the entry program declares `main` and never calls it.
+- [ ] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
+- [ ] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
+- [ ] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
 
 ## 9. Testing tools
 
