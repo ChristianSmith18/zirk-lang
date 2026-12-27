@@ -48,9 +48,8 @@ pub fn compile(path: &Path, output_dir: &Path) -> Compilation {
     compile_with_optimization(path, output_dir, CodegenOptimizationLevel::None)
 }
 
-/// Compiles a source file at an explicit backend optimization level.
-/// Higher levels are for parity/benchmark experiments; the CLI continues to
-/// call [`compile`] and therefore always selects the unoptimized oracle.
+/// Compiles a source file at an explicit optimization level. `--release`
+/// selects [`CodegenOptimizationLevel::Default`].
 pub fn compile_with_optimization(
     path: &Path,
     output_dir: &Path,
@@ -60,8 +59,12 @@ pub fn compile_with_optimization(
 }
 
 /// Compiles a native executable with source-level DWARF for native debugging.
-pub fn compile_with_debug_info(path: &Path, output_dir: &Path) -> Compilation {
-    compile_internal(path, output_dir, CodegenOptimizationLevel::None, true)
+pub fn compile_with_debug_info(
+    path: &Path,
+    output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
+) -> Compilation {
+    compile_internal(path, output_dir, optimization, true)
 }
 
 fn compile_internal(
@@ -193,7 +196,7 @@ fn compile_internal(
     let executable = output_dir.join(exe_name(&stem));
 
     let emission = if debug_info {
-        compile_to_object_with_debug_info(&ir, &stem, &sources, &object)
+        compile_to_object_with_debug_info(&ir, &stem, &sources, &object, optimization)
     } else if optimization == CodegenOptimizationLevel::None {
         compile_to_object(&ir, &stem, &object)
     } else {

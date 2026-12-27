@@ -116,6 +116,7 @@ fn registered_participants_survive_gc_pressure_through_park_cancel_join_shutdown
     unsafe {
         std::env::set_var("ZIRK_PARALLEL_CORES", PARTICIPANTS.to_string());
         std::env::set_var("ZIRK_GC_THRESHOLD", "1");
+        std::env::set_var("ZIRK_GC_STRESS", "1");
     }
 
     unsafe {

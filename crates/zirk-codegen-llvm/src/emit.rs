@@ -21,7 +21,7 @@ use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue,
-    IntValue, PointerValue,
+    InstructionOpcode, IntValue, PointerValue,
 };
 use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
 use llvm_sys::core::LLVMSetIsNewDbgInfoFormat;
@@ -2128,10 +2128,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 &self.module.enums,
             )
             .expect("a slot cannot be Void");
-            let pointer = self
-                .builder
-                .build_alloca(ty, &slot.name)
-                .expect("slot allocation");
+            let pointer = self.entry_alloca(ty, &slot.name);
             self.slots.insert(ir::SlotId(index as u32), pointer);
             self.slot_types.insert(ir::SlotId(index as u32), slot.ty);
         }
@@ -2174,10 +2171,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             let llvm_ty = self
                 .llvm_type(element_ty)
                 .expect("collection helper element has an LLVM type");
-            let scratch = self
-                .builder
-                .build_alloca(llvm_ty, "collection.element.scratch")
-                .expect("collection element scratch allocation");
+            let scratch = self.entry_alloca(llvm_ty, "collection.element.scratch");
             self.element_scratch_slots
                 .insert(instruction_id, (scratch, element_ty));
         }
@@ -2316,10 +2310,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .expect("push an empty gc frame");
         } else {
             let array_ty = ptr_type.array_type(root_addrs.len() as u32);
-            let array = self
-                .builder
-                .build_alloca(array_ty, "gc_roots")
-                .expect("gc roots array allocation");
+            let array = self.entry_alloca(array_ty, "gc_roots");
             for (index, addr) in root_addrs.iter().enumerate() {
                 let element_ptr = unsafe {
                     self.builder.build_gep(
@@ -2353,10 +2344,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .context
                 .struct_type(&[ptr_type.into(), ptr_type.into(), ptr_type.into()], false);
             let array_type = root_type.array_type(union_roots.len() as u32);
-            let roots = self
-                .builder
-                .build_alloca(array_type, "gc_union_roots")
-                .expect("allocate union GC roots");
+            let roots = self.entry_alloca(array_type, "gc_union_roots");
             for (index, (base, descriptor, present)) in union_roots.iter().enumerate() {
                 let mut root = root_type.const_zero();
                 root = self
@@ -2494,6 +2482,39 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
     }
 
+    /// Stack storage in the current function's entry block. Storage allocated
+    /// where it is used would grow the stack every time a loop reaches it. One
+    /// slot therefore serves every execution of its instruction: write it
+    /// before anything reads it.
+    ///
+    /// The runtime reads some of these slots as 128-bit values, so each one is
+    /// aligned to 16 bytes, the widest alignment any Zirk value needs.
+    fn entry_alloca<T: BasicType<'ctx>>(&self, ty: T, name: &str) -> PointerValue<'ctx> {
+        let entry = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .and_then(|function| function.get_first_basic_block())
+            .expect("stack storage is requested inside a function body");
+        let builder = self.context.create_builder();
+        let mut next = entry.get_first_instruction();
+        while let Some(instruction) = next
+            && instruction.get_opcode() == InstructionOpcode::Alloca
+        {
+            next = instruction.get_next_instruction();
+        }
+        match next {
+            Some(instruction) => builder.position_before(&instruction),
+            None => builder.position_at_end(entry),
+        }
+        let slot = builder.build_alloca(ty, name).expect("stack slot");
+        slot.as_instruction()
+            .expect("an alloca is an instruction")
+            .set_alignment(16)
+            .expect("16 is a valid alignment");
+        slot
+    }
+
     fn operand(&self, operand: ir::Operand) -> BasicValueEnum<'ctx> {
         self.values[&operand.0]
     }
@@ -2509,10 +2530,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let llvm_ty = self
             .llvm_type(ty)
             .expect("collection key has an LLVM layout");
-        let slot = self
-            .builder
-            .build_alloca(llvm_ty, name)
-            .expect("collection key slot");
+        let slot = self.entry_alloca(llvm_ty, name);
         self.store_canonical_collection_value(slot, ty, self.operand(operand));
         (slot, self.byte_size_of(ty))
     }
@@ -2974,7 +2992,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             (CollectionHashEq::Tuple(field_capabilities), ir::IrType::Value(id)) => {
                 let layout = &self.module.values[id as usize];
                 let struct_ty = self.llvm_type(ty).expect("value layout").into_struct_type();
-                self.zero_collection_aggregate(destination, ty);
+                self.zero_storage(destination, ty);
                 let value = value.into_struct_value();
                 assert_eq!(field_capabilities.len(), layout.fields.len());
                 for (index, (field, field_capability)) in
@@ -2999,7 +3017,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             (CollectionHashEq::Enum(variant_capabilities), ir::IrType::Enum(id)) => {
                 let layout = &self.module.enums[id as usize];
                 let struct_ty = self.llvm_type(ty).expect("enum layout").into_struct_type();
-                self.zero_collection_aggregate(destination, ty);
+                self.zero_storage(destination, ty);
                 let value = value.into_struct_value();
                 assert_eq!(variant_capabilities.len(), layout.variants.len());
                 let tag = self
@@ -3063,11 +3081,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("verified union collection layout");
                 assert_eq!(alternative_capabilities.len(), union.alternatives.len());
                 let struct_ty = self.llvm_type(ty).expect("union layout").into_struct_type();
-                self.zero_collection_aggregate(destination, ty);
-                let source_slot = self
-                    .builder
-                    .build_alloca(struct_ty, "key.union.source")
-                    .expect("allocate source union key");
+                self.zero_storage(destination, ty);
+                let source_slot = self.entry_alloca(struct_ty, "key.union.source");
                 self.builder
                     .build_store(source_slot, value)
                     .expect("store source union key");
@@ -3161,7 +3176,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .llvm_type(ty)
                     .expect("nullable layout")
                     .into_struct_type();
-                self.zero_collection_aggregate(destination, ty);
+                self.zero_storage(destination, ty);
                 let value = value.into_struct_value();
                 let present = self
                     .builder
@@ -3194,7 +3209,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .llvm_type(ty)
                     .expect("Decimal layout")
                     .into_struct_type();
-                self.zero_collection_aggregate(destination, ty);
+                self.zero_storage(destination, ty);
                 let value = value.into_struct_value();
                 for index in 0..2 {
                     let field = self
@@ -3224,7 +3239,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
     }
 
-    fn zero_collection_aggregate(&self, destination: PointerValue<'ctx>, ty: ir::IrType) {
+    /// Zeroes every byte of `destination`, padding included. A store of an
+    /// aggregate leaves its padding untouched, and the runtime compares and
+    /// copies these values as bytes.
+    fn zero_storage(&self, destination: PointerValue<'ctx>, ty: ir::IrType) {
         self.builder
             .build_memset(
                 destination,
@@ -3232,7 +3250,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.context.i8_type().const_zero(),
                 self.byte_size_of(ty),
             )
-            .expect("zero collection key aggregate padding");
+            .expect("zero collection storage padding");
     }
 
     /// Shorthand for [`llvm_type_in`] against this function's own module
@@ -3254,10 +3272,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let ptr_ty = self.context.ptr_type(AddressSpace::default());
         let i32_ty = self.context.i32_type();
         let i64_ty = self.context.i64_type();
-        let status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.init.status")
-            .expect("allocate project-global initialization status");
+        let status_out = self.entry_alloca(i32_ty, "project.global.init.status");
         self.builder
             .build_store(status_out, i32_ty.const_int(4, false))
             .expect("initialize project-global status");
@@ -3374,14 +3389,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
             .expect("load project-global handle")
             .into_pointer_value();
-        let payload_out = self
-            .builder
-            .build_alloca(ptr_ty, "project.global.payload.out")
-            .expect("allocate project-global payload pointer");
-        let status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.get.status.out")
-            .expect("allocate project-global read status");
+        let payload_out = self.entry_alloca(ptr_ty, "project.global.payload.out");
+        let status_out = self.entry_alloca(i32_ty, "project.global.get.status.out");
         self.builder
             .build_store(payload_out, ptr_ty.const_null())
             .expect("initialize project-global payload pointer");
@@ -3451,10 +3460,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_store(self.slots[&out], payload)
             .expect("root project-global snapshot payload");
-        let release_status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.get.release.status.out")
-            .expect("allocate project-global release status");
+        let release_status_out = self.entry_alloca(i32_ty, "project.global.get.release.status.out");
         self.builder
             .build_store(release_status_out, i32_ty.const_int(4, false))
             .expect("initialize project-global release status");
@@ -3500,14 +3506,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
             .expect("load project-global handle")
             .into_pointer_value();
-        let payload_out = self
-            .builder
-            .build_alloca(ptr_ty, "project.global.payload.out")
-            .expect("allocate project-global payload pointer");
-        let status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.set.status.out")
-            .expect("allocate project-global write status");
+        let payload_out = self.entry_alloca(ptr_ty, "project.global.payload.out");
+        let status_out = self.entry_alloca(i32_ty, "project.global.set.status.out");
         self.builder
             .build_store(payload_out, ptr_ty.const_null())
             .expect("initialize project-global payload pointer");
@@ -3626,10 +3626,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_store(payload_pointer, self.operand(value))
             .expect("replace project-global snapshot");
-        let release_status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.set.release.status.out")
-            .expect("allocate project-global release status");
+        let release_status_out = self.entry_alloca(i32_ty, "project.global.set.release.status.out");
         self.builder
             .build_store(release_status_out, i32_ty.const_int(4, false))
             .expect("initialize project-global release status");
@@ -3749,14 +3746,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
             .expect("load project-global watch handle")
             .into_pointer_value();
-        let payload_out = self
-            .builder
-            .build_alloca(ptr_ty, "project.global.watch.payload.out")
-            .expect("allocate project-global watch payload pointer");
-        let acquire_status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.watch.acquire.status.out")
-            .expect("allocate project-global watch acquire status");
+        let payload_out = self.entry_alloca(ptr_ty, "project.global.watch.payload.out");
+        let acquire_status_out =
+            self.entry_alloca(i32_ty, "project.global.watch.acquire.status.out");
         self.builder
             .build_store(payload_out, ptr_ty.const_null())
             .expect("initialize project-global watch payload pointer");
@@ -3852,10 +3844,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 "project.global.watch.registered",
             )
             .expect("check project-global watch registration status");
-        let release_status_out = self
-            .builder
-            .build_alloca(i32_ty, "project.global.watch.release.status.out")
-            .expect("allocate project-global watch release status");
+        let release_status_out =
+            self.entry_alloca(i32_ty, "project.global.watch.release.status.out");
         self.builder
             .build_store(release_status_out, i32_ty.const_int(4, false))
             .expect("initialize project-global watch release status");
@@ -4064,6 +4054,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("element staging slot is allocated in the function entry block");
         assert_eq!(scratch_ty, element);
         assert_eq!(ty, value.get_type());
+        self.zero_storage(slot, element);
         self.builder
             .build_store(slot, value)
             .expect("store element");
@@ -5210,18 +5201,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             descriptor_global.set_linkage(Linkage::Private);
 
             let ptr = self.context.ptr_type(AddressSpace::default());
-            let root_slot = self
-                .builder
-                .build_alloca(ptr, "task_result_root")
-                .expect("result root slot");
+            let root_slot = self.entry_alloca(ptr, "task_result_root");
             self.builder
                 .build_store(root_slot, ptr.const_null())
                 .expect("zero result root");
             let root_array_ty = ptr.array_type(1);
-            let root_array = self
-                .builder
-                .build_alloca(root_array_ty, "task_result_roots")
-                .expect("result root array");
+            let root_array = self.entry_alloca(root_array_ty, "task_result_roots");
             let root_entry = unsafe {
                 self.builder.build_gep(
                     root_array_ty,
@@ -5887,25 +5872,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     )
                     .expect("extract callable capture pointer")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "mutex.capture.root")
-                    .expect("allocate temporary capture root");
+                let capture_root = self.entry_alloca(ptr, "mutex.capture.root");
                 self.builder
                     .build_store(capture_root, capture_ptr)
                     .expect("store capture root");
-                let mutex_root = self
-                    .builder
-                    .build_alloca(ptr, "mutex.handle.root")
-                    .expect("allocate temporary mutex root");
+                let mutex_root = self.entry_alloca(ptr, "mutex.handle.root");
                 self.builder
                     .build_store(mutex_root, self.operand(*mutex))
                     .expect("store mutex handle root");
                 let roots_ty = ptr.array_type(2);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "mutex.roots")
-                    .expect("allocate temporary root list");
+                let roots = self.entry_alloca(roots_ty, "mutex.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -5953,14 +5929,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into(), ptr.into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "mutex.callback.context")
-                    .expect("allocate mutex callback context");
+                let context = self.entry_alloca(context_ty, "mutex.callback.context");
                 let mut context_value = self
                     .builder
                     .build_insert_value(
-                        context_ty.get_undef(),
+                        context_ty.const_zero(),
                         callable,
                         0,
                         "mutex.context.callable",
@@ -6038,20 +6011,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             } => {
                 let payload_ty = self.module.mutex_types[*mutex_type as usize];
                 let llvm_ty = self.llvm_type(payload_ty).expect("Mutex payload is sized");
-                let staging = self
-                    .builder
-                    .build_alloca(llvm_ty, "mutex.payload.staging")
-                    .expect("allocate mutex payload staging");
+                let staging = self.entry_alloca(llvm_ty, "mutex.payload.staging");
                 self.builder
                     .build_store(staging, self.operand(*payload))
                     .expect("stage mutex payload");
                 let reference_paths = gc_reference_paths_of(self.module, payload_ty);
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 let i64_ty = self.context.i64_type();
-                let status = self
-                    .builder
-                    .build_alloca(self.context.i32_type(), "mutex.new.status")
-                    .expect("allocate MutexNew status");
+                let status = self.entry_alloca(self.context.i32_type(), "mutex.new.status");
                 // The destination participates in the function's GC root frame
                 // while the allocator may collect. Never expose uninitialized
                 // stack contents as a managed pointer; failures retain null.
@@ -6086,15 +6053,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .expect("store Mutex handle");
                 } else {
                     let roots_ty = ptr_ty.array_type(reference_paths.len() as u32);
-                    let roots = self
-                        .builder
-                        .build_alloca(roots_ty, "mutex.payload.roots")
-                        .expect("allocate staging root array");
+                    let roots = self.entry_alloca(roots_ty, "mutex.payload.roots");
                     let offsets_ty = i64_ty.array_type(reference_paths.len() as u32);
-                    let offsets = self
-                        .builder
-                        .build_alloca(offsets_ty, "mutex.reference.offsets")
-                        .expect("allocate offset array");
+                    let offsets = self.entry_alloca(offsets_ty, "mutex.reference.offsets");
                     for (index, path) in reference_paths.iter().enumerate() {
                         let index = index as u32;
                         let root_entry = unsafe {
@@ -6227,10 +6188,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 call.try_as_basic_value().basic()
             }
             ir::InstKind::AtomicLoad { object, order, out } => {
-                let temp = self
-                    .builder
-                    .build_alloca(self.context.i64_type(), "atomic.load.out")
-                    .expect("Atomic load output");
+                let temp = self.entry_alloca(self.context.i64_type(), "atomic.load.out");
                 self.builder
                     .build_store(temp, self.context.i64_type().const_zero())
                     .expect("initialize Atomic load output");
@@ -6307,10 +6265,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 order,
                 out,
             } => {
-                let temp = self
-                    .builder
-                    .build_alloca(self.context.i64_type(), "atomic.rmw.out")
-                    .expect("Atomic operation output");
+                let temp = self.entry_alloca(self.context.i64_type(), "atomic.rmw.out");
                 self.builder
                     .build_store(temp, self.context.i64_type().const_zero())
                     .expect("initialize Atomic output");
@@ -6369,14 +6324,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 observed,
                 exchanged,
             } => {
-                let temp = self
-                    .builder
-                    .build_alloca(self.context.i64_type(), "atomic.cmpxchg.out")
-                    .expect("Atomic compare-exchange output");
-                let flag = self
-                    .builder
-                    .build_alloca(self.context.bool_type(), "atomic.cmpxchg.flag")
-                    .expect("Atomic compare-exchange flag");
+                let temp = self.entry_alloca(self.context.i64_type(), "atomic.cmpxchg.out");
+                let flag = self.entry_alloca(self.context.bool_type(), "atomic.cmpxchg.flag");
                 self.builder
                     .build_store(temp, self.context.i64_type().const_zero())
                     .expect("initialize compare-exchange output");
@@ -6596,10 +6545,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 key_global.set_initializer(&key_bytes);
                 key_global.set_constant(true);
                 key_global.set_linkage(Linkage::Private);
-                let property_out = self
-                    .builder
-                    .build_alloca(ptr, "contract_callable_box_out")
-                    .expect("callable property output slot");
+                let property_out = self.entry_alloca(ptr, "contract_callable_box_out");
                 self.builder
                     .build_store(property_out, ptr.const_null())
                     .expect("initialize callable output");
@@ -6632,10 +6578,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let callable_id = callable_id as u32;
                     let callable_layout = &self.module.closures[callable_id as usize];
                     let callable_ty = callable_struct(self.context);
-                    let callable_out = self
-                        .builder
-                        .build_alloca(callable_ty, "contract_callable_out")
-                        .expect("allocate callable payload");
+                    let callable_out = self.entry_alloca(callable_ty, "contract_callable_out");
                     let unpack_status = self
                         .builder
                         .build_call(
@@ -6790,15 +6733,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 &self.module.values,
                 &self.module.enums,
             )
-            .map(|ty| match ty {
-                BasicTypeEnum::IntType(t) => t.get_undef().into(),
-                BasicTypeEnum::FloatType(t) => t.get_undef().into(),
-                BasicTypeEnum::PointerType(t) => t.get_undef().into(),
-                BasicTypeEnum::StructType(t) => t.get_undef().into(),
-                BasicTypeEnum::ArrayType(t) => t.get_undef().into(),
-                BasicTypeEnum::VectorType(t) => t.get_undef().into(),
-                BasicTypeEnum::ScalableVectorType(t) => t.get_undef().into(),
-            }),
+            // Zero rather than `undef`: the optimizer treats a branch on an
+            // undefined value as unreachable.
+            .map(|ty| ty.const_zero()),
 
             ir::InstKind::CheckedCast {
                 object,
@@ -7021,14 +6958,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             .build_int_z_extend(value, self.context.i128_type(), "i128.zext")
                             .expect("zero extend integer for binary128 conversion")
                     };
-                    let input = self
-                        .builder
-                        .build_alloca(self.context.i128_type(), "f128.from_int.input")
-                        .expect("allocate integer conversion input");
-                    let output = self
-                        .builder
-                        .build_alloca(self.context.i128_type(), "f128.from_int.output")
-                        .expect("allocate binary128 conversion result");
+                    let input = self.entry_alloca(self.context.i128_type(), "f128.from_int.input");
+                    let output =
+                        self.entry_alloca(self.context.i128_type(), "f128.from_int.output");
                     self.builder
                         .build_store(input, value_i128)
                         .expect("store integer conversion input");
@@ -7088,10 +7020,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     == ir::IrType::Float(ir::FloatWidth::F128)
                 {
                     let input = self.float128_bits_slot(value, "f128.to_int.input");
-                    let output = self
-                        .builder
-                        .build_alloca(self.context.i128_type(), "f128.to_int.output")
-                        .expect("allocate checked Float128 conversion result");
+                    let output = self.entry_alloca(self.context.i128_type(), "f128.to_int.output");
                     let status = self
                         .builder
                         .build_call(
@@ -7516,10 +7445,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::DynamicObjectUnbox { value } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self
-                    .builder
-                    .build_alloca(pointer, "dynamic_object_out")
-                    .expect("a dynamic object unbox gets an output slot");
+                let output = self.entry_alloca(pointer, "dynamic_object_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("an absent dynamic object starts as null");
@@ -7554,7 +7480,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "dynamic_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "dynamic_present")
                     .expect("the nullable Dynamic object stores its presence flag");
                 Some(
                     self.builder
@@ -7670,10 +7596,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let source_type = self
                         .llvm_type(source_ty)
                         .expect("a DynamicPack source has an LLVM layout");
-                    let source_slot = self
-                        .builder
-                        .build_alloca(source_type, "dynamic_payload")
-                        .expect("a Dynamic payload gets a stack slot");
+                    let source_slot = self.entry_alloca(source_type, "dynamic_payload");
                     self.builder
                         .build_store(source_slot, self.operand(*value))
                         .expect("the Dynamic payload is stored before copying");
@@ -7711,10 +7634,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::JsonNullDynamic => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let bytes = self
-                    .builder
-                    .build_alloca(self.context.i8_type(), "json_null_payload")
-                    .expect("Dynamic JSON null gets a payload byte");
+                let bytes = self.entry_alloca(self.context.i8_type(), "json_null_payload");
                 self.builder
                     .build_store(bytes, self.context.i8_type().const_zero())
                     .expect("Dynamic JSON null payload is initialized");
@@ -7739,7 +7659,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
             ir::InstKind::JsonStringifyDynamic { value } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_stringify_out");
+                let output = self.entry_alloca(pointer, "json_stringify_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON stringify output starts absent");
@@ -7774,7 +7694,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -7786,7 +7706,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::JsonStringifyDynamicPretty { value } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_stringify_pretty_out");
+                let output = self.entry_alloca(pointer, "json_stringify_pretty_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON pretty stringify output starts absent");
@@ -7821,7 +7741,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_pretty_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_pretty_present")
                     .expect("the JSON pretty result stores its presence flag");
                 Some(
                     self.builder
@@ -7833,7 +7753,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::JsonCanonicalizeDynamic { value } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_canonicalize_out");
+                let output = self.entry_alloca(pointer, "json_canonicalize_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON canonicalization output starts absent");
@@ -7868,7 +7788,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -7887,7 +7807,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 max_number_bytes,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_stringify_limited_out");
+                let output = self.entry_alloca(pointer, "json_stringify_limited_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("limited JSON stringify output starts absent");
@@ -7930,7 +7850,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("limited JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -7945,7 +7865,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 list_dynamic_id,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_parse_out");
+                let output = self.entry_alloca(pointer, "json_parse_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON parse output starts absent");
@@ -7987,7 +7907,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -8076,7 +7996,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 list_dynamic_id,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_stream_reader_output");
+                let output = self.entry_alloca(pointer, "json_stream_reader_output");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("streamed JSON output starts absent");
@@ -8118,7 +8038,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_reader_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_reader_present")
                     .expect("the streamed JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -8190,7 +8110,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ),
             ir::InstKind::JsonStreamWriterTake { handle } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_stream_writer_chunk");
+                let output = self.entry_alloca(pointer, "json_stream_writer_chunk");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON writer output starts absent");
@@ -8223,7 +8143,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 list_dynamic_id,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json5_parse_out");
+                let output = self.entry_alloca(pointer, "json5_parse_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON5 parse output starts absent");
@@ -8265,7 +8185,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json5_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json5_present")
                     .expect("the JSON5 result stores its presence flag");
                 Some(
                     self.builder
@@ -8285,7 +8205,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 max_number_bytes,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_parse_limited_out");
+                let output = self.entry_alloca(pointer, "json_parse_limited_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("limited JSON parse output starts absent");
@@ -8332,7 +8252,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_present")
                     .expect("the limited JSON result stores its presence flag");
                 Some(
                     self.builder
@@ -8348,7 +8268,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 list_dynamic_id,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_pointer_out");
+                let output = self.entry_alloca(pointer, "json_pointer_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON Pointer output starts absent");
@@ -8391,7 +8311,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "json_pointer_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_pointer_present")
                     .expect("the JSON Pointer result stores its presence flag");
                 Some(
                     self.builder
@@ -8421,7 +8341,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 list_dynamic_id,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "jsonpath_out");
+                let output = self.entry_alloca(pointer, "jsonpath_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSONPath output starts absent");
@@ -8464,7 +8384,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(nullable.get_undef(), present, 0, "jsonpath_present")
+                    .build_insert_value(nullable.const_zero(), present, 0, "jsonpath_present")
                     .expect("the JSONPath result stores its presence flag");
                 Some(
                     self.builder
@@ -8495,7 +8415,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 list_dynamic_id,
             } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self.aligned_alloca(pointer.into(), "json_schema_validate_out");
+                let output = self.entry_alloca(pointer, "json_schema_validate_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("JSON Schema output starts absent");
@@ -8544,7 +8464,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let with_flag = self
                     .builder
                     .build_insert_value(
-                        nullable.get_undef(),
+                        nullable.const_zero(),
                         present,
                         0,
                         "json_schema_validate_present",
@@ -8588,10 +8508,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let result_type = self
                     .llvm_type(instruction.ty)
                     .expect("a checked Dynamic target has an LLVM layout");
-                let output = self
-                    .builder
-                    .build_alloca(result_type, "dynamic_unbox_out")
-                    .expect("a Dynamic payload gets a typed output slot");
+                let output = self.entry_alloca(result_type, "dynamic_unbox_out");
                 let size = self.byte_size_of(instruction.ty);
                 self.builder
                     .build_call(
@@ -8634,10 +8551,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::ObjectGet { object, key } => {
                 let pointer = self.context.ptr_type(AddressSpace::default());
-                let output = self
-                    .builder
-                    .build_alloca(pointer, "dynamic_property_out")
-                    .expect("a dynamic property result gets an output slot");
+                let output = self.entry_alloca(pointer, "dynamic_property_out");
                 self.builder
                     .build_store(output, pointer.const_null())
                     .expect("a missing dynamic property starts as null");
@@ -8676,7 +8590,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(ty.get_undef(), present, 0, "dynamic_present")
+                    .build_insert_value(ty.const_zero(), present, 0, "dynamic_present")
                     .expect("the nullable presence flag is inserted");
                 Some(
                     self.builder
@@ -8713,10 +8627,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     pointer.const_null()
                 } else {
                     let array_type = pointer.array_type(count as u32);
-                    let array = self
-                        .builder
-                        .build_alloca(array_type, "object_rest_exclusions")
-                        .expect("object-rest exclusion array allocation");
+                    let array = self.entry_alloca(array_type, "object_rest_exclusions");
                     for (index, key) in excluded_keys.iter().enumerate() {
                         let entry = unsafe {
                             self.builder.build_gep(
@@ -8901,10 +8812,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .as_ref()
                     .expect("verified union has physical layout metadata");
                 let struct_type = union_struct(self.context, descriptor);
-                let storage = self
-                    .builder
-                    .build_alloca(struct_type, "union.storage")
-                    .expect("allocate inline union construction storage");
+                let storage = self.entry_alloca(struct_type, "union.storage");
                 self.builder
                     .build_store(storage, struct_type.const_zero())
                     .expect("zero-initialize union payload storage");
@@ -8994,10 +8902,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_unreachable()
                     .expect("invalid union tag handler does not return");
                 self.builder.position_at_end(valid_block);
-                let storage = self
-                    .builder
-                    .build_alloca(struct_type, "union.project.storage")
-                    .expect("allocate union projection storage");
+                let storage = self.entry_alloca(struct_type, "union.project.storage");
                 self.builder
                     .build_store(storage, aggregate)
                     .expect("spill checked union for payload projection");
@@ -9233,7 +9138,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(ty.get_undef(), present, 0, "present")
+                    .build_insert_value(ty.const_zero(), present, 0, "present")
                     .expect("present flag");
                 Some(
                     self.builder
@@ -9369,7 +9274,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let result_ty = self
                         .llvm_type(instruction.ty)
                         .expect("zirk_regex_find's Nullable return is never Void");
-                    let slot = self.aligned_alloca(result_ty, "regex_find.out");
+                    let slot = self.entry_alloca(result_ty, "regex_find.out");
                     let mut arguments: Vec<BasicMetadataValueEnum> = vec![slot.into()];
                     arguments.extend(
                         args.iter()
@@ -9423,10 +9328,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .builder
                         .build_bit_cast(value, self.context.i128_type(), "to_string.f128_bits")
                         .expect("bitcast Float128 to its exact bit representation");
-                    let slot = self
-                        .builder
-                        .build_alloca(self.context.i128_type(), "to_string.f128")
-                        .expect("stack slot for a Float128 conversion");
+                    let slot = self.entry_alloca(self.context.i128_type(), "to_string.f128");
                     self.builder
                         .build_store(slot, bits)
                         .expect("store Float128 bits for formatting");
@@ -9504,10 +9406,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         ir::IrType::Int(ir::IntWidth::I128 | ir::IntWidth::U128)
                     ) {
                         let int_value = value.into_int_value();
-                        let slot = self
-                            .builder
-                            .build_alloca(int_value.get_type(), "to_string.i128")
-                            .expect("stack slot for a 128-bit conversion");
+                        let slot = self.entry_alloca(int_value.get_type(), "to_string.i128");
                         self.builder
                             .build_store(slot, int_value)
                             .expect("store the value to convert");
@@ -9534,10 +9433,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .builder
                     .build_bit_cast(value, self.context.i128_type(), "format.f128_bits")
                     .expect("bitcast Float128 to its exact bit representation");
-                let slot = self
-                    .builder
-                    .build_alloca(self.context.i128_type(), "format.f128")
-                    .expect("stack slot for Float128 formatting");
+                let slot = self.entry_alloca(self.context.i128_type(), "format.f128");
                 self.builder
                     .build_store(slot, bits)
                     .expect("store Float128 bits for formatting");
@@ -9747,7 +9643,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let roots_der = self.operand(*roots_der);
                 let allow_tls12 = self.operand(*allow_tls12);
                 let out_ty = self.network_out_struct();
-                let out = self.aligned_alloca(out_ty.into(), "network.tls.roots.out");
+                let out = self.entry_alloca(out_ty, "network.tls.roots.out");
                 self.builder
                     .build_call(
                         self.runtime.network_tls_connect_with_roots,
@@ -9795,7 +9691,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let allow_tls12 = self.operand(*allow_tls12);
                 let protocols = self.operand(*protocols);
                 let out_ty = self.network_out_struct();
-                let out = self.aligned_alloca(out_ty.into(), "network.tls.alpn.out");
+                let out = self.entry_alloca(out_ty, "network.tls.alpn.out");
                 self.builder
                     .build_call(
                         self.runtime.network_tls_connect_with_alpn,
@@ -9870,7 +9766,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 enum_id,
             } => {
                 let out_ty = self.network_out_struct();
-                let out = self.aligned_alloca(out_ty.into(), "network.tls.identity.out");
+                let out = self.entry_alloca(out_ty, "network.tls.identity.out");
                 self.builder
                     .build_call(
                         self.runtime.network_tls_connect_with_client_identity,
@@ -10357,7 +10253,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "network.udp.receive.out");
+                let out = self.entry_alloca(out_ty, "network.udp.receive.out");
                 self.builder
                     .build_call(
                         self.runtime.network_udp_receive,
@@ -10580,7 +10476,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.get.out");
+                let out = self.entry_alloca(out_ty, "http.get.out");
                 self.builder
                     .build_call(
                         if *cached {
@@ -10663,7 +10559,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.request.out");
+                let out = self.entry_alloca(out_ty, "http.request.out");
                 let call_args = if *cached {
                     vec![
                         method.into(),
@@ -10751,7 +10647,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.create.out");
+                let out = self.entry_alloca(out_ty, "http.client.create.out");
                 self.builder
                     .build_call(
                         self.runtime.http_client_create,
@@ -10804,7 +10700,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.options.out");
+                let out = self.entry_alloca(out_ty, "http.client.options.out");
                 self.builder
                     .build_call(
                         self.runtime.http_client_create_with_protocol_options,
@@ -10866,7 +10762,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.create.roots.out");
+                let out = self.entry_alloca(out_ty, "http.client.create.roots.out");
                 self.builder
                     .build_call(
                         self.runtime.http_client_create_with_trust_roots,
@@ -10931,7 +10827,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.create.proxy.out");
+                let out = self.entry_alloca(out_ty, "http.client.create.proxy.out");
                 self.builder
                     .build_call(
                         self.runtime.http_client_create_with_proxy,
@@ -10999,7 +10895,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.create.proxy.roots.out");
+                let out = self.entry_alloca(out_ty, "http.client.create.proxy.roots.out");
                 self.builder
                     .build_call(
                         self.runtime.http_client_create_with_proxy_and_trust_roots,
@@ -11066,7 +10962,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.request.out");
+                let out = self.entry_alloca(out_ty, "http.client.request.out");
                 self.builder
                     .build_call(
                         self.runtime.http_client_request,
@@ -11148,18 +11044,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     )
                     .expect("extract reusable HTTP upload captures")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "http.client.upload.capture.root")
-                    .expect("allocate reusable HTTP upload capture root");
+                let capture_root = self.entry_alloca(ptr, "http.client.upload.capture.root");
                 self.builder
                     .build_store(capture_root, captures)
                     .expect("store reusable HTTP upload captures");
                 let roots_ty = ptr.array_type(1);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "http.client.upload.roots")
-                    .expect("allocate reusable HTTP upload roots");
+                let roots = self.entry_alloca(roots_ty, "http.client.upload.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -11189,10 +11079,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "http.client.upload.context")
-                    .expect("allocate reusable HTTP upload context");
+                let context = self.entry_alloca(context_ty, "http.client.upload.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store reusable HTTP upload callback");
@@ -11207,7 +11094,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.upload.out");
+                let out = self.entry_alloca(out_ty, "http.client.upload.out");
                 let thunk = self.http_upload_producer_thunk(*callback_layout, false);
                 self.builder
                     .build_call(
@@ -11287,7 +11174,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.client.action.out");
+                let out = self.entry_alloca(out_ty, "http.client.action.out");
                 let function = if *close {
                     self.runtime.http_client_close
                 } else if *clear_cookies {
@@ -11330,7 +11217,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.connect.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.connect.out");
                 self.builder
                     .build_call(
                         self.runtime.http_websocket_connect,
@@ -11386,7 +11273,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.roots.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.roots.out");
                 self.builder
                     .build_call(
                         self.runtime.http_websocket_connect_with_trust_roots,
@@ -11439,7 +11326,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.send.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.send.out");
                 self.builder
                     .build_call(
                         self.runtime.http_websocket_send,
@@ -11478,7 +11365,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.receive.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.receive.out");
                 self.builder
                     .build_call(
                         self.runtime.http_websocket_receive,
@@ -11533,7 +11420,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.close.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.close.out");
                 self.builder
                     .build_call(
                         self.runtime.http_websocket_close,
@@ -11571,7 +11458,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.close_with.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.close_with.out");
                 self.builder
                     .build_call(
                         self.runtime.http_websocket_close_with,
@@ -11628,7 +11515,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.secret_request.out");
+                let out = self.entry_alloca(out_ty, "http.secret_request.out");
                 self.builder
                     .build_call(
                         self.runtime.http_request_secret,
@@ -11706,7 +11593,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.head.out");
+                let out = self.entry_alloca(out_ty, "http.head.out");
                 self.builder
                     .build_call(
                         self.runtime.http_head,
@@ -11778,7 +11665,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.query.out");
+                let out = self.entry_alloca(out_ty, "http.query.out");
                 self.builder
                     .build_call(
                         self.runtime.http_query,
@@ -11852,7 +11739,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.query.custom.out");
+                let out = self.entry_alloca(out_ty, "http.query.custom.out");
                 self.builder
                     .build_call(
                         self.runtime.http_query_with_content_type,
@@ -11924,7 +11811,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.post.out");
+                let out = self.entry_alloca(out_ty, "http.post.out");
                 self.builder
                     .build_call(
                         self.runtime.http_post,
@@ -11996,7 +11883,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.post.out");
+                let out = self.entry_alloca(out_ty, "http.post.out");
                 self.builder
                     .build_call(
                         self.runtime.http_post_json,
@@ -12068,7 +11955,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.post.bytes.out");
+                let out = self.entry_alloca(out_ty, "http.post.bytes.out");
                 self.builder
                     .build_call(
                         self.runtime.http_post_bytes,
@@ -12139,7 +12026,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.stream.open.out");
+                let out = self.entry_alloca(out_ty, "http.stream.open.out");
                 self.builder
                     .build_call(
                         self.runtime.http_get_stream,
@@ -12204,7 +12091,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.response.stream.out");
+                let out = self.entry_alloca(out_ty, "http.response.stream.out");
                 self.builder
                     .build_call(
                         self.runtime.http_response_to_stream,
@@ -12273,18 +12160,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "http.upload.captures")
                     .expect("extract HTTP upload captures")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "http.upload.capture.root")
-                    .expect("allocate HTTP upload capture root");
+                let capture_root = self.entry_alloca(ptr, "http.upload.capture.root");
                 self.builder
                     .build_store(capture_root, captures)
                     .expect("store HTTP upload capture root");
                 let roots_ty = ptr.array_type(1);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "http.upload.roots")
-                    .expect("allocate HTTP upload roots");
+                let roots = self.entry_alloca(roots_ty, "http.upload.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -12314,10 +12195,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "http.upload.context")
-                    .expect("allocate HTTP upload callback context");
+                let context = self.entry_alloca(context_ty, "http.upload.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store HTTP upload callback context");
@@ -12331,7 +12209,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.upload.out");
+                let out = self.entry_alloca(out_ty, "http.upload.out");
                 let thunk = self.http_upload_producer_thunk(*callback_layout, *result_callback);
                 self.builder
                     .build_call(
@@ -12410,10 +12288,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_type = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_type, "http.server.producer.context")
-                    .expect("allocate HTTP server producer context");
+                let context = self.entry_alloca(context_type, "http.server.producer.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store HTTP server producer callable");
@@ -12450,7 +12325,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.stream.read.out");
+                let out = self.entry_alloca(out_ty, "http.stream.read.out");
                 self.builder
                     .build_call(
                         self.runtime.http_stream_read_chunk,
@@ -12491,7 +12366,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.stream.read_all.out");
+                let out = self.entry_alloca(out_ty, "http.stream.read_all.out");
                 self.builder
                     .build_call(
                         self.runtime.http_stream_read_all,
@@ -12532,7 +12407,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.sse.next.out");
+                let out = self.entry_alloca(out_ty, "http.sse.next.out");
                 self.builder
                     .build_call(
                         self.runtime.http_stream_sse_next,
@@ -12602,7 +12477,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.url.out");
+                let out = self.entry_alloca(out_ty, "http.url.out");
                 self.builder
                     .build_call(
                         self.runtime.http_url_normalize,
@@ -12647,7 +12522,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.url.resolve.out");
+                let out = self.entry_alloca(out_ty, "http.url.resolve.out");
                 self.builder
                     .build_call(
                         self.runtime.http_url_resolve,
@@ -12742,7 +12617,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.text.out");
+                let out = self.entry_alloca(out_ty, "http.text.out");
                 self.builder
                     .build_call(
                         self.runtime.http_response_text,
@@ -12787,7 +12662,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.header.values.out");
+                let out = self.entry_alloca(out_ty, "http.header.values.out");
                 self.builder
                     .build_call(
                         self.runtime.http_response_header_values,
@@ -12832,7 +12707,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.form.parse.out");
+                let out = self.entry_alloca(out_ty, "http.form.parse.out");
                 self.builder
                     .build_call(
                         self.runtime.http_form_parse,
@@ -12885,7 +12760,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.multipart.parse.out");
+                let out = self.entry_alloca(out_ty, "http.multipart.parse.out");
                 self.builder
                     .build_call(
                         self.runtime.http_multipart_parse,
@@ -12945,7 +12820,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_pointer_value();
 
                 let roots_type = self.context.struct_type(&[ptr.into(); 7], false);
-                let roots = self.aligned_alloca(roots_type.into(), "http.multipart.roots");
+                let roots = self.entry_alloca(roots_type, "http.multipart.roots");
                 for (index, value) in [
                     names,
                     filenames,
@@ -13060,7 +12935,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.upload.read.out");
+                let out = self.entry_alloca(out_ty, "http.upload.read.out");
                 self.builder
                     .build_call(
                         self.runtime.http_upload_read,
@@ -13154,7 +13029,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.route.match.out");
+                let out = self.entry_alloca(out_ty, "http.route.match.out");
                 self.builder
                     .build_call(
                         self.runtime.http_route_match,
@@ -13226,18 +13101,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "http.server.capture")
                     .expect("extract HTTP handler captures")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "http.server.capture.root")
-                    .expect("allocate capture root");
+                let capture_root = self.entry_alloca(ptr, "http.server.capture.root");
                 self.builder
                     .build_store(capture_root, capture_value)
                     .expect("store capture root");
                 let roots_ty = ptr.array_type(1);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "http.server.roots")
-                    .expect("allocate server roots");
+                let roots = self.entry_alloca(roots_ty, "http.server.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -13267,10 +13136,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "http.server.context")
-                    .expect("allocate HTTP callback context");
+                let context = self.entry_alloca(context_ty, "http.server.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store HTTP callback context");
@@ -13281,7 +13147,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.server.out");
+                let out = self.entry_alloca(out_ty, "http.server.out");
                 let thunk = self.http_server_handler_thunk(
                     *callback_layout,
                     *request_class_id,
@@ -13354,18 +13220,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "http3.server.capture")
                     .expect("extract HTTP/3 handler captures")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "http3.server.capture.root")
-                    .expect("allocate HTTP/3 handler root");
+                let capture_root = self.entry_alloca(ptr, "http3.server.capture.root");
                 self.builder
                     .build_store(capture_root, capture_value)
                     .expect("store HTTP/3 handler root");
                 let roots_ty = ptr.array_type(1);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "http3.server.roots")
-                    .expect("allocate HTTP/3 server roots");
+                let roots = self.entry_alloca(roots_ty, "http3.server.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -13395,10 +13255,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "http3.server.context")
-                    .expect("allocate HTTP/3 callback context");
+                let context = self.entry_alloca(context_ty, "http3.server.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store HTTP/3 callback context");
@@ -13410,7 +13267,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http3.server.out");
+                let out = self.entry_alloca(out_ty, "http3.server.out");
                 let thunk = self.http_server_handler_thunk(
                     *callback_layout,
                     *request_class_id,
@@ -13483,18 +13340,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "http.websocket.capture")
                     .expect("extract WebSocket captures")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "http.websocket.capture.root")
-                    .expect("allocate WebSocket capture root");
+                let capture_root = self.entry_alloca(ptr, "http.websocket.capture.root");
                 self.builder
                     .build_store(capture_root, capture_value)
                     .expect("store WebSocket capture root");
                 let roots_ty = ptr.array_type(1);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "http.websocket.roots")
-                    .expect("allocate WebSocket roots");
+                let roots = self.entry_alloca(roots_ty, "http.websocket.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -13524,10 +13375,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "http.websocket.context")
-                    .expect("allocate WebSocket callback context");
+                let context = self.entry_alloca(context_ty, "http.websocket.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store WebSocket callback context");
@@ -13538,7 +13386,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http.websocket.server.out");
+                let out = self.entry_alloca(out_ty, "http.websocket.server.out");
                 let thunk =
                     self.http_websocket_server_handler_thunk(*callback_layout, *websocket_class_id);
                 let thunk_ptr = thunk.as_global_value().as_pointer_value();
@@ -13613,18 +13461,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_extract_value(callable, CALLABLE_CAPTURE_FIELD, "http3.ws.capture")
                     .expect("extract HTTP/3 WebSocket captures")
                     .into_pointer_value();
-                let capture_root = self
-                    .builder
-                    .build_alloca(ptr, "http3.ws.capture.root")
-                    .expect("allocate HTTP/3 WebSocket capture root");
+                let capture_root = self.entry_alloca(ptr, "http3.ws.capture.root");
                 self.builder
                     .build_store(capture_root, capture_value)
                     .expect("store HTTP/3 WebSocket capture root");
                 let roots_ty = ptr.array_type(1);
-                let roots = self
-                    .builder
-                    .build_alloca(roots_ty, "http3.ws.roots")
-                    .expect("allocate HTTP/3 WebSocket roots");
+                let roots = self.entry_alloca(roots_ty, "http3.ws.roots");
                 let root_entry = unsafe {
                     self.builder.build_gep(
                         roots_ty,
@@ -13654,10 +13496,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let context_ty = self
                     .context
                     .struct_type(&[callable.get_type().into()], false);
-                let context = self
-                    .builder
-                    .build_alloca(context_ty, "http3.ws.context")
-                    .expect("allocate HTTP/3 WebSocket callback context");
+                let context = self.entry_alloca(context_ty, "http3.ws.context");
                 self.builder
                     .build_store(context, callable)
                     .expect("store HTTP/3 WebSocket callback context");
@@ -13668,7 +13507,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ],
                     false,
                 );
-                let out = self.aligned_alloca(out_ty.into(), "http3.ws.server.out");
+                let out = self.entry_alloca(out_ty, "http3.ws.server.out");
                 let thunk =
                     self.http_websocket_server_handler_thunk(*callback_layout, *websocket_class_id);
                 self.builder
@@ -13776,7 +13615,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let with_flag = self
                     .builder
                     .build_insert_value(
-                        ty.get_undef(),
+                        ty.const_zero(),
                         self.context.bool_type().const_int(1, false),
                         0,
                         "present",
@@ -13834,7 +13673,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let mut value = self
                     .builder
                     .build_insert_value(
-                        ty.get_undef(),
+                        ty.const_zero(),
                         target.as_global_value().as_pointer_value(),
                         0,
                         "fn",
@@ -14047,7 +13886,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             // D2) — a plain struct build, no allocation.
             ir::InstKind::NativeSliceValue { pointer, length } => {
                 let struct_type = native_slice_struct(self.context);
-                let mut built = struct_type.get_undef();
+                let mut built = struct_type.const_zero();
                 built = self
                     .builder
                     .build_insert_value(
@@ -14770,10 +14609,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let receiver = self.operand(*receiver).into_pointer_value();
                 let value_type = instruction.ty;
                 let llvm_type = self.llvm_type(value_type).expect("deque element type");
-                let output = self
-                    .builder
-                    .build_alloca(llvm_type, "deque.value.output")
-                    .expect("deque output slot");
+                let output = self.entry_alloca(llvm_type, "deque.value.output");
+                self.zero_storage(output, value_type);
                 let function = match &instruction.kind {
                     ir::InstKind::DequeFront(_) => self.runtime.deque_front,
                     ir::InstKind::DequeBack(_) => self.runtime.deque_back,
@@ -14819,10 +14656,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let llvm_type = self
                     .llvm_type(value_type)
                     .expect("priority queue element type");
-                let output = self
-                    .builder
-                    .build_alloca(llvm_type, "priority_queue.value.output")
-                    .expect("priority queue output slot");
+                let output = self.entry_alloca(llvm_type, "priority_queue.value.output");
+                self.zero_storage(output, value_type);
                 let function = if matches!(instruction.kind, ir::InstKind::PriorityQueuePeek(_)) {
                     self.runtime.priority_queue_peek
                 } else {
@@ -15213,10 +15048,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let llvm_value_ty = self
                     .llvm_type(value_ty)
                     .expect("Map value has an LLVM type");
-                let value_slot = self
-                    .builder
-                    .build_alloca(llvm_value_ty, "map.value.slot")
-                    .expect("Map value slot");
+                let value_slot = self.entry_alloca(llvm_value_ty, "map.value.slot");
+                self.zero_storage(value_slot, value_ty);
                 self.builder
                     .build_store(value_slot, self.operand(*value))
                     .expect("store Map value");
@@ -15291,10 +15124,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let (key_slot, key_size) = self.collection_value_slot(*key, "map.key.slot");
                 let value_type = instruction.ty;
                 let inner_type = self.llvm_type(value_type).expect("map get value type");
-                let output = self
-                    .builder
-                    .build_alloca(inner_type, "map.value.output")
-                    .expect("Map output slot");
+                let output = self.entry_alloca(inner_type, "map.value.output");
+                self.zero_storage(output, value_type);
                 let found = self
                     .builder
                     .build_call(
@@ -15512,7 +15343,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .into_struct_type();
                 let with_flag = self
                     .builder
-                    .build_insert_value(ty.get_undef(), present, 0, "present")
+                    .build_insert_value(ty.const_zero(), present, 0, "present")
                     .expect("present flag");
                 Some(
                     self.builder
@@ -15586,7 +15417,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     let mut cloned = self
                         .builder
                         .build_insert_value(
-                            struct_type.get_undef(),
+                            struct_type.const_zero(),
                             fn_ptr,
                             CALLABLE_FUNCTION_FIELD,
                             "fn",
@@ -15779,7 +15610,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let mut value = self
                     .builder
                     .build_insert_value(
-                        struct_type.get_undef(),
+                        struct_type.const_zero(),
                         fn_ptr,
                         CALLABLE_FUNCTION_FIELD,
                         "fn",
@@ -16300,10 +16131,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 };
                 let word = self.context.i64_type();
                 let array_type = word.array_type(jobs.len() as u32);
-                let array = self
-                    .builder
-                    .build_alloca(array_type, "wait_any_jobs")
-                    .expect("wait-any job IDs");
+                let array = self.entry_alloca(array_type, "wait_any_jobs");
                 for (index, job) in jobs.iter().enumerate() {
                     // SAFETY: both indices are within the fixed array type
                     // sized from the verifier-checked bounded operand list.
@@ -16517,13 +16345,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .basic()
             }
             ir::InstKind::ChannelRecv { channel, element } => {
-                let destination = self
-                    .builder
-                    .build_alloca(
-                        self.llvm_type(*element).expect("channel element is sized"),
-                        "channel_recv_value",
-                    )
-                    .expect("channel receive destination");
+                let destination = self.entry_alloca(
+                    self.llvm_type(*element).expect("channel element is sized"),
+                    "channel_recv_value",
+                );
+                self.zero_storage(destination, *element);
                 let status = self
                     .builder
                     .build_call(
@@ -16578,13 +16404,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
             ir::InstKind::ChannelTryRecv { channel, element } => {
-                let destination = self
-                    .builder
-                    .build_alloca(
-                        self.llvm_type(*element).expect("channel element is sized"),
-                        "channel_try_recv_value",
-                    )
-                    .expect("channel try receive destination");
+                let destination = self.entry_alloca(
+                    self.llvm_type(*element).expect("channel element is sized"),
+                    "channel_try_recv_value",
+                );
+                self.zero_storage(destination, *element);
                 let status = self
                     .builder
                     .build_call(
@@ -16801,25 +16625,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         matches!(ty, ir::IrType::Int(width) if width.signed())
     }
 
-    /// A stack slot with 16-byte alignment — what a `{ i128, i8 }` `Decimal`
-    /// (and a bare `i128`) needs, since Rust's `read`/`write` on those debug-
-    /// checks the pointer alignment.
-    fn aligned_alloca(
-        &self,
-        ty: BasicTypeEnum<'ctx>,
-        name: &str,
-    ) -> inkwell::values::PointerValue<'ctx> {
-        let slot = self
-            .builder
-            .build_alloca(ty, name)
-            .expect("aligned stack slot");
-        slot.as_instruction()
-            .expect("an alloca is an instruction")
-            .set_alignment(16)
-            .expect("16 is a valid alignment");
-        slot
-    }
-
     /// The out-parameter shape every `stdin.read_*` FFI operation writes,
     /// matching `zirk_runtime::io::StdinReadOut`'s `#[repr(C)]` layout field
     /// for field (`add-stdin-stdout-standard-library`).
@@ -16921,10 +16726,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.context.ptr_type(AddressSpace::default()).const_null()
         } else {
             let array_type = self.context.i64_type().array_type(words.len() as u32);
-            let slot = self
-                .builder
-                .build_alloca(array_type, "fs.args")
-                .expect("filesystem argument array");
+            let slot = self.entry_alloca(array_type, "fs.args");
             for (index, word) in words.iter().enumerate() {
                 let element = unsafe {
                     self.builder.build_gep(
@@ -16975,7 +16777,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     ir::IrType::Nullable(ir::Nullable::String) => self
                         .build_nullable_string_tagged_outcome(enum_id, kind, error, payload, 0, 1),
                     ir::IrType::Enum(inner_id)
-                        if self.module.enums[inner_id as usize].name == "FileLine" =>
+                        if self.module.enums[inner_id as usize].name.rsplit('$').next()
+                            == Some("FileLine") =>
                     {
                         self.build_file_line_result(enum_id, inner_id, kind, error, payload)
                     }
@@ -17008,7 +16811,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value = self
                     .builder
                     .build_insert_value(
-                        nullable_type.get_undef(),
+                        nullable_type.const_zero(),
                         present,
                         0,
                         "fs.nullable.presence",
@@ -17196,7 +16999,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         extra_args: &[BasicValueEnum<'ctx>],
     ) -> (IntValue<'ctx>, IntValue<'ctx>, PointerValue<'ctx>) {
         let out_ty = self.stdin_out_struct();
-        let slot = self.aligned_alloca(out_ty.into(), "stdin.out");
+        let slot = self.entry_alloca(out_ty, "stdin.out");
         let mut args: Vec<BasicMetadataValueEnum> =
             extra_args.iter().map(|value| (*value).into()).collect();
         args.push(slot.into());
@@ -17252,7 +17055,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         PointerValue<'ctx>,
     ) {
         let out_ty = self.network_out_struct();
-        let slot = self.aligned_alloca(out_ty.into(), "network.out");
+        let slot = self.entry_alloca(out_ty, "network.out");
         let mut args = extra_args.to_vec();
         args.push(slot.into());
         self.builder
@@ -17430,17 +17233,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         peer: PointerValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
         let pointer_type = self.context.ptr_type(AddressSpace::default());
-        let rooted_bytes = self
-            .builder
-            .build_alloca(pointer_type, "udp.datagram.bytes.root")
-            .expect("allocate UDP payload root slot");
+        let rooted_bytes = self.entry_alloca(pointer_type, "udp.datagram.bytes.root");
         self.builder
             .build_store(rooted_bytes, bytes)
             .expect("root UDP payload across allocation");
-        let rooted_peer = self
-            .builder
-            .build_alloca(pointer_type, "udp.datagram.peer.root")
-            .expect("allocate UDP peer root slot");
+        let rooted_peer = self.entry_alloca(pointer_type, "udp.datagram.peer.root");
         self.builder
             .build_store(rooted_peer, peer)
             .expect("root UDP peer across allocation");
@@ -17551,25 +17348,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
         // The response body was allocated by the runtime adapter. Root it
         // across the response-object allocation, which may trigger a GC.
-        let rooted_body = self
-            .builder
-            .build_alloca(ptr_type, "http.get.body.root")
-            .expect("allocate HTTP body root slot");
+        let rooted_body = self.entry_alloca(ptr_type, "http.get.body.root");
         self.builder
             .build_store(rooted_body, body)
             .expect("store HTTP body root");
-        let rooted_headers = self
-            .builder
-            .build_alloca(ptr_type, "http.get.headers.root")
-            .expect("allocate HTTP headers root slot");
+        let rooted_headers = self.entry_alloca(ptr_type, "http.get.headers.root");
         self.builder
             .build_store(rooted_headers, headers)
             .expect("store HTTP headers root");
         let roots_type = ptr_type.array_type(2);
-        let roots = self
-            .builder
-            .build_alloca(roots_type, "http.get.roots")
-            .expect("allocate HTTP root array");
+        let roots = self.entry_alloca(roots_type, "http.get.roots");
         let root_entry = unsafe {
             self.builder.build_gep(
                 roots_type,
@@ -17797,18 +17585,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     ) -> BasicValueEnum<'ctx> {
         let (status, handle) = status_and_handle;
         let ptr_type = self.context.ptr_type(AddressSpace::default());
-        let rooted_headers = self
-            .builder
-            .build_alloca(ptr_type, "http.stream.headers.root")
-            .expect("allocate streaming header root");
+        let rooted_headers = self.entry_alloca(ptr_type, "http.stream.headers.root");
         self.builder
             .build_store(rooted_headers, headers)
             .expect("root streaming response headers");
         let roots_type = ptr_type.array_type(1);
-        let roots = self
-            .builder
-            .build_alloca(roots_type, "http.stream.roots")
-            .expect("allocate streaming response roots");
+        let roots = self.entry_alloca(roots_type, "http.stream.roots");
         let root_entry = unsafe {
             self.builder.build_gep(
                 roots_type,
@@ -18192,7 +17974,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("compare optional ALPN pointer");
         let nullable = self
             .builder
-            .build_insert_value(nullable_type.get_undef(), present, 0, "tls.alpn.presence")
+            .build_insert_value(nullable_type.const_zero(), present, 0, "tls.alpn.presence")
             .expect("insert nullable ALPN presence")
             .into_struct_value();
         let nullable = self
@@ -18279,7 +18061,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_bit_cast(value, self.context.i128_type(), "f128.bits")
             .expect("bitcasting f128 to i128");
-        let slot = self.aligned_alloca(self.context.i128_type().into(), "f128.bits.slot");
+        let slot = self.entry_alloca(self.context.i128_type(), "f128.bits.slot");
         self.builder
             .build_store(slot, bits)
             .expect("store f128 bits");
@@ -18298,7 +18080,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// (`zirk_f64_to_float128`), sidestepping LLVM's native `fpext double
     /// to fp128` for the same reason.
     fn emit_f64_to_f128(&mut self, value: FloatValue<'ctx>) -> FloatValue<'ctx> {
-        let slot = self.aligned_alloca(self.context.i128_type().into(), "f128.from_f64.slot");
+        let slot = self.entry_alloca(self.context.i128_type(), "f128.from_f64.slot");
         self.builder
             .build_call(
                 self.runtime.f64_to_float128,
@@ -18342,7 +18124,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             let ty = self
                 .llvm_type(return_ty)
                 .expect("a by-pointer decimal result is never Void");
-            let slot = self.aligned_alloca(ty, "dec.out");
+            let slot = self.entry_alloca(ty, "dec.out");
             actual.push(slot.into());
             Some((slot, ty))
         } else {
@@ -18351,7 +18133,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
         for (value, ty) in args {
             if Self::decimal_helper_by_pointer(*ty) {
-                let slot = self.aligned_alloca(value.get_type(), "dec.arg");
+                let slot = self.entry_alloca(value.get_type(), "dec.arg");
                 self.builder
                     .build_store(slot, *value)
                     .expect("store a decimal helper argument");
@@ -19096,10 +18878,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_bit_cast(value, self.context.i128_type(), &format!("{name}.bits"))
             .expect("bitcast binary128 value to its bit representation");
-        let slot = self
-            .builder
-            .build_alloca(self.context.i128_type(), &format!("{name}.slot"))
-            .expect("allocate binary128 bit slot");
+        let slot = self.entry_alloca(self.context.i128_type(), &format!("{name}.slot"));
         self.builder
             .build_store(slot, bits)
             .expect("store binary128 bits");
@@ -19160,10 +18939,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .into();
         }
 
-        let output = self
-            .builder
-            .build_alloca(self.context.i128_type(), "f128.result.slot")
-            .expect("allocate Float128 result bits");
+        let output = self.entry_alloca(self.context.i128_type(), "f128.result.slot");
         let status = self
             .builder
             .build_call(

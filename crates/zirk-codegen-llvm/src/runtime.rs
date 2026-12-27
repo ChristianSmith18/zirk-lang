@@ -2265,7 +2265,6 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
                 ptr.into(),
                 context.i32_type().into(),
                 ptr.into(),
-                ptr.into(),
                 context.i64_type().into(),
                 context.i64_type().into(),
                 context.i64_type().into(),

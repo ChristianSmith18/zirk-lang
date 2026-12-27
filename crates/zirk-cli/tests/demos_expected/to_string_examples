@@ -1,0 +1,47 @@
+== scalars ==
+hola
+π
+-7
+42
+1234567890123
+232305722798259244150093798251441
+255
+18000000000000000000
+ff
+-11111111
+2.5
+0.1
+1.5
+1
+0.001
+true
+false
+== temporals ==
+1.5s
+250ms
+1.5h
+0s
+-5s
+2026-09-05
+14:30:15
+14:30:15.5
+2026-09-05T14:30:15
+== collections ==
+[1, 2, 3]
+[[1, 2], [3]]
+[]
+[a, b]
+(Ada, 37, true)
+== structured ==
+Point(x: 1, y: 2)
+Person(name: Ana, age: 30)
+Doc<hello>
+via contract: Doc<hello>
+Green
+Color
+Circle(radius: 5)
+== handles ==
+<Function helper>
+fn: <Function helper>
+<Function>
+<Weak>

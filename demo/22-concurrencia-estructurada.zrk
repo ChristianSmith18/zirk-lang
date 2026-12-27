@@ -16,3 +16,5 @@ fn main(): Void {
     }
     stdout.println(0);
 }
+
+main();
