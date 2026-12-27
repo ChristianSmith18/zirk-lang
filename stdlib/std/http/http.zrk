@@ -1662,7 +1662,10 @@ share class HTTPResponse {
     trace_json(): String {
         mut address: URL? = this.final_url_value;
         mut shown: String = "";
-        if address != null { shown = this.redacted_final_url(); }
+        if address != null {
+            mut plain: String = this.redacted_final_url();
+            shown = HTTPRedirectHop.escape(plain);
+        }
         mut output: String = "\{\"url\":\"{shown}\",\"redirects\":[";
         mut between: String = "";
         for hop in this.redirects() {
@@ -5403,8 +5406,7 @@ share class HTTPRedirectHop {
     }
 
     to_json(): String {
-        mut safe: String = this.destination_value.replace("\\", "\\\\");
-        safe = safe.replace("\"", "\\\"");
+        mut safe: String = HTTPRedirectHop.escape(this.destination_value);
         return "\{\"method\":\"{this.method_value}\",\"status\":{this.status_value},\"destination\":\"{safe}\"}";
     }
 
@@ -5416,6 +5418,13 @@ share class HTTPRedirectHop {
             Error(_) => {}
         };
         return true;
+    }
+
+    // Escapes a normalized URL, which holds no control characters, for a
+    // JSON string.
+    static escape(text: String): String {
+        mut safe: String = text.replace("\\", "\\\\");
+        return safe.replace("\"", "\\\"");
     }
 
     // The rendering of a URL that is safe to log.

@@ -57,6 +57,8 @@ const HTTP_INVALID_URL: i32 = 0;
 const HTTP_PERMISSION_DENIED: i32 = 1;
 const HTTP_TRANSPORT: i32 = 2;
 const HTTP_CANCELLED: i32 = 7;
+const HTTP_BODY_TOO_LARGE: i32 = 4;
+const HTTP_INVALID_TEXT: i32 = 5;
 
 static JARS: OnceLock<Mutex<HashMap<u64, SharedCookieJar>>> = OnceLock::new();
 static NEXT_JAR: AtomicU64 = AtomicU64::new(1);
@@ -297,6 +299,28 @@ fn open_websocket(client: u64, text: &str) -> Result<String, i32> {
         .map(|handle| handle.to_string())
 }
 
+/// The error for a text that cannot be read, in the enum `op` reports.
+fn unreadable_text(op: i32) -> i32 {
+    match op {
+        20 | 22 | 23 => HTTP_INVALID_TEXT,
+        21 => INVALID_ORIGIN,
+        8 => INVALID_DOCUMENT,
+        _ => INVALID_NAME_OR_VALUE,
+    }
+}
+
+/// Rejects an oversized text with the error of the enum `op` reports.
+fn check_text_length(op: i32, text: &str) -> Result<(), i32> {
+    if text.len() <= MAX_TEXT_BYTES {
+        return Ok(());
+    }
+    Err(match op {
+        20 | 22 | 23 => HTTP_BODY_TOO_LARGE,
+        21 => IDENTITY_TOO_LARGE,
+        _ => TOO_LARGE,
+    })
+}
+
 /// Runs one jar or client operation. Operations 1–9 use jars and report
 /// `HTTPCookieError`; 20 attaches a jar and 22 opens a WebSocket, reporting
 /// `HTTPError`; 23 reads a `Retry-After` value; 21 sets a client identity and
@@ -317,12 +341,10 @@ pub unsafe extern "C" fn zirk_http_value_operation(
         return;
     }
     let outcome = (|| {
-        let text = unsafe { crate::string::borrow(text) }.ok_or(0)?;
+        let text = unsafe { crate::string::borrow(text) }.ok_or_else(|| unreadable_text(op))?;
         // Copied before any allocation or suspension can move the handle.
         let text = Zeroizing::new(unsafe { text.as_str() }.to_owned());
-        if text.len() > MAX_TEXT_BYTES {
-            return Err(TOO_LARGE);
-        }
+        check_text_length(op, &text)?;
         match op {
             20 => attach_jar(handle, &text),
             21 => {
@@ -350,4 +372,24 @@ pub unsafe extern "C" fn zirk_http_value_operation(
         Err(error) => HttpUrlOut::error(error),
     };
     unsafe { out.write(outcome) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn text_errors_belong_to_the_enum_of_the_operation() {
+        let oversized = "a".repeat(MAX_TEXT_BYTES + 1);
+        // HTTPError.BodyTooLarge, HTTPIdentityError.TooLarge, HTTPCookieError.TooLarge.
+        assert_eq!(check_text_length(20, &oversized), Err(4));
+        assert_eq!(check_text_length(21, &oversized), Err(4));
+        assert_eq!(check_text_length(22, &oversized), Err(4));
+        assert_eq!(check_text_length(8, &oversized), Err(7));
+        assert_eq!(check_text_length(20, "a"), Ok(()));
+        // HTTPError.InvalidText and HTTPIdentityError.InvalidOrigin.
+        assert_eq!(unreadable_text(20), 5);
+        assert_eq!(unreadable_text(21), 3);
+        assert_eq!(unreadable_text(22), 5);
+    }
 }
