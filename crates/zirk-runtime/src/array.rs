@@ -553,6 +553,15 @@ unsafe fn array_slice_with_offsets(
     slice
 }
 
+/// The first element and the length of an array.
+///
+/// # Safety
+/// `array` must be a live runtime array.
+pub(crate) unsafe fn elements(array: *mut c_void) -> (*mut u8, usize) {
+    let data = unsafe { (array as *mut u8).add(DATA_OFFSET) };
+    (data, unsafe { zirk_rt_array_length(array) })
+}
+
 /// Builds an owned `Array<Byte>` from `bytes`, copying its contents.
 ///
 /// Used by `stdin.read_bytes`/`stdin.read_exact` (`add-stdin-stdout-standard-library`)

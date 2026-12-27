@@ -1,8 +1,8 @@
 # `std.testing`
 
-The planned `std.testing` module provides compile-time-discovered tests, typed
-fixtures, direct and fluent assertions, explicit snapshots, and benchmark
-declarations. The planned `zirk test` runner executes unit and end-to-end
+The `std.testing` module provides direct and fluent assertions. Compile-time
+discovered tests, typed fixtures, explicit snapshots, and benchmark
+declarations are planned. The planned `zirk test` runner executes unit and end-to-end
 workloads without adding private access, permissions, mutable global
 environment, or release-binary code.
 
@@ -10,13 +10,12 @@ Tests use the same language, type system, visibility, resource, task, and
 permission rules as ordinary source files. Testing APIs improve observation and
 reporting; they do not weaken the program being tested.
 
-> **Implementation status:** this page defines the target Zirk 1.x module and
-> discovery contract. The dedicated [Testing](../08-testing/README.md) unit owns
-> runner isolation, CI, deterministic facilities, and benchmark methodology in
-> greater depth. No bundled `std.testing` package or `zirk test` reporter exists
-> yet. When test reports are implemented, they must preserve `SecretString`
-> redaction; this future reporter behavior is not currently available or
-> verified.
+> **Implementation status:** `assert`, `expect`, `AssertionError`, the placement
+> rules of the testing decorators, and `zirk test` for `@test` and `@e2e`
+> functions are implemented. Suites, hooks, fixtures, cases, snapshots and
+> benchmarks describe the planned 1.x contract. The dedicated
+> [Testing](../08-testing/README.md) unit owns runner behavior and benchmark
+> methodology in greater depth.
 
 ## Imports and discovery
 
@@ -64,9 +63,10 @@ Official examples prefer `assert` for small, direct checks. `expect` is useful
 when several readable expectations describe one subject. A test should use one
 vocabulary consistently unless mixing them materially improves clarity.
 
-All assertion methods use `lower_snake_case`. Helpers preserve the call-site
-source span so diagnostics identify the expression in the test, not only the
-implementation inside `std.testing`.
+All assertion methods use `lower_snake_case`. A failure reports the file, line
+and column of the assertion itself, so one inside a helper points at the helper.
+An assertion is written directly: `assert.equal` is not a value that can be
+stored or passed, and `expect(x)` must be followed by a matcher.
 
 ## Test outcomes
 
@@ -77,6 +77,10 @@ Void
 Result<Void, E>
 // Concurrent work is owned by the test scope.
 ```
+
+`AssertionError` implements `Throwable` and needs no `throws` clause. It is not a
+`RuntimeError`, so code under test that catches `RuntimeError` cannot hide a
+failed assertion.
 
 A returned `Error`, thrown `AssertionError`, unexpected throwable, timeout,
 cancellation, or leaked resource produces a failed test with its distinct
@@ -105,10 +109,11 @@ assert.length(collection, expected);
 assert.sequence_equal(actual, expected);
 ```
 
-Equality uses the type's ordinary equality contract. Identity uses observable
-identity and is rejected for types that do not support it. Collection failures
-show the relevant missing, unexpected, or differently ordered elements rather
-than only printing `false`.
+Equality is the type's ordinary `==`, and identity is `is`. A type without
+equality is a compile error, as it is for `==`; `assert.sequence_equal` compares
+an `Array` with a `List`, or reports the first position that differs. A failure shows the expected and actual values; a literal is
+shown as written, a value without a text form as `<value>`, and a secret as
+`<redacted>`.
 
 Floating comparison requires explicit tolerance:
 
@@ -127,19 +132,21 @@ is rejected.
 assert.is_ok(result);
 assert.is_error(result);
 expect(result).to_be_ok(expected);
-expect(result).to_be_error<NotFoundError>();
+expect(result).to_be_error();
 ```
 
 Expected throwable checks accept a closure so invocation remains explicit:
 
 ```zirk
-assert.throws<ValidationError>(fn() => validate(input));
-expect(fn() => validate(input)).to_throw<ValidationError>();
+assert.throws<ValidationError>((): Void => { validate(input); });
+assert.throws<ValidationError>((): Void => { validate(input); }, code: "INVALID");
+expect((): Void => { validate(input); }).to_throw<ValidationError>();
 ```
 
-Named options can constrain stable error code, message, cause, or another public
-error property. A type match alone does not silently swallow a different cause
-or infrastructure failure outside the closure's observed execution.
+The named options `code:` and `message:` constrain what was thrown. Anything
+thrown that is not of the expected type leaves the assertion unchanged. A lambda
+written at the call, without `return`, runs in place, so it may call functions
+that declare `throws`.
 
 ## Grouped assertions
 
@@ -148,8 +155,8 @@ independent checks and reports every captured assertion failure:
 
 ```zirk
 assert.all([
-    fn() => assert.equal(user.name, "Ada"),
-    fn() => assert.is_true(user.active),
+    (): Void => assert.equal(user.name, "Ada"),
+    (): Void => assert.is_true(user.active),
 ]);
 ```
 
@@ -345,15 +352,15 @@ and other explicitly deterministic test facilities. Every affected failure
 prints its reproduction seed. It does not control `SecureRandom` or
 cryptographic behavior.
 
-`--jobs` bounds concurrent test execution. `1` is serial; the default derives
-from `System.available_parallelism` and runner resource limits. Suite and test
-isolation constraints can reduce concurrency but never exceed the requested
-bound.
+`--jobs` bounds how many test files run at once. `1` is serial; the default is
+the available parallelism.
 
-The target `--report human` output is readable by default. `json` is intended as
-a stable structured format for Zirk tooling and CI; `junit` provides ecosystem
-interoperability. Report fields and secret/path redaction are requirements for
-the future reporter and are not implemented or verified today.
+`--report human` is the default, `json` is for tooling and CI, and `junit` for
+other ecosystems. Every format escapes text from the program under test. Secret
+values are redacted where the program renders them; what a test prints itself is
+reported as written.
+
+`--update-snapshots` is planned with snapshots.
 
 ## Benchmarks
 
@@ -381,17 +388,10 @@ failure remain separate report and exit categories.
 
 ## Failure diagnostics
 
-Failures show the original source location, evaluated actual and expected
-values, a type-appropriate diff, suite/case path, seed, and relevant bounded
-task/fixture context. Collection, text, JSON, and multiline values use structured
-diffs. Output is bounded and truncation is identified rather than silently
-hiding which side differed.
-
-When these testing diagnostics are implemented, they must not print
-`SecretString`, authorization fields, private environment values, or
-unapproved filesystem contents. Machine-readable reports must preserve the same
-redaction guarantees as terminal output. No `zirk test` diagnostic or reporter
-currently exists to validate this behavior.
+A failure shows the source location, the expected and actual values, the test's
+name, what it printed, the operations it was refused, and the seed when one was
+given. Output is bounded and truncation is marked. Suite paths, structured
+diffs and fixture context are planned.
 
 ---
 

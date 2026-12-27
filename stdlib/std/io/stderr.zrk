@@ -26,3 +26,35 @@ fn write(text: String): Void { }
 fn write_line(): Void { }
 
 share fn flush(): Result<Void, IoError> { return Error(IoError.Io); }
+
+share fn print_async(...args: Stringifiable): Void {
+    mut text: String = "";
+    mut first: Boolean = true;
+    for arg in args {
+        if !first {
+            text = text + " ";
+        }
+        text = text + arg.to_string();
+        first = false;
+    }
+    _ = write_async(text);
+}
+
+share fn println_async(...args: Stringifiable): Void {
+    mut text: String = "";
+    mut first: Boolean = true;
+    for arg in args {
+        if !first {
+            text = text + " ";
+        }
+        text = text + arg.to_string();
+        first = false;
+    }
+    _ = write_line_async(text);
+}
+
+share fn write_async(text: String): Result<Void, IoError> { return Error(IoError.Io); }
+
+fn write_line_async(text: String): Result<Void, IoError> { return Error(IoError.Io); }
+
+share fn flush_async(): Result<Void, IoError> { return Error(IoError.Io); }

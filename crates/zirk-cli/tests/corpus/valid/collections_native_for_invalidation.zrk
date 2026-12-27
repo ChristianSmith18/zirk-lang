@@ -1,0 +1,80 @@
+// A native `for` reports a structural change like an explicit iterator does.
+import { stdout } from std.io;
+import { List, Map, Set, Deque, Queue, Stack } from std.collections;
+
+fn main(): Void {
+    mut items: List<Int32> = [1, 2];
+    try {
+        for item in items {
+            items.add(item);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("list add");
+    }
+    try {
+        for item in items {
+            items.remove_at(0);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("list remove");
+    }
+    // The last turn is checked too.
+    try {
+        for item in items {
+            if item == 2 {
+                items.add(3);
+            }
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("list last turn");
+    }
+    // Replacing an element keeps the shape.
+    for item in items {
+        items[0] = item + 10;
+    }
+    stdout.println(items.to_string());
+    mut pairs: Map<Int32, Int32> = Map((1, 1));
+    try {
+        for pair in pairs {
+            pairs.set(2, 2);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("map");
+    }
+    mut members: Set<Int32> = Set(1, 2);
+    try {
+        for member in members {
+            members.add(member + 10);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("set");
+    }
+    mut ends: Deque<Int32> = Deque();
+    ends.push_back(1);
+    try {
+        for value in ends {
+            ends.push_back(2);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("deque");
+    }
+    mut line: Queue<Int32> = Queue();
+    line.enqueue(1);
+    try {
+        for value in line {
+            line.enqueue(2);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("queue");
+    }
+    mut pile: Stack<Int32> = Stack();
+    pile.push(1);
+    try {
+        for value in pile {
+            pile.push(2);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("stack");
+    }
+}
+main();

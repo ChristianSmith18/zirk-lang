@@ -1,0 +1,25 @@
+// A generic body builds lists of its type parameter, also when `T` is bound
+// to a nullable type.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn twice<T>(value: T): List<T> {
+    mut made: List<T> = [];
+    mut other: List<T> = List<T>();
+    other.add(value);
+    for element in other {
+        made.add(element);
+        made.add(element);
+    }
+    return made;
+}
+
+fn main(): Void {
+    stdout.println(twice<Int32>(3).length.to_string());
+    stdout.println(twice<String>("a")[1]);
+    inmut absent: String? = null;
+    stdout.println(twice<String?>(absent)[1] ?? "null");
+    inmut present: String? = "b";
+    stdout.println(twice<String?>(present)[0] ?? "null");
+}
+main();

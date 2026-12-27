@@ -84,10 +84,12 @@ fn dispatch(args: &[String]) -> i32 {
             0
         }
 
+        Some("test") => test(&args[1..]),
+
         // Subcommands of `COMPILER_SPEC` section 9 that arrive later.
-        Some(later @ ("test" | "bench" | "lint" | "new" | "doc")) => {
+        Some(later @ ("bench" | "lint" | "new" | "doc")) => {
             let phase = match later {
-                "test" | "new" => Phase::SIX,
+                "new" => Phase::SIX,
                 "lint" => Phase::NINE,
                 _ => Phase::SEVEN,
             };
@@ -1090,6 +1092,22 @@ fn color_choice(args: &[String]) -> Option<String> {
         .find_map(|a| a.strip_prefix("--color=").map(|c| c.to_string()))
 }
 
+#[cfg(all(feature = "backend", unix))]
+fn test(args: &[String]) -> i32 {
+    zirk_cli::test_command::run(args)
+}
+
+/// The runner isolates tests with Unix process groups and descriptors.
+#[cfg(not(all(feature = "backend", unix)))]
+fn test(_args: &[String]) -> i32 {
+    fail(
+        codes::NOT_IMPLEMENTED,
+        "`zirk test` is not available in this build",
+        "the test runner needs the compiler backend and a Unix host",
+        None,
+    )
+}
+
 /// Emits a diagnostic of the CLI itself and returns the exit code.
 fn fail(code: zirk_diagnostics::Code, message: &str, cause: &str, help: Option<&str>) -> i32 {
     let mut diagnostic = zirk_diagnostics::Diagnostic::error(code, message).with_cause(cause);
@@ -1334,6 +1352,8 @@ fn help() {
         println!("  run <file>         compile and run");
         println!("      --release      optimize the generated code");
     }
+    #[cfg(all(feature = "backend", unix))]
+    println!("  test               run the project's `.spec.zrk` and `test/*.e2e.zrk` files");
     println!();
     println!("Options:");
     println!("      --json         emit diagnostics in structured form");

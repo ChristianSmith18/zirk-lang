@@ -2312,7 +2312,9 @@ pub(crate) fn rewrite_ir_symbol_values(
         }
         serde_json::Value::Object(fields) => {
             for (key, value) in fields {
-                if key != "strings" && key != "externs" {
+                // A `binding` names a host operation, which keeps its name even
+                // when a library function shares it.
+                if !matches!(key.as_str(), "strings" | "externs" | "binding") {
                     rewrite_ir_symbol_values(value, symbols);
                 }
             }

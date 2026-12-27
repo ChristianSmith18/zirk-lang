@@ -212,6 +212,8 @@ pub mod symbols {
     pub const STR_GRAPHEME_SLICE: &str = "zirk_str_grapheme_slice";
     /// Structural equality of two strings.
     pub const STR_EQ: &str = "zirk_str_eq";
+    /// The natural order of two strings.
+    pub const STR_COMPARE: &str = "zirk_str_compare";
     /// Writes a `String` to standard output with a line break.
     pub const IO_PRINTLN: &str = "zirk_io_println";
     /// Writes a `String` to standard output without a line break.
@@ -252,6 +254,17 @@ pub mod symbols {
     /// compiler-packed machine words and its output is the stable
     /// `(kind, error, scalar, payload)` record.
     pub const FILESYSTEM_CALL: &str = "zirk_fs_call";
+    pub const IO_STDIN_READ_LINE_ASYNC: &str = "zirk_io_stdin_read_line_async";
+    pub const IO_STDIN_READ_CHAR_ASYNC: &str = "zirk_io_stdin_read_char_async";
+    pub const IO_STDIN_READ_BYTES_ASYNC: &str = "zirk_io_stdin_read_bytes_async";
+    pub const IO_STDIN_READ_EXACT_ASYNC: &str = "zirk_io_stdin_read_exact_async";
+    pub const IO_PRINT_ASYNC: &str = "zirk_io_print_async";
+    pub const IO_PRINTLN_ASYNC: &str = "zirk_io_println_async";
+    pub const IO_EPRINT_ASYNC: &str = "zirk_io_eprint_async";
+    pub const IO_EPRINTLN_ASYNC: &str = "zirk_io_eprintln_async";
+    pub const IO_STDOUT_FLUSH_ASYNC: &str = "zirk_io_stdout_flush_async";
+    pub const IO_STDERR_FLUSH_ASYNC: &str = "zirk_io_stderr_flush_async";
+    pub const TERMINAL_CALL: &str = "zirk_term_call";
     pub const NETWORK_TCP_CONNECT: &str = "zirk_network_tcp_connect";
     pub const NETWORK_UDP_CONNECT: &str = "zirk_network_udp_connect";
     pub const NETWORK_UDP_BIND: &str = "zirk_network_udp_bind";
@@ -358,6 +371,7 @@ pub mod symbols {
     pub const HTTP_STREAM_CLOSE: &str = "zirk_http_stream_close";
     pub const HTTP_URL_NORMALIZE: &str = "zirk_http_url_normalize";
     pub const HTTP_URL_RESOLVE: &str = "zirk_http_url_resolve";
+    pub const HTTP_VALUE_OPERATION: &str = "zirk_http_value_operation";
     pub const HTTP_RESPONSE_TEXT: &str = "zirk_http_response_text";
     pub const HTTP_RESPONSE_HEADER_VALUES: &str = "zirk_http_response_header_values";
     pub const HTTP_ROUTE_MATCH: &str = "zirk_http_route_match";
@@ -564,6 +578,8 @@ pub mod symbols {
     pub const DEQUE_NEW_WITH_UNION_LAYOUT: &str = "zirk_rt_deque_new_with_union_layout";
     pub const DEQUE_LENGTH: &str = "zirk_rt_deque_length";
     pub const DEQUE_VERSION: &str = "zirk_rt_deque_version";
+    pub const LIST_VERSION: &str = "zirk_rt_list_version";
+    pub const SET_VERSION: &str = "zirk_rt_set_version";
     pub const DEQUE_PUSH_FRONT: &str = "zirk_rt_deque_push_front";
     pub const DEQUE_PUSH_BACK: &str = "zirk_rt_deque_push_back";
     pub const DEQUE_POP_FRONT: &str = "zirk_rt_deque_pop_front";
@@ -710,6 +726,11 @@ pub mod symbols {
     pub const ARRAY_CLONE: &str = "zirk_rt_array_clone";
     /// `zirk_rt_list_clone(list, elem_size, elem_align, is_ref) -> *mut c_void`.
     pub const LIST_CLONE: &str = "zirk_rt_list_clone";
+    /// `zirk_rt_list_slice(list, start, end, step, elem_size, elem_align, is_ref) -> *mut c_void`.
+    pub const LIST_SLICE: &str = "zirk_rt_list_slice";
+    /// `zirk_rt_slice_assign(receiver, receiver_is_list, source, source_is_list,
+    /// start, end, step, elem_size) -> bool`.
+    pub const SLICE_ASSIGN: &str = "zirk_rt_slice_assign";
     /// `zirk_rt_array_slice(array, start, end, step, elem_size, elem_align, is_ref) -> *mut c_void`.
     pub const ARRAY_SLICE: &str = "zirk_rt_array_slice";
     /// `zirk_rt_list_remove_value(list, value_ptr, elem_size, elem_align, is_ref) -> bool`.
@@ -791,6 +812,8 @@ pub struct Runtime<'ctx> {
     pub deque_new_with_union_layout: FunctionValue<'ctx>,
     pub deque_length: FunctionValue<'ctx>,
     pub deque_version: FunctionValue<'ctx>,
+    pub list_version: FunctionValue<'ctx>,
+    pub set_version: FunctionValue<'ctx>,
     pub deque_push_front: FunctionValue<'ctx>,
     pub deque_push_back: FunctionValue<'ctx>,
     pub deque_pop_front: FunctionValue<'ctx>,
@@ -838,6 +861,7 @@ pub struct Runtime<'ctx> {
     pub str_grapheme_len_at: FunctionValue<'ctx>,
     pub str_grapheme_slice: FunctionValue<'ctx>,
     pub str_eq: FunctionValue<'ctx>,
+    pub str_compare: FunctionValue<'ctx>,
     pub io_println: FunctionValue<'ctx>,
     pub io_print: FunctionValue<'ctx>,
     pub io_eprintln: FunctionValue<'ctx>,
@@ -854,6 +878,17 @@ pub struct Runtime<'ctx> {
     pub environment_contains: FunctionValue<'ctx>,
     pub environment_list_names: FunctionValue<'ctx>,
     pub filesystem_call: FunctionValue<'ctx>,
+    pub io_stdin_read_line_async: FunctionValue<'ctx>,
+    pub io_stdin_read_char_async: FunctionValue<'ctx>,
+    pub io_stdin_read_bytes_async: FunctionValue<'ctx>,
+    pub io_stdin_read_exact_async: FunctionValue<'ctx>,
+    pub io_print_async: FunctionValue<'ctx>,
+    pub io_println_async: FunctionValue<'ctx>,
+    pub io_eprint_async: FunctionValue<'ctx>,
+    pub io_eprintln_async: FunctionValue<'ctx>,
+    pub io_stdout_flush_async: FunctionValue<'ctx>,
+    pub io_stderr_flush_async: FunctionValue<'ctx>,
+    pub terminal_call: FunctionValue<'ctx>,
     pub network_tcp_connect: FunctionValue<'ctx>,
     pub network_udp_connect: FunctionValue<'ctx>,
     pub network_udp_bind: FunctionValue<'ctx>,
@@ -953,6 +988,7 @@ pub struct Runtime<'ctx> {
     pub http_stream_close: FunctionValue<'ctx>,
     pub http_url_normalize: FunctionValue<'ctx>,
     pub http_url_resolve: FunctionValue<'ctx>,
+    pub http_value_operation: FunctionValue<'ctx>,
     pub http_response_text: FunctionValue<'ctx>,
     pub http_response_header_values: FunctionValue<'ctx>,
     pub http_route_match: FunctionValue<'ctx>,
@@ -1149,6 +1185,8 @@ pub struct Runtime<'ctx> {
     pub list_remove: FunctionValue<'ctx>,
     pub array_clone: FunctionValue<'ctx>,
     pub list_clone: FunctionValue<'ctx>,
+    pub list_slice: FunctionValue<'ctx>,
+    pub slice_assign: FunctionValue<'ctx>,
     pub array_slice: FunctionValue<'ctx>,
     pub list_remove_value: FunctionValue<'ctx>,
     pub index_out_of_bounds: FunctionValue<'ctx>,
@@ -1717,6 +1755,12 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         external,
     );
 
+    let str_compare = module.add_function(
+        symbols::STR_COMPARE,
+        context.i32_type().fn_type(&[ptr.into(), ptr.into()], false),
+        external,
+    );
+
     let io_println = module.add_function(
         symbols::IO_PRINTLN,
         void.fn_type(&[ptr.into()], false),
@@ -1800,6 +1844,61 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let filesystem_call = module.add_function(
         symbols::FILESYSTEM_CALL,
+        void.fn_type(&[i32.into(), ptr.into(), i64.into(), ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_line_async = module.add_function(
+        symbols::IO_STDIN_READ_LINE_ASYNC,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_char_async = module.add_function(
+        symbols::IO_STDIN_READ_CHAR_ASYNC,
+        void.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_bytes_async = module.add_function(
+        symbols::IO_STDIN_READ_BYTES_ASYNC,
+        void.fn_type(&[i64.into(), ptr.into()], false),
+        external,
+    );
+    let io_stdin_read_exact_async = module.add_function(
+        symbols::IO_STDIN_READ_EXACT_ASYNC,
+        void.fn_type(&[i64.into(), ptr.into()], false),
+        external,
+    );
+    let io_print_async = module.add_function(
+        symbols::IO_PRINT_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_println_async = module.add_function(
+        symbols::IO_PRINTLN_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_eprint_async = module.add_function(
+        symbols::IO_EPRINT_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_eprintln_async = module.add_function(
+        symbols::IO_EPRINTLN_ASYNC,
+        context.i32_type().fn_type(&[ptr.into()], false),
+        external,
+    );
+    let io_stdout_flush_async = module.add_function(
+        symbols::IO_STDOUT_FLUSH_ASYNC,
+        context.i32_type().fn_type(&[], false),
+        external,
+    );
+    let io_stderr_flush_async = module.add_function(
+        symbols::IO_STDERR_FLUSH_ASYNC,
+        context.i32_type().fn_type(&[], false),
+        external,
+    );
+    let terminal_call = module.add_function(
+        symbols::TERMINAL_CALL,
         void.fn_type(&[i32.into(), ptr.into(), i64.into(), ptr.into()], false),
         external,
     );
@@ -2513,6 +2612,20 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         void.fn_type(&[ptr.into(), ptr.into(), ptr.into()], false),
         external,
     );
+    let http_value_operation = module.add_function(
+        symbols::HTTP_VALUE_OPERATION,
+        void.fn_type(
+            &[
+                context.i32_type().into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let http_response_text = module.add_function(
         symbols::HTTP_RESPONSE_TEXT,
         void.fn_type(&[ptr.into(), ptr.into()], false),
@@ -2982,6 +3095,16 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let deque_version = module.add_function(
         symbols::DEQUE_VERSION,
+        i64.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let list_version = module.add_function(
+        symbols::LIST_VERSION,
+        i64.fn_type(&[ptr.into()], false),
+        external,
+    );
+    let set_version = module.add_function(
+        symbols::SET_VERSION,
         i64.fn_type(&[ptr.into()], false),
         external,
     );
@@ -3707,6 +3830,39 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let list_slice = module.add_function(
+        symbols::LIST_SLICE,
+        ptr.fn_type(
+            &[
+                ptr.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                context.bool_type().into(),
+            ],
+            false,
+        ),
+        external,
+    );
+    let slice_assign = module.add_function(
+        symbols::SLICE_ASSIGN,
+        context.bool_type().fn_type(
+            &[
+                ptr.into(),
+                context.bool_type().into(),
+                ptr.into(),
+                context.bool_type().into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let array_slice = module.add_function(
         symbols::ARRAY_SLICE,
         ptr.fn_type(
@@ -3953,6 +4109,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         deque_new_with_union_layout,
         deque_length,
         deque_version,
+        list_version,
+        set_version,
         deque_push_front,
         deque_push_back,
         deque_pop_front,
@@ -4000,6 +4158,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         str_grapheme_len_at,
         str_grapheme_slice,
         str_eq,
+        str_compare,
         io_println,
         io_print,
         io_eprintln,
@@ -4016,6 +4175,17 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         environment_contains,
         environment_list_names,
         filesystem_call,
+        io_stdin_read_line_async,
+        io_stdin_read_char_async,
+        io_stdin_read_bytes_async,
+        io_stdin_read_exact_async,
+        io_print_async,
+        io_println_async,
+        io_eprint_async,
+        io_eprintln_async,
+        io_stdout_flush_async,
+        io_stderr_flush_async,
+        terminal_call,
         network_tcp_connect,
         network_udp_connect,
         network_udp_bind,
@@ -4115,6 +4285,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_stream_close,
         http_url_normalize,
         http_url_resolve,
+        http_value_operation,
         http_response_text,
         http_response_header_values,
         http_route_match,
@@ -4265,6 +4436,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         list_remove,
         array_clone,
         list_clone,
+        list_slice,
+        slice_assign,
         array_slice,
         list_remove_value,
         index_out_of_bounds,

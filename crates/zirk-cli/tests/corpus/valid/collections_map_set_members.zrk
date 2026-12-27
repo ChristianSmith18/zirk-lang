@@ -1,0 +1,85 @@
+// The remaining `Map` and `Set` members keep insertion order and give
+// independent results.
+import { stdout } from std.io;
+import { List, Map, Set } from std.collections;
+
+fn numbers(label: String, values: List<Int32>): Void {
+    mut text: String = label + ":";
+    for value in values {
+        text = text + " " + value.to_string();
+    }
+    stdout.println(text);
+}
+
+fn sets(): Void {
+    mut set: Set<Int32> = Set(3, 1, 3);
+    numbers("set", set.to_list());
+    inmut inferred: Set<String> = Set("b", "a", "b");
+    for word in inferred.to_list() {
+        stdout.println(word);
+    }
+
+    mut odd: Set<Int32> = set.filter((n: Int32): Boolean => n % 2 == 1);
+    numbers("filtered", odd.to_list());
+    inmut same: List<Int32> = set.map((n: Int32): Int32 => 0);
+    numbers("mapped", same);
+
+    mut copy: Set<Int32> = set.clone();
+    copy.add(9);
+    odd.add(11);
+    numbers("copy", copy.to_list());
+    numbers("original", set.to_list());
+}
+
+fn maps(): Void {
+    mut map: Map<String, Int32> = Map(("b", 2),("a", 1),("b", 20));
+    stdout.println(map.to_string());
+    stdout.println(map["b"].to_string());
+    try {
+        stdout.println(map["missing"].to_string());
+    } catch LookupError(error) {
+        stdout.println("no such key");
+    }
+
+    inmut kept: Map<String, Int32> = map.filter((key: String, value: Int32): Boolean => value > 1);
+    stdout.println(kept.to_string());
+    inmut text: Map<String, String> = map.map_values(
+        (key: String, value: Int32): String => key + value.to_string(),
+    );
+    stdout.println(text.to_string());
+
+    for entry in map.to_list() {
+        stdout.println(entry[0] + "=" + entry[1].to_string());
+    }
+    stdout.println(map.to_array().length.to_string());
+
+    mut copy: Map<String, Int32> = map.clone();
+    copy.set("c", 3);
+    stdout.println(copy.to_string());
+    stdout.println(map.to_string());
+
+    stdout.println(
+        map.get_or_insert_with("d",(): Int32 => {
+        stdout.println("factory runs");
+        return 4;
+    }).to_string(),
+    );
+    stdout.println(
+        map.get_or_insert_with("d",(): Int32 => {
+        stdout.println("factory runs again");
+        return 5;
+    }).to_string(),
+    );
+    try {
+        map.get_or_insert_with("e",(): Int32 => 1 % 0);
+    } catch DivisionByZeroError(error) {
+        stdout.println("factory failed");
+    }
+    stdout.println(map.contains_key("e").to_string() + " " + map.length.to_string());
+}
+
+fn main(): Void {
+    sets();
+    maps();
+}
+main();

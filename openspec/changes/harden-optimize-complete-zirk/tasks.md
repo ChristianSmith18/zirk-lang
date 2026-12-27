@@ -69,7 +69,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.14 Compile a `Void` static method called as a statement, in functions, loops, and `match` arms; verify native and interpreted runs.
 - [x] 8.15 Unwrap the receiver when `?.` reads a property of a runtime type, for every temporal type and for null and non-null values; verify the result and that no program passes a nullable value where the runtime expects the bare one.
 - [x] 8.16 Recognize the library contracts `JSONCodec`, `EnvironmentParsable`, and `Stringifiable` by package identity instead of by name, and isolate clashing names in precompiled packages; verify a program that declares its own contract with each name.
-- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and arrays, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault.
+- [ ] 8.17 Compile `==` and `!=` on enums that have variants with data, structural records, and tuples, comparing contents as derived equality does, and report types without the equality capability in the checker, also through a type parameter; verify native and interpreted runs, including the programs that today end with a segmentation fault. Collection equality arrives with `complete-standard-libraries`.
 - [ ] 8.18 Report `import { println } from std.io;` at the import, naming the module that declares it (`std.io::stdout`), instead of a call-site E0401 whose help repeats the failing call; verify the suggested import compiles.
 - [ ] 8.19 Invalidate narrowing around a loop back-edge in the checker, compile `is` on a nullable value that was not checked against null, and compile a union field narrowed by `is`; verify each natively and interpreted.
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
@@ -81,11 +81,15 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
 - [ ] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
-- [ ] 8.29 Convert floating-point values with `String(...)`; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
+- [ ] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 - [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
+- [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
+- [ ] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
+- [ ] 8.36 Read `a < b` followed by a later `c > (d)` as two comparisons and not as type arguments; verify together with explicit type arguments on calls.
+- [ ] 8.37 Reverse an empty list or array without failing; verify natively and interpreted.
 
 ## 9. Testing tools
 

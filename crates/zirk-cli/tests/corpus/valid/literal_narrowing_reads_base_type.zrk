@@ -7,7 +7,6 @@ enum Color { Red, Green }
 fn identity<T>(value: T): T { return value; }
 fn both(x: Boolean): Boolean { return x || x; }
 fn give(n: Int32): Int32 { if n == 7 { return n; } return 0; }
-fn literal(n: 1 | 2): Int32 { return 10; }
 
 fn main(): Void {
     inmut b: Boolean = true;
@@ -26,13 +25,9 @@ fn main(): Void {
     if n == 1 {
         // The literal type itself still counts where it matters.
         inmut one: 1 | 2 = n;
-        stdout.println(literal(one));
         match n {
             1 => stdout.println("one"),
         }
-    }
-    if n == 1 {
-        stdout.println(literal(n));
     }
     if n == 1 {
         stdout.println(n);

@@ -776,6 +776,11 @@ pub struct ObjectLayout {
 }
 
 impl ObjectLayout {
+    /// Whether instances hold a secret payload, declared here or inherited.
+    pub fn is_secret(&self) -> bool {
+        self.fields.iter().any(ObjectField::is_concealed)
+    }
+
     /// The position of a field in the object, header excluded.
     pub fn field_index(&self, name: &str) -> Option<usize> {
         self.fields.iter().position(|f| f.name == name)
@@ -811,6 +816,14 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
+}
+
+impl ObjectField {
+    /// A secret payload: hidden from dynamic access, serialization, traces,
+    /// and debuggers.
+    pub fn is_concealed(&self) -> bool {
+        self.name == zirk_runtime_core::display::SECRET_PAYLOAD_FIELD
+    }
 }
 
 /// What one tuple holds: its inline elements in declaration order.
@@ -1945,6 +1958,12 @@ pub enum InstKind {
         binding: String,
         args: Vec<Operand>,
     },
+    /// Compiler-owned suspending `std.io` operation or `std.terminal`
+    /// operation, keyed by its closed binding like [`Self::FilesystemCall`].
+    StreamCall {
+        binding: String,
+        args: Vec<Operand>,
+    },
     /// `TCPStream.connect_native(endpoint)`: checks the signed exact `tcp`
     /// origin grant before opening a socket and returns an opaque runtime
     /// handle through `Result<UInt64, TCPError>`.
@@ -2512,6 +2531,15 @@ pub enum InstKind {
     /// Parses a credential-free HTTP URL and returns its normalized String.
     HttpUrlNormalize {
         value: Operand,
+        enum_id: u32,
+    },
+    /// Runs one cookie-jar or HTTP-client operation, returning a `Result`
+    /// whose success value is a `String`.
+    HttpValueOperation {
+        op: Operand,
+        handle: Operand,
+        text: Operand,
+        data: Operand,
         enum_id: u32,
     },
     /// Resolves a relative HTTP reference against an immutable absolute URL.
@@ -3132,6 +3160,10 @@ pub enum InstKind {
     DequeIsEmpty(Operand),
     /// Structural version used to invalidate active deque iterators.
     DequeVersion(Operand),
+    /// Structural version used to invalidate active list iterators.
+    ListVersion(Operand),
+    /// Structural version used to invalidate active set iterators.
+    SetVersion(Operand),
     /// `view[i]` read (design D5): a bounds-checked load at `pointer + i *
     /// sizeof(T)`. Only ever emitted on the branch a bounds check
     /// (`Self::lower_native_slice_bounds_check`) already proved `i` safe
@@ -3327,6 +3359,17 @@ pub enum InstKind {
     /// elements, following the same bound/negative/step rules as `String` slicing.
     ArraySlice {
         receiver: Operand,
+        start: Operand,
+        end: Operand,
+        step: Operand,
+    },
+
+    /// Writes `source`'s elements over the slice `receiver[start:end:step]`
+    /// of an `Array` or `List`, as if `source` were copied first. Yields
+    /// `false`, changing nothing, when the lengths differ.
+    SliceAssign {
+        receiver: Operand,
+        source: Operand,
         start: Operand,
         end: Operand,
         step: Operand,

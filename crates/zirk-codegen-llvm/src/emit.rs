@@ -63,6 +63,25 @@ struct CollectionTextLocation<'ctx> {
     tag_guards: Vec<(IntValue<'ctx>, u32)>,
 }
 
+fn terminal_operation(binding: &str) -> Option<i32> {
+    use zirk_runtime_core::terminal::ops;
+    Some(match binding {
+        "std.terminal.is_terminal" => ops::IS_TERMINAL,
+        "std.terminal.color_level" => ops::COLOR_LEVEL,
+        "std.terminal.size" => ops::SIZE,
+        "std.terminal.render" => ops::RENDER,
+        "std.terminal.control" => ops::CONTROL,
+        "std.terminal.raw_enter" => ops::RAW_ENTER,
+        "std.terminal.raw_leave" => ops::RAW_LEAVE,
+        "std.terminal.read_key" => ops::READ_KEY,
+        "std.terminal.read_key_async" => ops::READ_KEY_ASYNC,
+        "std.terminal.progress_new" => ops::PROGRESS_NEW,
+        "std.terminal.progress_update" => ops::PROGRESS_UPDATE,
+        "std.terminal.progress_println" => ops::PROGRESS_PRINTLN,
+        _ => return None,
+    })
+}
+
 fn filesystem_operation(binding: &str) -> Option<i32> {
     Some(match binding {
         "std.path.Path.join" => 1,
@@ -135,6 +154,47 @@ fn filesystem_operation(binding: &str) -> Option<i32> {
         "std.fs.DirectoryEntries.next_entry_async" => 321,
         "std.fs.Directory.walk_async" => 322,
         "std.fs.DirectoryWalker.next_entry_async" => 323,
+        "std.path.Path.display" => 13,
+        "std.path.Path.to_text" => 14,
+        "std.path.Path.native_bytes" => 15,
+        "std.path.Path.from_native_bytes" => 16,
+        "std.path.Path.stem" => 5,
+        "std.path.Path.extension" => 6,
+        "std.path.Path.with_name" => 7,
+        "std.path.Path.with_stem" => 8,
+        "std.path.Path.with_extension" => 12,
+        "std.path.Path.same_file" => 17,
+        "std.path.Path.absolute_async" => 1010,
+        "std.path.Path.canonicalize_async" => 1011,
+        "std.path.Path.same_file_async" => 1017,
+        "std.fs.File.copy" => 118,
+        "std.fs.File.move" => 119,
+        "std.fs.File.remove" => 120,
+        "std.fs.File.copy_async" => 1118,
+        "std.fs.File.move_async" => 1119,
+        "std.fs.File.remove_async" => 1120,
+        "std.fs.File.exists_async" => 1114,
+        "std.fs.File.metadata_for_async" => 1117,
+        "std.fs.File.set_readonly_async" => 1230,
+        "std.fs.File.write_bytes_atomic_async" => 1115,
+        "std.fs.File.write_text_atomic_async" => 1116,
+        "std.fs.File.metadata_async" => 1113,
+        "std.fs.File.read_line_async" => 1109,
+        "std.fs.Directory.create_async" => 1200,
+        "std.fs.Directory.create_all_async" => 1201,
+        "std.fs.Directory.is_empty_async" => 1208,
+        "std.fs.Directory.size_async" => 1209,
+        "std.fs.Directory.copy_async" => 1210,
+        "std.fs.Directory.move_async" => 1211,
+        "std.fs.Directory.remove_async" => 1212,
+        "std.fs.Directory.remove_all_async" => 1213,
+        "std.fs.Directory.watch_async" => 1214,
+        "std.fs.Link.is_link_async" => 1220,
+        "std.fs.Link.read_target_async" => 1221,
+        "std.fs.Link.create_async" => 1222,
+        "std.fs.Temporary.file_async" => 1240,
+        "std.fs.Temporary.directory_async" => 1241,
+        "std.fs.TemporaryPath.close_async" => 1243,
         _ => return None,
     })
 }
@@ -449,10 +509,12 @@ fn emit_inner<'ctx>(
                         .expect("class instance fields are sized")
                         .into(),
                 );
-                fields.push(
-                    word.const_int(u64::from(field.ty.dynamic_tag().unwrap_or(0)), false)
-                        .into(),
-                );
+                let tag = if field.is_concealed() {
+                    zirk_runtime_core::display::CONCEALED_FIELD_TAG
+                } else {
+                    field.ty.dynamic_tag().unwrap_or(0)
+                };
+                fields.push(word.const_int(u64::from(tag), false).into());
                 fields.push(word.const_int(reference_paths.len() as u64, false).into());
                 for path in &reference_paths {
                     let reference_offset = const_field_offset(context, struct_type, path);
@@ -9220,7 +9282,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 // stay in exact sync with `declare_extern_fn`'s own
                 // `needs_pointer_abi` gate — a caller/callee mismatch there
                 // produces garbage values, not necessarily a crash.
-                if callee.starts_with("zirk_rt_decimal_")
+                if callee == "zirk_rt_array_from_list" {
+                    // The element's size and alignment are a property of its
+                    // LLVM layout, which only this backend knows.
+                    let ir::IrType::Array(id) = instruction.ty else {
+                        panic!("zirk_rt_array_from_list returns an Array");
+                    };
+                    let element = self.module.array_types[id as usize];
+                    let arguments = [
+                        self.operand(args[0]).into(),
+                        self.byte_size_of(element).into(),
+                        self.byte_align_of(element).into(),
+                        self.operand(args[3]).into(),
+                    ];
+                    self.builder
+                        .build_call(self.functions[callee], &arguments, "array_from_list")
+                        .expect("array from list")
+                        .try_as_basic_value()
+                        .basic()
+                } else if callee.starts_with("zirk_rt_decimal_")
                     || callee == "zirk_str_from_decimal"
                     || callee.starts_with("zirk_rt_datetime_")
                     || callee.starts_with("zirk_rt_instant_")
@@ -9550,6 +9630,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .collect::<Vec<_>>();
                 let (kind, error, scalar, payload) = self.call_filesystem(operation, &words);
                 Some(self.build_filesystem_outcome(instruction.ty, kind, error, scalar, payload))
+            }
+
+            ir::InstKind::StreamCall { binding, args } => {
+                Some(self.build_stream_call(instruction.ty, binding, args))
             }
 
             ir::InstKind::NetworkTcpConnect { endpoint, enum_id } => {
@@ -12519,6 +12603,61 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .into_pointer_value();
                 Some(self.build_tagged_outcome(*enum_id, kind, error, normalized, 0, 1))
             }
+            ir::InstKind::HttpValueOperation {
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
+            } => {
+                let op = self.operand(*op);
+                let handle = self.operand(*handle);
+                let text = self.operand(*text);
+                let data = self.operand(*data);
+                let out_ty = self.context.struct_type(
+                    &[
+                        self.context.i32_type().into(),
+                        self.context.i32_type().into(),
+                        self.context.ptr_type(AddressSpace::default()).into(),
+                    ],
+                    false,
+                );
+                let out = self.entry_alloca(out_ty, "http.value.out");
+                self.builder
+                    .build_call(
+                        self.runtime.http_value_operation,
+                        &[
+                            op.into(),
+                            handle.into(),
+                            text.into(),
+                            data.into(),
+                            out.into(),
+                        ],
+                        "http.value",
+                    )
+                    .expect("call the HTTP value operation");
+                let value = self
+                    .builder
+                    .build_load(out_ty, out, "http.value.load")
+                    .expect("load HTTP value outcome")
+                    .into_struct_value();
+                let kind = self
+                    .builder
+                    .build_extract_value(value, 0, "http.value.kind")
+                    .expect("extract HTTP value tag")
+                    .into_int_value();
+                let error = self
+                    .builder
+                    .build_extract_value(value, 1, "http.value.error")
+                    .expect("extract HTTP value error")
+                    .into_int_value();
+                let result = self
+                    .builder
+                    .build_extract_value(value, 2, "http.value.result")
+                    .expect("extract HTTP value result")
+                    .into_pointer_value();
+                Some(self.build_tagged_outcome(*enum_id, kind, error, result, 0, 1))
+            }
             ir::InstKind::HttpResponseText { body, enum_id } => {
                 let body = self.operand(*body);
                 let out_ty = self.context.struct_type(
@@ -14759,6 +14898,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("map length");
                 call.try_as_basic_value().basic()
             }
+            ir::InstKind::ListVersion(operand) | ir::InstKind::SetVersion(operand) => {
+                let receiver = self.operand(*operand).into_pointer_value();
+                let version = if matches!(instruction.kind, ir::InstKind::ListVersion(_)) {
+                    self.runtime.list_version
+                } else {
+                    self.runtime.set_version
+                };
+                self.builder
+                    .build_call(version, &[receiver.into()], "collection_version")
+                    .expect("collection version")
+                    .try_as_basic_value()
+                    .basic()
+            }
             ir::InstKind::MapVersion(operand) => {
                 let receiver = self.operand(*operand).into_pointer_value();
                 let call = self
@@ -15195,29 +15347,71 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let (_, element, _) = self.array_list_element(receiver_ty);
                 let elem_size = self.byte_size_of(element);
                 let elem_align = self.byte_align_of(element);
-                let result_id = instruction.result.expect("ArraySlice produces a value").0;
-                let (offsets, count) =
-                    self.gc_offsets_for(element, &format!("zk.array.slice.offsets.{result_id}"));
                 let receiver = self.operand(*receiver).into_pointer_value();
+                let start = self.operand(*start).into_int_value();
+                let end = self.operand(*end).into_int_value();
+                let step = self.operand(*step).into_int_value();
+                let mut arguments: Vec<BasicMetadataValueEnum> = vec![
+                    receiver.into(),
+                    start.into(),
+                    end.into(),
+                    step.into(),
+                    elem_size.into(),
+                    elem_align.into(),
+                ];
+                let function = if matches!(receiver_ty, ir::IrType::List(_)) {
+                    let is_ref = self.bool_const(self.is_gc_reference(element));
+                    arguments.push(is_ref.into());
+                    self.runtime.list_slice
+                } else {
+                    let result_id = instruction.result.expect("ArraySlice produces a value").0;
+                    let (offsets, count) = self
+                        .gc_offsets_for(element, &format!("zk.array.slice.offsets.{result_id}"));
+                    arguments.push(offsets.into());
+                    arguments.push(count.into());
+                    self.runtime.array_slice_with_layout
+                };
+                self.builder
+                    .build_call(function, &arguments, "slice")
+                    .expect("slice")
+                    .try_as_basic_value()
+                    .basic()
+            }
+
+            ir::InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => {
+                let receiver_ty = self.value_types[&receiver.0];
+                let source_ty = self.value_types[&source.0];
+                let (_, element, _) = self.array_list_element(receiver_ty);
+                let elem_size = self.byte_size_of(element);
+                let receiver_is_list = self.bool_const(matches!(receiver_ty, ir::IrType::List(_)));
+                let source_is_list = self.bool_const(matches!(source_ty, ir::IrType::List(_)));
+                let receiver = self.operand(*receiver).into_pointer_value();
+                let source = self.operand(*source).into_pointer_value();
                 let start = self.operand(*start).into_int_value();
                 let end = self.operand(*end).into_int_value();
                 let step = self.operand(*step).into_int_value();
                 self.builder
                     .build_call(
-                        self.runtime.array_slice_with_layout,
+                        self.runtime.slice_assign,
                         &[
                             receiver.into(),
+                            receiver_is_list.into(),
+                            source.into(),
+                            source_is_list.into(),
                             start.into(),
                             end.into(),
                             step.into(),
                             elem_size.into(),
-                            elem_align.into(),
-                            offsets.into(),
-                            count.into(),
                         ],
-                        "",
+                        "slice_assign",
                     )
-                    .expect("array slice")
+                    .expect("slice assign")
                     .try_as_basic_value()
                     .basic()
             }
@@ -16682,6 +16876,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         IntValue<'ctx>,
         PointerValue<'ctx>,
     ) {
+        self.call_word_operation(self.runtime.filesystem_call, operation, words)
+    }
+
+    /// Calls a runtime entry that takes an operation code and argument words.
+    fn call_word_operation(
+        &mut self,
+        function: FunctionValue<'ctx>,
+        operation: i32,
+        words: &[IntValue<'ctx>],
+    ) -> (
+        IntValue<'ctx>,
+        IntValue<'ctx>,
+        IntValue<'ctx>,
+        PointerValue<'ctx>,
+    ) {
         let args_pointer = if words.is_empty() {
             self.context.ptr_type(AddressSpace::default()).const_null()
         } else {
@@ -16709,9 +16918,70 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let operation = self.context.i32_type().const_int(operation as u64, false);
         let count = self.context.i64_type().const_int(words.len() as u64, false);
         self.call_network_out(
-            self.runtime.filesystem_call,
+            function,
             &[operation.into(), args_pointer.into(), count.into()],
         )
+    }
+
+    /// A suspending `std.io` operation or a `std.terminal` operation.
+    fn build_stream_call(
+        &mut self,
+        result_type: ir::IrType,
+        binding: &str,
+        args: &[ir::Operand],
+    ) -> BasicValueEnum<'ctx> {
+        if let Some(operation) = terminal_operation(binding) {
+            let words = args
+                .iter()
+                .map(|argument| self.filesystem_argument_word(*argument))
+                .collect::<Vec<_>>();
+            let (kind, error, scalar, payload) =
+                self.call_word_operation(self.runtime.terminal_call, operation, &words);
+            return self.build_filesystem_outcome(result_type, kind, error, scalar, payload);
+        }
+        let ir::IrType::Enum(enum_id) = result_type else {
+            panic!("`{binding}` must produce an enum")
+        };
+        let values = args
+            .iter()
+            .map(|argument| self.operand(*argument))
+            .collect::<Vec<BasicValueEnum<'ctx>>>();
+        let read = match binding {
+            "std.io.stdin.read_line_result_async" => {
+                Some((self.runtime.io_stdin_read_line_async, 2))
+            }
+            "std.io.stdin.read_char_async" => Some((self.runtime.io_stdin_read_char_async, 2)),
+            "std.io.stdin.read_bytes_async" => Some((self.runtime.io_stdin_read_bytes_async, 2)),
+            // `Result<T, IoError>`: Ok = 0, Error = 1.
+            "std.io.stdin.read_exact_async" => Some((self.runtime.io_stdin_read_exact_async, 1)),
+            _ => None,
+        };
+        if let Some((function, error_variant)) = read {
+            let (kind, error, payload) = self.call_stdin_read(function, &values);
+            return self.build_tagged_outcome(enum_id, kind, error, payload, 0, error_variant);
+        }
+        let function = match binding {
+            "std.io.stdout.write_async" => self.runtime.io_print_async,
+            "std.io.stderr.write_async" => self.runtime.io_eprint_async,
+            "std.io.stdout.write_line_async" => self.runtime.io_println_async,
+            "std.io.stderr.write_line_async" => self.runtime.io_eprintln_async,
+            "std.io.stdout.flush_async" => self.runtime.io_stdout_flush_async,
+            "std.io.stderr.flush_async" => self.runtime.io_stderr_flush_async,
+            _ => panic!("unregistered stream compiler binding: {binding}"),
+        };
+        let values = values
+            .into_iter()
+            .map(Into::into)
+            .collect::<Vec<BasicMetadataValueEnum<'ctx>>>();
+        let status = self
+            .builder
+            .build_call(function, &values, "stream_write")
+            .expect("call to a suspending stream write")
+            .try_as_basic_value()
+            .basic()
+            .expect("a write returns a status")
+            .into_int_value();
+        self.build_flush_result(enum_id, status)
     }
 
     fn build_filesystem_outcome(
@@ -16759,6 +17029,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .expect("convert filesystem boolean")
                 .into(),
             ir::IrType::String | ir::IrType::List(_) | ir::IrType::Array(_) => payload.into(),
+            ir::IrType::Int(ir::IntWidth::U64) => scalar.into(),
             ir::IrType::Nullable(ir::Nullable::String) => {
                 let nullable_type = self
                     .llvm_type(result_type)
@@ -17362,7 +17633,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let layout = &self.module.objects[response_class_id as usize];
         // HTTPResponse adds consumption, client stream, and server producer
         // state plus optional SSE heartbeat metadata after buffered values.
-        debug_assert_eq!(layout.fields.len(), 8);
+        // The final URL and redirect hops stay null in the zeroed allocation.
+        debug_assert_eq!(layout.fields.len(), 10);
         let object_type = object_struct(
             self.context,
             layout,
@@ -18615,6 +18887,35 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         left: BasicValueEnum<'ctx>,
         right: BasicValueEnum<'ctx>,
     ) -> BasicValueEnum<'ctx> {
+        let ordering = match op {
+            ir::BinaryOp::Lt => Some(IntPredicate::SLT),
+            ir::BinaryOp::LtEq => Some(IntPredicate::SLE),
+            ir::BinaryOp::Gt => Some(IntPredicate::SGT),
+            ir::BinaryOp::GtEq => Some(IntPredicate::SGE),
+            _ => None,
+        };
+        if let Some(predicate) = ordering {
+            // Only the collection orderings reach this: source code cannot
+            // write `<` between strings.
+            let order = self
+                .builder
+                .build_call(
+                    self.runtime.str_compare,
+                    &[left.into(), right.into()],
+                    "strcmp",
+                )
+                .expect("call to string order")
+                .try_as_basic_value()
+                .basic()
+                .expect("order returns a value")
+                .into_int_value();
+            return self
+                .builder
+                .build_int_compare(predicate, order, order.get_type().const_zero(), "strord")
+                .expect("compare against zero")
+                .into();
+        }
+
         let equal = self
             .builder
             .build_call(self.runtime.str_eq, &[left.into(), right.into()], "streq")
@@ -18631,8 +18932,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .build_not(equal, "strneq")
                 .expect("negation")
                 .into(),
-            // The checker only admits `==` and `!=` between strings: ordering
-            // needs a comparison contract of the type, which is Phase 3.
             other => unreachable!("operator {other:?} over String"),
         }
     }

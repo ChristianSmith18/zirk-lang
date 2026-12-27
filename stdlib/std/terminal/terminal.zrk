@@ -1,0 +1,469 @@
+// Terminal control. `std.io` never writes control sequences; everything that
+// does is here, and styling degrades to plain text when the destination is not
+// a terminal or `NO_COLOR` is set.
+
+share enum StandardStream { Stdin, Stdout, Stderr }
+
+share enum ColorLevel { Plain, Basic, Ansi256, TrueColor }
+
+share enum TerminalError {
+    NotATerminal,
+    Unsupported,
+    Busy,
+    Closed,
+    EndOfInput,
+    Io,
+}
+
+share enum Color {
+    Default,
+    Black,
+    Red,
+    Green,
+    Yellow,
+    Blue,
+    Magenta,
+    Cyan,
+    White,
+    BrightBlack,
+    BrightRed,
+    BrightGreen,
+    BrightYellow,
+    BrightBlue,
+    BrightMagenta,
+    BrightCyan,
+    BrightWhite,
+    Indexed(index: UInt8),
+    Rgb(red: UInt8, green: UInt8, blue: UInt8),
+}
+
+share class TerminalSize {
+    inmut columns: UInt64;
+    inmut rows: UInt64;
+
+    construct(columns: UInt64, rows: UInt64) {
+        this.columns = columns;
+        this.rows = rows;
+    }
+}
+
+// Capabilities of the standard streams. Querying changes nothing.
+share class Terminal {
+    static is_terminal(stream: StandardStream): Boolean {
+        return Terminal.is_terminal_native(stream);
+    }
+
+    static color_level(stream: StandardStream): ColorLevel {
+        inmut level = Terminal.color_level_native(stream);
+        if level == 3 as UInt64 { return ColorLevel.TrueColor; }
+        if level == 2 as UInt64 { return ColorLevel.Ansi256; }
+        if level == 1 as UInt64 { return ColorLevel.Basic; }
+        return ColorLevel.Plain;
+    }
+
+    static size(stream: StandardStream): TerminalSize? {
+        inmut columns = Terminal.size_native(stream, 0 as UInt64);
+        inmut rows = Terminal.size_native(stream, 1 as UInt64);
+        if columns == 0 as UInt64 || rows == 0 as UInt64 { return null; }
+        return TerminalSize(columns, rows);
+    }
+
+    private static is_terminal_native(stream: StandardStream): Boolean { return false; }
+    private static color_level_native(stream: StandardStream): UInt64 { return 0 as UInt64; }
+    private static size_native(stream: StandardStream, dimension: UInt64): UInt64 { return 0 as UInt64; }
+}
+
+share class Style {
+    private inmut attributes: UInt64;
+    private inmut foreground: UInt64;
+    private inmut background: UInt64;
+
+    construct(
+        attributes: UInt64 = 0 as UInt64,
+        foreground: UInt64 = 0 as UInt64,
+        background: UInt64 = 0 as UInt64,
+    ) {
+        this.attributes = attributes;
+        this.foreground = foreground;
+        this.background = background;
+    }
+
+    bold(): Style { return this.with_attribute(1 as UInt64); }
+    dim(): Style { return this.with_attribute(2 as UInt64); }
+    italic(): Style { return this.with_attribute(4 as UInt64); }
+    underline(): Style { return this.with_attribute(8 as UInt64); }
+    reverse(): Style { return this.with_attribute(16 as UInt64); }
+    strikethrough(): Style { return this.with_attribute(32 as UInt64); }
+
+    fg(color: Color): Style {
+        return Style(this.attributes, Style.code(color), this.background);
+    }
+
+    bg(color: Color): Style {
+        return Style(this.attributes, this.foreground, Style.code(color));
+    }
+
+    apply(text: String): StyledText {
+        return StyledText(text, this.attributes, this.foreground, this.background);
+    }
+
+    private with_attribute(attribute: UInt64): Style {
+        if this.attributes % (attribute * (2 as UInt64)) >= attribute { return this; }
+        return Style(this.attributes + attribute, this.foreground, this.background);
+    }
+
+    private static basic(index: UInt64): UInt64 { return (16777216 as UInt64) + index; }
+
+    private static code(color: Color): UInt64 {
+        return match color {
+            Color.Default => 0 as UInt64;
+            Color.Black => Style.basic(0 as UInt64);
+            Color.Red => Style.basic(1 as UInt64);
+            Color.Green => Style.basic(2 as UInt64);
+            Color.Yellow => Style.basic(3 as UInt64);
+            Color.Blue => Style.basic(4 as UInt64);
+            Color.Magenta => Style.basic(5 as UInt64);
+            Color.Cyan => Style.basic(6 as UInt64);
+            Color.White => Style.basic(7 as UInt64);
+            Color.BrightBlack => Style.basic(8 as UInt64);
+            Color.BrightRed => Style.basic(9 as UInt64);
+            Color.BrightGreen => Style.basic(10 as UInt64);
+            Color.BrightYellow => Style.basic(11 as UInt64);
+            Color.BrightBlue => Style.basic(12 as UInt64);
+            Color.BrightMagenta => Style.basic(13 as UInt64);
+            Color.BrightCyan => Style.basic(14 as UInt64);
+            Color.BrightWhite => Style.basic(15 as UInt64);
+            Color.Indexed(index) => (33554432 as UInt64) + (index as UInt64);
+            Color.Rgb(red, green, blue) => (50331648 as UInt64)
+                + (red as UInt64) * (65536 as UInt64)
+                + (green as UInt64) * (256 as UInt64)
+                + (blue as UInt64);
+        };
+    }
+}
+
+// Content with a style. Its own text form is plain, so printing or storing it
+// never emits control sequences; `render` styles it for one stream.
+share class StyledText {
+    private inmut content: String;
+    private inmut attributes: UInt64;
+    private inmut foreground: UInt64;
+    private inmut background: UInt64;
+
+    construct(content: String, attributes: UInt64, foreground: UInt64, background: UInt64) {
+        this.content = content;
+        this.attributes = attributes;
+        this.foreground = foreground;
+        this.background = background;
+    }
+
+    render(stream: StandardStream = StandardStream.Stdout): String {
+        return StyledText.render_native(
+            this.content, this.attributes, this.foreground, this.background, stream,
+        );
+    }
+
+    // The escaped content without any style.
+    plain(): String { return this.render(StandardStream.Stdin); }
+
+    #override to_string(): String { return this.plain(); }
+
+    private static render_native(
+        content: String,
+        attributes: UInt64,
+        foreground: UInt64,
+        background: UInt64,
+        stream: StandardStream,
+    ): String { return content; }
+}
+
+// Cursor movement. Rows and columns are zero based. Each operation fails with
+// `NotATerminal`, writing nothing, when the stream is not a terminal.
+share class Cursor {
+    static move_to(
+        column: UInt64,
+        row: UInt64,
+        stream: StandardStream = StandardStream.Stdout,
+    ): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 0 as UInt64, column, row);
+    }
+
+    static up(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 1 as UInt64, count, 0 as UInt64);
+    }
+
+    static down(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 2 as UInt64, count, 0 as UInt64);
+    }
+
+    static right(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 3 as UInt64, count, 0 as UInt64);
+    }
+
+    static left(count: UInt64, stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 4 as UInt64, count, 0 as UInt64);
+    }
+
+    static hide(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 5 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    static show(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 6 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    static save(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 7 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    static restore(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Cursor.control_native(stream, 8 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    private static control_native(
+        stream: StandardStream,
+        operation: UInt64,
+        first: UInt64,
+        second: UInt64,
+    ): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
+}
+
+share class Screen {
+    static clear_line(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Screen.control_native(stream, 9 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    static clear(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Screen.control_native(stream, 10 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    static enter_alternate(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Screen.control_native(stream, 11 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    static leave_alternate(stream: StandardStream = StandardStream.Stdout): Result<Void, TerminalError> {
+        return Screen.control_native(stream, 12 as UInt64, 0 as UInt64, 0 as UInt64);
+    }
+
+    private static control_native(
+        stream: StandardStream,
+        operation: UInt64,
+        first: UInt64,
+        second: UInt64,
+    ): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
+}
+
+share enum Key {
+    Character(value: Char),
+    Enter,
+    Tab,
+    Backspace,
+    Escape,
+    Up,
+    Down,
+    Left,
+    Right,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Insert,
+    Delete,
+    Function(number: UInt8),
+    // Input that is not a known or complete key, with controls escaped.
+    Unknown(sequence: String),
+}
+
+share class KeyEvent {
+    inmut key: Key;
+    inmut control: Boolean;
+    inmut alt: Boolean;
+    inmut shift: Boolean;
+
+    construct(key: Key, control: Boolean, alt: Boolean, shift: Boolean) {
+        this.key = key;
+        this.control = control;
+        this.alt = alt;
+        this.shift = shift;
+    }
+}
+
+share class TerminalResourceError implements Error {
+    private inmut reason: TerminalError;
+
+    construct(reason: TerminalError) { this.reason = reason; }
+
+    message(): String { return this.reason.to_string(); }
+    code(): String { return "TERMINAL_RESOURCE"; }
+    cause(): Error? { return null; }
+}
+
+// Raw input: no line buffering, echo, or signal keys, so Ctrl-C arrives as a
+// key. One at a time per process. Closing it restores the previous mode, and
+// so does ending the program in any way it can handle.
+share class RawMode implements Resource<TerminalResourceError> {
+    private mut closed: Boolean;
+
+    private construct() { this.closed = false; }
+
+    static enter(): Result<RawMode, TerminalError> {
+        return match RawMode.enter_native() {
+            Ok(_) => Ok(RawMode());
+            Error(error) => Error(error);
+        };
+    }
+
+    read_key(): Result<KeyEvent, TerminalError> {
+        if this.closed { return Error(TerminalError.Closed); }
+        return match RawMode.read_key_native() {
+            Ok(encoded) => Ok(RawMode.decode(encoded));
+            Error(error) => Error(error);
+        };
+    }
+
+    // Suspends only the calling task while it waits.
+    read_key_async(): Result<KeyEvent, TerminalError> {
+        if this.closed { return Error(TerminalError.Closed); }
+        return match RawMode.read_key_async_native() {
+            Ok(encoded) => Ok(RawMode.decode(encoded));
+            Error(error) => Error(error);
+        };
+    }
+
+    close(): Result<Void, TerminalResourceError> {
+        if !this.closed {
+            this.closed = true;
+            _ = RawMode.leave_native();
+        }
+        return Ok(RawMode.unit());
+    }
+
+    is_closed(): Boolean { return this.closed; }
+
+    private static unit(): Void { return; }
+
+    // The runtime sends the key's kind, its modifier mask, and its payload.
+    private static decode(encoded: String): KeyEvent {
+        inmut kind = encoded.substring(0, 1);
+        inmut mask = encoded.substring(1, 2);
+        inmut payload = encoded.substring(2, encoded.length);
+        inmut shift = mask == "1" || mask == "3" || mask == "5" || mask == "7";
+        inmut alt = mask == "2" || mask == "3" || mask == "6" || mask == "7";
+        inmut control = mask == "4" || mask == "5" || mask == "6" || mask == "7";
+        return KeyEvent(RawMode.decode_key(kind, payload), control, alt, shift);
+    }
+
+    private static decode_key(kind: String, payload: String): Key {
+        return match kind {
+            "c" => Key.Character(payload[0]);
+            "e" => Key.Enter;
+            "t" => Key.Tab;
+            "b" => Key.Backspace;
+            "s" => Key.Escape;
+            "U" => Key.Up;
+            "D" => Key.Down;
+            "L" => Key.Left;
+            "R" => Key.Right;
+            "h" => Key.Home;
+            "n" => Key.End;
+            "u" => Key.PageUp;
+            "w" => Key.PageDown;
+            "i" => Key.Insert;
+            "d" => Key.Delete;
+            "f" => Key.Function(RawMode.function_number(payload));
+            _ => Key.Unknown(payload);
+        };
+    }
+
+    private static function_number(payload: String): UInt8 {
+        return match payload {
+            "1" => 1 as UInt8;
+            "2" => 2 as UInt8;
+            "3" => 3 as UInt8;
+            "4" => 4 as UInt8;
+            "5" => 5 as UInt8;
+            "6" => 6 as UInt8;
+            "7" => 7 as UInt8;
+            "8" => 8 as UInt8;
+            "9" => 9 as UInt8;
+            "10" => 10 as UInt8;
+            "11" => 11 as UInt8;
+            _ => 12 as UInt8;
+        };
+    }
+
+    private static enter_native(): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
+    private static leave_native(): Result<Void, TerminalError> { return Error(TerminalError.Unsupported); }
+    private static read_key_native(): Result<String, TerminalError> { return Error(TerminalError.Unsupported); }
+    private static read_key_async_native(): Result<String, TerminalError> { return Error(TerminalError.Unsupported); }
+}
+
+// A progress display, redrawn at most ten times a second. On a destination
+// that is not a terminal it writes only whole lines: those given to `println`
+// and one completion line.
+share class Progress implements Resource<TerminalResourceError> {
+    private inmut handle: UInt64;
+    private mut closed: Boolean;
+
+    private construct(handle: UInt64) {
+        this.handle = handle;
+        this.closed = false;
+    }
+
+    // `total` is `null` when the amount of work is not known.
+    static start(
+        total: UInt64? = null,
+        label: String = "",
+        stream: StandardStream = StandardStream.Stderr,
+    ): Result<Progress, TerminalError> {
+        inmut handle = Progress.new_native(total ?? 0 as UInt64, total != null, stream, label);
+        return Ok(Progress(handle));
+    }
+
+    advance(amount: UInt64 = 1 as UInt64): Result<Void, TerminalError> {
+        return this.update(0 as UInt64, amount);
+    }
+
+    set(position: UInt64): Result<Void, TerminalError> {
+        return this.update(1 as UInt64, position);
+    }
+
+    // Writes `line` above the display.
+    println(line: String): Result<Void, TerminalError> {
+        if this.closed { return Error(TerminalError.Closed); }
+        return Progress.println_native(this.handle, line);
+    }
+
+    // Reports completion. Later updates change nothing.
+    finish(): Result<Void, TerminalError> {
+        return this.update(2 as UInt64, 0 as UInt64);
+    }
+
+    close(): Result<Void, TerminalResourceError> {
+        if this.closed { return Ok(Progress.unit()); }
+        this.closed = true;
+        return match Progress.update_native(this.handle, 3 as UInt64, 0 as UInt64) {
+            Ok(_) => Ok(Progress.unit());
+            Error(error) => Error(TerminalResourceError(error));
+        };
+    }
+
+    is_closed(): Boolean { return this.closed; }
+
+    private update(operation: UInt64, value: UInt64): Result<Void, TerminalError> {
+        if this.closed { return Error(TerminalError.Closed); }
+        return Progress.update_native(this.handle, operation, value);
+    }
+
+    private static unit(): Void { return; }
+
+    private static new_native(total: UInt64, has_total: Boolean, stream: StandardStream, label: String): UInt64 {
+        return 0 as UInt64;
+    }
+    private static update_native(handle: UInt64, operation: UInt64, value: UInt64): Result<Void, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
+    private static println_native(handle: UInt64, line: String): Result<Void, TerminalError> {
+        return Error(TerminalError.Unsupported);
+    }
+}

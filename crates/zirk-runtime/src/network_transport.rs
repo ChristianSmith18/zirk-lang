@@ -902,6 +902,61 @@ pub(crate) fn client_tls_config_with_identity(
     Ok(Arc::new(config))
 }
 
+/// Why caller-supplied client identity material was refused.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ClientIdentityError {
+    InvalidCertificate,
+    InvalidPrivateKey,
+    KeyMismatch,
+    TooLarge,
+}
+
+/// Validates a certificate chain and private key and returns the object that
+/// presents them. It carries no trust roots: each client keeps its own server
+/// verification and only takes this resolver for its listed origins.
+pub(crate) fn client_identity_resolver(
+    certificate_chain_der: Vec<Vec<u8>>,
+    private_key_der: &[u8],
+) -> Result<Arc<dyn tokio_rustls::rustls::client::ResolvesClientCert>, ClientIdentityError> {
+    use tokio_rustls::rustls::pki_types::{CertificateDer, PrivateKeyDer};
+    use tokio_rustls::rustls::server::ParsedCertificate;
+    use tokio_rustls::rustls::{Error, InconsistentKeys, RootCertStore, client::ClientConfig};
+
+    const MAX_IDENTITY_CERTIFICATES: usize = 64;
+    const MAX_IDENTITY_BYTES: usize = 1024 * 1024;
+    if certificate_chain_der.is_empty() {
+        return Err(ClientIdentityError::InvalidCertificate);
+    }
+    let total = certificate_chain_der.iter().map(Vec::len).sum::<usize>();
+    if certificate_chain_der.len() > MAX_IDENTITY_CERTIFICATES
+        || total.saturating_add(private_key_der.len()) > MAX_IDENTITY_BYTES
+    {
+        return Err(ClientIdentityError::TooLarge);
+    }
+    let chain: Vec<_> = certificate_chain_der
+        .into_iter()
+        .map(CertificateDer::from)
+        .collect();
+    for certificate in &chain {
+        ParsedCertificate::try_from(certificate)
+            .map_err(|_| ClientIdentityError::InvalidCertificate)?;
+    }
+    let private_key = PrivateKeyDer::try_from(private_key_der)
+        .map_err(|_| ClientIdentityError::InvalidPrivateKey)?
+        .clone_key();
+    let config = ClientConfig::builder()
+        .with_root_certificates(RootCertStore::empty())
+        .with_client_auth_cert(chain, private_key)
+        .map_err(|error| match error {
+            Error::InconsistentKeys(InconsistentKeys::KeyMismatch) => {
+                ClientIdentityError::KeyMismatch
+            }
+            Error::InvalidCertificate(_) => ClientIdentityError::InvalidCertificate,
+            _ => ClientIdentityError::InvalidPrivateKey,
+        })?;
+    Ok(config.client_auth_cert_resolver)
+}
+
 #[cfg(test)]
 pub(crate) fn loopback_test_client_tls_config() -> Arc<RustlsClientConfig> {
     use tokio_rustls::rustls::pki_types::CertificateDer;

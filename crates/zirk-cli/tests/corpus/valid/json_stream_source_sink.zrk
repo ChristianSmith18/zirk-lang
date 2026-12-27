@@ -1,0 +1,151 @@
+// `std.json::stream` over in-memory sources and sinks: every split point,
+// limits, failures on either side, and chunked output.
+import { JSON, JSONLimits, JSONStreamError } from std.json;
+import { JSONSink, JSONSource, JSONStream } from std.json::stream;
+import { stdout } from std.io;
+
+// Gives the document in pieces of one or two bytes, so that every byte
+// boundary, including those inside a character, is a split.
+class Pieces implements JSONSource {
+    private inmut data: List<Byte>;
+    private mut offset: UInt64;
+    private inmut wide: Boolean;
+
+    construct(document: String, wide: Boolean) {
+        this.data = document.bytes();
+        this.offset = 0 as UInt64;
+        this.wide = wide;
+    }
+
+    read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError> {
+        Timer.sleep(0ms);
+        inmut left =(this.data.length as UInt64) - this.offset;
+        if left == 0 as UInt64 {
+            inmut end: Array<Byte> = [];
+            return Ok(end);
+        }
+        inmut at = this.offset;
+        if this.wide && left > 1 as UInt64 {
+            this.offset = at + 2 as UInt64;
+            return Ok([this.data[at], this.data[at + 1 as UInt64]]);
+        }
+        this.offset = at + 1 as UInt64;
+        return Ok([this.data[at]]);
+    }
+}
+
+// Never ends: the document limit is what stops the reading.
+class Endless implements JSONSource {
+    mut reads: Int32;
+
+    construct() { this.reads = 0; }
+
+    read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError> {
+        this.reads += 1;
+        if this.reads == 1 { return Ok([91 as Byte]); }
+        return Ok([49 as Byte, 44 as Byte]);
+    }
+}
+
+class Broken implements JSONSource {
+    private mut reads: Int32;
+
+    construct() { this.reads = 0; }
+
+    read(max_bytes: UInt64): Result<Array<Byte>, JSONStreamError> {
+        this.reads += 1;
+        if this.reads == 1 { return Ok([91 as Byte, 49 as Byte, 93 as Byte]); }
+        return Error(JSONStreamError.Io);
+    }
+}
+
+class Counter implements JSONSink {
+    mut bytes: UInt64;
+    mut chunks: Int32;
+    mut largest: UInt64;
+    private inmut fail_after: Int32;
+
+    construct(fail_after: Int32) {
+        this.bytes = 0 as UInt64;
+        this.chunks = 0;
+        this.largest = 0 as UInt64;
+        this.fail_after = fail_after;
+    }
+
+    write(bytes: Array<Byte>): Result<Void, JSONStreamError> {
+        if this.chunks == this.fail_after { return Error(JSONStreamError.Io); }
+        Timer.sleep(0ms);
+        inmut size = bytes.length as UInt64;
+        this.chunks += 1;
+        this.bytes += size;
+        if size > this.largest { this.largest = size; }
+        return Ok(Counter.unit());
+    }
+
+    private static unit(): Void { return; }
+}
+
+fn name(error: JSONStreamError): String {
+    return match error {
+        JSONStreamError.Io => "Io";
+        JSONStreamError.DocumentTooLarge => "DocumentTooLarge";
+        JSONStreamError.InvalidDocument => "InvalidDocument";
+        JSONStreamError.OutputTooLarge => "OutputTooLarge";
+        JSONStreamError.InvalidLimits => "InvalidLimits";
+        _ => "other";
+    };
+}
+
+fn outcome(source: JSONSource, limits: JSONLimits): String throws JsonConversionError {
+    return match JSONStream.read(source, limits) {
+        Ok(value) => JSON.stringify(value);
+        Error(error) => name(error);
+    };
+}
+
+fn written(sink: Counter, value: Dynamic): String {
+    return match JSONStream.write(sink, value, JSONLimits.defaults()) {
+        Ok(_) => "written";
+        Error(error) => name(error);
+    };
+}
+
+fn check(): Void throws JsonConversionError {
+    inmut document = "\{\"name\":\"Ada é 𝄞 \\u00e9 \\n\",\"list\":[1.5,true,null,\{\}]\}";
+    inmut whole = JSON.stringify(JSON.parse(document));
+    inmut narrow = outcome(Pieces(document, false), JSONLimits.defaults());
+    stdout.println(narrow == whole);
+    inmut wide = outcome(Pieces(document, true), JSONLimits.defaults());
+    stdout.println(wide == whole);
+    stdout.println(outcome(Pieces("[1,", false), JSONLimits.defaults()));
+    stdout.println(outcome(Pieces("", false), JSONLimits.defaults()));
+    stdout.println(outcome(Pieces("[[[1]]]", true), JSONLimits(100, 2, 100, 100, 100)));
+    inmut endless = Endless();
+    stdout.println(outcome(endless, JSONLimits(64, 8, 64, 1000, 64)));
+    stdout.println(endless.reads < 40);
+    stdout.println(outcome(Broken(), JSONLimits.defaults()));
+    stdout.println(outcome(Pieces("1", false), JSONLimits(100, 100000, 100, 100, 100)));
+
+    mut text: String = "0123456789é";
+    mut i: Int32 = 0;
+    while i < 13 {
+        text = text + text;
+        i = i + 1;
+    }
+    inmut large: Object = { text: text };
+    inmut counter = Counter(1000);
+    stdout.println(written(counter, large));
+    inmut expected = JSON.stringify(large);
+    stdout.println(counter.bytes == expected.bytes().length as UInt64);
+    stdout.println(counter.chunks > 1);
+    stdout.println(counter.largest <= 65536 as UInt64);
+    inmut failing = Counter(1);
+    stdout.println(written(failing, large));
+    stdout.println(failing.chunks);
+}
+
+fn main(): Void {
+    try { check(); } catch JsonConversionError(_) { stdout.println("unexpected"); }
+}
+
+main();

@@ -385,11 +385,11 @@ pub unsafe extern "C" fn zirk_environment_list_names(out: *mut EnvironmentReadOu
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use zirk_runtime_core::permission_grant::{APPLICATION_REQUESTER, PermissionScopes};
 
-    static GRANT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    pub(crate) static GRANT_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
     fn install_runtime_permission_scope(capability: &str, resource: &str) {
         let mut scopes = PermissionScopes::default();

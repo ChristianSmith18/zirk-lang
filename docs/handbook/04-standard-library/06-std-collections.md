@@ -48,13 +48,14 @@ insertion order.
 > limit is a defined representation boundary; oversized alternatives must be
 > rejected before backend emission.
 
-> **Sequence availability:** delivered eager methods on `Array<T>` and
-> `List<T>` are `map`, `filter`, `for_each`, `reduce`, `sum`, `count`,
-> `collect`, `contains`, `reverse`, `sort`, `sort_by`, and nullable
-> `first`/`last` (`List<T>` also has `pop`). `Range<T>` supports the sequence
-> pipeline. Iterator adapter chains and collection-family conversions such as
-> `to_array`/`to_set` remain specified, not delivered. The broader examples in
-> this chapter describe the target API.
+> **Sequence availability:** `Array<T>`, `List<T>` and `Range<T>` have eager
+> `map`, `filter`, `for_each`, `reduce`, `sum`, `count`, `collect`, `contains`,
+> `flat_map`, `take`, `skip`, `any`, `all`, `find`, `position`, `zip`, and
+> nullable `first`/`last`; arrays and lists also have `reverse`, `sort`,
+> `sort_by` and `sort_with` (`List<T>` also has `pop`). `Array`, `List`, `Set`,
+> `Range`, `Deque`, `Queue` and `Stack` convert with `to_list`, `to_array` and
+> `to_set`, and with `to_map` when the elements are two-element tuples.
+> Iterators have the lazy adapters and terminals described below.
 
 ## Reference, mutation and copying
 
@@ -130,6 +131,12 @@ exact length. `List` grows automatically. Only `length` is public: allocation
 capacity, reservation and shrinking remain runtime implementation details.
 `clear()` is a logical operation and makes no observable capacity promise.
 
+`copy_from(source)` and `values[start:end:step] = source` take an `Array` or a
+`List` with the receiver's element type, and behave as if the source were copied
+first. Unequal lengths raise `InvalidArgumentError` and leave the receiver
+unchanged. `remove_at` and `splice` positions may count from the end; an invalid
+position stops the program like any invalid index, before the list changes.
+
 `Map.length` and `Set.length` have type `UInt64`. `Map.set` returns `Void`;
 `Set.add` returns whether it inserted a new value. Updating a Map key preserves
 its position, while removing and reinserting it appends it to the end.
@@ -164,11 +171,10 @@ iterators after structural mutation. Growth failure raises catchable
 
 ## Eager and lazy transformation
 
-The target API specifies eager, chainable `map`, `filter`, `flat_map`, `reduce`,
-`take`, `skip`, and `reverse` directly on `List<T>` and `Array<T>`. Current
-delivery is the subset listed in the availability note above; `flat_map`,
-`take`, `skip`, and cross-family conversions are not yet available. The broader
-example below documents the target API:
+`List<T>` and `Array<T>` have eager, chainable `map`, `filter`, `flat_map`,
+`reduce`, `take`, `skip`, and `reverse`. The result keeps the family of the
+receiver, and a `Range` gives a `List`. `take` and `skip` clamp to the length
+and raise `InvalidArgumentError` for a negative count. For example:
 
 ```zirk
 inmut names: List<String> = users
@@ -185,9 +191,9 @@ This is the default idiom for in-memory collections: it is readable, the
 intermediate collections are explicit, and the type of the final expression is
 clear from the last method.
 
-The target API also specifies lazy iterator transformations. Adapter chains
-are not part of the current delivery; the example below is a target-contract
-example, not an executable current-toolchain example:
+Every `Iterator<T>`, including a class that only implements `next()`, also has
+lazy transformations. A method that the class declares wins over the adapter of
+the same name. A collection gives such an iterator through `iterator()`:
 
 ```zirk
 inmut names: List<String> = users
@@ -204,7 +210,9 @@ allocates and may fail.
 ## Iterator contract
 
 `Iterable<T>` creates `Iterator<T>`; an iterator is single-pass and returns
-`Iteration.Item(value)` or permanently `Iteration.Done`. Values are independent
+`Iteration.Item(value)` or permanently `Iteration.Done`. `for ... in` accepts either
+one: given an iterator, it advances that value itself, so a second loop over it
+sees nothing, and a loop left with `break` leaves the rest to be consumed. Values are independent
 projection copies. Structural source mutation produces deterministic
 `IteratorInvalidatedError` rather than stale reads. Read-only views share
 storage for a checked lifetime and produce `ViewInvalidatedError` after a
@@ -246,3 +254,48 @@ Executable evidence: [native/interpreter collection parity](../../../crates/zirk
 ---
 
 **Previous:** [← std.text](05a-std-text.md) · **Next:** [ std.time](07-std-time.md)
+
+## Equality
+
+`==` and `!=` compare what two collections hold: arrays, lists, deques, queues
+and stacks element by element in order, sets by membership, maps by key and
+value, and ranges by start, end, step and inclusivity. Both sides have the same
+type, and the elements need equality: a class element declares
+`_equals(other: C): Boolean` (inside a tuple, a class without it compares by
+identity). A priority queue is not comparable. If `_equals` changes the size of
+either operand while they are being compared, they are different.
+
+## Read-only views
+
+`list.view(start, end)` and `array.view(start, end)` read the positions from
+`start` up to `end` in place, and `windows_view(size)` yields one such view per
+window. `Deque` also has `windows_view`; `Queue` and `Stack` expose only their
+own end operations and iteration, so they have neither. A view offers `length`, `is_empty`, `get(index)`, `to_list()` and
+`iterator()`, so it can be passed as an `Iterable<T>`. It has no member that
+writes. `length` is fixed when the view is created. Reading a view after the
+list it reads was added to or removed from raises `ViewInvalidatedError`;
+replacing an element does not.
+
+A `for` over a `List`, `Map`, `Set`, `Deque`, `Queue` or `Stack` raises
+`IteratorInvalidatedError` when the loop body adds or removes elements, as an
+explicit iterator does.
+
+## Order
+
+`sort`, `sort_unstable`, `min`, `max` and `PriorityQueue` use one natural order
+for `Boolean`, `Char`, `String` and the numeric types. `Char` and `String`
+order by code point; this does not make `<` available between them.
+
+## Range limits
+
+A range is exact up to the last value of its element type, which may be any
+integer of up to 64 bits or `Duration`. A loop over a range that reaches that
+value ends there. 128-bit integers can be iterated from a range literal, but
+cannot be kept in a `Range<T>` value.
+
+## Covariant iteration
+
+`Iterable<T>` and `Iterator<T>` only give elements out, so an implementation
+for a class is accepted where one for its base class is expected: a class that
+implements `Iterable<Dog>` can be passed as `Iterable<Animal>`. The opposite
+direction, and element types that are not classes, are rejected.

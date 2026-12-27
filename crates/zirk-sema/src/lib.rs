@@ -28,15 +28,18 @@ mod ide;
 pub mod isolation;
 mod scope;
 pub mod stdlib;
+mod synth;
+pub mod testing;
 pub mod type_budget;
 mod types;
 
 pub use checker::{
-    Capture, CheckedProgram, ConcurrentPlan, EffectSummary, GenericCallInfo, LambdaInfo,
-    OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo, ProjectGlobalInfo,
-    ProjectGlobalOperation, ProjectGlobalSpec, ProjectGlobalSubscriptionCallInfo,
-    ProjectGlobalSubscriptionOperation, ServiceSpawnInfo, SettledPlan, TypeMapEntry, TypeMapKind,
-    check, check_for_decorator_expansion, check_for_decorator_expansion_with_globals,
+    Capture, CheckedProgram, ConcurrentPlan, DURATION_COMPONENTS, EffectSummary, GenericCallInfo,
+    LambdaInfo, NativeExceptions, OwnershipMarkers, OwnershipProperties, ProjectGlobalCallInfo,
+    ProjectGlobalInfo, ProjectGlobalOperation, ProjectGlobalSpec,
+    ProjectGlobalSubscriptionCallInfo, ProjectGlobalSubscriptionOperation, ServiceSpawnInfo,
+    SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
+    check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
     check_with_globals_cancellable, substitute_alias_type_ref,
 };
@@ -324,6 +327,14 @@ pub mod codes {
     pub const THREAD_RUN_UNSUPPORTED_EFFECT: Code = Code::new("E0484");
     /// A match arm is unreachable because an earlier pattern covered its cases.
     pub const UNREACHABLE_PATTERN: Code = Code::new("E0485");
+    /// A testing decorator is used outside its file kind or target, or with
+    /// arguments it does not accept.
+    pub const TEST_DECORATOR: Code = Code::new("E0540");
+    /// A file outside the tests imports a test file, which would put test code
+    /// into a build.
+    pub const TEST_IMPORT: Code = Code::new("E0541");
+    /// A `std.testing` assertion cannot be checked for the types given.
+    pub const ASSERTION: Code = Code::new("E0542");
     /// Decorator syntax reached semantic checking without compile-time expansion.
     pub const DECORATOR_NOT_EXPANDED: Code = Code::new("E0486");
     /// A decorator application names no declaration visible in this file.

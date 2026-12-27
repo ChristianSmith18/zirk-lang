@@ -1,0 +1,63 @@
+import { Cookie, HTTPError, HTTPHeaders, HTTPResponse } from std.http;
+import { stdout } from std.io;
+
+// `set_cookie` on a response from every public constructor.
+fn add(response: HTTPResponse, name: String): Void {
+    match Cookie.create("session", "value") {
+        Ok(cookie) => {
+            match response.set_cookie(cookie) {
+                Ok(_) => { }
+                Error(error) => stdout.println(error.to_string());
+            };
+            match response.set_cookie(cookie) {
+                Ok(_) => { }
+                Error(error) => stdout.println(error.to_string());
+            };
+        }
+        Error(error) => stdout.println(error.to_string());
+    };
+    match response.header_values("set-cookie") {
+        Ok(values) => {
+            mut count: UInt64 = values.length;
+            stdout.println("{name} {count}");
+        }
+        Error(error) => stdout.println(error.to_string());
+    };
+}
+
+fn checked(result: Result<HTTPResponse, HTTPError>, name: String): Void {
+    match result {
+        Ok(response) => add(response, name);
+        Error(error) => stdout.println(error.to_string());
+    };
+}
+
+fn main(): Void {
+    mut body: Array<Byte> = Array(0);
+    add(HTTPResponse.from_bytes(200, body), "from_bytes");
+    add(HTTPResponse.from_text(200, "ok"), "from_text");
+    add(HTTPResponse.from_json_text(200, "[]"), "from_json_text");
+    checked(HTTPResponse.try_from_bytes(200, body), "try_from_bytes");
+    checked(HTTPResponse.try_from_text(200, "ok"), "try_from_text");
+    checked(HTTPResponse.try_from_json(200, "[]"), "try_from_json");
+    checked(HTTPResponse.try_with_headers(200, body, HTTPHeaders.create()), "try_with_headers");
+    mut patterns: List<String> = List();
+    mut methods: List<String> = List();
+    add(HTTPResponse.method_not_allowed(patterns, methods, "/"), "method_not_allowed");
+    checked(
+        HTTPResponse.from_stream(200, HTTPHeaders.create(),(size: UInt64): Array<Byte> => {
+        mut chunk: Array<Byte> = Array(0);
+        return chunk;
+    }),
+        "from_stream",
+    );
+    checked(
+        HTTPResponse.from_sse_stream((size: UInt64): Array<Byte> => {
+        mut chunk: Array<Byte> = Array(0);
+        return chunk;
+    }),
+        "from_sse_stream",
+    );
+}
+
+main();

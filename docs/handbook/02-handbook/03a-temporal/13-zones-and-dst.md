@@ -66,6 +66,11 @@ fn main(): Void {
 main();
 ```
 
+The policies can also be written as the `std.time` values `Overlap.Reject`,
+`Overlap.Earlier`, `Overlap.Later`, `Gap.Reject`, `Gap.Forward`, and
+`Gap.Backward`; each means the same as its string. `CalendarUnit` does the same
+for the units of `start_of` and `end_of`.
+
 Both policies are required arguments; `"reject"` explicitly requests failure
 for that case. Policies are not environment flags. Converting an existing
 Instant to a zone is never ambiguous; ambiguity occurs only when local

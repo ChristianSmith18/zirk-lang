@@ -63,8 +63,11 @@ mod filesystem;
 #[cfg(feature = "http3")]
 mod http3_transport;
 pub mod http_api;
+#[cfg(test)]
+mod http_identity_tests;
 pub mod http_runtime;
 mod http_serve;
+mod http_value_api;
 pub mod local_transport;
 mod priority_queue;
 // The cooperative executor (`ADR-017`): `zirk_rt_run_main` drives it, and
@@ -76,11 +79,13 @@ mod failure;
 // Bounded event queues for project-global subscriptions.
 mod global_watch;
 mod host_signal;
+mod input;
 mod io;
 mod journal;
 mod list;
 mod map;
 mod memory;
+mod terminal;
 // Bounded native-work pool foundation; it accepts Rust-owned jobs only and is
 // not yet the launcher for managed Zirk `Thread.run` closures.
 #[allow(dead_code)]
@@ -122,6 +127,8 @@ mod sync_rwlock;
 #[allow(dead_code)]
 mod task;
 mod temporal;
+mod temporal_library;
+mod test_channel;
 #[allow(dead_code)]
 mod timer;
 
@@ -176,8 +183,8 @@ pub use object::*;
 pub use pool::{zirk_rt_pool_join, zirk_rt_pool_submit, zirk_rt_safepoint_poll};
 pub use priority_queue::*;
 pub use range::{
-    zirk_range_element_at, zirk_range_end, zirk_range_inclusive, zirk_range_length, zirk_range_new,
-    zirk_range_slice, zirk_range_start, zirk_range_step,
+    zirk_range_contains, zirk_range_element_at, zirk_range_end, zirk_range_inclusive,
+    zirk_range_length, zirk_range_new, zirk_range_slice, zirk_range_start, zirk_range_step,
 };
 pub use regex::{
     zirk_regex_find, zirk_regex_find_all, zirk_regex_from_pattern, zirk_regex_is_match,
@@ -1214,6 +1221,7 @@ pub unsafe extern "C" fn zirk_rt_shutdown() {
     // worker registrations cannot outlive the published heap/runtime.
     managed_blocking::shutdown_managed_pool();
     io::flush();
+    terminal::restore_terminal();
 }
 
 /// Allocates a boxed callable's capture block (roadmap Phase 4d,

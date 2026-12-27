@@ -8,8 +8,8 @@ fn main(): Void {
     inmut f = (x: Int32): Int32 => x;
     inmut t = (f, 1);
     stdout.println(t == t);
-    inmut a: Array<Int32> = [1];
-    stdout.println(a == a);
+    inmut functions = [f];
+    stdout.println(functions == functions);
     match Environment.get_secret("TOKEN") {
         Ok(secret) => stdout.println((secret, 1) == (secret, 1));
         Error(_) => {}

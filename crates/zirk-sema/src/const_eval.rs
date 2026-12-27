@@ -4571,4 +4571,13 @@ mod tests {
             })
         ));
     }
+
+    /// A compile-time constant cannot hold a secret, so no report built from
+    /// constants can render one.
+    #[test]
+    fn a_secret_cannot_be_built_at_compile_time() {
+        assert!(!is_const_constructor("SecretString"));
+        assert!(!is_const_constructor("Environment.get_secret"));
+        assert!(!is_const_constructor("Env.get_secret"));
+    }
 }
