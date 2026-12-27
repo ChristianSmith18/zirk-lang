@@ -3367,6 +3367,7 @@ dependencies = [
  "zirk-decorators",
  "zirk-diagnostics",
  "zirk-format",
+ "zirk-ide",
  "zirk-interpreter",
  "zirk-ir",
  "zirk-lexer",
