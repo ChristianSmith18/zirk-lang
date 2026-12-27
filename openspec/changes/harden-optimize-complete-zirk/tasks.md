@@ -80,7 +80,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
 - [ ] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
-- [ ] 8.29 Slice lists as the collections specification describes, sort lists of strings, and convert floating-point values with `String(...)`; verify natively and interpreted.
+- [ ] 8.29 Convert floating-point values with `String(...)`; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
 
