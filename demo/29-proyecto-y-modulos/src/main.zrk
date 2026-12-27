@@ -5,3 +5,5 @@ import { area } from "./domain/geometry";
 fn main(): Void {
     stdout.println(area(5));
 }
+
+main();

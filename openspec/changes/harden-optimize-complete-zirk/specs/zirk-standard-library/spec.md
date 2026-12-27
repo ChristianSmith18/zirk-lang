@@ -1,5 +1,13 @@
 ## ADDED Requirements
 
+### Requirement: Library declarations do not collide with program declarations
+
+A name declared by a standard library module SHALL be visible to a program only when the program imports it. A program declaration SHALL compile when it shares its name with a library declaration that the program does not import, and the library SHALL keep using its own declaration.
+
+#### Scenario: A program class shares the name of an unimported library class
+- **WHEN** a program imports only `URL` from `std.http` and declares its own class `HTTPHeaders`
+- **THEN** the program compiles, its own class behaves as declared, and `std.http` keeps using the library class
+
 ### Requirement: Process execution is available without a shell
 
 `std.process` SHALL provide `Process.run` and `Process.spawn` with separate executable and arguments, bounded capture, explicit environment and working directory, timeout, and cooperative cancellation. A nonzero exit SHALL be a successful result. Execution SHALL require `process.execute` consent for the canonical executable and arguments; shell execution SHALL be a separate API under `process.shell`. Leaving the owning scope SHALL terminate and reap the child.
@@ -51,11 +59,3 @@
 #### Scenario: Generic arguments
 - **WHEN** a program queries the type of a `List<Int32>`
 - **THEN** it reports the list kind with `Int32` as its only argument
-
-### Requirement: Calendar periods combine with dates
-
-`Period` SHALL be addable to and subtractable from dates and date-times, with day-of-month clamping documented and deterministic, and localized date text SHALL be parseable with an explicit locale and format.
-
-#### Scenario: Month end
-- **WHEN** one month is added to 31 January 2027
-- **THEN** the result is 28 February 2027

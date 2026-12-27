@@ -3,7 +3,7 @@ import { stdout } from std.io;
 // Spread and rest operator examples
 //
 // This file is normative for the spread/rest feature. It is exercised by the
-// CLI corpus test and can be run with `zirk run examples/spread_rest_examples.zrk`.
+// CLI demo suite and can be run with `zirk run examples/spread_rest_examples.zrk`.
 
 fn sum_values(... values: Int32): Int32 {
     mut total: Int32 = 0;
@@ -93,26 +93,27 @@ fn show_rest_destructuring(): Void {
 
 fn show_object_spread_and_rest(): Void {
     inmut profile: Object = { id: 7, name: "Ada", active: true };
+    // A property read from an `Object` is `Dynamic`: narrow it before use.
 
     // Object spread copies properties and explicit fields override earlier
     // values. The result remains an ordinary open Object.
     inmut renamed: Object = { ... profile, name: "Grace" };
-    stdout.println(renamed.id);
-    stdout.println(renamed.name);
-    stdout.println(renamed.active);
+    stdout.println(renamed.id as Int32);
+    stdout.println(renamed.name as String);
+    stdout.println(renamed.active as Boolean);
     // Expected: 7, then "Grace", then true
 
     // Object rest binds selected fields and collects the remaining fields.
     inmut { id, ... details } = profile;
-    stdout.println(id);
-    stdout.println(details.name);
-    stdout.println(details.active);
+    stdout.println(id as Int32);
+    stdout.println(details.name as String);
+    stdout.println(details.active as Boolean);
     // Expected: 7, then "Ada", then true
 
     inmut { id: profile_id, name: profile_name, ... flags } = profile;
-    stdout.println(profile_id);
-    stdout.println(profile_name);
-    stdout.println(flags.active);
+    stdout.println(profile_id as Int32);
+    stdout.println(profile_name as String);
+    stdout.println(flags.active as Boolean);
     // Expected: 7, then "Ada", then true
 }
 
@@ -124,3 +125,5 @@ fn main(): Void {
     show_rest_destructuring();
     show_object_spread_and_rest();
 }
+
+main();

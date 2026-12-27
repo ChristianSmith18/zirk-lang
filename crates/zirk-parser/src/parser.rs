@@ -5,12 +5,12 @@
 //! `ZIRK_LANGUAGE_SPEC.md` section 4 fixes, and adding an operator means adding
 //! a row rather than a function.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 use crate::codes;
 use zirk_ast::*;
 use zirk_diagnostics::{Code, Diagnostic, DiagnosticSink, SourceFile, Span};
-use zirk_lexer::{DurationUnit, Keyword, StrPart, Token, TokenKind, tokenize};
+use zirk_lexer::{DurationUnit, Keyword, StrPart, Token, TokenKind, tokenize_fragment};
 
 /// Parses a sequence of tokens into a program.
 ///
@@ -19,7 +19,22 @@ use zirk_lexer::{DurationUnit, Keyword, StrPart, Token, TokenKind, tokenize};
 pub fn parse(source: &SourceFile, tokens: &[Token], sink: &mut DiagnosticSink) -> Program {
     // `inner` is contextual: it is a modifier only in `inner class`, and an
     // ordinary identifier everywhere else — `o.inner` must keep working.
+    parse_renaming(source, tokens, sink, &Renames::new())
+}
+
+/// Parses like [`parse`], reading every identifier that names a key of
+/// `renames` as its replacement, including inside string interpolations.
+///
+/// The loader uses it to keep a library's declarations apart from a program's
+/// declarations of the same name. Member names (after `.`) are never renamed.
+pub fn parse_renaming(
+    source: &SourceFile,
+    tokens: &[Token],
+    sink: &mut DiagnosticSink,
+    renames: &Renames,
+) -> Program {
     let mut tokens = tokens.to_vec();
+    rename_identifiers(&mut tokens, renames);
     for i in 0..tokens.len() {
         if tokens[i].kind == TokenKind::Keyword(Keyword::Inner)
             && tokens
@@ -29,7 +44,25 @@ pub fn parse(source: &SourceFile, tokens: &[Token], sink: &mut DiagnosticSink) -
             tokens[i].kind = TokenKind::Identifier("inner".to_string());
         }
     }
-    Parser::new(source, &tokens, sink).parse_program()
+    let mut parser = Parser::new(source, &tokens, sink);
+    parser.renames = Some(renames);
+    parser.parse_program()
+}
+
+/// The replacement for each renamed identifier.
+pub type Renames = HashMap<String, String>;
+
+fn rename_identifiers(tokens: &mut [Token], renames: &Renames) {
+    let mut member = false;
+    for token in tokens {
+        if !member
+            && let TokenKind::Identifier(name) = &token.kind
+            && let Some(to) = renames.get(name)
+        {
+            token.kind = TokenKind::Identifier(to.clone());
+        }
+        member = matches!(token.kind, TokenKind::Dot | TokenKind::QuestionDot);
+    }
 }
 
 /// How deeply expressions and blocks may nest.
@@ -54,6 +87,7 @@ struct Parser<'a> {
     tokens: &'a [Token],
     sink: &'a mut DiagnosticSink,
     pos: usize,
+    renames: Option<&'a Renames>,
     decorator_syntax_spans: Vec<Span>,
     /// How many expressions and blocks enclose the one being parsed.
     depth: u32,
@@ -102,6 +136,7 @@ impl<'a> Parser<'a> {
             tokens,
             sink,
             pos: 0,
+            renames: None,
             decorator_syntax_spans: Vec::new(),
             depth: 0,
             pending_gt: None,
@@ -5799,7 +5834,7 @@ impl<'a> Parser<'a> {
                     span: inner_span,
                 } => {
                     let sub_source = SourceFile::new("<interpolation>", text);
-                    let sub_tokens: Vec<Token> = tokenize(&sub_source, self.sink)
+                    let mut sub_tokens: Vec<Token> = tokenize_fragment(&sub_source, self.sink)
                         .into_iter()
                         .map(|t| Token {
                             kind: t.kind,
@@ -5810,8 +5845,12 @@ impl<'a> Parser<'a> {
                             ),
                         })
                         .collect();
+                    if let Some(renames) = self.renames {
+                        rename_identifiers(&mut sub_tokens, renames);
+                    }
 
                     let mut sub = Parser::new(self.source, &sub_tokens, self.sink);
+                    sub.renames = self.renames;
                     let expr = sub.parse_expr()?;
                     if !sub.at_eof() {
                         let extra = sub.peek_span();

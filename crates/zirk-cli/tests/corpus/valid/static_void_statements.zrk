@@ -1,0 +1,33 @@
+import { stdout } from std.io;
+
+class Log {
+    static line(text: String): Void { stdout.println(text); }
+    static each<T>(value: T): Void { stdout.println("generic method"); }
+}
+
+class Box<T> {
+    static open(): Void { stdout.println("generic class"); }
+}
+
+fn from_function(): Void {
+    Log.line("function");
+    Log.each(1);
+    Box.open();
+}
+
+fn main(): Void {
+    from_function();
+    mut i = 0;
+    while i < 2 {
+        Log.line("loop");
+        i += 1;
+    }
+    match i {
+        2 => Log.line("expression arm");
+        _ => { Log.line("block arm"); }
+    };
+    match i {
+        0 => Log.line("expression arm");
+        _ => { Log.line("block arm"); }
+    };
+}

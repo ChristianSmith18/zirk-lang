@@ -799,6 +799,8 @@ pub fn parse_reader_with_limits<R: std::io::Read>(
     };
     let parsed = {
         let mut deserializer = serde_json::Deserializer::from_reader(&mut limited);
+        // `ValueSeed` enforces the configured depth.
+        deserializer.disable_recursion_limit();
         let result = ValueSeed { depth: 0, limits }.deserialize(&mut deserializer);
         match result {
             Ok(value) => match deserializer.end() {
@@ -1351,6 +1353,11 @@ pub fn parse_json5_with_limits(
     Ok(value)
 }
 
+/// Whether `bytes` starts with U+2028 or U+2029.
+fn starts_with_unicode_line_terminator(bytes: &[u8]) -> bool {
+    matches!(bytes, [0xe2, 0x80, 0xa8 | 0xa9, ..])
+}
+
 /// Reject oversized strings and numeric tokens before the JSON5 deserializer
 /// allocates decoded strings or parses numeric values. Syntax validation stays
 /// with the pinned JSON5 parser; this pass only enforces resource ceilings.
@@ -1368,7 +1375,11 @@ fn validate_json5_lexical_limits(document: &str, limits: JsonLimits) -> Result<(
     while i < bytes.len() {
         if bytes[i] == b'/' && bytes.get(i + 1) == Some(&b'/') {
             i += 2;
-            while i < bytes.len() && !matches!(bytes[i], b'\n' | b'\r') {
+            // Every JSON5 line terminator ends the comment.
+            while i < bytes.len()
+                && !matches!(bytes[i], b'\n' | b'\r')
+                && !starts_with_unicode_line_terminator(&bytes[i..])
+            {
                 i += 1;
             }
             continue;
@@ -1409,14 +1420,14 @@ fn validate_json5_lexical_limits(document: &str, limits: JsonLimits) -> Result<(
                         }
                         b'u' => {
                             if i + 4 < bytes.len() {
-                                let raw = &document[i + 1..i + 5];
-                                if let Ok(code) = u32::from_str_radix(raw, 16) {
+                                if let Some(raw) = document.get(i + 1..i + 5)
+                                    && let Ok(code) = u32::from_str_radix(raw, 16)
+                                {
                                     if (0xD800..=0xDBFF).contains(&code)
                                         && bytes.get(i + 5) == Some(&b'\\')
                                         && bytes.get(i + 6) == Some(&b'u')
-                                        && i + 10 < bytes.len()
-                                        && let Ok(low) =
-                                            u32::from_str_radix(&document[i + 7..i + 11], 16)
+                                        && let Some(raw_low) = document.get(i + 7..i + 11)
+                                        && let Ok(low) = u32::from_str_radix(raw_low, 16)
                                         && (0xDC00..=0xDFFF).contains(&low)
                                     {
                                         decoded_bytes = decoded_bytes.saturating_add(4);
@@ -1432,10 +1443,18 @@ fn validate_json5_lexical_limits(document: &str, limits: JsonLimits) -> Result<(
                                 i = bytes.len();
                             }
                         }
+                        // A line continuation decodes to nothing.
+                        _ if starts_with_unicode_line_terminator(&bytes[i..]) => i += 3,
                         _ => {
-                            decoded_bytes += 1;
-                            i += 1;
+                            let char_len = document[i..].chars().next().map_or(1, char::len_utf8);
+                            decoded_bytes += char_len;
+                            i += char_len;
                         }
+                    }
+                    // A malformed escape may stop inside a character; the
+                    // parser reports it.
+                    while !document.is_char_boundary(i) {
+                        i += 1;
                     }
                 } else {
                     let char_len = document[i..]
@@ -1877,6 +1896,17 @@ pub fn lookup_pointer<'a>(
         };
     }
     Ok(current)
+}
+
+/// Parses a document that [`validate_document_with_limits`] accepted. That
+/// validation bounds the nesting depth, so the parser's own fixed bound, which
+/// is below the documented one, is off.
+pub fn parse_validated_document(document: &str) -> Result<serde_json::Value, serde_json::Error> {
+    let mut deserializer = serde_json::Deserializer::from_str(document);
+    deserializer.disable_recursion_limit();
+    let value = serde_json::Value::deserialize(&mut deserializer)?;
+    deserializer.end()?;
+    Ok(value)
 }
 
 /// Rejects oversized documents, excessive nesting, and duplicate object keys.
@@ -3451,6 +3481,42 @@ mod tests {
                 Ok(actual) => assert_eq!(actual, expected, "{id}"),
                 Err(error) => assert_eq!(format!("{error:?}"), expected, "{id}"),
             }
+        }
+    }
+
+    #[test]
+    fn json5_line_comments_end_at_every_line_terminator() {
+        for terminator in ['\n', '\r', '\u{2028}', '\u{2029}'] {
+            let deep = format!("//{terminator}{}", "[".repeat(100_000));
+            assert!(matches!(parse_json5(&deep), Err(Json5Error::Limit)));
+            let valid = format!("// note{terminator}[1]");
+            assert!(parse_json5(&valid).is_ok(), "{terminator:?}");
+        }
+    }
+
+    #[test]
+    fn json5_escapes_next_to_multibyte_characters_are_checked_without_panicking() {
+        for invalid in [
+            "\"\\u123é\"",
+            "\"\\ud800\\u123é\"",
+            "\"\\x\u{e9}\u{e9}\"",
+            "\"\\x1é\"",
+            "\"\\u\u{1F600}\u{1F600}\"",
+        ] {
+            assert!(
+                matches!(parse_json5(invalid), Err(Json5Error::Syntax)),
+                "{invalid:?}"
+            );
+        }
+        for (valid, expected) in [
+            ("\"\\é\"", "é"),
+            ("\"a\\\u{2028}b\"", "ab"),
+            ("\"\\\u{1F600}x\"", "\u{1F600}x"),
+        ] {
+            assert!(
+                matches!(parse_json5(valid), Ok(Json5Value::String(text)) if text == expected),
+                "{valid:?}"
+            );
         }
     }
 }

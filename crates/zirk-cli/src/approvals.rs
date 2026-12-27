@@ -1,13 +1,16 @@
 //! Explicit, project-bound local permission approvals.
 
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use sha2::{Digest, Sha256};
+use zirk_runtime_core::display::escape_display;
 use zirk_runtime_core::permission_grant::{
-    FilesystemScopeExtent, PermissionHistoryAction, PermissionScopes, SignedPermissionGrant,
-    SignedPermissionHistoryEvent, VerifiedPermissionHistoryEvent,
+    APPLICATION_REQUESTER, FilesystemScopeExtent, GrantVerificationError, NativeDeclarations,
+    PermissionHistoryAction, PermissionScopes, ResourceScopes, SignedPermissionGrant,
+    SignedPermissionHistoryEvent, VerifiedPermissionGrant, VerifiedPermissionHistoryEvent,
 };
 
 use crate::project::{self, ProjectError, ProjectKind, ProjectManifest};
@@ -39,10 +42,17 @@ struct ApprovalContext {
 #[derive(Debug, Clone)]
 struct RequirementNode {
     name: String,
+    root: PathBuf,
     version: String,
     integrity: String,
     path: Vec<String>,
     requires: BTreeSet<crate::project::Capability>,
+}
+
+enum Record {
+    Missing,
+    Unverifiable,
+    Verified(Box<VerifiedPermissionGrant>),
 }
 
 enum ConsentState {
@@ -212,6 +222,7 @@ fn collect_package_requirements_from_lock(
         dependency_path.push(package_manifest.name.clone());
         requirement_tree.push(RequirementNode {
             name: package_manifest.name.clone(),
+            root: package_root.clone(),
             version: entry.version.clone(),
             integrity: entry.hash.clone(),
             path: dependency_path.clone(),
@@ -261,14 +272,87 @@ fn collect_package_requirements_from_lock(
     Ok(())
 }
 
+/// The native functions declared by the application and by each locked
+/// package, read from their sources.
+fn native_declarations(context: &ApprovalContext) -> Result<NativeDeclarations, ApprovalError> {
+    let mut declarations = NativeDeclarations::new();
+    let packages = context
+        .requirement_tree
+        .iter()
+        .map(|node| (node.name.as_str(), node.root.as_path()));
+    for (requester, root) in
+        std::iter::once((APPLICATION_REQUESTER, context.root.as_path())).chain(packages)
+    {
+        let mut functions = BTreeSet::new();
+        collect_externs(root, &mut BTreeSet::new(), &mut functions).map_err(|error| {
+            ApprovalError(format!(
+                "could not read sources in `{}`: {error}",
+                root.display()
+            ))
+        })?;
+        if !functions.is_empty() {
+            declarations
+                .entry(requester.to_owned())
+                .or_default()
+                .extend(functions);
+        }
+    }
+    Ok(declarations)
+}
+
+/// Adds the `extern` functions of every source under `directory`, leaving out
+/// build output, hidden directories, and other projects nested inside it.
+fn collect_externs(
+    directory: &Path,
+    visited: &mut BTreeSet<PathBuf>,
+    functions: &mut BTreeSet<String>,
+) -> io::Result<()> {
+    if !visited.insert(directory.canonicalize()?) {
+        return Ok(());
+    }
+    for entry in std::fs::read_dir(directory)? {
+        let path = entry?.path();
+        let name = path.file_name().unwrap_or_default().to_string_lossy();
+        if path.is_dir() {
+            if !name.starts_with('.') && name != "target" && !path.join(".zkinit").is_file() {
+                collect_externs(&path, visited, functions)?;
+            }
+        } else if path.extension().is_some_and(|extension| extension == "zrk") && path.is_file() {
+            let text = std::fs::read_to_string(&path)?;
+            if !text.contains("extern") {
+                continue;
+            }
+            let mut sources = zirk_diagnostics::SourceMap::new();
+            let file = sources.add(zirk_diagnostics::SourceFile::new(
+                path.display().to_string(),
+                text,
+            ));
+            // Compilation reports what is wrong with a file; this only lists.
+            let mut sink = zirk_diagnostics::DiagnosticSink::default();
+            let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
+            let program = zirk_parser::parse(sources.file(file), &tokens, &mut sink);
+            functions.extend(
+                program
+                    .externs
+                    .into_iter()
+                    .map(|function| function.name.name),
+            );
+        }
+    }
+    Ok(())
+}
+
 /// Prints the manifest's finite capability requirements with each locked
 /// requester and dependency path. This is an inventory only; it grants no
 /// authority and never edits the manifest or approval store.
 pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let consent = load_consent_state(&context, &data_root()?)?;
-    println!("Project: {}", context.project_name);
-    println!("Location: {}", context.root.display());
+    println!("Project: {}", escape_display(&context.project_name));
+    println!(
+        "Location: {}",
+        escape_display(&context.root.display().to_string())
+    );
     println!("Direct requires:");
     if context.direct_requires.is_empty() {
         println!("  (none)");
@@ -283,10 +367,10 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
     for node in &context.requirement_tree {
         println!(
             "  {} {} [{}] via {}",
-            node.name,
-            node.version,
-            node.integrity,
-            node.path.join(" -> ")
+            escape_display(&node.name),
+            escape_display(&node.version),
+            escape_display(&node.integrity),
+            escape_display(&node.path.join(" -> "))
         );
         if node.requires.is_empty() {
             println!("    (none)");
@@ -302,6 +386,20 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
     for capability in &context.effective_requires {
         println!("  {}", capability.as_str());
     }
+    println!("Native declarations:");
+    let declarations = native_declarations(&context)?;
+    if declarations.is_empty() {
+        println!("  (none)");
+    }
+    for (requester, functions) in &declarations {
+        println!(
+            "  {}",
+            escape_display(&requester_label(&context.project_name, requester))
+        );
+        for function in functions {
+            println!("    {}", escape_display(function));
+        }
+    }
     println!("Saved exact consent:");
     match consent {
         ConsentState::Missing => println!("  (none)"),
@@ -310,7 +408,7 @@ pub fn inspect(start: &Path) -> Result<(), ApprovalError> {
             if scope_entries(&scopes).is_empty() {
                 println!("  (none)");
             }
-            print_scopes(&scopes);
+            print_scopes(&context.project_name, &scopes);
         }
     }
     println!("`requires` declares possible operations; saved consent contains exact resources.");
@@ -326,7 +424,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
         ConsentState::Current(scopes) => (**scopes).clone(),
         ConsentState::Missing | ConsentState::Stale => PermissionScopes::default(),
     };
-    println!("Project: {}", context.project_name);
+    println!("Project: {}", escape_display(&context.project_name));
     println!("Requirement and consent diff:");
     match consent {
         ConsentState::Missing => println!("  Approval record: missing"),
@@ -341,8 +439,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
     for capability in &context.effective_requires {
         let resources = scope_entries(&scopes)
             .into_iter()
-            .filter(|(name, _)| name == capability.as_str())
-            .map(|(_, resource)| resource)
+            .filter(|entry| entry.capability == capability.as_str())
             .collect::<Vec<_>>();
         let requesters = requesters_for(&context, *capability);
         println!("  {}", capability.as_str());
@@ -350,7 +447,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
             println!("    Declared by: (requester not present in the locked tree)");
         } else {
             for requester in requesters {
-                println!("    Declared by: {requester}");
+                println!("    Declared by: {}", escape_display(&requester));
             }
         }
         if resources.is_empty() {
@@ -358,8 +455,12 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
                 "    Consent: no exact resource saved; first use will ask interactively or deny without a TTY"
             );
         } else {
-            for resource in resources {
-                println!("    Saved resource: {resource}");
+            for entry in resources {
+                println!(
+                    "    Saved resource: {} (requester: {})",
+                    escape_display(&entry.resource),
+                    escape_display(&requester_label(&context.project_name, &entry.requester))
+                );
             }
         }
     }
@@ -368,12 +469,109 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
         .iter()
         .map(|capability| capability.as_str())
         .collect::<BTreeSet<_>>();
-    for (capability, resource) in scope_entries(&scopes) {
-        if !declared.contains(capability.as_str()) {
-            println!("  Saved but undeclared: {capability} {resource}");
+    for entry in scope_entries(&scopes) {
+        if !declared.contains(entry.capability.as_str()) {
+            println!(
+                "  Saved but undeclared: {} {} (requester: {})",
+                entry.capability,
+                escape_display(&entry.resource),
+                escape_display(&requester_label(&context.project_name, &entry.requester))
+            );
         }
     }
+    print_native_changes(&context, &data_root()?)
+}
+
+/// Compares the native functions in the sources with those recorded in the
+/// last signed approval, which stays comparable after it goes stale.
+fn print_native_changes(
+    context: &ApprovalContext,
+    security_directory: &Path,
+) -> Result<(), ApprovalError> {
+    let recorded = recorded_native_declarations(context, security_directory)?;
+    let current = native_declarations(context)?;
+    println!("Native declarations since the last approval:");
+    let empty = BTreeSet::new();
+    let requesters = current
+        .keys()
+        .chain(recorded.keys())
+        .collect::<BTreeSet<_>>();
+    let mut changed = false;
+    for requester in requesters {
+        let now = current.get(requester).unwrap_or(&empty);
+        let before = recorded.get(requester).unwrap_or(&empty);
+        for (change, functions) in [
+            ("added", now.difference(before)),
+            ("removed", before.difference(now)),
+        ] {
+            for function in functions {
+                changed = true;
+                println!(
+                    "  {change}: {} ({})",
+                    escape_display(function),
+                    escape_display(&requester_label(&context.project_name, requester))
+                );
+            }
+        }
+    }
+    if !changed {
+        println!("  (no changes)");
+    }
     Ok(())
+}
+
+/// The declarations recorded with the last approval, whatever graph it was
+/// signed for. A record that cannot be verified counts as none.
+fn recorded_native_declarations(
+    context: &ApprovalContext,
+    security_directory: &Path,
+) -> Result<NativeDeclarations, ApprovalError> {
+    let key_path = security_directory.join("permissions.key");
+    let path = declarations_record_path(security_directory, &context.project_id);
+    let encoded = match std::fs::read_to_string(&path) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(NativeDeclarations::new());
+        }
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not read the native declarations record: {error}"
+            )));
+        }
+    };
+    let key = read_secure_key(&key_path)?;
+    Ok(SignedPermissionGrant::decode_declarations(&encoded)
+        .ok()
+        .and_then(|signed| signed.verify(&key).ok())
+        .filter(|record| record.project_id() == context.project_id)
+        .map(|record| record.scopes().native_declarations.clone())
+        .unwrap_or_default())
+}
+
+fn declarations_record_path(security_directory: &Path, project_id: &str) -> PathBuf {
+    security_directory
+        .join("approvals")
+        .join(format!("{project_id}.native.json"))
+}
+
+/// Writes the declarations of this run where the runtime reads them when it
+/// saves an approval. A large binding would not fit in an environment variable.
+fn write_launch_declarations(
+    security_directory: &Path,
+    project_id: &str,
+    declarations: &NativeDeclarations,
+) -> Result<PathBuf, ApprovalError> {
+    let encoded = serde_json::to_vec(declarations)
+        .map_err(|error| ApprovalError(format!("could not encode native declarations: {error}")))?;
+    let directory = security_directory.join("declarations");
+    ensure_private_directory(security_directory)?;
+    ensure_private_directory(&directory)?;
+    let path = directory.join(format!("{project_id}.json"));
+    let temporary = directory.join(format!("{project_id}.{}.tmp", std::process::id()));
+    std::fs::write(&temporary, encoded)
+        .and_then(|()| std::fs::rename(&temporary, &path))
+        .map_err(|error| ApprovalError(format!("could not save native declarations: {error}")))?;
+    Ok(path)
 }
 
 /// Prints authenticated, user-owned approval and revocation history without
@@ -381,7 +579,7 @@ pub fn diff(start: &Path) -> Result<(), ApprovalError> {
 pub fn history(start: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let events = read_history(&context, &data_root()?)?;
-    println!("Project: {}", context.project_name);
+    println!("Project: {}", escape_display(&context.project_name));
     if events.is_empty() {
         println!("Permission history: (none)");
         return Ok(());
@@ -395,12 +593,12 @@ pub fn history(start: &Path) -> Result<(), ApprovalError> {
         println!(
             "  {} {} {} at {} by {} (requested by {}; manifest {})",
             action,
-            event.capability(),
-            event.resource(),
+            escape_display(event.capability()),
+            escape_display(event.resource()),
             event.timestamp_unix_ms(),
-            event.actor(),
-            event.requester(),
-            &event.manifest_digest()[..12]
+            escape_display(event.actor()),
+            escape_display(event.requester()),
+            escape_display(&event.manifest_digest().chars().take(12).collect::<String>())
         );
     }
     Ok(())
@@ -410,10 +608,25 @@ fn load_consent_state(
     context: &ApprovalContext,
     security_directory: &Path,
 ) -> Result<ConsentState, ApprovalError> {
+    Ok(match read_record(context, security_directory)? {
+        Record::Missing => ConsentState::Missing,
+        Record::Verified(grant) if grant.manifest_digest() == context.manifest_digest => {
+            ConsentState::Current(Box::new(grant.scopes().clone()))
+        }
+        Record::Verified(_) | Record::Unverifiable => ConsentState::Stale,
+    })
+}
+
+/// The stored approval record for this project, whatever graph it was signed
+/// for.
+fn read_record(
+    context: &ApprovalContext,
+    security_directory: &Path,
+) -> Result<Record, ApprovalError> {
     let key_path = security_directory.join("permissions.key");
     let key = match std::fs::symlink_metadata(&key_path) {
         Ok(_) => read_secure_key(&key_path)?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ConsentState::Missing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::Missing),
         Err(error) => {
             return Err(ApprovalError(format!(
                 "could not inspect approval key: {error}"
@@ -423,7 +636,7 @@ fn load_consent_state(
     let path = grant_path(&key_path, &context.project_id);
     let encoded = match std::fs::read_to_string(&path) {
         Ok(encoded) => encoded,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(ConsentState::Missing),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Record::Missing),
         Err(error) => {
             return Err(ApprovalError(format!(
                 "could not read approval record: {error}"
@@ -431,17 +644,15 @@ fn load_consent_state(
         }
     };
     let Ok(signed) = SignedPermissionGrant::decode(&encoded) else {
-        return Ok(ConsentState::Stale);
+        return Ok(Record::Unverifiable);
     };
     let Ok(verified) = signed.verify(&key) else {
-        return Ok(ConsentState::Stale);
+        return Ok(Record::Unverifiable);
     };
-    if verified.project_id() != context.project_id
-        || verified.manifest_digest() != context.manifest_digest
-    {
-        return Ok(ConsentState::Stale);
+    if verified.project_id() != context.project_id {
+        return Ok(Record::Unverifiable);
     }
-    Ok(ConsentState::Current(Box::new(verified.scopes().clone())))
+    Ok(Record::Verified(Box::new(verified)))
 }
 
 fn requesters_for(
@@ -466,30 +677,77 @@ fn requesters_for(
     requesters
 }
 
-fn scope_entries(scopes: &PermissionScopes) -> Vec<(String, String)> {
+struct ScopeEntry {
+    requester: String,
+    capability: String,
+    resource: String,
+}
+
+fn scope_entries(scopes: &PermissionScopes) -> Vec<ScopeEntry> {
     let mut entries = Vec::new();
-    {
-        let mut add = |capability: &str, values: &BTreeSet<String>| {
-            entries.extend(
-                values
-                    .iter()
-                    .cloned()
-                    .map(|resource| (capability.to_owned(), resource)),
-            );
+    for (requester, scopes) in &scopes.requesters {
+        let mut add = |capability: &str, resource: String| {
+            entries.push(ScopeEntry {
+                requester: requester.clone(),
+                capability: capability.to_owned(),
+                resource,
+            });
         };
-        add("filesystem.read", &scopes.filesystem_read);
-        add("filesystem.write", &scopes.filesystem_write);
-        add("filesystem.metadata", &scopes.filesystem_metadata);
-        add("environment.read", &scopes.environment_read);
-        add("secrets.read", &scopes.environment_secrets);
-        add("network.connect", &scopes.network_connect);
-        add("network.listen", &scopes.network_listen);
-        add("network.udp.send", &scopes.network_udp_destinations);
-        add("network.udp.listen", &scopes.network_udp_listen);
-        add("network.local.connect", &scopes.network_local_connect);
-        add("network.local.listen", &scopes.network_local_listen);
-        add("process.execute", &scopes.process_execute);
-        add("process.shell", &scopes.process_shell);
+        // No `..`: a new kind of scope does not compile until it is listed.
+        let ResourceScopes {
+            filesystem_read,
+            filesystem_write,
+            filesystem_metadata,
+            environment_read,
+            environment_secrets,
+            environment_list_names,
+            network_connect,
+            network_listen,
+            network_udp_destinations,
+            network_udp_broadcast_destinations,
+            network_udp_listen,
+            network_udp_multicast_groups,
+            network_local_connect,
+            network_local_listen,
+            network_inspect_interfaces,
+            process_execute,
+            process_shell,
+            native_call,
+        } = scopes;
+        for (capability, values) in [
+            ("filesystem.read", filesystem_read),
+            ("filesystem.write", filesystem_write),
+            ("filesystem.metadata", filesystem_metadata),
+            ("environment.read", environment_read),
+            ("secrets.read", environment_secrets),
+            ("network.connect", network_connect),
+            ("network.listen", network_listen),
+            ("network.udp.send", network_udp_destinations),
+            ("network.udp.listen", network_udp_listen),
+            ("network.local.connect", network_local_connect),
+            ("network.local.listen", network_local_listen),
+            ("process.execute", process_execute),
+            ("process.shell", process_shell),
+        ] {
+            for resource in values {
+                add(capability, resource.clone());
+            }
+        }
+        for destination in network_udp_broadcast_destinations {
+            add("network.udp.send", format!("{destination} [broadcast]"));
+        }
+        for group in network_udp_multicast_groups {
+            add("network.udp.send", format!("udp-multicast://{group}"));
+        }
+        if *environment_list_names {
+            add("environment.list_names", "all environment names".into());
+        }
+        if *native_call {
+            add("native.call", "native functions".into());
+        }
+        if *network_inspect_interfaces {
+            add("network.inspect_interfaces", "network interfaces".into());
+        }
     }
     entries.extend(scopes.filesystem_operations.iter().map(|scope| {
         let extent = match scope.extent {
@@ -497,34 +755,28 @@ fn scope_entries(scopes: &PermissionScopes) -> Vec<(String, String)> {
             FilesystemScopeExtent::Directory => "directory object only",
             FilesystemScopeExtent::Descendants => "directory and descendants",
         };
-        (
-            scope.capability.clone(),
-            format!(
-                "{} [operation={}, extent={extent}, requester={}]",
-                scope.resource, scope.operation, scope.requester
+        ScopeEntry {
+            requester: scope.requester.clone(),
+            capability: scope.capability.clone(),
+            resource: format!(
+                "{} [operation={}, extent={extent}]",
+                scope.resource, scope.operation
             ),
-        )
+        }
     }));
-    entries.extend(scopes.network_udp_multicast_groups.iter().map(|group| {
-        (
-            "network.udp.send".to_owned(),
-            format!("udp-multicast://{group}"),
-        )
-    }));
-    if scopes.environment_list_names {
-        entries.push((
-            "environment.list_names".into(),
-            "all environment names".into(),
-        ));
-    }
-    if scopes.network_inspect_interfaces {
-        entries.push((
-            "network.inspect_interfaces".into(),
-            "network interfaces".into(),
-        ));
-    }
-    entries.sort();
+    entries.sort_by(|a, b| {
+        (&a.capability, &a.resource, &a.requester).cmp(&(&b.capability, &b.resource, &b.requester))
+    });
     entries
+}
+
+/// The name shown for a saved requester identity.
+fn requester_label<'a>(project_name: &str, requester: &'a str) -> Cow<'a, str> {
+    if requester == APPLICATION_REQUESTER {
+        format!("{project_name} (application)").into()
+    } else {
+        requester.into()
+    }
 }
 
 fn read_history(
@@ -642,12 +894,12 @@ fn history_path(security_directory: &Path, project_id: &str) -> PathBuf {
 
 fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
     std::fs::create_dir_all(path)
-        .map_err(|error| ApprovalError(format!("could not create permission history: {error}")))?;
+        .map_err(|error| ApprovalError(format!("could not create permission storage: {error}")))?;
     let metadata = std::fs::symlink_metadata(path)
-        .map_err(|error| ApprovalError(format!("could not inspect permission history: {error}")))?;
+        .map_err(|error| ApprovalError(format!("could not inspect permission storage: {error}")))?;
     if !metadata.file_type().is_dir() {
         return Err(ApprovalError(
-            "permission history path must be a real directory".into(),
+            "permission storage path must be a real directory".into(),
         ));
     }
     #[cfg(unix)]
@@ -655,11 +907,11 @@ fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
         use std::os::unix::fs::{MetadataExt, PermissionsExt};
         if metadata.uid() != unsafe { libc::geteuid() } {
             return Err(ApprovalError(
-                "permission history is not owned by the current user".into(),
+                "permission storage is not owned by the current user".into(),
             ));
         }
         std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o700)).map_err(
-            |error| ApprovalError(format!("could not secure permission history: {error}")),
+            |error| ApprovalError(format!("could not secure permission storage: {error}")),
         )?;
     }
     Ok(())
@@ -700,6 +952,14 @@ pub fn runtime_environment_for_path(
     let package_paths = serde_json::to_string(&package_paths)
         .map_err(|error| ApprovalError(format!("could not encode package provenance: {error}")))?;
     let mut environment = BTreeMap::new();
+    let declarations = native_declarations(&context)?;
+    if !declarations.is_empty() {
+        let path = write_launch_declarations(&data_root()?, &context.project_id, &declarations)?;
+        environment.insert(
+            "ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE".into(),
+            path.display().to_string(),
+        );
+    }
     environment.insert("ZIRK_RUNTIME_PROJECT_ID".into(), context.project_id);
     environment.insert(
         "ZIRK_RUNTIME_MANIFEST_DIGEST".into(),
@@ -862,11 +1122,10 @@ fn project_id(root: &Path, name: &str) -> String {
 
 #[cfg(test)]
 fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
-    PermissionScopes {
+    let application = ResourceScopes {
         filesystem_read: Default::default(),
         filesystem_write: Default::default(),
         filesystem_metadata: Default::default(),
-        filesystem_operations: Default::default(),
         environment_read: manifest.environment_permissions.read_names.clone(),
         environment_secrets: manifest.environment_permissions.secret_names.clone(),
         environment_list_names: manifest.environment_permissions.list_names,
@@ -884,6 +1143,11 @@ fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
         network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
         process_execute: Default::default(),
         process_shell: Default::default(),
+        native_call: false,
+    };
+    PermissionScopes {
+        requesters: [(APPLICATION_REQUESTER.to_owned(), application)].into(),
+        ..PermissionScopes::default()
     }
 }
 
@@ -908,11 +1172,22 @@ pub fn revoke(start: &Path) -> Result<(), ApprovalError> {
 pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
     let consent = load_consent_state(&context, security_directory)?;
-    let previous_history = read_history(&context, security_directory).unwrap_or_default();
     let grant_path = grant_path(
         &security_directory.join("permissions.key"),
         &context.project_id,
     );
+    match std::fs::remove_file(declarations_record_path(
+        security_directory,
+        &context.project_id,
+    )) {
+        Ok(()) => {}
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not remove the native declarations record: {error}"
+            )));
+        }
+    }
     match std::fs::remove_file(&grant_path) {
         Ok(()) => {
             let mut revoked = match consent {
@@ -920,41 +1195,35 @@ pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), Approval
                 ConsentState::Missing | ConsentState::Stale => Vec::new(),
             };
             if revoked.is_empty() {
-                revoked.push((
-                    "permissions.revoke".into(),
-                    "stale or unverified project approval record".into(),
-                ));
+                revoked.push(ScopeEntry {
+                    requester: "project-level approval record".into(),
+                    capability: "permissions.revoke".into(),
+                    resource: "stale or unverified project approval record".into(),
+                });
             }
             let actor = current_user();
-            for (capability, resource) in revoked {
-                let requester = previous_history
-                    .iter()
-                    .rev()
-                    .find(|event| {
-                        event.action() == PermissionHistoryAction::Approved
-                            && event.capability() == capability
-                            && event.resource() == resource
-                    })
-                    .map(VerifiedPermissionHistoryEvent::requester)
-                    .unwrap_or("project-level approval record");
+            for entry in revoked {
                 if let Err(error) = append_history_event(
                     security_directory,
                     &context,
                     PermissionHistoryAction::Revoked,
-                    &capability,
-                    &resource,
-                    requester,
+                    &entry.capability,
+                    &entry.resource,
+                    &requester_label(&context.project_name, &entry.requester),
                     &actor,
                 ) {
                     eprintln!("warning: approval was revoked but history was not updated: {error}");
                 }
             }
-            println!("Permission approval revoked for {}.", context.project_name);
+            println!(
+                "Permission approval revoked for {}.",
+                escape_display(&context.project_name)
+            );
         }
         Err(error) if error.kind() == io::ErrorKind::NotFound => {
             println!(
                 "No saved permission approval exists for {}.",
-                context.project_name
+                escape_display(&context.project_name)
             );
         }
         Err(error) => {
@@ -1003,9 +1272,17 @@ pub fn verified_token_in(
             )));
         }
     };
-    let signed = SignedPermissionGrant::decode(&encoded).map_err(|error| {
-        ApprovalError(format!("saved permission approval is invalid: {error:?}"))
-    })?;
+    let signed = match SignedPermissionGrant::decode(&encoded) {
+        Ok(signed) => signed,
+        // A record that names no requester grants nothing; the protected
+        // operation asks again and replaces it.
+        Err(GrantVerificationError::UnsupportedVersion) => return Ok(None),
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "saved permission approval is invalid: {error:?}"
+            )));
+        }
+    };
     let verified = signed.verify(&key).map_err(|error| {
         ApprovalError(format!(
             "saved permission approval failed verification: {error:?}"
@@ -1045,68 +1322,14 @@ fn project_root_for_execution_path(path: &Path) -> Option<PathBuf> {
         .map(Path::to_path_buf)
 }
 
-pub fn print_scopes(scopes: &PermissionScopes) {
-    for path in &scopes.filesystem_read {
-        println!("  filesystem.read: {path}");
-    }
-    for path in &scopes.filesystem_write {
-        println!("  filesystem.write: {path}");
-    }
-    for path in &scopes.filesystem_metadata {
-        println!("  filesystem.metadata: {path}");
-    }
-    for scope in &scopes.filesystem_operations {
-        let extent = match scope.extent {
-            FilesystemScopeExtent::Exact => "exact object",
-            FilesystemScopeExtent::Directory => "directory object only",
-            FilesystemScopeExtent::Descendants => "directory and descendants",
-        };
+pub fn print_scopes(project_name: &str, scopes: &PermissionScopes) {
+    for entry in scope_entries(scopes) {
         println!(
-            "  {}: {} (operation: {}; extent: {}; requester: {})",
-            scope.capability, scope.resource, scope.operation, extent, scope.requester
+            "  {}: {} (requester: {})",
+            entry.capability,
+            escape_display(&entry.resource),
+            escape_display(&requester_label(project_name, &entry.requester))
         );
-    }
-    for name in &scopes.environment_read {
-        println!("  environment.read: {name}");
-    }
-    for name in &scopes.environment_secrets {
-        println!("  environment.secrets: {name}");
-    }
-    if scopes.environment_list_names {
-        println!("  environment.list_names: all visible names");
-    }
-    for origin in &scopes.network_connect {
-        println!("  network.connect: {origin}");
-    }
-    for address in &scopes.network_listen {
-        println!("  network.listen: {address}");
-    }
-    for destination in &scopes.network_udp_destinations {
-        println!("  network.udp_send: {destination}");
-    }
-    for address in &scopes.network_udp_listen {
-        println!("  network.udp_listen: {address}");
-    }
-    for destination in &scopes.network_udp_broadcast_destinations {
-        println!("  network.udp_broadcast: {destination}");
-    }
-    for group in &scopes.network_udp_multicast_groups {
-        println!("  network.udp_multicast: {group}");
-    }
-    for endpoint in &scopes.network_local_connect {
-        println!("  network.local_connect: {endpoint}");
-    }
-    for endpoint in &scopes.network_local_listen {
-        println!("  network.local_listen: {endpoint}");
-    }
-    if scopes.network_inspect_interfaces {
-        println!("  network.inspect_interfaces: enabled");
-    }
-    for executable in &scopes.process_execute {
-        println!("  process.execute: {executable}");
-    }
-    for command in &scopes.process_shell {
-        println!("  process.shell: {command}");
     }
 }
 
@@ -1190,6 +1413,40 @@ mod tests {
     use super::*;
 
     #[test]
+    fn every_saved_scope_is_listed() {
+        let one = |value: &str| std::collections::BTreeSet::from([value.to_owned()]);
+        // Without `..`, so a new field must be added here and to the listing.
+        let resources = ResourceScopes {
+            filesystem_read: one("/a"),
+            filesystem_write: one("/b"),
+            filesystem_metadata: one("/c"),
+            environment_read: one("D"),
+            environment_secrets: one("E"),
+            environment_list_names: true,
+            network_connect: one("https://f:443"),
+            network_listen: one("tcp://g:1"),
+            network_udp_destinations: one("udp://h:2"),
+            network_udp_broadcast_destinations: one("udp://255.255.255.255:3"),
+            network_udp_listen: one("udp://i:4"),
+            network_udp_multicast_groups: one("224.0.0.1"),
+            network_local_connect: one("/j"),
+            network_local_listen: one("/k"),
+            network_inspect_interfaces: true,
+            process_execute: one("l"),
+            process_shell: one("m"),
+            native_call: true,
+        };
+        let mut scopes = PermissionScopes::default();
+        *scopes.of_mut(APPLICATION_REQUESTER) = resources;
+        let entries = scope_entries(&scopes);
+        assert_eq!(entries.len(), 18);
+        assert!(entries.iter().any(|entry| {
+            entry.capability == "network.udp.send"
+                && entry.resource == "udp://255.255.255.255:3 [broadcast]"
+        }));
+    }
+
+    #[test]
     fn operation_scopes_are_visible_with_extent_and_requester() {
         let scopes = PermissionScopes {
             filesystem_operations: [
@@ -1207,10 +1464,10 @@ mod tests {
 
         let entries = scope_entries(&scopes);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].0, "filesystem.read");
-        assert!(entries[0].1.contains("directory.walk"));
-        assert!(entries[0].1.contains("directory and descendants"));
-        assert!(entries[0].1.contains("example.parser"));
+        assert_eq!(entries[0].capability, "filesystem.read");
+        assert!(entries[0].resource.contains("directory.walk"));
+        assert!(entries[0].resource.contains("directory and descendants"));
+        assert_eq!(entries[0].requester, "example.parser");
     }
 
     fn write_test_key(path: &Path, key: &[u8]) {
@@ -1248,7 +1505,7 @@ mod tests {
             "project \"app\"\nkind application\npermissions {\nenvironment {\nread: { names: [\"APP_MODE\"]; during: runtime; }\nsecrets: { names: [\"DB_PASSWORD\"]; during: runtime; }\nlist_names: { during: runtime; }\n}\nnetwork {\nconnect: { origins: [\"https://api.example:443\"]; during: runtime; }\nlisten: { addresses: [\"127.0.0.1:8080\"]; during: runtime; }\n}\n}\n",
         )
         .unwrap();
-        let scopes = scopes(&manifest);
+        let scopes = scopes(&manifest).of(APPLICATION_REQUESTER);
         assert_eq!(scopes.environment_read, ["APP_MODE".to_owned()].into());
         assert_eq!(
             scopes.environment_secrets,
@@ -1462,10 +1719,9 @@ mod tests {
         let key = [42; 32];
         write_test_key(&security.join("permissions.key"), &key);
         let context = context(&project).unwrap();
-        let scopes = PermissionScopes {
-            network_connect: ["https://api.example:443".to_owned()].into(),
-            ..PermissionScopes::default()
-        };
+        let mut scopes = PermissionScopes::default();
+        scopes.of_mut(APPLICATION_REQUESTER).network_connect =
+            ["https://api.example:443".to_owned()].into();
         let signed = SignedPermissionGrant::sign(
             context.project_id.clone(),
             context.manifest_digest.clone(),
@@ -1482,10 +1738,17 @@ mod tests {
         assert!(matches!(
             load_consent_state(&context, &security).unwrap(),
             ConsentState::Current(scopes)
-                if scopes.network_connect.contains("https://api.example:443")
+                if scopes
+                    .of(APPLICATION_REQUESTER)
+                    .network_connect
+                    .contains("https://api.example:443")
         ));
         let entries = scope_entries(&scopes);
-        assert!(entries.contains(&("network.connect".into(), "https://api.example:443".into())));
+        assert!(entries.iter().any(|entry| {
+            entry.requester == APPLICATION_REQUESTER
+                && entry.capability == "network.connect"
+                && entry.resource == "https://api.example:443"
+        }));
 
         revoke_in(&project, &security).unwrap();
         assert!(matches!(
@@ -1497,6 +1760,38 @@ mod tests {
         assert_eq!(events[0].action(), PermissionHistoryAction::Revoked);
         assert_eq!(events[0].capability(), "network.connect");
         assert_eq!(events[0].resource(), "https://api.example:443");
+
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_record_without_requesters_grants_nothing_and_does_not_block_the_launch() {
+        let base = std::env::temp_dir().join(format!(
+            "zirk-permission-unkeyed-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let project = permission_project(&base);
+        let security = base.join("security");
+        std::fs::create_dir_all(security.join("approvals")).unwrap();
+        let key_path = security.join("permissions.key");
+        write_test_key(&key_path, &[42; 32]);
+        let context = context(&project).unwrap();
+        // The record shape written before approvals named their requester.
+        let record = format!(
+            r#"{{"schema_version":4,"project_id":"{}","manifest_digest":"{}","scopes":{{"environment_read":[],"environment_secrets":[],"environment_list_names":false,"network_connect":["https://api.example:443"],"network_listen":[]}},"mac":"00"}}"#,
+            context.project_id, context.manifest_digest,
+        );
+        std::fs::write(grant_path(&key_path, &context.project_id), record).unwrap();
+
+        assert_eq!(verified_token_in(&project, &security).unwrap(), None);
+        assert!(matches!(
+            load_consent_state(&context, &security).unwrap(),
+            ConsentState::Stale
+        ));
 
         std::fs::remove_dir_all(base).unwrap();
     }

@@ -13,6 +13,7 @@
 use wasm_bindgen::prelude::wasm_bindgen;
 use zirk_ast::{Ident, ImportDecl, ImportName, ImportSource, ModuleDecl};
 use zirk_diagnostics::{DiagnosticSink, SourceFile, SourceIdentity, SourceMap, Span};
+use zirk_sema::isolation::{IsolatedNames, colliding_library_names, renames_for};
 
 pub mod contract;
 
@@ -220,22 +221,42 @@ fn check_source_with_packages(
     virtual_name: impl Into<String>,
     packages: &[zirk_package_core::VerifiedPackage],
 ) -> (Option<FrontendResult>, DiagnosticSink) {
+    let source = source.into();
+    let virtual_name = virtual_name.into();
+    check_isolated_source(&source, &virtual_name, packages, &IsolatedNames::new())
+}
+
+/// Parses one file of `package`, under the names that keep it apart from the
+/// other packages' declarations.
+fn parse_isolated(
+    sources: &SourceMap,
+    file: zirk_diagnostics::FileId,
+    package: &str,
+    isolated: &IsolatedNames,
+    sink: &mut DiagnosticSink,
+) -> zirk_ast::Program {
+    let tokens = zirk_lexer::tokenize(sources.file(file), sink);
+    let program = zirk_parser::parse(sources.file(file), &tokens, sink);
+    let renames = renames_for(isolated, package, &program.imports);
+    if renames.is_empty() {
+        return program;
+    }
+    // The first parse already reported this file's diagnostics.
+    let mut silent = DiagnosticSink::new();
+    zirk_parser::parse_renaming(sources.file(file), &tokens, &mut silent, &renames)
+}
+
+fn check_isolated_source(
+    source: &str,
+    virtual_name: &str,
+    packages: &[zirk_package_core::VerifiedPackage],
+    isolated: &IsolatedNames,
+) -> (Option<FrontendResult>, DiagnosticSink) {
     let mut sources = SourceMap::new();
     let file = sources.add(SourceFile::new(virtual_name, source));
     let mut sink = DiagnosticSink::new();
-    let tokens = zirk_lexer::tokenize(sources.file(file), &mut sink);
-    let mut program = zirk_parser::parse(sources.file(file), &tokens, &mut sink);
-    let derives_json_codec = program.classes.iter().any(|class| {
-        class.implements.iter().any(|implemented| {
-            implemented.name == "JSONCodec" && program.imports.iter().any(|import| {
-                matches!(&import.source, ImportSource::Package { path, .. } if path == "std.json")
-                    && import
-                        .names
-                        .iter()
-                        .any(|name| name.name.name == "JSONCodec")
-            })
-        })
-    });
+    let mut program = parse_isolated(&sources, file, "local", isolated, &mut sink);
+    let derives_json_codec = zirk_sema::isolation::derives_json_codec(&program);
     let has_json_binding = program.imports.iter().any(|import| {
         import
             .names
@@ -320,9 +341,8 @@ fn check_source_with_packages(
             });
             let package_file = sources.add(file);
             package_file_ids.insert(relative.clone(), package_file.0);
-            let tokens = zirk_lexer::tokenize(sources.file(package_file), &mut sink);
             let package_program =
-                zirk_parser::parse(sources.file(package_file), &tokens, &mut sink);
+                parse_isolated(&sources, package_file, &api.package, isolated, &mut sink);
             package_units.insert(relative, package_program);
         }
         let Some(generic_sources) = package
@@ -536,7 +556,16 @@ fn check_source_with_packages(
         return (None, sink);
     }
     let (standard_packages, standard_modules) =
-        bundled_standard_sources(&mut sources, &mut sink, &program.imports);
+        bundled_standard_sources(&mut sources, &mut sink, &program.imports, isolated);
+    if isolated.is_empty() {
+        let programs = std::iter::once(&program)
+            .chain(&standard_packages)
+            .chain(standard_modules.iter().map(|module| module.body.as_ref()));
+        let collisions = colliding_library_names(&sources, &programs.collect::<Vec<_>>());
+        if !collisions.is_empty() {
+            return check_isolated_source(source, virtual_name, packages, &collisions);
+        }
+    }
     // The browser has no filesystem-backed loader, so mirror the CLI's merge:
     // modules carry their published-member metadata and their declarations are
     // also part of the checked executable program.
@@ -860,6 +889,7 @@ fn bundled_standard_sources(
     sources: &mut SourceMap,
     sink: &mut DiagnosticSink,
     imports: &[zirk_ast::ImportDecl],
+    isolated: &IsolatedNames,
 ) -> (Vec<zirk_ast::Program>, Vec<ModuleDecl>) {
     let mut required_packages = std::collections::HashSet::from(["io".to_string()]);
     for import in imports {
@@ -956,8 +986,8 @@ fn bundled_standard_sources(
             &format!("stdlib/std/{package}"),
             package_source,
         );
-        let tokens = zirk_lexer::tokenize(sources.file(package_file), sink);
-        let package_program = zirk_parser::parse(sources.file(package_file), &tokens, sink);
+        let identity = format!("std.{package}");
+        let package_program = parse_isolated(sources, package_file, &identity, isolated, sink);
         package_programs.push(package_program);
 
         for (name, source) in package_modules {
@@ -970,8 +1000,7 @@ fn bundled_standard_sources(
                 &format!("stdlib/std/{package}"),
                 source,
             );
-            let tokens = zirk_lexer::tokenize(sources.file(module_file), sink);
-            let body = zirk_parser::parse(sources.file(module_file), &tokens, sink);
+            let body = parse_isolated(sources, module_file, &identity, isolated, sink);
             modules.push(ModuleDecl {
                 name: Ident::new(name, body.span),
                 shared: true,
@@ -2272,6 +2301,25 @@ mod tests {
     #[test]
     fn exposes_the_initial_contract_revision() {
         assert_eq!(API_VERSION, 1);
+    }
+
+    #[test]
+    fn source_text_safety_diagnostics_reach_the_browser() {
+        // A bidirectional control stops analysis, so the two names that differ
+        // by a Cyrillic letter are a separate program.
+        for (source, expected) in [
+            ("// \u{202E}\nfn main(): Void {}", &["E0214"][..]),
+            (
+                "fn main(): Void { mut pay = 1; mut p\u{0430}y = 2; }",
+                &["W0215", "W0497"][..],
+            ),
+        ] {
+            let (_, sink) = check_source(source, "client.zrk");
+            let codes: Vec<&str> = sink.diagnostics().iter().map(|d| d.code.as_str()).collect();
+            for code in expected {
+                assert!(codes.contains(code), "{codes:?}");
+            }
+        }
     }
 
     #[test]
@@ -3937,5 +3985,20 @@ fn main(): Void {
         assert_eq!(first.completion, second.completion);
         assert!(first.failure.is_none());
         assert!(second.failure.is_none());
+    }
+
+    #[test]
+    fn program_declarations_may_share_a_name_with_bundled_declarations() {
+        let (frontend, sink) = check_source(
+            "import { URL } from std.http;\n\
+             class HTTPHeaders { construct() { } }\n\
+             enum HTTPStatus { Ready }\n\
+             fn decode_json(): Int32 { return 1; }\n\
+             fn main(): Void { _ = decode_json(); }\n",
+            "main.zrk",
+        );
+
+        assert!(!sink.has_errors(), "{:?}", sink.diagnostics());
+        assert!(frontend.is_some());
     }
 }

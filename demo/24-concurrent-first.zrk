@@ -12,3 +12,5 @@ fn main(): Void {
     ).first();
     stdout.println(winner);
 }
+
+main();

@@ -17,3 +17,5 @@ fn main(): Void {
     channel.close();
     stdout.println(channel.is_closed);
 }
+
+main();

@@ -48,9 +48,8 @@ pub fn compile(path: &Path, output_dir: &Path) -> Compilation {
     compile_with_optimization(path, output_dir, CodegenOptimizationLevel::None)
 }
 
-/// Compiles a source file at an explicit backend optimization level.
-/// Higher levels are for parity/benchmark experiments; the CLI continues to
-/// call [`compile`] and therefore always selects the unoptimized oracle.
+/// Compiles a source file at an explicit optimization level. `--release`
+/// selects [`CodegenOptimizationLevel::Default`].
 pub fn compile_with_optimization(
     path: &Path,
     output_dir: &Path,
@@ -60,8 +59,12 @@ pub fn compile_with_optimization(
 }
 
 /// Compiles a native executable with source-level DWARF for native debugging.
-pub fn compile_with_debug_info(path: &Path, output_dir: &Path) -> Compilation {
-    compile_internal(path, output_dir, CodegenOptimizationLevel::None, true)
+pub fn compile_with_debug_info(
+    path: &Path,
+    output_dir: &Path,
+    optimization: CodegenOptimizationLevel,
+) -> Compilation {
+    compile_internal(path, output_dir, optimization, true)
 }
 
 fn compile_internal(
@@ -193,7 +196,7 @@ fn compile_internal(
     let executable = output_dir.join(exe_name(&stem));
 
     let emission = if debug_info {
-        compile_to_object_with_debug_info(&ir, &stem, &sources, &object)
+        compile_to_object_with_debug_info(&ir, &stem, &sources, &object, optimization)
     } else if optimization == CodegenOptimizationLevel::None {
         compile_to_object(&ir, &stem, &object)
     } else {
@@ -684,6 +687,7 @@ pub(crate) fn load_portable_package_links(
     let mut packages = module_roots.packages.iter().collect::<Vec<_>>();
     packages.sort_by(|left, right| left.0.cmp(right.0));
     let mut links = Vec::new();
+    let mut native_call_required = Vec::new();
     for (package_name, package_source_root) in packages {
         let Some(package_root) = package_manifest_root(package_source_root) else {
             continue;
@@ -742,6 +746,7 @@ pub(crate) fn load_portable_package_links(
         module
             .functions
             .retain(|function| function.name != "$zirk.entry");
+        attribute_to_package(&mut module, package_name)?;
         zirk_ir::verify(&module).map_err(|errors| {
             format!(
                 "portable IR for `{package_name}` failed verification: {}",
@@ -782,6 +787,11 @@ pub(crate) fn load_portable_package_links(
                 .map(|byte| format!("{byte:02x}"))
                 .collect::<String>()
         );
+        native_call_required.push(
+            manifest
+                .requires
+                .contains(&crate::project::Capability::NativeCall),
+        );
         links.push(PortablePackageLink {
             package: package_name.clone(),
             version: envelope.version,
@@ -794,7 +804,74 @@ pub(crate) fn load_portable_package_links(
             dependencies: envelope.dependencies,
         });
     }
+    for (link, declared) in links.iter().zip(native_call_required) {
+        refuse_native_functions(link, &links, declared)?;
+    }
     Ok(links)
+}
+
+/// Binds everything in a precompiled module to the package that shipped it:
+/// all of it runs as that requester whatever it says about its own files, and
+/// it may not reach the runtime's permission entry points.
+fn attribute_to_package(module: &mut zirk_ir::Module, package: &str) -> Result<(), String> {
+    module.source_packages.clear();
+    module.requester = Some(package.to_owned());
+    if let Some(external) = module.externs.iter().find(|external| {
+        external.name == "zirk_rt_native_call_check"
+            || external.name.starts_with("zirk_rt_permission_")
+    }) {
+        return Err(format!(
+            "portable IR for `{package}` declares the reserved runtime entry point `{}`",
+            external.name
+        ));
+    }
+    Ok(())
+}
+
+/// Every extern of a precompiled module must be a runtime symbol the compiler
+/// declares or a link to a function of a package it depends on. Anything else
+/// is native code. A consent check cannot be added to compiled IR with the
+/// handlers around each call intact, so it is refused rather than run unchecked.
+fn refuse_native_functions(
+    link: &PortablePackageLink,
+    loaded: &[PortablePackageLink],
+    declares_native_call: bool,
+) -> Result<(), String> {
+    let linked = loaded
+        .iter()
+        .filter(|other| {
+            link.dependencies
+                .iter()
+                .any(|dependency| dependency.package == other.package)
+        })
+        .flat_map(|other| {
+            let prefix = crate::zpkg::portable_ir_function_name(&other.package, "");
+            other
+                .module
+                .functions
+                .iter()
+                .filter(move |function| function.name.starts_with(&prefix))
+                .map(|function| format!("zk_{}", function.name))
+        })
+        .collect::<std::collections::BTreeSet<_>>();
+    let Some(native) = link.module.externs.iter().find(|external| {
+        !zirk_ir::runtime_externs::is_runtime_extern(&external.name)
+            && !linked.contains(&external.name)
+    }) else {
+        return Ok(());
+    };
+    let package = &link.package;
+    Err(if declares_native_call {
+        format!(
+            "package `{package}` cannot call native functions from a precompiled package yet (`{}`); depend on its sources instead",
+            native.name
+        )
+    } else {
+        format!(
+            "package `{package}` uses native functions without requiring `native.call` (`{}`)",
+            native.name
+        )
+    })
 }
 
 fn portable_api_generic_prefixes(api: &crate::zpkg::PortableApi) -> Vec<String> {
@@ -828,8 +905,24 @@ pub(crate) fn wire_portable_package_imports(
 ) -> Result<(), String> {
     let mut rewrite = BTreeMap::new();
     for package in packages {
+        // A declaration whose name the program also uses is lowered here under
+        // the package's qualified name, and the bare name is the program's.
+        let consumer_symbol = |symbol: &str| {
+            let qualified = zirk_sema::isolation::qualified_name(&package.package, symbol);
+            if module.functions.iter().any(|function| {
+                // `Lab` is not the start of `Label`.
+                function.name.strip_prefix(&qualified).is_some_and(|rest| {
+                    rest.is_empty() || rest.starts_with('$') || qualified.ends_with('$')
+                })
+            }) {
+                qualified
+            } else {
+                symbol.to_owned()
+            }
+        };
         for (source_symbol, link_symbol) in &package.exports {
-            if let Some(previous) = rewrite.insert(source_symbol.clone(), link_symbol.clone())
+            if let Some(previous) =
+                rewrite.insert(consumer_symbol(source_symbol), link_symbol.clone())
                 && previous != *link_symbol
             {
                 return Err(format!(
@@ -844,15 +937,15 @@ pub(crate) fn wire_portable_package_imports(
             .map(|function| function.name.as_str())
             .collect::<std::collections::BTreeSet<_>>();
         for function in &module.functions {
-            let Some(_prefix) = package
+            let Some(prefix) = package
                 .generic_prefixes
                 .iter()
-                .find(|prefix| function.name.starts_with(prefix.as_str()))
+                .find(|prefix| function.name.starts_with(&consumer_symbol(prefix)))
             else {
                 continue;
             };
-            let portable_name =
-                crate::zpkg::portable_ir_function_name(&package.package, &function.name);
+            let declared = &function.name[consumer_symbol(prefix).len() - prefix.len()..];
+            let portable_name = crate::zpkg::portable_ir_function_name(&package.package, declared);
             if !portable_functions.contains(portable_name.as_str()) {
                 // An unused generic body is carried as a source-free template
                 // and specialized from the client's checked type arguments.
@@ -898,11 +991,13 @@ pub(crate) fn wire_portable_package_imports(
     module
         .functions
         .retain(|function| !linked_functions.contains(&function.name));
+    let requester = module.requester.take();
     let mut value = serde_json::to_value(&*module)
         .map_err(|error| format!("could not rewrite portable package imports: {error}"))?;
     crate::zpkg::rewrite_ir_symbol_values(&mut value, &rewrite);
     *module = serde_json::from_value(value)
         .map_err(|error| format!("could not decode rewritten package imports: {error}"))?;
+    module.requester = requester;
     module.externs.extend(externs);
     Ok(())
 }

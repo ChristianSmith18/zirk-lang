@@ -21,7 +21,7 @@
 
 mod parser;
 
-pub use parser::parse;
+pub use parser::{Renames, parse, parse_renaming};
 
 /// Diagnostic codes of the parser.
 pub mod codes {

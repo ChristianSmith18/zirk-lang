@@ -487,6 +487,7 @@ fn preflight_compile_time_functions(
                     // into every callable. In this profile they consult only
                     // the explicit cancellation token and local shield depth.
                     InstKind::IsCancelled
+                    | InstKind::StackExhausted
                     | InstKind::CancelShieldEnter
                     | InstKind::CancelShieldExit => {}
                     kind => match instruction_support(kind) {

@@ -122,6 +122,7 @@ fn run_main_keeps_heap_and_caller_stack_until_managed_callback_joins() {
     });
 
     unsafe { std::env::set_var("ZIRK_GC_THRESHOLD", "1") };
+    unsafe { std::env::set_var("ZIRK_GC_STRESS", "1") };
     unsafe { zirk_rt_init() };
     unsafe { zirk_rt_run_main(root_returns_while_managed_callback_is_held) };
     let callback_finished_before_run_main_returned = CALLBACK_FINISHED.load(Ordering::Acquire);

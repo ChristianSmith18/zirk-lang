@@ -101,3 +101,5 @@ fn main(): Void {
 
     stdout.println("done");
 }
+
+main();

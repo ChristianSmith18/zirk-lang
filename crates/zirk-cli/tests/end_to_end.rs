@@ -12,6 +12,7 @@
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
+use zirk_runtime_core::display::escape_display;
 
 type TestCommand = Command;
 
@@ -137,9 +138,7 @@ fn seed_exact_test_consent(project: &Path, home: &Path) {
 fn test_permission_scopes(
     manifest: &zirk_cli::project::ProjectManifest,
 ) -> zirk_runtime_core::permission_grant::PermissionScopes {
-    use zirk_runtime_core::permission_grant::PermissionScopes;
-
-    PermissionScopes {
+    application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
         environment_read: manifest.environment_permissions.read_names.clone(),
         environment_secrets: manifest.environment_permissions.secret_names.clone(),
         environment_list_names: manifest.environment_permissions.list_names,
@@ -155,8 +154,8 @@ fn test_permission_scopes(
         network_local_connect: manifest.network_permissions.local_connect_endpoints.clone(),
         network_local_listen: manifest.network_permissions.local_listen_endpoints.clone(),
         network_inspect_interfaces: manifest.network_permissions.inspect_interfaces,
-        ..PermissionScopes::default()
-    }
+        ..Default::default()
+    })
 }
 
 fn seed_exact_test_consent_with_scopes(
@@ -175,6 +174,28 @@ fn seed_exact_test_consent_with_scopes(
     let key = [0x5a; 32];
     let key_path = security.join("permissions.key");
     std::fs::write(&key_path, key).expect("write fixture approval key");
+    let mut scopes = scopes;
+    let declarations = std::mem::take(&mut scopes.native_declarations);
+    if !declarations.is_empty() {
+        let record = SignedPermissionGrant::sign(
+            runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
+            runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
+            zirk_runtime_core::permission_grant::PermissionScopes {
+                native_declarations: declarations,
+                ..Default::default()
+            },
+            &key,
+        )
+        .expect("sign fixture declarations");
+        std::fs::write(
+            approvals.join(format!(
+                "{}.native.json",
+                runtime["ZIRK_RUNTIME_PROJECT_ID"]
+            )),
+            record.encode_declarations().expect("encode declarations"),
+        )
+        .expect("write fixture declarations");
+    }
     let signed = SignedPermissionGrant::sign(
         runtime["ZIRK_RUNTIME_PROJECT_ID"].clone(),
         runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
@@ -275,6 +296,95 @@ fn zirk_with_runtime_env(
     }
 }
 
+fn run_stack_program(name: &str, program: &str) -> Output {
+    let dir = workspace(name);
+    let source = dir.join("stack.zrk");
+    write_entry(&source, program).expect("write the program");
+    let output = TestCommand::new(compiler())
+        .args(["run", "stack.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    Output {
+        status: output.status.code().unwrap_or(-1),
+        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
+    }
+}
+
+#[test]
+fn unbounded_root_recursion_is_reported_as_stack_exhaustion() {
+    let output = run_stack_program(
+        "root_stack_exhaustion",
+        "fn down(n: Int64): Int64 { return down(n + 1) + 1; }\ninmut depth = down(0);\n",
+    );
+    assert_eq!(output.status, 70, "stderr:\n{}", output.stderr);
+    assert!(
+        output.stderr.contains("stack overflow") && output.stderr.contains("StackOverflowError"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn stack_exhaustion_is_catchable_on_every_stack_and_kind_of_call() {
+    let output = run_stack_program(
+        "catchable_stack_exhaustion",
+        r#"import { stdout } from std.io;
+
+fn down(n: Int64): Int64 { return down(n + 1) + 1; }
+fn guarded(): String {
+    try { return "{down(0)}"; } catch StackOverflowError(e) { return e.code(); }
+}
+class Node { construct() { mut next: Node = Node(); } }
+class Base {
+    construct() { }
+    deep(): Int64 { return 1; }
+}
+class Child extends Base {
+    construct() { super(); }
+    #override
+    deep(): Int64 { return super.deep() + this.deep(); }
+}
+class Text {
+    #override
+    to_string(): String { return "{this}x"; }
+}
+class Each { walk(): Void { this.walk(); } }
+
+try { stdout.println("{down(0)}"); } catch StackOverflowError(e) { stdout.println("root {e.code()}"); }
+try { mut node: Node = Node(); } catch StackOverflowError(e) { stdout.println("constructor {e.code()}"); }
+try { stdout.println("{Child().deep()}"); } catch RuntimeError(e) { stdout.println("super {e.code()}"); }
+try { stdout.println("{Text()}"); } catch StackOverflowError(e) { stdout.println("to_string {e.code()}"); }
+try { mut each: Each? = Each(); each?.walk(); } catch StackOverflowError(e) { stdout.println("safe {e.code()}"); }
+
+inmut::strict items: List<Int32> = [1, 2];
+mut tasks = Concurrent.each(items, (item: Int32): String => guarded());
+for code in tasks { stdout.println("task {code}"); }
+mut workers = items.parallel.map((item: Int32): String => guarded()).collect();
+for code in workers { stdout.println("worker {code}"); }
+try { mut value = Thread.run((): Int64 => down(0)); } catch StackOverflowError(e) { stdout.println("thread {e.code()}"); }
+"#,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    let expected: String = [
+        "root",
+        "constructor",
+        "super",
+        "to_string",
+        "safe",
+        "task",
+        "task",
+        "worker",
+        "worker",
+        "thread",
+    ]
+    .iter()
+    .map(|label| format!("{label} E_STACK_OVERFLOW\n"))
+    .collect();
+    assert_eq!(normalize(&output.stdout), expected);
+}
+
 #[test]
 fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
     let source = corpus("valid").join("background_error_handler_receives_throwable.zrk");
@@ -284,7 +394,7 @@ fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
         "managed_background_error_roots",
         "background_error_handler_receives_throwable.zrk",
         &[],
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
     assert_eq!(
         output.status, 0,
@@ -474,46 +584,66 @@ fn dynamic_object_properties_read_write_and_raise_catchable_missing_errors() {
 /// Every valid program compiles, runs with its declared status, and prints its `.out` file.
 #[test]
 fn the_valid_corpus_compiles_and_produces_the_expected_output() {
-    let dir = corpus("valid");
-    let mut checked = 0;
+    check_valid_corpus(&[], "valid", 1);
+}
 
-    for entry in std::fs::read_dir(&dir).expect("read the corpus") {
-        let path = entry.expect("corpus entry").path();
-        if path.extension().and_then(|e| e.to_str()) != Some("zrk") {
-            continue;
-        }
+/// The optimized build of every valid program must match the same status and
+/// output as the default build above.
+#[test]
+fn the_valid_corpus_matches_in_release_builds() {
+    check_valid_corpus(&["--release"], "release", 4);
+}
 
-        let name = path
-            .file_stem()
-            .expect("stem")
-            .to_string_lossy()
-            .into_owned();
-        let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
-            panic!("`{name}.out` is missing: every valid program declares its expected output")
-        });
-        let expected_status = std::fs::read_to_string(path.with_extension("exit"))
-            .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
-            .unwrap_or(0);
-
-        let output = zirk("run", &path, &format!("valid_{name}"), &[]);
-
-        assert_eq!(
-            output.status, expected_status,
-            "`{name}` exited with an unexpected status.\nstdout:\n{}\nstderr:\n{}",
-            output.stdout, output.stderr
-        );
-        assert_eq!(
-            normalize(&output.stdout),
-            normalize(&expected),
-            "`{name}` printed something different than expected"
-        );
-
-        checked += 1;
-    }
-
+fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
+    let programs = std::fs::read_dir(corpus("valid"))
+        .expect("read the corpus")
+        .map(|entry| entry.expect("corpus entry").path())
+        .filter(|path| path.extension().and_then(|e| e.to_str()) == Some("zrk"))
+        .collect::<Vec<_>>();
     assert!(
-        checked >= 10,
-        "the corpus shrank unexpectedly: {checked} programs"
+        programs.len() >= 10,
+        "the corpus shrank unexpectedly: {} programs",
+        programs.len()
+    );
+
+    let next = std::sync::atomic::AtomicUsize::new(0);
+    std::thread::scope(|scope| {
+        for _ in 0..workers {
+            scope.spawn(|| {
+                while let Some(path) =
+                    programs.get(next.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+                {
+                    check_valid_program(path, extra, prefix);
+                }
+            });
+        }
+    });
+}
+
+fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
+    let name = path
+        .file_stem()
+        .expect("stem")
+        .to_string_lossy()
+        .into_owned();
+    let expected = std::fs::read_to_string(path.with_extension("out")).unwrap_or_else(|_| {
+        panic!("`{name}.out` is missing: every valid program declares its expected output")
+    });
+    let expected_status = std::fs::read_to_string(path.with_extension("exit"))
+        .map(|value| value.trim().parse::<i32>().expect("valid exit status"))
+        .unwrap_or(0);
+
+    let output = zirk("run", path, &format!("{prefix}_{name}"), extra);
+
+    assert_eq!(
+        output.status, expected_status,
+        "`{name}` {extra:?} exited with an unexpected status.\nstdout:\n{}\nstderr:\n{}",
+        output.stdout, output.stderr
+    );
+    assert_eq!(
+        normalize(&output.stdout),
+        normalize(&expected),
+        "`{name}` {extra:?} printed something different than expected"
     );
 }
 
@@ -712,6 +842,7 @@ fn concurrent_join_round_trips_nested_managed_record_results() {
         .arg("run")
         .arg(input_name)
         .env("ZIRK_GC_THRESHOLD", "8192")
+        .env("ZIRK_GC_STRESS", "1")
         .env("ZIRK_GC_TRACE", "1")
         .current_dir(&dir)
         .output()
@@ -1885,6 +2016,119 @@ fn crate_of_with_input(name: &str, source: &str, input: &[u8]) -> Output {
 }
 
 #[test]
+fn concurrent_of_terminals_compile_with_inferred_bindings_in_every_position() {
+    let output = crate_of(
+        "concurrent_of_inferred_terminals",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn show(value: Int32): Void { stdout.println(value); }
+inmut first = Concurrent.of((): Int32 => 1, (): Int32 => 1).first();
+stdout.println(first);
+inmut bounded = Concurrent.of((): Int32 => 2, (): Int32 => 2).within(5s).first();
+stdout.println(bounded + 1);
+inmut nullable: Int32? = Concurrent.of((): Int32 => 4, (): Int32 => 4).first();
+stdout.println(nullable ?? 0);
+stdout.println(Concurrent.of((): String => "a", (): String => "a").first());
+show(Concurrent.of((): Int32 => 5, (): Int32 => 5).first());
+Concurrent.of((): Int32 => 6, (): Int32 => 6).first();
+Concurrent.of((): Int32 => 7, (): Int32 => 7).settled();
+inmut outcomes = Concurrent.of((): Int32 => 8, (): Int32 => 8).settled();
+stdout.println(outcomes.length);
+inmut::strict values: List<Int32> = [1, 2, 3];
+inmut mapped = Concurrent.each(values, (value: Int32): Int32 => value * 2);
+stdout.println(mapped[2]);
+inmut settled = Concurrent.each_settled(values, (value: Int32): Int32 => value);
+stdout.println(settled.length);
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "1\n3\n4\na\n5\n2\n6\n3\n");
+}
+
+#[test]
+fn tuple_match_reports_missing_combinations_and_unreachable_arms() {
+    let cases = [
+        (
+            "match (a, b) { (true, true) => {}, (true, false) => {}, (false, true) => {} }",
+            "no arm matches: (false, false)",
+        ),
+        (
+            "match c { C.Empty => {}, C.Full((0, _)) => {}, C.Full((_, true)) => {} }",
+            "no arm matches: C.Full((_, false))",
+        ),
+        (
+            "match (a, b) { (true, _) => {}, (false, _) => {}, (_, true) => {} }",
+            "this match arm is unreachable",
+        ),
+        (
+            "match t { (0, x) => {}, (1, y) => {} }",
+            "no arm matches: (_, _)",
+        ),
+    ];
+    for (index, (body, expected)) in cases.into_iter().enumerate() {
+        let source = format!(
+            "enum C {{ Empty, Full(value: Tuple<Int32, Boolean>) }}\n\
+             fn f(a: Boolean, b: Boolean, c: C, t: Tuple<Int32, Int32>): Void {{ {body} }}\n"
+        );
+        let output = crate_of(
+            &format!("tuple_match_diagnostic_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{body}");
+        assert!(
+            output.stderr.contains(expected),
+            "{body}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn declarations_reject_tuple_patterns_over_nullable_values_at_any_depth() {
+    let cases = [
+        "inmut (a, b) = pick(0);",
+        "inmut ((a, b), c) = (pick(0), 7);",
+        "inmut (((a, b), d), c) = ((pick(0), 1), 7);",
+        "inmut [(a, b), ...rest] = [pick(0)];",
+    ];
+    for (index, declaration) in cases.into_iter().enumerate() {
+        let source = format!(
+            "fn pick(n: Int32) {{ if n == 0 {{ return null; }} return (n, n); }}\n{declaration}\n"
+        );
+        let output = crate_of(
+            &format!("nullable_tuple_declaration_{index}"),
+            &[("main.zrk", &source)],
+        );
+        assert_ne!(output.status, 0, "{declaration}");
+        assert!(
+            output
+                .stderr
+                .contains("a variable declaration must use an irrefutable pattern"),
+            "{declaration}\n{}",
+            output.stderr
+        );
+    }
+}
+
+#[test]
+fn tuple_elements_may_open_blocks_of_their_own() {
+    let output = crate_of(
+        "tuple_elements_with_guards",
+        &[(
+            "main.zrk",
+            r#"import { stdout } from std.io;
+fn pair(n: Int32): Tuple<Int32, Int32> { return (n, n + 1); }
+match pair(1) { (a, b) => stdout.println(a * 10 + b), }
+"#,
+        )],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(output.stdout, "12\n");
+}
+
+#[test]
 fn generic_free_function_is_monomorphized_and_executes() {
     let output = crate_of(
         "generic_free_function_monomorphization",
@@ -2898,6 +3142,68 @@ fn protected_operation_prompt_uses_the_active_dependency_identity_and_path() {
             .contains("requires { environment.read; }")
     );
     assert!(!approval_security_directory(&home).exists());
+}
+
+#[test]
+fn a_dependency_stack_overflow_leaves_the_application_as_requester() {
+    let project = workspace("permission_requester_after_overflow");
+    let home = workspace("permission_requester_after_overflow_home");
+    let toolchain_path = std::env::var_os("PATH").expect("test toolchain PATH");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(project.join("vendor/deep/src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project { name: \"permission.consumer\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.deep: { from: \"path:vendor/deep\"; version: \"^1.0\"; } }\nrequires { environment.read; }\n",
+    )
+    .unwrap();
+    write_entry(
+        project.join("src/main.zrk"),
+        "import { dive } from acme.deep;\nimport { Env } from std.environment;\nimport { stdout } from std.io;\ntry { _ = dive(0); } catch StackOverflowError(_) { stdout.println(\"overflow caught\"); }\nmut value = Env.get(\"APPLICATION_VALUE\");\n_ = value;\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("vendor/deep/.zkinit"),
+        "project { name: \"acme.deep\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        project.join("vendor/deep/src/package.zrk"),
+        "package acme.deep;\nshare fn dive(depth: Int32): Int32 { return dive(depth + 1) + 1; }\n",
+    )
+    .unwrap();
+
+    let install = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock local dependency");
+    assert!(
+        install.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&install.stdout),
+        String::from_utf8_lossy(&install.stderr)
+    );
+
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env_clear()
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", &toolchain_path)
+        .output()
+        .expect("run without consent");
+    let stdout = String::from_utf8_lossy(&run.stdout);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(run.status.success(), "{stdout}{stderr}");
+    assert!(stdout.contains("overflow caught"), "{stdout}{stderr}");
+    assert!(
+        stderr.contains("requested by permission.consumer (application)")
+            && !stderr.contains("requested by acme.deep"),
+        "the application's operation is not attributed to it: {stderr}"
+    );
 }
 
 #[test]
@@ -7968,7 +8274,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
     )
     .unwrap();
     let mut scopes = test_permission_scopes(&manifest);
-    scopes.network_listen = [address.to_string()].into();
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
     let mut child = TestCommand::new(compiler())
@@ -8087,7 +8393,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     )
     .unwrap();
     let mut scopes = test_permission_scopes(&manifest);
-    scopes.network_listen = [address.to_string()].into();
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
     seed_exact_test_consent_with_scopes(&project, &home, scopes);
 
     let mut child = TestCommand::new(compiler())
@@ -8658,6 +8964,379 @@ fn main(): Void {{
         std::net::TcpStream::connect(("127.0.0.1", port)).is_err(),
         "serve_tls_and_close must release the TLS listener after one connection"
     );
+}
+
+#[test]
+fn json_accepts_its_full_nesting_depth_inside_a_task() {
+    let output = run_stack_program(
+        "json_depth_in_task",
+        r#"
+import { JSON, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+fn work(depth: Int32): Void {
+    try {
+        inmut value: Dynamic = JSON.parse("[" * depth + "1" + "]" * depth);
+        stdout.println(JSON.stringify(value).length);
+        stdout.println(JSON.canonicalize(value).length);
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+// The deepest limits a caller may select.
+fn work_at_hard_limit(depth: Int32): Void {
+    inmut limits = JSONLimits(16777216, 512, 16777216, 1000000, 4096);
+    try {
+        inmut text = "[" * depth + "1" + "]" * depth;
+        inmut value: Dynamic = JSON.parse_with_limits(text, limits);
+        stdout.println(JSON.stringify_with_limits(value, limits).length);
+    } catch RuntimeError(error) {
+        stdout.println(error.code());
+    }
+}
+
+fn branch(): Void {
+    work(128);
+    work(129);
+    work_at_hard_limit(512);
+    work_at_hard_limit(513);
+}
+
+fn main(): Void {
+    concurrent {
+        inmut job = spawn branch();
+        _ = job;
+    }
+}
+main();
+"#,
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "257\n257\nE_JSON_CONVERSION\n1025\nE_JSON_CONVERSION\n"
+    );
+}
+
+/// Runs `source` as a project allowed to listen on one loopback port.
+fn spawn_listening_fixture(name: &str, port: u16, source: &str) -> std::process::Child {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"{}\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nlisten: {{ addresses: [\"127.0.0.1:{port}\"]; during: runtime; }}\n}}\n}}\n",
+            name.replace('_', ".")
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    seed_exact_test_consent(&project, &home);
+    TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start compiled Zirk HTTP server")
+}
+
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn connect_to_fixture(port: u16) -> std::net::TcpStream {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let stream = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => break stream,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => panic!("could not connect to the fixture: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    stream
+}
+
+fn send_get(stream: &mut std::net::TcpStream) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+}
+
+/// Everything the server sends before it closes the connection.
+fn read_until_closed(stream: &mut std::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("the server did not close the connection: {error}"),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn fixture_stdout(child: std::process::Child) -> String {
+    let output = wait_within_limit(child).unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    normalize(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[test]
+fn bundled_http_server_isolates_idle_and_malformed_connections() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_many(listener, 4, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_isolation", port, &source);
+
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut malformed = connect_to_fixture(port);
+    malformed.write_all(b"not a request\r\n\r\n").unwrap();
+    for _ in 0..2 {
+        let mut client = connect_to_fixture(port);
+        send_get(&mut client);
+        let response = read_until_closed(&mut client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "requests waited for the idle peer: {:?}",
+        opened.elapsed()
+    );
+    read_until_closed(&mut malformed);
+    // The default header deadline releases the idle connection.
+    read_until_closed(&mut idle);
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(20),
+        "the idle peer was held for {:?}",
+        opened.elapsed()
+    );
+
+    assert_eq!(fixture_stdout(child), "served 4\n");
+}
+
+#[test]
+fn bundled_http_server_handler_limit_of_one_serves_one_request_at_a_time() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer, HTTPServerControl, HTTPServerOptions }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{
+    stdout.println("start");
+    Timer.sleep(200ms);
+    stdout.println("end");
+    return HTTPResponse.from_text(200, "ok");
+}}
+fn main(): Void {{
+    match HTTPServerOptions.create(max_requests: 3, max_handler_tasks: 1, header_timeout_ms: 1500) {{
+        Error(_) => stdout.println("options failed");
+        Ok(options) => {{
+            match HTTPServerControl.create() {{
+                Error(_) => stdout.println("control failed");
+                Ok(control) => serve(control, options);
+            }}
+        }}
+    }}
+}}
+fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_until_shutdown(listener, control, options, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_one_handler", port, &source);
+
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut first = connect_to_fixture(port);
+    let mut second = connect_to_fixture(port);
+    send_get(&mut first);
+    send_get(&mut second);
+    for client in [&mut first, &mut second] {
+        let response = read_until_closed(client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    read_until_closed(&mut idle);
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "the configured header deadline was not applied: {:?}",
+        opened.elapsed()
+    );
+
+    assert_eq!(fixture_stdout(child), "start\nend\nstart\nend\nserved 3\n");
+}
+
+#[test]
+fn bundled_http_server_connection_limit_of_one_serves_peers_one_at_a_time() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer, HTTPServerControl, HTTPServerOptions }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    match HTTPServerOptions.create(max_connections: 1, max_requests: 3, header_timeout_ms: 1500) {{
+        Error(_) => stdout.println("options failed");
+        Ok(options) => {{
+            match HTTPServerControl.create() {{
+                Error(_) => stdout.println("control failed");
+                Ok(control) => serve(control, options);
+            }}
+        }}
+    }}
+}}
+fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_until_shutdown(listener, control, options, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_one_connection", port, &source);
+
+    // The idle peer holds the only slot until its header deadline.
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut clients = [connect_to_fixture(port), connect_to_fixture(port)];
+    clients.iter_mut().for_each(send_get);
+    for client in &mut clients {
+        let response = read_until_closed(client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    assert!(
+        opened.elapsed() >= std::time::Duration::from_millis(1400),
+        "a second connection was open beside the first: {:?}",
+        opened.elapsed()
+    );
+    read_until_closed(&mut idle);
+
+    assert_eq!(fixture_stdout(child), "served 3\n");
+}
+
+#[test]
+fn bundled_https_server_completes_handshakes_independently() {
+    let port = free_loopback_port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let byte_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    mut cert: Array<Byte> = [{certificate}];
+    mut key: Array<Byte> = [{private_key}];
+    mut chain: Array<Array<Byte>> = [cert];
+    match HTTPServer.bind_tls("tcp://127.0.0.1:{port}", chain, key) {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_tls_many_connections(listener, 3, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#,
+        certificate = byte_literal(certificate),
+        private_key = byte_literal(private_key),
+    );
+    let child = spawn_listening_fixture("https_server_isolation", port, &source);
+
+    // One peer never starts its handshake and one sends something else.
+    let idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut plaintext = connect_to_fixture(port);
+    send_get(&mut plaintext);
+
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+            root.to_vec(),
+        ))
+        .unwrap();
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
+    let connection = tokio_rustls::rustls::ClientConnection::new(config, name).unwrap();
+    let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, connect_to_fixture(port));
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut status = [0; 17];
+    tls.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200 OK\r\n");
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "the request waited for the other handshakes: {:?}",
+        opened.elapsed()
+    );
+    drop(tls);
+    drop(idle);
+
+    assert_eq!(fixture_stdout(child), "served 3\n");
 }
 
 #[test]
@@ -10143,10 +10822,10 @@ fn bundled_std_net_tcp_listener_accepts_only_with_listen_authority() {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             network_listen: [format!("127.0.0.1:{}", address.port())].into(),
             ..Default::default()
-        },
+        }),
     );
 
     let address_for_client = address;
@@ -11520,7 +12199,8 @@ fn a_private_enum_is_not_reachable_from_another_file() {
 // collector — not the runtime's own synthetic-object unit tests
 // (`crates/zirk-runtime/src/collector.rs`), which prove the same properties
 // at the mark/sweep level directly but never touch codegen's own shadow-stack
-// instrumentation (design D2/D4/D5). `ZIRK_GC_THRESHOLD` (bytes) forces
+// instrumentation (design D2/D4/D5). `ZIRK_GC_THRESHOLD` (bytes, a minimum that
+// `ZIRK_GC_STRESS` pins so it does not grow with the live set) forces
 // collections to happen deterministically at a specific point, rather than
 // hoping the default 1 MiB threshold happens to be crossed.
 
@@ -11576,7 +12256,11 @@ fn d4_hazard_the_first_constructor_argument_survives_a_collection_triggered_by_t
         show(Marker(111), Marker(222));\n\
     }";
 
-    let output = zirk_with_env(source, "gc_d4_hazard", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "gc_d4_hazard",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -11629,7 +12313,11 @@ fn captured_structural_union_payload_survives_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_captured_structural_union",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "structural payload survives\n");
@@ -11666,7 +12354,11 @@ fn union_narrowing_payload_survives_error_cleanup_and_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_union_narrowing_error_cleanup",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -11796,7 +12488,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "managed_union_sequence_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -11868,7 +12560,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "union_sequence_edges_released",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -11903,7 +12595,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "deque_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "deque_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "96\n");
@@ -11935,7 +12631,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "queue_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "queue_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "0\n");
@@ -11967,7 +12667,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "stack_growth_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "stack_growth_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "95\n");
@@ -11996,7 +12700,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "map_iteration_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "map_iteration_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "4560\n");
@@ -12043,7 +12751,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "map_iteration_error_cleanup_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "0\n4560\n");
@@ -12072,7 +12780,11 @@ fn main(): Void {
 }
 main();"#;
 
-    let output = zirk_with_env(source, "set_iteration_gc", &[("ZIRK_GC_THRESHOLD", "1")]);
+    let output = zirk_with_env(
+        source,
+        "set_iteration_gc",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "4560\n");
@@ -12123,7 +12835,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "array_list_managed_values_forced_gc",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12208,7 +12920,11 @@ fn map_stored_union_payload_survives_forced_gc() {
     let output = zirk_with_env(
         source,
         "gc_map_stored_union_payload",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -12256,7 +12972,11 @@ main();"#;
     let output = zirk_with_env(
         source,
         "gc_nested_union_enum_tuple_collection_keys",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
@@ -12309,7 +13029,11 @@ fn main(): Void {
     let output = zirk_with_env(
         source,
         "gc_enum_text_collection_keys",
-        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_TRACE", "1")],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_TRACE", "1"),
+        ],
     );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "65\n65\n2116\n");
@@ -12567,7 +13291,7 @@ fn weak_upgrade_and_is_alive_see_a_collected_referent_as_gone() {
     let output = zirk_with_env(
         source,
         "weak_upgrade_collected",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12608,7 +13332,7 @@ fn a_reachable_weak_handle_does_not_keep_its_referent_alive() {
     let output = zirk_with_env(
         source,
         "weak_handle_does_not_root_its_referent",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -12872,7 +13596,7 @@ main();"#;
     let output = zirk_with_env(
         source,
         "completed_clone_releases_temporary_roots",
-        &[("ZIRK_GC_THRESHOLD", "1")],
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
     );
 
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
@@ -13006,7 +13730,6 @@ fn public_json_stream_reader_and_writer_obey_chunk_and_document_limits() {
 #[test]
 fn public_json_stream_writer_applies_async_file_backpressure() {
     use std::fs;
-    use zirk_runtime_core::permission_grant::PermissionScopes;
 
     let project = workspace("public_json_stream_writer_async");
     let home = workspace("public_json_stream_writer_async_home");
@@ -13021,15 +13744,15 @@ fn public_json_stream_writer_applies_async_file_backpressure() {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_write: [output_path
                 .canonicalize()
                 .unwrap()
                 .to_string_lossy()
                 .into_owned()]
             .into(),
-            ..PermissionScopes::default()
-        },
+            ..Default::default()
+        }),
     );
     write_entry(
         project.join("src/main.zrk"),
@@ -14931,8 +15654,6 @@ fn bundled_std_net_local_listener_denies_missing_authority_before_path_creation(
 
 #[test]
 fn bundled_std_fs_runs_bounded_reads_writes_lines_chunks_append_and_metadata() {
-    use zirk_runtime_core::permission_grant::PermissionScopes;
-
     let project = workspace("std_fs_core_roundtrip");
     let home = workspace("std_fs_core_roundtrip_home");
     std::fs::create_dir_all(project.join("src")).unwrap();
@@ -15076,7 +15797,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             // `Path.absolute()` authorizes the lexical absolute spelling;
             // file reads authorize the resolved canonical spelling. On
             // Windows these can differ because canonical paths use the
@@ -15088,8 +15809,8 @@ fn main(): Void {
             ]
             .into(),
             filesystem_write: [output_scope].into(),
-            ..PermissionScopes::default()
-        },
+            ..Default::default()
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -16255,7 +16976,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_write: [file.to_string_lossy().into_owned()].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16264,7 +16984,10 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Directory,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_write: [file.to_string_lossy().into_owned()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16463,8 +17186,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [input_scope.clone(), output_scope.clone()].into(),
-            filesystem_write: [output_scope.clone()].into(),
             filesystem_operations: [
                 FilesystemOperationScope {
                     capability: "filesystem.read".into(),
@@ -16489,7 +17210,11 @@ fn main(): Void {
                 },
             ]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [input_scope.clone(), output_scope.clone()].into(),
+                filesystem_write: [output_scope.clone()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16596,17 +17321,19 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [lock_resource.clone()].into(),
-            filesystem_write: [lock_resource.clone(), progress_resource.clone()].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.write".into(),
                 operation: "file.lock.exclusive".into(),
                 requester: "local".into(),
-                resource: lock_resource,
+                resource: lock_resource.clone(),
                 extent: FilesystemScopeExtent::Exact,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [lock_resource.clone()].into(),
+                filesystem_write: [lock_resource.clone(), progress_resource.clone()].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16744,8 +17471,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_read: [root.join("missing.txt").to_string_lossy().into_owned()].into(),
-            filesystem_write: [event_scope].into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16754,7 +17479,11 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Directory,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [root.join("missing.txt").to_string_lossy().into_owned()].into(),
+                filesystem_write: [event_scope].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -16877,11 +17606,6 @@ fn main(): Void {
         &project,
         &home,
         PermissionScopes {
-            filesystem_write: [
-                inside_file.to_string_lossy().into_owned(),
-                external_file.to_string_lossy().into_owned(),
-            ]
-            .into(),
             filesystem_operations: [FilesystemOperationScope {
                 capability: "filesystem.metadata".into(),
                 operation: "directory.watch".into(),
@@ -16890,7 +17614,14 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Descendants,
             }]
             .into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_write: [
+                    inside_file.to_string_lossy().into_owned(),
+                    external_file.to_string_lossy().into_owned(),
+                ]
+                .into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17002,9 +17733,11 @@ fn main(): Void {
                 },
             ]
             .into(),
-            filesystem_read: [resource.clone()].into(),
-            filesystem_write: [resource].into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_read: [resource.clone()].into(),
+                filesystem_write: [resource].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17294,7 +18027,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_read: [approved_input
                 .canonicalize()
                 .unwrap()
@@ -17302,7 +18035,7 @@ fn main(): Void {
                 .into_owned()]
             .into(),
             ..Default::default()
-        },
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -17324,11 +18057,11 @@ fn main(): Void {
     let stderr = String::from_utf8_lossy(&run.stderr);
     assert!(stderr.contains(&format!(
         "attempted but denied filesystem.read for {}",
-        input.canonicalize().unwrap().display()
+        escape_display(&input.canonicalize().unwrap().display().to_string())
     )));
     assert!(stderr.contains(&format!(
         "attempted but denied filesystem.write for {}",
-        approved_input.canonicalize().unwrap().display()
+        escape_display(&approved_input.canonicalize().unwrap().display().to_string())
     )));
     assert!(stderr.contains("requested by std.fs.denied.fixture (application)"));
     assert_eq!(std::fs::read_to_string(input).unwrap(), "private input");
@@ -17388,7 +18121,7 @@ fn main(): Void {
     seed_exact_test_consent_with_scopes(
         &project,
         &home,
-        zirk_runtime_core::permission_grant::PermissionScopes {
+        application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
             filesystem_metadata: [
                 input.canonicalize().unwrap().to_string_lossy().into_owned(),
                 project
@@ -17400,7 +18133,7 @@ fn main(): Void {
             ]
             .into(),
             ..Default::default()
-        },
+        }),
     );
 
     let mut command = TestCommand::new(compiler());
@@ -17422,11 +18155,11 @@ fn main(): Void {
     let unapproved_metadata_scope = project.canonicalize().unwrap().join("src/unapproved.txt");
     assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
         "attempted but denied filesystem.metadata for {}",
-        unapproved_metadata_scope.display()
+        escape_display(&unapproved_metadata_scope.display().to_string())
     )));
     assert!(String::from_utf8_lossy(&run.stderr).contains(&format!(
         "attempted but denied filesystem.read for {}",
-        input.canonicalize().unwrap().display()
+        escape_display(&input.canonicalize().unwrap().display().to_string())
     )));
 }
 
@@ -17492,8 +18225,10 @@ fn main(): Void {
                 extent: FilesystemScopeExtent::Exact,
             }]
             .into(),
-            filesystem_metadata: [resource].into(),
-            ..PermissionScopes::default()
+            ..application_scopes(zirk_runtime_core::permission_grant::ResourceScopes {
+                filesystem_metadata: [resource].into(),
+                ..Default::default()
+            })
         },
     );
 
@@ -17514,4 +18249,871 @@ fn main(): Void {
         "true\nreadonly-set\ntrue\nreadonly-cleared\n"
     );
     assert!(!std::fs::metadata(target).unwrap().permissions().readonly());
+}
+
+/// Consent given to the application's own code.
+fn application_scopes(
+    resources: zirk_runtime_core::permission_grant::ResourceScopes,
+) -> zirk_runtime_core::permission_grant::PermissionScopes {
+    zirk_runtime_core::permission_grant::PermissionScopes {
+        requesters: [("local".to_owned(), resources)].into(),
+        ..Default::default()
+    }
+}
+
+/// Writes a project with two local dependencies, locks it, and returns the
+/// project and an isolated home.
+fn two_package_project(name: &str, app: &str, alpha: &str, beta: &str) -> (PathBuf, PathBuf) {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        "project { name: \"requester.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { environment.read; }\ndependencies { acme.alpha: { from: \"path:vendor/alpha\"; version: \"^1.0\"; } acme.beta: { from: \"path:vendor/beta\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), app).unwrap();
+    for (package, source) in [("alpha", alpha), ("beta", beta)] {
+        let root = project.join("vendor").join(package);
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        std::fs::write(
+            root.join(".zkinit"),
+            format!(
+                "project {{ name: \"acme.{package}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\nrequires {{ environment.read; }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(
+            root.join("src/package.zrk"),
+            format!("package acme.{package};\n{source}"),
+        )
+        .unwrap();
+    }
+    let install = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock local dependencies");
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    (project, home)
+}
+
+fn run_with_shared_value(project: &Path, home: &Path) -> String {
+    let output = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .env("SHARED_VALUE", "value")
+        .output()
+        .expect("run the requester fixture");
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8(output.stdout).unwrap()
+}
+
+fn seed_shared_value_consent(project: &Path, home: &Path, requester: &str) {
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes
+        .of_mut(requester)
+        .environment_read
+        .insert("SHARED_VALUE".into());
+    seed_exact_test_consent_with_scopes(project, home, scopes);
+}
+
+/// Each package reads the same variable directly, from a closure it hands to
+/// the application, from a closure the application hands to it, through a
+/// generic, from a task, and from a default argument evaluated at the
+/// application's call site.
+fn requester_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let package = |prefix: &str| {
+        format!(
+            r#"import {{ Env }} from std.environment;
+import {{ stdout }} from std.io;
+fn {prefix}_report(who: String): Void {{
+    match Env.get("SHARED_VALUE") {{
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }}
+}}
+share fn {prefix}_default(
+    value: String = match Env.get("SHARED_VALUE") {{ Ok(_) => "allowed", Error(_) => "denied" }}
+): Void {{
+    stdout.println("{prefix} default " + value);
+}}
+share fn {prefix}_direct(): Void {{ {prefix}_report("{prefix} direct"); }}
+share fn {prefix}_closure(): Fn() => Void {{
+    return (): Void => {{ {prefix}_report("{prefix} closure"); }};
+}}
+share fn {prefix}_call(action: Fn() => Void): Void {{
+    action();
+    {prefix}_report("{prefix} after callback");
+}}
+share fn {prefix}_generic<T>(value: T): T {{ {prefix}_report("{prefix} generic"); return value; }}
+share fn {prefix}_task(): Void {{
+    concurrent {{
+        spawn {prefix}_report("{prefix} task");
+    }}
+}}
+"#
+        )
+    };
+    let app = r#"import { alpha_direct, alpha_closure, alpha_call, alpha_generic, alpha_task, alpha_default } from acme.alpha;
+import { beta_direct } from acme.beta;
+import { Env } from std.environment;
+import { stdout } from std.io;
+fn report(who: String): Void {
+    match Env.get("SHARED_VALUE") {
+        Ok(_) => stdout.println(who + " allowed");
+        Error(_) => stdout.println(who + " denied");
+    }
+}
+report("app");
+alpha_direct();
+report("app after package");
+mut closure = alpha_closure();
+closure();
+alpha_call((): Void => { report("app callback"); });
+mut echoed = alpha_generic(1);
+alpha_task();
+alpha_default();
+beta_direct();
+report("app at end");
+"#;
+    two_package_project(name, app, &package("alpha"), &package("beta"))
+}
+
+#[test]
+fn application_consent_does_not_authorize_a_dependency() {
+    let (project, home) = requester_fixture("requester_application_consent");
+    seed_shared_value_consent(&project, &home, "local");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "app allowed\n\
+         alpha direct denied\n\
+         app after package allowed\n\
+         alpha closure denied\n\
+         app callback allowed\n\
+         alpha after callback denied\n\
+         alpha generic denied\n\
+         alpha task denied\n\
+         alpha default denied\n\
+         beta direct denied\n\
+         app at end allowed\n"
+    );
+}
+
+#[test]
+fn dependency_consent_authorizes_neither_the_application_nor_another_dependency() {
+    let (project, home) = requester_fixture("requester_dependency_consent");
+    seed_shared_value_consent(&project, &home, "acme.alpha");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "app denied\n\
+         alpha direct allowed\n\
+         app after package denied\n\
+         alpha closure allowed\n\
+         app callback denied\n\
+         alpha after callback allowed\n\
+         alpha generic allowed\n\
+         alpha task allowed\n\
+         alpha default allowed\n\
+         beta direct denied\n\
+         app at end denied\n"
+    );
+}
+
+/// Each way of reaching a dependency's native `_exit`, which ends the process
+/// with status 7 if it ever runs.
+fn native_consent_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"extern "C" fn _exit(status: Int32): Void;
+share fn quit(): Void { unsafe { commit { _exit(7); } } }
+share fn quitter(): Fn() => Void { return (): Void => { quit(); }; }
+share fn quit_generic<T>(value: T): T { unsafe { commit { _exit(7); } } return value; }
+share fn quit_status(status: Int32): Int32 { unsafe { commit { _exit(status); } } return status; }
+"#;
+    let app = r#"import { quit, quitter, quit_generic, quit_status } from acme.alpha;
+import { stdout } from std.io;
+try { quit(); } catch PermissionDeniedError(_) { stdout.println("direct denied"); }
+mut closure = quitter();
+try { closure(); } catch PermissionDeniedError(_) { stdout.println("closure denied"); }
+try { mut echoed = quit_generic(1); } catch PermissionDeniedError(_) { stdout.println("generic denied"); }
+try { mut sum = 1 + quit_status(7); } catch PermissionDeniedError(_) { stdout.println("expression denied"); }
+try { unsafe { commit { _exit(7); } } } catch PermissionDeniedError(_) { stdout.println("dependency declaration denied"); }
+stdout.println("finished");
+"#;
+    let (project, home) = two_package_project(name, app, alpha, "");
+    let manifest = project.join("vendor/alpha/.zkinit");
+    let source = std::fs::read_to_string(&manifest).unwrap().replace(
+        "requires { environment.read; }",
+        "requires { native.call; }",
+    );
+    std::fs::write(&manifest, source).unwrap();
+    relock(&project, &home);
+    (project, home)
+}
+
+fn relock(project: &Path, home: &Path) {
+    let output = TestCommand::new(compiler())
+        .arg("install")
+        .current_dir(project)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("lock the edited dependency");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn run_native_consent_fixture(project: &Path, home: &Path) -> std::process::Output {
+    TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(project)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .output()
+        .expect("run the native consent fixture")
+}
+
+#[test]
+fn a_dependency_native_call_never_runs_without_consent() {
+    let (project, home) = native_consent_fixture("native_call_denied");
+    // Consent given to the application is not the dependency's.
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?} {stderr}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "direct denied\n\
+         closure denied\n\
+         generic denied\n\
+         expression denied\n\
+         dependency declaration denied\n\
+         finished\n"
+    );
+    assert!(
+        stderr.contains("denied native.call for native functions (requested by acme.alpha"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_approved_dependency_native_call_runs() {
+    let (project, home) = native_consent_fixture("native_call_approved");
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("acme.alpha").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    assert_eq!(
+        output.status.code(),
+        Some(7),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+fn permissions_report(project: &Path, home: &Path, command: &str) -> String {
+    let output = TestCommand::new(compiler())
+        .args(["permissions", command, "."])
+        .current_dir(project)
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run a permissions report");
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn inspection_and_diff_report_added_and_removed_native_declarations() {
+    let (project, home) = native_consent_fixture("native_declaration_report");
+    let inspected = permissions_report(&project, &home, "inspect");
+    assert!(
+        inspected.contains("Native declarations:\n  acme.alpha\n    _exit\n"),
+        "{inspected}"
+    );
+
+    // The launcher hands the declarations to the runtime, which signs them
+    // into every approval it saves.
+    let runtime = zirk_cli::approvals::runtime_environment_for_path(&project)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        std::fs::read_to_string(&runtime["ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE"]).unwrap(),
+        r#"{"acme.alpha":["_exit"]}"#
+    );
+    let seeded = {
+        let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+        scopes.of_mut("acme.alpha").native_call = true;
+        scopes
+            .native_declarations
+            .insert("acme.alpha".into(), ["_exit".into()].into());
+        scopes
+    };
+    seed_exact_test_consent_with_scopes(&project, &home, seeded);
+    let unchanged = permissions_report(&project, &home, "diff");
+    assert!(
+        unchanged.contains("Native declarations since the last approval:\n  (no changes)\n"),
+        "{unchanged}"
+    );
+
+    let source = project.join("vendor/alpha/src/package.zrk");
+    let original = std::fs::read_to_string(&source).unwrap();
+    std::fs::write(
+        &source,
+        format!("{original}extern \"C\" fn getpid(): Int32;\n"),
+    )
+    .unwrap();
+    relock(&project, &home);
+    let added = permissions_report(&project, &home, "diff");
+    assert!(added.contains("  added: getpid (acme.alpha)\n"), "{added}");
+    assert!(!added.contains("removed:"), "{added}");
+
+    std::fs::write(&source, "package acme.alpha;\n").unwrap();
+    relock(&project, &home);
+    let removed = permissions_report(&project, &home, "diff");
+    assert!(
+        removed.contains("  removed: _exit (acme.alpha)\n"),
+        "{removed}"
+    );
+    assert!(!removed.contains("added:"), "{removed}");
+}
+
+#[test]
+#[cfg(unix)]
+fn permission_reports_keep_hostile_text_on_its_own_line() {
+    let hostile = "x\n  forged: line\u{1b}[2J\u{2028}\u{202e}y";
+    let visible = r"x\n  forged: line\u{1b}[2J\u{2028}\u{202e}y";
+    let (project, home) = two_package_project("hostile_report_text", "", "", "");
+    let manifest = project.join(".zkinit");
+    let source = std::fs::read_to_string(&manifest)
+        .unwrap()
+        .replace("requester.fixture", "requester\u{202e}fixture");
+    std::fs::write(&manifest, source).unwrap();
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").environment_read = [hostile.to_owned()].into();
+    scopes.of_mut(hostile).environment_read = ["VALUE".into()].into();
+    scopes
+        .native_declarations
+        .insert(hostile.into(), [hostile.to_owned()].into());
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+
+    let mut reports = String::new();
+    for command in ["inspect", "diff"] {
+        let report = permissions_report(&project, &home, command);
+        assert!(report.contains(visible), "{command}: {report}");
+        reports.push_str(&report);
+    }
+    // Revoking writes the saved scopes to history, with the acting user.
+    let revoke = TestCommand::new(compiler())
+        .args(["permissions", "revoke", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("USER", hostile)
+        .output()
+        .expect("revoke the seeded consent");
+    assert!(revoke.status.success());
+    reports.push_str(&String::from_utf8_lossy(&revoke.stdout));
+    let history = permissions_report(&project, &home, "history");
+    assert!(history.contains(&format!("by {visible} ")), "{history}");
+    reports.push_str(&history);
+
+    assert!(reports.contains(r"requester\u{202e}fixture"), "{reports}");
+    assert!(
+        !reports.contains(['\u{1b}', '\u{2028}', '\u{202e}']),
+        "{reports:?}"
+    );
+    assert!(
+        !reports
+            .lines()
+            .any(|line| line.trim_start().starts_with("forged")),
+        "{reports}"
+    );
+}
+
+fn run_zirk(directory: &Path, home: &Path, args: &[&str]) -> std::process::Output {
+    TestCommand::new(compiler())
+        .args(args)
+        .current_dir(directory)
+        .env_clear()
+        .env("HOME", home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .env("PATH", std::env::var_os("PATH").expect("toolchain PATH"))
+        .env("SHARED_VALUE", "present")
+        .output()
+        .expect("run zirk")
+}
+
+fn expect_success(output: &std::process::Output) {
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// Publishes `acme.pre` as a `.zpkg` and returns the workspace holding it and
+/// an application `app/` whose `main.zrk` is `app_source`.
+fn precompiled_package_fixture(
+    name: &str,
+    requires: &str,
+    package_source: &str,
+    app_source: &str,
+) -> (PathBuf, PathBuf) {
+    let root = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(root.join("pre/src")).unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("pre/.zkinit"),
+        format!("project {{ name: \"acme.pre\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n{requires}"),
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("pre/src/package.zrk"),
+        format!("package acme.pre;\n{package_source}"),
+    )
+    .unwrap();
+    expect_success(&run_zirk(&root.join("pre"), &home, &["install"]));
+    expect_success(&run_zirk(
+        &root,
+        &home,
+        &["package", "create", "pre", "--output", "pre.zpkg"],
+    ));
+    std::fs::write(
+        root.join("app/.zkinit"),
+        "project { name: \"precompiled.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\nrequires { environment.read; }\ndependencies { acme.pre: { from: \"path:../pre.zpkg\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("app/src/main.zrk"), app_source).unwrap();
+    expect_success(&run_zirk(&root.join("app"), &home, &["install"]));
+    (root, home)
+}
+
+/// Replaces the artifact dependency with an unpacked copy whose compiled
+/// sidecar and manifest the caller may edit, as a hand-made package could.
+fn unpack_precompiled_dependency(
+    root: &Path,
+    home: &Path,
+    edit: impl FnOnce(&mut serde_json::Value, &mut String),
+) {
+    let artifact = zirk_cli::zpkg::decode(&std::fs::read(root.join("pre.zpkg")).unwrap()).unwrap();
+    let unpacked = root.join("unpacked");
+    zirk_cli::zpkg::materialize_api_package(&artifact, &unpacked).unwrap();
+    let sidecar = unpacked.join(".zirk/portable.ir.json");
+    let mut envelope: serde_json::Value =
+        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
+    let mut manifest = std::fs::read_to_string(unpacked.join(".zkinit")).unwrap();
+    edit(&mut envelope, &mut manifest);
+    std::fs::write(&sidecar, serde_json::to_vec(&envelope).unwrap()).unwrap();
+    std::fs::write(unpacked.join(".zkinit"), manifest).unwrap();
+    let app = root.join("app/.zkinit");
+    let source = std::fs::read_to_string(&app)
+        .unwrap()
+        .replace("path:../pre.zpkg", "path:../unpacked");
+    std::fs::write(&app, source).unwrap();
+    expect_success(&run_zirk(&root.join("app"), home, &["install"]));
+}
+
+const PRECOMPILED_READER: &str = "import { Env } from std.environment;\nshare fn probe(): String { return match Env.get(\"SHARED_VALUE\") { Ok(_) => \"allowed\", Error(_) => \"denied\" }; }\n";
+const PRECOMPILED_READER_APP: &str =
+    "import { probe } from acme.pre;\nimport { stdout } from std.io;\nstdout.println(probe());\n";
+
+fn precompiled_read_with_consent_for(root: &Path, home: &Path, requester: &str) -> String {
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut(requester).environment_read = ["SHARED_VALUE".into()].into();
+    seed_exact_test_consent_with_scopes(&root.join("app"), home, scopes);
+    let output = run_zirk(&root.join("app"), home, &["run", "."]);
+    expect_success(&output);
+    String::from_utf8_lossy(&output.stdout).into_owned()
+}
+
+#[test]
+fn a_precompiled_package_reads_only_with_its_own_consent() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_read",
+        "requires { environment.read; }\n",
+        PRECOMPILED_READER,
+        PRECOMPILED_READER_APP,
+    );
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "local"),
+        "denied\n"
+    );
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "acme.pre"),
+        "allowed\n"
+    );
+
+    // Whatever the sidecar says about its own files, the consumer decides.
+    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+        envelope["module"]["source_packages"] =
+            serde_json::json!({ "0": "local", "1": "local", "2": "local" });
+        envelope["module"]["requester"] = serde_json::json!("local");
+    });
+    assert_eq!(
+        precompiled_read_with_consent_for(&root, &home, "local"),
+        "denied\n"
+    );
+}
+
+#[test]
+fn a_precompiled_package_cannot_bring_native_code() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_native",
+        "requires { native.call; }\n",
+        "extern \"C\" fn _exit(status: Int32): Void;\nshare fn probe(): String { unsafe { commit { _exit(7); } } return \"ran\"; }\n",
+        PRECOMPILED_READER_APP,
+    );
+    let refused = |expected: &str| {
+        let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert_ne!(output.status.code(), Some(7), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    refused("cannot call native functions from a precompiled package yet");
+
+    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+        *manifest = manifest.replace("native.call;", "");
+    });
+    refused("uses native functions without requiring `native.call`");
+}
+
+#[test]
+fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_entry_points",
+        "requires { environment.read; }\n",
+        PRECOMPILED_READER,
+        PRECOMPILED_READER_APP,
+    );
+    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+        envelope["module"]["externs"]
+            .as_array_mut()
+            .unwrap()
+            .push(serde_json::json!({
+                "name": "zirk_rt_permission_requester_swap",
+                "params": [],
+                "return_type": "Void"
+            }));
+    });
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success());
+    assert!(stderr.contains("reserved runtime entry point"), "{stderr}");
+}
+
+#[test]
+fn collection_count_follows_allocated_memory_with_a_large_live_set() {
+    let source = "import { stdout } from std.io;\n\
+        class Node { next: Node?; value: Int32; construct(next: Node?, value: Int32) { this.next = next; this.value = value; } }\n\
+        class Churn { value: Int32; construct(value: Int32) { this.value = value; } }\n\
+        fn main(): Void {\n\
+            mut head: Node = Node(null, -1);\n\
+            mut i = 0;\n\
+            while i < 30000 { head = Node(head, i); i = i + 1; }\n\
+            i = 0;\n\
+            while i < 3000 { mut discarded = Churn(i); i = i + 1; }\n\
+            stdout.println(head.value);\n\
+        }";
+
+    let output = zirk_with_env(source, "gc_collection_count", &[("ZIRK_GC_TRACE", "1")]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "29999\n");
+    let collections = output.stderr.matches("[zirk-gc] collection").count();
+    assert!(
+        (1..50).contains(&collections),
+        "expected a number of collections proportional to allocated memory, got {collections}"
+    );
+}
+
+#[test]
+fn map_operations_in_a_long_loop_use_bounded_stack_in_the_root_and_in_a_task() {
+    let source = r#"import { stdout } from std.io;
+fn churn(): Int32 {
+    mut values: Map<Int32, Int32> = Map();
+    mut total = 0;
+    mut i = 0;
+    while i < 1000000 {
+        values.set(i % 64, i);
+        total = total + (values.get(i % 64) ?? 0) - i + 1;
+        i = i + 1;
+    }
+    return total;
+}
+fn main(): Void {
+    stdout.println(churn());
+    concurrent {
+        inmut in_task: Int32 = churn();
+    }
+    stdout.println(in_task);
+}
+"#;
+    let output = zirk_with_env(source, "map_loop_bounded_stack", &[]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "1000000\n1000000\n");
+}
+
+#[test]
+fn program_declarations_may_share_a_name_with_unimported_library_declarations() {
+    let source = r#"import { stdout } from std.io;
+import { HTTPResponse } from std.http;
+import { TimeZone } from std.time;
+class Clock {
+    construct() { }
+}
+class HTTPHeaders {
+    construct() { }
+    hour(): Int32 { return 8; }
+}
+enum HTTPStatus { Ready, Done }
+contract HTTPJsonParsable { label(): String; }
+class Tag implements HTTPJsonParsable {
+    construct() { }
+    label(): String { return "tag"; }
+}
+type HTTPStreamResponse = Int32;
+fn decode_json(value: HTTPStreamResponse): String {
+    return "decoded {value}";
+}
+fn status_text(status: HTTPStatus): String {
+    return match status { HTTPStatus.Ready => "ready"; HTTPStatus.Done => "done"; };
+}
+fn main(): Void {
+    stdout.println(HTTPHeaders().hour().to_string());
+    stdout.println(status_text(HTTPStatus.Done));
+    stdout.println(Tag().label());
+    stdout.println("{decode_json(7)}");
+    inmut bytes: Array<Byte> = [1, 2, 3];
+    match HTTPResponse.try_from_bytes(200, bytes) {
+        Ok(response) => match response.bytes() {
+            Ok(body) => stdout.println(body.length.to_string());
+            Error(_) => stdout.println("no body");
+        };
+        Error(_) => stdout.println("no response");
+    };
+}
+main();
+"#;
+    let output = zirk_with_env(source, "isolated_library_names", &[]);
+
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "8\ndone\ntag\ndecoded 7\n3\n");
+}
+
+#[test]
+fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() {
+    let source = "import { HTTPHeaders } from std.http;\n\
+        class HTTPHeaders { construct() { } }\n";
+    let output = zirk_with_env(source, "imported_library_name_conflict", &[]);
+
+    assert_ne!(output.status, 0);
+    assert!(
+        output.stderr.contains("E0421"),
+        "stderr:\n{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn a_void_static_method_of_an_imported_class_is_a_statement() {
+    let dir = workspace("imported_static_void");
+    std::fs::write(
+        dir.join("log.zrk"),
+        "import { stdout } from std.io;\n\
+         share class Log { static line(text: String): Void { stdout.println(text); } }\n\
+         share class Box<T> { static open(): Void { stdout.println(\"open\"); } }\n",
+    )
+    .expect("write the imported module");
+    let file = dir.join("main.zrk");
+    write_entry(
+        &file,
+        "import { Log, Box } from \"./log\";\n\
+         fn main(): Void { Log.line(\"imported\"); Box.open(); }\n",
+    )
+    .expect("write the entry module");
+
+    let output = TestCommand::new(compiler())
+        .args(["run", "main.zrk"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "imported\nopen\n");
+}
+
+/// The browser interpreter has no job handles, so this case is native only.
+#[test]
+fn a_narrowed_field_cleared_by_a_task_is_tested_again() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         class Box { mut text: String?; construct(text: String?) { this.text = text; } }\n\
+         fn cleared(box: Box): Boolean { box.text = null; return true; }\n\
+         fn main(): Void {\n\
+             mut box: Box = Box(\"one\");\n\
+             inmut alias = box;\n\
+             if box.text != null {\n\
+                 concurrent { mut done: Boolean = cleared(alias); }\n\
+                 try { mut text: String = box.text; stdout.println(text); }\n\
+                 catch InvalidCastError(_) { stdout.println(\"cleared\"); }\n\
+             }\n\
+         }\n\
+         main();\n",
+        "narrowed_field_task",
+        &[],
+    );
+
+    assert_eq!(normalize(&output.stdout), "cleared\n", "{}", output.stderr);
+}
+
+#[test]
+fn a_precompiled_package_keeps_its_names_apart_from_the_programs() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_clash",
+        "",
+        "share class Label { inmut text: String; construct(text: String) { this.text = text; } show(): String { return this.text; } }\n\
+         share fn describe(): String { return \"library\"; }\n\
+         share fn labelled(): String { return Label(describe()).show(); }\n",
+        "import { labelled } from acme.pre;\n\
+         import { stdout } from std.io;\n\
+         class Label { show(): String { return \"program label\"; } }\n\
+         fn describe(): String { return \"program\"; }\n\
+         stdout.println(labelled());\n\
+         stdout.println(describe());\n\
+         stdout.println(Label().show());\n",
+    );
+
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "library\nprogram\nprogram label\n"
+    );
+}
+
+#[test]
+fn a_program_contract_named_like_a_library_contract_is_the_programs_own() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         contract JSONCodec<T> { code(): String; }\n\
+         contract EnvironmentParsable<T> { parsed(): String; }\n\
+         trait Stringifiable { label(): String; }\n\
+         class Item implements JSONCodec<Item>, EnvironmentParsable<Item>, Stringifiable {\n\
+             code(): String { return \"code\"; }\n\
+             parsed(): String { return \"parsed\"; }\n\
+             label(): String { return \"label\"; }\n\
+         }\n\
+         fn main(): Void {\n\
+             inmut item = Item();\n\
+             stdout.println(item.code());\n\
+             stdout.println(item.parsed());\n\
+             stdout.println(item.label());\n\
+         }\n\
+         main();\n",
+        "own_library_contract_names",
+        &[],
+    );
+
+    assert_eq!(
+        normalize(&output.stdout),
+        "code\nparsed\nlabel\n",
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
+fn a_library_contract_is_recognized_beside_a_program_contract_of_its_name() {
+    let dir = workspace("library_contract_beside_own");
+    std::fs::create_dir_all(dir.join("shapes/src")).unwrap();
+    std::fs::create_dir_all(dir.join("app/src")).unwrap();
+    std::fs::write(
+        dir.join("shapes/.zkinit"),
+        "project { name: \"acme.shapes\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("shapes/src/package.zrk"),
+        "package acme.shapes;\n\
+         import { JSONCodec, JSON } from std.json;\n\
+         import { Stringifiable } from std.io;\n\
+         share class Point implements JSONCodec<Point> { inmut x: Int32; construct(x: Int32) { this.x = x; } }\n\
+         share class Tag implements Stringifiable { construct() {} #override to_string(): String { return \"a tag\"; } }\n\
+         share fn encoded(): String { try { return JSON.stringify(Point(4)); } catch JsonConversionError(_) { return \"error\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/.zkinit"),
+        "project { name: \"contracts.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.shapes: { from: \"path:../shapes\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        dir.join("app/src/main.zrk"),
+        "import { encoded, Tag } from acme.shapes;\n\
+         import { stdout } from std.io;\n\
+         contract JSONCodec<T> { code(): String; }\n\
+         trait Stringifiable { label(): String; }\n\
+         stdout.println(encoded());\n\
+         stdout.println(Tag());\n",
+    )
+    .unwrap();
+    let home = workspace("library_contract_beside_own_home");
+    expect_success(&run_zirk(&dir.join("app"), &home, &["install"]));
+
+    let output = run_zirk(&dir.join("app"), &home, &["run", "."]);
+
+    expect_success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "{\"x\":4}\na tag\n"
+    );
+}
+
+#[test]
+fn a_programs_enum_named_like_a_library_enum_has_none_of_its_members() {
+    let output = zirk_with_env(
+        "import { stdout } from std.io;\n\
+         enum HTTPStatus { Fine }\n\
+         fn main(): Void { stdout.println(HTTPStatus.Fine.code); }\n\
+         main();\n",
+        "own_http_status",
+        &[],
+    );
+
+    assert_ne!(output.status, 0, "{}", output.stdout);
+    assert!(output.stderr.contains("error[E"), "{}", output.stderr);
 }

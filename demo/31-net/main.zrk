@@ -15,3 +15,5 @@ fn main(): Void {
         Error(error) => stderr.println(error);
     }
 }
+
+main();

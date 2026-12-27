@@ -25,9 +25,11 @@
 //! Phase 1 design.
 
 pub mod atomic;
+mod dominators;
 mod ir;
 mod layout;
 mod lower;
+pub mod runtime_externs;
 mod unions;
 mod verify;
 

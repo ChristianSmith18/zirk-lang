@@ -9,3 +9,5 @@ fn compute(): Int32 {
 fn main(): Void {
     stdout.println(Thread.run(compute));
 }
+
+main();
