@@ -82,7 +82,10 @@ A build maintained specifically so that `inkwell` works on Windows is used, comp
 https://github.com/TyrsDev/llvm-package-windows/releases/tag/v20.1.8
 
   LLVM-20.1.8-win64.7z
+  SHA-256 3c662dd6ce77310b2f7b8c44cb0eb996fe75afd91ac45a86f75f81000821e7d8
 ```
+
+Check the digest with `Get-FileHash` before extracting. CI checks every toolchain download the same way, against the digests declared at the top of `.github/workflows/`.
 
 Extract to `C:\LLVM` and set the variable with **forward slashes**:
 
