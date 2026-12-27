@@ -475,8 +475,13 @@ fn source_text_cannot_drive_the_terminal() {
     let dir = workspace("query-hostile");
     let raw: String = HOSTILE.iter().collect();
     let file = format!("h{raw}.zrk");
+    // The lexer rejects a bidirectional control in a source, so only the file
+    // name can carry one.
+    let written: String = HOSTILE.iter().filter(|c| **c != '\u{202e}').collect();
+    let written_shown = HOSTILE_SHOWN.replace("\\u{202e}", "");
+    assert_ne!(written_shown, HOSTILE_SHOWN);
     let source = format!(
-        "/// Doc {raw} end.\nshare fn greet(name: String = \"{raw}\"): Void {{}}\n\
+        "/// Doc {written} end.\nshare fn greet(name: String = \"{written}\"): Void {{}}\n\
          fn main(): Void {{\n    greet();\n}}\n"
     );
     std::fs::write(dir.join(&file), source).unwrap();
@@ -487,7 +492,7 @@ fn source_text_cannot_drive_the_terminal() {
         assert!(output.status.success(), "{}", text(&output.stderr));
         let shown = harmless(&output.stdout);
         assert!(
-            shown.contains(&format!("/// Doc {HOSTILE_SHOWN} end.\n")),
+            shown.contains(&format!("/// Doc {written_shown} end.\n")),
             "{shown}"
         );
         // The file name, in the location.
@@ -505,13 +510,13 @@ fn source_text_cannot_drive_the_terminal() {
             assert_eq!(value["target"], file);
             &value["declarations"][0]
         };
-        assert_eq!(declaration["documentation"], format!("Doc {raw} end."));
+        assert_eq!(declaration["documentation"], format!("Doc {written} end."));
         let location = if args[0] == "info" {
             &declaration["definition"]
         } else {
             assert_eq!(
                 declaration["signature"],
-                format!("share fn greet(name: String = \"{raw}\"): Void")
+                format!("share fn greet(name: String = \"{written}\"): Void")
             );
             &declaration["location"]
         };
