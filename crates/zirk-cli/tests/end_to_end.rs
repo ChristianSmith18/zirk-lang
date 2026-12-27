@@ -8749,6 +8749,273 @@ fn main(): Void {{
     );
 }
 
+/// Runs `source` as a project allowed to listen on one loopback port.
+fn spawn_listening_fixture(name: &str, port: u16, source: &str) -> std::process::Child {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"{}\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nlisten: {{ addresses: [\"127.0.0.1:{port}\"]; during: runtime; }}\n}}\n}}\n",
+            name.replace('_', ".")
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    seed_exact_test_consent(&project, &home);
+    TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start compiled Zirk HTTP server")
+}
+
+fn free_loopback_port() -> u16 {
+    std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port()
+}
+
+fn connect_to_fixture(port: u16) -> std::net::TcpStream {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let stream = loop {
+        match std::net::TcpStream::connect(("127.0.0.1", port)) {
+            Ok(stream) => break stream,
+            Err(_) if std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(25));
+            }
+            Err(error) => panic!("could not connect to the fixture: {error}"),
+        }
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(30)))
+        .unwrap();
+    stream
+}
+
+fn send_get(stream: &mut std::net::TcpStream) {
+    stream
+        .write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+}
+
+/// Everything the server sends before it closes the connection.
+fn read_until_closed(stream: &mut std::net::TcpStream) -> String {
+    let mut bytes = Vec::new();
+    let mut chunk = [0; 1024];
+    loop {
+        match stream.read(&mut chunk) {
+            Ok(0) => break,
+            Ok(count) => bytes.extend_from_slice(&chunk[..count]),
+            Err(error) if error.kind() == std::io::ErrorKind::ConnectionReset => break,
+            Err(error) => panic!("the server did not close the connection: {error}"),
+        }
+    }
+    String::from_utf8_lossy(&bytes).into_owned()
+}
+
+fn fixture_stdout(child: std::process::Child) -> String {
+    let output = wait_within_limit(child).unwrap();
+    assert!(
+        output.status.success(),
+        "stdout: {}; stderr: {}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    normalize(&String::from_utf8_lossy(&output.stdout))
+}
+
+#[test]
+fn bundled_http_server_isolates_idle_and_malformed_connections() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_many(listener, 4, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_isolation", port, &source);
+
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut malformed = connect_to_fixture(port);
+    malformed.write_all(b"not a request\r\n\r\n").unwrap();
+    for _ in 0..2 {
+        let mut client = connect_to_fixture(port);
+        send_get(&mut client);
+        let response = read_until_closed(&mut client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "requests waited for the idle peer: {:?}",
+        opened.elapsed()
+    );
+    read_until_closed(&mut malformed);
+    // The default header deadline releases the idle connection.
+    read_until_closed(&mut idle);
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(20),
+        "the idle peer was held for {:?}",
+        opened.elapsed()
+    );
+
+    assert_eq!(fixture_stdout(child), "served 4\n");
+}
+
+#[test]
+fn bundled_http_server_handler_limit_of_one_serves_one_request_at_a_time() {
+    let port = free_loopback_port();
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer, HTTPServerControl, HTTPServerOptions }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{
+    stdout.println("start");
+    Timer.sleep(200ms);
+    stdout.println("end");
+    return HTTPResponse.from_text(200, "ok");
+}}
+fn main(): Void {{
+    match HTTPServerOptions.create(max_connections: 3, max_handler_tasks: 1, header_timeout_ms: 1500) {{
+        Error(_) => stdout.println("options failed");
+        Ok(options) => {{
+            match HTTPServerControl.create() {{
+                Error(_) => stdout.println("control failed");
+                Ok(control) => serve(control, options);
+            }}
+        }}
+    }}
+}}
+fn serve(control: HTTPServerControl, options: HTTPServerOptions): Void {{
+    match HTTPServer.bind("tcp://127.0.0.1:{port}") {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_until_shutdown(listener, control, options, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#
+    );
+    let child = spawn_listening_fixture("http_server_one_handler", port, &source);
+
+    let mut idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut first = connect_to_fixture(port);
+    let mut second = connect_to_fixture(port);
+    send_get(&mut first);
+    send_get(&mut second);
+    for client in [&mut first, &mut second] {
+        let response = read_until_closed(client);
+        assert!(response.starts_with("HTTP/1.1 200 OK\r\n"), "{response}");
+    }
+    read_until_closed(&mut idle);
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "the configured header deadline was not applied: {:?}",
+        opened.elapsed()
+    );
+
+    assert_eq!(fixture_stdout(child), "start\nend\nstart\nend\nserved 3\n");
+}
+
+#[test]
+fn bundled_https_server_completes_handshakes_independently() {
+    let port = free_loopback_port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let byte_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let source = format!(
+        r#"
+import {{ HTTPRequest, HTTPResponse, HTTPServer }} from std.http;
+import {{ stdout }} from std.io;
+fn respond(_request: HTTPRequest): HTTPResponse {{ return HTTPResponse.from_text(200, "ok"); }}
+fn main(): Void {{
+    mut cert: Array<Byte> = [{certificate}];
+    mut key: Array<Byte> = [{private_key}];
+    mut chain: Array<Array<Byte>> = [cert];
+    match HTTPServer.bind_tls("tcp://127.0.0.1:{port}", chain, key) {{
+        Error(_) => stdout.println("bind failed");
+        Ok(listener) => {{
+            match HTTPServer.serve_tls_many_connections(listener, 3, respond) {{
+                Ok(count) => stdout.println("served " + count.to_string());
+                Error(_) => stdout.println("serving failed");
+            }}
+        }}
+    }}
+}}
+"#,
+        certificate = byte_literal(certificate),
+        private_key = byte_literal(private_key),
+    );
+    let child = spawn_listening_fixture("https_server_isolation", port, &source);
+
+    // One peer never starts its handshake and one sends something else.
+    let idle = connect_to_fixture(port);
+    let opened = std::time::Instant::now();
+    let mut plaintext = connect_to_fixture(port);
+    send_get(&mut plaintext);
+
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
+    let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+    roots
+        .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+            root.to_vec(),
+        ))
+        .unwrap();
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
+    );
+    let name =
+        tokio_rustls::rustls::pki_types::ServerName::try_from("localhost".to_owned()).unwrap();
+    let connection = tokio_rustls::rustls::ClientConnection::new(config, name).unwrap();
+    let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, connect_to_fixture(port));
+    tls.write_all(b"GET / HTTP/1.1\r\nHost: localhost\r\n\r\n")
+        .unwrap();
+    let mut status = [0; 17];
+    tls.read_exact(&mut status).unwrap();
+    assert_eq!(&status, b"HTTP/1.1 200 OK\r\n");
+    assert!(
+        opened.elapsed() < std::time::Duration::from_secs(8),
+        "the request waited for the other handshakes: {:?}",
+        opened.elapsed()
+    );
+    drop(tls);
+    drop(idle);
+
+    assert_eq!(fixture_stdout(child), "served 3\n");
+}
+
 #[test]
 fn bundled_http_server_long_lived_loop_serves_until_cancelled_and_releases_listener() {
     let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();

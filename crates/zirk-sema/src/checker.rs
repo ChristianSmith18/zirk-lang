@@ -842,6 +842,8 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.http.server.serve_once"
         | "std.http.server.serve_tls_once"
         | "std.http.server.serve_tls_requests"
+        | "std.http.server.serve_listener"
+        | "std.http.server.serve_tls_listener"
         | "std.http.server.websocket_serve_once"
         | "std.http.server.websocket_serve_tls_once" => &["network.listen"],
         "std.http.server.serve_http3" | "std.http.server.websocket_serve_http3_once" => {

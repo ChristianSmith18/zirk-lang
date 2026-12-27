@@ -11071,7 +11071,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         InstKind::HttpServerServeOnce { .. }
         | InstKind::HttpServerControlCreate
         | InstKind::HttpServerControlRequestShutdown { .. } => BrowserSupport::Excluded,
-        InstKind::HttpServerServeHttp3 { .. }
+        InstKind::HttpServerServeListener { .. }
+        | InstKind::HttpServerServeHttp3 { .. }
         | InstKind::HttpServerWebSocketServeHttp3Once { .. } => BrowserSupport::Excluded,
         InstKind::HttpServerWebSocketServeOnce { .. } => BrowserSupport::Excluded,
         InstKind::ConstString(_)

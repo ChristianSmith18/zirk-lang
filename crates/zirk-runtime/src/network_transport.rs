@@ -1639,8 +1639,23 @@ impl TlsListener {
     /// cancellation-safe; shutdown does not consume the listener.
     pub fn accept_until_shutdown(
         &self,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
+        shutdown: tokio::sync::watch::Receiver<bool>,
     ) -> Result<Option<(TlsServerStream, SocketAddr)>, NetworkTransportError> {
+        let Some(pending) = self.accept_pending_until_shutdown(shutdown.clone())? else {
+            return Ok(None);
+        };
+        let peer = pending.peer;
+        Ok(pending
+            .handshake_until_shutdown(DEFAULT_NETWORK_TIMEOUT, shutdown)?
+            .map(|stream| (stream, peer)))
+    }
+
+    /// Accepts the TCP connection of one peer and leaves its handshake to the
+    /// caller, so a slow handshake never holds up admission.
+    pub(crate) fn accept_pending_until_shutdown(
+        &self,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<PendingTlsStream>, NetworkTransportError> {
         if *shutdown.borrow() {
             return Ok(None);
         }
@@ -1652,14 +1667,46 @@ impl TlsListener {
                 _ = shutdown.changed() => Ok(None),
             }
         }))??;
-        let Some((stream, peer)) = accepted else {
-            return Ok(None);
-        };
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config.0));
+        Ok(accepted.map(|(stream, peer)| PendingTlsStream {
+            stream,
+            peer,
+            acceptor: tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config.0)),
+        }))
+    }
+}
+
+/// An accepted TCP connection whose TLS handshake has not run yet.
+pub(crate) struct PendingTlsStream {
+    stream: TokioTcpStream,
+    peer: SocketAddr,
+    acceptor: tokio_rustls::TlsAcceptor,
+}
+
+impl PendingTlsStream {
+    pub(crate) fn handshake(
+        self,
+        timeout: Duration,
+    ) -> Result<TlsServerStream, NetworkTransportError> {
+        // The sender lives until the handshake ends, so this never fires.
+        let (_keep, never) = tokio::sync::watch::channel(false);
+        self.handshake_until_shutdown(timeout, never)?
+            .ok_or(NetworkTransportError::Cancelled)
+    }
+
+    fn handshake_until_shutdown(
+        self,
+        timeout: Duration,
+        mut shutdown: tokio::sync::watch::Receiver<bool>,
+    ) -> Result<Option<TlsServerStream>, NetworkTransportError> {
+        let Self {
+            stream,
+            peer,
+            acceptor,
+        } = self;
         let handshake = map_wait(crate::network_future::block_on_current(async move {
             crate::network_future::spawn_on_reactor(async move {
                 tokio::select! {
-                    result = tokio::time::timeout(DEFAULT_NETWORK_TIMEOUT, acceptor.accept(stream)) => {
+                    result = tokio::time::timeout(timeout, acceptor.accept(stream)) => {
                         result
                             .map_err(|_| NetworkTransportError::Timeout)?
                             .map_err(|_| NetworkTransportError::TlsHandshake)
@@ -1671,7 +1718,7 @@ impl TlsListener {
             .await
             .map_err(|_| NetworkTransportError::TlsHandshake)?
         }))??;
-        Ok(handshake.map(|inner| (TlsServerStream { inner, peer }, peer)))
+        Ok(handshake.map(|inner| TlsServerStream { inner, peer }))
     }
 }
 

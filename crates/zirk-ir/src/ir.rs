@@ -2591,6 +2591,23 @@ pub enum InstKind {
         response_class_id: u32,
         enum_id: u32,
     },
+    /// Serves the connections of a TCP or TLS listener concurrently within the
+    /// given bounds, invoking its callback on one task per connection.
+    HttpServerServeListener {
+        listener_handle: Operand,
+        secure: bool,
+        control_handle: Operand,
+        max_accepted: Operand,
+        max_connections: Operand,
+        max_handlers: Operand,
+        header_timeout_ms: Operand,
+        drain_timeout_ms: Operand,
+        callback: Operand,
+        callback_layout: u32,
+        request_class_id: u32,
+        response_class_id: u32,
+        enum_id: u32,
+    },
     /// Binds and serves HTTP/3 on a permission-checked QUIC endpoint, invoking
     /// its callback on the owning Zirk task.
     HttpServerServeHttp3 {

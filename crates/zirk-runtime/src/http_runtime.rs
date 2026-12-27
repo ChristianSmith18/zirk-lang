@@ -99,7 +99,7 @@ impl Default for HttpTimeouts {
 
 const DEFAULT_HTTP_SERVER_TIMEOUTS: HttpTimeouts = HttpTimeouts {
     connect: Duration::from_secs(10),
-    response_headers: Duration::from_secs(30),
+    response_headers: Duration::from_secs(10),
     response_idle: Duration::from_secs(30),
 };
 pub(crate) const DEFAULT_HTTP_SERVER_HANDLER_TIMEOUT: Duration = Duration::from_secs(30);
@@ -5167,11 +5167,30 @@ pub(crate) fn serve_once(
     secure: bool,
     handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
 ) -> Result<(), HttpRuntimeError> {
-    let stream = stream.into();
+    serve_connection(
+        stream.into(),
+        secure,
+        DEFAULT_HTTP_SERVER_TIMEOUTS.response_headers,
+        handler,
+    )
+}
+
+/// Serves the one request of an accepted connection, giving the peer
+/// `header_timeout` to send its headers.
+pub(crate) fn serve_connection(
+    stream: HttpServerIo,
+    secure: bool,
+    header_timeout: Duration,
+    handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
+) -> Result<(), HttpRuntimeError> {
+    let timeouts = HttpTimeouts {
+        response_headers: header_timeout,
+        ..DEFAULT_HTTP_SERVER_TIMEOUTS
+    };
     if stream.negotiated_http2() {
-        return serve_http2_offloaded(stream, secure, handler);
+        return serve_http2_offloaded(stream, secure, header_timeout, handler);
     }
-    serve_once_with_timeouts(stream, secure, DEFAULT_HTTP_SERVER_TIMEOUTS, handler)
+    serve_once_with_timeouts(stream, secure, timeouts, handler)
 }
 
 /// Accepts one HTTP/1.1 WebSocket upgrade at an exact path and dispatches
@@ -5617,16 +5636,22 @@ fn map_network_future(error: crate::network_future::NetworkFutureError) -> HttpR
 fn serve_http2_offloaded(
     stream: HttpServerIo,
     secure: bool,
+    header_timeout: Duration,
     handler: impl FnOnce(HttpRequestValues) -> HttpResponseValues,
 ) -> Result<(), HttpRuntimeError> {
     let owner_executor = crate::executor::current_executor_id();
     let owner_task = crate::executor::current_task();
     let (request_tx, mut request_rx) = tokio::sync::mpsc::channel(1);
+    // Fired with the one response, so the connection closes once it is
+    // delivered instead of staying open for as long as the peer likes.
+    let (shutdown_tx, mut shutdown_rx) = tokio::sync::oneshot::channel();
+    let shutdown_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(shutdown_tx)));
     let server = crate::network_future::spawn_on_reactor(async move {
         let dispatched = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
             let dispatched = Arc::clone(&dispatched);
+            let shutdown_tx = Arc::clone(&shutdown_tx);
             async move {
                 if dispatched.swap(true, std::sync::atomic::Ordering::AcqRel) {
                     return Ok::<_, std::convert::Infallible>(to_hyper_response(simple_response(
@@ -5677,6 +5702,7 @@ fn serve_http2_offloaded(
                 let mut cancellation = RequestCancellationGuard::new(owner_executor, owner_task);
                 let response = response_rx.await;
                 cancellation.disarm();
+                signal_http2_shutdown_after_final_request(&shutdown_tx, 0, 1);
                 match response {
                     Ok(response) => Ok(to_hyper_response(
                         prepare_server_response(response, &accepted)
@@ -5690,18 +5716,30 @@ fn serve_http2_offloaded(
                 }
             }
         });
-        hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
-            .serve_connection(TokioIo::new(stream), service)
-            .await
-            .map_err(|_| HttpRuntimeError::Protocol)
+        let connection =
+            hyper::server::conn::http2::Builder::new(hyper_util::rt::TokioExecutor::new())
+                .serve_connection(TokioIo::new(stream), service);
+        tokio::pin!(connection);
+        tokio::select! {
+            result = &mut connection => result.map_err(|_| HttpRuntimeError::Protocol),
+            signal = &mut shutdown_rx => {
+                if signal.is_ok() {
+                    connection.as_mut().graceful_shutdown();
+                }
+                await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
+            }
+        }
     });
 
-    let Some((request, response_tx)) = crate::network_future::block_on_current(request_rx.recv())
-        .map_err(|error| match error {
-        crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-        crate::network_future::NetworkFutureError::CapacityExceeded => HttpRuntimeError::Transport,
-    })?
-    else {
+    let first = crate::network_future::block_on_current(async {
+        tokio::time::timeout(header_timeout, request_rx.recv()).await
+    })
+    .map_err(map_network_future)?;
+    let Ok(first) = first else {
+        // Dropping the reactor task closes the connection.
+        return Err(HttpRuntimeError::Timeout);
+    };
+    let Some((request, response_tx)) = first else {
         return crate::network_future::block_on_current(server)
             .map_err(|error| match error {
                 crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
@@ -5745,7 +5783,12 @@ pub(crate) fn serve_http2_requests(
         return Err(HttpRuntimeError::Protocol);
     }
     if max_requests == 1 {
-        return serve_http2_offloaded(stream, secure, handler);
+        return serve_http2_offloaded(
+            stream,
+            secure,
+            DEFAULT_HTTP_SERVER_TIMEOUTS.response_headers,
+            handler,
+        );
     }
     serve_http2_many_offloaded(stream, secure, max_requests, handler)
 }
@@ -10085,11 +10128,15 @@ mod tests {
                         listener.accept().await.unwrap().0
                     })
                     .unwrap();
-                    let _result =
-                        serve_http2_offloaded(HttpServerIo::from(accepted), false, move |_| {
+                    let _result = serve_http2_offloaded(
+                        HttpServerIo::from(accepted),
+                        false,
+                        Duration::from_secs(5),
+                        move |_| {
                             handler_called_by_server.store(true, Ordering::SeqCst);
                             simple_response(200, b"handler must not run")
-                        });
+                        },
+                    );
                     assert!(!handler_called.load(Ordering::SeqCst));
                     0
                 });

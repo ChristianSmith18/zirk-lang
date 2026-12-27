@@ -375,6 +375,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::HttpServerControlRequestShutdown { .. }
             | InstKind::HttpRouteMatch { .. }
             | InstKind::HttpServerServeOnce { .. }
+            | InstKind::HttpServerServeListener { .. }
             | InstKind::HttpServerServeHttp3 { .. }
             | InstKind::HttpServerWebSocketServeOnce { .. }
             | InstKind::HttpServerWebSocketServeHttp3Once { .. }
@@ -6481,6 +6482,64 @@ fn verify_instruction(
             }
         }
 
+        InstKind::HttpServerServeListener {
+            listener_handle,
+            secure: _,
+            control_handle,
+            max_accepted,
+            max_connections,
+            max_handlers,
+            header_timeout_ms,
+            drain_timeout_ms,
+            callback,
+            callback_layout,
+            request_class_id,
+            response_class_id,
+            enum_id,
+        } => {
+            expect(
+                inst.ty,
+                IrType::Enum(*enum_id),
+                position,
+                "HttpServerServeListener",
+                report,
+            );
+            for operand in [
+                listener_handle,
+                control_handle,
+                max_accepted,
+                max_connections,
+                max_handlers,
+                header_timeout_ms,
+                drain_timeout_ms,
+            ] {
+                if let Some(actual) = type_of(operand)
+                    && actual != IrType::Int(IntWidth::U64)
+                {
+                    report(format!(
+                        "{position}: HttpServerServeListener receives {} where UInt64 is expected",
+                        actual.as_str()
+                    ));
+                }
+            }
+            let callback_ok =
+                module
+                    .closures
+                    .get(*callback_layout as usize)
+                    .is_some_and(|layout| {
+                        layout.params == vec![IrType::Object(*request_class_id)]
+                            && layout.returns == IrType::Object(*response_class_id)
+                    });
+            if !callback_ok
+                || type_of(callback)
+                    .is_some_and(|actual| actual != IrType::Callable(*callback_layout))
+            {
+                report(format!(
+                    "{position}: HttpServerServeListener callback layout {callback_layout} must accept the request object and return the response object"
+                ));
+            }
+        }
+
         InstKind::HttpServerServeHttp3 {
             endpoint,
             certificate_chain_der,
@@ -10127,6 +10186,26 @@ fn operands_of(kind: &InstKind) -> Vec<Operand> {
             callback,
             ..
         } => vec![*stream_handle, *max_requests, *callback],
+        InstKind::HttpServerServeListener {
+            listener_handle,
+            control_handle,
+            max_accepted,
+            max_connections,
+            max_handlers,
+            header_timeout_ms,
+            drain_timeout_ms,
+            callback,
+            ..
+        } => vec![
+            *listener_handle,
+            *control_handle,
+            *max_accepted,
+            *max_connections,
+            *max_handlers,
+            *header_timeout_ms,
+            *drain_timeout_ms,
+            *callback,
+        ],
         InstKind::HttpServerServeHttp3 {
             endpoint,
             certificate_chain_der,

@@ -14385,6 +14385,84 @@ impl<'a> FunctionLowering<'a> {
                                 span,
                             )
                         }
+                        "std.http.server.serve_listener" | "std.http.server.serve_tls_listener" => {
+                            let IrType::Enum(enum_id) = returns else {
+                                unreachable!("HTTP serving returns a typed Result enum")
+                            };
+                            // An argument may call and so move to another
+                            // block: hold each one until all are lowered.
+                            let listener = self.lower_expr(&e.args[0].value);
+                            let listener_ty = self.type_of_operand(listener);
+                            let IrType::Object(listener_class_id) = listener_ty else {
+                                unreachable!("HTTP serving receives a listener object")
+                            };
+                            let listener_slot = self.spill(listener, listener_ty, span);
+                            let u64_ty = IrType::Int(IntWidth::U64);
+                            let mut slots = [listener_slot; 6];
+                            for (slot, arg) in slots.iter_mut().zip(&e.args[1..7]) {
+                                let value = self.lower_expr_as(&arg.value, u64_ty);
+                                *slot = self.spill(value, u64_ty, span);
+                            }
+                            let callback = self.lower_expr(&e.args[7].value);
+                            let [
+                                control_handle,
+                                max_accepted,
+                                max_connections,
+                                max_handlers,
+                                header_timeout_ms,
+                                drain_timeout_ms,
+                            ] = slots.map(|slot| self.emit(InstKind::Load(slot), u64_ty, span));
+                            let listener =
+                                self.emit(InstKind::Load(listener_slot), listener_ty, span);
+                            let handle_index = self.module.objects[listener_class_id as usize]
+                                .fields
+                                .iter()
+                                .position(|field| field.name == "handle")
+                                .expect("bundled listeners expose their compiler-owned handle")
+                                as u32;
+                            let listener_handle = self.emit(
+                                InstKind::LoadField {
+                                    object: listener,
+                                    index: handle_index,
+                                },
+                                u64_ty,
+                                span,
+                            );
+                            let IrType::Callable(callback_layout) = self.type_of_operand(callback)
+                            else {
+                                unreachable!("HTTP server handler is a callable")
+                            };
+                            let callback_signature =
+                                &self.module.closures[callback_layout as usize];
+                            let [IrType::Object(request_class_id)] =
+                                callback_signature.params.as_slice()
+                            else {
+                                unreachable!("HTTP handler takes one HTTPRequest")
+                            };
+                            let IrType::Object(response_class_id) = callback_signature.returns
+                            else {
+                                unreachable!("HTTP handler returns an HTTPResponse")
+                            };
+                            self.emit(
+                                InstKind::HttpServerServeListener {
+                                    listener_handle,
+                                    secure: binding == "std.http.server.serve_tls_listener",
+                                    control_handle,
+                                    max_accepted,
+                                    max_connections,
+                                    max_handlers,
+                                    header_timeout_ms,
+                                    drain_timeout_ms,
+                                    callback,
+                                    callback_layout,
+                                    request_class_id: *request_class_id,
+                                    response_class_id,
+                                    enum_id,
+                                },
+                                returns,
+                                span,
+                            )
+                        }
                         "std.http.server.serve_once"
                         | "std.http.server.serve_tls_once"
                         | "std.http.server.serve_tls_requests" => {
@@ -37899,6 +37977,7 @@ impl<'a> FunctionLowering<'a> {
                 IrType::String,
                 span,
             );
+            return self.lower_throws_check(result, IrType::String, span);
         }
 
         if matches!(ty, IrType::Weak(_)) {
@@ -37988,7 +38067,6 @@ impl<'a> FunctionLowering<'a> {
                 IrType::String,
                 span,
             );
-            return self.lower_throws_check(result, IrType::String, span);
         }
         // An `IrType`-only caller (`lower_tuple_method_call`'s operand-typed
         // dispatch) has no semantic `Type` to unwrap into — the inner

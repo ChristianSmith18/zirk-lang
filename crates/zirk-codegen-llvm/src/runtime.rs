@@ -368,6 +368,7 @@ pub mod symbols {
     pub const HTTP_UPLOAD_READ: &str = "zirk_http_upload_read";
     pub const HTTP_UPLOAD_CLOSE: &str = "zirk_http_upload_close";
     pub const HTTP_SERVER_SERVE_ONCE: &str = "zirk_http_server_serve_once";
+    pub const HTTP_SERVER_SERVE_LISTENER: &str = "zirk_http_server_serve_listener";
     pub const HTTP_SERVER_SERVE_HTTP3: &str = "zirk_http_server_serve_http3";
     pub const HTTP_SERVER_CONTROL_CREATE: &str = "zirk_http_server_control_create";
     pub const HTTP_SERVER_CONTROL_REQUEST_SHUTDOWN: &str =
@@ -963,6 +964,7 @@ pub struct Runtime<'ctx> {
     pub http_upload_read: FunctionValue<'ctx>,
     pub http_upload_close: FunctionValue<'ctx>,
     pub http_server_serve_once: FunctionValue<'ctx>,
+    pub http_server_serve_listener: FunctionValue<'ctx>,
     pub http_server_serve_http3: FunctionValue<'ctx>,
     pub http_server_control_create: FunctionValue<'ctx>,
     pub http_server_control_request_shutdown: FunctionValue<'ctx>,
@@ -2591,6 +2593,26 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let http_server_serve_listener = module.add_function(
+        symbols::HTTP_SERVER_SERVE_LISTENER,
+        void.fn_type(
+            &[
+                i64.into(),
+                i32.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                i64.into(),
+                ptr.into(),
+                ptr.into(),
+                ptr.into(),
+            ],
+            false,
+        ),
+        external,
+    );
     let http_server_serve_http3 = module.add_function(
         symbols::HTTP_SERVER_SERVE_HTTP3,
         void.fn_type(
@@ -4111,6 +4133,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         http_upload_read,
         http_upload_close,
         http_server_serve_once,
+        http_server_serve_listener,
         http_server_serve_http3,
         http_server_control_create,
         http_server_control_request_shutdown,
