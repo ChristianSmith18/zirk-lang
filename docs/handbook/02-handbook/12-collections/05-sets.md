@@ -18,8 +18,8 @@ class references use object identity; String and Char values use normalized
 content snapshots. Set algebra returns values in deterministic order and leaves
 its input sets unchanged.
 
-Set `for … in` iterates an insertion-order snapshot. Structural mutation after
-iteration starts therefore does not invalidate that snapshot.
+Set `for … in` visits elements in insertion order. Adding or removing an element
+in the loop body raises `IteratorInvalidatedError`.
 
 The generic constraint on `T` is part of the type's safety contract. Union, intersection, difference, subset, and membership operations preserve `T`; mutation requires a mutable referent. Assignment shares the set, while an explicit clone separates subsequent membership changes.
 
@@ -29,14 +29,14 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 
 > The current compiler implements construction, length/emptiness, add,
 > contains, remove, clear, rendering, ordered algebra, relation queries, and
-> `for … in` snapshots for all integer widths, binary floats, Decimal, Boolean,
+> `for … in` iteration for all integer widths, binary floats, Decimal, Boolean,
 > text, Duration, Date, Time, DateTime, and reference types admitted by semantic
 > analysis. Nullable values with a defined runtime layout, including nullable
-> text, are supported. Heterogeneous tuples and payload enums derive equality
-> from recursively eligible, byte-canonical fields; embedded `String` and
-> `Char` fields are not yet eligible because their equality is content-based.
-> Nullable Decimal, other structural aggregate elements, and union elements remain
-> unsupported.
+> text, are supported.
+> Heterogeneous tuples, payload enums, unions, and intersections of class and
+> contract references are matched by the values they hold, including text. A
+> composition with a part that has no canonical equality and hashing, such as a
+> callable, is rejected with a diagnostic that names that part.
 
 ### Properties
 
@@ -64,13 +64,13 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 | `s.map(fn)` | `List<U>` | Eager transform (returns `List` because `U` may not be hashable) | implemented |
 | `s.to_list()` | `List<T>` | Materializes as a list | implemented |
 | `s.to_array()` | `Array<T>` | Materializes as an array | implemented |
-| `for value in s` | `T` per iteration | Insertion-order snapshot | implemented |
+| `for value in s` | `T` per iteration | Insertion order; a structural change in the loop invalidates it | implemented |
 | `s.clone()` | `Set<T>` | Independent set | implemented |
-| `s.to_string()` | `String` | Rendering | implemented |
+| `s.to_string()` | `String` | Rendering, with elements sorted | implemented |
 
 Mutable class elements use identity, so changing their fields does not change
-membership. Composite value shapes outside the eligible tuple and payload-enum
-subset are still rejected by semantic analysis.
+membership. `to_set`, `to_map` and `get_or_insert_with` follow the same
+admission rule as the written `Set` and `Map` types.
 
 ### Examples
 

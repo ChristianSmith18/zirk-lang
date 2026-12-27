@@ -1008,7 +1008,7 @@ pub fn hover_text(entry: &TypeMapEntry) -> String {
         }
         _ => entry.text.clone(),
     };
-    bounded_type_text(&text)
+    bounded_type_text(&zirk_diagnostics::written_names(&text))
 }
 
 const MAX_TYPE_QUERY_DISPLAY_BYTES: usize = 180;
@@ -1256,7 +1256,7 @@ fn recovered_document_symbols(uri: &Url, text: &str) -> Vec<DocumentSymbol> {
     let file_id = sources.add(SourceFile::new(uri.to_string(), text.to_owned()));
     let source = sources.file(file_id);
     let mut sink = DiagnosticSink::new();
-    let tokens = zirk_lexer::tokenize(source, &mut sink);
+    let tokens = zirk_parser::expand_std_net_namespace(zirk_lexer::tokenize(source, &mut sink));
     let program = zirk_parser::parse(source, &tokens, &mut sink);
     document_symbols_in_file(&program, &sources, file_id)
 }
@@ -3575,6 +3575,29 @@ mod tests {
     const EXAMPLE: &str = "import { stdout } from std.io;\n\nfn square(n: Int32) {\n    return n * n;\n}\n\nfn main() {\n    stdout.println(square(7));\n}\n";
 
     #[test]
+    fn lsp_resolves_the_std_net_namespace_form() {
+        let path = std::env::temp_dir().join("zirk-lsp-net-namespace.zrk");
+        let source = "import { Net } from std.net;\n\
+            class Port { construct() {} }\n\
+            fn number(port: Net.Port): Void { _ = port.number(); }\n\
+            fn main(): Void {\n\
+            \x20   match Net.Port.create(80) { Ok(port) => number(port); Error(_) => {} };\n\
+            }\n\
+            main();\n";
+        let analysis = analyze(&path, source);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let frontend = analysis.frontend.expect("checked program");
+        let offset = source.find("port.number").expect("use site") as u32;
+        let entry = best_hover_entry(&frontend.checked.type_map, offset).expect("hover entry");
+        let text = hover_text(entry);
+        assert!(text.contains("Port") && !text.contains('$'), "{text}");
+    }
+
+    #[test]
     fn lsp_diagnostics_expose_decorator_origins_as_related_information() {
         let generated = std::env::temp_dir().join("zirk-generated.zrk");
         let application = std::env::temp_dir().join("zirk-application.zrk");
@@ -5012,7 +5035,9 @@ mod tests {
                 },
             )
             .expect("standard-library calls navigate to the library declaration");
-        assert!(stdlib_definition.path.ends_with("stdlib/std/io/stdout.zrk"));
+        assert!(
+            std::path::Path::new(&stdlib_definition.path).ends_with("stdlib/std/io/stdout.zrk")
+        );
         let module_import_offset =
             text.find("import { stdout }").unwrap() as u32 + "import { ".len() as u32;
         let module_import_position = frontend
@@ -5029,9 +5054,7 @@ mod tests {
             )
             .expect("standard module imports navigate to their module declaration");
         assert!(
-            module_definition
-                .path
-                .ends_with("stdlib/std/io/package.zrk"),
+            std::path::Path::new(&module_definition.path).ends_with("stdlib/std/io/package.zrk"),
             "{}",
             module_definition.path
         );
@@ -5387,17 +5410,52 @@ mod tests {
         let frontend = analysis.frontend.unwrap();
         let semantics = &frontend.checked.semantic_index;
         let declaration = source.find("Value(number)").unwrap() as u32 + "Value(".len() as u32;
-        let pattern = semantics
-            .reference_at_position(FileId::ENTRY, declaration)
-            .expect("pattern binding is explicitly recorded");
-        assert_eq!(pattern.role, zirk_sema::ReferenceRole::PatternBinding);
-        let symbol = semantics.symbol(pattern.target).unwrap();
+        let pattern = semantics.reference_at_position(FileId::ENTRY, declaration);
+        assert!(pattern.is_none(), "a binding is not a use of itself");
+        let symbol = semantics
+            .symbol_at_position(FileId::ENTRY, declaration)
+            .expect("the pattern declares a symbol");
         assert_eq!(symbol.name, "number");
         let use_offset = source.find("=> number").unwrap() as u32 + "=> ".len() as u32;
         let use_reference = semantics
             .reference_at_position(FileId::ENTRY, use_offset)
             .expect("pattern use resolves back to its binding");
         assert_eq!(use_reference.target, symbol.id);
+    }
+
+    #[test]
+    fn file_level_declarations_resolve_without_generated_symbols() {
+        let source = "class Point { construct(x: Int32) {} }\n\nmut total = 1;\ntotal = 2;\ninmut p = Point(total);\n";
+        let path = scratch("semantic-file-level").join("top.zrk");
+        let analysis = analyze(&path, source);
+        assert!(
+            analysis.diagnostics.is_empty(),
+            "{:?}",
+            analysis.diagnostics
+        );
+        let frontend = analysis.frontend.unwrap();
+        let semantics = &frontend.checked.semantic_index;
+        assert!(
+            semantics
+                .symbols()
+                .iter()
+                .all(|symbol| !symbol.name.starts_with('$'))
+        );
+        let snapshot = zirk_ide::IdeSnapshot::new(0, &frontend.sources, semantics);
+        let at = |line, character| zirk_ide::Position { line, character };
+        assert!(snapshot.symbol_at(FileId::ENTRY, at(1, 0)).is_none());
+        for (position, name, uses) in [
+            (at(2, 4), "total", 2),
+            (at(4, 6), "p", 0),
+            (at(0, 6), "Point", 1),
+        ] {
+            let symbol = snapshot.symbol_at(FileId::ENTRY, position).unwrap();
+            assert_eq!(symbol.name, name);
+            let definition = snapshot.definition(FileId::ENTRY, position).unwrap();
+            assert_eq!(definition.span, symbol.selection_span);
+            let references = snapshot.references(FileId::ENTRY, position, false);
+            assert_eq!(references.len(), uses, "{name}");
+        }
     }
 
     #[test]

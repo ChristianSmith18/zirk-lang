@@ -39,7 +39,9 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
 - [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
 - [x] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
-- [ ] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
+- [x] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
+- [ ] 5.7 Measure what function calls, array reads, integer and text maps, and object allocation spend in the runtime, and generate direct code for the paths that dominate; verify each with a before-and-after measurement in release mode and with the whole corpus in both modes.
+- [ ] 5.8 Find the wait of about 14 ms in a program that only prints one line, and remove it; verify wall time against CPU time.
 
 ## 6. Compiler scalability
 
@@ -76,7 +78,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
 - [ ] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
 - [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
-- [ ] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
+- [x] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
 - [ ] 8.25 Compile a multiple assignment whose targets include an index into a list, map, or field; verify evaluation order natively and interpreted.
 - [ ] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
@@ -84,7 +86,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [ ] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
-- [ ] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
+- [x] 8.32 Print the result of a generic function through an imported `println` as through `stdout.println`; verify with inferred and explicit type arguments, and with the result stored first in a typed variable.
 - [ ] 8.33 Compile a list literal of function values in a typed context and a generic call through a `share mod` alias; verify both natively and interpreted.
 - [ ] 8.34 Accept `Ok()` for `Result<Void, E>`, as the tutorials and the decorator semantics write it; verify construction and matching natively and interpreted.
 - [x] 8.35 Treat a value narrowed to a literal as its base type when it is printed, combined, converted, passed, or used as a receiver; verify integers, strings, and booleans natively and interpreted, and that exhaustiveness still uses the literal.
@@ -97,9 +99,34 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
 - [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
 - [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
-- [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
-- [ ] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
-- [ ] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
+- [x] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
+- [x] 8.46 Compare the elements of a collection of unions natively in `contains` and `remove`, with the result of the interpreter.
+- [x] 8.47 Keep the literal type of an unannotated `inmut` binding initialized from a value of a literal type or union, as the language server and IDE tests expect.
+- [ ] 8.48 Accept a method that declares `throws` with a user exception and throws it, as a free function does.
+- [ ] 8.49 Report the missing methods of a class that implements `Throwable`, or inherit defaults if the specification gives them, without a compiler panic.
+- [ ] 8.50 Warn when the entry program declares `main` and never calls it.
+- [x] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
+- [x] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
+- [x] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
+- [ ] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
+- [x] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
+- [ ] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
+- [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
+- [x] 8.58 Keep closing parentheses, type arguments, and comments when `zirk format` breaks a long call, and refuse to write a result whose tokens differ from the source.
+- [ ] 8.59 Accept `null` from a function that declares a nullable collection such as `List<Int32>?`.
+- [ ] 8.60 Infer the parameter types of a lambda from the callable type its context expects, as the specification allows.
+- [ ] 8.61 Accept `Array`, `List`, `Range`, and `Iterator` values where `Iterable<T>` is expected.
+- [ ] 8.62 Reject an array of one fixed length where another fixed length is declared.
+- [ ] 8.63 Report out-of-range bounds of a string slice as the collections specification requires, together with 8.30.
+- [ ] 8.64 Put a space between a binary operator and a parenthesis in `zirk format`, and reformat the corpus and the documentation once the other branches are merged.
+- [ ] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
+- [ ] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
+- [x] 8.67 Trace the member a union holds wherever a value is stored, including channels, and copy it in a deep clone; verify while every allocation collects.
+- [ ] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
+- [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
+- [ ] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
+- [ ] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
+- [ ] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
 
 ## 9. Testing tools
 

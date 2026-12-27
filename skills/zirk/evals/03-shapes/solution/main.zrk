@@ -1,0 +1,32 @@
+import { println } from std.io::stdout;
+import { List } from std.collections;
+
+contract Shape {
+    area(): Int32;
+}
+
+class Rectangle implements Shape {
+    private inmut width: Int32;
+    private inmut height: Int32;
+    construct(width: Int32, height: Int32) {
+        this.width = width;
+        this.height = height;
+    }
+    area(): Int32 { return this.width * this.height; }
+}
+
+class Square implements Shape {
+    private inmut side: Int32;
+    construct(side: Int32) { this.side = side; }
+    area(): Int32 { return this.side * this.side; }
+}
+
+inmut shapes: List<Shape> = List();
+shapes.add(Rectangle(3, 4));
+shapes.add(Square(5));
+mut total: Int32 = 0;
+for shape in shapes {
+    println(shape.area());
+    total += shape.area();
+}
+println("total: {total}");

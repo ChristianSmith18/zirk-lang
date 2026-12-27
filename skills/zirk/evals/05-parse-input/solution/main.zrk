@@ -1,0 +1,26 @@
+import { println } from std.io::stdout;
+import { read_line } from std.io::stdin;
+
+fn number(text: String): Result<Int32, String> {
+    inmut parsed: Int32? = Int32.parse(text);
+    return match parsed {
+        null => Error("not a number: {text}"),
+        value => Ok(value),
+    };
+}
+
+mut total: Int32 = 0;
+mut open = true;
+while open {
+    inmut line = read_line();
+    match line {
+        null => { open = false; }
+        text => {
+            match number(text) {
+                Ok(value) => { total += value; }
+                Error(problem) => { println(problem); }
+            }
+        }
+    }
+}
+println("total: {total}");

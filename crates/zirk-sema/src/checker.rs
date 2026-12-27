@@ -606,6 +606,23 @@ fn json_codec_encode_code(
     Some(())
 }
 
+/// `members` with every nested intersection replaced by its own members,
+/// without repetitions.
+pub fn flatten_intersection(intersections: &[Vec<Base>], members: &[Base]) -> Vec<Base> {
+    let mut flat = Vec::new();
+    let mut pending: Vec<Base> = members.iter().rev().copied().collect();
+    while let Some(member) = pending.pop() {
+        match member {
+            Base::Intersection(id) => {
+                pending.extend(intersections[id as usize].iter().rev().copied())
+            }
+            member if !flat.contains(&member) => flat.push(member),
+            _ => {}
+        }
+    }
+    flat
+}
+
 pub fn substitute_alias_type_ref(
     reference: &TypeRef,
     bindings: &HashMap<String, TypeRef>,
@@ -676,6 +693,27 @@ pub fn substitute_alias_type_ref(
             span: template.span,
         })
     });
+    // The first member of a written union or intersection is `reference`
+    // itself, so a type parameter in that position is replaced here. The
+    // argument's own members stay in front of the ones written after it.
+    if (!reference.union_with.is_empty() || !reference.intersection_with.is_empty())
+        && reference.arguments.is_empty()
+        && let Some(binding) = bindings.get(&reference.name)
+    {
+        result.name = binding.name.clone();
+        result.arguments = binding.arguments.clone();
+        result.nullable = reference.nullable || binding.nullable;
+        result.value = binding.value.clone();
+        result.function = binding.function.clone();
+        result.fixed_size = binding.fixed_size.clone();
+        result.template = binding.template.clone();
+        result
+            .union_with
+            .splice(0..0, binding.union_with.iter().cloned());
+        result
+            .intersection_with
+            .splice(0..0, binding.intersection_with.iter().cloned());
+    }
     result
 }
 
@@ -699,7 +737,18 @@ fn substitute_alias_type_expr(
             reference.function = function.clone();
             reference.fixed_size = fixed_size.clone();
             reference.template = template.clone();
-            substitute_alias_type_ref(&reference, bindings).to_type_expr()
+            let substituted = substitute_alias_type_ref(&reference, bindings);
+            let expression = substituted.to_type_expr();
+            // Only a named atom carries `?`, so a composite argument takes
+            // `Null` as a further member.
+            if !substituted.nullable || matches!(expression, TypeExpr::Named { .. }) {
+                return expression;
+            }
+            let null = TypeRef::new("Null".to_string(), *span).to_type_expr();
+            TypeExpr::Union {
+                members: vec![expression, null],
+                span: *span,
+            }
         }
         TypeExpr::Union { members, span } => TypeExpr::Union {
             members: members
@@ -933,6 +982,7 @@ fn capabilities_for_standard_binding(binding: &str) -> &'static [&'static str] {
         | "std.fs.File.append_bytes"
         | "std.fs.File.append_text"
         | "std.fs.File.append_handle"
+        | "std.fs.File.write_handle"
         | "std.fs.File.append_bytes_async"
         | "std.fs.File.append_text_async"
         | "std.fs.File.append_async"
@@ -1165,6 +1215,11 @@ pub struct CheckedProgram {
     /// Reads of a local or field that flow facts typed differently from its
     /// declaration.
     pub refined_reads: HashSet<Span>,
+    /// Reads typed as the base type of a literal they are known to hold, and
+    /// that literal. A union tells its alternatives apart by the literal.
+    pub narrowed_literals: HashMap<Span, Type>,
+    /// The member of a union (by its id) that holds each type assigned to it.
+    pub union_choices: HashMap<(u32, Base), Base>,
     /// What each lambda captures, keyed by the lambda's span.
     ///
     /// Lowering needs this to build the environment, and a span identifies a
@@ -1313,6 +1368,10 @@ pub struct CheckedProgram {
     pub union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersections, indexed by their `Base::Intersection` ids.
     pub intersections: Vec<Vec<Base>>,
+    /// What each written set of intersection members reduced to, as
+    /// `(members, reduced)` with nested intersections spelled out. Lowering
+    /// gives a written intersection the same type by looking it up here.
+    pub intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
     /// Canonical anonymous structural object types.
     pub structural_types: Vec<StructuralType>,
     /// Names of recursive shape placeholders, used to stop recursive type
@@ -2580,7 +2639,9 @@ struct Checker<'a> {
     type_predicate_functions: HashMap<String, (usize, Type)>,
     resolved_semantic_references: Vec<UnresolvedSemanticReference>,
     semantic_owners: HashMap<Span, Span>,
-    pattern_binding_spans: HashSet<Span>,
+    /// The constructor each `ClassName(...)` selected, by the name's span,
+    /// for the semantic index.
+    semantic_constructor_calls: HashMap<Span, usize>,
     pattern_singletons: HashMap<Span, u32>,
     functions: HashMap<String, Signature>,
     decorator_declarations: Vec<crate::decorators::CheckedDecoratorDeclaration>,
@@ -2588,6 +2649,9 @@ struct Checker<'a> {
     decorator_application_groups: Vec<crate::decorators::DecoratorApplicationGroup>,
     const_functions: HashMap<String, crate::const_eval::ConstFunction>,
     relation_memo: RefCell<HashMap<(Type, Type), bool>>,
+    /// The member of a union that holds each type found assignable to it, or
+    /// `None` when several hold it and none more closely than the others.
+    union_choices: RefCell<HashMap<(u32, Base), Option<Base>>>,
     conditional_memo: RefCell<HashMap<(Type, String, bool), Type>>,
     template_memo: RefCell<HashMap<String, Type>>,
     open_template_patterns: HashMap<Span, OpenTemplatePattern>,
@@ -2694,7 +2758,7 @@ struct Checker<'a> {
     /// See [`CheckedProgram::generic_call_substitutions`].
     generic_call_substitutions: HashMap<Span, GenericCallInfo>,
     /// `==`/`!=` sites over type parameters, checked per instantiation.
-    equality_obligations: Vec<(Span, Type)>,
+    obligations: Vec<(Span, Type, equality::Need)>,
     /// See [`CheckedProgram::pipeline_calls`].
     pipeline_calls: HashMap<Span, String>,
     /// See [`CheckedProgram::pipeline_intrinsics`].
@@ -2847,6 +2911,12 @@ struct Checker<'a> {
     union_aliases: HashMap<u32, Vec<String>>,
     /// Interned intersection members, sorted and deduplicated on insertion.
     intersections: Vec<Vec<Base>>,
+    intersection_reductions: Vec<(Vec<Base>, Vec<Base>)>,
+    /// Map key and set element types, checked once every signature is known.
+    pending_key_types: Vec<(Type, Span)>,
+    /// Enums whose capability is being derived, so one that names itself
+    /// ends the walk.
+    hashing_enums: Vec<Base>,
     structural_types: Vec<StructuralType>,
     recursive_shape_names: HashMap<u32, String>,
     singleton_values: Vec<CanonicalConst>,
@@ -2912,6 +2982,12 @@ struct Checker<'a> {
     /// Reads whose narrowed literal type was widened to its base type, with
     /// the literal for the checks that depend on it.
     narrowed_literals: HashMap<Span, Type>,
+    /// The reads in `narrowed_literals` of a value whose declared type is
+    /// itself a literal or a union of literals.
+    literal_declared_reads: HashSet<Span>,
+    /// The bindings that kept a literal type no annotation asked for. Reading
+    /// one widens as reading a narrowed value does.
+    inferred_literal_bindings: HashSet<Span>,
     pending_mutex_view: Option<Type>,
     mutex_callbacks: Vec<Span>,
     /// Interned `Tuple(T...)` element types, indexed by the id their
@@ -3806,7 +3882,7 @@ impl<'a> Checker<'a> {
             type_predicate_functions: HashMap::new(),
             resolved_semantic_references: Vec::new(),
             semantic_owners: HashMap::new(),
-            pattern_binding_spans: HashSet::new(),
+            semantic_constructor_calls: HashMap::new(),
             pattern_singletons: HashMap::new(),
             type_alias_spans: HashMap::new(),
             functions: HashMap::new(),
@@ -3815,6 +3891,7 @@ impl<'a> Checker<'a> {
             decorator_application_groups: Vec::new(),
             const_functions: HashMap::new(),
             relation_memo: RefCell::new(HashMap::new()),
+            union_choices: RefCell::new(HashMap::new()),
             conditional_memo: RefCell::new(HashMap::new()),
             template_memo: RefCell::new(HashMap::new()),
             open_template_patterns: HashMap::new(),
@@ -3888,7 +3965,7 @@ impl<'a> Checker<'a> {
             protected_api_effects: HashMap::new(),
             protected_effect_seeds: HashMap::new(),
             generic_call_substitutions: HashMap::new(),
-            equality_obligations: Vec::new(),
+            obligations: Vec::new(),
             pipeline_calls: HashMap::new(),
             pipeline_intrinsics: HashSet::new(),
             generic_call_owners: HashMap::new(),
@@ -3928,6 +4005,9 @@ impl<'a> Checker<'a> {
             unions: Vec::new(),
             union_aliases: HashMap::new(),
             intersections: Vec::new(),
+            intersection_reductions: Vec::new(),
+            pending_key_types: Vec::new(),
+            hashing_enums: Vec::new(),
             structural_types: Vec::new(),
             recursive_shape_names: HashMap::new(),
             singleton_values: Vec::new(),
@@ -3956,6 +4036,8 @@ impl<'a> Checker<'a> {
             mutex_view_lambdas: HashMap::new(),
             refined_reads: HashSet::new(),
             narrowed_literals: HashMap::new(),
+            literal_declared_reads: HashSet::new(),
+            inferred_literal_bindings: HashSet::new(),
             pending_mutex_view: None,
             mutex_callbacks: Vec::new(),
             tuple_types: Vec::new(),
@@ -4371,6 +4453,7 @@ impl<'a> Checker<'a> {
             | "std.fs.File.append_bytes"
             | "std.fs.File.append_text"
             | "std.fs.File.append_handle"
+            | "std.fs.File.write_handle"
             | "std.fs.File.metadata"
             | "std.fs.File.metadata_for"
             | "std.fs.File.exists"
@@ -4423,7 +4506,10 @@ impl<'a> Checker<'a> {
             | "std.fs.Temporary.directory_async"
             | "std.fs.TemporaryPath.close_async"
             | "std.net.udp.connect"
-            | "std.net.udp.bind" => self.mark_may_suspend(),
+            | "std.net.udp.bind"
+            | "std.net.operation"
+            | "std.net.dns_operation"
+            | "std.net.tls_configuration_operation" => self.mark_may_suspend(),
             "std.net.udp.send"
             | "std.net.udp.send_to"
             | "std.net.udp.send_broadcast"
@@ -4907,6 +4993,15 @@ impl<'a> Checker<'a> {
             self.check_function(f);
         }
         self.scopes.pop();
+        // Keys are matched by their own capability, but a `_equals` that `==`
+        // could not call is rejected here as everywhere else.
+        // One report for each type, however often the program writes it.
+        let mut reported = Vec::new();
+        for (key, span) in std::mem::take(&mut self.pending_key_types) {
+            if !reported.contains(&key) && self.reject_element_equals(key, span) {
+                reported.push(key);
+            }
+        }
         self.validate_recursive_generic_specializations();
 
         let suspend_summaries = self.build_suspend_summaries(program);
@@ -5000,7 +5095,7 @@ impl<'a> Checker<'a> {
             );
         }
 
-        self.check_generic_equality();
+        self.check_generic_obligations();
 
         let type_map = self.build_type_map(program);
         let semantic_index = self.build_semantic_index(program, &type_map);
@@ -5029,6 +5124,13 @@ impl<'a> Checker<'a> {
             mutex_with_calls: self.mutex_with_calls,
             mutex_view_lambdas: self.mutex_view_lambdas,
             refined_reads: self.refined_reads,
+            narrowed_literals: self.narrowed_literals,
+            union_choices: self
+                .union_choices
+                .into_inner()
+                .into_iter()
+                .filter_map(|(key, member)| Some((key, member?)))
+                .collect(),
             lambdas: self.lambdas,
             specialized_capturing_fn_types: HashMap::new(),
             concurrent_plans: self.concurrent_plans,
@@ -5076,6 +5178,7 @@ impl<'a> Checker<'a> {
             unions: self.unions,
             union_aliases: self.union_aliases,
             intersections: self.intersections,
+            intersection_reductions: self.intersection_reductions,
             structural_types: self.structural_types,
             recursive_shape_names: self.recursive_shape_names,
             singleton_values: self.singleton_values,
@@ -6787,6 +6890,9 @@ impl<'a> Checker<'a> {
         collect_programs(program, &mut source_programs);
 
         let mut semantic_references = self.resolved_semantic_references.clone();
+        // Explicit constructors, and where each class's begin, in order.
+        let mut constructor_declarations = Vec::new();
+        let mut constructor_spans: HashMap<Span, Vec<Span>> = HashMap::new();
         for source_program in &source_programs {
             for function in &source_program.functions {
                 declaration_ranges.insert(function.name.span, function.span);
@@ -6795,6 +6901,47 @@ impl<'a> Checker<'a> {
             for class in Self::class_decls_flat(source_program) {
                 declaration_ranges.insert(class.name.span, class.span);
                 visibilities.insert(class.name.span, declaration_visibility(class.shared));
+                if let Some(id) = self.class_decl_id(class) {
+                    let declared = &self.classes[id as usize];
+                    for (constructor, params) in
+                        class.constructors.iter().zip(&declared.constructors)
+                    {
+                        let keyword = Span {
+                            end: constructor.span.start + "construct".len() as u32,
+                            ..constructor.span
+                        };
+                        let written = self.sources.file(keyword.file).slice(constructor.span);
+                        let keyword = written.find("construct").map_or(keyword, |at| {
+                            let start = constructor.span.start + at as u32;
+                            Span {
+                                start,
+                                end: start + "construct".len() as u32,
+                                ..keyword
+                            }
+                        });
+                        constructor_spans
+                            .entry(class.name.span)
+                            .or_default()
+                            .push(keyword);
+                        constructor_declarations.push((
+                            SemanticSymbolData {
+                                name: class.name.name.clone(),
+                                kind: SemanticSymbolKind::Class,
+                                declaration_span: constructor.span,
+                                selection_span: keyword,
+                                owner_span: Some(class.span),
+                                type_text: Some(self.signature_text_with_type_params(
+                                    params,
+                                    Type::of(Base::Class(id)),
+                                    &declared.type_params,
+                                )),
+                                visibility: member_visibility(constructor.visibility),
+                                is_standard_library: is_stdlib(self.sources, keyword),
+                            },
+                            class.name.span,
+                        ));
+                    }
+                }
                 for field in &class.fields {
                     declaration_ranges.insert(field.name.span, field.span);
                     visibilities.insert(field.name.span, member_visibility(field.visibility));
@@ -6844,6 +6991,12 @@ impl<'a> Checker<'a> {
                 TypeMapKind::Field => SemanticSymbolKind::Field,
                 TypeMapKind::Expression => continue,
             };
+            // Loading moves the statements of a file into a generated function
+            // that spans all of it. Nobody wrote that name, and its span would
+            // cover every other symbol of the file.
+            if name.starts_with(GENERATED_NAME_PREFIX) {
+                continue;
+            }
             let visibility = visibilities.get(&entry.span).copied().unwrap_or({
                 if matches!(
                     kind,
@@ -6973,6 +7126,20 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // A call of a class with written constructors reaches the one that
+        // was selected.
+        let mut constructed = HashMap::new();
+        for reference in &mut semantic_references {
+            if let Some(index) = self.semantic_constructor_calls.get(&reference.span)
+                && let Some(constructor) = constructor_spans
+                    .get(&reference.target_span)
+                    .and_then(|spans| spans.get(*index))
+            {
+                constructed.insert(*constructor, reference.target_span);
+                reference.target_span = *constructor;
+            }
+        }
+
         // Resolve import edges after every source declaration, including
         // module declarations, has been registered in the snapshot.
         for source_program in &source_programs {
@@ -7004,7 +7171,9 @@ impl<'a> Checker<'a> {
                             // the exported declaration.
                             for reference in &mut semantic_references {
                                 if reference.span.file == alias.span.file
-                                    && reference.target_span == target_span
+                                    && (reference.target_span == target_span
+                                        || constructed.get(&reference.target_span)
+                                            == Some(&target_span))
                                     && reference.span != item.name.span
                                 {
                                     let source = self.sources.file(reference.span.file);
@@ -7056,15 +7225,6 @@ impl<'a> Checker<'a> {
             }
         }
 
-        for span in &self.pattern_binding_spans {
-            semantic_references.push(UnresolvedSemanticReference {
-                span: *span,
-                target_span: *span,
-                role: ReferenceRole::PatternBinding,
-                rename_target_span: None,
-            });
-        }
-
         for parameter in &self.type_params {
             if parameter.span.start == parameter.span.end {
                 continue;
@@ -7085,6 +7245,7 @@ impl<'a> Checker<'a> {
         SemanticIndex::from_facts(
             declarations,
             semantic_references,
+            constructor_declarations,
             self.expr_types
                 .iter()
                 .map(|(span, ty)| (*span, self.name(*ty)))
@@ -7543,7 +7704,13 @@ impl<'a> Checker<'a> {
     /// method itself, `fn to_string(): String`, checked structurally rather
     /// than through a registered contract — the same shape `native_arithmetic`'s
     /// reserved-method dispatch (`_add`, `_subtract`, …) already uses.
-    fn is_printable(&self, ty: Type) -> bool {
+    /// Whether `ty` has a text form: its own kind has one, and so does
+    /// everything that form would print.
+    pub(super) fn is_printable(&self, ty: Type) -> bool {
+        self.has_text_form(ty) && !self.holds_record(ty, &mut HashSet::new())
+    }
+
+    fn has_text_form(&self, ty: Type) -> bool {
         match ty.base {
             Base::Int(_)
             | Base::Boolean
@@ -7594,14 +7761,18 @@ impl<'a> Checker<'a> {
             | Base::Set(_)
             | Base::Range(_)
             | Base::Regex
-            | Base::Job(_)
             | Base::Channel(_)
             | Base::Pointer(_)
             | Base::NativeSlice(_)
             | Base::NativeSliceMut(_)
             | Base::Dependent(_)
             | Base::Pin(_)
-            | Base::Instance(_) => true,
+            | Base::Instance(_)
+            | Base::Singleton(_) => true,
+            // A union prints the member it holds.
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|&member| self.is_printable(Type::of(member))),
             // A value reached through a contract that itself declares
             // `to_string()` — every implementer supplies one (either its own
             // or the contract's default body), so the dispatch table always
@@ -7628,13 +7799,17 @@ impl<'a> Checker<'a> {
     /// `universal-to-string-and-multiline-strings`: a nullable receiver is
     /// printable whenever its present form is — an absent value renders
     /// `<Null>` — so the check looks through the `?` and only `Void`,
-    /// `Never`, a `Union` and an unconstrained `Param` still fail here.
+    /// `Never`, a union with a member that has no text form and an
+    /// unconstrained `Param` still fail here.
     fn require_printable(&mut self, ty: Type, span: Span) {
         if ty.is_unknown() {
             return;
         }
         let ty = if ty.nullable { ty.without_null() } else { ty };
         if self.is_printable(ty) {
+            if self.mentions_type_param(ty, &mut HashSet::new()) {
+                self.obligations.push((span, ty, equality::Need::Text));
+            }
             return;
         }
 
@@ -12346,6 +12521,65 @@ impl<'a> Checker<'a> {
         Ok(result)
     }
 
+    /// Which of the union members that accept `source` holds it: `source`
+    /// itself; else, for a number, one of its own family; else the member the
+    /// others also accept, such as the nearest base class. `None` when no
+    /// single member is the closest, whatever order they are written in.
+    fn holding_member(
+        &self,
+        candidates: &[Base],
+        source: Base,
+        budget: &mut crate::type_budget::TypeComputationBudget,
+        active: &mut HashSet<(Type, Type)>,
+    ) -> Result<Option<Base>, crate::type_budget::BudgetExceeded> {
+        if candidates.contains(&source) {
+            return Ok(Some(source));
+        }
+        let value_base = match source {
+            Base::Singleton(id) => self
+                .singleton_values
+                .get(id as usize)
+                .and_then(|value| Type::from_name(&value.type_identity))
+                .map_or(source, |ty| ty.base),
+            _ => source,
+        };
+        if candidates.contains(&value_base) {
+            return Ok(Some(value_base));
+        }
+        let family: Vec<Base> = candidates
+            .iter()
+            .copied()
+            .filter(|&candidate| {
+                matches!(
+                    (candidate, value_base),
+                    (Base::Int(_), Base::Int(_)) | (Base::Float(_), Base::Float(_))
+                )
+            })
+            .collect();
+        let candidates = if family.is_empty() {
+            candidates
+        } else {
+            &family
+        };
+        let mut closest = Vec::new();
+        'candidate: for &candidate in candidates {
+            for &other in candidates {
+                if other != candidate
+                    && !self.assignable_relation_inner(
+                        Type::of(other),
+                        Type::of(candidate),
+                        budget,
+                        active,
+                    )?
+                {
+                    continue 'candidate;
+                }
+            }
+            closest.push(candidate);
+        }
+        Ok((closest.len() == 1).then(|| closest[0]))
+    }
+
     fn assignable_relation_inner_body(
         &self,
         expected: Type,
@@ -12491,15 +12725,23 @@ impl<'a> Checker<'a> {
             let Some(members) = self.unions.get(id as usize) else {
                 return Ok(false);
             };
+            let mut candidates = Vec::new();
             for &member in members {
                 let mut member_type = Type::of(member);
                 member_type.nullable = expected.nullable;
                 member_type.borrowed_scope = expected.borrowed_scope();
                 if self.assignable_relation_inner(member_type, actual, budget, active)? {
-                    return Ok(true);
+                    candidates.push(member);
                 }
             }
-            return Ok(false);
+            if candidates.is_empty() {
+                return Ok(false);
+            }
+            let choice = self.holding_member(&candidates, actual.base, budget, active)?;
+            self.union_choices
+                .borrow_mut()
+                .insert((id, actual.base), choice);
+            return Ok(choice.is_some());
         }
 
         if let Base::Shape(expected_id) = expected.base {
@@ -14065,8 +14307,14 @@ impl<'a> Checker<'a> {
     fn resolve_type(&mut self, reference: &TypeRef) -> Type {
         if let Some(expression) = reference.expression.as_deref() {
             match expression {
+                // `T?` is still nullable when `T` stands for a composite.
                 TypeExpr::Union { members, span } => {
-                    return self.resolve_union_expression(members, *span);
+                    let ty = self.resolve_union_expression(members, *span);
+                    return if reference.nullable {
+                        ty.as_nullable()
+                    } else {
+                        ty
+                    };
                 }
                 TypeExpr::Intersection { members, span } => {
                     return self.resolve_intersection_expression(members, *span);
@@ -14075,7 +14323,12 @@ impl<'a> Checker<'a> {
                     return self.resolve_type_expression(expression);
                 }
                 TypeExpr::Object { properties, span } => {
-                    return self.resolve_structural_type(properties, *span);
+                    let ty = self.resolve_structural_type(properties, *span);
+                    return if reference.nullable {
+                        ty.as_nullable()
+                    } else {
+                        ty
+                    };
                 }
                 TypeExpr::Value { value, span } => {
                     return self.resolve_singleton_literal(value, *span);
@@ -14271,7 +14524,7 @@ impl<'a> Checker<'a> {
         }) {
             return Type::of(Base::Never);
         }
-        self.remove_intersection_supertypes(&mut members);
+        self.reduce_intersection(&mut members);
         Self::sort_bases(&mut members);
         if let Some((property, left, right)) = self.structural_intersection_conflict(&members) {
             let left_name = self.name(left);
@@ -14357,6 +14610,23 @@ impl<'a> Checker<'a> {
                 .charge_normalization_member(&mut budget, Self::type_expression_span(expression))
             {
                 return Type::UNKNOWN;
+            }
+            if matches!(expression, TypeExpr::Named { name, arguments, .. }
+                if name == "Null" && arguments.is_empty())
+            {
+                nullable = true;
+                continue;
+            }
+            // `null` written in a union is the same member.
+            if matches!(
+                expression,
+                TypeExpr::Value {
+                    value: TypeValue::Null(_),
+                    ..
+                }
+            ) {
+                nullable = true;
+                continue;
             }
             let resolved = self.resolve_type_expression(expression);
             if resolved.nullable {
@@ -14498,7 +14768,7 @@ impl<'a> Checker<'a> {
         }) {
             return Type::of(Base::Never);
         }
-        self.remove_intersection_supertypes(&mut members);
+        self.reduce_intersection(&mut members);
         Self::sort_bases(&mut members);
         if let Some((property, left, right)) = self.structural_intersection_conflict(&members) {
             let left_name = self.name(left);
@@ -14611,6 +14881,18 @@ impl<'a> Checker<'a> {
         span: Span,
     ) -> bool {
         self.charge_normalization_work(budget, 1, span)
+    }
+
+    /// Removes the members another one already implies, recording the
+    /// decision for lowering.
+    fn reduce_intersection(&mut self, members: &mut Vec<Base>) {
+        let written = flatten_intersection(&self.intersections, members);
+        self.remove_intersection_supertypes(members);
+        let reduced = flatten_intersection(&self.intersections, members);
+        let decision = (written, reduced);
+        if !self.intersection_reductions.contains(&decision) {
+            self.intersection_reductions.push(decision);
+        }
     }
 
     fn remove_intersection_supertypes(&self, members: &mut Vec<Base>) {
@@ -15022,7 +15304,9 @@ impl<'a> Checker<'a> {
         let mut nullable = false;
         let mut bases: Vec<Base> = Vec::new();
         for atom in atoms {
-            if atom.name == "Null" && atom.arguments.is_empty() && !atom.nullable {
+            if matches!(atom.value, Some(TypeValue::Null(_)))
+                || (atom.name == "Null" && atom.arguments.is_empty() && !atom.nullable)
+            {
                 nullable = true;
                 continue;
             }
@@ -15208,7 +15492,11 @@ impl<'a> Checker<'a> {
                 | Base::Map(_)
                 | Base::Set(_)
                 | Base::Union(_)
-                | Base::Class(_) => true,
+                | Base::Class(_)
+                | Base::Contract(_)
+                | Base::Tuple(_)
+                | Base::Intersection(_)
+                | Base::EnumInstance(_) => true,
                 // Generic signatures are checked before substitution. Keep
                 // the symbolic parameter in the union so specialization can
                 // re-run this capability check with concrete alternatives.
@@ -15372,7 +15660,7 @@ impl<'a> Checker<'a> {
                 Type::of(Base::Never)
             };
         }
-        self.remove_intersection_supertypes(&mut members);
+        self.reduce_intersection(&mut members);
         Self::sort_bases(&mut members);
         match members.len() {
             0 if nullable => Type::of(Base::Null),
@@ -16126,6 +16414,20 @@ impl<'a> Checker<'a> {
     /// Semantic eligibility is derived from this descriptor so it can be
     /// passed unchanged to collection lowering and runtime operations.
     fn collection_hash_eq(&mut self, ty: Type) -> Option<CollectionHashEq> {
+        if ty.nullable || !matches!(ty.base, Base::Enum(_) | Base::EnumInstance(_)) {
+            return self.derive_hash_eq(ty);
+        }
+        // Lowering rejects the self-referential enum with its own diagnostic.
+        if self.hashing_enums.contains(&ty.base) {
+            return Some(CollectionHashEq::Identity);
+        }
+        self.hashing_enums.push(ty.base);
+        let capability = self.derive_hash_eq(ty);
+        self.hashing_enums.pop();
+        capability
+    }
+
+    fn derive_hash_eq(&mut self, ty: Type) -> Option<CollectionHashEq> {
         if ty.nullable {
             return Some(CollectionHashEq::Nullable(Box::new(
                 self.collection_hash_eq(Type::of(ty.base))?,
@@ -16155,7 +16457,18 @@ impl<'a> Checker<'a> {
                 bits: 128,
                 signed: true,
             }),
-            Base::Contract(_) => Some(CollectionHashEq::Identity),
+            Base::Contract(_) | Base::ContractInstance(_) => Some(CollectionHashEq::Identity),
+            // An intersection is one reference seen through every member.
+            Base::Intersection(id) => {
+                let members = self.intersections.get(id as usize)?.clone();
+                members
+                    .into_iter()
+                    .all(|member| {
+                        self.collection_hash_eq(Type::of(member))
+                            == Some(CollectionHashEq::Identity)
+                    })
+                    .then_some(CollectionHashEq::Identity)
+            }
             // Mutable reference keys use stable object identity. Their
             // mutable fields never participate in hashing or equality.
             Base::Class(id) => self.classes.get(id as usize).and_then(|class| {
@@ -16258,6 +16571,107 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// The innermost part of `ty` that keeps it from being a key, or `ty`
+    /// itself when no part of it is to blame.
+    fn unhashable_component(&mut self, ty: Type) -> Type {
+        self.blamed_component(ty, &mut Vec::new()).unwrap_or(ty)
+    }
+
+    /// `None` when every unhashable part of `ty` is a type already walked:
+    /// enums may name themselves or each other, through a nullable or not, so
+    /// the fault is then somewhere else in the type that led here.
+    fn blamed_component(&mut self, ty: Type, visited: &mut Vec<Type>) -> Option<Type> {
+        visited.push(ty);
+        let parts: Vec<Type> = match ty.base {
+            _ if ty.nullable => vec![Type::of(ty.base)],
+            Base::Tuple(id) => self.tuple_types[id as usize].elements.clone(),
+            Base::Union(id) => (self.unions[id as usize].iter().copied())
+                .map(Type::of)
+                .collect(),
+            Base::Intersection(id) => (self.intersections[id as usize].iter().copied())
+                .map(Type::of)
+                .collect(),
+            Base::Enum(id) => (self.enums[id as usize].variants.iter())
+                .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                .collect(),
+            Base::EnumInstance(id) => {
+                let instance = self.enum_instances[id as usize].clone();
+                let enum_ty = self.enums[instance.enum_id as usize].clone();
+                let substitutions: Vec<_> = (enum_ty.type_params.iter().copied())
+                    .zip(instance.args)
+                    .collect();
+                (enum_ty.variants.iter())
+                    .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                    .map(|field| self.substitute_type(field, &substitutions))
+                    .collect()
+            }
+            _ => Vec::new(),
+        };
+        let mut walked = false;
+        for part in parts {
+            if visited.contains(&part) {
+                walked = true;
+            } else if self.collection_hash_eq(part).is_none() {
+                match self.blamed_component(part, visited) {
+                    Some(found) => return Some(found),
+                    None => walked = true,
+                }
+            }
+        }
+        (!walked).then_some(ty)
+    }
+
+    fn reject_inferred_key(&mut self, family: &str, role: &str, ty: Type, span: Span) {
+        let component = self.unhashable_component(ty);
+        let (cause, help) = if let Some((cause, help)) = self.record_key_cause(ty, component) {
+            (cause, Some(help))
+        } else if component == ty {
+            (
+                format!("a `{family}` {role} must have a coherent Hash and Equal implementation"),
+                None,
+            )
+        } else {
+            (self.component_cause(component), None)
+        };
+        let found = self.name(ty);
+        self.error(
+            codes::TYPE_MISMATCH,
+            span,
+            format!("`{family}` cannot use `{found}` as its {role} type"),
+            cause,
+            help,
+        );
+    }
+
+    /// Why a key that is, or holds, a record is rejected, and what to use
+    /// instead. A record can be changed through another alias even where the
+    /// declared type shows only immutable properties, so its content cannot
+    /// place it in a `Map` or a `Set`.
+    fn record_key_cause(&self, ty: Type, component: Type) -> Option<(String, String)> {
+        if !matches!(component.base, Base::Shape(_)) {
+            return None;
+        }
+        let subject = if component == ty {
+            "a record".to_string()
+        } else {
+            format!(
+                "its component `{}` is a record, which",
+                self.name(component)
+            )
+        };
+        Some((
+            format!("{subject} can be changed through another alias, so its content is not stable"),
+            "use a tuple of the values that identify it, such as `(record.id, record.name)`".into(),
+        ))
+    }
+
+    fn component_cause(&self, component: Type) -> String {
+        format!(
+            "its component `{}` has no canonical equality and hashing",
+            self.name(component)
+        )
+    }
+
     /// Enum payload text uses active-variant-aware snapshot descriptors in
     /// native codegen/runtime, just like recursively nested tuple fields.
     fn collection_hash_eq_tuple_field(&mut self, ty: Type) -> Option<CollectionHashEq> {
@@ -16282,6 +16696,20 @@ impl<'a> Checker<'a> {
             | Base::List(_)
             | Base::Map(_)
             | Base::Set(_)
+            | Base::Deque(_)
+            | Base::Queue(_)
+            | Base::Stack(_)
+            | Base::PriorityQueue(_)
+            | Base::Range(_)
+            | Base::Function(_)
+            | Base::Channel(_)
+            | Base::Mutex(_)
+            | Base::Regex
+            | Base::TimeZone
+            | Base::ZonedDateTime
+            | Base::Period
+            | Base::TimeShift
+            | Base::Weak(_)
             | Base::Object
             | Base::Dynamic => true,
             Base::Enum(id) => self.enums.get(id as usize).is_some(),
@@ -16318,25 +16746,36 @@ impl<'a> Checker<'a> {
         let value = self.resolve_type(&reference.arguments[1]);
         if !key.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && self.collection_hash_eq(key).is_none()
+            && !self.require_hashable(key, reference.arguments[0].span)
         {
             let found = self.name(key);
-            let object_key = matches!(key.base, Base::Object);
+            let component = self.unhashable_component(key);
+            let (cause, help) = if matches!(key.base, Base::Object) {
+                (
+                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string(),
+                    Some("use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                )
+            } else if let Some((cause, help)) = self.record_key_cause(key, component) {
+                (cause, Some(help))
+            } else if component != key {
+                (self.component_cause(component), None)
+            } else {
+                (
+                    "a `Map` key must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string(),
+                    None,
+                )
+            };
             self.error(
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Map<{found}, ...>` has an unhashable key type"),
-                if object_key {
-                    "mutable `Object` references do not have immutable structural Hash/Equal semantics"
-                } else {
-                    "a `Map` key must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)"
-                },
-                object_key.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                cause,
+                help,
             );
         }
         if !value.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && !self.is_map_storage_value(value)
+            && !self.require_map_value(value, reference.arguments[1].span)
         {
             let found = self.name(value);
             self.error(
@@ -16347,6 +16786,7 @@ impl<'a> Checker<'a> {
                 Some("use a value type whose absent lookup outcome is representable".into()),
             );
         }
+        self.pending_key_types.push((key, reference.span));
         let id = self.intern_map_type(key, value);
         Type::of(Base::Map(id))
     }
@@ -16366,22 +16806,34 @@ impl<'a> Checker<'a> {
         let element = self.resolve_type(&reference.arguments[0]);
         if !element.is_unknown()
             && !self.is_pipeline_source(reference.span)
-            && self.collection_hash_eq(element).is_none()
+            && !self.require_hashable(element, reference.arguments[0].span)
         {
             let found = self.name(element);
-            let object_element = matches!(element.base, Base::Object);
+            let component = self.unhashable_component(element);
+            let (cause, help) = if matches!(element.base, Base::Object) {
+                (
+                    "mutable `Object` references do not have immutable structural Hash/Equal semantics".to_string(),
+                    Some("use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                )
+            } else if let Some((cause, help)) = self.record_key_cause(element, component) {
+                (cause, Some(help))
+            } else if component != element {
+                (self.component_cause(component), None)
+            } else {
+                (
+                    "a `Set` element must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)".to_string(),
+                    None,
+                )
+            };
             self.error(
                 codes::TYPE_MISMATCH,
                 reference.arguments[0].span,
                 format!("`Set<{found}>` has an unhashable element type"),
-                if object_element {
-                    "mutable `Object` references do not have immutable structural Hash/Equal semantics"
-                } else {
-                    "a `Set` element must have a coherent Hash and Equal implementation (built-in scalars, text, temporal values, enums, or eligible aggregates)"
-                },
-                object_element.then(|| "use a declared class or contract reference for stable identity semantics, or use an immutable tuple value".into()),
+                cause,
+                help,
             );
         }
+        self.pending_key_types.push((element, reference.span));
         let id = self.intern_set_type(element);
         Type::of(Base::Set(id))
     }
@@ -20475,7 +20927,7 @@ impl<'a> Checker<'a> {
                     );
                     Type::UNKNOWN
                 } else {
-                    inferred
+                    self.inferred_binding_type(stmt, inferred)
                 }
             }
             (None, None) => Type::UNKNOWN,
@@ -20557,6 +21009,35 @@ impl<'a> Checker<'a> {
             self.declare_local(binding);
         }
         self.binding_inferred = false;
+    }
+
+    /// The type a binding without annotation takes from a value of type
+    /// `value`: an immutable one keeps the literal of a value declared as
+    /// literals, a mutable one holds any value of the base type.
+    fn inferred_binding_type(&mut self, stmt: &LetStmt, value: Type) -> Type {
+        let span = stmt.init.as_ref().map(|init| init.span());
+        if stmt.mutability == zirk_ast::Mutability::Mutable {
+            return match value.without_null().base {
+                Base::Singleton(id) => match self.literal_base(id) {
+                    Some(base) if value.nullable => base.as_nullable(),
+                    Some(base) => base,
+                    None => value,
+                },
+                _ => value,
+            };
+        }
+        let kept = span
+            .filter(|span| self.literal_declared_reads.contains(span))
+            .and_then(|span| self.narrowed_literals.get(&span).copied())
+            .unwrap_or(value);
+        if matches!(kept.without_null().base, Base::Singleton(_)) {
+            self.inferred_literal_bindings.insert(stmt.pattern.span());
+            // Nothing operates on this read: it hands the literal over.
+            if let Some(span) = span {
+                self.expr_types.insert(span, kept);
+            }
+        }
+        kept
     }
 
     /// `mut first, second: String;` (roadmap Phase 4d) — the comma-grouped
@@ -22427,7 +22908,13 @@ impl<'a> Checker<'a> {
     /// written `implements Iterable<Int32>` it does not have — nothing
     /// changes for it, and Phase 2's corpus keeps compiling unmodified.
     fn element_type(&mut self, iterable: Type, span: Span) -> Type {
-        let mut found = self.element_type_of(iterable);
+        // A value that may be null cannot be looped over; this also covers a
+        // `Result` read where its value is expected.
+        let mut found = if iterable.nullable {
+            None
+        } else {
+            self.element_type_of(iterable)
+        };
         if found.is_none() {
             found = self.iterator_element(iterable);
             if found.is_some() {
@@ -24095,13 +24582,15 @@ impl<'a> Checker<'a> {
         }
 
         let path = FlowPath::local(resolved.binding.span);
-        if resolved.captured {
+        let (read, declared) = if resolved.captured {
             // A closure or concurrent body may run after the enclosing
             // refinement has changed. Captures therefore start from their
             // stable declared type; local flow facts are not closure facts.
-            self.flow_state
+            let declared = self
+                .flow_state
                 .declared(&path)
-                .unwrap_or(resolved.binding.ty)
+                .unwrap_or(resolved.binding.ty);
+            (declared, declared)
         } else {
             let declared = self
                 .flow_state
@@ -24111,15 +24600,26 @@ impl<'a> Checker<'a> {
             if read != declared {
                 self.refined_reads.insert(ident.span);
             }
-            self.widen_literal_read(ident.span, read, declared)
-        }
+            (read, declared)
+        };
+        let inferred = self
+            .inferred_literal_bindings
+            .contains(&resolved.binding.span);
+        self.widen_literal_read(ident.span, read, declared, inferred)
     }
 
     /// A value narrowed to a literal is used as its base type; the literal
     /// stays recorded for [`Self::literal_read`].
-    fn widen_literal_read(&mut self, span: Span, read: Type, declared: Type) -> Type {
-        // A declared literal type is the programmer's; only narrowing widens.
-        if read == declared {
+    fn widen_literal_read(
+        &mut self,
+        span: Span,
+        read: Type,
+        declared: Type,
+        inferred_literal: bool,
+    ) -> Type {
+        // A declared literal type is the programmer's; only narrowing widens,
+        // and reading a binding that inferred one.
+        if read == declared && !inferred_literal {
             return read;
         }
         let base = match read.without_null().base {
@@ -24145,10 +24645,24 @@ impl<'a> Checker<'a> {
             return read;
         };
         self.narrowed_literals.insert(span, read);
+        if self.is_literal_type(declared) {
+            self.literal_declared_reads.insert(span);
+        }
         if read.nullable {
             base.as_nullable()
         } else {
             base
+        }
+    }
+
+    /// Whether `ty` is a literal or a union of literals.
+    fn is_literal_type(&self, ty: Type) -> bool {
+        match ty.without_null().base {
+            Base::Singleton(_) => true,
+            Base::Union(id) => self.unions[id as usize]
+                .iter()
+                .all(|member| matches!(member, Base::Singleton(_))),
+            _ => false,
         }
     }
 
@@ -24511,6 +25025,16 @@ impl<'a> Checker<'a> {
                     // is comparing two values of the *same* callable shape,
                     // not deciding cross-shape compatibility.
                     Base::Contract(_) | Base::Object | Base::String | Base::Function(_) => true,
+                    // Collections are managed references: assignment aliases
+                    // them, so two names can be asked whether they share one.
+                    Base::Array(_)
+                    | Base::List(_)
+                    | Base::Map(_)
+                    | Base::Set(_)
+                    | Base::Deque(_)
+                    | Base::Queue(_)
+                    | Base::Stack(_)
+                    | Base::PriorityQueue(_) => true,
                     Base::Intersection(id) => {
                         self.intersections[id as usize].iter().all(|member| {
                             matches!(
@@ -27400,7 +27924,6 @@ impl<'a> Checker<'a> {
             Pattern::Wildcard(_) => *has_wildcard = true,
             Pattern::Binding(ident) => {
                 *has_wildcard = true;
-                self.pattern_binding_spans.insert(ident.span);
                 bindings.push(Binding {
                     name: ident.name.clone(),
                     ty: scrutinee,
@@ -28406,6 +28929,16 @@ impl<'a> Checker<'a> {
             return Type::TIME_ZONE;
         }
 
+        if let Expr::Path(base) = &*expr.object
+            && base.name == "Duration"
+            && expr.name.name == "ZERO"
+            && !expr.safe
+            && self.scopes.lookup(&base.name).is_none()
+        {
+            self.scalar_static_accesses.insert(expr.span);
+            return Type::DURATION;
+        }
+
         if let Expr::Path(module) = &*expr.object
             && matches!(module.name.as_str(), "stdout" | "stderr")
             && matches!(expr.name.name.as_str(), "print" | "println" | "flush")
@@ -28546,7 +29079,7 @@ impl<'a> Checker<'a> {
             if read != result {
                 self.refined_reads.insert(expr.span);
             }
-            self.widen_literal_read(expr.span, read, result)
+            self.widen_literal_read(expr.span, read, result, false)
         } else {
             result
         };
@@ -29330,6 +29863,7 @@ impl<'a> Checker<'a> {
             };
             self.static_type_param_accesses.insert(field.span, id);
             self.scalar_static_accesses.insert(field.span);
+            self.record_semantic_reference(field.name.span, method.span, ReferenceRole::MemberCall);
             return self.check_direct_call(expr, &signature);
         }
 
@@ -29527,6 +30061,7 @@ impl<'a> Checker<'a> {
             );
             return Type::UNKNOWN;
         };
+        self.record_semantic_reference(expr.enum_name.span, declared, ReferenceRole::TypeUse);
         self.record_semantic_reference(expr.variant.span, variant.span, ReferenceRole::Read);
 
         if !variant.associated.is_empty() {
@@ -29612,6 +30147,12 @@ impl<'a> Checker<'a> {
             }
             return Type::UNKNOWN;
         };
+        if let Expr::Path(base) = &*field.object {
+            let declared = self.enums[enum_id as usize].span;
+            self.record_semantic_reference(base.span, declared, ReferenceRole::TypeUse);
+        }
+        // After the enum: `Ok(v)` stands for both names at one span.
+        self.record_semantic_reference(field.name.span, variant.span, ReferenceRole::Call);
 
         if variant.associated.is_empty() {
             self.error(
@@ -31762,6 +32303,7 @@ impl<'a> Checker<'a> {
         let base = class.base;
 
         self.require_visible(span, shared, callee, kind.as_str());
+        self.record_semantic_reference(callee.span, span, ReferenceRole::Call);
 
         if kind == ClassKind::Abstract {
             self.error(
@@ -31942,6 +32484,7 @@ impl<'a> Checker<'a> {
         };
 
         self.resolved_constructor_indices.insert(expr.span, index);
+        self.semantic_constructor_calls.insert(callee.span, index);
 
         let signature = Signature {
             name: class_name,
@@ -32025,9 +32568,56 @@ impl<'a> Checker<'a> {
         }))
     }
 
+    /// One value of an `Array` or `List` constructor, giving the element type
+    /// it contributes: what a spread or a range expands to, or its own type.
+    fn check_literal_element(&mut self, arg: &Arg, element: Type) -> Type {
+        if let Some(name) = &arg.name {
+            self.error(
+                codes::WRONG_ARGUMENT_COUNT,
+                name.span,
+                "a collection element cannot be named",
+                "remove the name",
+                None,
+            );
+        }
+        if !element.is_unknown() {
+            self.expected_type = Some(element);
+        }
+        let checked = self.check_expr(&arg.value);
+        if !arg.is_spread {
+            return self.range_element_type(checked).unwrap_or(checked);
+        }
+        self.element_type_of(checked).unwrap_or_else(|| {
+            let found = self.name(checked);
+            self.error(
+                codes::NOT_ITERABLE,
+                arg.span,
+                format!("spread source has type `{found}`, which is not iterable"),
+                "spread requires `Iterable<T>`",
+                None,
+            );
+            Type::UNKNOWN
+        })
+    }
+
     /// `Array<T>(capacity)` — the element type is taken from the expected
     /// type or an explicit `Array<T>` annotation; capacity must be an integer.
     fn check_array_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // `Array(a, b)` takes its element type from the first value, as `Set` does.
+        let mut inferred = 0;
+        let expected = expected.or_else(|| {
+            if !(expr.args.len() > 1
+                || expr
+                    .args
+                    .first()
+                    .is_some_and(|arg| arg.is_spread || matches!(arg.value, Expr::Range(_))))
+            {
+                return None;
+            }
+            inferred = 1;
+            let element = self.check_literal_element(&expr.args[0], Type::UNKNOWN);
+            Some(Type::of(Base::Array(self.intern_array_type(element))))
+        });
         let Some(expected) = expected else {
             self.error(
                 codes::UNKNOWN_TYPE,
@@ -32090,36 +32680,8 @@ impl<'a> Checker<'a> {
             }
         } else {
             // `Array(e0, e1, …)` — an element literal.
-            for arg in &expr.args {
-                if let Some(name) = &arg.name {
-                    self.error(
-                        codes::WRONG_ARGUMENT_COUNT,
-                        name.span,
-                        "an `Array` literal element cannot be named",
-                        "remove the name",
-                        None,
-                    );
-                }
-                self.expected_type = Some(element);
-                let checked = self.check_expr(&arg.value);
-                let arg_element = if arg.is_spread {
-                    match self.element_type_of(checked) {
-                        Some(spread_element) => spread_element,
-                        None => {
-                            let found = self.name(checked);
-                            self.error(
-                                codes::NOT_ITERABLE,
-                                arg.span,
-                                format!("spread source has type `{found}`, which is not iterable"),
-                                "spread requires `Iterable<T>`",
-                                None,
-                            );
-                            Type::UNKNOWN
-                        }
-                    }
-                } else {
-                    self.range_element_type(checked).unwrap_or(checked)
-                };
+            for arg in expr.args.iter().skip(inferred) {
+                let arg_element = self.check_literal_element(arg, element);
                 if !element.is_unknown() && !arg_element.is_unknown() {
                     self.expect_assignable(
                         element,
@@ -32254,6 +32816,16 @@ impl<'a> Checker<'a> {
 
     /// `List<T>()` — the element type is taken from the expected type.
     fn check_list_construction(&mut self, expr: &CallExpr, expected: Option<Type>) -> Type {
+        // `List(a, b)` takes its element type from the first value, as `Set` does.
+        let mut inferred = 0;
+        let expected = expected.or_else(|| {
+            if expr.args.is_empty() {
+                return None;
+            }
+            inferred = 1;
+            let element = self.check_literal_element(&expr.args[0], Type::UNKNOWN);
+            Some(Type::of(Base::List(self.intern_list_type(element))))
+        });
         let Some(expected) = expected else {
             self.error(
                 codes::UNKNOWN_TYPE,
@@ -32284,36 +32856,8 @@ impl<'a> Checker<'a> {
             return expected;
         };
 
-        for arg in &expr.args {
-            if let Some(name) = &arg.name {
-                self.error(
-                    codes::WRONG_ARGUMENT_COUNT,
-                    name.span,
-                    "a `List` literal element cannot be named",
-                    "remove the name",
-                    None,
-                );
-            }
-            self.expected_type = Some(element);
-            let checked = self.check_expr(&arg.value);
-            let arg_element = if arg.is_spread {
-                match self.element_type_of(checked) {
-                    Some(spread_element) => spread_element,
-                    None => {
-                        let found = self.name(checked);
-                        self.error(
-                            codes::NOT_ITERABLE,
-                            arg.span,
-                            format!("spread source has type `{found}`, which is not iterable"),
-                            "spread requires `Iterable<T>`",
-                            None,
-                        );
-                        Type::UNKNOWN
-                    }
-                }
-            } else {
-                self.range_element_type(checked).unwrap_or(checked)
-            };
+        for arg in expr.args.iter().skip(inferred) {
+            let arg_element = self.check_literal_element(arg, element);
             if !element.is_unknown() && !arg_element.is_unknown() {
                 self.expect_assignable(
                     element,
@@ -32473,10 +33017,25 @@ impl<'a> Checker<'a> {
                     return Type::UNKNOWN;
                 }
                 inferred_first = true;
-                (
-                    self.check_expr(&pair.elements[0]),
-                    self.check_expr(&pair.elements[1]),
-                )
+                let key = self.check_expr(&pair.elements[0]);
+                let value = self.check_expr(&pair.elements[1]);
+                // No written type has checked these.
+                if !key.is_unknown() && !self.require_hashable(key, pair.elements[0].span()) {
+                    self.reject_inferred_key("Map", "key", key, pair.elements[0].span());
+                    return Type::UNKNOWN;
+                }
+                if !value.is_unknown() && !self.require_map_value(value, pair.elements[1].span()) {
+                    let found = self.name(value);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        pair.elements[1].span(),
+                        format!("`Map<..., {found}>` has no supported runtime value layout"),
+                        "a `Map` value must have a supported storage layout and a nullable lookup representation",
+                        None,
+                    );
+                    return Type::UNKNOWN;
+                }
+                (key, value)
             }
         };
 
@@ -32526,6 +33085,7 @@ impl<'a> Checker<'a> {
         if key.is_unknown() || value.is_unknown() {
             return expected_result;
         }
+        self.pending_key_types.push((key, expr.span));
         let id = self.intern_map_type(key, value);
         Type::of(Base::Map(id))
     }
@@ -32544,18 +33104,11 @@ impl<'a> Checker<'a> {
             if element.is_unknown() {
                 return Type::UNKNOWN;
             }
-            if !matches!(element.base, Base::Param(_)) && self.collection_hash_eq(element).is_none()
-            {
-                let found = self.name(element);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    first.value.span(),
-                    format!("`Set` cannot use `{found}` as its element type"),
-                    "a `Set` element must have a coherent Hash and Equal implementation",
-                    None,
-                );
+            if !self.require_hashable(element, first.value.span()) {
+                self.reject_inferred_key("Set", "element", element, first.value.span());
                 return Type::UNKNOWN;
             }
+            self.pending_key_types.push((element, expr.span));
             let id = self.intern_set_type(element);
             return Type::of(Base::Set(id));
         }
@@ -32596,6 +33149,7 @@ impl<'a> Checker<'a> {
         if element.is_unknown() {
             return expected;
         }
+        self.pending_key_types.push((element, expr.span));
         let id = self.intern_set_type(element);
         Type::of(Base::Set(id))
     }
@@ -33620,6 +34174,25 @@ impl<'a> Checker<'a> {
         self.scopes.lookup(name).is_none() && self.class_id(name).is_none()
     }
 
+    /// `Timer` names the built-in waits unless a local or a class of the
+    /// program hides it. `std.time` declares a `Timer` class for its timer
+    /// resources, which adds `once` and `ticker` and hides none of them.
+    fn is_builtin_timer_namespace(&self) -> bool {
+        if self.scopes.lookup("Timer").is_some() {
+            return false;
+        }
+        let Some(id) = self.class_id("Timer") else {
+            return true;
+        };
+        let methods = &self.classes[id as usize].methods;
+        let has_static = |name: &str| {
+            methods
+                .iter()
+                .any(|method| method.name == name && method.is_static)
+        };
+        has_static("once") && has_static("ticker") && !has_static("sleep")
+    }
+
     fn check_concurrent_protect_call(&mut self, expr: &CallExpr) -> Type {
         if expr.args.len() != 1 || expr.args[0].name.is_some() || expr.args[0].is_spread {
             self.error(
@@ -34017,6 +34590,7 @@ impl<'a> Checker<'a> {
                 }
                 Some(element)
             }
+            "is_empty" if expr.args.is_empty() => Some(Type::BOOLEAN),
             "count" => {
                 if !expr.args.is_empty() {
                     self.sequence_wrong_arity(expr, "count", 0);
@@ -34034,6 +34608,7 @@ impl<'a> Checker<'a> {
                     self.sequence_wrong_arity(expr, "contains", 1);
                     return Some(Type::BOOLEAN);
                 }
+                self.expected_type = Some(element);
                 let value = self.check_expr(&expr.args[0].value);
                 if !value.is_unknown() && !element.accepts(value) {
                     self.expect_assignable(element, value, expr.args[0].value.span(), "the value");
@@ -34168,8 +34743,19 @@ impl<'a> Checker<'a> {
                     }
                     return Some(Type::VOID);
                 }
+                // A literal composite takes the element type. Numbers are
+                // left alone: their own type decides position or value.
+                if matches!(expr.args[0].value, Expr::Object(_) | Expr::Collection(_)) {
+                    self.expected_type = Some(element);
+                }
                 let arg = self.check_expr(&expr.args[0].value);
-                if !arg.is_unknown() && !element.accepts(arg) && !matches!(arg.base, Base::Int(_)) {
+                // An integer of another type than the elements is a position.
+                let position = matches!(arg.base, Base::Int(_)) && !arg.nullable && arg != element;
+                if !arg.is_unknown()
+                    && !position
+                    && !element.accepts(arg)
+                    && self.assignable_relation(element, arg) != Ok(true)
+                {
                     self.error(
                         codes::TYPE_MISMATCH,
                         expr.args[0].value.span(),
@@ -34177,6 +34763,12 @@ impl<'a> Checker<'a> {
                         format!("found {}", self.name(arg)),
                         None,
                     );
+                }
+                if position {
+                    return Some(element);
+                }
+                if !arg.is_unknown() && element.accepts(arg) {
+                    self.reject_element_equals(element, expr.span);
                 }
                 Some(Type::BOOLEAN)
             }
@@ -35755,24 +36347,6 @@ impl<'a> Checker<'a> {
             return Type::VOID;
         }
 
-        if let Expr::Field(field) = &*expr.callee
-            && let Expr::Path(module) = &*field.object
-            && matches!(module.name.as_str(), "stdout" | "stderr")
-            && matches!(field.name.name.as_str(), "print" | "println" | "flush")
-        {
-            self.error(
-                codes::UNDECLARED_NAME,
-                module.span,
-                format!("`{}` is not available in this file", module.name),
-                "stream modules must be imported before their members can be called",
-                Some(format!(
-                    "import `{{ {} }}` from `std.io` first",
-                    module.name
-                )),
-            );
-            return Type::UNKNOWN;
-        }
-
         if matches!(&*expr.callee, Expr::Super(_)) {
             return self.check_super_construction(expr);
         }
@@ -35798,6 +36372,26 @@ impl<'a> Checker<'a> {
                 span: expr.span,
             };
             return self.check_call(&redirected, expected);
+        }
+
+        // Reached only when the module was not imported; an imported member
+        // was redirected above.
+        if let Expr::Field(field) = &*expr.callee
+            && let Expr::Path(module) = &*field.object
+            && matches!(module.name.as_str(), "stdout" | "stderr")
+            && matches!(field.name.name.as_str(), "print" | "println" | "flush")
+        {
+            self.error(
+                codes::UNDECLARED_NAME,
+                module.span,
+                format!("`{}` is not available in this file", module.name),
+                "stream modules must be imported before their members can be called",
+                Some(format!(
+                    "import `{{ {} }}` from `std.io` first",
+                    module.name
+                )),
+            );
+            return Type::UNKNOWN;
         }
 
         if let Expr::Field(field) = &*expr.callee
@@ -35915,7 +36509,7 @@ impl<'a> Checker<'a> {
         if let Expr::Field(field) = &*expr.callee
             && let Expr::Path(base) = &*field.object
             && base.name == "Timer"
-            && self.is_builtin_namespace_unshadowed(&base.name)
+            && self.is_builtin_timer_namespace()
             && matches!(field.name.name.as_str(), "sleep" | "after" | "every")
         {
             return self.check_timer_call(expr, field);
@@ -36415,6 +37009,7 @@ impl<'a> Checker<'a> {
                     }
                     return Type::UNKNOWN;
                 }
+                self.expected_type = Some(parameter);
                 let argument = self.check_expr(&expr.args[0].value);
                 if !argument.is_unknown() {
                     self.expect_assignable(
@@ -36751,6 +37346,7 @@ impl<'a> Checker<'a> {
         {
             let class = self.classes[class_id as usize].clone();
             self.require_visible(class.span, class.shared, base, "class");
+            self.record_semantic_reference(base.span, class.span, ReferenceRole::TypeUse);
             if let Some(method) = class.method(&field.name.name).cloned() {
                 // `return-type-inference`: resolve the callee on demand
                 // — then re-read, since inference may have just written
@@ -36760,6 +37356,11 @@ impl<'a> Checker<'a> {
                     .method(&field.name.name)
                     .cloned()
                     .unwrap_or(method);
+                self.record_semantic_reference(
+                    field.name.span,
+                    method.span,
+                    ReferenceRole::MemberCall,
+                );
                 if !method.is_static {
                     let class_name = class.name.clone();
                     self.error(
@@ -36861,6 +37462,9 @@ impl<'a> Checker<'a> {
                     let host_clock_read = match method.name.as_str() {
                         "now_native" => Some("zirk_rt_monotonic_nanos"),
                         "utc_offset_native" => Some("zirk_rt_local_offset_seconds"),
+                        "timer_epoch_native" => Some("zirk_rt_timer_epoch"),
+                        "timer_wake_native" => Some("zirk_rt_timer_wake"),
+                        "timer_park_native" => Some("zirk_rt_timer_park"),
                         _ => None,
                     };
                     if let Some(callee) = host_clock_read
@@ -36868,6 +37472,9 @@ impl<'a> Checker<'a> {
                             .as_ref()
                             .is_some_and(|identity| identity.package == "std.time")
                     {
+                        if callee == "zirk_rt_timer_park" {
+                            self.mark_may_suspend();
+                        }
                         self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity
@@ -40487,7 +41094,22 @@ impl<'a> Checker<'a> {
         }
         match self.assignable_relation(expected, actual) {
             Ok(true) => return,
-            Ok(false) => {}
+            Ok(false) => {
+                if let Base::Union(id) = expected.base
+                    && self.union_choices.borrow().get(&(id, actual.base)) == Some(&None)
+                {
+                    let value = self.name(actual);
+                    let union = self.name(expected);
+                    self.error(
+                        codes::TYPE_MISMATCH,
+                        span,
+                        format!("`{value}` fits more than one member of `{union}`"),
+                        "no member holds it more closely than the others",
+                        Some("convert it with `as` to the member you mean".into()),
+                    );
+                    return;
+                }
+            }
             Err(limit) => {
                 self.error(
                     codes::TYPE_COMPUTATION_LIMIT,
@@ -41352,6 +41974,8 @@ fn native_arithmetic(left: Type, right: Type, op: BinaryOp) -> Option<Type> {
         (Base::Instant, Base::Duration, Add | Sub) => Some(Type::INSTANT),
         (Base::Duration, Base::Instant, Add) => Some(Type::INSTANT),
         (Base::Instant, Base::Instant, Sub) => Some(Type::DURATION),
+        // Two zoned values are two points on that timeline.
+        (Base::ZonedDateTime, Base::ZonedDateTime, Sub) => Some(Type::DURATION),
         (Base::Date, Base::Duration, Add | Sub) => Some(Type::DATETIME),
         (Base::Duration, Base::Date, Add) => Some(Type::DATETIME),
         (Base::DateTime, Base::DateTime, Sub) => Some(Type::DURATION),

@@ -5350,3 +5350,30 @@ fn spawn_inside_a_loop_threads_the_scope_id_through_a_slot() {
         }
     )));
 }
+
+/// Each type's comparison asks for the next one's: the test thread's stack is
+/// far too small to build them one inside another.
+#[test]
+fn comparing_a_long_chain_of_enums_builds_one_function_per_type() {
+    let types = 1000;
+    let mut source: String = (0..types - 1)
+        .map(|index| {
+            format!(
+                "enum E{index} {{ Go{index}(next: E{}), Stop{index}(value: Int32) }}\n",
+                index + 1
+            )
+        })
+        .collect();
+    source.push_str(&format!("enum E{} {{ Last(value: Int32) }}\n", types - 1));
+    source.push_str(
+        "fn same(a: E0, b: E0): Boolean { return a == b; }\n\
+         fn main(): Void { }",
+    );
+    let module = compile(&source);
+    let built = module
+        .functions
+        .iter()
+        .filter(|function| function.name.starts_with("equals$"))
+        .count();
+    assert_eq!(built, types);
+}

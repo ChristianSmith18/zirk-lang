@@ -1,0 +1,38 @@
+// Names reached through `Net` stay apart from the program's own.
+import { Net } from std.net;
+import { stdout } from std.io;
+
+class Port {
+    construct() { }
+    label(): String { return "mine"; }
+}
+
+class Holder {
+    inmut Port: String;
+    construct() { this.Port = "local field"; }
+}
+
+fn shadow(Net: Holder): Void {
+    stdout.println(Net.Port);
+}
+
+fn number(port: Net.Port): Void { stdout.println(port.number()); }
+
+fn main(): Void {
+    inmut own = Port();
+    stdout.println(own.label());
+    stdout.println(own);
+    match Net.Port.create(80) {
+        Ok(port) => {
+            number(port);
+            stdout.println(port);
+        }
+        Error(error) => stdout.println(error);
+    };
+    match Net.Port.create(70000) {
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    };
+    shadow(Holder());
+}
+main();

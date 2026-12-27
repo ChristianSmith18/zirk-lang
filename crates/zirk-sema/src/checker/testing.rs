@@ -320,7 +320,6 @@ impl Checker<'_> {
         !ty.is_unknown()
             && !matches!(ty.base, Base::Union(_) | Base::Object)
             && self.is_printable(ty)
-            && !self.holds_record(ty, &mut HashSet::new())
     }
 
     /// The rule `==` applies; a comparison over type parameters is left to
@@ -329,7 +328,7 @@ impl Checker<'_> {
         if self.mentions_type_param(ty, &mut HashSet::new()) {
             return None;
         }
-        self.lacks_equality(ty, &mut Vec::new(), equality::Compared::Operand)
+        self.lacks_equality(ty, equality::Compared::Operand)
             .map(|_| NO_EQUALITY)
     }
 

@@ -611,12 +611,32 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// The content-equality functions of a module while it is being lowered.
+#[derive(Debug, Clone, Default)]
+pub struct EqualityFunctions {
+    /// Symbols asked for so far, built or waiting.
+    pub(crate) requested: std::collections::BTreeSet<String>,
+    /// Those whose bodies are still to be built. A body asks for the types it
+    /// contains, so building them from a list keeps the native stack flat
+    /// however long that chain of types is.
+    pub(crate) pending: Vec<PendingEquality>,
+}
+
+#[derive(Debug, Clone)]
+pub(crate) struct PendingEquality {
+    pub(crate) name: String,
+    pub(crate) ty: zirk_sema::Type,
+    pub(crate) ir: IrType,
+    pub(crate) substitution: std::collections::HashMap<u32, zirk_sema::Type>,
+    pub(crate) span: Span,
+}
+
 /// A compiled module: everything that came from one source file.
 #[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub struct Module {
-    /// Symbols of the content-equality functions already built.
+    /// Only lowering reads or fills this.
     #[serde(skip)]
-    pub equality_functions: std::collections::BTreeSet<String>,
+    pub equality_functions: EqualityFunctions,
     pub functions: Vec<Function>,
     /// The requester each source file's code runs as: the application or a
     /// package name. Standard-library files are absent and inherit their
@@ -1203,6 +1223,15 @@ impl Instruction {
         ) || (matches!(self.kind, InstKind::ConstString(_) | InstKind::ToString(_))
             && self.ty.needs_allocation())
     }
+}
+
+/// The runtime function a [`InstKind::NetworkOperation`] calls. Each is apart
+/// so that a program links only the code it uses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub enum NetworkEntry {
+    General,
+    Dns,
+    TlsConfiguration,
 }
 
 /// What an instruction does.
@@ -2545,6 +2574,16 @@ pub enum InstKind {
         data: Operand,
         enum_id: u32,
     },
+    /// Runs one `std.net` operation, returning a `Result` whose success value
+    /// is a `String`.
+    NetworkOperation {
+        entry: NetworkEntry,
+        op: Operand,
+        handle: Operand,
+        text: Operand,
+        data: Operand,
+        enum_id: u32,
+    },
     /// Resolves a relative HTTP reference against an immutable absolute URL.
     HttpUrlResolve {
         base: Operand,
@@ -2599,6 +2638,15 @@ pub enum InstKind {
     /// Requests idempotent shutdown through a previously created control.
     HttpServerControlRequestShutdown {
         handle: Operand,
+    },
+    /// Sets the request limits of the serving call that follows it on the
+    /// same task.
+    HttpServerApplyLimits {
+        header_bytes: Operand,
+        header_count: Operand,
+        body_bytes: Operand,
+        multipart_parts: Operand,
+        handler_timeout_ms: Operand,
     },
     /// Parses one request from an accepted TCP stream, invokes a generated
     /// Zirk handler on the owning task stack, and serializes its response.
@@ -3410,6 +3458,905 @@ pub enum InstKind {
 ///
 /// Only values produced by earlier instructions: constants have their own
 /// instruction so every operand carries a type and a location uniformly.
+impl InstKind {
+    /// The operands an instruction reads, borrowed for rewriting.
+    pub fn operands_mut(&mut self) -> Vec<&mut Operand> {
+        match self {
+            InstKind::BorrowViewStart { mutex, .. } => vec![mutex],
+            InstKind::BorrowViewEnd { view } | InstKind::BorrowViewLoad { view } => vec![view],
+            InstKind::BorrowViewFieldLoad { view, .. } => vec![view],
+            InstKind::BorrowViewFieldStore { view, value, .. } => vec![view, value],
+            InstKind::BorrowViewStore { view, value } => vec![view, value],
+            InstKind::MutexWithCall {
+                mutex, callback, ..
+            } => vec![mutex, callback],
+            InstKind::MutexNew { payload, .. } => vec![payload],
+            InstKind::ProjectGlobalSet { value, .. } => vec![value],
+            InstKind::ProjectGlobalWatchSubscribe { channel, .. } => vec![channel],
+            InstKind::ProjectGlobalWatchNext { token, .. }
+            | InstKind::ProjectGlobalWatchClose { token } => vec![token],
+            InstKind::ProjectGlobalInit { .. } | InstKind::ProjectGlobalGet { .. } => Vec::new(),
+            InstKind::ConstInt(_)
+            | InstKind::ConstBool(_)
+            | InstKind::ConstString(_)
+            | InstKind::ConstChar(_)
+            | InstKind::MutexAcquire { .. }
+            | InstKind::MutexRelease { .. }
+            | InstKind::SafepointPoll => Vec::new(),
+            InstKind::FatalError(message) => vec![message],
+            InstKind::Throw(exception) => vec![exception],
+            InstKind::Keep(value) => vec![value],
+            InstKind::SetSuppressed {
+                exception,
+                suppressed,
+            } => vec![exception, suppressed],
+            InstKind::StackTrace(exception) | InstKind::Suppressed(exception) => vec![exception],
+            InstKind::HasPendingException
+            | InstKind::IsCancelled
+            | InstKind::StackExhausted
+            | InstKind::CancelShieldEnter
+            | InstKind::CancelShieldExit
+            | InstKind::TakePendingException => Vec::new(),
+            InstKind::Load(_) => Vec::new(),
+            InstKind::Store(_, operand) => vec![operand],
+            InstKind::AtomicNew { value, .. } => vec![value],
+            InstKind::AtomicLoad { object, order, .. } => {
+                let mut operands = vec![object];
+                operands.extend(order.iter_mut());
+                operands
+            }
+            InstKind::AtomicStore {
+                object,
+                value,
+                order,
+            }
+            | InstKind::AtomicExchange {
+                object,
+                value,
+                order,
+                ..
+            }
+            | InstKind::AtomicFetchAdd {
+                object,
+                value,
+                order,
+                ..
+            }
+            | InstKind::AtomicFetchSub {
+                object,
+                value,
+                order,
+                ..
+            } => {
+                let mut operands = vec![object, value];
+                operands.extend(order.iter_mut());
+                operands
+            }
+            InstKind::AtomicCompareExchange {
+                object,
+                current,
+                new_value,
+                success_order,
+                failure_order,
+                ..
+            } => vec![object, current, new_value, success_order, failure_order],
+            InstKind::Alloc(_) | InstKind::ObjectNew => Vec::new(),
+            InstKind::ObjectSeal { object } => vec![object],
+            InstKind::DynamicObjectUnbox { value } => vec![value],
+            InstKind::ObjectConform { object, .. } => vec![object],
+            InstKind::BuildValue { fields, .. } => fields.iter_mut().collect(),
+            InstKind::BuildEnum { fields, .. } => fields.iter_mut().collect(),
+            InstKind::UnionInject { payload, .. } => vec![payload],
+            InstKind::UnionTag(value) | InstKind::UnionProject { value, .. } => vec![value],
+            InstKind::Discriminant(operand) => vec![operand],
+            InstKind::CheckedCast { object, .. } => vec![object],
+            InstKind::IsInstance { object, .. } => vec![object],
+            InstKind::Undefined | InstKind::JsonNullDynamic => vec![],
+            InstKind::Retype(operand) => vec![operand],
+            InstKind::IntCast(operand) => vec![operand],
+            InstKind::ConstFloat(_, _) | InstKind::ConstDecimal(_) => Vec::new(),
+            InstKind::FloatCast(operand)
+            | InstKind::IntToFloat(operand)
+            | InstKind::FloatToInt(operand)
+            | InstKind::IntToDecimal(operand)
+            | InstKind::DecimalToInt(operand)
+            | InstKind::DecimalToFloat(operand)
+            | InstKind::FloatToDecimal(operand) => vec![operand],
+            InstKind::StringGraphemeOffset { string, index } => vec![string, index],
+            InstKind::GraphemeLenAt { string, offset } => vec![string, offset],
+            InstKind::GraphemeSlice {
+                string,
+                offset,
+                len,
+            } => vec![string, offset, len],
+            InstKind::Concat { left, right } => vec![left, right],
+            InstKind::Repeat { string, count } => vec![string, count],
+            InstKind::CallContract { object, args, .. } => {
+                let mut operands = vec![object];
+                operands.extend(args.iter_mut());
+                operands
+            }
+            InstKind::CallVirtual { object, args, .. } => {
+                let mut operands = vec![object];
+                operands.extend(args.iter_mut());
+                operands
+            }
+            InstKind::LoadField { object, .. } => vec![object],
+            InstKind::StoreField { object, value, .. } => vec![object, value],
+            InstKind::DynamicPack { value } => vec![value],
+            InstKind::DynamicIsType { value, .. } | InstKind::DynamicUnbox { value, .. } => {
+                vec![value]
+            }
+            InstKind::ObjectSet { object, key, value } => vec![object, key, value],
+            InstKind::ObjectGet { object, key } => vec![object, key],
+            InstKind::ObjectMerge {
+                destination,
+                source,
+            } => vec![destination, source],
+            InstKind::ObjectRest {
+                object,
+                excluded_keys,
+            } => std::iter::once(object)
+                .chain(excluded_keys.iter_mut())
+                .collect(),
+            InstKind::JsonStringifyDynamic { value } => vec![value],
+            InstKind::JsonStringifyDynamicPretty { value } => vec![value],
+            InstKind::JsonCanonicalizeDynamic { value } => vec![value],
+            InstKind::JsonStringifyDynamicWithLimits {
+                value,
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+            } => vec![
+                value,
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+            ],
+            InstKind::JsonParseDynamic { document, .. } => vec![document],
+            InstKind::Json5ParseDynamic { document, .. } => vec![document],
+            InstKind::JsonParseDynamicWithLimits {
+                document,
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+                ..
+            } => vec![
+                document,
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+            ],
+            InstKind::JsonStreamReaderCreate {
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+            } => vec![
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+            ],
+            InstKind::JsonStreamReaderPush { handle, chunk } => vec![handle, chunk],
+            InstKind::JsonStreamReaderPushBytes { handle, chunk } => vec![handle, chunk],
+            InstKind::JsonStreamReaderFinish { handle, .. }
+            | InstKind::JsonStreamReaderCancel { handle } => vec![handle],
+            InstKind::JsonStreamWriterCreate {
+                value,
+                max_chunk_bytes,
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+                ..
+            } => vec![
+                value,
+                max_chunk_bytes,
+                max_document_bytes,
+                max_nesting_depth,
+                max_string_bytes,
+                max_container_items,
+                max_number_bytes,
+            ],
+            InstKind::JsonStreamWriterNextStatus {
+                handle,
+                max_chunk_bytes,
+            } => vec![handle, max_chunk_bytes],
+            InstKind::JsonStreamWriterTake { handle }
+            | InstKind::JsonStreamWriterCancel { handle } => {
+                vec![handle]
+            }
+            InstKind::JsonPointerDynamic { value, pointer, .. } => vec![value, pointer],
+            InstKind::JsonPointerErrorKind { value, pointer } => vec![value, pointer],
+            InstKind::JsonPathDynamic { value, query, .. } => vec![value, query],
+            InstKind::JsonPathErrorKind { value, query } => vec![value, query],
+            InstKind::JsonSchemaValidateDynamic {
+                value,
+                schema,
+                resolver,
+                ..
+            } => {
+                let mut operands = vec![value, schema];
+                operands.extend(resolver.iter_mut());
+                operands
+            }
+            InstKind::Unary { operand, .. } => vec![operand],
+            InstKind::Binary { left, right, .. } => vec![left, right],
+            InstKind::CheckedArithmetic { left, right, .. } => vec![left, right],
+            InstKind::Call { args, .. } => args.iter_mut().collect(),
+            InstKind::ToString(operand) => vec![operand],
+            InstKind::Float128Format { value, spec } => vec![value, spec],
+            InstKind::Println(operand)
+            | InstKind::Print(operand)
+            | InstKind::PrintlnStderr(operand)
+            | InstKind::PrintStderr(operand) => vec![operand],
+            InstKind::FlushStdout { .. }
+            | InstKind::FlushStderr { .. }
+            | InstKind::EnvironmentListNames { .. }
+            | InstKind::NetworkInterfacesSnapshot { .. } => Vec::new(),
+            InstKind::StdinReadLineResult { .. } | InstKind::StdinReadChar { .. } => Vec::new(),
+            InstKind::StdinReadBytes { max, .. } => vec![max],
+            InstKind::StdinReadExact { count, .. } => vec![count],
+            InstKind::EnvironmentGet { name, .. } | InstKind::EnvironmentContains { name, .. } => {
+                vec![name]
+            }
+            InstKind::FilesystemCall { args, .. } | InstKind::StreamCall { args, .. } => {
+                args.iter_mut().collect()
+            }
+            InstKind::NetworkTcpConnect { endpoint, .. }
+            | InstKind::NetworkDnsResolve { endpoint, .. }
+            | InstKind::NetworkTlsConnect { endpoint, .. }
+            | InstKind::NetworkTcpListen { endpoint, .. } => vec![endpoint],
+            InstKind::NetworkTlsConnectWithRoots {
+                endpoint,
+                roots_der,
+                allow_tls12,
+                ..
+            } => vec![endpoint, roots_der, allow_tls12],
+            InstKind::NetworkTlsConnectWithAlpn {
+                endpoint,
+                roots_der,
+                allow_tls12,
+                protocols,
+                ..
+            } => vec![endpoint, roots_der, allow_tls12, protocols],
+            InstKind::NetworkTlsUpgradeTcp {
+                tcp_handle,
+                endpoint,
+                roots_der,
+                allow_tls12,
+                protocols,
+                ..
+            } => vec![tcp_handle, endpoint, roots_der, allow_tls12, protocols],
+            InstKind::NetworkTlsConnectWithClientIdentity {
+                endpoint,
+                roots_der,
+                certificate_chain_der,
+                private_key_der,
+                allow_tls12,
+                protocols,
+                ..
+            } => vec![
+                endpoint,
+                roots_der,
+                certificate_chain_der,
+                private_key_der,
+                allow_tls12,
+                protocols,
+            ],
+            InstKind::NetworkUdpConnect { endpoint, .. }
+            | InstKind::NetworkUdpBind { endpoint, .. } => vec![endpoint],
+            InstKind::NetworkLocalConnect { endpoint, .. } => vec![endpoint],
+            InstKind::NetworkLocalBind {
+                endpoint,
+                remove_stale,
+                ..
+            } => {
+                vec![endpoint, remove_stale]
+            }
+            InstKind::NetworkLocalAccept { handle, .. }
+            | InstKind::NetworkLocalClose { handle, .. }
+            | InstKind::NetworkLocalShutdown { handle, .. }
+            | InstKind::NetworkLocalIsClosed { handle, .. } => vec![handle],
+            InstKind::NetworkLocalRead {
+                handle, max_bytes, ..
+            } => vec![handle, max_bytes],
+            InstKind::NetworkLocalWrite { handle, bytes, .. } => vec![handle, bytes],
+            InstKind::NetworkUdpSend { handle, bytes, .. } => vec![handle, bytes],
+            InstKind::NetworkUdpSendTo {
+                handle,
+                bytes,
+                endpoint,
+                ..
+            } => {
+                vec![handle, bytes, endpoint]
+            }
+            InstKind::NetworkUdpSendBroadcast {
+                handle,
+                bytes,
+                endpoint,
+                ..
+            }
+            | InstKind::NetworkUdpSendMulticast {
+                handle,
+                bytes,
+                endpoint,
+                ..
+            } => {
+                vec![handle, bytes, endpoint]
+            }
+            InstKind::NetworkUdpJoinMulticast { handle, group, .. }
+            | InstKind::NetworkUdpLeaveMulticast { handle, group, .. } => vec![handle, group],
+            InstKind::NetworkUdpReceive {
+                handle, max_bytes, ..
+            } => vec![handle, max_bytes],
+            InstKind::NetworkUdpClose { handle, .. }
+            | InstKind::NetworkUdpLocalAddress { handle, .. }
+            | InstKind::NetworkUdpIsClosed { handle } => {
+                vec![handle]
+            }
+            InstKind::NetworkTlsListen {
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                allow_tls12,
+                ..
+            } => vec![
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                allow_tls12,
+            ],
+            InstKind::NetworkTlsListenWithClientAuth {
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                client_roots_der,
+                allow_tls12,
+                ..
+            } => vec![
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                client_roots_der,
+                allow_tls12,
+            ],
+            InstKind::NetworkIpAddressParse { value, .. } => vec![value],
+            InstKind::NetworkTcpOriginNormalize { host, port, .. } => vec![host, port],
+            InstKind::NetworkTcpRead {
+                handle, max_bytes, ..
+            }
+            | InstKind::NetworkTlsRead {
+                handle, max_bytes, ..
+            } => vec![handle, max_bytes],
+            InstKind::NetworkTcpWrite { handle, bytes, .. }
+            | InstKind::NetworkTcpWriteAll { handle, bytes, .. }
+            | InstKind::NetworkTlsWriteAll { handle, bytes, .. } => vec![handle, bytes],
+            InstKind::NetworkTcpShutdown { handle, .. }
+            | InstKind::NetworkTcpClose { handle, .. }
+            | InstKind::NetworkTlsShutdown { handle, .. }
+            | InstKind::NetworkTlsClose { handle, .. }
+            | InstKind::NetworkTlsIsClosed { handle }
+            | InstKind::NetworkTlsListenerIsClosed { handle }
+            | InstKind::NetworkTlsPeerAddress { handle, .. }
+            | InstKind::NetworkTlsNegotiatedAlpn { handle, .. }
+            | InstKind::NetworkTlsPeerCertificateSha256 { handle, .. }
+            | InstKind::NetworkTcpIsClosed { handle }
+            | InstKind::NetworkTcpPeerAddress { handle, .. } => vec![handle],
+            InstKind::NetworkTcpAccept {
+                handle,
+                shutdown_control,
+                ..
+            }
+            | InstKind::NetworkTlsAccept {
+                handle,
+                shutdown_control,
+                ..
+            } => std::iter::once(handle)
+                .chain(shutdown_control.iter_mut())
+                .collect(),
+            InstKind::NetworkTcpCloseListener { handle, .. }
+            | InstKind::NetworkTcpListenerIsClosed { handle }
+            | InstKind::NetworkTlsCloseListener { handle, .. } => vec![handle],
+            InstKind::HttpGet { url, .. } => vec![url],
+            InstKind::HttpRequest {
+                method,
+                url,
+                body,
+                headers,
+                validate_json,
+                ..
+            } => vec![method, url, body, headers, validate_json],
+            InstKind::HttpClientCreate { max_origins, .. } => vec![max_origins],
+            InstKind::HttpClientCreateWithOptions {
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+                ..
+            } => vec![
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+            ],
+            InstKind::HttpClientCreateWithTrustRoots {
+                roots,
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+                ..
+            } => vec![
+                roots,
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+            ],
+            InstKind::HttpClientCreateWithProxy {
+                proxy_url,
+                proxy_credentials,
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+                ..
+            } => vec![
+                proxy_url,
+                proxy_credentials,
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+            ],
+            InstKind::HttpClientCreateWithProxyAndTrustRoots {
+                proxy_url,
+                proxy_credentials,
+                roots,
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+                ..
+            } => vec![
+                proxy_url,
+                proxy_credentials,
+                roots,
+                max_origins,
+                connect_timeout_ms,
+                response_headers_timeout_ms,
+                response_idle_timeout_ms,
+                protocol_code,
+            ],
+            InstKind::HttpClientRequest {
+                handle,
+                method,
+                url,
+                body,
+                headers,
+                validate_json,
+                ..
+            } => {
+                vec![handle, method, url, body, headers, validate_json]
+            }
+            InstKind::HttpClientRequestStream {
+                handle,
+                method,
+                url,
+                headers,
+                callback,
+                ..
+            } => {
+                vec![handle, method, url, headers, callback]
+            }
+            InstKind::HttpClientAction { handle, .. } => vec![handle],
+            InstKind::HttpWebSocketConnect {
+                url,
+                origin,
+                subprotocols,
+                ..
+            } => {
+                vec![url, origin, subprotocols]
+            }
+            InstKind::HttpWebSocketConnectWithTrustRoots {
+                url,
+                origin,
+                subprotocols,
+                roots_der,
+                allow_tls12,
+                ..
+            } => vec![url, origin, subprotocols, roots_der, allow_tls12],
+            InstKind::HttpWebSocketSend { handle, record, .. } => vec![handle, record],
+            InstKind::HttpWebSocketReceive { handle, .. }
+            | InstKind::HttpWebSocketClose { handle, .. } => vec![handle],
+            InstKind::HttpWebSocketCloseWith {
+                handle,
+                code,
+                reason,
+                ..
+            } => vec![handle, code, reason],
+            InstKind::HttpRequestSecret {
+                method,
+                url,
+                body,
+                headers,
+                header_name,
+                secret_value,
+                ..
+            } => vec![method, url, body, headers, header_name, secret_value],
+            InstKind::HttpHead { url, .. } => vec![url],
+            InstKind::HttpQuery { url, query, .. } => vec![url, query],
+            InstKind::HttpQueryWithContentType {
+                url,
+                query,
+                content_type,
+                ..
+            } => vec![url, query, content_type],
+            InstKind::HttpPost { url, body, .. } => vec![url, body],
+            InstKind::HttpPostJson { url, body, .. } => vec![url, body],
+            InstKind::HttpPostBytes { url, body, .. } => vec![url, body],
+            InstKind::HttpGetStream { url, headers, .. } => vec![url, headers],
+            InstKind::HttpResponseToStream {
+                status,
+                body,
+                headers,
+                ..
+            } => vec![status, body, headers],
+            InstKind::HttpRequestStream {
+                method,
+                url,
+                headers,
+                callback,
+                ..
+            } => vec![method, url, headers, callback],
+            InstKind::HttpRegisterServerResponseProducer { callback, .. } => vec![callback],
+            InstKind::HttpResponseReadChunk {
+                handle, max_bytes, ..
+            } => vec![handle, max_bytes],
+            InstKind::HttpResponseReadAll { handle, .. } => vec![handle],
+            InstKind::HttpResponseReadSseEvent { handle, .. } => vec![handle],
+            InstKind::HttpResponseSseHeartbeatCount { handle } => vec![handle],
+            InstKind::HttpResponseStreamClose { handle } => vec![handle],
+            InstKind::HttpUrlNormalize { value, .. } => vec![value],
+            InstKind::HttpUrlResolve {
+                base, reference, ..
+            } => vec![base, reference],
+            InstKind::HttpValueOperation {
+                op,
+                handle,
+                text,
+                data,
+                ..
+            }
+            | InstKind::NetworkOperation {
+                op,
+                handle,
+                text,
+                data,
+                ..
+            } => vec![op, handle, text, data],
+            InstKind::HttpServerApplyLimits {
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            } => vec![
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            ],
+            InstKind::HttpResponseText { body, .. } => vec![body],
+            InstKind::HttpResponseHeaderValues { headers, name, .. } => vec![headers, name],
+            InstKind::HttpRouteMatch { pattern, path } => vec![pattern, path],
+            InstKind::HttpFormParse {
+                body, content_type, ..
+            } => vec![body, content_type],
+            InstKind::HttpMultipartParse {
+                body, content_type, ..
+            } => vec![body, content_type],
+            InstKind::HttpUploadRead {
+                handle,
+                offset,
+                max_bytes,
+                ..
+            } => vec![handle, offset, max_bytes],
+            InstKind::HttpUploadClose { handle } => vec![handle],
+            InstKind::HttpServerControlCreate => vec![],
+            InstKind::HttpServerControlRequestShutdown { handle } => vec![handle],
+            InstKind::HttpServerServeOnce {
+                stream_handle,
+                max_requests,
+                callback,
+                ..
+            } => vec![stream_handle, max_requests, callback],
+            InstKind::HttpServerServeListener {
+                listener_handle,
+                control_handle,
+                max_accepted,
+                max_connections,
+                max_handlers,
+                header_timeout_ms,
+                drain_timeout_ms,
+                callback,
+                ..
+            } => vec![
+                listener_handle,
+                control_handle,
+                max_accepted,
+                max_connections,
+                max_handlers,
+                header_timeout_ms,
+                drain_timeout_ms,
+                callback,
+            ],
+            InstKind::HttpServerServeHttp3 {
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                max_requests,
+                max_connections,
+                callback,
+                ..
+            } => vec![
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                max_requests,
+                max_connections,
+                callback,
+            ],
+            InstKind::HttpServerWebSocketServeOnce {
+                stream_handle,
+                path,
+                allowed_origins,
+                allow_missing_origin,
+                protocols,
+                max_messages,
+                callback,
+                ..
+            } => vec![
+                stream_handle,
+                path,
+                allowed_origins,
+                allow_missing_origin,
+                protocols,
+                max_messages,
+                callback,
+            ],
+            InstKind::HttpServerWebSocketServeHttp3Once {
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                path,
+                allowed_origins,
+                allow_missing_origin,
+                protocols,
+                max_messages,
+                idle_timeout_ms,
+                callback,
+                ..
+            } => vec![
+                endpoint,
+                certificate_chain_der,
+                private_key_der,
+                path,
+                allowed_origins,
+                allow_missing_origin,
+                protocols,
+                max_messages,
+                idle_timeout_ms,
+                callback,
+            ],
+            InstKind::NullValue(_) => Vec::new(),
+            InstKind::Wrap { value, .. } => vec![value],
+            InstKind::IsNull(operand) | InstKind::Unwrap(operand) => vec![operand],
+            InstKind::MakeClosure { captures, .. } => captures.iter_mut().collect(),
+            InstKind::CallClosure { callee, args, .. } => {
+                let mut operands = vec![callee];
+                operands.extend(args.iter_mut());
+                operands
+            }
+            InstKind::PointerFromSlot(_) => Vec::new(),
+            InstKind::PointerFromField { object, .. } => vec![object],
+            InstKind::WordCast(operand) => vec![operand],
+            InstKind::PointerRead(operand)
+            | InstKind::PointerCast(operand)
+            | InstKind::PointerIsNull(operand) => vec![operand],
+            InstKind::PointerWrite { pointer, value } => vec![pointer, value],
+            InstKind::PointerOffset { pointer, amount }
+            | InstKind::PointerOffsetBytes { pointer, amount } => {
+                vec![pointer, amount]
+            }
+            InstKind::WeakFrom(operand)
+            | InstKind::WeakUpgrade(operand)
+            | InstKind::WeakIsAlive(operand)
+            | InstKind::Clone(operand) => vec![operand],
+            InstKind::JournalBegin => Vec::new(),
+            InstKind::JournalRecordSlot { journal, .. } => vec![journal],
+            InstKind::JournalRecordField {
+                journal, object, ..
+            } => vec![journal, object],
+            InstKind::JournalCommit { .. } | InstKind::JournalRollback { .. } => Vec::new(),
+            InstKind::NativeSliceValidate {
+                pointer, length, ..
+            } => vec![pointer, length],
+            InstKind::NativeSliceValue { pointer, length } => vec![pointer, length],
+            InstKind::NativeSliceLength(operand) => vec![operand],
+            InstKind::ArrayLength(operand) | InstKind::ListLength(operand) => vec![operand],
+            InstKind::NativeSliceLoad { receiver, index } => vec![receiver, index],
+            InstKind::NativeSliceStore {
+                receiver,
+                index,
+                value,
+            } => vec![receiver, index, value],
+            InstKind::MakeCallable { captures, .. } => captures.iter_mut().collect(),
+            InstKind::CallCallable { callable, args } => {
+                let mut operands = vec![callable];
+                operands.extend(args.iter_mut());
+                operands
+            }
+            InstKind::ThreadRun { .. } => Vec::new(),
+            InstKind::ResourceTransfer { source } => vec![source],
+            InstKind::DependentFrom { base, field_ptr } => vec![base, field_ptr],
+            InstKind::PinObject { object } | InstKind::UnpinObject { object } => vec![object],
+            InstKind::ArrayNew { capacity, .. } => vec![capacity],
+            InstKind::ListNew { .. }
+            | InstKind::DequeNew { .. }
+            | InstKind::PriorityQueueNew { .. }
+            | InstKind::MapNew { .. }
+            | InstKind::SetNew { .. } => Vec::new(),
+            InstKind::ArrayListLoad { receiver, index } => vec![receiver, index],
+            InstKind::DequeLength(receiver)
+            | InstKind::DequeIsEmpty(receiver)
+            | InstKind::DequeVersion(receiver)
+            | InstKind::ListVersion(receiver)
+            | InstKind::SetVersion(receiver)
+            | InstKind::DequeFront(receiver)
+            | InstKind::DequeBack(receiver)
+            | InstKind::DequePopFront(receiver)
+            | InstKind::DequePopBack(receiver)
+            | InstKind::DequeClear(receiver) => vec![receiver],
+            InstKind::PriorityQueueLength(receiver)
+            | InstKind::PriorityQueueIsEmpty(receiver)
+            | InstKind::PriorityQueueVersion(receiver)
+            | InstKind::PriorityQueuePeek(receiver)
+            | InstKind::PriorityQueueDequeue(receiver) => vec![receiver],
+            InstKind::PriorityQueueEnqueue { receiver, value } => vec![receiver, value],
+            InstKind::DequePushFront { receiver, value }
+            | InstKind::DequePushBack { receiver, value } => vec![receiver, value],
+            InstKind::ArrayListStore {
+                receiver,
+                index,
+                value,
+            } => vec![receiver, index, value],
+            InstKind::ListAdd { receiver, value } => vec![receiver, value],
+            InstKind::ListInsert {
+                receiver,
+                index,
+                value,
+            } => vec![receiver, index, value],
+            InstKind::ListRemove { receiver, index } => vec![receiver, index],
+            InstKind::ListRemoveValue { receiver, value } => vec![receiver, value],
+            InstKind::MapLength(receiver)
+            | InstKind::MapVersion(receiver)
+            | InstKind::MapKeys(receiver)
+            | InstKind::MapSortedKeys(receiver)
+            | InstKind::MapValues(receiver)
+            | InstKind::MapEntries(receiver)
+            | InstKind::MapIsEmpty(receiver)
+            | InstKind::MapClear(receiver)
+            | InstKind::SetLength(receiver)
+            | InstKind::SetValues(receiver)
+            | InstKind::SetSortedElements(receiver)
+            | InstKind::SetIsEmpty(receiver)
+            | InstKind::SetClear(receiver)
+            | InstKind::ArrayClone { receiver }
+            | InstKind::ListClone { receiver } => vec![receiver],
+            InstKind::MapSet {
+                receiver,
+                key,
+                value,
+            } => vec![receiver, key, value],
+            InstKind::MapContainsKey { receiver, key } => vec![receiver, key],
+            InstKind::MapGet { receiver, key } => vec![receiver, key],
+            InstKind::MapRemove { receiver, key } => vec![receiver, key],
+            InstKind::SetAdd { receiver, value }
+            | InstKind::SetContains { receiver, value }
+            | InstKind::SetRemove { receiver, value } => {
+                vec![receiver, value]
+            }
+            InstKind::SetOperation { left, right, .. } => vec![left, right],
+            InstKind::ArraySlice {
+                receiver,
+                start,
+                end,
+                step,
+            } => vec![receiver, start, end, step],
+            InstKind::SliceAssign {
+                receiver,
+                source,
+                start,
+                end,
+                step,
+            } => vec![receiver, source, start, end, step],
+            InstKind::ScopeEnter | InstKind::ScopeEnterCollectAll => Vec::new(),
+            InstKind::ScopeExit { scope }
+            | InstKind::ScopeExitCollectAll { scope }
+            | InstKind::ScopeCancel { scope } => vec![scope],
+            InstKind::ScopeOutcomeWaitTake { scope, .. } => vec![scope],
+            InstKind::BranchStart {
+                body, scope, delay, ..
+            } => {
+                let mut operands = vec![body, scope];
+                operands.extend(delay.iter_mut());
+                operands
+            }
+            InstKind::BackgroundStart { body, .. } => vec![body],
+            InstKind::ServiceStart { body, .. } => vec![body],
+            InstKind::ServiceReady { context, .. } => vec![context],
+            InstKind::JobWait { job, .. }
+            | InstKind::JobOutcomeWaitTake { job, .. }
+            | InstKind::JobOutcomeTake { job, .. }
+            | InstKind::JobDone { job }
+            | InstKind::JobCancel { job } => {
+                vec![job]
+            }
+            InstKind::JobCancelWithCleanupFailure { job } => vec![job],
+            InstKind::JobWaitAny { jobs } | InstKind::JobWaitAnyWithTimer { jobs } => {
+                jobs.iter_mut().collect()
+            }
+            InstKind::JobResultLoad { box_pointer, .. } => vec![box_pointer],
+            InstKind::TimerSleep { nanos } => vec![nanos],
+            InstKind::AppSetShutdownGrace { nanos } => vec![nanos],
+            InstKind::AppSetBackgroundError { callable, .. } => vec![callable],
+            InstKind::ChannelNew {
+                capacity, limit, ..
+            } => vec![capacity, limit],
+            InstKind::ChannelSend { channel, value }
+            | InstKind::ChannelTrySend { channel, value } => {
+                vec![channel, value]
+            }
+            InstKind::ChannelRecv { channel, .. }
+            | InstKind::ChannelTryRecv { channel, .. }
+            | InstKind::ChannelClose { channel }
+            | InstKind::ChannelLength(channel)
+            | InstKind::ChannelIsClosed(channel)
+            | InstKind::ChannelCapacity(channel) => vec![channel],
+            InstKind::ChannelDrain { channel, .. } => vec![channel],
+            InstKind::ParallelForStart {
+                body,
+                count,
+                budget_a,
+                budget_b,
+                ..
+            } => vec![body, count, budget_a, budget_b],
+        }
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Operand(pub ValueId);
 

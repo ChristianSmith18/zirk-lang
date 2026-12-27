@@ -18,6 +18,158 @@ it. `--dry-run` resolves and displays a plan without executing build/runtime
 code. `check` stops before LLVM. CI never prompts, and `build` never treats a
 manifest edit as permission consent.
 
+## Query commands: `info` and `api`
+
+Both commands answer from the compiler without an editor. They read sources
+only: nothing is built, run, or modified, and no permission is requested.
+Positions are the ones diagnostics report: one-based lines and one-based
+columns counted in Unicode characters.
+
+| Command | Answer |
+| --- | --- |
+| `zirk info FILE:LINE:COLUMN` | The symbol at a position: kind, type, signature, documentation, and definition |
+| `zirk info FILE:LINE:COLUMN --references` | The same, plus its references in the loaded program |
+| `zirk api TARGET [NAME]` | The public API of a source file, a project directory, or a standard-library package such as `std.path`; `NAME` keeps one declaration and its members |
+
+Add `--json` for one JSON object on standard output. The line and column of
+`info` are read from the right, so a path may contain colons. Diagnostics in an
+analyzable file do not make either command fail. A missing file, a malformed
+position, an unknown target or name, or sources that cannot be analyzed exit
+with status 1.
+
+`info` answers `no name at ...` on white space, comments, keywords, literals,
+punctuation, and positions past the end of a line or file. The compiler does not
+yet index every name: members of built-in types, such as `numbers.length` and
+`Int32.parse(text)`, are among those it omits. A constructor call such as
+`Point(1)` resolves to the `construct` that was selected, or to the class when
+it declares none. For an omitted name `info` says that it is not indexed there, and
+JSON gives it as `unindexedName` with a `null` symbol. That does not mean the
+name is unknown to `zirk check`.
+
+`api` quotes declarations as written, so members that only a decorator generates
+are not listed. A type built into the compiler, such as `List` in
+`std.collections`, is marked as such; no source declares its members, so none
+are listed although the type has them.
+
+Both readable forms print control, separator, and invisible characters taken
+from sources as visible escapes such as `\u{1b}`, and a backslash as `\\`. JSON
+keeps the real values.
+
+### Example
+
+<!-- example: geometry.zrk -->
+```zirk
+/// The area of a square.
+share fn square(side: Int32): Int32 {
+    return side * side;
+}
+
+fn main(): Void {
+    inmut area: Int32 = square(3);
+}
+```
+
+The paths in these answers are shortened to `/project`; real output has the full
+path of each file.
+
+<!-- example: zirk info geometry.zrk:7:25 -->
+```text
+function square
+  fn square(side: Int32): Int32
+defined at /project/geometry.zrk:2:10
+  /// The area of a square.
+```
+
+<!-- example: zirk info geometry.zrk:7:25 --json -->
+```json
+{
+  "version": 1,
+  "position": {
+    "file": "/project/geometry.zrk",
+    "line": 7,
+    "column": 25
+  },
+  "symbol": {
+    "name": "square",
+    "kind": "function",
+    "type": "fn(side: Int32): Int32",
+    "typeAtPosition": null,
+    "signature": "fn square(side: Int32): Int32",
+    "documentation": "The area of a square.",
+    "standardLibrary": false,
+    "definition": {
+      "file": "/project/geometry.zrk",
+      "line": 2,
+      "column": 10
+    }
+  },
+  "unindexedName": null,
+  "diagnostics": []
+}
+```
+
+<!-- example: zirk api geometry.zrk -->
+```text
+/// The area of a square.
+share fn square(side: Int32): Int32
+  at /project/geometry.zrk:2:10
+```
+
+<!-- example: zirk api geometry.zrk --json -->
+```json
+{
+  "version": 1,
+  "target": "geometry.zrk",
+  "declarations": [
+    {
+      "name": "square",
+      "kind": "function",
+      "module": null,
+      "signature": "share fn square(side: Int32): Int32",
+      "documentation": "The area of a square.",
+      "location": {
+        "file": "/project/geometry.zrk",
+        "line": 2,
+        "column": 10
+      },
+      "compilerProvided": false,
+      "members": []
+    }
+  ],
+  "diagnostics": []
+}
+```
+
+### JSON fields
+
+Every answer has `version`, currently `1`. Adding a field keeps the version;
+changing or removing one raises it. A position is an object with `file`, `line`,
+and `column`. An unknown value is `null`.
+
+| `info` field | Content |
+| --- | --- |
+| `position` | The position that was asked about |
+| `symbol` | `null`, or the object below |
+| `unindexedName` | A name at the position that the compiler does not index, or `null` |
+| `references` | Only with `--references`: positions, each with a `role` (`read`, `write`, `call`, `member read`, `member call`, `import`, `type use`) |
+| `diagnostics` | Objects with `severity`, `code`, `message`, and `location` (a position or `null`) |
+
+| `symbol` field | Content |
+| --- | --- |
+| `name`, `kind` | The declared name and what it is |
+| `type` | The declared type as the checker renders it, or `null` |
+| `typeAtPosition` | The type at this occurrence when it differs, such as a narrowed union; otherwise `null` |
+| `signature` | The declaration in one line, or `null` |
+| `documentation` | The `///` comment of the declaration, or `null` |
+| `standardLibrary` | Whether the standard library declares it |
+| `definition` | The position of the declared name |
+
+`api` answers have `target`, `diagnostics`, and `declarations`, sorted by name.
+Each declaration has `name`, `kind`, `signature`, `documentation`, `location`,
+`members` (in source order), `compilerProvided`, and `module`: the import path
+inside a standard-library package, or `null`. A method that omits its return type shows
+the inferred one, or `<unknown>` if the compiler could not infer it.
+
 ---
 
 **Previous:** [← Diagnostic Codes](07-diagnostic-codes.md) · **Next:** [ Target Matrix](09-target-matrix.md)

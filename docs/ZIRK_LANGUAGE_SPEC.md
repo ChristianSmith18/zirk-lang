@@ -209,7 +209,11 @@ values.
 Singleton values are assignable to their owning value type. Inference retains
 a singleton when a declaration, union alternative, constant expression, or
 immutable context requires it. Ordinary mutable bindings widen unless a
-narrower invariant is proven. Contextual object literals are checked against
+narrower invariant is proven. A binding without annotation keeps the literal
+when it is `inmut` and the value's declared type is a literal or a union of
+literals; narrowing a value declared with the base type, or binding it as
+`mut`, gives the base type. Using a kept literal in an operator, call or
+conversion treats it as its base type. Contextual object literals are checked against
 all viable structural alternatives, including nested properties; literal
 discriminants such as `active: true` select the matching alternative. The
 checker rejects zero or multiple viable alternatives instead of choosing by

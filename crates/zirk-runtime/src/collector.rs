@@ -325,8 +325,7 @@ thread_local! {
 
     /// When the executor is running, a function that visits the roots of
     /// *every live task's* frame chain (design D4). `mark` calls it in addition
-    /// to the bootstrap chain, exactly as it already calls
-    /// [`crate::clone::mark_clone_roots`].
+    /// to the bootstrap chain.
     static TASK_ROOT_WALKER: Cell<Option<TaskRootWalker>> =
         const { Cell::new(None) };
 
@@ -710,6 +709,29 @@ pub(crate) unsafe fn gc_union_fields<'a>(descriptor: *const c_void) -> &'a [usiz
         let union_count = *words.add(cursor);
         std::slice::from_raw_parts(words.add(cursor + 1), union_count * 3)
     }
+}
+
+/// The union fields of one object, ready to be traced.
+///
+/// # Safety
+/// `descriptor` must be the descriptor of the live object `object`.
+pub(crate) unsafe fn object_union_roots<'a>(
+    object: *mut c_void,
+    descriptor: *const c_void,
+) -> impl Iterator<Item = UnionRoot> + 'a {
+    let union_fields = unsafe { gc_union_fields::<'a>(descriptor) };
+    union_fields.chunks_exact(3).map(move |fields| {
+        let present_offset = fields[2];
+        UnionRoot {
+            base: (object as usize + fields[0]) as *const u8,
+            descriptor: fields[1] as *const usize,
+            present: if present_offset == usize::MAX {
+                std::ptr::null()
+            } else {
+                (object as usize + present_offset) as *const u8
+            },
+        }
+    })
 }
 
 /// Pushes this function activation's shadow-stack frame (design D2) —
@@ -1142,6 +1164,63 @@ mod stw {
         }
 
         #[test]
+        fn a_collection_by_another_thread_keeps_an_unfinished_clone() {
+            let _guard = crate::collector::test_support::test_guard();
+            let _gc_world = crate::executor::lock_gc_world_for_test();
+            let mut heap = PublishedHeap::new();
+            publish_executor_heap(&mut *heap as *mut _);
+            let world = enter_executor_world();
+            let descriptor =
+                crate::collector::test_support::descriptor_with_fields_for_tests(&[24]);
+            let descriptor_addr = descriptor.as_ptr() as usize;
+            let (ready_tx, ready_rx) = mpsc::channel();
+            let finished = std::sync::Arc::new(AtomicBool::new(false));
+            let thread_finished = std::sync::Arc::clone(&finished);
+            let worker = std::thread::spawn(move || {
+                let mutator = super::super::register_managed_mutator();
+                let new_link = |next: *mut c_void| unsafe {
+                    let object = crate::collector::test_support::synthetic_object_for_tests(
+                        descriptor_addr as *const c_void,
+                        8,
+                    );
+                    *((object as usize + 24) as *mut *mut c_void) = next;
+                    object
+                };
+                let mut source = new_link(new_link(new_link(std::ptr::null_mut())));
+                let mut roots = [(&raw mut source).cast::<c_void>()];
+                unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+                crate::collector::set_threshold_for_tests(1);
+                ready_tx.send(()).unwrap();
+                // Every allocation of the clone parks here until the other
+                // thread has collected.
+                let mut cloned = unsafe { crate::clone::zirk_rt_clone(source) };
+                let mut chain = Vec::new();
+                while !cloned.is_null() {
+                    chain.push(cloned as usize);
+                    assert!(is_live_for_tests(cloned));
+                    cloned = unsafe { *((cloned as usize + 24) as *mut *mut c_void) };
+                }
+                crate::collector::zirk_rt_pop_frame();
+                thread_finished.store(true, Ordering::SeqCst);
+                drop(mutator);
+                chain.len()
+            });
+
+            ready_rx.recv().unwrap();
+            while !finished.load(Ordering::SeqCst) && !worker.is_finished() {
+                if REQUESTED.load(Ordering::SeqCst) {
+                    coordinate(crate::collector::collect_stw);
+                }
+                std::thread::yield_now();
+            }
+            assert_eq!(worker.join().unwrap(), 3);
+
+            unpublish_executor_heap();
+            free_all(&mut heap);
+            drop(world);
+        }
+
+        #[test]
         fn collection_preserves_object_rooted_by_registered_native_thread() {
             let _guard = crate::collector::test_support::test_guard();
             let _gc_world = crate::executor::lock_gc_world_for_test();
@@ -1383,7 +1462,7 @@ pub(crate) fn allocation_align(requested: usize) -> usize {
 }
 
 /// A single-threaded / bootstrap collection: only this thread runs Zirk code,
-/// so only this thread's roots (and the clone-in-progress set) are walked.
+/// so only this thread's roots are walked.
 fn collect() {
     collect_with(false);
 }
@@ -1455,15 +1534,6 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
         walker(&mut enqueue);
     }
 
-    // `zirk-object-memory`'s own "Deep-clone traversal state is
-    // collector-safe for its whole duration" requirement (roadmap Phase
-    // 4e, `fase-4e-clone`, design D3): every destination object a
-    // still-in-progress `clone()` call has produced so far is not yet
-    // reachable from any ordinary shadow-stack root (only the *finished*
-    // top-level result is, once its own instruction result is spilled) —
-    // `crate::clone` tracks them itself and this is its own extra root
-    // set, walked exactly like the shadow stack above.
-    crate::clone::mark_clone_roots(&mut enqueue);
     let mut visited_exception_edges = HashSet::new();
     loop {
         loop {
@@ -1535,18 +1605,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
                 let child = unsafe { *field_addr };
                 enqueue(child);
             }
-            let union_fields = unsafe { gc_union_fields(descriptor as *const c_void) };
-            for fields in union_fields.chunks_exact(3) {
-                let present_offset = fields[2];
-                let root = UnionRoot {
-                    base: (object as usize + fields[0]) as *const u8,
-                    descriptor: fields[1] as *const usize,
-                    present: if present_offset == usize::MAX {
-                        std::ptr::null()
-                    } else {
-                        (object as usize + present_offset) as *const u8
-                    },
-                };
+            for root in unsafe { object_union_roots(object, descriptor as *const c_void) } {
                 mark_union_root(&root, &mut enqueue);
             }
         }
@@ -1567,7 +1626,9 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
     }
 }
 
-fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
+/// Marks everything one shadow-stack frame holds: its reference slots and the
+/// active alternative of each of its union slots.
+pub(crate) fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
     for index in 0..frame.count {
         let root_addr = unsafe { *frame.roots.add(index) };
         if !root_addr.is_null() {
@@ -1582,6 +1643,12 @@ fn mark_frame_roots(frame: &Frame, enqueue: &mut dyn FnMut(*mut c_void)) {
 }
 
 pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_void)) {
+    visit_union_references(root, &mut |slot| enqueue(unsafe { *slot }));
+}
+
+/// Calls `visit` with the address of every reference slot the union's active
+/// alternative holds, including those of unions nested inside it.
+pub(crate) fn visit_union_references(root: &UnionRoot, visit: &mut dyn FnMut(*mut *mut c_void)) {
     if root.base.is_null() || root.descriptor.is_null() {
         crate::failure::fatal("internal error: a union GC root has missing metadata");
     }
@@ -1608,8 +1675,7 @@ pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_v
             let offset = unsafe { *descriptor.add(cursor) };
             cursor += 1;
             if alternative == tag {
-                let reference = unsafe { *root.base.add(offset).cast::<*mut c_void>() };
-                enqueue(reference);
+                visit(unsafe { root.base.add(offset).cast_mut().cast::<*mut c_void>() });
             }
         }
         let nested_count = unsafe { *descriptor.add(cursor) };
@@ -1655,7 +1721,7 @@ pub(crate) fn mark_union_root(root: &UnionRoot, enqueue: &mut dyn FnMut(*mut c_v
                         unsafe { root.base.add(present_offset) }
                     },
                 };
-                mark_union_root(&nested_root, enqueue);
+                visit_union_references(&nested_root, visit);
             }
         }
     }

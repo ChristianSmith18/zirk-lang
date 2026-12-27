@@ -1,0 +1,202 @@
+// Duration and timers, from the handbook temporal chapters.
+import { stdout } from std.io;
+import { Duration, Instant, ManualClock, TickerPolicy, TimerCloser, TimerError, Timer } from std.time;
+
+fn parsed(text: String): String {
+    return match Duration.parse(text) { Ok(d) => d.to_iso_string(); Error(_) => "error"; };
+}
+
+fn basics(
+
+): Void throws LocaleError | ArithmeticOverflowError | InvalidArgumentError | DivisionByZeroError {
+    stdout.println(10ns);
+    stdout.println(10us);
+    stdout.println(500ms);
+    stdout.println(5s);
+    stdout.println(5m);
+    stdout.println(2h);
+    stdout.println(1d);
+    stdout.println(2w);
+    inmut timeout: Duration = 90s;
+    stdout.println("wait {timeout}");
+    stdout.println(Duration.ZERO);
+    stdout.println(
+        Duration(
+        weeks: 1,
+        days: 1,
+        hours: 1,
+        minutes: 1,
+        seconds: 1,
+        milliseconds: 1,
+        microseconds: 1,
+        nanoseconds: 1,
+    ),
+    );
+    stdout.println(Duration(hours: 1, minutes: -30));
+    stdout.println(Duration());
+    inmut huge: Int64 = 9223372036854775807;
+    try { stdout.println(Duration(weeks: huge)); }
+    catch ArithmeticOverflowError(error) { stdout.println("overflow"); }
+    for text in [
+        "1h30m",
+        "-1h 30m",
+        "1.5s",
+        "PT1H30M",
+        "-P1DT2H",
+        "P2W",
+        "+5s",
+        "1.5h30m",
+        "0.5ns",
+        "P1Y",
+        "P1M",
+        "30m1h",
+        "1h1h",
+        "soon",
+    ] {
+        stdout.println(parsed(text));
+    }
+    inmut long = 26h + 15m + 7s + 8ms + 9us + 10ns;
+    stdout.println(
+        "{long.days} {long.hours} {long.minutes} {long.seconds} {long.milliseconds} {long.microseconds} {long.nanoseconds}",
+    );
+    stdout.println(parsed(long.to_string()) == long.to_iso_string());
+    stdout.println(parsed(long.to_iso_string()) == long.to_iso_string());
+    inmut negative = 0s - 90m;
+    stdout.println(
+        "{negative.abs()} {negative.sign()} {negative.is_zero()} {negative.is_positive()} {negative.is_negative()}",
+    );
+    stdout.println(-negative);
+    stdout.println("{1h.min(2h)} {1h.max(2h)} {3h.clamp(1h, 2h)}");
+    try { stdout.println(3h.clamp(2h, 1h)); }
+    catch InvalidArgumentError(error) { stdout.println("invalid bounds"); }
+    inmut t = 90m;
+    stdout.println(
+        "{t.total_hours()} {t.total_minutes()} {t.total_weeks() > 0.0} {t.total_days()} {t.total_seconds()} {t.total_milliseconds()} {t.total_microseconds()} {t.total_nanoseconds()}",
+    );
+    stdout.println(
+        "{t.whole_weeks()} {t.whole_days()} {t.whole_hours()} {t.whole_minutes()} {t.whole_seconds()} {t.whole_milliseconds()} {t.whole_microseconds()} {t.whole_nanoseconds()}",
+    );
+    stdout.println(negative.whole_hours());
+    stdout.println("{t.round(1h)} {t.floor(1h)} {t.ceil(1h)} {negative.truncate(1h)}");
+    stdout.println(t.format("%h:%m:%s %%"));
+    stdout.println(t.humanize());
+    stdout.println((1d + 2h + 3m).humanize(2));
+    stdout.println((1h + 2m).humanize("es", 0));
+    try { stdout.println(t.humanize("zz-invalid-locale!", 0)); }
+    catch LocaleError(error) { stdout.println("unsupported locale"); }
+    match (1h + 2m).humanize_locale("ru", 0) {
+        Ok(text) => { stdout.println(text); }
+        Error(_) => { stdout.println("unsupported locale"); }
+    };
+    stdout.println(t.to_iso_string());
+    stdout.println(t.to_string());
+    stdout.println(2h + 30m);
+    stdout.println(2h - 30m);
+    stdout.println(3 * 2h);
+    stdout.println(2h * 1.5);
+    stdout.println(1.5 * 2h);
+    stdout.println(3h / 2);
+    stdout.println(3h / 1.5);
+    stdout.println(3h / 30m);
+    stdout.println(100m % 30m);
+    stdout.println((0m - 100m) % 30m);
+    try { stdout.println(1h % 0s); }
+    catch DivisionByZeroError(error) { stdout.println("zero"); }
+    try { stdout.println(1h / 0); }
+    catch Throwable(error) { stdout.println("zero"); }
+    stdout.println("{1h > 30m} {1h == 60m} {1h <= 30m} {1h != 2h}");
+    mut total = 1h;
+    total += 30m;
+    total -= 15m;
+    total *= 2;
+    total /= 5;
+    stdout.println(total);
+}
+
+fn stop_later(closer: TimerCloser): Void {
+    Timer.sleep(100ms);
+    closer.close();
+}
+
+fn once(): Void {
+    inmut clock = ManualClock(Instant.from_unix_seconds(0) ?? Instant.now());
+    match Timer.once(0s - 1s, clock) {
+        Ok(_) => { stdout.println("built"); }
+        Error(error) => { stdout.println(error); }
+    };
+    match Timer.once(5s, clock) {
+        Ok(timer) => {
+            clock.advance(6s);
+            match timer.next() {
+                Ok(tick) => { stdout.println("{tick.scheduled} {tick.observed} {tick.missed}"); }
+                Error(error) => { stdout.println(error); }
+            };
+            match timer.next() {
+                Ok(_) => { stdout.println("ticked twice"); }
+                Error(error) => { stdout.println(error); }
+            };
+            stdout.println(timer.is_closed());
+            _ = timer.close();
+            stdout.println(timer.is_closed());
+            match timer.next() {
+                Ok(_) => { stdout.println("ticked"); }
+                Error(error) => { stdout.println(error); }
+            };
+        }
+        Error(error) => { stdout.println(error); }
+    };
+    match Timer.ticker(0s, TickerPolicy.FixedRate, clock) {
+        Ok(_) => { stdout.println("built"); }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn fixed_rate(): Void {
+    inmut clock = ManualClock(Instant.from_unix_seconds(0) ?? Instant.now());
+    match Timer.ticker(1s, TickerPolicy.FixedRate, clock) {
+        Ok(ticker) => {
+            clock.advance(3500ms);
+            match ticker.next() {
+                Ok(tick) => { stdout.println("{tick.scheduled} {tick.observed} {tick.missed}"); }
+                Error(error) => { stdout.println(error); }
+            };
+            _ = ticker.close();
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn closed_by_another_task(): Void {
+    match Timer.ticker(10s, TickerPolicy.FixedDelay) {
+        Ok(ticker) => {
+            inmut::strict closer = ticker.closer();
+            concurrent {
+                spawn stop_later(closer);
+                match ticker.next() {
+                    Ok(_) => { stdout.println("tick"); }
+                    Error(error) => { stdout.println(error); }
+                };
+            }
+        }
+        Error(error) => { stdout.println(error); }
+    };
+}
+
+fn report_timeout(): Void { stdout.println("timeout"); }
+fn refresh_status(): Void { stdout.println("refresh"); }
+
+fn ambient(): Void {
+    concurrent {
+        Timer.after(10ms,(): Void => report_timeout());
+        Timer.every(1s,(): Void => refresh_status());
+        Timer.sleep(300ms);
+    }
+}
+
+fn main(): Void {
+    try { basics(); once(); fixed_rate(); closed_by_another_task(); ambient(); }
+    catch Throwable(error) { stdout.println("unexpected: {error.message()}"); }
+    stdout.println("done");
+}
+
+main();

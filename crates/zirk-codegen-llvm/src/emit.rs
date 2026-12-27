@@ -104,6 +104,7 @@ fn filesystem_operation(binding: &str) -> Option<i32> {
         "std.fs.File.append_bytes" => 110,
         "std.fs.File.append_text" => 111,
         "std.fs.File.append_handle" => 112,
+        "std.fs.File.write_handle" => 130,
         "std.fs.File.metadata" => 113,
         "std.fs.File.exists" => 114,
         "std.fs.File.write_bytes_atomic" => 115,
@@ -227,7 +228,7 @@ fn closure_signature<'ctx>(
         .iter()
         .chain(&layout.params)
         .map(|ty| {
-            llvm_type_in(context, *ty, closures, values, enums)
+            storage_type_in(context, *ty, closures, values, enums)
                 .expect("a capture or parameter cannot be Void")
                 .into()
         })
@@ -252,7 +253,7 @@ fn callable_dispatch_signature<'ctx>(
     let mut params = vec![context.ptr_type(AddressSpace::default()).into()];
     for ty in &layout.params {
         params.push(
-            llvm_type_in(context, *ty, closures, values, enums)
+            storage_type_in(context, *ty, closures, values, enums)
                 .expect("a callable parameter cannot be Void")
                 .into(),
         );
@@ -491,14 +492,12 @@ fn emit_inner<'ctx>(
                 let field_path = vec![field_index as u32 + OBJECT_HEADER_FIELDS];
                 let field_offset = const_field_offset(context, struct_type, &field_path);
                 let mut reference_paths = Vec::new();
-                if direct_union_type(field.ty).is_none() {
-                    gc_reference_paths(
-                        module,
-                        field.ty,
-                        &mut field_path.clone(),
-                        &mut reference_paths,
-                    );
-                }
+                gc_reference_paths(
+                    module,
+                    field.ty,
+                    &mut field_path.clone(),
+                    &mut reference_paths,
+                );
 
                 fields.push(key_global.as_pointer_value().into());
                 fields.push(word.const_int(field.name.len() as u64, false).into());
@@ -521,36 +520,13 @@ fn emit_inner<'ctx>(
                     fields.push(reference_offset.const_sub(field_offset).into());
                 }
 
-                if let Some((representation, nullable)) = direct_union_type(field.ty)
-                    && let Some((union_id, _)) =
-                        module.union_type_for_representation(representation)
-                {
-                    let (union_value_offset, present_offset) = if nullable {
-                        let union_type = ir::IrType::Union(representation);
-                        let nullable_type = nullable_struct(
-                            context,
-                            union_type,
-                            &module.closures,
-                            &module.values,
-                            &module.enums,
-                        );
-                        (
-                            const_field_offset(context, nullable_type, &[1]),
-                            const_field_offset(context, nullable_type, &[0]),
-                        )
-                    } else {
-                        (word.const_zero(), word.const_int(u64::MAX, false))
-                    };
-                    union_fields.push((
-                        field_offset.const_add(union_value_offset),
-                        union_gc_descriptor(context, &llvm, module, union_id),
-                        if nullable {
-                            field_offset.const_add(present_offset)
-                        } else {
-                            word.const_int(u64::MAX, false)
-                        },
-                    ));
-                }
+                union_fields.extend(union_field_records(
+                    context,
+                    &llvm,
+                    module,
+                    field.ty,
+                    field_offset,
+                ));
             }
 
             // Tag-aware union field roots follow the ordinary field metadata.
@@ -606,45 +582,17 @@ fn emit_inner<'ctx>(
             let mut gc_paths: Vec<Vec<u32>> = Vec::new();
             let mut union_fields = Vec::new();
             for (capture_index, capture) in layout.captures.iter().enumerate() {
-                if let Some((representation, nullable)) = direct_union_type(*capture) {
-                    if let Some((union_id, _)) =
-                        module.union_type_for_representation(representation)
-                    {
-                        let (value_offset, present_offset) = if nullable {
-                            let union_type = ir::IrType::Union(representation);
-                            let nullable_type = nullable_struct(
-                                context,
-                                union_type,
-                                &module.closures,
-                                &module.values,
-                                &module.enums,
-                            );
-                            (
-                                const_field_offset(context, nullable_type, &[1]),
-                                const_field_offset(context, nullable_type, &[0]),
-                            )
-                        } else {
-                            (word.const_zero(), word.const_int(u64::MAX, false))
-                        };
-                        union_fields.push((
-                            const_field_offset(context, payload_struct, &[capture_index as u32])
-                                .const_add(value_offset)
-                                .const_add(
-                                    word.const_int(CAPTURE_BLOCK_HEADER_BYTES as u64, false),
-                                ),
-                            union_gc_descriptor(context, &llvm, module, union_id),
-                            if nullable {
-                                const_field_offset(context, payload_struct, &[capture_index as u32])
-                                    .const_add(present_offset)
-                                    .const_add(
-                                        word.const_int(CAPTURE_BLOCK_HEADER_BYTES as u64, false),
-                                    )
-                            } else {
-                                word.const_int(u64::MAX, false)
-                            },
-                        ));
-                    }
-                } else if capture.is_managed_reference(module) {
+                let capture_offset =
+                    const_field_offset(context, payload_struct, &[capture_index as u32])
+                        .const_add(word.const_int(CAPTURE_BLOCK_HEADER_BYTES as u64, false));
+                union_fields.extend(union_field_records(
+                    context,
+                    &llvm,
+                    module,
+                    *capture,
+                    capture_offset,
+                ));
+                if capture.is_managed_reference(module) {
                     let mut prefix = vec![capture_index as u32];
                     gc_reference_paths(module, *capture, &mut prefix, &mut gc_paths);
                 }
@@ -892,6 +840,21 @@ fn debug_type<'ctx>(builder: &DebugInfoBuilder<'ctx>, ty: ir::IrType) -> DIType<
         .create_basic_type(name, size, encoding, DIFlags::PUBLIC)
         .expect("Zirk debug type has a non-empty name")
         .as_type()
+}
+
+/// The type of a slot or parameter. `Never` has no value, but `fn f(x: Never)`
+/// is a valid declaration that nothing can call, so it takes an empty one.
+fn storage_type_in<'ctx>(
+    context: &'ctx Context,
+    ty: ir::IrType,
+    closures: &[ir::ClosureLayout],
+    values: &[ir::ValueLayout],
+    enums: &[ir::EnumLayout],
+) -> Option<BasicTypeEnum<'ctx>> {
+    if ty == ir::IrType::Never {
+        return Some(context.struct_type(&[], false).into());
+    }
+    llvm_type_in(context, ty, closures, values, enums)
 }
 
 /// The LLVM type of an IR type, resolving closure and value layouts against
@@ -1454,6 +1417,96 @@ fn nested_union_paths(module: &ir::Module, ty: ir::IrType) -> Vec<NestedUnionPat
     out
 }
 
+/// The union roots held inline in a `ty` that starts `base_offset` bytes into
+/// an object: each value's offset, its descriptor and the offset of its
+/// nullable presence flag, or `u64::MAX`.
+///
+/// A record has no enum guard: a variant that is not active holds zeroes or an
+/// earlier value of the same union, and both are safe to read.
+fn union_field_records<'ctx>(
+    context: &'ctx Context,
+    llvm: &LlvmModule<'ctx>,
+    module: &ir::Module,
+    ty: ir::IrType,
+    base_offset: IntValue<'ctx>,
+) -> Vec<(IntValue<'ctx>, PointerValue<'ctx>, IntValue<'ctx>)> {
+    let word = context.i64_type();
+    nested_union_paths(module, ty)
+        .into_iter()
+        .filter_map(|path| {
+            let (union_id, _) = module.union_type_for_representation(path.representation)?;
+            let offset_of = |path: &[u32]| {
+                if path.is_empty() {
+                    return base_offset;
+                }
+                let outer =
+                    llvm_type_in(context, ty, &module.closures, &module.values, &module.enums)
+                        .expect("a union holder has an LLVM layout")
+                        .into_struct_type();
+                base_offset.const_add(const_field_offset(context, outer, path))
+            };
+            Some((
+                offset_of(&path.value_path),
+                union_gc_descriptor(context, llvm, module, union_id),
+                path.present_path
+                    .as_deref()
+                    .map_or_else(|| word.const_int(u64::MAX, false), offset_of),
+            ))
+        })
+        .collect()
+}
+
+/// The offsets of every word of a `ty` the collector must follow, for a holder
+/// that records plain offsets: its references, and every word of each union
+/// payload. The collector only follows a word that is the address of a live
+/// allocation, so a payload word holding something else is ignored. Never for
+/// a table whose words are read as references, as a deep clone does.
+fn marked_word_offsets<'ctx>(
+    context: &'ctx Context,
+    module: &ir::Module,
+    ty: ir::IrType,
+) -> Vec<IntValue<'ctx>> {
+    let word = context.i64_type();
+    let offset_of = |path: &[u32]| {
+        if path.is_empty() {
+            return word.const_zero();
+        }
+        let outer = llvm_type_in(context, ty, &module.closures, &module.values, &module.enums)
+            .expect("a reference holder has an LLVM layout")
+            .into_struct_type();
+        const_field_offset(context, outer, path)
+    };
+    let mut offsets: Vec<_> = gc_reference_paths_of(module, ty)
+        .iter()
+        .map(|path| offset_of(path))
+        .collect();
+    for path in nested_union_paths(module, ty) {
+        let layout = module.enums[path.representation as usize]
+            .union_layout
+            .as_ref()
+            .expect("a union has physical layout metadata");
+        let alignment = layout
+            .alternatives
+            .iter()
+            .map(|alternative| u64::from(alternative.payload_alignment_bits.div_ceil(8)))
+            .max()
+            .unwrap_or(1)
+            .max(1);
+        let size = layout
+            .alternatives
+            .iter()
+            .map(|alternative| alternative.payload_size_bits.div_ceil(8))
+            .max()
+            .unwrap_or(0);
+        let payload = 4u64.div_ceil(alignment) * alignment;
+        let union_offset = offset_of(&path.value_path);
+        for index in 0..size / 8 {
+            offsets.push(union_offset.const_add(word.const_int(payload + index * 8, false)));
+        }
+    }
+    offsets
+}
+
 /// Emits a compiler-owned descriptor for a union's active-alternative GC
 /// roots. Each alternative stores its direct reference offsets followed by
 /// nested-union entries `(value_offset, descriptor, present_offset, guard_count, guards...)`.
@@ -1764,7 +1817,7 @@ fn declare_function<'ctx>(
         .params
         .iter()
         .map(|slot| {
-            llvm_type_in(
+            storage_type_in(
                 context,
                 function.slots[slot.0 as usize].ty,
                 closures,
@@ -2056,13 +2109,32 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 }
             })
             .collect();
+        self.offset_table(&offsets, global_name)
+    }
+
+    /// As [`Self::gc_offsets_for`], for a holder whose table is only marked:
+    /// it also covers the payload words of the unions inside a `ty`.
+    fn marked_offsets_for(
+        &self,
+        ty: ir::IrType,
+        global_name: &str,
+    ) -> (PointerValue<'ctx>, inkwell::values::IntValue<'ctx>) {
+        let offsets = marked_word_offsets(self.context, self.module, ty);
+        self.offset_table(&offsets, global_name)
+    }
+
+    fn offset_table(
+        &self,
+        offsets: &[inkwell::values::IntValue<'ctx>],
+        global_name: &str,
+    ) -> (PointerValue<'ctx>, inkwell::values::IntValue<'ctx>) {
         if offsets.is_empty() {
             return (
                 self.context.ptr_type(AddressSpace::default()).const_null(),
                 self.context.i64_type().const_zero(),
             );
         }
-        let values = self.context.i64_type().const_array(&offsets);
+        let values = self.context.i64_type().const_array(offsets);
         let global = self.llvm.add_global(values.get_type(), None, global_name);
         global.set_initializer(&values);
         global.set_constant(true);
@@ -2141,7 +2213,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // unnecessary (design D2).
         self.builder.position_at_end(self.blocks[&function.entry]);
         for (index, slot) in function.slots.iter().enumerate() {
-            let ty = llvm_type_in(
+            let ty = storage_type_in(
                 self.context,
                 slot.ty,
                 &self.module.closures,
@@ -2233,84 +2305,33 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // once more to reach the candidate object.
         let mut root_addrs: Vec<PointerValue> = Vec::new();
         let mut union_roots: Vec<(PointerValue, PointerValue, PointerValue)> = Vec::new();
-        for &slot_id in &function.gc_roots {
-            let slot = &function.slots[slot_id.0 as usize];
-            let base_ptr = self.slots[&slot_id];
-            let union_root = match slot.ty {
-                ir::IrType::Union(representation) => Some((
-                    representation,
-                    base_ptr,
-                    self.context.ptr_type(AddressSpace::default()).const_null(),
-                )),
-                ir::IrType::Nullable(ir::Nullable::Union(representation)) => {
-                    let union_type = ir::IrType::Union(representation);
-                    let nullable = nullable_struct(
-                        self.context,
-                        union_type,
-                        &self.module.closures,
-                        &self.module.values,
-                        &self.module.enums,
-                    );
-                    let present = self
-                        .builder
-                        .build_struct_gep(nullable, base_ptr, 0, "gc_union_present")
-                        .expect("nullable union present field");
-                    let union_value = self
-                        .builder
-                        .build_struct_gep(nullable, base_ptr, 1, "gc_nullable_union_value")
-                        .expect("nullable union value field");
-                    Some((representation, union_value, present))
-                }
-                _ => None,
-            };
-            if let Some((representation, union_value, present)) = union_root
-                && let Some((union_id, _)) =
-                    self.module.union_type_for_representation(representation)
-            {
-                union_roots.push((
-                    union_value,
-                    union_gc_descriptor(self.context, self.llvm, self.module, union_id),
-                    present,
-                ));
-                continue;
-            }
-            for path in gc_reference_paths_of(self.module, slot.ty) {
-                root_addrs.push(self.apply_gc_path(base_ptr, slot.ty, &path));
-            }
-        }
-        for &(base_ptr, ty) in self.element_scratch_slots.values() {
-            if let Some((representation, nullable)) = direct_union_type(ty)
-                && let Some((union_id, _)) =
-                    self.module.union_type_for_representation(representation)
-            {
-                let (union_value, present) = if nullable {
-                    let nullable_ty = nullable_struct(
-                        self.context,
-                        ty,
-                        &self.module.closures,
-                        &self.module.values,
-                        &self.module.enums,
-                    );
-                    (
-                        self.builder
-                            .build_struct_gep(nullable_ty, base_ptr, 1, "gc_scratch_union")
-                            .expect("collection scratch union payload"),
-                        self.builder
-                            .build_struct_gep(nullable_ty, base_ptr, 0, "gc_scratch_union_present")
-                            .expect("collection scratch union presence"),
-                    )
-                } else {
-                    (
-                        base_ptr,
-                        self.context.ptr_type(AddressSpace::default()).const_null(),
-                    )
+        let held: Vec<(PointerValue, ir::IrType)> = function
+            .gc_roots
+            .iter()
+            .map(|&slot_id| (self.slots[&slot_id], function.slots[slot_id.0 as usize].ty))
+            .chain(self.element_scratch_slots.values().copied())
+            .collect();
+        for (base_ptr, ty) in held {
+            for path in nested_union_paths(self.module, ty) {
+                let Some((union_id, _)) = self
+                    .module
+                    .union_type_for_representation(path.representation)
+                else {
+                    continue;
                 };
+                let present = path.present_path.as_ref().map_or_else(
+                    || self.context.ptr_type(AddressSpace::default()).const_null(),
+                    |present| {
+                        let pointer = self.apply_gc_path(base_ptr, ty, present);
+                        pointer.set_name("gc_union_present");
+                        pointer
+                    },
+                );
                 union_roots.push((
-                    union_value,
+                    self.apply_gc_path(base_ptr, ty, &path.value_path),
                     union_gc_descriptor(self.context, self.llvm, self.module, union_id),
                     present,
                 ));
-                continue;
             }
             for path in gc_reference_paths_of(self.module, ty) {
                 root_addrs.push(self.apply_gc_path(base_ptr, ty, &path));
@@ -3298,7 +3319,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .build_store(status_out, i32_ty.const_int(4, false))
             .expect("initialize project-global status");
         let (offsets, offset_count) =
-            self.gc_offsets_for(payload_ty, &format!("zk.project.global.offsets.{global}"));
+            self.marked_offsets_for(payload_ty, &format!("zk.project.global.offsets.{global}"));
         let handle = self
             .builder
             .build_call(
@@ -5226,14 +5247,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         // own shadow-stack frame has already been popped.
         let result_box = if let Some(result_type) = self.llvm_type(returns) {
             let box_type = task_result_box_type(self.context, self.module, returns);
-            let paths = gc_reference_paths_of(self.module, returns);
-            let offsets: Vec<_> = paths
-                .iter()
-                .map(|path| {
-                    let mut full_path = vec![OBJECT_HEADER_FIELDS];
-                    full_path.extend(path);
-                    const_field_offset(self.context, box_type, &full_path)
-                })
+            let payload = const_field_offset(self.context, box_type, &[OBJECT_HEADER_FIELDS]);
+            let offsets: Vec<_> = marked_word_offsets(self.context, self.module, returns)
+                .into_iter()
+                .map(|offset| payload.const_add(offset))
                 .collect();
             let word = self.context.i64_type();
             let mut descriptor_fields: Vec<BasicValueEnum> = vec![
@@ -6071,7 +6088,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.builder
                     .build_store(staging, self.operand(*payload))
                     .expect("stage mutex payload");
-                let reference_paths = gc_reference_paths_of(self.module, payload_ty);
+                let word_offsets = marked_word_offsets(self.context, self.module, payload_ty);
                 let ptr_ty = self.context.ptr_type(AddressSpace::default());
                 let i64_ty = self.context.i64_type();
                 let status = self.entry_alloca(self.context.i32_type(), "mutex.new.status");
@@ -6084,7 +6101,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.builder
                     .build_store(status, self.context.i32_type().const_int(4, false))
                     .expect("initialize MutexNew failure status");
-                if reference_paths.is_empty() {
+                if word_offsets.is_empty() {
                     let call = self
                         .builder
                         .build_call(
@@ -6108,11 +6125,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .build_store(self.slots[object_slot], handle)
                         .expect("store Mutex handle");
                 } else {
-                    let roots_ty = ptr_ty.array_type(reference_paths.len() as u32);
+                    let roots_ty = ptr_ty.array_type(word_offsets.len() as u32);
                     let roots = self.entry_alloca(roots_ty, "mutex.payload.roots");
-                    let offsets_ty = i64_ty.array_type(reference_paths.len() as u32);
+                    let offsets_ty = i64_ty.array_type(word_offsets.len() as u32);
                     let offsets = self.entry_alloca(offsets_ty, "mutex.reference.offsets");
-                    for (index, path) in reference_paths.iter().enumerate() {
+                    for (index, &offset) in word_offsets.iter().enumerate() {
                         let index = index as u32;
                         let root_entry = unsafe {
                             self.builder.build_gep(
@@ -6126,11 +6143,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             )
                         }
                         .expect("root entry");
-                        let root_address = if path.is_empty() {
-                            staging
-                        } else {
-                            self.payload_path_pointer(staging, payload_ty, path)
-                        };
+                        let root_address = unsafe {
+                            self.builder.build_gep(
+                                self.context.i8_type(),
+                                staging,
+                                &[offset],
+                                "mutex.payload.word",
+                            )
+                        }
+                        .expect("payload word address");
                         self.builder
                             .build_store(root_entry, root_address)
                             .expect("store staged root address");
@@ -6146,15 +6167,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             )
                         }
                         .expect("offset entry");
-                        let offset = if path.is_empty() {
-                            i64_ty.const_zero()
-                        } else {
-                            let struct_ty = self
-                                .llvm_type(payload_ty)
-                                .expect("sized Mutex payload")
-                                .into_struct_type();
-                            const_field_offset(self.context, struct_ty, path)
-                        };
                         self.builder
                             .build_store(offset_entry, offset)
                             .expect("store reference offset");
@@ -6164,7 +6176,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             self.runtime.push_frame,
                             &[
                                 roots.into(),
-                                i64_ty.const_int(reference_paths.len() as u64, false).into(),
+                                i64_ty.const_int(word_offsets.len() as u64, false).into(),
                             ],
                             "mutex.payload.push.frame",
                         )
@@ -6178,7 +6190,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                                 self.byte_size_of(payload_ty).into(),
                                 self.byte_align_of(payload_ty).into(),
                                 offsets.into(),
-                                i64_ty.const_int(reference_paths.len() as u64, false).into(),
+                                i64_ty.const_int(word_offsets.len() as u64, false).into(),
                                 status.into(),
                             ],
                             "mutex.new.handle",
@@ -7656,7 +7668,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     self.builder
                         .build_store(source_slot, self.operand(*value))
                         .expect("the Dynamic payload is stored before copying");
-                    let (offsets, count) = self.gc_offsets_for(
+                    let (offsets, count) = self.marked_offsets_for(
                         source_ty,
                         &format!(
                             "zk.dynamic.offsets.{}",
@@ -12676,7 +12688,25 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 text,
                 data,
                 enum_id,
+            }
+            | ir::InstKind::NetworkOperation {
+                entry: _,
+                op,
+                handle,
+                text,
+                data,
+                enum_id,
             } => {
+                let function = match instruction.kind {
+                    ir::InstKind::NetworkOperation { entry, .. } => match entry {
+                        ir::NetworkEntry::General => self.runtime.network_operation,
+                        ir::NetworkEntry::Dns => self.runtime.network_dns_operation,
+                        ir::NetworkEntry::TlsConfiguration => {
+                            self.runtime.network_tls_configuration_operation
+                        }
+                    },
+                    _ => self.runtime.http_value_operation,
+                };
                 let op = self.operand(*op);
                 let handle = self.operand(*handle);
                 let text = self.operand(*text);
@@ -12692,7 +12722,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let out = self.entry_alloca(out_ty, "http.value.out");
                 self.builder
                     .build_call(
-                        self.runtime.http_value_operation,
+                        function,
                         &[
                             op.into(),
                             handle.into(),
@@ -12937,43 +12967,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("extract managed upload handles")
                     .into_pointer_value();
 
-                let roots_type = self.context.struct_type(&[ptr.into(); 7], false);
-                let roots = self.entry_alloca(roots_type, "http.multipart.roots");
-                for (index, value) in [
-                    names,
-                    filenames,
-                    filename_present,
-                    content_types,
-                    content_type_present,
-                    bodies,
-                    upload_handles,
-                ]
-                .into_iter()
-                .enumerate()
-                {
-                    let slot = self
-                        .builder
-                        .build_struct_gep(
-                            roots_type,
-                            roots,
-                            index as u32,
-                            "http.multipart.root.slot",
-                        )
-                        .expect("address multipart managed root slot");
-                    self.builder
-                        .build_store(slot, value)
-                        .expect("root multipart managed list");
-                }
-                self.builder
-                    .build_call(
-                        self.runtime.push_frame,
-                        &[
-                            roots.into(),
-                            self.context.i64_type().const_int(7, false).into(),
-                        ],
-                        "http.multipart.push.roots",
-                    )
-                    .expect("root multipart result lists");
+                self.push_temporary_roots(
+                    &[
+                        names,
+                        filenames,
+                        filename_present,
+                        content_types,
+                        content_type_present,
+                        bodies,
+                        upload_handles,
+                    ],
+                    "http.multipart",
+                );
 
                 let layout = &self.module.objects[*data_class_id as usize];
                 debug_assert_eq!(layout.fields.len(), 7);
@@ -13160,45 +13165,51 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_load(out_ty, out, "http.route.match.out.load")
                     .expect("load HTTP route match outcome")
                     .into_struct_value();
-                let kind = self
-                    .builder
-                    .build_extract_value(value, 0, "http.route.match.kind")
-                    .expect("extract HTTP route match tag")
-                    .into_int_value();
-                let parameters = self
-                    .builder
-                    .build_extract_value(value, 2, "http.route.match.parameters")
-                    .expect("extract HTTP route parameters")
-                    .into_pointer_value();
-                let is_success = self
-                    .builder
-                    .build_int_compare(
-                        IntPredicate::EQ,
-                        kind,
-                        self.context.i32_type().const_zero(),
-                        "http.route.match.succeeded",
-                    )
-                    .expect("compare HTTP route match outcome");
-                let empty = self
-                    .builder
-                    .build_call(
-                        self.runtime.list_new,
-                        &[
-                            self.context.i64_type().const_int(8, false).into(),
-                            self.context.i64_type().const_int(8, false).into(),
-                            self.context.bool_type().const_int(1, false).into(),
-                        ],
-                        "http.route.match.empty",
-                    )
-                    .expect("allocate empty HTTP route match list")
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("list_new returns a list")
-                    .into_pointer_value();
+                // The runtime always returns a list; it is empty when the
+                // pattern does not match. Nothing may allocate after it here.
                 Some(
                     self.builder
-                        .build_select(is_success, parameters, empty, "http.route.match.result")
-                        .expect("select HTTP route match list"),
+                        .build_extract_value(value, 2, "http.route.match.parameters")
+                        .expect("extract HTTP route parameters"),
+                )
+            }
+            ir::InstKind::HttpServerApplyLimits {
+                header_bytes,
+                header_count,
+                body_bytes,
+                multipart_parts,
+                handler_timeout_ms,
+            } => {
+                let limits = [
+                    header_bytes,
+                    header_count,
+                    body_bytes,
+                    multipart_parts,
+                    handler_timeout_ms,
+                ]
+                .map(|value| self.operand(*value).into());
+                let result = self
+                    .builder
+                    .build_call(
+                        self.runtime.http_server_apply_limits,
+                        &limits,
+                        "http.server.limits",
+                    )
+                    .expect("set HTTP server request limits")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("HTTP server limit call returns i32")
+                    .into_int_value();
+                Some(
+                    self.builder
+                        .build_int_compare(
+                            IntPredicate::NE,
+                            result,
+                            self.context.i32_type().const_zero(),
+                            "http.server.limits.accepted",
+                        )
+                        .expect("compare HTTP server limit result")
+                        .into(),
                 )
             }
             ir::InstKind::HttpServerServeOnce {
@@ -16479,46 +16490,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             } => {
                 let element_size = self.byte_size_of(*element);
                 let element_align = self.byte_align_of(*element);
-                let paths = gc_reference_paths_of(self.module, *element);
-                let offset_values: Vec<_> = paths
-                    .iter()
-                    .map(|path| {
-                        if path.is_empty() {
-                            self.context.i64_type().const_zero()
-                        } else {
-                            let payload = self
-                                .llvm_type(*element)
-                                .expect("channel element has an LLVM layout")
-                                .into_struct_type();
-                            const_field_offset(self.context, payload, path)
-                        }
-                    })
-                    .collect();
-                let (offsets, count) = if offset_values.is_empty() {
-                    (
-                        self.context.ptr_type(AddressSpace::default()).const_null(),
-                        self.context.i64_type().const_zero(),
-                    )
-                } else {
-                    let offsets_array = self.context.i64_type().const_array(&offset_values);
-                    let site = instruction
-                        .result
-                        .expect("ChannelNew produces an endpoint")
-                        .0;
-                    let global = self.llvm.add_global(
-                        offsets_array.get_type(),
-                        None,
-                        &format!("zk.channel.offsets.{site}"),
-                    );
-                    global.set_initializer(&offsets_array);
-                    global.set_constant(true);
-                    (
-                        global.as_pointer_value(),
-                        self.context
-                            .i64_type()
-                            .const_int(offset_values.len() as u64, false),
-                    )
-                };
+                let site = instruction
+                    .result
+                    .expect("ChannelNew produces an endpoint")
+                    .0;
+                let (offsets, count) =
+                    self.marked_offsets_for(*element, &format!("zk.channel.offsets.{site}"));
                 self.builder
                     .build_call(
                         self.runtime.chan_new,
@@ -16714,52 +16691,27 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let element = self.module.list_types[*element_id as usize];
                 let elem_size = self.byte_size_of(element);
                 let elem_align = self.byte_align_of(element);
-                let paths = gc_reference_paths_of(self.module, element);
-                let offset_values: Vec<_> = paths
-                    .iter()
-                    .map(|path| {
-                        if path.is_empty() {
-                            self.context.i64_type().const_zero()
-                        } else {
-                            let payload = self
-                                .llvm_type(element)
-                                .expect("channel drain element has an LLVM layout")
-                                .into_struct_type();
-                            const_field_offset(self.context, payload, path)
-                        }
-                    })
-                    .collect();
-                let (offsets, count) = if offset_values.is_empty() {
-                    (
-                        self.context.ptr_type(AddressSpace::default()).const_null(),
-                        self.context.i64_type().const_zero(),
-                    )
-                } else {
-                    let offsets_array = self.context.i64_type().const_array(&offset_values);
-                    let site = instruction.result.expect("ChannelDrain produces a list").0;
-                    let global = self.llvm.add_global(
-                        offsets_array.get_type(),
-                        None,
-                        &format!("zk.channel.drain.offsets.{site}"),
-                    );
-                    global.set_initializer(&offsets_array);
-                    global.set_constant(true);
-                    (
-                        global.as_pointer_value(),
-                        self.context
-                            .i64_type()
-                            .const_int(offset_values.len() as u64, false),
-                    )
-                };
+                let site = instruction.result.expect("ChannelDrain produces a list").0;
+                let (offsets, count) =
+                    self.gc_offsets_for(element, &format!("zk.channel.drain.offsets.{site}"));
+                let (union_roots, union_word_count) = collection_union_root_metadata(
+                    self.context,
+                    self.llvm,
+                    self.module,
+                    element,
+                    &format!("zk.channel.drain.union_roots.{site}"),
+                );
                 let list = self
                     .builder
                     .build_call(
-                        self.runtime.list_new_with_layout,
+                        self.runtime.list_new_with_union_layout,
                         &[
                             elem_size.into(),
                             elem_align.into(),
                             offsets.into(),
                             count.into(),
+                            union_roots.into(),
+                            union_word_count.into(),
                         ],
                         "channel_drain_list",
                     )
@@ -17521,6 +17473,49 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into()
     }
 
+    /// Registers managed pointers with the collector until the matching
+    /// `pop_frame`. A frame holds the address of a slot, not the pointer, so
+    /// each value gets a slot of its own.
+    fn push_temporary_roots(&mut self, values: &[PointerValue<'ctx>], name: &str) {
+        let pointer_type = self.context.ptr_type(AddressSpace::default());
+        let roots_type = pointer_type.array_type(values.len() as u32);
+        let roots = self.entry_alloca(roots_type, &format!("{name}.roots"));
+        for (index, value) in values.iter().enumerate() {
+            let slot = self.entry_alloca(pointer_type, &format!("{name}.root"));
+            self.builder
+                .build_store(slot, *value)
+                .expect("store temporary root");
+            let entry = unsafe {
+                self.builder.build_gep(
+                    roots_type,
+                    roots,
+                    &[
+                        self.context.i32_type().const_zero(),
+                        self.context.i32_type().const_int(index as u64, false),
+                    ],
+                    &format!("{name}.root.entry"),
+                )
+            }
+            .expect("index temporary root");
+            self.builder
+                .build_store(entry, slot)
+                .expect("register temporary root");
+        }
+        self.builder
+            .build_call(
+                self.runtime.push_frame,
+                &[
+                    roots.into(),
+                    self.context
+                        .i64_type()
+                        .const_int(values.len() as u64, false)
+                        .into(),
+                ],
+                "",
+            )
+            .expect("push temporary roots");
+    }
+
     fn build_udp_datagram_tagged_outcome(
         &mut self,
         enum_id: u32,
@@ -17530,15 +17525,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         bytes: PointerValue<'ctx>,
         peer: PointerValue<'ctx>,
     ) -> BasicValueEnum<'ctx> {
-        let pointer_type = self.context.ptr_type(AddressSpace::default());
-        let rooted_bytes = self.entry_alloca(pointer_type, "udp.datagram.bytes.root");
-        self.builder
-            .build_store(rooted_bytes, bytes)
-            .expect("root UDP payload across allocation");
-        let rooted_peer = self.entry_alloca(pointer_type, "udp.datagram.peer.root");
-        self.builder
-            .build_store(rooted_peer, peer)
-            .expect("root UDP peer across allocation");
+        self.push_temporary_roots(&[bytes, peer], "udp.datagram");
 
         let layout = self.module.objects[class_id as usize].clone();
         let object_type = object_struct(
@@ -17569,9 +17556,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_store(object, self.descriptors[class_id as usize])
             .expect("write UDPDatagram type descriptor");
-        for (field_index, rooted, name) in [
-            (0, rooted_bytes, "udp.datagram.bytes"),
-            (1, rooted_peer, "udp.datagram.peer"),
+        for (field_index, value, name) in [
+            (0, bytes, "udp.datagram.bytes"),
+            (1, peer, "udp.datagram.peer"),
         ] {
             let field = self
                 .builder
@@ -17582,14 +17569,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     &format!("{name}.field"),
                 )
                 .expect("address UDPDatagram field");
-            let value = self
-                .builder
-                .build_load(pointer_type, rooted, &format!("{name}.load"))
-                .expect("load rooted UDPDatagram field");
             self.builder
                 .build_store(field, value)
                 .expect("store UDPDatagram field");
         }
+        self.builder
+            .build_call(self.runtime.pop_frame, &[], "")
+            .expect("pop UDPDatagram roots");
 
         let result_layout = self.module.enums[enum_id as usize].clone();
         let result_type = enum_struct(

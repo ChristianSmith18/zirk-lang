@@ -386,11 +386,6 @@ fn unsupported_collection_rows_fail_in_check_with_the_nested_type_path() {
             "Tuple<Int32, Tuple<Decimal?, Range<Int32>>>",
         ),
         (
-            "range_map_value",
-            "fn main(): Void { mut values: Map<String, Range<Int32>> = Map(); }",
-            "Range<Int32>",
-        ),
-        (
             "dynamic_set_element",
             "fn main(): Void { mut values: Set<Dynamic> = Set(); }",
             "Dynamic",
@@ -419,11 +414,6 @@ fn unsupported_collection_rows_fail_in_check_with_the_nested_type_path() {
             "regex_set_element",
             "fn main(): Void { mut values: Set<Regex> = Set(); }",
             "Regex",
-        ),
-        (
-            "mutex_map_value",
-            "fn main(): Void { mut values: Map<String, Mutex<Int32>> = Map(); }",
-            "Mutex<Int32>",
         ),
     ] {
         let dir = workspace(&format!("unsupported_collection_{case}"));
@@ -508,6 +498,8 @@ fn admitted_collection_capability_rows_pass_semantic_check() {
         "Map<String, Int32>",
         "Set<Int32>",
         "Atomic<Int32>",
+        "Range<Int32>",
+        "Mutex<Int32>",
         "Object",
         "Dynamic",
         "Tuple<String, Int32>",

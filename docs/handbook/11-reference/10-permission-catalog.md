@@ -21,7 +21,8 @@ The current native runtime enforces environment/secret, network, and the
 delivered filesystem APIs, including exact canonical file paths and
 metadata-only inspection scopes, HTTP destinations, proxies, DNS answers,
 redirects, TCP/UDP listeners, UDP
-destinations, local endpoints, and interface inspection. Process identifiers
+destinations, encrypted DNS resolver servers, multicast groups, local
+endpoints, and interface inspection. Process identifiers
 remain reserved until compiler-owned process APIs ship. `unsafe` grants nothing.
 Secret values never belong in manifests, lockfiles, diagnostics, or history.
 

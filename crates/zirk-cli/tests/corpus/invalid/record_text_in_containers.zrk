@@ -1,0 +1,10 @@
+// A value that would print a record is rejected wherever the record sits.
+import { stdout } from std.io;
+type P = { name: String, age: Int32 };
+enum E { One(value: P), Two }
+class Holder { inmut held: P = { name: "h", age: 1 }; }
+inmut p: P = { name: "a", age: 3 };
+stdout.println("{E.One(p)}");
+stdout.println("{(1, p)}");
+stdout.println("{[p]}");
+stdout.println("{Holder()}");

@@ -2,6 +2,9 @@
 // does is here, and styling degrades to plain text when the destination is not
 // a terminal or `NO_COLOR` is set.
 
+// Brings `Stringifiable`, which `StyledText` overrides.
+import { Stringifiable } from std.io;
+
 share enum StandardStream { Stdin, Stdout, Stderr }
 
 share enum ColorLevel { Plain, Basic, Ansi256, TrueColor }

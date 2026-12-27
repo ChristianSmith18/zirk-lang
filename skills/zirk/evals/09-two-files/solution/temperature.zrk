@@ -1,0 +1,3 @@
+share fn fahrenheit(celsius: Int32): Int32 {
+    return Int32(celsius * 9 / 5) + 32;
+}

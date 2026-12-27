@@ -1,0 +1,7 @@
+{
+  "stdout": "12\n25\ntotal: 37\n",
+  "sourceContains": [
+    "contract",
+    "implements"
+  ]
+}

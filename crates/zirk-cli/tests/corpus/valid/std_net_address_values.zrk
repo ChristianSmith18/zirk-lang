@@ -1,0 +1,82 @@
+import { AddressClass, AddressError, HostName, IPAddress, IPv4Address, IPv6Address, NetworkPrefix, Port, ScopedIPv6Address, SocketAddress } from std.net::address;
+import { stdout } from std.io;
+
+fn show_prefix(text: String, candidate: String): Void {
+    match NetworkPrefix.parse(text) {
+        Ok(prefix) => match IPAddress.parse(candidate) {
+            Ok(address) => stdout.println(prefix.as_string() + " " + candidate + " " + prefix.contains(address).to_string());
+            Error(error) => stdout.println(error);
+        };
+        Error(error) => stdout.println(error);
+    };
+}
+
+fn show_host(text: String): Void {
+    match HostName.parse(text) {
+        Ok(host) => stdout.println(host.as_string() + " " + host.to_unicode());
+        Error(error) => stdout.println(error);
+    };
+}
+
+fn show_port(number: Int64): Void {
+    match Port.create(number) {
+        Ok(port) => stdout.println(port.as_string());
+        Error(error) => stdout.println(error);
+    };
+}
+
+fn show_class(text: String): Void {
+    match IPAddress.parse(text) {
+        Ok(address) => {
+            stdout.println(address.as_string());
+            stdout.println(address.family());
+            stdout.println(address.classification());
+        }
+        Error(error) => stdout.println(error);
+    };
+}
+
+fn main(): Void {
+    show_prefix("10.0.0.0/8", "10.2.3.4");
+    show_prefix("10.0.0.0/8", "11.0.0.1");
+    show_prefix("::/0", "10.0.0.1");
+    show_prefix("10.0.0.1/8", "10.0.0.1");
+    show_prefix("10.0.0.0/40", "10.0.0.1");
+    show_host("Exämple.COM.");
+    show_host("a..b");
+    show_host("☃.net");
+    show_port(0);
+    show_port(65535);
+    show_port(65536);
+    show_port(-1);
+    show_class("8.8.8.8");
+    show_class("2001:0DB8:0:0:0:0:0:1");
+    show_class("fe80::1%en0");
+    match IPv4Address.parse("::1") {
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    };
+    match IPv6Address.parse("0:0::1") {
+        Ok(address) => stdout.println(address.as_string());
+        Error(error) => stdout.println(error);
+    };
+    match ScopedIPv6Address.parse("FE80:0::1%lo0") {
+        Ok(address) => stdout.println(address.as_string() + " " + address.interface_name());
+        Error(error) => stdout.println(error);
+    };
+    match ScopedIPv6Address.parse("2001:db8::1%en0") {
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    };
+    match IPAddress.parse("127.0.0.1") {
+        Ok(address) => match Port.create(0) {
+            Ok(port) => match SocketAddress.of(address, port) {
+                Ok(_) => stdout.println("accepted");
+                Error(error) => stdout.println(error);
+            };
+            Error(error) => stdout.println(error);
+        };
+        Error(error) => stdout.println(error);
+    };
+}
+main();

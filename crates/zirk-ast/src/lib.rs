@@ -110,8 +110,11 @@ pub struct Program {
     pub span: Span,
 }
 
-/// Unspellable source-level symbol used for generated file and application
-/// entry functions. The lexer does not allow `$` in identifiers.
+/// Starts the name of every generated file, default and entry function. The
+/// lexer does not allow `$` in identifiers, so source code cannot write one.
+pub const GENERATED_NAME_PREFIX: &str = "$zirk.";
+
+/// The generated entry function of an application.
 pub const GENERATED_ENTRYPOINT: &str = "$zirk.entry";
 
 /// `package acme.web;` — the package identity of a source file.

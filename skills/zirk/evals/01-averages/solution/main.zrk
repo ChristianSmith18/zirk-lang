@@ -1,0 +1,9 @@
+import { println } from std.io::stdout;
+
+inmut grades = [4, 7, 6, 9];
+mut total = 0;
+for grade in grades {
+    total += grade;
+}
+println("average: {total / 4}");
+println("rounded down: {Int32(total / 4)}");

@@ -4035,11 +4035,14 @@ impl<'a> Parser<'a> {
             return self.parse_multi_let(start, mutability, first.clone());
         }
 
-        let ty = if self.eat(&TokenKind::Colon) {
+        let mut ty = if self.eat(&TokenKind::Colon) {
             Some(self.parse_type()?)
         } else {
             None
         };
+        if let Some(ty) = &mut ty {
+            self.parse_parenthesized_array_size(ty);
+        }
 
         let init = if self.eat(&TokenKind::Assign) {
             Some(self.parse_expr()?)
@@ -4076,6 +4079,26 @@ impl<'a> Parser<'a> {
             init,
             span: start.to(end),
         }))
+    }
+
+    /// `Array<T>(n)` in a declaration: the same allocation as `T[n]`. Without
+    /// this, `(n)` would be read as a statement of its own.
+    fn parse_parenthesized_array_size(&mut self, ty: &mut TypeRef) {
+        if ty.name != "Array"
+            || ty.arguments.len() != 1
+            || ty.fixed_size.is_some()
+            || !matches!(self.peek(), TokenKind::LParen)
+            || !matches!(self.peek_at(2), TokenKind::RParen)
+        {
+            return;
+        }
+        let &TokenKind::Integer(value) = self.peek_at(1) else {
+            return;
+        };
+        self.pos += 1; // `(`
+        let span = self.peek_span();
+        self.pos += 2; // the size and `)`
+        ty.fixed_size = Some(IntLit { value, span });
     }
 
     /// `mut first, second: String = a, b;` — the comma-grouped form of
@@ -5118,7 +5141,22 @@ impl<'a> Parser<'a> {
                 // `Direction.North` names a variant; a bare name binds.
                 if matches!(self.peek(), TokenKind::Dot) {
                     self.pos += 1;
-                    let variant = self.expect_identifier("after the enum name")?;
+                    let mut variant = self.expect_identifier("after the enum name")?;
+
+                    // `Net.TLSError.Closed`, as written: compilation expands
+                    // the namespace first, but the formatter parses the source.
+                    let mut enum_name = Ident::new(name.clone(), span);
+                    if matches!(self.peek(), TokenKind::Dot)
+                        && crate::net_namespace::namespace_qualifier(self.tokens)
+                            .is_some_and(|qualifier| qualifier == name)
+                    {
+                        while self.eat(&TokenKind::Dot) {
+                            let next = self.expect_identifier("after `.`")?;
+                            enum_name.name = format!("{}.{}", enum_name.name, variant.name);
+                            enum_name.span = span.to(variant.span);
+                            variant = next;
+                        }
+                    }
 
                     let mut end = variant.span;
                     let mut bindings = Vec::new();
@@ -5137,7 +5175,7 @@ impl<'a> Parser<'a> {
 
                     return Some(Pattern::Variant(VariantPattern {
                         span: span.to(end),
-                        enum_name: Ident::new(name, span),
+                        enum_name,
                         variant,
                         bindings,
                     }));

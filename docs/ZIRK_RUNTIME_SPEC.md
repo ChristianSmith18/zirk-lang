@@ -131,8 +131,8 @@ it before publishing task completion; inline tuples, enums, and wide scalars
 are not reinterpreted as pointers or truncated to one word. Void-like results
 use the zero word. This result transport does not expose `Outcome<T>` or
 enable the still-gated completion combinators.
-`Timer.sleep`, `Timer.after` and `Timer.every` provide the delivered timer
-operations. General detachment and source-level aggregation/select combinators
+`Timer.sleep`, `Timer.after`, `Timer.every` and the `Timer.once` and
+`Timer.ticker` resources provide the delivered timer operations. General detachment and source-level aggregation/select combinators
 remain unavailable.
 
 Each executor admits at most 4,096 nonterminal tasks and 4,096 active timer
@@ -264,8 +264,8 @@ A thread has an optional name, a result, `join` and a cooperative cancellation
 request where applicable. It cannot be implicitly abandoned when its scope ends.
 Sharing mutable memory requires `sync`, a mutex or atomics.
 
-Legacy blocking APIs run on the calling thread; a managed blocking executor is
-not currently available.
+Suspending `std.fs` operations run on a bounded managed-blocking pool. Other
+blocking APIs run on the calling thread.
 
 There is no `worker` as a language entity. An isolated or dedicated worker is
 built from a supervised thread/task and one or more channels.
@@ -411,7 +411,8 @@ changes no manifest. Non-interactive operation fails closed without prompting.
 The delivered native permission boundaries cover environment reads/secrets,
 exact paths for the delivered `std.fs`/`std.path` operations, HTTP connect
 destinations and proxy hops, DNS/redirect checks, TCP/UDP listeners and
-destinations, local endpoints, and interface inspection. Process capability
+destinations, encrypted DNS resolver servers, multicast groups, local
+endpoints, and interface inspection. Process capability
 identifiers remain reserved until compiler-owned process APIs are exposed.
 `unsafe` does not bypass permissions or operating-system validations.
 

@@ -1,0 +1,6 @@
+import { println } from std.io::stdout;
+import { List } from std.collections;
+
+println("before");
+inmut short: List<Int32> = [1];
+println(short[5]);

@@ -25,6 +25,7 @@ pub mod packages;
 #[path = "../../zirk-runtime/src/private_storage.rs"]
 mod private_storage;
 pub mod project;
+pub mod query;
 pub mod registry;
 mod registry_http;
 pub mod scaffold;

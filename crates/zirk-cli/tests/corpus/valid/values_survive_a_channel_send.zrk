@@ -1,0 +1,11 @@
+// The channel is still there after checked arithmetic on the value sent.
+import { stdout } from std.io;
+
+fn main(): Void {
+    inmut channel: Channel<Int32> = Channel(1);
+    inmut three: Int32 = 3;
+    channel.send(three * three);
+    stdout.println(channel.receive() ?? 0);
+}
+
+main();

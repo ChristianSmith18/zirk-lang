@@ -448,7 +448,9 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::NativeSliceLength(..)
         | InstKind::NativeSliceLoad { .. }
         | InstKind::NativeSliceStore { .. } => true,
-        InstKind::ProjectGlobalInit { .. }
+        InstKind::NetworkOperation { .. }
+        | InstKind::HttpServerApplyLimits { .. }
+        | InstKind::ProjectGlobalInit { .. }
         | InstKind::ProjectGlobalGet { .. }
         | InstKind::ProjectGlobalSet { .. }
         | InstKind::ProjectGlobalWatchSubscribe { .. }

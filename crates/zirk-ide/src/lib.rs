@@ -538,9 +538,15 @@ impl<'a> IdeSnapshot<'a> {
                 is_declaration: true,
             });
         }
+        // A construction resolves to the constructor it selects, and is also a
+        // use of the class.
+        let constructions = self.semantics.references().iter().filter(|reference| {
+            self.semantics.constructed_class(reference.target) == Some(symbol.id)
+        });
         results.extend(
             self.semantics
                 .references_to(symbol.id)
+                .chain(constructions)
                 .filter_map(|reference| {
                     self.location(reference.span)
                         .map(|location| ReferenceLocation {
@@ -1389,6 +1395,13 @@ impl<'a> IdeSnapshot<'a> {
             return Some((symbol, reference.span));
         }
         let symbol = self.symbol_at(file, position)?;
+        // `Point(1)` resolves to the constructor, but the name written there
+        // is the class's.
+        if let Some(class) = self.semantics.constructed_class(symbol.id)
+            && let Some(reference) = self.semantics.reference_at_position(file, offset)
+        {
+            return Some((self.semantics.symbol(class)?, reference.span));
+        }
         Some((symbol, symbol.selection_span))
     }
 

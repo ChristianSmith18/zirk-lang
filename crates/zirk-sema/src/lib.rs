@@ -41,7 +41,7 @@ pub use checker::{
     SettledPlan, TypeMapEntry, TypeMapKind, check, check_for_decorator_expansion,
     check_for_decorator_expansion_with_globals,
     check_for_decorator_expansion_with_globals_cancellable, check_with_globals,
-    check_with_globals_cancellable, substitute_alias_type_ref,
+    check_with_globals_cancellable, flatten_intersection, substitute_alias_type_ref,
 };
 pub use constant_value::{CanonicalConst, ConstValue};
 pub use decorators::{

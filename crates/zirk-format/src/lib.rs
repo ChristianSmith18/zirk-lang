@@ -150,6 +150,11 @@ pub fn format_with_warnings(name: &str, text: &str) -> Result<FormatResult, Stri
     } else {
         normalize_outside_disabled(&declarations, &disabled_ranges)
     };
+    if !same_tokens(text, &source) {
+        return Err(format!(
+            "{name}: formatting would change the program, so the file was left as it is; this is a formatter bug\n"
+        ));
+    }
     Ok(FormatResult { source, warnings })
 }
 
@@ -814,21 +819,17 @@ fn collect_long_call_replacements(
                 continue;
             }
             let line_indent = leading_indent(&source[line_start..start]);
-            let callee =
-                source[call.callee.span().start as usize..call.callee.span().end as usize].trim();
-            let arguments = call
-                .args
-                .iter()
-                .map(|argument| {
-                    source[argument.span.start as usize..argument.span.end as usize].trim()
-                })
-                .collect::<Vec<_>>();
+            // An argument's span leaves out the parentheses around it, so the
+            // text comes from the tokens between the call's own parentheses.
+            let Some((head, arguments)) = call_pieces(source, call) else {
+                continue;
+            };
             let inner_indent = format!("{line_indent}{}", " ".repeat(INDENT_WIDTH));
             replacements.push(Replacement {
                 start,
                 end,
                 text: format!(
-                    "{callee}(\n{}\n{line_indent})",
+                    "{head}(\n{}\n{line_indent})",
                     arguments
                         .iter()
                         .map(|argument| format!("{inner_indent}{argument},"))
@@ -955,6 +956,84 @@ fn callable_header(
                 .join("\n")
         )
     }
+}
+
+/// The text of a call before its argument list, and of each argument with its
+/// parentheses. `None` when a comment sits in the list: it stays as written.
+fn call_pieces<'a>(source: &'a str, call: &zirk_ast::CallExpr) -> Option<(&'a str, Vec<&'a str>)> {
+    let start = call.span.start as usize;
+    let text = &source[start..call.span.end as usize];
+    let file = SourceFile::new("<formatter>".to_owned(), text.to_owned());
+    let mut sink = DiagnosticSink::new();
+    let (tokens, comments) = zirk_lexer::tokenize_with_trivia(&file, &mut sink);
+    if sink.has_errors() || !comments.is_empty() {
+        return None;
+    }
+    let mut stack = Vec::new();
+    let mut list = None;
+    for (index, token) in tokens.iter().enumerate() {
+        match token.kind {
+            TokenKind::LParen => stack.push(index),
+            // The call ends at the parenthesis that closes its arguments.
+            TokenKind::RParen => list = Some((stack.pop()?, index)),
+            _ => {}
+        }
+    }
+    let (open, close) = list?;
+    let mut arguments = Vec::new();
+    let mut argument_start = tokens[open].span.end as usize;
+    for token in &tokens[open + 1..close] {
+        let offset = token.span.start as usize;
+        let inside = call.args.iter().any(|argument| {
+            (argument.span.start as usize..argument.span.end as usize).contains(&(start + offset))
+        });
+        if matches!(token.kind, TokenKind::Comma) && !inside {
+            arguments.push(text[argument_start..offset].trim());
+            argument_start = token.span.end as usize;
+        }
+    }
+    let last = text[argument_start..tokens[close].span.start as usize].trim();
+    if !last.is_empty() {
+        arguments.push(last);
+    }
+    (arguments.len() == call.args.len()).then(|| {
+        (
+            text[..tokens[open].span.start as usize].trim_end(),
+            arguments,
+        )
+    })
+}
+
+/// Whether both texts hold the same tokens, but for a comma before a closing
+/// delimiter, which breaking a list adds.
+fn same_tokens(before: &str, after: &str) -> bool {
+    let kinds = |text: &str| {
+        let file = SourceFile::new("<formatter>".to_owned(), text.to_owned());
+        let mut sink = DiagnosticSink::new();
+        let (tokens, comments) = zirk_lexer::tokenize_with_trivia(&file, &mut sink);
+        let mut kinds: Vec<TokenKind> = Vec::with_capacity(tokens.len());
+        for token in tokens {
+            if matches!(
+                token.kind,
+                TokenKind::RParen | TokenKind::RBracket | TokenKind::RBrace
+            ) && matches!(kinds.last(), Some(TokenKind::Comma))
+            {
+                kinds.pop();
+            }
+            // The kind of an interpolated string holds the positions of its
+            // parts, and a multi-line one moves with its indentation.
+            kinds.push(match token.kind {
+                TokenKind::InterpolatedStr(_) => TokenKind::Str(
+                    text[token.span.start as usize..token.span.end as usize]
+                        .split_whitespace()
+                        .collect(),
+                ),
+                kind => kind,
+            });
+        }
+        (kinds, comments.len())
+    };
+    kinds(before) == kinds(after)
 }
 
 fn matching_paren(source: &str, open: usize, limit: usize) -> Option<usize> {
@@ -1727,6 +1806,23 @@ mod tests {
             program_shape(name, formatted).unwrap_or_else(|error| panic!("{name}: {error}")),
             "{name}"
         );
+    }
+
+    #[test]
+    fn breaking_a_long_call_keeps_every_token() {
+        let long = "a_rather_long_name_that_fills_the_line_up_to_its_very_limit";
+        for call in [
+            format!("check({long}, (a.position((n: Int32): Boolean => n == 8) ?? (99)) == (2));"),
+            format!("check(({long}), ((1 + 2) * (3 + 4)), (5), {long});"),
+            format!("Parser.parse<Map<String, Int32>>({long}, {long});"),
+            format!("(pick({long}))({long}, ({long}));"),
+            format!("check({long}, // why\n        {long}, {long}, {long});"),
+        ] {
+            let source = format!("fn main(): Void {{\n    {call}\n}}\n");
+            let once = format("call.zrk", &source).expect(&call);
+            assert!(same_tokens(&source, &once), "{once}");
+            assert_eq!(format("call.zrk", &once).unwrap(), once);
+        }
     }
 
     #[test]

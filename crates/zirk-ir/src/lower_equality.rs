@@ -28,6 +28,27 @@ impl FunctionLowering<'_> {
         (ir == self.type_of(operand, operand.span()) && self.has_content(ty, ir)).then_some(ty)
     }
 
+    /// Whether `other` can be one of the two values a comparison of `ty`
+    /// takes. A union takes a union, or a value one of its members holds; a
+    /// literal that tells records apart is compared directly.
+    pub(super) fn compares_with(&self, ty: Type, other: &ast::Expr) -> bool {
+        let IrType::Union(target) = self.ir_type(ty) else {
+            return true;
+        };
+        let Some(&checked) = self.checked.expr_types.get(&other.span()) else {
+            return false;
+        };
+        let other = substitute_specialized_type(self.checked, checked, &self.type_substitution);
+        if matches!(other.base, Base::Union(_)) {
+            return true;
+        }
+        let (_, alternatives) = self.union_alternatives(target);
+        let members: Vec<_> = alternatives.iter().map(|a| a.member).collect();
+        let first = self.checked.enums.len() - self.checked.unions.len();
+        self.member_holding(target - first as u32, &members, other.base)
+            .is_some()
+    }
+
     fn has_content(&self, ty: Type, ir: IrType) -> bool {
         match ir {
             IrType::Value(_)
@@ -37,7 +58,8 @@ impl FunctionLowering<'_> {
             | IrType::List(_)
             | IrType::Set(_)
             | IrType::Map(_)
-            | IrType::Range => true,
+            | IrType::Range
+            | IrType::Union(_) => true,
             IrType::ObjectAny => matches!(ty.base, Base::Shape(_)),
             _ => false,
         }
@@ -92,10 +114,8 @@ impl FunctionLowering<'_> {
         ty: Type,
         span: Span,
     ) -> Operand {
-        // Held whatever the right operand is: the comparison consumes both.
-        let held = self.lower_and_hold(&expr.left, true);
+        let left = self.lower_expr(&expr.left);
         let right = self.lower_expr_as(&expr.right, self.ir_type(ty));
-        let left = self.reload(held, expr.left.span());
         let result = self.emit_equals(ty, left, right, span);
         if expr.op == ast::BinaryOp::NotEq {
             return self.emit(
@@ -184,39 +204,48 @@ impl FunctionLowering<'_> {
         substitution.hash(&mut hasher);
         let name = format!("equals${:016x}", hasher.finish());
         // Recorded before building, so a recursive type calls itself.
-        if !self.module.equality_functions.insert(name.clone()) {
-            return name;
+        let functions = &mut self.module.equality_functions;
+        if functions.requested.insert(name.clone()) {
+            functions.pending.push(PendingEquality {
+                name: name.clone(),
+                ty,
+                ir,
+                substitution: self.type_substitution.clone(),
+                span,
+            });
         }
-        let mut inner = FunctionLowering::new(
-            self.module,
-            self.checked,
-            self.declarations,
-            self.instance_base,
-            self.enum_instance_base,
-        );
-        inner.return_type = IrType::Boolean;
-        inner.type_substitution = self.type_substitution.clone();
-        let entry = inner.new_block();
-        inner.current = entry;
-        inner.scopes.push(HashMap::new());
-        let left = inner.declare_slot("<equals.left>", ir, span);
-        let right = inner.declare_slot("<equals.right>", ir, span);
-        inner.lower_equality_body(ty, ir, left, right, span);
-        inner.scopes.pop();
-        let nested = std::mem::take(&mut inner.lifted);
+        name
+    }
+
+    /// The function `pending` asked for, and the lambdas lifted from its body.
+    pub(super) fn run_equality(mut self, pending: PendingEquality) -> (Function, Vec<Function>) {
+        let PendingEquality {
+            name,
+            ty,
+            ir,
+            substitution,
+            span,
+        } = pending;
+        self.return_type = IrType::Boolean;
+        self.type_substitution = substitution;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        let left = self.declare_slot("<equals.left>", ir, span);
+        let right = self.declare_slot("<equals.right>", ir, span);
+        self.lower_equality_body(ty, ir, left, right, span);
+        self.scopes.pop();
         let function = Function {
-            name: name.clone(),
+            name,
             params: vec![left, right],
             return_type: IrType::Boolean,
-            gc_roots: gc_roots_of(inner.module, &inner.slots),
-            slots: inner.slots,
-            blocks: inner.blocks,
+            gc_roots: gc_roots_of(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
             entry,
             span,
         };
-        self.lifted.extend(nested);
-        self.lifted.push(function);
-        name
+        (function, self.lifted)
     }
 
     fn lower_equality_body(
@@ -246,6 +275,7 @@ impl FunctionLowering<'_> {
                 self.return_boolean(true, span);
             }
             IrType::Enum(id) => self.equality_of_enum(ty, id, left, right, span),
+            IrType::Union(_) => self.equality_of_union(left, right, span),
             IrType::ObjectAny => self.equality_of_record(ty, left, right, span),
             IrType::Array(_)
             | IrType::List(_)
@@ -421,6 +451,52 @@ impl FunctionLowering<'_> {
             self.current = next;
         }
         self.return_boolean(true, span);
+    }
+
+    /// Unions are equal when they hold the same member and its values are.
+    fn equality_of_union(&mut self, left: SlotId, right: SlotId, span: Span) {
+        let union_ty = self.slot_type(left);
+        let tag_ty = IrType::Int(IntWidth::U32);
+        let [left_tag, right_tag] = [left, right].map(|slot| {
+            let value = self.emit(InstKind::Load(slot), union_ty, span);
+            let tag = self.emit(InstKind::UnionTag(value), tag_ty, span);
+            self.spill(tag, tag_ty, span)
+        });
+        let l = self.emit(InstKind::Load(left_tag), tag_ty, span);
+        let r = self.emit(InstKind::Load(right_tag), tag_ty, span);
+        let same = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: l,
+                right: r,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.require_member(same, span);
+
+        self.for_each_alternative(left, span, |this, index, alternative, payload| {
+            let payload_ty = alternative.payload;
+            let held = this.spill(payload, payload_ty, span);
+            let union_id = this
+                .union_id_for_ir_type(union_ty)
+                .expect("a union value has a layout");
+            let value = this.emit(InstKind::Load(right), union_ty, span);
+            let other = this.emit(
+                InstKind::UnionProject {
+                    value,
+                    union_id,
+                    alternative: index as u32,
+                },
+                payload_ty,
+                span,
+            );
+            let payload = this.emit(InstKind::Load(held), payload_ty, span);
+            let ty = Type::of(union_member_storage_base(alternative.member, this.checked));
+            let equal = this.emit_equals(ty, payload, other, span);
+            this.terminate(Terminator::Return(Some(equal)));
+        });
+        self.terminate(Terminator::Unreachable);
     }
 
     /// Records are compared by the properties their type declares.

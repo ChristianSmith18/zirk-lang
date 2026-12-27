@@ -1,0 +1,5 @@
+import { println } from std.io::stdout;
+import { List } from std.collections;
+
+inmut::strict values: List<Int32> = [1, 2, 3, 4, 5, 6];
+println(Concurrent.each(values, (v: Int32): Int32 => v * v, 2));

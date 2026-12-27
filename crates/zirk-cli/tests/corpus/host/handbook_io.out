@@ -1,0 +1,62 @@
+ready
+explicit
+count 2
+a b
+labelled Silent() true
+ok
+ok
+first
+[second]
+
+[x]
+3
+4
+error Limit
+[fgrest]
+[first-async]
+second-async
+[xABCDwaited]
+[l]
+2
+2
+written ok
+ok
+p 1
+line 2
+ok
+waiting for input
+Z
+none
+error EndOfStream
+end
+ready
+false
+false
+false
+true
+true
+a\u{1b}[31m	b
+\rc
+a\u{1b}[31m	b
+\rc
+a\u{1b}[31m	b
+\rc
+true
+rgb
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+NotATerminal
+ok
+unknown: 7 done
+closed unfinished

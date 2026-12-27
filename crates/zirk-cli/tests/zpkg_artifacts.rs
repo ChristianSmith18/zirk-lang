@@ -1187,7 +1187,7 @@ main();"#;
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&run.stdout),
+        String::from_utf8_lossy(&run.stdout).replace("\r\n", "\n"),
         "constructed\ndefault\ncaught\n0\n7\n7\n7\n7\n7\n[ready]\nclient\nparts\n3\n"
     );
 
@@ -1202,7 +1202,7 @@ main();"#;
         String::from_utf8_lossy(&chain_run.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&chain_run.stdout),
+        String::from_utf8_lossy(&chain_run.stdout).replace("\r\n", "\n"),
         "[source-free]\n"
     );
 
@@ -1534,6 +1534,7 @@ fn imported_zpkg_semantic_diagnostic_points_to_decorator_origin_without_source()
             .as_ref()
             .unwrap()
             .file
+            .replace('\\', "/")
             .contains(".zirk/packages")
     );
     assert!(

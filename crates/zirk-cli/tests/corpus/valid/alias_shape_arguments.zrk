@@ -1,0 +1,23 @@
+// Object shapes written as type alias arguments.
+import { stdout } from std.io;
+type Or<T> = T | String;
+type With<T> = T & { inmut b: Int32 };
+type Maybe<T> = T? | String;
+type S = { inmut a: Int32 };
+fn main(): Void {
+    mut s: S = { a: 1 };
+    mut both: { inmut a: Int32, inmut b: Int32 } = { a: 1, b: 2 };
+    mut x: Or<{ inmut a: Int32 }> = s;
+    if x is String { stdout.println("string"); } else { stdout.println("shape"); }
+    mut y: With<{ inmut a: Int32 }> = both;
+    stdout.println((y.a + y.b).to_string());
+    mut z: Maybe<{ inmut a: Int32 }> = null;
+    stdout.println((z == null).to_string());
+    mut d: { inmut a: Int32 } | String = s;
+    if d is String { stdout.println("string"); } else { stdout.println("shape"); }
+    mut l: List<Or<{ inmut a: Int32 } >> = List();
+    l.add("s");
+    l.add(s);
+    stdout.println(l.length.to_string());
+}
+main();

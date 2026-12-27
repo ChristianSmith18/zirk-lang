@@ -76,7 +76,7 @@ impl FunctionLowering<'_> {
                 self.emit_effect(InstKind::Keep(value), span);
             }
         } else if let Some(function) = intrinsic(&call.callee) {
-            let args = self.lower_held_args(&call.args, &function.params);
+            let args = self.lower_typed_args(&call.args, &function.params);
             let kind = InstKind::Call {
                 callee: function.name,
                 args,

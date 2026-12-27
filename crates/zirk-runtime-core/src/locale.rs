@@ -208,6 +208,10 @@ pub fn format_date_named(
     format_date(year, month, day, locale_tag, parse_style(style)?)
 }
 
+fn plain_spaces(text: &str) -> String {
+    text.replace(['\u{a0}', '\u{202f}'], " ")
+}
+
 /// Parses a localized Gregorian date using the exact pinned CLDR pattern for
 /// `locale_tag` and `style`. Textual month and weekday fields are validated by
 /// formatting each numeric candidate back through the same formatter. A
@@ -216,7 +220,10 @@ pub fn format_date_named(
 pub fn parse_date_named(text: &str, locale_tag: &str, style: &str) -> Result<i64, LocaleError> {
     let style = parse_style(style)?;
     let pattern = date_pattern(locale_tag, style)?;
-    let parsed = parse_pattern_numbers(&pattern, text)?;
+    // CLDR separates some fields with no-break spaces, which people type as
+    // plain ones.
+    let text = &plain_spaces(text);
+    let parsed = parse_pattern_numbers(&plain_spaces(&pattern), text)?;
     if parsed.iter().any(|fields| fields.two_digit_year) {
         return Err(LocaleError::AmbiguousInput);
     }
@@ -253,7 +260,7 @@ pub fn parse_date_named(text: &str, locale_tag: &str, style: &str) -> Result<i64
                 continue;
             };
             if format_date_named(year, month, day, locale_tag, style_name(style))
-                .is_ok_and(|rendered| rendered == text)
+                .is_ok_and(|rendered| plain_spaces(&rendered) == *text)
                 && let Some(date) =
                     chrono::NaiveDate::from_ymd_opt(year, u32::from(month), u32::from(day))
             {
@@ -276,7 +283,8 @@ pub fn parse_date_named(text: &str, locale_tag: &str, style: &str) -> Result<i64
 pub fn parse_time_named(text: &str, locale_tag: &str, style: &str) -> Result<i64, LocaleError> {
     let style = parse_style(style)?;
     let pattern = time_pattern(locale_tag, style)?;
-    let parsed = parse_pattern_numbers(&pattern, text)?;
+    let text = &plain_spaces(text);
+    let parsed = parse_pattern_numbers(&plain_spaces(&pattern), text)?;
     let mut matches = std::collections::BTreeSet::new();
     for fields in parsed {
         let minute = fields.values.get(&'m').copied().unwrap_or(0);
@@ -320,7 +328,7 @@ pub fn parse_time_named(text: &str, locale_tag: &str, style: &str) -> Result<i64
                 locale_tag,
                 style_name(style),
             )
-            .is_ok_and(|rendered| rendered == text)
+            .is_ok_and(|rendered| plain_spaces(&rendered) == *text)
             {
                 matches.insert(
                     i64::from(hour) * 3_600_000_000_000
@@ -348,7 +356,8 @@ pub fn parse_datetime_named(
 ) -> Result<ParsedDateTimeParts, LocaleError> {
     let style = parse_style(style)?;
     let pattern = datetime_pattern(locale_tag, style)?;
-    let parsed = parse_pattern_numbers(&pattern, text)?;
+    let text = &plain_spaces(text);
+    let parsed = parse_pattern_numbers(&plain_spaces(&pattern), text)?;
     if parsed.iter().any(|fields| fields.two_digit_year) {
         return Err(LocaleError::AmbiguousInput);
     }
@@ -417,7 +426,7 @@ pub fn parse_datetime_named(
                     locale_tag,
                     style_name(style),
                 )
-                .is_ok_and(|rendered| rendered == text)
+                .is_ok_and(|rendered| plain_spaces(&rendered) == *text)
                 {
                     matches.insert((year, month, day, hour, minute, second, nanosecond));
                 }
@@ -1061,6 +1070,17 @@ fn parse_fixed_offset(identifier: &str) -> Option<chrono::FixedOffset> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn localized_input_accepts_a_plain_space_for_a_no_break_one() {
+        let time = 16 * 3_600_000_000_000 + 12 * 60_000_000_000 + 20 * 1_000_000_000;
+        assert_eq!(parse_time_named("4:12:20 PM", "en-US", "medium"), Ok(time));
+        assert_eq!(
+            parse_time_named("4:12:20\u{202f}PM", "en-US", "medium"),
+            Ok(time)
+        );
+        assert!(parse_datetime_named("May 17, 2026, 4:12:20 PM", "en-US", "medium").is_ok());
+    }
 
     #[test]
     fn locale_tags_are_validated_and_canonicalized() {

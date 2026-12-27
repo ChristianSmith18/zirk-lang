@@ -1,0 +1,236 @@
+// Date, Time, DateTime and Period, written from the temporal chapters of the handbook.
+import { stdout } from std.io;
+import { Date, DateTime, Time, TimeZone, Period, TimeShift, CalendarUnit, Overlap, Gap, Weekday } from std.time;
+
+fn shown(value: Result<Date, ParseError>): String {
+    return match value { Ok(d) => d.to_iso_string(); Error(_) => "error"; };
+}
+
+fn shown_time(value: Result<Time, ParseError>): String {
+    return match value { Ok(t) => t.to_iso_string(); Error(_) => "error"; };
+}
+
+fn shown_datetime(value: Result<DateTime, ParseError>): String {
+    return match value { Ok(t) => t.to_iso_string(); Error(_) => "error"; };
+}
+
+fn localized(value: Result<String, LocaleError>): String {
+    return match value { Ok(t) => t; Error(_) => "locale error"; };
+}
+
+fn dates(): Void throws InvalidDateError | LocaleError {
+    inmut d = Date(2026, 8, 15);
+    stdout.println("{d.year} {d.month} {d.day} {d.day_of_week} {d.weekday} {d.day_of_year}");
+    stdout.println(
+        "{d.week_of_year} {d.quarter} {d.days_in_month} {d.days_in_year} {d.is_leap_year}",
+    );
+    try { inmut bad = Date(2026, 2, 29); stdout.println(bad); }
+    catch InvalidDateError(error) { stdout.println("invalid date"); }
+    try { inmut bad = Date(2026, 13, 1); stdout.println(bad); }
+    catch InvalidDateError(error) { stdout.println("invalid month"); }
+    stdout.println(shown(Date.parse("2026-08-15")));
+    stdout.println(shown(Date.parse("2026-8-15")));
+    stdout.println(shown(Date.parse("15/08/2026", "DD/MM/YYYY")));
+    stdout.println(shown(Date.parse("15-08-2026", "DD/MM/YYYY")));
+    stdout.println(d.with_year(2027).to_iso_string());
+    stdout.println(d.with_month(9).to_iso_string());
+    stdout.println(d.with_day(1).to_iso_string());
+    try { stdout.println(Date(2026, 1, 31).with_month(2)); }
+    catch InvalidDateError(error) { stdout.println("not clamped"); }
+    stdout.println(shown(d.start_of("year")));
+    stdout.println(shown(d.end_of("month")));
+    stdout.println(shown(d.start_of("week")));
+    stdout.println(shown(d.end_of("week")));
+    stdout.println(shown(d.start_of("day")));
+    stdout.println(shown(d.start_of("fortnight")));
+    stdout.println(shown(d.end_of(CalendarUnit.Year)));
+    inmut e = Date(2026, 8, 20);
+    stdout.println(
+        "{d.is_before(e)} {d.is_after(e)} {d.is_same(e)} {d.is_same_or_before(d)} {d.is_same_or_after(e)}",
+    );
+    stdout.println("{d.is_between(d, e)} {e.is_between(d, e)} {d.is_weekday()} {d.is_weekend()}");
+    stdout.println(d.month_name());
+    stdout.println(d.month_name("es"));
+    try { stdout.println(d.month_name("zz-invalid-locale!")); }
+    catch LocaleError(error) { stdout.println("unsupported locale"); }
+    stdout.println((d + Period.months(1)).to_iso_string());
+    stdout.println((d - Period.days(15)).to_iso_string());
+    stdout.println(d.add(Period.weeks(1)).to_iso_string());
+    stdout.println(
+        match Date(2026, 1, 31).add_strict(Period.months(1)) {
+        Ok(found) => found.to_iso_string();
+        Error(_) => "clamped";
+    },
+    );
+    stdout.println(e - d);
+    stdout.println((d + 1).to_iso_string());
+    stdout.println((d - 1).to_iso_string());
+    stdout.println((d + 5h).to_iso_string());
+    stdout.println((d - 5h).to_iso_string());
+    stdout.println((d + Time(14, 30)).to_iso_string());
+    stdout.println(d.at(Time(1, 2)).to_iso_string());
+    stdout.println(d.to_datetime(Time(3, 4)).to_iso_string());
+    stdout.println(d.format("DD/MM/YYYY"));
+    stdout.println(localized(d.format_locale("en-US", "long")));
+    stdout.println(localized(d.format_locale("es-CL", "short")));
+    stdout.println(localized(d.format_locale("en-US", "huge")));
+    stdout.println(d.to_string());
+    stdout.println((Date(2028, 1, 31) + Period.months(1)).to_iso_string());
+    stdout.println((Date(2028, 2, 29) - Period.years(1)).to_iso_string());
+    match Date.parse_locale("May 17, 2026", "en-US", "long") {
+        Ok(value) => { stdout.println(value.to_iso_string()); }
+        Error(error) => { stdout.println(error.message()); }
+    };
+    match Date.parse_locale("5/17/26", "en-US", "short") {
+        Ok(value) => { stdout.println(value.to_iso_string()); }
+        Error(error) => { stdout.println(error is AmbiguousLocalizedInputError); }
+    };
+    match Date.parse_locale("nonsense", "en-US", "long") {
+        Ok(value) => { stdout.println(value.to_iso_string()); }
+        Error(error) => { stdout.println(error is InvalidLocalizedInputError); }
+    };
+}
+
+fn times(): Void throws InvalidTimeError {
+    inmut t = Time(14, 30, 45, 250_000_123);
+    stdout.println("{t.hour} {t.minute} {t.second} {t.millisecond} {t.microsecond} {t.nanosecond}");
+    stdout.println(Time(14, 30).to_iso_string());
+    stdout.println(Time(14, 30, 45).to_iso_string());
+    stdout.println(Time(14, 30, 45, 250_000_000).to_iso_string());
+    try { inmut bad = Time(25, 0); stdout.println(bad); }
+    catch InvalidTimeError(error) { stdout.println("invalid time"); }
+    stdout.println(shown_time(Time.parse("09:15")));
+    stdout.println(shown_time(Time.parse("09:15:30.5")));
+    stdout.println(shown_time(Time.parse("9:15")));
+    stdout.println(shown_time(Time.parse("09h15", "HHhmm")));
+    stdout.println(shown_time(Time.parse("09", "HH")));
+    stdout.println(t.with_hour(1).to_iso_string());
+    stdout.println(t.with_minute(1).to_iso_string());
+    stdout.println(t.with_second(1).to_iso_string());
+    stdout.println(t.with_nanosecond(1).to_iso_string());
+    try { stdout.println(t.with_hour(24)); }
+    catch InvalidTimeError(error) { stdout.println("invalid hour"); }
+    inmut shifted = Time(23, 30) + 2h;
+    inmut wrapped: Time = shifted.time ?? Time(0, 0);
+    stdout.println("{shifted.kind} {wrapped} {shifted.day_offset ?? 99} {shifted.duration}");
+    stdout.println(shifted.period == null);
+    stdout.println(shifted.overlap_policy == null);
+    stdout.println(shifted.gap_policy == null);
+    inmut back = Time(1, 0) - 2h;
+    stdout.println(back.day_offset ?? 99);
+    stdout.println(Time(14, 0) - Time(15, 30));
+    inmut u = Time(15, 0);
+    stdout.println(
+        "{t.is_before(u)} {t.is_after(u)} {t.is_same(u)} {t.is_same_or_before(t)} {t.is_same_or_after(u)} {t.is_between(Time(0, 0), u)}",
+    );
+    stdout.println(shown_time(t.start_of("hour")));
+    stdout.println(shown_time(t.end_of("minute")));
+    stdout.println(shown_time(t.start_of("second")));
+    stdout.println(shown_time(t.end_of("day")));
+    stdout.println(shown_time(t.start_of("week")));
+    stdout.println(t.format("HH:mm:ss.SSS"));
+    stdout.println(localized(t.format_locale("en-US", "medium")));
+    stdout.println(t.to_string());
+    match Time.parse_locale("4:12:20 PM", "en-US", "medium") {
+        Ok(value) => { stdout.println(value.to_iso_string()); }
+        Error(error) => { stdout.println(error.message()); }
+    };
+    stdout.println(shifted.to_string());
+}
+
+fn date_times(): Void throws InvalidDateError | InvalidTimeError | ArithmeticOverflowError {
+    inmut local = DateTime(Date(2026, 8, 15), Time(14, 30, 5, 250_000_123));
+    stdout.println(local.date);
+    stdout.println(local.time);
+    stdout.println(
+        "{local.year} {local.month} {local.day} {local.hour} {local.minute} {local.second}",
+    );
+    stdout.println(
+        "{local.day_of_week} {local.day_of_year} {local.week_of_year} {local.quarter} {local.days_in_month} {local.days_in_year}",
+    );
+    stdout.println(
+        "{local.is_leap_year} {local.millisecond} {local.microsecond} {local.nanosecond}",
+    );
+    stdout.println(shown_datetime(DateTime.parse("2026-08-15T14:30:00")));
+    stdout.println(shown_datetime(DateTime.parse("nope")));
+    stdout.println(shown_datetime(DateTime.parse("15/08/2026 14:30", "DD/MM/YYYY HH:mm")));
+    inmut base = DateTime(Date(2026, 8, 15), Time(14, 30));
+    stdout.println(base.with_date(Date(2027, 1, 1)));
+    stdout.println(base.with_time(Time(1, 1)));
+    stdout.println(base.with_year(2027));
+    stdout.println(base.with_month(1));
+    stdout.println(base.with_day(1));
+    stdout.println(base.with_hour(1));
+    stdout.println(base.with_minute(1));
+    stdout.println(base.with_second(1));
+    stdout.println(base.with_nanosecond(1));
+    try { stdout.println(base.with_day(32)); }
+    catch InvalidDateError(error) { stdout.println("invalid day"); }
+    try { stdout.println(base.with_minute(60)); }
+    catch InvalidTimeError(error) { stdout.println("invalid minute"); }
+    stdout.println(shown_datetime(base.start_of("month")));
+    stdout.println(shown_datetime(base.end_of("year")));
+    stdout.println(shown_datetime(base.start_of("minute")));
+    stdout.println(shown_datetime(base.end_of("hour")));
+    stdout.println(shown_datetime(base.start_of("eon")));
+    stdout.println(base + 2h);
+    stdout.println(base - 24h);
+    stdout.println(base + Period.months(7));
+    stdout.println(base - Period.days(15));
+    try { stdout.println(base + Period.years(2147483647)); }
+    catch ArithmeticOverflowError(error) { stdout.println("out of range"); }
+    inmut other = base + 90m;
+    stdout.println(other - base);
+    stdout.println(base.format("YYYY-MM-DD HH:mm:ss.SSS"));
+    stdout.println(base.format("[on] YYYY"));
+    stdout.println(localized(base.format_locale("en-US", "short")));
+    stdout.println(base.to_iso_string());
+    stdout.println(base.to_string());
+    stdout.println(
+        "{base.is_before(other)} {base.is_after(other)} {base.is_same(other)} {base.is_same_or_before(base)} {base.is_same_or_after(other)} {base.is_between(base, other)}",
+    );
+    stdout.println("{base.is_weekday()} {base.is_weekend()}");
+    stdout.println(
+        localized(base.format_locale_in_zone("UTC", "en-US", "long", "reject", "reject")),
+    );
+    stdout.println(localized(base.format_locale_in_zone("UTC", "en-US", "long", "maybe", "reject")));
+    match DateTime.parse_locale("May 17, 2026, 4:12:20 PM", "en-US", "medium") {
+        Ok(value) => { stdout.println(value.to_iso_string()); }
+        Error(error) => { stdout.println(error.message()); }
+    };
+}
+
+fn periods(): Void throws ArithmeticOverflowError {
+    inmut p = Period(years: 1, months: 2, weeks: 3, days: 4);
+    stdout.println("{p.years} {p.months} {p.weeks} {p.days}");
+    stdout.println(Period.years(1).to_iso_string());
+    stdout.println(Period.months(2).to_iso_string());
+    stdout.println(Period.weeks(3).to_iso_string());
+    stdout.println(Period.days(10).to_iso_string());
+    stdout.println(
+        match Period.parse("P1Y2M3D") { Ok(v) => v.to_iso_string(); Error(_) => "error"; },
+    );
+    stdout.println(match Period.parse("1Y") { Ok(v) => v.to_iso_string(); Error(_) => "error"; });
+    stdout.println(p.to_string());
+    stdout.println(p.to_iso_string());
+    inmut q = Period.months(11);
+    stdout.println(p + q);
+    stdout.println(p - q);
+    stdout.println(-p);
+    stdout.println(p * 2);
+    stdout.println(3 * q);
+    try { stdout.println(Period.days(2_000_000_000) * 2); }
+    catch ArithmeticOverflowError(error) { stdout.println("overflow"); }
+    inmut start = DateTime(Date(2028, 2, 1), Time(0, 0));
+    match Period.months(1).to_duration(start, TimeZone.UTC, "reject", "reject") {
+        Ok(length) => { stdout.println(length.total_days()); }
+        Error(_) => { stdout.println("unresolved local time"); }
+    };
+}
+
+fn main(): Void {
+    try { dates(); times(); date_times(); periods(); }
+    catch Throwable(error) { stdout.println("unexpected: {error.message()}"); }
+}
+
+main();

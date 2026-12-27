@@ -14146,7 +14146,8 @@ mod tests {
             .duration_since(std::time::UNIX_EPOCH)
             .expect("system clock is after the Unix epoch")
             .as_nanos();
-        let cache_directory = std::env::temp_dir().join(format!("zirk-decorator-cache-{unique}"));
+        let cache_directory =
+            std::env::temp_dir().join(format!("zirk-decorator-cache-same-length-{unique}"));
 
         let (mut cold_sources, cold_program, mut cold_sink) = parsed(source);
         expand_with_project_cache(

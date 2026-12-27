@@ -22,8 +22,8 @@ use zirk_runtime_core::display::escape_display;
 type TestCommand = Command;
 
 // Native project startup can compile substantial standard-library code before
-// binding the test server. Keep loopback clients alive for up to one minute.
-const LOOPBACK_CONNECT_ATTEMPTS: usize = 1_200;
+// binding the test server. Keep loopback clients alive for up to ten minutes.
+const LOOPBACK_CONNECT_ATTEMPTS: usize = 12_000;
 
 /// Path to the `zirk` executable produced by the workspace.
 fn compiler() -> PathBuf {
@@ -55,6 +55,7 @@ fn corpus(kind: &str) -> PathBuf {
 /// A private working directory per test, so parallel runs do not collide over
 /// the `build/` directory.
 fn workspace(name: &str) -> PathBuf {
+    watch_current_test();
     let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(name);
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("working directory");
@@ -62,9 +63,75 @@ fn workspace(name: &str) -> PathBuf {
 }
 
 /// Limit for a spawned `zirk run` to reach its first network or filesystem
-/// step. It covers compiling and linking the fixture, which can take over ten
-/// seconds on a busy Intel runner; it does not bound the behavior under test.
-const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
+/// step. It covers compiling and linking the fixture, which can take over three
+/// minutes for a framework demo on a busy Intel runner; it does not bound the
+/// behavior under test.
+const STARTUP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(600);
+
+/// Whether a failed connection only means that the fixture is still compiling.
+/// Windows retries a refused loopback connection, so it reports a timeout.
+fn listener_is_not_ready(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::ConnectionRefused | std::io::ErrorKind::TimedOut
+    )
+}
+
+/// Longest time a single test may take. The slowest one, the valid corpus,
+/// needs fifteen minutes on the Windows runner.
+const TEST_LIMIT: std::time::Duration = std::time::Duration::from_secs(30 * 60);
+
+/// Ends the test binary, naming the test, when one waits forever for a peer
+/// that already gave up. Without it the whole CI job hangs with no evidence.
+fn watch_current_test() {
+    use std::collections::HashMap;
+    use std::sync::{Mutex, Once};
+    use std::thread::ThreadId;
+    use std::time::Instant;
+
+    static RUNNING: Mutex<Option<HashMap<ThreadId, (String, Instant)>>> = Mutex::new(None);
+    static WATCHDOG: Once = Once::new();
+
+    struct Finished(ThreadId);
+    impl Drop for Finished {
+        fn drop(&mut self) {
+            if let Ok(mut running) = RUNNING.lock()
+                && let Some(running) = running.as_mut()
+            {
+                running.remove(&self.0);
+            }
+        }
+    }
+    thread_local! {
+        static GUARD: Finished = {
+            let thread = std::thread::current();
+            let name = thread.name().unwrap_or("unnamed").to_owned();
+            RUNNING
+                .lock()
+                .unwrap()
+                .get_or_insert_default()
+                .insert(thread.id(), (name, Instant::now()));
+            Finished(thread.id())
+        };
+    }
+
+    GUARD.with(|_| {});
+    WATCHDOG.call_once(|| {
+        std::thread::spawn(|| {
+            loop {
+                std::thread::sleep(std::time::Duration::from_secs(5));
+                let running = RUNNING.lock().unwrap();
+                let stuck = running.iter().flatten().find_map(|(_, (name, started))| {
+                    (started.elapsed() > TEST_LIMIT).then(|| name.clone())
+                });
+                if let Some(name) = stuck {
+                    eprintln!("test {name} did not finish within {TEST_LIMIT:?}; stopping");
+                    std::process::exit(101);
+                }
+            }
+        });
+    });
+}
 
 /// Waits for a spawned server fixture, failing instead of hanging when its peer
 /// gave up first and the server keeps waiting for a connection.
@@ -83,7 +150,7 @@ fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::pro
 
     let stdout = drain(child.stdout.take());
     let stderr = drain(child.stderr.take());
-    let limit = STARTUP_TIMEOUT * 3;
+    let limit = STARTUP_TIMEOUT * 2;
     let deadline = std::time::Instant::now() + limit;
     let status = loop {
         if let Some(status) = child.try_wait()? {
@@ -507,6 +574,20 @@ fn unions_with_unlowered_payload_identities_fail_before_backend() {
 }
 
 #[test]
+fn a_value_that_fits_two_union_members_is_reported() {
+    let source = corpus("invalid").join("union_ambiguous_member.zrk");
+    let output = zirk("check", &source, "union_ambiguous_member", &[]);
+    assert_ne!(output.status, 0);
+    assert!(
+        output
+            .stderr
+            .contains("`Both` fits more than one member of `A | B`"),
+        "{}",
+        output.stderr
+    );
+}
+
+#[test]
 fn oversized_union_payload_fails_during_layout_validation() {
     let source = corpus("invalid").join("union_oversized_payload.zrk");
     let output = zirk("build", &source, "union_oversized_payload", &[]);
@@ -881,6 +962,22 @@ fn the_channel_examples_program_runs() {
         .join("channel_examples.zrk");
     let output = zirk("run", &source, "channel_examples", &[]);
 
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "6\n60\n4\n16\n");
+}
+
+#[test]
+fn a_drained_channel_list_survives_collection() {
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../examples/channel_examples.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "drained_channel_list_survives_collection",
+        "channel_examples.zrk",
+        &[],
+        &COLLECT_ALWAYS,
+    );
     assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(normalize(&output.stdout), "6\n60\n4\n16\n");
 }
@@ -2796,6 +2893,60 @@ fn main(): Void {
         output.status, output.stdout, output.stderr
     );
     assert_eq!(normalize(&output.stdout), "42\nInvalidJson\nInvalidText\n");
+}
+
+/// Each body is read once through the function and once through the method, and
+/// both lines must match. A second read fails the same way in both forms.
+#[test]
+fn http_response_json_method_matches_decode_json() {
+    let output = crate_of(
+        "http_response_json_method",
+        &[(
+            "main.zrk",
+            r#"import { HTTPError, HTTPJsonParsable, HTTPResponse, decode_json } from std.http;
+import { stdout } from std.io;
+class ResponseId implements HTTPJsonParsable<ResponseId> {
+    value: Int32;
+    construct(value: Int32) { this.value = value; }
+    static parse_json(document: String): Result<ResponseId, String> {
+        return match Int32.parse(document) {
+            Ok(value) => Ok<ResponseId, String>(ResponseId(value));
+            Error(_) => Error<ResponseId, String>("expected a JSON integer");
+        };
+    }
+}
+fn show(result: Result<ResponseId, HTTPError>): Void {
+    match result {
+        Ok(value) => { stdout.println(value.value); }
+        Error(error) => { stdout.println(error.to_string()); }
+    };
+}
+fn compare(function: HTTPResponse, method: HTTPResponse): Void {
+    show(decode_json<ResponseId>(function));
+    show(method.json<ResponseId>());
+    show(decode_json<ResponseId>(function));
+    show(method.json<ResponseId>());
+}
+fn main(): Void {
+    compare(HTTPResponse.from_json_text(200, "42"), HTTPResponse.from_json_text(200, "42"));
+    compare(HTTPResponse.from_json_text(200, "not-json"), HTTPResponse.from_json_text(200, "not-json"));
+    compare(HTTPResponse.from_bytes(200, [255 as Byte]), HTTPResponse.from_bytes(200, [255 as Byte]));
+}
+main();"#,
+        )],
+    );
+
+    assert_eq!(
+        output.status, 0,
+        "stdout:\n{}\nstderr:\n{}",
+        output.stdout, output.stderr
+    );
+    assert_eq!(
+        normalize(&output.stdout),
+        "42\n42\nBodyConsumed\nBodyConsumed\n\
+         InvalidJson\nInvalidJson\nBodyConsumed\nBodyConsumed\n\
+         InvalidText\nInvalidText\nBodyConsumed\nBodyConsumed\n"
+    );
 }
 
 #[test]
@@ -8155,7 +8306,7 @@ fn main(): Void {{
             // This generated application compiles several framework modules
             // before it binds the listener. Under a full workspace run, allow
             // enough time for that first native build to finish.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(240);
+            let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
             let mut stream = loop {
                 match std::net::TcpStream::connect(address) {
                     Ok(stream) => break stream,
@@ -8227,7 +8378,7 @@ fn main(): Void {{
         bodies[1]
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "request-closed\nrequest-closed\nrequest-closed\napplication-closed\nserved"
     );
 }
@@ -8271,7 +8422,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
         .expect("start the FastAPI-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for (path, body) in [("/items/2", "3"), ("/items/0", "3"), ("/items/9", "3")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8288,14 +8439,14 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8390,7 +8541,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
         .expect("start the NestJS-like demo");
     let client_result = (|| -> Result<Vec<String>, String> {
         let mut responses = Vec::new();
-        let startup_deadline = std::time::Instant::now() + std::time::Duration::from_secs(180);
+        let startup_deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         for authorization in [None, Some("Bearer demo")] {
             let mut stream = None;
             while std::time::Instant::now() < startup_deadline {
@@ -8407,14 +8558,14 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
                         stream = Some(connected);
                         break;
                     }
-                    Err(error) if error.kind() == std::io::ErrorKind::ConnectionRefused => {
+                    Err(error) if listener_is_not_ready(&error) => {
                         std::thread::sleep(std::time::Duration::from_millis(50));
                     }
                     Err(error) => return Err(error.to_string()),
                 }
             }
-            let mut stream = stream
-                .ok_or_else(|| "demo listener did not start within 180 seconds".to_owned())?;
+            let mut stream =
+                stream.ok_or_else(|| "the demo listener did not start in time".to_owned())?;
             stream
                 .set_read_timeout(Some(std::time::Duration::from_secs(10)))
                 .map_err(|error| error.to_string())?;
@@ -8629,7 +8780,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout).trim(),
+        normalize(&String::from_utf8_lossy(&output.stdout)).trim(),
         "closed-first\nstartup failure retained\ncleanup failure retained"
     );
 }
@@ -9958,7 +10109,7 @@ fn main(): Void {{
         .spawn()
         .expect("start compiled Zirk HTTP/2 server");
     let client = std::thread::spawn(move || -> Result<(u16, String), String> {
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
         let socket = loop {
             match std::net::TcpStream::connect(("127.0.0.1", port)) {
                 Ok(socket) => break socket,
@@ -10062,7 +10213,7 @@ fn main(): Void {{
     }
     let response = result.unwrap();
     assert_eq!(response, (200, "h2 2".to_owned()));
-    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
     loop {
         if child.try_wait().unwrap().is_some() {
             break;
@@ -10682,7 +10833,7 @@ fn bundled_std_net_udp_bound_socket_uses_separate_listen_and_send_grants() {
 
     let mut remaining = String::new();
     output.read_to_string(&mut remaining).unwrap();
-    let status = run.wait_with_output().unwrap();
+    let status = wait_within_limit(run).unwrap();
     assert!(
         status.status.success(),
         "stdout: {remaining}\nstderr: {}",
@@ -11044,7 +11195,7 @@ fn main(): Void {{
         "omitting heartbeat_ms must disable heartbeats: {quiet_response:?}"
     );
 
-    let output = server.wait_with_output().unwrap();
+    let output = wait_within_limit(server).unwrap();
     assert!(
         output.status.success(),
         "stdout:\n{}\nstderr:\n{}",
@@ -11349,6 +11500,7 @@ fn main(): Void {{
     let run = TestCommand::new(compiler())
         .args(["run", "."])
         .current_dir(&project)
+        .envs(COLLECT_ALWAYS)
         .env("HOME", &home)
         .env("LOCALAPPDATA", home.join("AppData/Local"))
         .stdout(Stdio::piped())
@@ -11364,15 +11516,12 @@ fn main(): Void {{
         let mut responses = Vec::new();
         for body in requests {
             let mut stream = None;
-            // First run compiles the server in this workspace; allow slower
-            // native Linux CI hosts enough time before treating startup as a
-            // bind failure.
-            for _ in 0..500 {
+            for _ in 0..LOOPBACK_CONNECT_ATTEMPTS {
                 if let Ok(connected) = std::net::TcpStream::connect(client_address) {
                     stream = Some(connected);
                     break;
                 }
-                thread::sleep(Duration::from_millis(20));
+                thread::sleep(Duration::from_millis(50));
             }
             let mut stream = stream.expect("multipart server should accept a connection");
             write!(stream, "POST /upload HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: multipart/form-data; boundary=\"zirk-boundary\"\r\nContent-Length: {}\r\nConnection: close\r\n\r\n", body.len()).unwrap();
@@ -11383,7 +11532,7 @@ fn main(): Void {{
         }
         responses
     });
-    let output = run.wait_with_output().expect("wait for multipart server");
+    let output = wait_within_limit(run).expect("wait for multipart server");
     assert!(
         output.status.success(),
         "stdout: {}\nstderr: {}",
@@ -13799,7 +13948,7 @@ fn main(): Void {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "stream write complete\n"
     );
     assert_eq!(
@@ -17356,11 +17505,7 @@ fn main(): Void {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    let expected = if cfg!(windows) {
-        "read:source-data\nwrite-ok\nappend-ok\nread-handle\n2\nread-exact\n2\nwrite-handle\n2\nread-after-write\n1\nlock-async-unsupported\nfinal:ABync-append\nentry\nwalk-item\n"
-    } else {
-        "read:source-data\nwrite-ok\nappend-ok\nread-handle\n2\nread-exact\n2\nwrite-handle\n2\nread-after-write\n1\nlock-async-ok\nfinal:ABync-append\nentry\nwalk-item\n"
-    };
+    let expected = "read:source-data\nwrite-ok\nappend-ok\nread-handle\n2\nread-exact\n2\nwrite-handle\n2\nread-after-write\n1\nlock-async-ok\nfinal:ABync-append\nentry\nwalk-item\n";
     assert_eq!(
         normalize(&String::from_utf8_lossy(&run.stdout)),
         expected,
@@ -17504,7 +17649,7 @@ fn main(): Void {
     assert_eq!(unlock_result, 0, "release the external contention lock");
     drop(host_lock);
 
-    let output = child.wait_with_output().expect("collect async lock output");
+    let output = wait_within_limit(child).expect("collect async lock output");
     assert!(
         sibling_progressed_while_locked,
         "the sibling async write should finish while the host still holds the lock; stdout: {}; stderr: {}",
@@ -18023,7 +18168,7 @@ fn main(): Void {
 
 #[cfg(windows)]
 #[test]
-fn bundled_std_fs_windows_no_replace_move_is_typed_unsupported() {
+fn bundled_std_fs_windows_no_replace_move_publishes_the_source() {
     use zirk_runtime_core::permission_grant::{
         FilesystemOperationScope, FilesystemScopeExtent, PermissionScopes,
     };
@@ -18050,8 +18195,7 @@ fn main(): Void {
     match Directory.move(Path.of("src/source.txt"), Path.of("src/destination.txt"), false) {
         Ok(_) => stdout.println("move-succeeded");
         Error(error) => match error {
-            FileError.Unsupported => stdout.println("move-unsupported");
-            _ => stdout.println("move-wrong-error");
+            _ => stdout.println("move-error:" + error.to_string());
         };
     }
 }
@@ -18088,7 +18232,7 @@ fn main(): Void {
     let mut command = TestCommand::new(compiler());
     command.args(["run", "."]).current_dir(&project);
     configure_test_home(&mut command, &home);
-    let run = command.output().expect("run unsupported Windows move");
+    let run = command.output().expect("run Windows move");
     assert!(
         run.status.success(),
         "stdout: {}\nstderr: {}",
@@ -18097,12 +18241,12 @@ fn main(): Void {
     );
     assert_eq!(
         normalize(&String::from_utf8_lossy(&run.stdout)),
-        "move-unsupported\n",
+        "move-succeeded\n",
         "stderr: {}",
         String::from_utf8_lossy(&run.stderr)
     );
-    assert_eq!(std::fs::read_to_string(source).unwrap(), "keep-source");
-    assert!(!destination.exists());
+    assert!(!source.exists());
+    assert_eq!(std::fs::read_to_string(destination).unwrap(), "keep-source");
 }
 
 #[test]
@@ -18456,6 +18600,24 @@ fn temporal_library_corpus_programs_run_natively() {
             .expect("the program has an expected output");
         assert_eq!(normalize(&output.stdout), normalize(&expected), "{name}");
     }
+}
+
+#[test]
+fn timer_resources_wait_on_the_host_clock_and_end_on_close_or_cancellation() {
+    let source = corpus("host").join("temporal_timers_host.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "temporal_timers_host",
+        "temporal_timers_host.zrk",
+        &[],
+        &[],
+    );
+    assert_eq!(output.status, 0, "{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        "after\ntrue\nClosed\ncancelled\nClosed\nClosed\nClosed\ntrue\ndone\n"
+    );
 }
 
 #[test]
@@ -19121,13 +19283,18 @@ fn run_network_fixture(name: &str, permissions: &str, source: String) -> (PathBu
     (project, home)
 }
 
+/// Makes the program collect at almost every allocation, so a value the
+/// collector cannot see is lost at once instead of once in a while.
+const COLLECT_ALWAYS: [(&str, &str); 2] = [("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")];
+
 fn run_command((project, home): &(PathBuf, PathBuf)) -> TestCommand {
     let mut command = TestCommand::new(compiler());
     command
         .args(["run", "."])
         .current_dir(project)
         .env("HOME", home)
-        .env("LOCALAPPDATA", home.join("AppData/Local"));
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .envs(COLLECT_ALWAYS);
     command
 }
 
@@ -19977,6 +20144,505 @@ fn main(): Void {{
     assert!(elapsed < std::time::Duration::from_secs(28), "{elapsed:?}");
 }
 
+/// Runs a `std.net` program against the given consent and returns its output.
+#[cfg(unix)]
+fn run_net_program(
+    name: &str,
+    scopes: zirk_runtime_core::permission_grant::ResourceScopes,
+    source: &str,
+) -> (String, String) {
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"{}.fixture\"\nkind application\nentry \"src/main.zrk\"\n",
+            name.replace('_', ".")
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    // Migrates the fixture manifest; the second record holds the real grant.
+    seed_exact_test_consent(&project, &home);
+    seed_exact_test_consent_with_scopes(&project, &home, application_scopes(scopes));
+    let run = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .envs(COLLECT_ALWAYS)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .expect("run std.net program");
+    let stderr = String::from_utf8_lossy(&run.stderr).into_owned();
+    assert!(
+        run.status.success(),
+        "stdout: {}\nstderr: {stderr}",
+        String::from_utf8_lossy(&run.stdout)
+    );
+    (normalize(&String::from_utf8_lossy(&run.stdout)), stderr)
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_timeouts_keep_the_stream_usable() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        // Answer only after the client's short read gave up.
+        let mut ready = [0; 1];
+        std::io::Read::read_exact(&mut stream, &mut ready).unwrap();
+        std::io::Write::write_all(&mut stream, b"pong").unwrap();
+        // Never read the large write, so it runs out of time.
+        std::thread::sleep(std::time::Duration::from_secs(3));
+    });
+    let (stdout, _) = run_net_program(
+        "std_net_timeouts",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://127.0.0.1:{}", address.port())].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TCPError, TCPReadResult, TCPStream }} from std.net::tcp;
+import {{ NetworkOptionError, TCPOptions }} from std.net::options;
+import {{ stdout }} from std.io;
+
+fn invalid(): Void {{
+    match TCPOptions.create(read_timeout: 0ms) {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+// Writes until the peer stops taking data.
+fn fill(stream: TCPStream, large: Array<Byte>): Void {{
+    mut rounds = 0;
+    mut failed = false;
+    while !failed && rounds < 64 {{
+        rounds = rounds + 1;
+        match stream.write_all(large) {{
+            Ok(_) => {{ }}
+            Error(error) => {{
+                failed = true;
+                stdout.println(error);
+                stdout.println(stream.accepted_bytes() < (1048576 as UInt64));
+            }}
+        }}
+    }}
+}}
+
+fn exchange(options: TCPOptions): Void {{
+    match TCPStream.connect_with_options("tcp://127.0.0.1:{port}", options) with stream {{
+        Ok(stream) => {{
+            match stream.read(4 as UInt64) {{
+                TCPReadResult.Error(error) => stdout.println(error);
+                _ => stdout.println("unexpected");
+            }}
+            mut ready = [0x21 as UInt8];
+            match stream.write_all(ready) {{ Ok(_) => {{ }} Error(_) => stdout.println("write failed"); }}
+            match TCPOptions.create(read_timeout: 5s) {{
+                Ok(longer) => match stream.configure(longer) {{
+                    Ok(_) => stdout.println("configured");
+                    Error(error) => stdout.println(error);
+                }};
+                Error(error) => stdout.println(error);
+            }}
+            match stream.read(4 as UInt64) {{
+                TCPReadResult.Value(bytes) => stdout.println(bytes.length);
+                _ => stdout.println("no data");
+            }}
+            mut large: Array<Byte> = Array(1048576);
+            fill(stream, large);
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn main(): Void {{
+    invalid();
+    match TCPOptions.create(
+        connect_timeout: 5s,
+        read_timeout: 100ms,
+        write_timeout: 500ms,
+        no_delay: true,
+        keepalive: 30s,
+        send_buffer: 65536 as UInt32,
+        receive_buffer: 65536 as UInt32,
+    ) {{
+        Ok(options) => exchange(options);
+        Error(error) => stdout.println(error);
+    }}
+}}
+"#,
+            port = address.port()
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "InvalidTimeout\nTimeout\nconfigured\n4\nTimeout\ntrue\n"
+    );
+    server.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_reports_the_platform_cause_without_names() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (stdout, _) = run_net_program(
+        "std_net_cause",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://127.0.0.1:{closed}")].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ Net }} from std.net;
+import {{ stdout }} from std.io;
+
+fn report(): Void {{
+    match Net.NetworkCause.last() {{
+        null => stdout.println("no cause");
+        cause => {{
+            stdout.println(cause.category());
+            stdout.println(cause.os_code() != 0);
+            stdout.println(cause.message());
+        }}
+    }};
+}}
+
+fn show(error: Net.TCPResourceError): Void {{
+    match error.cause() {{
+        null => stdout.println("no cause");
+        cause => stdout.println(cause.message());
+    }};
+}}
+
+fn main(): Void {{
+    report();
+    match Net.TCPStream.connect("tcp://127.0.0.1:{closed}") {{
+        Ok(_) => stdout.println("connected");
+        Error(error) => stdout.println(error);
+    }};
+    report();
+    // An error keeps the cause it was made with.
+    inmut held = Net.TCPResourceError(Net.TCPError.Io);
+    match Net.IPAddress.parse("127.0.0.1") {{
+        Ok(_) => report();
+        Error(error) => stdout.println(error);
+    }};
+    show(held);
+    show(Net.TCPResourceError(Net.TCPError.Io));
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "no cause\nIo\nconnection_refused\ntrue\nconnection_refused\nno cause\nconnection_refused\nno cause\n"
+    );
+}
+
+// Only the connection is checked: some hosts answer a link-local handshake on
+// the loopback interface without ever delivering it to the listener.
+#[cfg(target_os = "macos")]
+const LOOPBACK_INTERFACE: &str = "lo0";
+
+#[cfg(target_os = "macos")]
+#[test]
+fn bundled_std_net_connects_through_an_approved_ipv6_scope_only() {
+    let index = unsafe { libc::if_nametoindex(c"lo0".as_ptr()) };
+    let listener = std::net::TcpListener::bind(std::net::SocketAddrV6::new(
+        "fe80::1".parse().unwrap(),
+        0,
+        0,
+        index,
+    ))
+    .unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let (stdout, stderr) = run_net_program(
+        "std_net_scope",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://[fe80::1%{LOOPBACK_INTERFACE}]:{port}")].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ ScopedIPv6Address, Port }} from std.net::address;
+import {{ TCPStream }} from std.net::tcp;
+import {{ stdout }} from std.io;
+
+fn connect(text: String): Void {{
+    match ScopedIPv6Address.parse(text) {{
+        Ok(address) => match TCPStream.connect_scoped(address, Port({port} as UInt16)) {{
+            Ok(stream) => stdout.println("connected");
+            Error(error) => stdout.println(error);
+        }};
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn main(): Void {{
+    connect("fe80::1%lo0");
+    connect("fe80::1%en0");
+    match TCPStream.connect("tcp://[fe80::1]:{port}") {{
+        Ok(_) => stdout.println("connected");
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout, "connected\nPermissionDenied\nPermissionDenied\n",
+        "{stderr}"
+    );
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_udp_broadcast_needs_the_option_and_datagrams_are_not_cut() {
+    let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    server
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .unwrap();
+    let address = server.local_addr().unwrap();
+    let server_thread = std::thread::spawn(move || {
+        let mut request = [0; 8];
+        let (_, sender) = server.recv_from(&mut request).unwrap();
+        server.send_to(&[7; 100], sender).unwrap();
+        server.send_to(b"ok", sender).unwrap();
+    });
+    let local = std::net::UdpSocket::bind("0.0.0.0:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (stdout, stderr) = run_net_program(
+        "std_net_udp_options",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_udp_destinations: [
+                format!("udp://127.0.0.1:{}", address.port()),
+                "udp://255.255.255.255:9".into(),
+            ]
+            .into(),
+            network_udp_listen: [format!("0.0.0.0:{local}")].into(),
+            network_udp_broadcast_destinations: ["udp://255.255.255.255:9".into()].into(),
+            network_udp_multicast_groups: ["239.1.2.3".into()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ IPAddress }} from std.net::address;
+import {{ UDPError, UDPSocket }} from std.net::udp;
+import {{ UDPOptions }} from std.net::options;
+import {{ stdout }} from std.io;
+
+fn expect_nothing(socket: UDPSocket): Void {{
+    match socket.receive(10 as UInt64) {{
+        Ok(_) => stdout.println("unexpected");
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn client(): Void {{
+    match UDPSocket.connect("udp://127.0.0.1:{port}") with socket {{
+        Ok(socket) => {{
+            mut ping = [0x70 as UInt8];
+            match socket.send(ping) {{ Ok(_) => {{ }} Error(error) => stdout.println(error); }}
+            match socket.receive(10 as UInt64) {{
+                Ok(_) => stdout.println("cut");
+                Error(error) => {{
+                    stdout.println(error);
+                    stdout.println(socket.required_size());
+                }}
+            }}
+            match socket.receive(10 as UInt64) {{
+                Ok(datagram) => stdout.println(datagram.bytes().length);
+                Error(error) => stdout.println(error);
+            }}
+            match UDPOptions.create(read_timeout: 100ms) {{
+                Ok(options) => match socket.configure(options) {{
+                    Ok(_) => expect_nothing(socket);
+                    Error(error) => stdout.println(error);
+                }};
+                Error(error) => stdout.println(error);
+            }}
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn group(socket: UDPSocket, text: String): Void {{
+    match IPAddress.parse(text) {{
+        Ok(address) => {{
+            match socket.join_multicast(text) {{ Ok(_) => stdout.println("joined"); Error(error) => stdout.println(error); }}
+            match socket.join_multicast_on(address, "no-such-interface") {{ Ok(_) => stdout.println("joined"); Error(error) => stdout.println(error); }}
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn broadcast(): Void {{
+    match UDPSocket.bind("udp://0.0.0.0:{local}") with socket {{
+        Ok(socket) => {{
+            mut ping = [0x70 as UInt8];
+            match socket.send_broadcast(ping, "udp://255.255.255.255:9") {{
+                Ok(_) => stdout.println("sent");
+                Error(error) => stdout.println(error);
+            }}
+            group(socket, "239.1.2.3");
+            group(socket, "239.9.9.9");
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+// With the option on, the send reaches the host, whose routing decides it.
+fn enabled(options: UDPOptions): Void {{
+    match UDPSocket.bind_with_options("udp://0.0.0.0:{local}", options) with socket {{
+        Ok(socket) => {{
+            mut ping = [0x70 as UInt8];
+            match socket.send_broadcast(ping, "udp://255.255.255.255:9") {{
+                Ok(_) => stdout.println("allowed");
+                Error(error) => match error {{
+                    UDPError.AddressNotAllowed => stdout.println("refused");
+                    UDPError.PermissionDenied => stdout.println("refused");
+                    _ => stdout.println("allowed");
+                }};
+            }}
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn main(): Void {{
+    client();
+    broadcast();
+    match UDPOptions.create(broadcast: true, multicast_hops: 2 as UInt8) {{
+        Ok(options) => enabled(options);
+        Error(error) => stdout.println(error);
+    }}
+}}
+"#,
+            port = address.port()
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "BufferLimitExceeded\n100\n2\nTimeout\nAddressNotAllowed\njoined\nPermissionDenied\n\
+         UDPResourceError(reason: PermissionDenied)\nPermissionDenied\nallowed\n",
+        "{stderr}"
+    );
+    server_thread.join().unwrap();
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_listener_local_and_tls_options_apply() {
+    // Accepts TCP and then stays silent, so only the handshake can time out.
+    let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tls_port = silent.local_addr().unwrap().port();
+    let tcp_port = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let socket = std::env::temp_dir().join(format!("zirk-options-{tcp_port}.sock"));
+    let _ = std::fs::remove_file(&socket);
+    let server = std::os::unix::net::UnixListener::bind(&socket).unwrap();
+    let endpoint = format!("unix://{}", socket.display());
+    let (stdout, stderr) = run_net_program(
+        "std_net_more_options",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("https://127.0.0.1:{tls_port}")].into(),
+            network_listen: [format!("127.0.0.1:{tcp_port}")].into(),
+            network_local_connect: [endpoint.clone()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TCPListener }} from std.net::tcp;
+import {{ TLSStream }} from std.net::tls;
+import {{ LocalReadResult, LocalStream }} from std.net::local;
+import {{ LocalOptions, TCPListenerOptions, TLSOptions }} from std.net::options;
+import {{ stdout }} from std.io;
+
+fn listen(options: TCPListenerOptions): Void {{
+    match TCPListener.bind_with_options("tcp://127.0.0.1:{tcp_port}", options) {{
+        Ok(listener) => stdout.println("listening");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn handshake(options: TLSOptions): Void {{
+    match TLSStream.connect_with_socket_options("https://127.0.0.1:{tls_port}", options) {{
+        Ok(_) => stdout.println("connected");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+// Writes to a peer that never reads.
+fn fill(stream: LocalStream, large: Array<Byte>): Void {{
+    mut rounds = 0;
+    mut failed = false;
+    while !failed && rounds < 64 {{
+        rounds = rounds + 1;
+        match stream.write_all(large) {{
+            Ok(_) => {{ }}
+            Error(error) => {{
+                failed = true;
+                stdout.println(error);
+                stdout.println(stream.accepted_bytes() < (1048576 as UInt64));
+            }}
+        }}
+    }}
+}}
+
+fn local(options: LocalOptions): Void {{
+    match LocalStream.connect_with_options("{endpoint}", options) with stream {{
+        Ok(stream) => {{
+            match stream.read(4 as UInt64) {{
+                LocalReadResult.Error(error) => stdout.println(error);
+                _ => stdout.println("unexpected");
+            }}
+            mut large: Array<Byte> = Array(1048576);
+            fill(stream, large);
+        }}
+        Error(error) => stdout.println(error);
+    }}
+}}
+
+fn main(): Void {{
+    match TCPListenerOptions.create(
+        backlog: 4 as UInt32,
+        reuse_address: true,
+        send_buffer: 65536 as UInt32,
+        receive_buffer: 65536 as UInt32,
+    ) {{
+        Ok(options) => listen(options);
+        Error(error) => stdout.println(error);
+    }}
+    match TLSOptions.create(connect_timeout: 5s, handshake_timeout: 200ms) {{
+        Ok(options) => handshake(options);
+        Error(error) => stdout.println(error);
+    }}
+    match LocalOptions.create(connect_timeout: 5s, read_timeout: 100ms, write_timeout: 1s) {{
+        Ok(options) => local(options);
+        Error(error) => stdout.println(error);
+    }}
+}}
+"#
+        ),
+    );
+    let _ = std::fs::remove_file(&socket);
+    assert_eq!(
+        stdout, "listening\nTimeout\nTimeout\nTimeout\ntrue\n",
+        "{stderr}"
+    );
+    drop(server);
+}
+
 #[test]
 fn collection_count_follows_allocated_memory_with_a_large_live_set() {
     let source = "import { stdout } from std.io;\n\
@@ -20089,6 +20755,309 @@ fn an_imported_library_declaration_still_conflicts_with_a_program_declaration() 
         "stderr:\n{}",
         output.stderr
     );
+}
+
+// Nothing is sent to a resolver, or to a destination, without consent for both
+// the name and the resolver's own server.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_dns_needs_consent_for_the_name_and_for_the_resolver() {
+    let resolver = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    resolver.set_nonblocking(true).unwrap();
+    let port = resolver.local_addr().unwrap().port();
+    let (stdout, _) = run_net_program(
+        "std_net_dns_consent",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://allowed.test".to_owned(),
+                "tcp://allowed.test:80".to_owned(),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSResolver, DNSSECPolicy }} from std.net::dns;
+import {{ SocketAddress, IPAddress }} from std.net::address;
+import {{ TCPStream }} from std.net::tcp;
+import {{ HTTPClient }} from std.http;
+import {{ stdout }} from std.io;
+
+fn ask(resolver: DNSResolver, name: String): Void {{
+    match resolver.query_a(name) {{
+        Ok(_) => stdout.println("answered");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn run(address: IPAddress): Void {{
+    match DNSResolver.over_tls(SocketAddress(address, {port} as UInt16), "resolver.test") {{
+        Error(error) => stdout.println(error);
+        Ok(resolver) => {{
+            ask(resolver, "blocked.test");
+            ask(resolver, "allowed.test");
+            ask(resolver.with_dnssec(DNSSECPolicy.Require), "allowed.test");
+            match TCPStream.connect_with_resolver("tcp://allowed.test:80", resolver) {{
+                Ok(_) => stdout.println("connected");
+                Error(error) => stdout.println(error);
+            }};
+            match HTTPClient.create() {{
+                Ok(client) => match client.use_resolver(resolver) {{
+                    Ok(_) => stdout.println("chosen");
+                    Error(error) => stdout.println(error);
+                }};
+                Error(error) => stdout.println(error);
+            }};
+        }}
+    }};
+}}
+
+fn main(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => run(address);
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "PermissionDenied\nPermissionDenied\nPermissionDenied\nPermissionDenied\nchosen\n"
+    );
+    assert!(resolver.accept().is_err(), "nothing reached the resolver");
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_an_unreachable_encrypted_resolver_has_no_fallback() {
+    let closed = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let (stdout, _) = run_net_program(
+        "std_net_dns_unreachable",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://allowed.test".to_owned(),
+                format!("tls://127.0.0.1:{closed}"),
+                format!("https://127.0.0.1:{closed}"),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSResolver }} from std.net::dns;
+import {{ SocketAddress, IPAddress }} from std.net::address;
+import {{ stdout }} from std.io;
+
+fn ask(resolver: DNSResolver): Void {{
+    match resolver.query_a("allowed.test") {{
+        Ok(_) => stdout.println("answered");
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn run(address: IPAddress): Void {{
+    inmut server = SocketAddress(address, {closed} as UInt16);
+    match DNSResolver.over_tls(server, "resolver.test") {{
+        Ok(resolver) => ask(resolver);
+        Error(error) => stdout.println(error);
+    }};
+    match DNSResolver.over_https(server, "resolver.test") {{
+        Ok(resolver) => ask(resolver);
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn main(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => run(address);
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "Unreachable\nUnreachable\n");
+}
+
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_tls_configuration_keeps_its_sessions_to_itself() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let origin = format!("https://127.0.0.1:{port}");
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    certificate.to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(private_key.to_vec())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            let connection = tokio_rustls::rustls::ServerConnection::new(config.clone()).unwrap();
+            let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+            let mut request = [0; 4];
+            // A client that refuses the certificate ends the handshake here.
+            if std::io::Read::read_exact(&mut tls, &mut request).is_ok() {
+                let _ = std::io::Write::write_all(&mut tls, b"pong");
+                tls.conn.send_close_notify();
+                let _ = tls.conn.complete_io(&mut tls.sock);
+            }
+        }
+    });
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der")
+        .iter()
+        .map(|byte| format!("{byte} as Byte"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (stdout, _) = run_net_program(
+        "std_net_tls_configuration",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [origin.clone()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TLSConfiguration, TLSStream }} from std.net::tls;
+import {{ stdout }} from std.io;
+
+fn use_once(configuration: TLSConfiguration): Void {{
+    match TLSStream.connect_with_configuration("{origin}", configuration) {{
+        Error(error) => stdout.println(error);
+        Ok(stream) => {{
+            mut request: Array<Byte> = [112 as Byte, 105 as Byte, 110 as Byte, 103 as Byte];
+            _ = stream.write_all(request);
+            _ = stream.read(4);
+            stdout.println(stream.resumed());
+        }}
+    }};
+}}
+
+fn twice(configuration: TLSConfiguration): Void {{
+    use_once(configuration);
+    use_once(configuration);
+}}
+
+fn main(): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    match TLSConfiguration.create(roots: roots, resumption: true) {{
+        Ok(configuration) => {{
+            stdout.println(configuration);
+            twice(configuration);
+        }}
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(roots: roots, resumption: true) {{
+        Ok(configuration) => use_once(configuration);
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(roots: roots) {{
+        Ok(configuration) => twice(configuration);
+        Error(error) => stdout.println(error);
+    }};
+    // The name given is the one verified.
+    match TLSConfiguration.create(roots: roots, server_name: "other.test") {{
+        Ok(configuration) => use_once(configuration);
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(server_name: "not a name") {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(certificate_chain: roots) {{
+        Ok(_) => stdout.println("accepted");
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "TLSConfiguration(<redacted>)\nfalse\ntrue\nfalse\nfalse\nfalse\nTlsHandshake\nInvalidServerName\nInvalidConfiguration\n"
+    );
+}
+
+// A cancelled query closes its connection instead of running out its limit.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_dns_query_ends_when_its_task_is_cancelled() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let server = std::thread::spawn(move || {
+        let (mut stream, _) = listener.accept().unwrap();
+        let accepted = std::time::Instant::now();
+        // Reads the handshake's first bytes and never answers them.
+        let mut buffer = [0; 4096];
+        while std::io::Read::read(&mut stream, &mut buffer).is_ok_and(|read| read > 0) {}
+        accepted.elapsed()
+    });
+    let (stdout, _) = run_net_program(
+        "std_net_dns_cancel",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://allowed.test".to_owned(),
+                format!("tls://127.0.0.1:{port}"),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSResolver }} from std.net::dns;
+import {{ SocketAddress, IPAddress }} from std.net::address;
+import {{ stdout }} from std.io;
+
+fn ask(address: IPAddress): Void {{
+    match DNSResolver.over_tls(SocketAddress(address, {port} as UInt16), "resolver.test") {{
+        Ok(resolver) => {{
+            match resolver.query_a("allowed.test") {{
+                Ok(_) => stdout.println("answered");
+                Error(_) => {{}}
+            }};
+        }}
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn cancel_later(job: Job<Void>): Boolean {{
+    Timer.sleep(500ms);
+    job.cancel();
+    return true;
+}}
+
+fn wait_for_answer(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => ask(address);
+        Error(error) => stdout.println(error);
+    }};
+}}
+
+fn main(): Void {{
+    concurrent {{
+        inmut job = spawn {{
+            wait_for_answer();
+        }};
+        inmut cancelled: Boolean = cancel_later(job);
+        _ = job;
+    }}
+    stdout.println("cancelled");
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "cancelled\n");
+    let open = server.join().unwrap();
+    // An attempt alone would hold the connection for three seconds.
+    assert!(open < std::time::Duration::from_millis(2500), "{open:?}");
 }
 
 #[test]
@@ -20285,6 +21254,501 @@ fn a_programs_enum_named_like_a_library_enum_has_none_of_its_members() {
 
     assert_ne!(output.status, 0, "{}", output.stdout);
     assert!(output.stderr.contains("error[E"), "{}", output.stderr);
+}
+
+/// One request to a limits fixture: over plain TCP, TLS with HTTP/1.1 or
+/// HTTP/2. Returns the status, or `None` while nothing is listening yet.
+async fn limits_fixture_request(
+    port: u16,
+    tls: Option<&'static str>,
+    path: &str,
+    fields: &[(&str, &str)],
+    body: &'static [u8],
+) -> Option<(u16, Vec<u8>)> {
+    use http_body_util::BodyExt;
+
+    let stream = tokio::net::TcpStream::connect(("127.0.0.1", port))
+        .await
+        .ok()?;
+    let mut request = http::Request::builder()
+        .method("POST")
+        .header("host", "localhost");
+    for (name, value) in fields {
+        request = request.header(*name, *value);
+    }
+    let body = http_body_util::Full::new(bytes::Bytes::from_static(body));
+    let response = match tls {
+        None => {
+            let (mut sender, connection) =
+                hyper::client::conn::http1::handshake(hyper_util::rt::TokioIo::new(stream))
+                    .await
+                    .unwrap();
+            tokio::spawn(connection);
+            sender
+                .send_request(request.uri(path).body(body).unwrap())
+                .await
+                .unwrap()
+        }
+        Some(protocol) => {
+            let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+            roots
+                .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der").to_vec(),
+                ))
+                .unwrap();
+            let mut config = tokio_rustls::rustls::ClientConfig::builder()
+                .with_root_certificates(roots)
+                .with_no_client_auth();
+            config.alpn_protocols = vec![protocol.as_bytes().to_vec()];
+            let stream = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
+                .connect(
+                    tokio_rustls::rustls::pki_types::ServerName::try_from("localhost").unwrap(),
+                    stream,
+                )
+                .await
+                .unwrap();
+            let io = hyper_util::rt::TokioIo::new(stream);
+            if protocol == "h2" {
+                let (mut sender, connection) =
+                    hyper::client::conn::http2::handshake(hyper_util::rt::TokioExecutor::new(), io)
+                        .await
+                        .unwrap();
+                tokio::spawn(connection);
+                let uri = format!("https://localhost:{port}{path}");
+                let mut request = request.uri(uri).body(body).unwrap();
+                request.headers_mut().remove("host");
+                sender.send_request(request).await.unwrap()
+            } else {
+                let (mut sender, connection) =
+                    hyper::client::conn::http1::handshake(io).await.unwrap();
+                tokio::spawn(connection);
+                sender
+                    .send_request(request.uri(path).body(body).unwrap())
+                    .await
+                    .unwrap()
+            }
+        }
+    };
+    let status = response.status().as_u16();
+    let body = response.into_body().collect().await.unwrap().to_bytes();
+    Some((status, body.to_vec()))
+}
+
+/// Every public serving method takes the limits. Each TCP and TLS method
+/// refuses a body one byte over them; the WebSocket methods refuse an upgrade
+/// with too many headers; the HTTP/3 methods accept them, and are exercised
+/// over the network by the runtime tests.
+#[test]
+fn every_http_serving_method_accepts_server_limits() {
+    let reserved: Vec<_> = (0..12)
+        .map(|_| std::net::TcpListener::bind("127.0.0.1:0").unwrap())
+        .collect();
+    let ports: Vec<u16> = reserved
+        .iter()
+        .map(|listener| listener.local_addr().unwrap().port())
+        .collect();
+    drop(reserved);
+    let byte_literal = |bytes: &[u8]| {
+        bytes
+            .iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let certificate = byte_literal(include_bytes!(
+        "../../zirk-runtime/testdata/tls-loopback-cert.der"
+    ));
+    let private_key = byte_literal(include_bytes!(
+        "../../zirk-runtime/testdata/tls-loopback-key.der"
+    ));
+
+    let template = r#"
+import { HTTPError, HTTPHeaders, HTTPMethod, HTTPRequest, HTTPResponse, HTTPRouteParameters, HTTPRouter, HTTPServer, HTTPServerControl, HTTPServerLimits, HTTPServerOptions, HTTPWebSocket } from std.http;
+import { TCPListener, TCPStream } from std.net::tcp;
+import { TLSListener, TLSStream } from std.net::tls;
+import { stdout } from std.io;
+
+fn limits(): HTTPServerLimits {
+    return match HTTPServerLimits.create(max_body_bytes: 4, handler_timeout_ms: 500) {
+        Ok(value) => value;
+        Error(_) => HTTPServerLimits.defaults();
+    };
+}
+fn few_headers(): HTTPServerLimits {
+    return match HTTPServerLimits.create(max_header_count: 2) {
+        Ok(value) => value;
+        Error(_) => HTTPServerLimits.defaults();
+    };
+}
+fn check(name: String, result: Result<HTTPServerLimits, HTTPError>): Void {
+    match result {
+        Ok(value) => stdout.println(name + ":accepted " + value.max_header_bytes().to_string() + " " + value.max_header_count().to_string() + " " + value.max_body_bytes().to_string() + " " + value.max_multipart_parts().to_string() + " " + value.handler_timeout_ms().to_string());
+        Error(error) => stdout.println(name + ":" + error.to_string());
+    }
+}
+fn chunk(index: UInt64): Array<Byte> {
+    mut part: Array<Byte> = [];
+    if index < 2 {
+        Timer.sleep(400ms);
+        part = [111 as Byte, 107 as Byte];
+    }
+    return part;
+}
+fn handle(request: HTTPRequest): HTTPResponse {
+    stdout.println("handled " + request.target());
+    if request.target() == "/slow" {
+        try {
+            Timer.sleep(10s);
+        } finally {
+            stdout.println("released");
+        }
+    }
+    if request.target() == "/stream" {
+        return HTTPResponse.from_stream(200, HTTPHeaders.create(), chunk) ?? HTTPResponse.from_text(500, "no stream");
+    }
+    return HTTPResponse.from_text(200, "ok");
+}
+fn route(request: HTTPRequest, parameters: HTTPRouteParameters): HTTPResponse {
+    return handle(request);
+}
+fn router(): HTTPRouter {
+    mut value: HTTPRouter = HTTPRouter();
+    _ = value.route(HTTPMethod.Post, "/:name", route);
+    return value;
+}
+fn session(socket: HTTPWebSocket): Void {
+    stdout.println("session");
+}
+fn served(name: String, result: Result<UInt64, HTTPError>): Void {
+    match result {
+        Ok(count) => stdout.println(name + " " + count.to_string());
+        Error(error) => stdout.println(name + " " + error.to_string());
+    }
+}
+fn done(name: String, result: Result<Void, HTTPError>): Void {
+    match result {
+        Ok(_) => stdout.println(name + " ok");
+        Error(error) => stdout.println(name + " " + error.to_string());
+    }
+}
+
+fn plain(listener: TCPListener, other: TCPListener): Void {
+    match listener.accept() {
+        Ok(stream) => done("serve_once", HTTPServer.serve_once(stream, handle, limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    match listener.accept() {
+        Ok(stream) => done("serve_once exact", HTTPServer.serve_once(stream, handle, limits: limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    match listener.accept() {
+        Ok(stream) => done("serve_once expired", HTTPServer.serve_once(stream, handle, limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    Timer.sleep(1ms);
+    stdout.println("caller still running");
+    match listener.accept() {
+        Ok(stream) => done("serve_once streaming", HTTPServer.serve_once(stream, handle, limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    done("serve_next", HTTPServer.serve_next(listener, handle, limits()));
+    served("serve_many", HTTPServer.serve_many(listener, 1, handle, limits()));
+    served("router.serve", router().serve(listener, 1, limits()));
+    served("serve_many_and_close", HTTPServer.serve_many_and_close(listener, 1, handle, limits()));
+    served("router.serve_and_close", router().serve_and_close(other, 1, limits()));
+}
+
+fn controlled(listener: TCPListener, other: TCPListener, control: HTTPServerControl, options: HTTPServerOptions): Void {
+    served("serve_until_shutdown", HTTPServer.serve_until_shutdown(listener, control, options, handle, limits()));
+    served("router.serve_until_shutdown", router().serve_until_shutdown(other, control, options, limits()));
+}
+
+fn secure(listener: TLSListener): Void {
+    match listener.accept() {
+        Ok(stream) => done("serve_tls_once", HTTPServer.serve_tls_once(stream, handle, limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    match listener.accept() {
+        Ok(stream) => done("serve_tls_many", HTTPServer.serve_tls_many(stream, 1, handle, limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    match listener.accept() {
+        Ok(stream) => done("router.serve_tls_many", router().serve_tls_many(stream, 1, limits()));
+        Error(_) => stdout.println("accept failed");
+    }
+    served("serve_tls_many_connections", HTTPServer.serve_tls_many_connections(listener, 1, handle, limits()));
+    served("router.serve_tls", router().serve_tls(listener, 1, limits()));
+    served("router.serve_tls_and_close", router().serve_tls_and_close(listener, 1, limits()));
+}
+
+fn secure_controlled(listener: TLSListener, other: TLSListener, control: HTTPServerControl, options: HTTPServerOptions): Void {
+    served("serve_tls_until_shutdown", HTTPServer.serve_tls_until_shutdown(listener, control, options, handle, limits()));
+    served("router.serve_tls_until_shutdown", router().serve_tls_until_shutdown(other, control, options, limits()));
+}
+
+fn websockets(listener: TCPListener, secure_listener: TLSListener): Void {
+    mut origins: List<String> = List();
+    mut protocols: List<String> = List();
+    match listener.accept() {
+        Ok(stream) => done("serve_websocket_once", HTTPServer.serve_websocket_once(stream, "/socket", origins, protocols, 1, session, true, few_headers()));
+        Error(_) => stdout.println("accept failed");
+    }
+    match secure_listener.accept() {
+        Ok(stream) => done("serve_tls_websocket_once", HTTPServer.serve_tls_websocket_once(stream, "/socket", origins, protocols, 1, session, true, few_headers()));
+        Error(_) => stdout.println("accept failed");
+    }
+}
+
+fn quic(control: HTTPServerControl, options: HTTPServerOptions): Void {
+    mut chain: Array<Array<Byte>> = [];
+    mut key: Array<Byte> = [];
+    mut origins: List<String> = List();
+    mut protocols: List<String> = List();
+    served("serve_http3", HTTPServer.serve_http3("udp://127.0.0.1:8443", chain, key, 1, 1, handle, limits()));
+    served("control.serve_http3", HTTPServerControl.serve_http3(control, "udp://127.0.0.1:8443", chain, key, options, handle, limits()));
+    served("router.serve_http3", router().serve_http3(control, "udp://127.0.0.1:8443", chain, key, options, limits()));
+    done("serve_http3_websocket_once", HTTPServer.serve_http3_websocket_once("udp://127.0.0.1:8443", chain, key, "/socket", origins, protocols, 1, session, true, 1000, few_headers()));
+}
+
+fn forever_server(): Int32 {
+    match TCPListener.bind("tcp://127.0.0.1:{P9}") {
+        Ok(listener) => served("serve_forever", HTTPServer.serve_forever(listener, handle, limits()));
+        Error(_) => stdout.println("listen failed");
+    }
+    return 0;
+}
+fn forever_router(): Int32 {
+    match TCPListener.bind("tcp://127.0.0.1:{P10}") {
+        Ok(listener) => served("router.serve_forever", router().serve_forever(listener, limits()));
+        Error(_) => stdout.println("listen failed");
+    }
+    return 0;
+}
+fn forever_tls(): Int32 {
+    mut certificate: Array<Byte> = [{CERT}];
+    mut key: Array<Byte> = [{KEY}];
+    mut chain: Array<Array<Byte>> = [certificate];
+    match HTTPServer.bind_tls("tcp://127.0.0.1:{P11}", chain, key) {
+        Ok(listener) => served("router.serve_tls_forever", router().serve_tls_forever(listener, limits()));
+        Error(error) => stdout.println(error.to_string());
+    }
+    return 0;
+}
+
+fn main(): Void {
+    check("bytes-zero", HTTPServerLimits.create(max_header_bytes: 0));
+    check("bytes-over", HTTPServerLimits.create(max_header_bytes: 65537));
+    check("count-zero", HTTPServerLimits.create(max_header_count: 0));
+    check("count-over", HTTPServerLimits.create(max_header_count: 257));
+    check("body-over", HTTPServerLimits.create(max_body_bytes: 16777217));
+    check("parts-zero", HTTPServerLimits.create(max_multipart_parts: 0));
+    check("parts-over", HTTPServerLimits.create(max_multipart_parts: 257));
+    check("time-zero", HTTPServerLimits.create(handler_timeout_ms: 0));
+    check("time-over", HTTPServerLimits.create(handler_timeout_ms: 3600001));
+    check("defaults", HTTPServerLimits.create());
+    check("largest", HTTPServerLimits.create(max_body_bytes: 0, handler_timeout_ms: 3600000));
+
+    mut certificate: Array<Byte> = [{CERT}];
+    mut key: Array<Byte> = [{KEY}];
+    mut chain: Array<Array<Byte>> = [certificate];
+    match HTTPServerControl.create() {
+        Error(_) => stdout.println("control failed");
+        Ok(control) => match HTTPServerOptions.create(max_requests: 1) {
+            Error(_) => stdout.println("options failed");
+            Ok(options) => {
+                quic(control, options);
+                match TCPListener.bind("tcp://127.0.0.1:{P0}") {
+                    Error(_) => stdout.println("listen failed");
+                    Ok(first) => match TCPListener.bind("tcp://127.0.0.1:{P1}") {
+                        Error(_) => stdout.println("listen failed");
+                        Ok(second) => plain(first, second);
+                    };
+                }
+                match TCPListener.bind("tcp://127.0.0.1:{P2}") {
+                    Error(_) => stdout.println("listen failed");
+                    Ok(first) => match TCPListener.bind("tcp://127.0.0.1:{P3}") {
+                        Error(_) => stdout.println("listen failed");
+                        Ok(second) => controlled(first, second, control, options);
+                    };
+                }
+                match HTTPServer.bind_tls("tcp://127.0.0.1:{P4}", chain, key) {
+                    Error(error) => stdout.println(error.to_string());
+                    Ok(listener) => secure(listener);
+                }
+                match HTTPServer.bind_tls("tcp://127.0.0.1:{P5}", chain, key) {
+                    Error(error) => stdout.println(error.to_string());
+                    Ok(first) => match HTTPServer.bind_tls("tcp://127.0.0.1:{P6}", chain, key) {
+                        Error(error) => stdout.println(error.to_string());
+                        Ok(second) => secure_controlled(first, second, control, options);
+                    };
+                }
+                match TCPListener.bind("tcp://127.0.0.1:{P7}") {
+                    Error(_) => stdout.println("listen failed");
+                    Ok(listener) => match HTTPServer.bind_tls("tcp://127.0.0.1:{P8}", chain, key) {
+                        Error(error) => stdout.println(error.to_string());
+                        Ok(secure_listener) => websockets(listener, secure_listener);
+                    };
+                }
+            }
+        };
+    }
+    mut running = Concurrent.of(
+        (): Int32 => forever_server(),
+        (): Int32 => forever_router(),
+        (): Int32 => forever_tls(),
+    ).settled();
+    _ = running;
+}
+"#;
+    let mut source = template
+        .replace("{CERT}", &certificate)
+        .replace("{KEY}", &private_key);
+    for (index, port) in ports.iter().enumerate() {
+        source = source.replace(&format!("{{P{index}}}"), &port.to_string());
+    }
+
+    let project = workspace("http_server_limits");
+    let home = workspace("http_server_limits_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let addresses = ports
+        .iter()
+        .map(|port| format!("\"127.0.0.1:{port}\""))
+        .collect::<Vec<_>>()
+        .join(", ");
+    std::fs::write(
+        project.join(".zkinit"),
+        format!(
+            "project \"std.http.server.limits.fixture\"\nkind application\nentry \"src/main.zrk\"\npermissions {{\nnetwork {{\nlisten: {{ addresses: [{addresses}, \"127.0.0.1:8443\"]; during: runtime; }}\n}}\n}}\n"
+        ),
+    )
+    .unwrap();
+    write_entry(project.join("src/main.zrk"), source).unwrap();
+    seed_exact_test_consent(&project, &home);
+
+    // Built first, so that only the program itself is left running.
+    let build = TestCommand::new(compiler())
+        .args(["build", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .output()
+        .unwrap();
+    assert!(
+        build.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&build.stdout),
+        String::from_utf8_lossy(&build.stderr)
+    );
+    let mut command = TestCommand::new(compiler());
+    command
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    // The servers that never return are ended together with the compiler that
+    // started them.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut command, 0);
+    let mut child = command.spawn().unwrap();
+
+    let peer_ports = ports.clone();
+    let peer = std::panic::catch_unwind(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let send = async |index: usize,
+                              tls: Option<&'static str>,
+                              path: &str,
+                              fields: &[(&str, &str)],
+                              body: &'static [u8]| {
+                let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+                loop {
+                    let request =
+                        limits_fixture_request(peer_ports[index], tls, path, fields, body);
+                    let answer = tokio::time::timeout(STARTUP_TIMEOUT, request)
+                        .await
+                        .unwrap_or_else(|_| panic!("no answer from port {index} {path}"));
+                    if let Some(answer) = answer {
+                        return answer;
+                    }
+                    assert!(
+                        std::time::Instant::now() < deadline,
+                        "port {index} never listened"
+                    );
+                    tokio::time::sleep(std::time::Duration::from_millis(25)).await;
+                }
+            };
+            let over: &[u8] = b"12345";
+            // serve_once, over and exactly at the limit, then handler time.
+            assert_eq!(send(0, None, "/a", &[], over).await.0, 413);
+            assert_eq!(send(0, None, "/exact", &[], b"1234").await.0, 200);
+            assert_eq!(send(0, None, "/slow", &[], b"").await.0, 503);
+            // A response already started is not cut by the handler's time.
+            let plain: &[(&str, &str)] = &[("accept-encoding", "identity")];
+            let streamed = send(0, None, "/stream", plain, b"").await;
+            assert_eq!(streamed, (200, b"okok".to_vec()));
+            for method in 0..4 {
+                assert_eq!(send(0, None, "/a", &[], over).await.0, 413, "{method}");
+            }
+            assert_eq!(send(1, None, "/a", &[], over).await.0, 413);
+            assert_eq!(send(2, None, "/a", &[], over).await.0, 413);
+            assert_eq!(send(3, None, "/a", &[], over).await.0, 413);
+            assert_eq!(send(4, Some("http/1.1"), "/a", &[], over).await.0, 413);
+            assert_eq!(send(4, Some("h2"), "/a", &[], over).await.0, 413);
+            assert_eq!(send(4, Some("h2"), "/a", &[], over).await.0, 413);
+            for _ in 0..3 {
+                assert_eq!(send(4, Some("http/1.1"), "/a", &[], over).await.0, 413);
+            }
+            assert_eq!(send(5, Some("h2"), "/a", &[], over).await.0, 413);
+            assert_eq!(send(6, Some("http/1.1"), "/a", &[], over).await.0, 413);
+            let many: &[(&str, &str)] = &[("x-a", "1"), ("x-b", "2")];
+            assert_eq!(send(7, None, "/socket", many, b"").await.0, 431);
+            assert_eq!(send(8, Some("http/1.1"), "/socket", many, b"").await.0, 431);
+            assert_eq!(send(9, None, "/a", &[], over).await.0, 413);
+            assert_eq!(send(10, None, "/a", &[], over).await.0, 413);
+            assert_eq!(send(11, Some("h2"), "/a", &[], over).await.0, 413);
+            // The handlers still run for a request within the limits.
+            assert_eq!(send(9, None, "/last", &[], b"").await.0, 200);
+        });
+    });
+    #[cfg(unix)]
+    let _ = nix::sys::signal::killpg(
+        nix::unistd::Pid::from_raw(child.id() as i32),
+        nix::sys::signal::Signal::SIGKILL,
+    );
+    let _ = child.kill();
+    let output = child.wait_with_output().unwrap();
+    let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    if peer.is_err() {
+        panic!("peer failed\nstdout: {stdout}\nstderr: {stderr}");
+    }
+    assert_eq!(
+        stdout,
+        "bytes-zero:InvalidArgument\nbytes-over:InvalidArgument\ncount-zero:InvalidArgument\n\
+         count-over:InvalidArgument\nbody-over:InvalidArgument\nparts-zero:InvalidArgument\n\
+         parts-over:InvalidArgument\ntime-zero:InvalidArgument\ntime-over:InvalidArgument\n\
+         defaults:accepted 65536 256 16777216 256 30000\n\
+         largest:accepted 65536 256 0 256 3600000\n\
+         serve_http3 Protocol\ncontrol.serve_http3 Protocol\nrouter.serve_http3 Protocol\n\
+         serve_http3_websocket_once Protocol\n\
+         serve_once ok\nhandled /exact\nserve_once exact ok\n\
+         handled /slow\nreleased\nserve_once expired Timeout\ncaller still running\n\
+         handled /stream\nserve_once streaming ok\nserve_next ok\nserve_many 1\n\
+         router.serve 1\nserve_many_and_close 1\nrouter.serve_and_close 1\n\
+         serve_until_shutdown 1\nrouter.serve_until_shutdown 1\n\
+         serve_tls_once ok\nserve_tls_many ok\nrouter.serve_tls_many ok\n\
+         serve_tls_many_connections 1\nrouter.serve_tls 1\nrouter.serve_tls_and_close 1\n\
+         serve_tls_until_shutdown 1\nrouter.serve_tls_until_shutdown 1\n\
+         serve_websocket_once ok\nserve_tls_websocket_once ok\n\
+         handled /last\n",
+        "stderr: {stderr}"
+    );
 }
 
 #[cfg(unix)]
@@ -20607,5 +22071,1062 @@ fn inherited_and_generated_dependency_code_uses_its_package_consent() {
          value surrounded denied\n\
          prefixed value denied\n\
          app denied\n"
+    );
+}
+
+// A stream upgrade and a listener take the same value, and a refused upgrade
+// leaves nothing of it behind.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_tls_configuration_upgrades_and_listens() {
+    let echo = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = echo.local_addr().unwrap().port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der");
+    let server_config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    certificate.to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(private_key.to_vec())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+    std::thread::spawn(move || {
+        // One thread each: the program leaves connections open.
+        while let Ok((socket, _)) = echo.accept() {
+            let connection =
+                tokio_rustls::rustls::ServerConnection::new(server_config.clone()).unwrap();
+            std::thread::spawn(move || {
+                let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+                let mut request = [0; 4];
+                if std::io::Read::read_exact(&mut tls, &mut request).is_ok() {
+                    let _ = std::io::Write::write_all(&mut tls, b"pong");
+                }
+            });
+        }
+    });
+    let listen = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    // Connects to the program's listener once it is there.
+    let client = std::thread::spawn(move || -> Result<(), String> {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let socket = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", listen)) {
+                Ok(socket) => break socket,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(25));
+                }
+                Err(error) => return Err(error.to_string()),
+            }
+        };
+        let mut roots = tokio_rustls::rustls::RootCertStore::empty();
+        roots
+            .add(tokio_rustls::rustls::pki_types::CertificateDer::from(
+                root.to_vec(),
+            ))
+            .map_err(|error| error.to_string())?;
+        let config = tokio_rustls::rustls::ClientConfig::builder()
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let name = tokio_rustls::rustls::pki_types::ServerName::try_from("127.0.0.1")
+            .map_err(|error| error.to_string())?;
+        let connection =
+            tokio_rustls::rustls::ClientConnection::new(std::sync::Arc::new(config), name)
+                .map_err(|error| error.to_string())?;
+        let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+        std::io::Write::write_all(&mut tls, b"ping").map_err(|error| error.to_string())?;
+        let mut answer = [0; 4];
+        std::io::Read::read_exact(&mut tls, &mut answer).map_err(|error| error.to_string())
+    });
+    let bytes = |data: &[u8]| {
+        data.iter()
+            .map(|byte| format!("{byte} as Byte"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let origin = format!("https://127.0.0.1:{port}");
+    let (root, certificate, private_key) = (bytes(root), bytes(certificate), bytes(private_key));
+    let (stdout, _) = run_net_program(
+        "std_net_tls_configuration_upgrade",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://127.0.0.1:{port}"), origin.clone()].into(),
+            network_listen: [format!("127.0.0.1:{listen}")].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ TCPStream }} from std.net::tcp;
+import {{ TLSConfiguration, TLSListener, TLSStream }} from std.net::tls;
+import {{ stdout }} from std.io;
+
+fn exchange(stream: TLSStream, message: Array<Byte>): Void {{
+    _ = stream.write_all(message);
+    _ = stream.read(4);
+    stdout.println("exchanged");
+}}
+
+fn upgrade(configuration: TLSConfiguration): Void {{
+    mut ping: Array<Byte> = [112 as Byte, 105 as Byte, 110 as Byte, 103 as Byte];
+    match TCPStream.connect("tcp://127.0.0.1:{port}") {{
+        Error(error) => stdout.println(error);
+        Ok(tcp) => match tcp.upgrade_tls_with_configuration("{origin}", configuration) {{
+            Error(error) => stdout.println(error);
+            Ok(tls) => exchange(tls, ping);
+        }};
+    }};
+    match TCPStream.connect("tcp://127.0.0.1:{port}") {{
+        Error(error) => stdout.println(error);
+        Ok(tcp) => {{
+            match tcp.upgrade_tls_with_configuration("https://127.0.0.1:1", configuration) {{
+                Error(error) => stdout.println(error);
+                Ok(_) => stdout.println("upgraded");
+            }};
+            mut roots: Array<Array<Byte>> = Array(0);
+            mut protocols: Array<String> = ["h2"];
+            match tcp.upgrade_tls("{origin}", roots, false, protocols) {{
+                Error(error) => stdout.println(error);
+                Ok(_) => stdout.println("upgraded");
+            }};
+        }}
+    }};
+}}
+
+fn serve(configuration: TLSConfiguration): Void {{
+    mut pong: Array<Byte> = [112 as Byte, 111 as Byte, 110 as Byte, 103 as Byte];
+    match TLSListener.bind_with_configuration("tcp://127.0.0.1:{listen}", configuration) {{
+        Error(error) => stdout.println(error);
+        Ok(listener) => match listener.accept() {{
+            Error(error) => stdout.println(error);
+            Ok(stream) => exchange(stream, pong);
+        }};
+    }};
+}}
+
+fn main(): Void {{
+    mut roots: Array<Array<Byte>> = [[{root}]];
+    mut chain: Array<Array<Byte>> = [[{certificate}]];
+    mut key: Array<Byte> = [{private_key}];
+    match TLSConfiguration.create(roots: roots) {{
+        Ok(configuration) => {{
+            upgrade(configuration);
+            serve(configuration);
+        }}
+        Error(error) => stdout.println(error);
+    }};
+    match TLSConfiguration.create(certificate_chain: chain, private_key: key) {{
+        Ok(configuration) => serve(configuration);
+        Error(error) => stdout.println(error);
+    }};
+}}
+"#
+        ),
+    );
+    assert_eq!(
+        stdout,
+        "exchanged\nPermissionDenied\nTlsHandshake\nInvalidServerIdentity\nexchanged\n"
+    );
+    client.join().unwrap().unwrap();
+}
+
+// The transport operations of the `std.net` chapter that no other test calls,
+// against loopback peers. The program prints only the checks that fail.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_chapter_transport_operations() {
+    use std::io::{Read, Write};
+
+    let tcp = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let tcp_address = tcp.local_addr().unwrap();
+    let tcp_server = std::thread::spawn(move || {
+        // One connection for `connect_to`, one for `connect_to_host`.
+        let (mut stream, _) = tcp.accept().unwrap();
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
+        let mut request = [0; 4];
+        stream.read_exact(&mut request).unwrap();
+        stream.write_all(&request).unwrap();
+        // The client's write-side shutdown ends this read.
+        let mut rest = Vec::new();
+        stream.read_to_end(&mut rest).unwrap();
+        stream.write_all(b"z").unwrap();
+        drop(stream);
+        drop(tcp.accept().unwrap());
+    });
+    let udp = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
+    udp.set_read_timeout(Some(std::time::Duration::from_secs(60)))
+        .unwrap();
+    let udp_address = udp.local_addr().unwrap();
+    let udp_server = std::thread::spawn(move || {
+        let mut buffer = [0; 16];
+        let (length, peer) = udp.recv_from(&mut buffer).unwrap();
+        udp.send_to(&buffer[..length], peer).unwrap();
+    });
+    let free_tcp = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let free_udp = std::net::UdpSocket::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let client = std::thread::spawn(move || {
+        let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+        let mut stream = loop {
+            match std::net::TcpStream::connect(("127.0.0.1", free_tcp)) {
+                Ok(stream) => break stream,
+                Err(_) if std::time::Instant::now() < deadline => {
+                    std::thread::sleep(std::time::Duration::from_millis(50))
+                }
+                Err(error) => panic!("the Zirk listener did not start: {error}"),
+            }
+        };
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(60)))
+            .unwrap();
+        stream.write_all(b"hi").unwrap();
+        let mut reply = [0; 2];
+        stream.read_exact(&mut reply).unwrap();
+        assert_eq!(&reply, b"hi");
+    });
+    let sockets = PathBuf::from("/tmp").join(format!("zk-net-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&sockets);
+    std::fs::create_dir_all(&sockets).unwrap();
+    let stale = sockets.join("stale.sock");
+    // Dropping the listener leaves its socket entry behind.
+    drop(std::os::unix::net::UnixListener::bind(&stale).unwrap());
+    let live = sockets.join("live.sock");
+    let loopback = if cfg!(target_os = "macos") {
+        "lo0"
+    } else {
+        "lo"
+    };
+    let local = |path: &Path| format!("unix://{}", path.display());
+
+    let (stdout, stderr) = run_net_program(
+        "std_net_chapter_transport",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [format!("tcp://{tcp_address}")].into(),
+            network_listen: [format!("127.0.0.1:{free_tcp}")].into(),
+            network_udp_destinations: [format!("udp://{udp_address}")].into(),
+            network_udp_listen: [format!("127.0.0.1:{free_udp}")].into(),
+            network_udp_multicast_groups: [format!("239.1.2.3%{loopback}"), "239.1.2.4".into()]
+                .into(),
+            network_local_connect: [local(&live)].into(),
+            network_local_listen: [local(&live), local(&stale)].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ HostPortAddress, IPAddress, SocketAddress }} from std.net::address;
+import {{ TCPError, TCPListener, TCPReadResult, TCPStream }} from std.net::tcp;
+import {{ UDPDatagram, UDPError, UDPSocket }} from std.net::udp;
+import {{ LocalError, LocalListener, LocalReadResult, LocalStaleEndpointPolicy, LocalStream }} from std.net::local;
+import {{ stdout }} from std.io;
+
+fn check(label: String, ok: Boolean): Void {{
+    if !ok {{ stdout.println("FAIL " + label); }}
+}}
+
+fn failed(label: String): Void {{
+    stdout.println("FAIL " + label);
+}}
+
+fn tcp_next(stream: TCPStream, label: String, length: UInt64): Void {{
+    match stream.read(16 as UInt64) {{
+        TCPReadResult.Value(bytes) => check(label, bytes.length == length);
+        _ => failed(label);
+    }}
+}}
+
+fn tcp_client(address: SocketAddress): Void {{
+    match TCPStream.connect_to(address) {{
+        Ok(stream) => {{
+            match stream.peer_address() {{
+                Ok(peer) => check("peer", peer == "{tcp_address}");
+                Error(error) => failed("peer");
+            }}
+            mut request: Array<Byte> = [1 as Byte, 2 as Byte, 3 as Byte, 4 as Byte];
+            match stream.write(request) {{
+                Ok(count) => check("write count", count == (4 as UInt64));
+                Error(error) => failed("write");
+            }}
+            tcp_next(stream, "echo", 4 as UInt64);
+            match stream.shutdown() {{
+                Ok(_) => {{ }}
+                Error(error) => failed("shutdown");
+            }}
+            tcp_next(stream, "after shutdown", 1 as UInt64);
+            match stream.read(16 as UInt64) {{
+                TCPReadResult.End => {{ }}
+                _ => failed("end");
+            }}
+            match stream.close() {{ Ok(_) => {{ }} Error(error) => failed("close"); }}
+            match stream.close() {{ Ok(_) => {{ }} Error(error) => failed("close twice"); }}
+            match stream.read(1 as UInt64) {{
+                TCPReadResult.Error(error) => check("closed", error == TCPError.Closed);
+                _ => failed("closed");
+            }}
+        }}
+        Error(error) => failed("connect_to");
+    }}
+}}
+
+fn tcp_host(address: HostPortAddress): Void {{
+    check("host", address.host() == "127.0.0.1");
+    match TCPStream.connect_to_host(address) {{
+        Ok(stream) => {{ _ = stream.close(); }}
+        Error(error) => failed("connect_to_host");
+    }}
+}}
+
+fn tcp_serve(address: SocketAddress): Void {{
+    match TCPListener.bind_to(address) {{
+        Ok(listener) => {{
+            match listener.accept() {{
+                Ok(stream) => {{
+                    match stream.peer_address() {{
+                        Ok(peer) => check("accepted peer", peer.starts_with("127.0.0.1:"));
+                        Error(error) => failed("accepted peer");
+                    }}
+                    match stream.read(2 as UInt64) {{
+                        TCPReadResult.Value(bytes) => match stream.write_all(bytes) {{
+                            Ok(_) => {{ }}
+                            Error(error) => failed("reply");
+                        }};
+                        _ => failed("request");
+                    }}
+                    _ = stream.close();
+                }}
+                Error(error) => failed("accept");
+            }}
+            match listener.close() {{ Ok(_) => {{ }} Error(error) => failed("listener close"); }}
+        }}
+        Error(error) => failed("bind_to");
+    }}
+}}
+
+fn udp_exchange(peer: SocketAddress): Void {{
+    match UDPSocket.connect_to(peer) {{
+        Ok(socket) => {{
+            mut ping: Array<Byte> = [7 as Byte, 8 as Byte];
+            match socket.send(ping) {{
+                Ok(count) => check("udp sent", count == (2 as UInt64));
+                Error(error) => failed("udp send");
+            }}
+            match socket.receive_from(16 as UInt64) {{
+                Ok(datagram) => check("udp datagram", datagram.bytes().length == (2 as UInt64) && datagram.peer() == "udp://{udp_address}");
+                Error(error) => failed("udp receive_from");
+            }}
+            match socket.close() {{ Ok(_) => {{ }} Error(error) => failed("udp close"); }}
+        }}
+        Error(error) => failed("udp connect_to");
+    }}
+}}
+
+fn udp_bound(address: SocketAddress): Void {{
+    match UDPSocket.bind_to(address) {{
+        Ok(socket) => {{
+            mut ping: Array<Byte> = [1 as Byte];
+            match socket.send_to(ping, "udp://127.0.0.1:9") {{
+                Ok(_) => failed("unapproved destination");
+                Error(error) => check("udp denied", error == UDPError.PermissionDenied);
+            }}
+            match socket.join_multicast_on(group("239.1.2.3"), "{loopback}") {{
+                Ok(_) => {{ }}
+                Error(error) => failed("join_multicast_on");
+            }}
+            match socket.leave_multicast_on(group("239.1.2.3"), "{loopback}") {{
+                Ok(_) => {{ }}
+                Error(error) => failed("leave_multicast_on");
+            }}
+            match socket.join_multicast("239.1.2.4") {{
+                Ok(_) => match socket.leave_multicast("239.1.2.4") {{
+                    Ok(_) => {{ }}
+                    Error(error) => failed("leave_multicast");
+                }};
+                // A host without a multicast route refuses the membership.
+                Error(error) => {{ }}
+            }}
+            _ = socket.close();
+        }}
+        Error(error) => failed("udp bind_to");
+    }}
+}}
+
+fn group(text: String): IPAddress {{
+    return match IPAddress.parse(text) {{
+        Ok(address) => address;
+        Error(error) => group("239.1.2.3");
+    }};
+}}
+
+fn local_round(listener: LocalListener, client: LocalStream): Void {{
+    match listener.accept() {{
+        Ok(server) => {{
+            mut ping: Array<Byte> = [5 as Byte, 6 as Byte, 7 as Byte];
+            match client.write_all(ping) {{ Ok(_) => {{ }} Error(error) => failed("local write_all"); }}
+            match server.read(16 as UInt64) {{
+                LocalReadResult.Value(bytes) => check("local read", bytes.length == (3 as UInt64) && bytes[0] == (5 as Byte));
+                _ => failed("local read");
+            }}
+            match server.write(ping) {{
+                Ok(count) => check("local write", count == (3 as UInt64));
+                Error(error) => failed("local write");
+            }}
+            match server.shutdown() {{ Ok(_) => {{ }} Error(error) => failed("local shutdown"); }}
+            match client.read(16 as UInt64) {{
+                LocalReadResult.Value(bytes) => check("local reply", bytes.length == (3 as UInt64));
+                _ => failed("local reply");
+            }}
+            match client.read(16 as UInt64) {{
+                LocalReadResult.End => {{ }}
+                _ => failed("local end");
+            }}
+            _ = server.close();
+        }}
+        Error(error) => failed("local accept");
+    }}
+    _ = client.close();
+}}
+
+fn local_live(): Void {{
+    match LocalListener.bind("{live}", LocalStaleEndpointPolicy.RejectExisting) {{
+        Ok(listener) => {{
+            match LocalStream.connect("{live}") {{
+                Ok(client) => local_round(listener, client);
+                Error(error) => failed("local connect");
+            }}
+            match listener.close() {{ Ok(_) => {{ }} Error(error) => failed("local listener close"); }}
+        }}
+        Error(error) => failed("local bind");
+    }}
+}}
+
+fn local_stale(): Void {{
+    match LocalListener.bind("{stale}", LocalStaleEndpointPolicy.RejectExisting) {{
+        Ok(listener) => failed("stale entry accepted");
+        Error(error) => {{ }}
+    }}
+    match LocalListener.bind("{stale}", LocalStaleEndpointPolicy.RemoveStaleSocket) {{
+        Ok(listener) => {{ _ = listener.close(); }}
+        Error(error) => failed("stale entry kept");
+    }}
+}}
+
+fn main(): Void {{
+    match SocketAddress.parse("127.0.0.1", {tcp_port} as UInt16) {{
+        Ok(address) => tcp_client(address);
+        Error(error) => failed("tcp address");
+    }}
+    match HostPortAddress.parse("127.0.0.1", {tcp_port} as UInt16) {{
+        Ok(address) => tcp_host(address);
+        Error(error) => failed("host address");
+    }}
+    match SocketAddress.parse("127.0.0.1", {free_tcp} as UInt16) {{
+        Ok(address) => tcp_serve(address);
+        Error(error) => failed("listen address");
+    }}
+    match SocketAddress.parse("127.0.0.1", {udp_port} as UInt16) {{
+        Ok(address) => udp_exchange(address);
+        Error(error) => failed("udp address");
+    }}
+    match SocketAddress.parse("127.0.0.1", {free_udp} as UInt16) {{
+        Ok(address) => udp_bound(address);
+        Error(error) => failed("udp listen address");
+    }}
+    local_live();
+    local_stale();
+    stdout.println("transport checked");
+}}
+"#,
+            tcp_port = tcp_address.port(),
+            udp_port = udp_address.port(),
+            live = local(&live),
+            stale = local(&stale),
+        ),
+    );
+    let removed = !live.exists() && !stale.exists();
+    let _ = std::fs::remove_dir_all(&sockets);
+    assert_eq!(stdout, "transport checked\n", "{stderr}");
+    assert!(removed, "a closed listener removes its socket entry");
+    tcp_server.join().unwrap();
+    udp_server.join().unwrap();
+    client.join().unwrap();
+}
+
+// A DNS-over-TLS fixture answering hand-built messages: what each record type
+// gives a program, from the query method to the record's members.
+#[cfg(unix)]
+#[test]
+fn bundled_std_net_chapter_dns_records() {
+    use std::io::{Read, Write};
+
+    fn wire_name(name: &str) -> Vec<u8> {
+        let mut bytes = Vec::new();
+        for label in name.split('.').filter(|label| !label.is_empty()) {
+            bytes.push(label.len() as u8);
+            bytes.extend_from_slice(label.as_bytes());
+        }
+        bytes.push(0);
+        bytes
+    }
+    fn answer(query: &[u8]) -> Vec<u8> {
+        let mut at = 12;
+        let mut labels = Vec::new();
+        while query[at] != 0 {
+            let length = usize::from(query[at]);
+            labels.push(String::from_utf8_lossy(&query[at + 1..at + 1 + length]).to_lowercase());
+            at += 1 + length;
+        }
+        let kind = u16::from_be_bytes([query[at + 1], query[at + 2]]);
+        let question = &query[12..at + 5];
+        let name = labels.join(".");
+        let data: Vec<Vec<u8>> = match (name.as_str(), kind) {
+            ("records.test", 1) => vec![vec![192, 0, 2, 1], vec![192, 0, 2, 2]],
+            ("records.test", 28) => vec![
+                std::net::Ipv6Addr::from([0x2001, 0xdb8, 0, 0, 0, 0, 0, 1])
+                    .octets()
+                    .to_vec(),
+            ],
+            ("records.test", 5) => vec![wire_name("target.test")],
+            ("records.test", 15) => vec![[vec![0, 10], wire_name("mail.test")].concat()],
+            ("records.test", 16) => vec![b"\x03one\x03two".to_vec()],
+            ("records.test", 33) => {
+                vec![[vec![0, 1, 0, 2, 0x1f, 0x90], wire_name("srv.test")].concat()]
+            }
+            ("1.2.0.192.in-addr.arpa", 12) => vec![wire_name("records.test")],
+            // A globally routable answer is required of a connection.
+            ("loop.test", 1) => vec![vec![127, 0, 0, 1]],
+            _ => Vec::new(),
+        };
+        let code = if name == "absent.test" { 0x83 } else { 0x80 };
+        let mut reply = vec![query[0], query[1], 0x81, code, 0, 1];
+        reply.extend_from_slice(&(data.len() as u16).to_be_bytes());
+        reply.extend_from_slice(&[0, 0, 0, 0]);
+        reply.extend_from_slice(question);
+        for record in data {
+            reply.extend_from_slice(&[0xc0, 0x0c]);
+            reply.extend_from_slice(&kind.to_be_bytes());
+            reply.extend_from_slice(&[0, 1, 0, 0, 0, 120]);
+            reply.extend_from_slice(&(record.len() as u16).to_be_bytes());
+            reply.extend_from_slice(&record);
+        }
+        reply
+    }
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let certificate = include_bytes!("../../zirk-runtime/testdata/tls-loopback-cert.der");
+    let private_key = include_bytes!("../../zirk-runtime/testdata/tls-loopback-key.der");
+    let config = std::sync::Arc::new(
+        tokio_rustls::rustls::ServerConfig::builder()
+            .with_no_client_auth()
+            .with_single_cert(
+                vec![tokio_rustls::rustls::pki_types::CertificateDer::from(
+                    certificate.to_vec(),
+                )],
+                tokio_rustls::rustls::pki_types::PrivateKeyDer::try_from(private_key.to_vec())
+                    .unwrap(),
+            )
+            .unwrap(),
+    );
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            let connection = tokio_rustls::rustls::ServerConnection::new(config.clone()).unwrap();
+            std::thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                let mut tls = tokio_rustls::rustls::StreamOwned::new(connection, socket);
+                let mut length = [0; 2];
+                while tls.read_exact(&mut length).is_ok() {
+                    let mut query = vec![0; usize::from(u16::from_be_bytes(length))];
+                    if tls.read_exact(&mut query).is_err() {
+                        break;
+                    }
+                    let reply = answer(&query);
+                    let mut framed = (reply.len() as u16).to_be_bytes().to_vec();
+                    framed.extend_from_slice(&reply);
+                    if tls.write_all(&framed).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+    });
+    let root = include_bytes!("../../zirk-runtime/testdata/tls-loopback-root.der")
+        .iter()
+        .map(|byte| format!("{byte} as Byte"))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let (stdout, stderr) = run_net_program(
+        "std_net_chapter_dns",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [
+                "dns://records.test".to_owned(),
+                "dns://absent.test".to_owned(),
+                "dns://bare.test".to_owned(),
+                "dns://1.2.0.192.in-addr.arpa".to_owned(),
+                "tcp://loop.test:80".to_owned(),
+                format!("tls://127.0.0.1:{port}"),
+            ]
+            .into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ DNSQueryError, DNSResolver, DNSSECPolicy, DNSSECStatus }} from std.net::dns;
+import {{ IPAddress, SocketAddress }} from std.net::address;
+import {{ TCPError, TCPStream }} from std.net::tcp;
+import {{ stdout }} from std.io;
+
+fn check(label: String, ok: Boolean): Void {{
+    if !ok {{ stdout.println("FAIL " + label); }}
+}}
+
+fn failed(label: String): Void {{
+    stdout.println("FAIL " + label);
+}}
+
+fn addresses(resolver: DNSResolver): Void {{
+    match resolver.query_a("records.test") {{
+        Ok(answer) => {{
+            mut text: String = "";
+            for entry in answer.records() {{ text = text + entry.as_string() + " "; }}
+            check("a", text == "192.0.2.1 192.0.2.2 ");
+            check("ttl", answer.ttl() > (0 as UInt32) && answer.ttl() <= (120 as UInt32));
+            check("unchecked", answer.dnssec() == DNSSECStatus.Unchecked);
+        }}
+        Error(error) => failed("a");
+    }}
+    match resolver.query_aaaa("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{ check("aaaa", entry.as_string() == "2001:db8::1"); }}
+            check("aaaa count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("aaaa");
+    }}
+}}
+
+fn names(resolver: DNSResolver): Void {{
+    match resolver.query_cname("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{ check("cname", entry.starts_with("target.test")); }}
+            check("cname count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("cname");
+    }}
+    match IPAddress.parse("192.0.2.1") {{
+        Ok(address) => match resolver.reverse(address) {{
+            Ok(answer) => {{
+                for entry in answer.records() {{ check("reverse", entry.starts_with("records.test")); }}
+                check("reverse count", answer.records().length == (1 as UInt64));
+            }}
+            Error(error) => failed("reverse");
+        }};
+        Error(error) => failed("address");
+    }}
+}}
+
+fn others(resolver: DNSResolver): Void {{
+    match resolver.query_mx("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{
+                check("mx", entry.preference() == (10 as UInt16) && entry.exchange().starts_with("mail.test"));
+            }}
+            check("mx count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("mx");
+    }}
+    match resolver.query_txt("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{
+                check("txt strings", entry.strings().length == (2 as UInt64));
+                match entry.text() {{
+                    Ok(text) => check("txt text", text == "onetwo");
+                    Error(error) => failed("txt text");
+                }}
+            }}
+            check("txt count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("txt");
+    }}
+    match resolver.query_srv("records.test") {{
+        Ok(answer) => {{
+            for entry in answer.records() {{
+                check("srv", entry.priority() == (1 as UInt16) && entry.weight() == (2 as UInt16) && entry.port() == (8080 as UInt16) && entry.target().starts_with("srv.test"));
+            }}
+            check("srv count", answer.records().length == (1 as UInt64));
+        }}
+        Error(error) => failed("srv");
+    }}
+}}
+
+fn absence(resolver: DNSResolver): Void {{
+    match resolver.query_a("absent.test") {{
+        Ok(_) => failed("absent");
+        Error(error) => check("name not found", error == DNSQueryError.NameNotFound);
+    }}
+    match resolver.query_a("bare.test") {{
+        Ok(answer) => check("no such type", answer.records().length == (0 as UInt64));
+        Error(error) => failed("bare");
+    }}
+    // The resolver claims validation; an unsigned answer is never `Secure`.
+    match resolver.with_dnssec(DNSSECPolicy.Require).query_a("records.test") {{
+        Ok(_) => failed("require accepted an unsigned answer");
+        Error(error) => {{ }}
+    }}
+    match TCPStream.connect_with_resolver("tcp://loop.test:80", resolver) {{
+        Ok(_) => failed("loopback answer connected");
+        Error(error) => check("loopback refused", error == TCPError.AddressNotAllowed);
+    }}
+}}
+
+fn run(address: IPAddress): Void {{
+    match DNSResolver.over_tls(SocketAddress(address, {port} as UInt16), "localhost") {{
+        Ok(plain) => {{
+            mut root: Array<Byte> = [{root}];
+            inmut resolver = plain.trusting(root);
+            addresses(resolver);
+            names(resolver);
+            others(resolver);
+            absence(resolver);
+        }}
+        Error(error) => failed("over_tls");
+    }}
+}}
+
+fn main(): Void {{
+    match IPAddress.parse("127.0.0.1") {{
+        Ok(address) => run(address);
+        Error(error) => failed("ip");
+    }}
+    stdout.println("records checked");
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "records checked\n", "{stderr}");
+}
+
+// The client operations of the `std.http` chapter that no other test calls,
+// against a loopback server that answers each request with what it received.
+#[cfg(unix)]
+#[test]
+fn bundled_std_http_chapter_client_operations() {
+    use std::io::{BufRead, BufReader, Read, Write};
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        while let Ok((socket, _)) = listener.accept() {
+            std::thread::spawn(move || {
+                let _ = socket.set_read_timeout(Some(std::time::Duration::from_secs(60)));
+                let mut reader = BufReader::new(socket);
+                let line = |reader: &mut BufReader<std::net::TcpStream>| {
+                    let mut text = String::new();
+                    reader.read_line(&mut text).unwrap();
+                    text.trim_end().to_owned()
+                };
+                let request = line(&mut reader);
+                let mut parts = request.split(' ');
+                let method = parts.next().unwrap_or_default().to_owned();
+                let target = parts.next().unwrap_or_default().to_owned();
+                if method.is_empty() {
+                    return;
+                }
+                let mut fields = std::collections::HashMap::new();
+                loop {
+                    let field = line(&mut reader);
+                    if field.is_empty() {
+                        break;
+                    }
+                    let (name, value) = field.split_once(':').unwrap();
+                    fields.insert(name.to_lowercase(), value.trim().to_owned());
+                }
+                let mut body = Vec::new();
+                if fields
+                    .get("transfer-encoding")
+                    .is_some_and(|v| v == "chunked")
+                {
+                    loop {
+                        let length = usize::from_str_radix(&line(&mut reader), 16).unwrap();
+                        let mut chunk = vec![0; length + 2];
+                        reader.read_exact(&mut chunk).unwrap();
+                        if length == 0 {
+                            break;
+                        }
+                        body.extend_from_slice(&chunk[..length]);
+                    }
+                } else if let Some(length) = fields.get("content-length") {
+                    body = vec![0; length.parse().unwrap()];
+                    reader.read_exact(&mut body).unwrap();
+                }
+                let body = String::from_utf8_lossy(&body).into_owned();
+                let form = body.contains("Content-Disposition");
+                let (status, extra, reply) = match target.as_str() {
+                    "/redirect" => ("302 Found", "Location: /echo\r\n", String::new()),
+                    "/see-other" => ("303 See Other", "Location: /echo\r\n", String::new()),
+                    _ => (
+                        "200 OK",
+                        "",
+                        format!(
+                            "{method} {target} [{}] {}",
+                            fields.get("x-probe").cloned().unwrap_or_default(),
+                            if form { "multipart".to_owned() } else { body }
+                        ),
+                    ),
+                };
+                let _ = write!(
+                    reader.get_mut(),
+                    "HTTP/1.1 {status}\r\n{extra}Content-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    reply.len()
+                );
+            });
+        }
+    });
+    let origin = format!("http://{address}");
+    let (stdout, stderr) = run_net_program(
+        "std_http_chapter_client",
+        zirk_runtime_core::permission_grant::ResourceScopes {
+            network_connect: [origin.clone(), "http://origin.test:80".to_owned()].into(),
+            ..Default::default()
+        },
+        &format!(
+            r#"import {{ HTTP, HTTPClient, HTTPError, HTTPFormData, HTTPHeaders, HTTPIndirectResult, HTTPMethod, HTTPMultipartBuilder, HTTPProxy, HTTPRedirectPolicy, HTTPRedirectResult, HTTPResponse, HTTPStatus, URL }} from std.http;
+import {{ stdout }} from std.io;
+
+fn check(label: String, ok: Boolean): Void {{
+    if !ok {{ stdout.println("FAIL " + label); }}
+}}
+
+fn failed(label: String): Void {{
+    stdout.println("FAIL " + label);
+}}
+
+fn expect(label: String, result: Result<HTTPResponse, HTTPError>, body: String): Void {{
+    match result {{
+        Ok(response) => {{
+            match response.text() {{
+                Ok(text) => check(label + ": " + text, text == body);
+                Error(error) => failed(label);
+            }}
+            _ = response.close();
+        }}
+        Error(error) => failed(label + ": " + error.to_string());
+    }}
+}}
+
+fn chunks(index: UInt64): Array<Byte> {{
+    if index == (0 as UInt64) {{ return [97 as Byte, 98 as Byte]; }}
+    if index == (1 as UInt64) {{ return [99 as Byte]; }}
+    return Array(0);
+}}
+
+fn probe_headers(): HTTPHeaders {{
+    inmut headers = HTTPHeaders.create();
+    _ = headers.add("x-probe", "yes");
+    return headers;
+}}
+
+fn uploads(url: URL): Void {{
+    mut bytes: Array<Byte> = [104 as Byte, 105 as Byte];
+    expect("post_bytes", HTTP.post_bytes(url, bytes), "POST /echo [] hi");
+    inmut form = HTTPFormData.create();
+    _ = form.add("q", "a b");
+    _ = form.add("q", "c+d");
+    match form.encode_urlencoded() {{
+        Ok(encoded) => check("encoded", encoded.length == (13 as UInt64));
+        Error(error) => failed("encode");
+    }}
+    check("form get", (form.get("q") ?? "") == "a b" && form.get_all("q").length == (2 as UInt64));
+    expect("post_form", HTTP.post_form(url, form), "POST /echo [] q=a+b&q=c%2Bd");
+    inmut multipart = HTTPMultipartBuilder.create();
+    match multipart.add("file", bytes, "a.txt", "text/plain") {{
+        Ok(_) => expect("post_multipart", HTTP.post_multipart(url, multipart, "boundary-1"), "POST /echo [] multipart");
+        Error(error) => failed("multipart add");
+    }}
+    expect("request_stream", HTTP.request_stream(HTTPMethod.Put, url, probe_headers(), chunks), "PUT /echo [yes] abc");
+    expect("post_stream", HTTP.post_stream(url, HTTPHeaders.create(), chunks), "POST /echo [] abc");
+    expect("request_named", HTTP.request_named("M-SEARCH", url, bytes, probe_headers()), "M-SEARCH /echo [yes] hi");
+    match HTTP.get_stream_with_headers(url, probe_headers()) {{
+        // Asking a streaming response for its stream leaves the body unread.
+        Ok(response) => expect("get_stream_with_headers", response.stream(), "GET /echo [yes] ");
+        Error(error) => failed("get_stream_with_headers");
+    }}
+}}
+
+fn indirect(url: URL): Void {{
+    match HTTP.get(url) {{
+        Ok(response) => {{
+            check("303", response.status_code() == 303);
+            match response.indirect_result_url(url) {{
+                Ok(result) => match result {{
+                    HTTPIndirectResult.Redirect(next) => check("indirect", next.path() == "/echo");
+                    HTTPIndirectResult.Direct => failed("indirect direct");
+                }};
+                Error(error) => failed("indirect error");
+            }}
+            _ = response.close();
+        }}
+        Error(error) => failed("see other");
+    }}
+}}
+
+fn redirects(client: HTTPClient, url: URL): Void {{
+    mut empty: Array<Byte> = [];
+    match client.request_following(HTTPMethod.Get, url, empty, HTTPHeaders.create(), HTTPRedirectPolicy.Never) {{
+        Ok(response) => {{
+            check("never follows", response.status_code() == 302);
+            _ = response.close();
+        }}
+        Error(error) => failed("never");
+    }}
+    expect("request_following", client.request_following(HTTPMethod.Get, url, empty, HTTPHeaders.create(), HTTPRedirectPolicy.SameOrigin), "GET /echo [] ");
+    match client.request_following_with_history(HTTPMethod.Get, url, empty, HTTPHeaders.create(), HTTPRedirectPolicy.Follow) {{
+        Ok(result) => {{
+            check("history", result.history().length == (1 as UInt64));
+            for hop in result.history() {{ check("hop " + hop, hop.starts_with("GET 302 ")); }}
+            check("history json", result.history_json().starts_with("["));
+            inmut response = result.response();
+            check("final status", response.status_code() == 200);
+            _ = response.close();
+        }}
+        Error(error) => failed("with history");
+    }}
+}}
+
+fn consumed(url: URL): Void {{
+    match HTTP.get(url) {{
+        Ok(response) => {{
+            _ = response.bytes();
+            match response.text() {{
+                Ok(_) => failed("consumed twice");
+                Error(error) => check("body consumed", error == HTTPError.BodyConsumed);
+            }}
+        }}
+        Error(error) => failed("get");
+    }}
+}}
+
+fn proxied(client: HTTPClient, url: URL): Void {{
+    mut empty: Array<Byte> = [];
+    expect("proxy", client.request(HTTPMethod.Get, url, empty, HTTPHeaders.create()), "GET http://origin.test/echo [] ");
+    _ = client.close();
+}}
+
+fn through(proxy_url: URL, target: URL): Void {{
+    match HTTPProxy.create(proxy_url) {{
+        Ok(proxy) => {{
+            check("proxy address", proxy.address().as_string() == proxy_url.as_string());
+            match HTTPClient.create_with_proxy(proxy) {{
+                Ok(client) => proxied(client, target);
+                Error(error) => failed("create_with_proxy");
+            }}
+        }}
+        Error(error) => failed("proxy");
+    }}
+}}
+
+fn properties(): Void {{
+    check("status classes", HTTPStatus.Continue.is_informational && HTTPStatus.Ok.is_success && HTTPStatus.Found.is_redirect && HTTPStatus.NotFound.is_client_error && HTTPStatus.BadGateway.is_server_error && !HTTPStatus.Ok.is_server_error);
+    check("query", HTTPMethod.Query.is_safe && HTTPMethod.Query.is_idempotent);
+    check("post", !HTTPMethod.Post.is_safe && !HTTPMethod.Post.is_idempotent);
+    check("method name", HTTP.method_name(HTTPMethod.Query) == "QUERY");
+}}
+
+fn parsed(text: String): URL? {{
+    return match URL.parse(text) {{
+        Ok(url) => url;
+        Error(error) => null;
+    }};
+}}
+
+fn run(echo: URL, redirect: URL, see_other: URL, proxy: URL, target: URL): Void {{
+    uploads(echo);
+    indirect(see_other);
+    consumed(echo);
+    match HTTPClient.create() {{
+        Ok(client) => {{
+            redirects(client, redirect);
+            _ = client.close();
+        }}
+        Error(error) => failed("client");
+    }}
+    through(proxy, target);
+}}
+
+fn with_urls(echo: URL, redirect: URL, see_other: URL): Void {{
+    match URL.parse("{origin}") {{
+        Ok(proxy) => match URL.parse("http://origin.test/echo") {{
+            Ok(target) => run(echo, redirect, see_other, proxy, target);
+            Error(error) => failed("target");
+        }};
+        Error(error) => failed("proxy url");
+    }}
+}}
+
+fn main(): Void {{
+    properties();
+    match URL.parse("{origin}/echo") {{
+        Ok(echo) => match URL.parse("{origin}/redirect") {{
+            Ok(redirect) => match URL.parse("{origin}/see-other") {{
+                Ok(see_other) => with_urls(echo, redirect, see_other);
+                Error(error) => failed("url");
+            }};
+            Error(error) => failed("url");
+        }};
+        Error(error) => failed("url");
+    }}
+    stdout.println("client checked");
+}}
+"#
+        ),
+    );
+    assert_eq!(stdout, "client checked\n", "{stderr}");
+}
+
+#[test]
+fn printing_a_value_that_holds_a_record_is_reported() {
+    let source = corpus("invalid").join("record_text_in_containers.zrk");
+    let output = zirk("check", &source, "record_text_in_containers", &[]);
+    assert_ne!(output.status, 0);
+    assert_eq!(
+        output.stderr.matches("cannot be printed").count(),
+        4,
+        "{}",
+        output.stderr
+    );
+    assert!(!output.stderr.contains("panicked at"), "{}", output.stderr);
+}
+
+#[test]
+fn concurrent_clones_and_drains_survive_collection_at_every_allocation() {
+    let output = zirk_with_env(
+        include_str!("corpus/valid/concurrent_clone_and_drain.zrk"),
+        "gc_concurrent_clone_and_drain",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "950 1090\n270\n");
+}
+
+#[test]
+fn union_values_survive_collection_wherever_they_are_stored() {
+    let output = zirk_with_env(
+        include_str!("corpus/valid/union_storage_under_collection.zrk"),
+        "gc_union_storage",
+        &[("ZIRK_GC_THRESHOLD", "1"), ("ZIRK_GC_STRESS", "1")],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        include_str!("corpus/valid/union_storage_under_collection.out")
     );
 }
