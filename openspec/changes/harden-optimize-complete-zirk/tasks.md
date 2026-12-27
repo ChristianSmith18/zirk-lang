@@ -1,0 +1,96 @@
+Every implementation task includes a regression test that fails without the change. Commands run through `./scripts/artifacts.py run -- …`.
+
+## 1. Consent and native code
+
+- [ ] 1.1 Key every saved scope by requester across `permission_grant`, the runtime, and the CLI approval store, with old-shape approvals granting nothing; verify with runtime tests for application versus dependency and dependency versus dependency, and a CLI test that loads an old record.
+- [ ] 1.2 Add `native.call` to the capability vocabulary, manifest parser, IDE data, and `requires` diagnostics; verify that a package with `extern` and no declaration fails to compile with a snapshot of the diagnostic.
+- [ ] 1.3 Check consent before a dependency's native call, including calls through callable values, closures, generics, and re-exports, and raise `PermissionDeniedError` on denial; verify with end-to-end tests that the native function never runs.
+- [ ] 1.4 Report native declarations in `permissions inspect` and `permissions diff`; verify with CLI tests for an added and a removed declaration.
+- [ ] 1.5 Escape control, separator, and bidirectional characters in prompts, warnings, history, and inspection; verify with tests that feed line breaks and terminal escapes in each field.
+
+## 2. Source text safety
+
+- [ ] 2.1 Reject bidirectional controls in source outside escapes, in the lexer and the formatter; verify with lexer tests for comments, strings, characters, and regular expressions.
+- [ ] 2.2 Warn on mixed-script identifiers and confusable names in one scope; verify with positive tests and a negative test for single-script identifiers.
+
+## 3. Supply chain and editor
+
+- [ ] 3.1 Update `serde_json` and `url`, and move signature verification to a corrected `curve25519-dalek` line; verify with `cargo audit` and the package-signature suites.
+- [ ] 3.2 Add `cargo deny check advisories` to CI and `check-local.sh`; verify that it passes and that a known-vulnerable version makes it fail.
+- [ ] 3.3 Pin actions to commits, verify the digest of downloaded archives, and declare minimal permissions; verify that every `uses:` has a commit and that the workflows parse.
+- [ ] 3.4 Prefer the installed compiler in the VS Code extension, confirm workspace compilers per path, and give executable settings machine scope; verify with extension unit tests.
+- [ ] 3.5 Establish which LLVM and Rust releases carry the relevant code-generation fix and are available on all platforms, then move the pins or record the exposure in an ADR; verify with the full local suite or the accepted ADR.
+
+## 4. HTTP serving and stack limits
+
+- [ ] 4.1 Serve connections concurrently within `HTTPServerOptions` limits, isolate connection failures, and shorten the header deadline; verify with end-to-end tests for an idle peer, a malformed request to a bounded server, and a limit of one.
+- [ ] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
+- [ ] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
+- [ ] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
+
+## 5. Collector and generated code
+
+- [ ] 5.1 Recompute the collection threshold from live memory; verify with a collection-count test and the 40,000-object program.
+- [ ] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
+- [ ] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
+- [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
+
+## 6. Compiler scalability
+
+- [ ] 6.1 Restore flow state when leaving a function; verify with a scaling test over 1,000 and 2,000 functions.
+- [ ] 6.2 Replace complete dominator sets with immediate dominators in safepoint insertion; verify that safepoints are identical over the corpus and that 400 and 800 branches scale as specified.
+
+## 7. Text and output
+
+- [ ] 7.1 Give ASCII strings constant-time `length` and indexing; verify equality with grapheme access over mixed text, including `\r\n`, and scaling.
+- [ ] 7.2 Block-buffer output that is not a terminal and flush at every specified point; verify order and delivery on exit, failure, and input.
+
+## 8. Compiler defects and examples
+
+- [ ] 8.1 Fix inferred bindings of `Concurrent.of` terminals; verify `first` and its siblings without annotations.
+- [ ] 8.2 Compile tuple patterns in native and interpreted execution with exhaustiveness; verify nested, literal, wildcard, and enum-payload cases.
+- [ ] 8.3 Repair the demos and examples, including the old permission manifests; verify that each prints what it demonstrates.
+- [ ] 8.4 Run demos and examples in the test suite against recorded output; verify that removing a `main();` call fails the suite.
+
+## 9. Testing tools
+
+- [ ] 9.1 Deliver `std.testing` assertions and expectations; verify with end-to-end tests of success and failure reports.
+- [ ] 9.2 Deliver `zirk test` with discovery, isolation, selection, seeds, jobs, timeouts, and human, JSON, and JUnit reports; verify with fixture projects that pass, fail, crash, and time out.
+- [ ] 9.3 Deliver suites, hooks, fixtures, cases, and snapshots; verify lifecycle order, compile-time diagnostics, and that snapshots change only with the explicit flag.
+- [ ] 9.4 Deliver `@bench` and `zirk bench`; verify the JSON report and that benchmark bodies are not optimized away.
+
+## 10. Project commands
+
+- [ ] 10.1 Deliver `zirk new`; verify that the generated project runs and passes its test.
+- [ ] 10.2 Deliver `zirk add` and `zirk remove`; verify content preservation and atomic failure.
+- [ ] 10.3 Deliver `zirk lint` with an initial rule set, suppression, and JSON output; verify each rule with positive and negative fixtures.
+- [ ] 10.4 Deliver `zirk doc`; verify output for a sample package and escaping of source text.
+
+## 11. Standard library
+
+- [ ] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
+- [ ] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
+- [ ] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
+- [ ] 11.4 Deliver `std.crypto`; verify official vectors, tampering, redaction, and unavailable algorithms.
+- [ ] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
+
+## 12. Generators and pipe
+
+- [ ] 12.1 Deliver `|>` in the parser, checker, formatter, and engines; verify precedence, single evaluation, and named arguments.
+- [ ] 12.2 Deliver `fn gen` and `yield` natively and in the interpreter; verify laziness, preserved locals, abandonment, exceptions, and collector stress.
+
+## 13. Partial areas
+
+- [ ] 13.1 Add `Period` arithmetic and localized parsing; verify month ends, leap years, and zone transitions.
+- [ ] 13.2 Add range formatting to the formatter and LSP; verify that text outside the range is unchanged.
+- [ ] 13.3 Admit the rejected union compositions in collections; verify each new row of the admission matrix in both engines.
+- [ ] 13.4 Support decorators on generic constructors and generic contract methods; verify with the wrapper parity suite.
+- [ ] 13.5 Close the catalogued gaps of `std.json`, `std.environment`, `std.net`, and `std.http`; verify each row with a named test.
+
+## 14. Consolidation and publication
+
+- [x] 14.1 Archive the seven superseded decorator changes with a note that points here; verify with `openspec list`.
+- [ ] 14.2 Reconcile the handbook, feature catalog, limitations, roadmap, release notes, and decisions with the delivered behavior; verify that each changed row names a passing test.
+- [ ] 14.3 Run the full local verification with CI's environment, including format, Clippy, license and advisory checks, and the HTTP/3 script; verify that all pass.
+- [ ] 14.4 Commit the documentation, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`, review the `zirk-lang-site` diff, and validate both repositories; verify that both revisions are recorded.
+- [ ] 14.5 Remove worktrees, branches, and build artifacts of this change; verify with `git worktree list` and `./scripts/artifacts.py status`.
