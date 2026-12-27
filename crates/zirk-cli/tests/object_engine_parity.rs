@@ -2253,6 +2253,7 @@ fn temporal_library_programs_match_native_and_interpreter() {
     }
 }
 
+#[test]
 fn tuple_patterns_match_identically_in_native_and_interpreter() {
     assert_parity(
         "tuple_patterns",
