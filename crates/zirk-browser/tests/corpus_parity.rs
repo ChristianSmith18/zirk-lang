@@ -14,7 +14,10 @@ use zirk_browser::contract::{Completion, FailureKind, Request};
 
 /// Programs that fill the heap to make the native collector run, past what the
 /// browser allows.
-const OVER_THE_HEAP_LIMIT: &[&str] = &["native_results_survive_collection"];
+const OVER_THE_HEAP_LIMIT: &[&str] = &[
+    "collections_large_text_keys",
+    "native_results_survive_collection",
+];
 
 /// Programs the browser deliberately cannot run, with the feature label the
 /// capability diagnostic must name.
@@ -30,6 +33,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("atomic_managed_operations", "type Atomic"),
     ("atomic_supported_type", "type Atomic"),
+    ("collections_map_channel_values", "type Channel"),
     ("concurrent_dataflow", "job handles"),
     (
         "concurrent_detach_capacity_and_reuse",
@@ -169,6 +173,8 @@ const EXCLUDED: &[(&str, &str)] = &[
     ),
     ("std_net_address_values", "instruction NetworkOperation"),
     ("std_net_namespace", "IP address parsing"),
+    ("mutex_map_values", "type Mutex"),
+    ("temporal_timers", "timers"),
 ];
 
 fn corpus_dir() -> PathBuf {
