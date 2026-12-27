@@ -94,6 +94,10 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.39 Let the checker record how each union reduces and lowering read that decision, as intersections do, so that both agree on classes that implement a contract; verify natively and interpreted.
 - [ ] 8.40 Dispatch `==` through an overridden `_equals` by the runtime class of the left operand, also inside records, tuples, enums and collections; verify natively and interpreted.
 - [ ] 8.41 Carry the bound of a type parameter into the generic calls made with it, so that `build<T>()` accepts a `T` with the same constraint; decide from the specification whether a constructor may assign its own `inmut::strict` field, and make code and text agree.
+- [ ] 8.42 Compile a `Never` value returned where another type is declared, and a literal union returned as its base type, instead of producing invalid IR; verify natively and interpreted.
+- [ ] 8.43 Resolve an import alias as a type, and accept `null` as the default of a nullable collection parameter; verify natively and interpreted.
+- [ ] 8.44 Accept `#override to_string()` in a program that does not import `std.io`.
+- [ ] 8.45 Interpolate an enum whose data is a record, a tuple or a collection without a compiler panic: print it or report a diagnostic, the same in both engines.
 
 ## 9. Testing tools
 
