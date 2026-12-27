@@ -165,20 +165,10 @@ pub fn is_bidi_control(c: char) -> bool {
 }
 
 impl Snippet {
-    /// Builds a snippet. Control characters other than tabs, and bidirectional
-    /// controls, are shown as `U+FFFD`, one character wide: the columns stay,
-    /// the line reads in the order the compiler reads it, and nothing in it
-    /// drives the terminal.
+    /// Builds a snippet with the line as it is in the source; rendering is
+    /// what makes it safe to show.
     pub fn new(line_text: impl Into<String>, width: u32) -> Self {
-        let mut line_text = line_text.into();
-        // The carriage return of a CRLF line ending is not part of the line.
-        if line_text.ends_with('\r') {
-            line_text.pop();
-        }
-        let hidden = |c: char| (c.is_control() && c != '\t') || is_bidi_control(c);
-        if line_text.contains(hidden) {
-            line_text = line_text.replace(hidden, "\u{FFFD}");
-        }
+        let line_text = line_text.into();
         Self {
             line_text,
             width: width.max(1),
@@ -457,12 +447,6 @@ mod tests {
         outer.carry_dropped(&sink);
         assert!(outer.has_errors() && outer.has_warnings());
         assert_eq!(outer.suppressed(), 1);
-    }
-
-    #[test]
-    fn a_snippet_holds_no_control_characters_and_keeps_its_columns() {
-        let snippet = Snippet::new("\ta\u{1b}[2J\u{7}b\u{9b}\r", 1);
-        assert_eq!(snippet.line_text, "\ta\u{FFFD}[2J\u{FFFD}b\u{FFFD}");
     }
 
     #[test]

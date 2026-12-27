@@ -288,3 +288,29 @@ fn what_a_report_cannot_show_still_fails_and_never_drives_the_terminal() {
     }
     let _ = std::fs::remove_dir_all(project);
 }
+
+#[cfg(unix)]
+#[test]
+fn source_text_and_file_names_never_drive_the_terminal() {
+    let project = directory("inert");
+    let cases = [
+        ("import.zrk", "import { a } from \"./\u{1b}[2J\";\n"),
+        ("bare.zrk", "inmut a = 1; \u{1b}[2J\n"),
+        ("na\u{1b}[2Jme.zrk", "inmut a: Int32 = \"x\";\n"),
+    ];
+    for (name, text) in cases {
+        std::fs::write(project.join(name), text).expect("write");
+        for args in [
+            vec!["check", name],
+            vec!["check", name, "--json"],
+            vec!["lint", name],
+        ] {
+            let (status, output) = zirk(&project, &args);
+            assert!(!output.contains('\u{1b}'), "{args:?}: {output:?}");
+            if args[0] == "check" {
+                assert_ne!(status, 0, "{args:?}: {output:?}");
+            }
+        }
+    }
+    let _ = std::fs::remove_dir_all(project);
+}
