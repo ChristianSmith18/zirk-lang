@@ -2506,6 +2506,9 @@ struct Checker<'a> {
     resolved_semantic_references: Vec<UnresolvedSemanticReference>,
     semantic_owners: HashMap<Span, Span>,
     pattern_binding_spans: HashSet<Span>,
+    /// The constructor each `ClassName(...)` selected, by the name's span,
+    /// for the semantic index.
+    semantic_constructor_calls: HashMap<Span, usize>,
     pattern_singletons: HashMap<Span, u32>,
     functions: HashMap<String, Signature>,
     decorator_declarations: Vec<crate::decorators::CheckedDecoratorDeclaration>,
@@ -3701,6 +3704,7 @@ impl<'a> Checker<'a> {
             resolved_semantic_references: Vec::new(),
             semantic_owners: HashMap::new(),
             pattern_binding_spans: HashSet::new(),
+            semantic_constructor_calls: HashMap::new(),
             pattern_singletons: HashMap::new(),
             type_alias_spans: HashMap::new(),
             functions: HashMap::new(),
@@ -6603,6 +6607,9 @@ impl<'a> Checker<'a> {
         collect_programs(program, &mut source_programs);
 
         let mut semantic_references = self.resolved_semantic_references.clone();
+        // Explicit constructors, and where each class's begin, in order.
+        let mut constructor_declarations = Vec::new();
+        let mut constructor_spans: HashMap<Span, Vec<Span>> = HashMap::new();
         for source_program in &source_programs {
             for function in &source_program.functions {
                 declaration_ranges.insert(function.name.span, function.span);
@@ -6611,6 +6618,47 @@ impl<'a> Checker<'a> {
             for class in Self::class_decls_flat(source_program) {
                 declaration_ranges.insert(class.name.span, class.span);
                 visibilities.insert(class.name.span, declaration_visibility(class.shared));
+                if let Some(id) = self.class_decl_id(class) {
+                    let declared = &self.classes[id as usize];
+                    for (constructor, params) in
+                        class.constructors.iter().zip(&declared.constructors)
+                    {
+                        let keyword = Span {
+                            end: constructor.span.start + "construct".len() as u32,
+                            ..constructor.span
+                        };
+                        let written = self.sources.file(keyword.file).slice(constructor.span);
+                        let keyword = written.find("construct").map_or(keyword, |at| {
+                            let start = constructor.span.start + at as u32;
+                            Span {
+                                start,
+                                end: start + "construct".len() as u32,
+                                ..keyword
+                            }
+                        });
+                        constructor_spans
+                            .entry(class.name.span)
+                            .or_default()
+                            .push(keyword);
+                        constructor_declarations.push((
+                            SemanticSymbolData {
+                                name: class.name.name.clone(),
+                                kind: SemanticSymbolKind::Class,
+                                declaration_span: constructor.span,
+                                selection_span: keyword,
+                                owner_span: Some(class.span),
+                                type_text: Some(self.signature_text_with_type_params(
+                                    params,
+                                    Type::of(Base::Class(id)),
+                                    &declared.type_params,
+                                )),
+                                visibility: member_visibility(constructor.visibility),
+                                is_standard_library: is_stdlib(self.sources, keyword),
+                            },
+                            class.name.span,
+                        ));
+                    }
+                }
                 for field in &class.fields {
                     declaration_ranges.insert(field.name.span, field.span);
                     visibilities.insert(field.name.span, member_visibility(field.visibility));
@@ -6789,6 +6837,20 @@ impl<'a> Checker<'a> {
             }
         }
 
+        // A call of a class with written constructors reaches the one that
+        // was selected.
+        let mut constructed = HashMap::new();
+        for reference in &mut semantic_references {
+            if let Some(index) = self.semantic_constructor_calls.get(&reference.span)
+                && let Some(constructor) = constructor_spans
+                    .get(&reference.target_span)
+                    .and_then(|spans| spans.get(*index))
+            {
+                constructed.insert(*constructor, reference.target_span);
+                reference.target_span = *constructor;
+            }
+        }
+
         // Resolve import edges after every source declaration, including
         // module declarations, has been registered in the snapshot.
         for source_program in &source_programs {
@@ -6820,7 +6882,9 @@ impl<'a> Checker<'a> {
                             // the exported declaration.
                             for reference in &mut semantic_references {
                                 if reference.span.file == alias.span.file
-                                    && reference.target_span == target_span
+                                    && (reference.target_span == target_span
+                                        || constructed.get(&reference.target_span)
+                                            == Some(&target_span))
                                     && reference.span != item.name.span
                                 {
                                     let source = self.sources.file(reference.span.file);
@@ -6901,6 +6965,7 @@ impl<'a> Checker<'a> {
         SemanticIndex::from_facts(
             declarations,
             semantic_references,
+            constructor_declarations,
             self.expr_types
                 .iter()
                 .map(|(span, ty)| (*span, self.name(*ty)))
@@ -28611,6 +28676,7 @@ impl<'a> Checker<'a> {
             };
             self.static_type_param_accesses.insert(field.span, id);
             self.scalar_static_accesses.insert(field.span);
+            self.record_semantic_reference(field.name.span, method.span, ReferenceRole::MemberCall);
             return self.check_direct_call(expr, &signature);
         }
 
@@ -28808,6 +28874,7 @@ impl<'a> Checker<'a> {
             );
             return Type::UNKNOWN;
         };
+        self.record_semantic_reference(expr.enum_name.span, declared, ReferenceRole::TypeUse);
         self.record_semantic_reference(expr.variant.span, variant.span, ReferenceRole::Read);
 
         if !variant.associated.is_empty() {
@@ -28893,6 +28960,12 @@ impl<'a> Checker<'a> {
             }
             return Type::UNKNOWN;
         };
+        if let Expr::Path(base) = &*field.object {
+            let declared = self.enums[enum_id as usize].span;
+            self.record_semantic_reference(base.span, declared, ReferenceRole::TypeUse);
+        }
+        // After the enum: `Ok(v)` stands for both names at one span.
+        self.record_semantic_reference(field.name.span, variant.span, ReferenceRole::Call);
 
         if variant.associated.is_empty() {
             self.error(
@@ -31036,6 +31109,7 @@ impl<'a> Checker<'a> {
         let base = class.base;
 
         self.require_visible(span, shared, callee, kind.as_str());
+        self.record_semantic_reference(callee.span, span, ReferenceRole::Call);
 
         if kind == ClassKind::Abstract {
             self.error(
@@ -31216,6 +31290,7 @@ impl<'a> Checker<'a> {
         };
 
         self.resolved_constructor_indices.insert(expr.span, index);
+        self.semantic_constructor_calls.insert(callee.span, index);
 
         let signature = Signature {
             name: class_name,
@@ -35918,6 +35993,7 @@ impl<'a> Checker<'a> {
         {
             let class = self.classes[class_id as usize].clone();
             self.require_visible(class.span, class.shared, base, "class");
+            self.record_semantic_reference(base.span, class.span, ReferenceRole::TypeUse);
             if let Some(method) = class.method(&field.name.name).cloned() {
                 // `return-type-inference`: resolve the callee on demand
                 // — then re-read, since inference may have just written
@@ -35927,6 +36003,11 @@ impl<'a> Checker<'a> {
                     .method(&field.name.name)
                     .cloned()
                     .unwrap_or(method);
+                self.record_semantic_reference(
+                    field.name.span,
+                    method.span,
+                    ReferenceRole::MemberCall,
+                );
                 if !method.is_static {
                     let class_name = class.name.clone();
                     self.error(

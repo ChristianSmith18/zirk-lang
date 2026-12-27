@@ -70,7 +70,6 @@ fn types_and_definitions_match_the_language_server() {
                 "{word} at {}:{column}",
                 index + 1
             );
-            // Neither resolves a constructor call: the index records none.
             let (Some(symbol), Some(definition)) = (answer.symbol, definition) else {
                 unresolved.push((index + 1, column));
                 continue;
@@ -106,8 +105,144 @@ fn types_and_definitions_match_the_language_server() {
             }
         }
     }
-    // `Point(total)` is a call of a constructor.
-    assert_eq!(unresolved, [(5, 15)]);
-    // Every other occurrence; a class has no hover of its own.
+    assert_eq!(unresolved, []);
+    // Every occurrence with a hover; a class has none of its own.
     assert_eq!(checked, 13);
+}
+
+const SHAPES: &str = r#"share class Point {
+    mut x: Int32;
+    construct(x: Int32) { this.x = x; }
+    static origin(): Point { return Point(0); }
+}
+share class Unit {}
+share enum Tone { Light, Dark(level: Int32) }
+"#;
+
+const USES: &str = r#"import { Point, Unit, Tone } from "./shapes";
+import { Point -> Spot } from "./shapes";
+class Here {
+    construct() {}
+    static make(): Here { return Here(); }
+}
+enum Side { Left, Right(at: Int32) }
+fn main(): Void {
+    inmut a = Point(1);
+    inmut b = Point.origin();
+    inmut c = Unit();
+    inmut d = Tone.Light;
+    inmut e = Tone.Dark(2);
+    inmut f = Here();
+    inmut g = Here.make();
+    inmut h = Side.Left;
+    inmut i = Side.Right(3);
+    inmut j = Spot(4);
+}
+"#;
+
+/// Constructions, static method calls and variants, declared here or
+/// imported, reach the expected declaration in both answers.
+#[test]
+fn constructions_static_calls_and_variants_reach_their_declarations() {
+    let dir = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("info-parity-forms");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
+    let dir = std::fs::canonicalize(dir).unwrap();
+    let main = dir.join("main.zrk");
+    std::fs::write(dir.join("shapes.zrk"), SHAPES).unwrap();
+    std::fs::write(&main, USES).unwrap();
+
+    let analysis = analyze(&main, USES);
+    assert!(
+        analysis.diagnostics.is_empty(),
+        "{:?}",
+        analysis.diagnostics
+    );
+    let frontend = analysis.frontend.unwrap();
+    let snapshot = IdeSnapshot::new(1, &frontend.sources, &frontend.checked.semantic_index);
+    let entry = frontend.sources.files().next().unwrap().0;
+    let position = |line: u32, column: u32| Position {
+        line: line - 1,
+        character: column - 1,
+    };
+
+    // (line, column) of a name in `main.zrk`, then the file, line and column
+    // of the declaration it reaches.
+    for (at, expected) in [
+        ((9, 15), ("shapes.zrk", 3, 5)),
+        ((10, 15), ("shapes.zrk", 1, 13)),
+        ((10, 21), ("shapes.zrk", 4, 12)),
+        ((11, 15), ("shapes.zrk", 6, 13)),
+        ((12, 15), ("shapes.zrk", 7, 12)),
+        ((12, 20), ("shapes.zrk", 7, 19)),
+        ((13, 20), ("shapes.zrk", 7, 26)),
+        ((14, 15), ("main.zrk", 4, 5)),
+        ((15, 15), ("main.zrk", 3, 7)),
+        ((15, 20), ("main.zrk", 5, 12)),
+        ((16, 15), ("main.zrk", 7, 6)),
+        ((16, 20), ("main.zrk", 7, 13)),
+        ((17, 20), ("main.zrk", 7, 19)),
+        ((18, 15), ("shapes.zrk", 3, 5)),
+    ] {
+        let answer = info_answer(&main, at.0, at.1, false)
+            .unwrap_or_else(|failure| panic!("{}", failure.message()));
+        let symbol = answer.symbol.unwrap_or_else(|| panic!("{at:?}"));
+        assert_eq!(
+            (
+                Path::new(&symbol.definition.file).file_name().unwrap(),
+                symbol.definition.line,
+                symbol.definition.column,
+            ),
+            (std::ffi::OsStr::new(expected.0), expected.1, expected.2),
+            "{at:?}"
+        );
+        let definition = snapshot
+            .definition(entry, position(at.0, at.1))
+            .unwrap_or_else(|| panic!("{at:?}"));
+        assert_eq!(
+            Path::new(&symbol.definition.file),
+            Path::new(&definition.path)
+        );
+        let source = frontend.sources.file(definition.file);
+        assert_eq!(
+            source.line_column(definition.span.start),
+            (expected.1, expected.2),
+            "{at:?}"
+        );
+    }
+
+    // Renaming `Point` from a construction rewrites the written class names
+    // and leaves the constructor and the local alias alone.
+    let edits = snapshot
+        .rename(entry, position(9, 15), "Dot")
+        .unwrap_or_else(|error| panic!("{error:?}"));
+    let mut edited: Vec<(String, u32, u32)> = edits
+        .iter()
+        .map(|edit| {
+            let source = frontend.sources.file(edit.location.file);
+            let (line, column) = source.line_column(edit.location.span.start);
+            let name = Path::new(&edit.location.path).file_name().unwrap();
+            (name.to_string_lossy().into_owned(), line, column)
+        })
+        .collect();
+    edited.sort();
+    let expected = [
+        ("main.zrk", 1, 10),
+        ("main.zrk", 2, 10),
+        ("main.zrk", 9, 15),
+        ("main.zrk", 10, 15),
+        ("shapes.zrk", 1, 13),
+        ("shapes.zrk", 4, 22),
+        ("shapes.zrk", 4, 37),
+    ]
+    .map(|(file, line, column)| (file.to_string(), line, column));
+    assert_eq!(edited, expected);
+
+    // Find-references and rename include a variable's declaration once.
+    let found = snapshot.references(entry, position(9, 11), true);
+    assert_eq!(found.len(), 1, "{found:?}");
+    assert_eq!(
+        snapshot.rename(entry, position(9, 11), "z").unwrap().len(),
+        1
+    );
 }

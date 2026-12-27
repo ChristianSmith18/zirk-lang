@@ -188,30 +188,27 @@ fn info_invents_nothing_where_there_is_no_symbol() {
 #[test]
 fn info_says_when_a_name_is_not_indexed() {
     let dir = workspace("query-unindexed");
-    let source = "class P {\n    construct() { }\n    static make(): P { return P(); }\n}\n\
-                  enum Tone { Dark(level: Int32) }\n\
-                  inmut a = P();\n\
-                  inmut b = P.make();\n\
-                  inmut c = Tone.Dark(3);\n\
-                  inmut d = \"é {P.make()}\";\n\
+    let source = "inmut xs: List<Int32> = [1];\n\
+                  inmut b = xs.length;\n\
+                  inmut c = Int32.parse(\"3\");\n\
+                  inmut d = \"é {xs.length}\";\n\
                   inmut e = true;\n";
     std::fs::write(dir.join("names.zrk"), source).unwrap();
     for (position, name) in [
-        ("names.zrk:6:11", "P"),
-        ("names.zrk:7:13", "make"),
-        ("names.zrk:8:16", "Dark"),
-        ("names.zrk:9:18", "make"),
+        ("names.zrk:2:14", "length"),
+        ("names.zrk:3:17", "parse"),
+        ("names.zrk:4:18", "length"),
     ] {
         let value = info(&dir, position);
         assert_eq!(value["version"], 1);
         assert_eq!(value["symbol"], Value::Null, "{position}");
         assert_eq!(value["unindexedName"], name, "{position}");
     }
-    let output = run(&dir, &["info", "names.zrk:8:16", "--references"]);
+    let output = run(&dir, &["info", "names.zrk:3:17", "--references"]);
     assert_eq!(
         text(&output.stdout),
         format!(
-            "`Dark` at {}:8:16 is a name the compiler does not index here, \
+            "`parse` at {}:3:17 is a name the compiler does not index here, \
              so there is no symbol information\n",
             dir.join("names.zrk").display()
         )
@@ -219,17 +216,17 @@ fn info_says_when_a_name_is_not_indexed() {
     // A keyword, a literal of each kind, and punctuation are not names.
     for position in [
         "names.zrk:1:1",
-        "names.zrk:8:21",
-        "names.zrk:9:12",
-        "names.zrk:10:11",
-        "names.zrk:6:12",
+        "names.zrk:3:23",
+        "names.zrk:4:12",
+        "names.zrk:5:11",
+        "names.zrk:2:13",
     ] {
         let value = info(&dir, position);
         assert_eq!(value["unindexedName"], Value::Null, "{position}");
     }
     // An indexed name has a symbol and nothing else.
-    let value = info(&dir, "names.zrk:6:7");
-    assert_eq!(value["symbol"]["name"], "a");
+    let value = info(&dir, "names.zrk:1:7");
+    assert_eq!(value["symbol"]["name"], "xs");
     assert_eq!(value["unindexedName"], Value::Null);
 }
 

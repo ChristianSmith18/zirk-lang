@@ -39,9 +39,10 @@ with status 1.
 
 `info` answers `no name at ...` on white space, comments, keywords, literals,
 punctuation, and positions past the end of a line or file. The compiler does not
-yet index every name: constructor calls (`Point(1)`), calls of static methods
-(`Point.origin()`), and enum variant constructions (`Shade.Dark(1)`) are among
-those it omits. For such a name `info` says that it is not indexed there, and
+yet index every name: members of built-in types, such as `numbers.length` and
+`Int32.parse(text)`, are among those it omits. A constructor call such as
+`Point(1)` resolves to the `construct` that was selected, or to the class when
+it declares none. For an omitted name `info` says that it is not indexed there, and
 JSON gives it as `unindexedName` with a `null` symbol. That does not mean the
 name is unknown to `zirk check`.
 

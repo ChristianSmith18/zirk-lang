@@ -1389,6 +1389,13 @@ impl<'a> IdeSnapshot<'a> {
             return Some((symbol, reference.span));
         }
         let symbol = self.symbol_at(file, position)?;
+        // `Point(1)` resolves to the constructor, but the name written there
+        // is the class's.
+        if let Some(class) = self.semantics.constructed_class(symbol.id)
+            && let Some(reference) = self.semantics.reference_at_position(file, offset)
+        {
+            return Some((self.semantics.symbol(class)?, reference.span));
+        }
         Some((symbol, symbol.selection_span))
     }
 

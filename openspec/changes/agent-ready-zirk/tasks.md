@@ -8,7 +8,8 @@ Builds, tests, and compiled programs run through the shared turn script. Every i
 - [x] 1.4 Deliver `zirk api` for files, projects, and standard-library packages with full signatures; verify order, private declarations, one named declaration, and an unknown target.
 - [x] 1.5 Document both commands and their JSON fields in the CLI reference and help; verify that the documented examples match real output.
 - [x] 1.6 Say so when a name at the position is one the compiler does not index, instead of reporting no symbol, and mark compiler-provided declarations in `zirk api` whose members are not listed; verify both in readable and JSON form.
-- [ ] 1.7 (wave B, needs the checker) Index constructor calls, static method calls, and enum variant constructions, so that `zirk info` and the language server resolve them; verify each form in both. Also stop the index recording a variable declaration as a reference to itself, which `zirk info --references` currently filters out.
+- [x] 1.7 (wave B, needs the checker) Index constructor calls, static method calls, and enum variant constructions, so that `zirk info` and the language server resolve them; verify each form in both.
+- [ ] 1.8 (wave B, needs the checker) Find why the declaration of a file-level variable is only found through the reference to itself that the index records, then stop recording it; verify that `zirk info` and the language server still resolve declarations at file level and inside functions. Also list, in find-references on a class, the calls that reach a written constructor.
 
 ## 2. Guide for agents (wave A)
 
