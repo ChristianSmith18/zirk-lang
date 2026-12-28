@@ -1,7 +1,7 @@
 # Destructuring Patterns
 
-Direct destructuring supports object values and tuples. It binds independent
-projected values.
+Direct destructuring supports object values and tuples. It binds the stored
+values, so a reference binding shares the object.
 
 ```zirk
 inmut { id, name } = user_record;

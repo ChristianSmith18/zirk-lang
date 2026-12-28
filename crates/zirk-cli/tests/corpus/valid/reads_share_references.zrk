@@ -1,0 +1,119 @@
+import { stdout } from std.io;
+
+// Reading a place gives the stored value: a value copies, a reference shares
+// the same object. No `Clone` is needed.
+
+class User {
+    mut name: String;
+
+    construct(name: String) {
+        this.name = name;
+    }
+}
+
+class Team {
+    mut lead: User;
+    inmut owner: User;
+    mut users: Array<User>;
+    mut size: Int32 = 1;
+
+    construct(lead: User, users: Array<User>) {
+        this.lead = lead;
+        this.owner = lead;
+        this.users = users;
+    }
+
+    first(): User {
+        return this.users[0];
+    }
+}
+
+enum Slot {
+    Full(user: User),
+    Empty,
+}
+
+fn element<T>(items: List<T>): T {
+    return items[0];
+}
+
+fn main(): Void {
+    mut team = Team(User("lead"), [User("a"), User("b")]);
+
+    mut lead = team.lead;
+    lead.name = "field";
+    stdout.println("field {team.lead.name}");
+
+    mut owner = team.owner;
+    owner.name = "inmut field";
+    stdout.println("inmut field {team.lead.name}");
+
+    inmut bound = team.lead;
+    bound.name = "inmut binding";
+    stdout.println("inmut binding {team.owner.name}");
+
+    mut size = team.size;
+    size = 5;
+    stdout.println("scalar {team.size} {size}");
+
+    mut name = team.lead.name;
+    name[0] = "I";
+    stdout.println("string {team.lead.name}");
+
+    mut item = team.users[0];
+    item.name = "index";
+    stdout.println("index {team.users[0].name}");
+
+    mut returned = team.first();
+    returned.name = "returned";
+    stdout.println("returned {team.users[0].name}");
+
+    for each in team.users {
+        each.name = "iterated";
+    }
+    stdout.println("iterated {team.users[1].name}");
+
+    mut (one, two) =(team.lead, 2);
+    one.name = "tuple {two}";
+    stdout.println(team.lead.name);
+
+    mut slot = Slot.Full(User("payload"));
+    match slot {
+        Slot.Full(user) => { user.name = "pattern"; }
+        Slot.Empty => { }
+    }
+    match slot {
+        Slot.Full(user) => stdout.println(user.name);
+        Slot.Empty => { }
+    }
+
+    mut map: Map<String, User> = Map();
+    map.set("k", User("value"));
+    mut found = map["k"];
+    found.name = "map";
+    stdout.println("map {map["k"].name}");
+
+    mut list: List<User> = [User("x"), User("y"), User("z")];
+    mut generic = element<User>(list);
+    generic.name = "generic";
+    stdout.println("generic {list[0].name}");
+
+    mut part = list[1:3];
+    mut head = part[0];
+    head.name = "slice element";
+    part[1] = User("replaced");
+    stdout.println("slice {list[1].name}, {list[2].name}");
+
+    mut [first, ... rest] = list;
+    first.name = "rest head";
+    mut second = rest[0];
+    second.name = "rest tail";
+    stdout.println("{list[0].name}, {list[1].name}");
+
+    // A closure captures the binding; the member is read when it runs.
+    inmut current =(): String => team.lead.name;
+    team.lead = User("new lead");
+    stdout.println("closure {current()}");
+}
+
+main();

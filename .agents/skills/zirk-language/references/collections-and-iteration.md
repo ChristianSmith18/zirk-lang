@@ -77,9 +77,9 @@ inmut middle = numbers[10:20];
 inmut reversed = numbers[::-1];
 ```
 
-Indexing and slices yield independent logical values; an indexed expression on
-the left side of `=` writes the container. Slices are independent copies,
-their end is exclusive, and slice assignment cannot resize a collection.
+Indexing yields the stored value, so a reference element is shared; an indexed
+expression on the left side of `=` writes the container. A slice is a new
+collection that holds the same elements, its end is exclusive, and slice assignment cannot resize a collection.
 Structural mutation invalidates an existing iterator. Read the collections
 handbook before relying on `map`, `filter`, `reduce`, safe access, or a
 specific `List`/`Map` method signature.

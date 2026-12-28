@@ -21,8 +21,17 @@ read directly by name. Within a class lambda, member resolution remains tied to
 the surrounding instance and the compiler diagnoses any ambiguous use.
 
 Immutable captured values are snapshots. Capturing a complete reference shares
-its referent, while capturing an attribute, index, slice, or other projection
-makes an independent deep snapshot. If a closure writes a captured binding, the
+its referent. A closure captures bindings, so an attribute or element that its
+body reads is read when the closure runs:
+
+```zirk
+mut team = Team(lead: User("Ada"));
+inmut leadName =(): String => team.lead.name;
+team.lead = User("Grace");
+leadName(); // "Grace"
+```
+
+If a closure writes a captured binding, the
 compiler lifts that binding into one shared cell observed by all closures that
 capture it. Closures may escape; the compiler chooses stack, inline, or managed
 storage without changing these rules. Concurrent mutable capture can require

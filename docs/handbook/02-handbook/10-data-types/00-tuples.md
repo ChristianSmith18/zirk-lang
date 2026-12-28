@@ -31,8 +31,8 @@ match result {
 }
 ```
 
-Patterns bind independent projected values. A reference-backed component is
-copied according to projection rules.
+Patterns bind the stored components. A value component is copied and a
+reference component shares the same object.
 
 Equality, hashing, ordering, and cloning are available only when every
 component satisfies the corresponding contract. A tuple has structural value

@@ -22,24 +22,28 @@ algebraic enum for closed alternatives.
 ## Whole references, projections, and places
 
 Whole-reference assignment, argument passing, returning, and closure capture
-share the referent. Reading inside a reference—an attribute, index, slice,
-destructured component, pattern binding, projected argument, projected return,
-or projected capture—creates an independent logical value. A reference-backed
-projection is deeply cloned and must satisfy `Clone`.
+share the referent. Reading inside a reference—an attribute, index,
+destructured component, pattern binding, projected argument, or projected
+return—yields the stored value. A value is copied. A reference shares the same
+object. A copied tuple or enum still shares the references it holds. No `Clone`
+is needed.
 
 ```zirk
 mut users = [User(name: "Ada")]
 mut alias = users // shares the whole list
-mut first = users[0] // independent projected User
-users[0].name = "Grace" // place write changes users and alias
-stdout.println(first.name) // Ada
+mut first = users[0] // the same User as users[0]
+users[0].name = "Grace" // place write
+stdout.println(first.name) // Grace
 ```
 
 The same expression can be a read or a place. On the left of assignment,
-`users[0].name` retains its path and mutates original storage. When read, it is
-a projection. The rule is transitive and generic extraction APIs must declare
-`Clone` whenever they return an independent reference-backed result. An
-explicit documented view is the only way to share a subregion.
+`users[0].name` retains its path and writes original storage. When read, it
+yields what is stored there. A slice is a new collection that holds the same
+elements.
+
+`clone()` is how a program asks for an independent copy. On a class instance,
+tuple or enum it copies the objects reached. On a collection it makes a new
+collection that holds the same elements.
 
 ---
 

@@ -22,7 +22,8 @@ Classes, contracts, traits, and enums serve different purposes. Prefer algebraic
 
 Slices accept Python-shaped omitted components, including `[::]`, `[n:w]`, and
 `[::-1]`, but explicit out-of-range bounds are errors rather than clamped. A
-slice is always an independent deep copy. Callable annotations use `Fn(P...) =>
+slice is a new collection that holds the same elements, as in Python. Callable
+annotations use `Fn(P...) =>
 R`, and closed-domain `match` is exhaustive with no pattern guards.
 
 ## Effects belong to the project

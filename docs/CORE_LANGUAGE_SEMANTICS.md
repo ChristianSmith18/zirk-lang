@@ -40,28 +40,29 @@ discards either outcome.
   its referent.
 - A place such as `users[0].name` on the left of `=` mutates original storage
   when permissions allow.
-- Reading a statically typed projection, slice, destructured component,
-  pattern binding, returned projection, argument projection, or captured
-  projection creates an independent value. A reference-backed result is deeply
-  cloned and therefore requires `Clone`. A dynamic property read through
-  `Object` preserves its stored runtime tag and reference identity; scalar
-  values copy, while nested objects remain aliases, matching the open-object
-  model.
+- Reading a field, element, iterated item, destructured component, pattern
+  binding, returned projection, or argument projection yields the stored value.
+  A value (scalar, tuple, enum, range) is copied. A reference shares the same
+  object. A copied tuple or enum still shares the references it holds. No
+  `Clone` is needed. A dynamic property read through `Object` follows the same
+  rule and preserves its stored runtime tag.
 
 ```zirk
 mut users = [User(name: "Ada")]
 mut alias = users // shared whole reference
-mut first = users[0] // independent projected User
-users[0].name = "Grace" // place write changes users and alias
-stdout.println(first.name) // Ada
+mut first = users[0] // the same User as users[0]
+users[0].name = "Grace" // place write
+stdout.println(first.name) // Grace
 ```
 
-The projection-copy rule is transitive for statically typed projections.
-Dynamic `Object` members are the explicit open-object exception and retain
-nested reference identity. A non-`Clone` reference projection is a compile-time
-error unless it is a dynamic `Object` member. `inmut` prevents rebinding but
-can allow referent mutation; `inmut::strict` freezes the complete reachable graph and
-forbids a weaker alias. `clone()` makes a deep independent copy.
+A slice is a new collection that holds the same elements. `inmut` prevents
+rebinding but can allow referent mutation, also through a binding that was read
+from a field or element; `inmut::strict` freezes the complete reachable graph and
+forbids a weaker alias.
+
+Copying is explicit. `clone()` on a class instance, tuple, or enum copies the
+objects it reaches, preserving internal sharing and cycles. `clone()` on a
+collection makes a new collection that holds the same elements.
 
 Comma-grouped declarations apply one explicit type and permission to every
 name. Without explicit initializers, each name receives the type default;
@@ -95,7 +96,8 @@ binding type. Closures may escape and the compiler chooses efficient storage:
 
 - immutable captured values are snapshots;
 - a captured complete reference shares its referent;
-- a captured projection is an independent deep snapshot;
+- a member or element that the body reads through a capture is read when the
+  closure runs;
 - a captured binding written by a closure is lifted into one shared cell;
 - assignment shares a closure environment; `clone()` deep-clones it;
 - callable identity uses `is`; callables do not implement `==`.
@@ -168,8 +170,7 @@ legal. `Box<T>` supplies managed indirection for an otherwise infinite inline
 layout. Runtime type identity preserves all type arguments. Bodies are checked
 once against constraints; final code may be monomorphized and equivalent code
 shared without erasing observable identity. Associated and higher-kinded types
-are deferred. Generic projection APIs require `Clone` when they return an
-independent reference-backed result.
+are deferred. A generic API that returns an element needs no `Clone`.
 
 ## 5. Algebraic data and matching
 
@@ -190,8 +191,8 @@ compatible capabilities are accessible before narrowing. Every statement and
 expression `match` over a closed domain is exhaustive. Patterns support values,
 types, enum variants, unions, regex, alternatives, partial object properties,
 and nesting. Guards are not
-part of Zirk. Proven unreachable patterns are errors. Bindings are projected
-copies. Direct destructuring supports tuples, partial object properties with an
+part of Zirk. Proven unreachable patterns are errors. Bindings hold the
+matched values; a reference binding shares the object. Direct destructuring supports tuples, partial object properties with an
 object rest binding (`{ field, ...rest }`), and ordered collections with a rest
 binding (`[first, ...rest]`);
 enum destructuring remains invalid. `Never` unifies with every branch result type.
@@ -217,9 +218,9 @@ source-located and never return partial results.
 `Array`, fixed arrays, `List`, `Map`, and `Set` are reference containers;
 `Range` and tuples are values. A range uses `..`/`..=` with optional `:step`;
 an omitted step follows its bounds, and range elements expand in collection
-literals and `Array(...)`/`List(...)` calls. Whole-variable assignment aliases, while index,
-slice, entry, iterator, destructuring, and returned component reads project
-independent values.
+literals and `Array(...)`/`List(...)` calls. Whole-variable assignment aliases, and index,
+entry, iterator, destructuring, and returned component reads yield the stored
+values.
 
 `String`, tuple, array, and list indexing accepts negatives. Missing direct
 access is a typed controlled error. `get` returns `Result`; nullable value
@@ -231,7 +232,7 @@ not. End is exclusive. Positive or omitted step defaults to `(0, length, 1)`;
 a negative step defaults to `(length - 1, before-first, negative-step)`. Thus
 `[::]` copies all, `[::-1]` reverses, and `[n:w]` uses step `1`. Step zero and
 explicitly out-of-bounds indexes are errors: Zirk does not clamp explicit
-bounds. Slices are deep independent collections. Replacement must have exactly
+bounds. A slice is a new collection that holds the same elements. Replacement must have exactly
 the same length; list resizing uses an explicit structural operation.
 
 Array/list equality is ordered, map equality compares mappings, and set
@@ -244,7 +245,7 @@ contract Iterable<out T> { iterator(): Iterator<T> }
 contract Iterator<out T> { next(): Iteration<T> }
 ```
 
-Ordinary loops yield independent projected values. Structural mutation
+Ordinary loops yield the stored values. Structural mutation
 invalidates active iterators deterministically. Explicit read-only views may
 share storage for a checked lifetime; mutable iteration is deferred. `Range`
 is a finite lazy reusable value iterable. Collection transformations are eager;

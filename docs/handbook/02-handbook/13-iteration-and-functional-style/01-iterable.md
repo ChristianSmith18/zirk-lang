@@ -22,7 +22,7 @@ for character in "Zirk" {
 A user-defined class becomes iterable by implementing `Iterable<T>` and
 returning an `Iterator<T>` from `iterator()`.
 
-The contract is covariant and yields independent projections:
+The contract is covariant and yields the stored elements:
 
 ```zirk
 contract Iterable<out T> {
@@ -30,9 +30,10 @@ contract Iterable<out T> {
 }
 ```
 
-Consequently, mutating a loop variable that contains a reference-backed value
-does not mutate the collection element. Use an indexed place or another
-explicit collection mutation operation to change storage.
+A loop variable that holds a reference shares the element's object, so
+mutating that object is visible in the collection. To replace the element
+itself, use an indexed place or another explicit collection mutation
+operation.
 
 ---
 

@@ -60,10 +60,11 @@ insertion order.
 ## Reference, mutation and copying
 
 Whole collection assignment shares its reference. Projection reads—index,
-slice, iterator item, map entry or materialized view element—produce independent
-logical values and require `Clone` when needed. A projection used as a mutation
-place updates original storage. `clone()` recursively creates logical
-independence.
+iterator item, map entry or view element—yield the stored values, so references
+are shared. `String` map keys and set elements are stored and handed out as
+copies. A slice is a new collection that holds the same elements. A projection
+used as a mutation place updates original storage. `clone()` on a collection
+makes a new collection that holds the same elements; it does not copy them.
 
 `inmut` prevents rebinding but does not freeze referenced contents;
 `inmut::strict` deeply prevents mutation. Separate `ReadonlyList` families are
@@ -217,8 +218,8 @@ allocates and may fail.
 `Iterable<T>` creates `Iterator<T>`; an iterator is single-pass and returns
 `Iteration.Item(value)` or permanently `Iteration.Done`. `for ... in` accepts either
 one: given an iterator, it advances that value itself, so a second loop over it
-sees nothing, and a loop left with `break` leaves the rest to be consumed. Values are independent
-projection copies. Structural source mutation produces deterministic
+sees nothing, and a loop left with `break` leaves the rest to be consumed. Values are the stored
+elements. Structural source mutation produces deterministic
 `IteratorInvalidatedError` rather than stale reads. Read-only views share
 storage for a checked lifetime and produce `ViewInvalidatedError` after a
 structural change; mutable views are excluded initially.

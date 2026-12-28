@@ -51,8 +51,18 @@ original_child is copied_child; // true: object spread is shallow
 object property reads preserve the stored runtime tag and nested reference
 identity. Object spread creates a new top-level object and preserves nested
 references. `inmut` prevents rebinding while allowing referent mutation;
-`inmut::strict` freezes the reachable graph. Use explicit `clone()` when an
-independent graph is required and supported.
+`inmut::strict` freezes the reachable graph.
+
+Reading a field, an element, or a destructured part gives the stored value. A
+value is copied and a reference is shared:
+
+```zirk
+mut names = ["Ada"];
+mut name = names[0];
+name[0] = 'E'; // names[0] is "Eda"
+```
+
+Use explicit `clone()` when an independent copy is required and supported.
 
 A `contract` describes required properties and operations without creating a
 new object. Successful conformance seals an object's existing key set across

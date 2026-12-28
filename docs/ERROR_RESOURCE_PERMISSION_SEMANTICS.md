@@ -181,7 +181,7 @@ The receiver must close, re-manage, or transfer the responsibility. Resources
 do not implement ordinary `Clone`; fallible `duplicate`, `split`, or equivalent
 type APIs create separately closable handles. Dependent resources cannot
 outlive parents. A non-cloneable resource stored in a container is extracted by
-an explicit moving operation such as `take`, not projection-copy indexing.
+an explicit moving operation such as `take`, not ordinary indexing.
 Provable leaks, duplicate close, escape, and use-after-transfer are compile
 errors; dynamic closed/transferred misuse raises typed runtime failure. Runtime
 leak reporting is defense, never successful cleanup.
