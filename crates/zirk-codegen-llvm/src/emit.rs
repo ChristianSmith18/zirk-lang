@@ -692,6 +692,7 @@ fn emit_inner<'ctx>(
         debug.builder.finalize();
     }
 
+    crate::c_abi::extend_narrow_values(context, &llvm);
     llvm
 }
 
@@ -1908,6 +1909,19 @@ fn parse_decimal_literal(text: &str) -> (i128, u8) {
     (coef, scale.clamp(0, 38) as u8)
 }
 
+/// How a value of `ty` is extended when it crosses into C, if it is narrow.
+fn extension_of(ty: ir::IrType) -> Option<crate::c_abi::Extension> {
+    use crate::c_abi::Extension;
+    match ty {
+        ir::IrType::Boolean => Some(Extension::Zero),
+        ir::IrType::Int(width @ (ir::IntWidth::I8 | ir::IntWidth::I16)) if width.signed() => {
+            Some(Extension::Sign)
+        }
+        ir::IrType::Int(ir::IntWidth::U8 | ir::IntWidth::U16) => Some(Extension::Zero),
+        _ => None,
+    }
+}
+
 fn declare_extern_fn<'ctx>(
     context: &'ctx Context,
     llvm: &LlvmModule<'ctx>,
@@ -2000,6 +2014,15 @@ fn declare_extern_fn<'ctx>(
     // set explicitly so the declaration states it rather than relying on
     // the default (spec scenario "Declaration becomes an external symbol").
     declared.set_call_conventions(0);
+    let offset = u32::from(returns_by_pointer || returns_nullable_by_pointer);
+    for (position, &ty) in extern_fn.params.iter().enumerate() {
+        if let Some(extension) = extension_of(ty) {
+            crate::c_abi::mark(context, declared, Some(position as u32 + offset), extension);
+        }
+    }
+    if let Some(extension) = extension_of(extern_fn.return_type) {
+        crate::c_abi::mark(context, declared, None, extension);
+    }
     declared
 }
 

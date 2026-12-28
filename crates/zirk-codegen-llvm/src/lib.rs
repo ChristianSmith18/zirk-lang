@@ -15,6 +15,7 @@
 //! Phase 0 provides the target and emission infrastructure, verified end to
 //! end, but not the translation from `zirk-ir` — that IR is still empty.
 
+mod c_abi;
 mod emit;
 mod roots;
 mod runtime;
