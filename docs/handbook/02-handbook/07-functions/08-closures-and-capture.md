@@ -26,7 +26,7 @@ body reads is read when the closure runs:
 
 ```zirk
 mut team = Team(lead: User("Ada"));
-inmut leadName = (): String => team.lead.name;
+inmut leadName =(): String => team.lead.name;
 team.lead = User("Grace");
 leadName(); // "Grace"
 ```
