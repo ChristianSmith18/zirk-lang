@@ -289,6 +289,93 @@ fn git_dependency(locator: &str, revision: &str) -> String {
     format!("acme.open: {{ from: \"{locator}\"; rev: \"{revision}\"; }}")
 }
 
+/// An application that asks for `acme.open` itself and through `acme.wrapper`.
+fn two_importers(root: &Path, own: &str, wrappers: &str) {
+    library(
+        root,
+        "wrapper",
+        "wrapper",
+        wrappers,
+        &uses("open"),
+        "open()",
+    );
+    consumer(
+        root,
+        &format!("acme.wrapper: {{ from: \"path:../wrapper\"; version: \"^1.0\"; }} {own}"),
+        "wrapper",
+    );
+}
+
+#[test]
+fn two_importers_asking_for_different_revisions_conflict() {
+    let root = workspace("revisions");
+    let (locator, _) = repository(&root);
+    two_importers(
+        &root,
+        &git_dependency(&locator, "v2"),
+        &git_dependency(&locator, "v1"),
+    );
+    refused(
+        zirk(&root, "app", &["install"]),
+        &["two revisions", "`app`", "`acme.wrapper`", "`v1`", "`v2`"],
+    );
+}
+
+#[test]
+fn one_commit_written_two_ways_is_one_request() {
+    let root = workspace("spellings");
+    let (locator, first) = repository(&root);
+    two_importers(
+        &root,
+        &git_dependency(&locator, "v1"),
+        &git_dependency(&locator, &first),
+    );
+    assert_eq!(run_application(&root), "one\n");
+}
+
+#[test]
+fn two_importers_naming_different_directories_conflict() {
+    let root = workspace("directories");
+    library(&root, "open", "open", "", "", "\"one\"");
+    library(&root, "nested/open", "open", "", "", "\"two\"");
+    let dependency = "acme.open: { from: \"path:../open\"; version: \"^1.0\"; }";
+    library(
+        &root,
+        "nested/wrapper",
+        "wrapper",
+        dependency,
+        &uses("open"),
+        "open()",
+    );
+    consumer(
+        &root,
+        &format!(
+            "acme.wrapper: {{ from: \"path:../nested/wrapper\"; version: \"^1.0\"; }} {dependency}"
+        ),
+        "wrapper",
+    );
+    refused(
+        zirk(&root, "app", &["install"]),
+        &["two places", "`app`", "`acme.wrapper`"],
+    );
+}
+
+#[test]
+fn a_second_importer_integrity_value_is_checked() {
+    let root = workspace("integrity");
+    library(&root, "open", "open", "", "", "\"one\"");
+    let pinned = format!(
+        "acme.open: {{ from: \"path:../open\"; version: \"^1.0\"; integrity: \"sha256:{}\"; }}",
+        "0".repeat(64)
+    );
+    two_importers(
+        &root,
+        "acme.open: { from: \"path:../open\"; version: \"^1.0\"; }",
+        &pinned,
+    );
+    refused(zirk(&root, "app", &["install"]), &["integrity value"]);
+}
+
 /// Publishes `acme.closed` as `closed.zpkg`, built against `dependencies`.
 fn publish_closed(root: &Path, dependencies: &str, through: &str) {
     library(

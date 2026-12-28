@@ -23,3 +23,15 @@ A `.zpkg` SHALL record the version and content fingerprint of every dependency, 
 #### Scenario: Another content is resolved
 - **WHEN** a project resolves other content of a dependency than a package was built against
 - **THEN** installing and building stop, naming the package, the dependency and both contents
+
+### Requirement: Requests for one package agree
+
+Resolution SHALL refuse two requests for one package that name different Git commits, paths, registries, or integrity values, naming both importers.
+
+#### Scenario: Two revisions
+- **WHEN** two importers ask for revisions of one repository that name different commits
+- **THEN** resolution stops and names both importers and both revisions
+
+#### Scenario: One commit written two ways
+- **WHEN** two importers name one commit by tag, branch, or commit identifier
+- **THEN** resolution succeeds
