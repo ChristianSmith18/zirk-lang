@@ -3373,6 +3373,23 @@ mod tests {
         reset_state_for_tests();
     }
 
+    /// Generated code allocates from a run without calling the runtime, so
+    /// under the lowest threshold none may be left with a free slot, or
+    /// collections would not happen where stress runs expect them.
+    #[test]
+    fn under_the_lowest_threshold_no_run_keeps_a_free_slot() {
+        let _guard = reset_state();
+        set_threshold_bytes(1);
+        for size in [24, 40, 640, 8192] {
+            let class = blocks::class_of(size).expect("a small size");
+            for _ in 0..3 {
+                allocate(size);
+                assert_eq!(blocks::bump(class), None, "a run of size {size}");
+            }
+        }
+        reset_state_for_tests();
+    }
+
     #[test]
     fn every_allocation_is_counted_once_whatever_run_it_came_from() {
         let _guard = reset_state();
