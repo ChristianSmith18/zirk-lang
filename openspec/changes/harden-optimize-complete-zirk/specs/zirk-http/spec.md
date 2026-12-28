@@ -15,3 +15,43 @@
 #### Scenario: Connection limit is one
 - **WHEN** the configured connection limit is one
 - **THEN** connections are served one at a time
+
+### Requirement: Waits on a served peer are bounded
+
+A server SHALL NOT wait without a deadline for a step that only the peer can complete, using the server's existing header, idle, transfer and drain limits. This covers WebSocket upgrades and sessions over HTTP/1.1 and HTTP/2, a multiplexed connection before and between requests, and a streamed body whose producer is idle. A slow peer that stays within those limits SHALL be served.
+
+A multiplexed connection SHALL be held open only by requests in flight and their responses, not by protocol control traffic.
+
+A response left untaken SHALL NOT cut off other responses on the same connection before one further transfer limit, and a peer that keeps taking data, however large the body, SHALL receive it whole.
+
+#### Scenario: One stream of several is not read
+- **WHEN** a peer takes one response of a multiplexed connection and never the other
+- **THEN** the response being taken is delivered whole and the connection is then closed
+
+#### Scenario: Large body taken slowly
+- **WHEN** a large response takes longer than the transfer limit while each piece is taken within it
+- **THEN** the whole body is delivered
+
+#### Scenario: Control frames only
+- **WHEN** a peer sends periodic control frames and no further request
+- **THEN** the connection is closed at the idle limit
+
+#### Scenario: Response never taken
+- **WHEN** a peer requests a response and never grants the window to receive it
+- **THEN** the connection is closed at the transfer limit
+
+#### Scenario: Silent peer after a multiplexed handshake
+- **WHEN** a peer of a server that serves several HTTP/2 requests on one connection sends no request
+- **THEN** the connection is closed at the header deadline
+
+#### Scenario: WebSocket peer stops during the upgrade
+- **WHEN** a peer stops at any step before its session starts
+- **THEN** the serving call returns within the configured limits
+
+#### Scenario: Idle event stream that is not read
+- **WHEN** the producer of an event stream is idle and the peer takes no queued data for the transfer limit
+- **THEN** the body ends with an error and the producing task is cancelled
+
+#### Scenario: Slow honest peer
+- **WHEN** a peer sends or reads slowly and stays within each limit
+- **THEN** every request, message and chunk is delivered

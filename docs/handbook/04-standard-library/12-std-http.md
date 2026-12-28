@@ -150,7 +150,9 @@ behavior belong in packages built on this module.
 > (default 10000) to send its request headers. Independently of these options,
 > a server gives a peer 60 seconds in total to send a request body and 60
 > seconds to take a response; each chunk of a streaming response must be taken
-> within 60 seconds. `HTTPRouter` provides matching TCP, TLS, and
+> within 60 seconds. A connection that carries several requests, and HTTP/3,
+> apply the 60 seconds to each piece of a response instead; see
+> [Server limits](#server-limits). `HTTPRouter` provides matching TCP, TLS, and
 > `serve_http3` wrappers. The control is shareable across structured tasks;
 > repeated `request_shutdown()` calls are idempotent. It wakes a pending TCP/TLS
 > accept and stops HTTP/3 admission, which drains active handler tasks up to
@@ -1633,6 +1635,30 @@ up to one hour, after which a stuck handler still frees its place.
 - A WebSocket method applies only the header limits, to the upgrade request. A
   session has no handler time limit, and `max_body_bytes`,
   `max_multipart_parts` and `handler_timeout_ms` do not apply to it.
+
+No wait that depends on the peer is left open, with or without
+`HTTPServerLimits`:
+
+- A WebSocket peer has 10 seconds to send its upgrade request and to complete
+  the upgrade. In a session, receiving and sending each give it 30 seconds. A
+  `Ping` is a message: it satisfies a `receive` and counts towards the
+  session's `max_messages`.
+  After a refusal or the end of the session, the connection is closed within 5
+  seconds.
+- An HTTP/2 connection that serves several requests has 10 seconds to send the
+  headers of the first one. It is then closed after 30 seconds with no request
+  in flight. A request is in flight until its response has been written;
+  `PING`, `SETTINGS` and other control frames do not count. The peer has 60
+  seconds to take each piece of a response, of at most 16 KiB, so a large body
+  can be downloaded slowly but steadily. When a piece is left untaken, the
+  connection admits no more requests, gives the other responses up to 60
+  seconds to finish, and closes.
+- Over HTTP/3, a connection with no request in flight is closed after 30
+  seconds. Each 16 KiB piece of a response has 60 seconds, and a stream that
+  is not read is reset alone.
+- A streaming body is given up, and its producer's task cancelled, when the
+  peer takes no queued chunk for 60 seconds, keep-alive comments included,
+  whether or not the producer has more to send.
 
 ## Errors and cancellation
 
