@@ -1104,6 +1104,14 @@ pub struct JsonSchemaViolation {
 }
 
 const MAX_JSON_SCHEMA_VIOLATIONS: usize = 1_000;
+/// A message can quote the whole failing instance, so each one is shortened,
+/// and no more are collected once all of them reach the total.
+const MAX_JSON_SCHEMA_MESSAGE_BYTES: usize = 4 * 1024;
+const MAX_JSON_SCHEMA_VIOLATION_BYTES: usize = 8 * 1024 * 1024;
+/// Every reference is resolved against the identifier around it, so the work
+/// is bounded by how many there are and how long an identifier is.
+const MAX_JSON_SCHEMA_REFERENCES: usize = 65_536;
+const MAX_JSON_SCHEMA_ID_BYTES: usize = 4 * 1024;
 
 /// Validates one JSON instance against a Draft 2020-12 schema. Both documents
 /// use the common JSON byte, depth, string, item, and numeric limits. Local
@@ -1168,18 +1176,21 @@ pub fn validate_json_schema_with_resolver(
         )));
     }
 
-    let mut known_resource_uris: Vec<String> =
+    let mut references = MAX_JSON_SCHEMA_REFERENCES;
+    charge_schema_references(&schema, None, &mut references)?;
+    for (uri, value) in &resolver_values {
+        check_schema_uri_length(uri)?;
+        charge_schema_references(value, Some(uri), &mut references)?;
+    }
+    let mut known_resource_uris: HashSet<String> =
         resolver_values.iter().map(|(uri, _)| uri.clone()).collect();
     collect_schema_resource_uris(&schema, None, &mut known_resource_uris);
     for (uri, value) in &resolver_values {
         collect_schema_resource_uris(value, Some(uri), &mut known_resource_uris);
     }
-    known_resource_uris.sort();
-    known_resource_uris.dedup();
-    let resolver_uris: Vec<_> = known_resource_uris.iter().map(String::as_str).collect();
-    reject_external_schema_references(&schema, &resolver_uris, None)?;
+    reject_external_schema_references(&schema, &known_resource_uris, None)?;
     for (uri, value) in &resolver_values {
-        reject_external_schema_references(value, &resolver_uris, Some(uri))?;
+        reject_external_schema_references(value, &known_resource_uris, Some(uri))?;
     }
     if !jsonschema::draft202012::meta::is_valid(&schema) {
         return Err(JsonSchemaError::InvalidSchema(
@@ -1218,35 +1229,122 @@ pub fn validate_json_schema_with_resolver(
         .should_validate_formats(validate_formats)
         .build(&schema)
         .map_err(|error| JsonSchemaError::InvalidSchema(error.to_string()))?;
-    Ok(validator
+    let mut violations = Vec::new();
+    let mut bytes = 0;
+    for error in validator
         .iter_errors(&instance)
         .take(MAX_JSON_SCHEMA_VIOLATIONS)
-        .map(|error| JsonSchemaViolation {
+    {
+        let violation = JsonSchemaViolation {
             instance_pointer: error.instance_path().to_string(),
-            message: error.to_string(),
-        })
-        .collect())
+            message: shortened_text(&error, MAX_JSON_SCHEMA_MESSAGE_BYTES),
+        };
+        bytes += violation.instance_pointer.len() + violation.message.len();
+        violations.push(violation);
+        if bytes >= MAX_JSON_SCHEMA_VIOLATION_BYTES {
+            break;
+        }
+    }
+    Ok(violations)
+}
+
+/// The text of `value`, cut after `limit` bytes without building the rest.
+fn shortened_text(value: &impl std::fmt::Display, limit: usize) -> String {
+    struct Shortened {
+        text: String,
+        limit: usize,
+    }
+    impl std::fmt::Write for Shortened {
+        fn write_str(&mut self, part: &str) -> std::fmt::Result {
+            let room = self.limit - self.text.len();
+            if part.len() <= room {
+                self.text.push_str(part);
+                return Ok(());
+            }
+            self.text.push_str(&part[..part.floor_char_boundary(room)]);
+            Err(std::fmt::Error)
+        }
+    }
+    let mut shortened = Shortened {
+        text: String::new(),
+        limit,
+    };
+    let complete = std::fmt::write(&mut shortened, format_args!("{value}")).is_ok();
+    let mut text = shortened.text;
+    if !complete {
+        text.push('…');
+    }
+    text
+}
+
+fn check_schema_uri_length(uri: &str) -> Result<(), JsonSchemaError> {
+    if uri.len() > MAX_JSON_SCHEMA_ID_BYTES {
+        return Err(JsonSchemaError::InvalidSchema(
+            "schema identifier is too long".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Counts the identifiers and references of a schema against `remaining`, and
+/// bounds each identifier as written and as resolved: relative ones grow with
+/// every level they are nested in.
+fn charge_schema_references(
+    schema: &serde_json::Value,
+    inherited_base: Option<&str>,
+    remaining: &mut usize,
+) -> Result<(), JsonSchemaError> {
+    match schema {
+        serde_json::Value::Object(properties) => {
+            let id = properties.get("$id").and_then(serde_json::Value::as_str);
+            if let Some(id) = id {
+                check_schema_uri_length(id)?;
+            }
+            let own_base = id.and_then(|id| resolve_schema_uri(id, inherited_base));
+            if let Some(base) = &own_base {
+                check_schema_uri_length(base)?;
+            }
+            let base = own_base.as_deref().or(inherited_base);
+            for (name, value) in properties {
+                if value.is_string()
+                    && matches!(name.as_str(), "$id" | "$schema" | "$ref" | "$dynamicRef")
+                {
+                    *remaining = remaining.checked_sub(1).ok_or_else(|| {
+                        JsonSchemaError::InvalidSchema(
+                            "schema has too many identifiers and references".into(),
+                        )
+                    })?;
+                }
+                charge_schema_references(value, base, remaining)?;
+            }
+            Ok(())
+        }
+        serde_json::Value::Array(items) => items
+            .iter()
+            .try_for_each(|item| charge_schema_references(item, inherited_base, remaining)),
+        _ => Ok(()),
+    }
 }
 
 fn collect_schema_resource_uris(
     schema: &serde_json::Value,
     inherited_base: Option<&str>,
-    uris: &mut Vec<String>,
+    uris: &mut HashSet<String>,
 ) {
     match schema {
         serde_json::Value::Object(properties) => {
-            let base = properties
+            let own_base = properties
                 .get("$id")
                 .and_then(serde_json::Value::as_str)
-                .and_then(|id| resolve_schema_uri(id, inherited_base))
-                .or_else(|| inherited_base.map(str::to_owned));
+                .and_then(|id| resolve_schema_uri(id, inherited_base));
+            let base = own_base.as_deref().or(inherited_base);
             if properties.contains_key("$id")
-                && let Some(base) = &base
+                && let Some(base) = base
             {
-                uris.push(base.clone());
+                uris.insert(base.to_owned());
             }
             for value in properties.values() {
-                collect_schema_resource_uris(value, base.as_deref(), uris);
+                collect_schema_resource_uris(value, base, uris);
             }
         }
         serde_json::Value::Array(items) => {
@@ -1295,24 +1393,24 @@ fn prepare_schema_value(
 
 fn reject_external_schema_references(
     schema: &serde_json::Value,
-    resolver_uris: &[&str],
+    resolver_uris: &HashSet<String>,
     inherited_base: Option<&str>,
 ) -> Result<(), JsonSchemaError> {
     match schema {
         serde_json::Value::Object(properties) => {
-            let base = properties
+            let own_base = properties
                 .get("$id")
                 .and_then(serde_json::Value::as_str)
-                .and_then(|id| resolve_schema_uri(id, inherited_base))
-                .or_else(|| inherited_base.map(str::to_owned));
+                .and_then(|id| resolve_schema_uri(id, inherited_base));
+            let base = own_base.as_deref().or(inherited_base);
             for (name, value) in properties {
                 if name == "$schema"
                     && let Some(uri) = value.as_str()
                 {
-                    let resource_uri = resolve_schema_uri(uri, base.as_deref());
+                    let resource_uri = resolve_schema_uri(uri, base);
                     if let Some(resource_uri) = resource_uri.as_deref()
                         && !is_bundled_json_schema_resource(resource_uri)
-                        && !resolver_uris.contains(&resource_uri)
+                        && !resolver_uris.contains(resource_uri)
                     {
                         return Err(JsonSchemaError::ExternalReferenceRequiresResolver(
                             uri.to_owned(),
@@ -1326,18 +1424,18 @@ fn reject_external_schema_references(
                     let resource_uri = if reference.starts_with('#') {
                         None
                     } else {
-                        resolve_schema_uri(reference, base.as_deref())
+                        resolve_schema_uri(reference, base)
                     };
                     if let Some(resource_uri) = resource_uri.as_deref()
                         && !is_bundled_json_schema_resource(resource_uri)
-                        && !resolver_uris.contains(&resource_uri)
+                        && !resolver_uris.contains(resource_uri)
                     {
                         return Err(JsonSchemaError::ExternalReferenceRequiresResolver(
                             reference.to_owned(),
                         ));
                     }
                 }
-                reject_external_schema_references(value, resolver_uris, base.as_deref())?;
+                reject_external_schema_references(value, resolver_uris, base)?;
             }
             Ok(())
         }
@@ -2837,6 +2935,60 @@ mod tests {
                 assert!(ids.insert(id), "duplicate JSON profile case id `{id}`");
             }
         }
+    }
+
+    #[test]
+    fn json_schema_messages_stay_short_for_a_large_instance() {
+        let instance = format!("{:?}", "é".repeat(100_000));
+        let violations = validate_json_schema(
+            r#"{ "allOf": [{ "type": "integer" }, { "type": "null" }] }"#,
+            &instance,
+            JsonLimits::default(),
+        )
+        .unwrap();
+        assert_eq!(violations.len(), 2);
+        for violation in violations {
+            assert!(violation.message.len() <= MAX_JSON_SCHEMA_MESSAGE_BYTES + '…'.len_utf8());
+            assert!(violation.message.ends_with('…'));
+        }
+        let short = validate_json_schema(r#"{ "type": "null" }"#, "7", JsonLimits::default());
+        assert!(short.unwrap()[0].message.contains('7'));
+    }
+
+    #[test]
+    fn json_schema_identifiers_and_references_are_bounded() {
+        let check = |schema: &str| validate_json_schema(schema, "1", JsonLimits::default());
+        let long = format!(
+            r#"{{ "$id": "https://example.test/{}" }}"#,
+            "a".repeat(MAX_JSON_SCHEMA_ID_BYTES)
+        );
+        assert!(matches!(
+            check(&long),
+            Err(JsonSchemaError::InvalidSchema(_))
+        ));
+        // Each identifier is short, and the resolved one grows at every level.
+        let step = format!("{}/", "a".repeat(1_000));
+        let nested = (0..8).fold(
+            serde_json::json!({}),
+            |inner, _| serde_json::json!({ "$id": step, "$defs": { "n": inner } }),
+        );
+        let nested =
+            serde_json::json!({ "$id": "https://example.test/", "$defs": { "n": nested } });
+        assert!(matches!(
+            check(&nested.to_string()),
+            Err(JsonSchemaError::InvalidSchema(_))
+        ));
+        let mut remaining = 2;
+        let schema = serde_json::json!({ "allOf": [{ "$ref": "#" }, { "$ref": "#" }] });
+        assert!(charge_schema_references(&schema, None, &mut remaining).is_ok());
+        assert!(charge_schema_references(&schema, None, &mut remaining).is_err());
+        assert_eq!(
+            check(
+                r##"{ "$id": "https://example.test/a", "$ref": "b#/$defs/n",
+                    "$defs": { "b": { "$id": "b", "$defs": { "n": { "type": "integer" } } } } }"##
+            ),
+            Ok(vec![])
+        );
     }
 
     #[test]
