@@ -305,7 +305,7 @@ pub enum CleanupState {
 /// every task run on one OS thread (`ADR-017`).
 pub struct TaskControlBlock {
     pub state: TaskState,
-    /// The stackful coroutine; owns the task's 128 KiB stack. `None` only for
+    /// The stackful coroutine; owns the task's stack. `None` only for
     /// the instant the executor loop has it taken out to `resume()` it — this
     /// is what lets `suspend_current` / `await` reach back into the executor
     /// (through its raw-pointer thread-local) without a reentrant borrow.
