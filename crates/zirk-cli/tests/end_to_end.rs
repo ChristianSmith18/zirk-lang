@@ -23652,6 +23652,23 @@ fn inner32(a: Array<Int32>, b: Array<Int32>, n: Int64, start: Int32): Void {
     stdout.println("inner32 {s}");
 }
 
+fn rewound(a: Array<Float64>, b: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            inmut old: Float64 = s;
+            s = s + a[i] * b[i];
+            s = old + 1.0f;
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("rewound {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("rewound {s}");
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23795,6 +23812,16 @@ fn main(): Void {
         total32(a, 136, 1);
         times32(a, 136, 2);
         inner32(a, ones, 136, 1);
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = Array(136);
+        inmut b: Array<Float64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            b[i] = 1.0f;
+        }
+        // Infinity less infinity, in a value the turn then writes over.
+        a[at] = Float64.NEGATIVE_INFINITY;
+        rewound(a, b, 136, Float64.POSITIVE_INFINITY);
     }
     stdout.println("failing");
     // An index outside its array ends the program: one per run.

@@ -847,6 +847,8 @@ impl Flow<'_> {
                         _ => false,
                     }
                 }
+                // The accumulator has no other write, so this value is the
+                // one the turn leaves in it.
                 User::Variable(slot, block) => {
                     self.dominators.dominates(block, self.latch) && self.is_accumulator(slot)
                 }
@@ -859,8 +861,9 @@ impl Flow<'_> {
         reaches
     }
 
-    /// Whether every write of `slot` in the loop adds to it or subtracts from
-    /// it, so that a `NaN` stays.
+    /// Whether the loop writes `slot` in one place, which adds to it or
+    /// subtracts from it, so that a `NaN` stays. A second write could put back
+    /// a value read before the first one.
     fn is_accumulator(&mut self, slot: SlotId) -> bool {
         if !matches!(
             self.shape.function.slots[slot.0 as usize].ty,
@@ -868,7 +871,10 @@ impl Flow<'_> {
         ) {
             return false;
         }
-        let adds = self.writes[&slot].iter().all(|&(block, at)| {
+        let &[(block, at)] = self.writes[&slot].as_slice() else {
+            return false;
+        };
+        let adds = (|| {
             let InstKind::Store(_, value) = self.shape.block(block).instructions[at].kind else {
                 return false;
             };
@@ -887,7 +893,7 @@ impl Flow<'_> {
                 self.origin(origin.0, operand)
                     .is_some_and(|from| self.instruction(from).kind == InstKind::Load(slot))
             })
-        });
+        })();
         if adds {
             self.accumulators.insert(slot);
         }
