@@ -1191,6 +1191,8 @@ const CALLABLE_DISPATCH_FIELD: u32 = 2;
 
 /// Where `zirk-runtime` keeps an array's length and its first element, past
 /// the object header. The runtime asserts the same two numbers.
+/// The function each module generates to check and address an array element.
+pub(crate) const ARRAY_ELEMENT: &str = "zirk.array.element";
 const ARRAY_LENGTH_OFFSET: u64 = 24;
 const ARRAY_DATA_OFFSET: u64 = 32;
 
@@ -19535,15 +19537,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// optimization every value of an inlined copy takes a stack slot, and a
     /// task's stack has no room to spare for them.
     fn array_element_function(&self) -> FunctionValue<'ctx> {
-        const NAME: &str = "zirk.array.element";
-        if let Some(existing) = self.llvm.get_function(NAME) {
+        if let Some(existing) = self.llvm.get_function(ARRAY_ELEMENT) {
             return existing;
         }
         let word = self.context.i64_type();
         let byte = self.context.i8_type();
         let pointer = self.context.ptr_type(AddressSpace::default());
         let function = self.llvm.add_function(
-            NAME,
+            ARRAY_ELEMENT,
             pointer.fn_type(&[pointer.into(), word.into(), word.into()], false),
             Some(Linkage::Internal),
         );
