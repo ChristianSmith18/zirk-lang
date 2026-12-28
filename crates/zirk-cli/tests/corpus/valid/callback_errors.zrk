@@ -1,0 +1,36 @@
+import { stdout } from std.io;
+
+// An error raised by a callback ends the operation at that element and
+// reaches the caller.
+
+class Item {
+    public text: String;
+    construct(text: String) { this.text = text; }
+}
+
+fn risky(i: Int64): Int64 throws InvalidArgumentError {
+    if i >= 2 { throw InvalidArgumentError("at {i}"); }
+    return i;
+}
+
+fn item(i: Int64): Item throws InvalidArgumentError {
+    if i >= 2 { throw InvalidArgumentError("item {i}"); }
+    return Item("n{i}");
+}
+
+fn sequential(values: List<Int64>, fixed: Array<Int64>): Void {
+    inmut zero: Int64 = 0;
+    mut seen: List<Int64> = [];
+    try { values.for_each((i: Int64): Void => { seen.add(i); risky(i); }); stdout.println("lost"); } catch Throwable(error) { stdout.println("for_each {error.message()} after {seen.length}"); }
+    try { values.map((i: Int64): Item => item(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("map {error.message()}"); }
+    try { fixed.map((i: Int64): Item => item(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("array map {error.message()}"); }
+    try { values.filter((i: Int64): Boolean => risky(i) > 0); stdout.println("lost"); } catch Throwable(error) { stdout.println("filter {error.message()}"); }
+    try { values.reduce(zero,(a: Int64, b: Int64): Int64 => a + risky(b)); stdout.println("lost"); } catch Throwable(error) { stdout.println("reduce {error.message()}"); }
+    try { values.sort_by((a: Int64, b: Int64): Int32 => { risky(b); return 0; }); stdout.println("lost"); } catch Throwable(error) { stdout.println("sort_by {error.message()}"); }
+}
+
+fn main(): Void {
+    inmut list: List<Int64> = [0, 1, 2, 3];
+    inmut fixed: Array<Int64> = [0, 1, 2, 3];
+    sequential(list, fixed);
+}

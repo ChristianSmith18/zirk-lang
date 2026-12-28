@@ -68,13 +68,30 @@ impl LocalStream {
 
         #[cfg(unix)]
         if let Some(path) = endpoint.strip_prefix("unix://") {
-            let path = canonical_socket_path(path)?;
+            let target = std::fs::canonicalize(path).map_err(map_io_error)?;
+            if let Some(target) = approval_beyond(path, &target)? {
+                grant
+                    .authorize_local_connect(&target)
+                    .map_err(NetworkTransportError::from)?;
+            }
+            let identity = socket_identity(&target)?;
             let stream = block_on(async {
-                tokio::time::timeout(timeout, tokio::net::UnixStream::connect(path))
+                tokio::time::timeout(timeout, tokio::net::UnixStream::connect(&target))
                     .await
                     .map_err(|_| NetworkTransportError::Timeout)?
                     .map_err(map_io_error)
             })?;
+            // `connect` follows links, so what answered must be the socket that
+            // was authorized: the same entry, or a listener bound to that path
+            // that has removed its entry since. Nothing has been sent yet.
+            let same_entry = std::fs::canonicalize(&target).ok().as_ref() == Some(&target)
+                && socket_identity(&target) == Ok(identity);
+            let same_listener = stream
+                .peer_addr()
+                .is_ok_and(|peer| peer.as_pathname() == Some(target.as_path()));
+            if !same_entry && !same_listener {
+                return Err(NetworkTransportError::PermissionDenied);
+            }
             return Ok(Self::new(LocalStreamKind::Unix(stream)));
         }
 
@@ -449,6 +466,53 @@ fn prepare_unix_endpoint(
     Ok(())
 }
 
+/// The endpoint that `endpoint` leads to through symbolic links, when it needs
+/// an approval of its own. An endpoint that cannot be resolved is left to
+/// [`LocalStream::connect`], which reports why.
+pub(crate) fn linked_connect_endpoint(endpoint: &str) -> Option<String> {
+    #[cfg(unix)]
+    {
+        let path = endpoint.strip_prefix("unix://")?;
+        let target = std::fs::canonicalize(path).ok()?;
+        approval_beyond(path, &target).ok().flatten()
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = endpoint;
+        None
+    }
+}
+
+/// The endpoint of `target` unless the approval of `path` already covers it.
+/// macOS itself links `/tmp`, `/var` and `/etc` into `/private`, so those
+/// spellings name the same place.
+#[cfg(unix)]
+fn approval_beyond(
+    path: &str,
+    target: &std::path::Path,
+) -> Result<Option<String>, NetworkTransportError> {
+    let target = target
+        .to_str()
+        .ok_or(NetworkTransportError::InvalidAddress)?;
+    let system_link = cfg!(target_os = "macos")
+        && ["/tmp/", "/var/", "/etc/"]
+            .iter()
+            .any(|directory| path.starts_with(directory))
+        && target.strip_prefix("/private") == Some(path);
+    Ok((target != path && !system_link).then(|| format!("unix://{target}")))
+}
+
+/// The device and inode of the socket at `path`, which must not be a link.
+#[cfg(unix)]
+fn socket_identity(path: &std::path::Path) -> Result<(u64, u64), NetworkTransportError> {
+    use std::os::unix::fs::{FileTypeExt, MetadataExt};
+    let metadata = std::fs::symlink_metadata(path).map_err(map_io_error)?;
+    if !metadata.file_type().is_socket() {
+        return Err(NetworkTransportError::Io);
+    }
+    Ok((metadata.dev(), metadata.ino()))
+}
+
 #[cfg(unix)]
 fn canonical_socket_path(path: &str) -> Result<std::path::PathBuf, NetworkTransportError> {
     use std::path::Path;
@@ -550,6 +614,46 @@ mod tests {
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn a_linked_socket_needs_the_approval_of_its_target() {
+        let path = test_endpoint("target");
+        let link = test_endpoint("link");
+        let endpoint = format!("unix://{}", path.display());
+        let linked = format!("unix://{}", link.display());
+        std::os::unix::fs::symlink(&path, &link).unwrap();
+        let outcome = Executor::new().run_with_root(move || {
+            let listen = grant(&[], std::slice::from_ref(&endpoint));
+            let _listener =
+                LocalListener::bind(&endpoint, StaleEndpointPolicy::RejectExisting, &listen)
+                    .unwrap();
+            let target = linked_connect_endpoint(&linked).unwrap();
+            let only_link = grant(std::slice::from_ref(&linked), &[]);
+            assert_eq!(
+                LocalStream::connect(&linked, &only_link, Duration::from_secs(1)).err(),
+                Some(NetworkTransportError::PermissionDenied)
+            );
+            let both = grant(&[linked.clone(), target], &[]);
+            LocalStream::connect(&linked, &both, Duration::from_secs(1)).unwrap();
+            std::fs::remove_file(&link).unwrap();
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    #[cfg(target_os = "macos")]
+    fn system_links_are_the_same_place() {
+        let covered = |path: &str, target: &str| {
+            approval_beyond(path, std::path::Path::new(target))
+                .unwrap()
+                .is_none()
+        };
+        assert!(covered("/tmp/a.sock", "/private/tmp/a.sock"));
+        assert!(!covered("/tmp/a.sock", "/private/tmp/b.sock"));
+        assert!(!covered("/opt/a.sock", "/private/opt/a.sock"));
     }
 
     #[test]

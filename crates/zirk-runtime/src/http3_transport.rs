@@ -2,7 +2,7 @@
 //! engines. Request policy and permissions remain owned by `std.http` and the
 //! native runtime boundary.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::net::{IpAddr, SocketAddr};
 use std::sync::Arc;
 use std::time::Duration;
@@ -29,10 +29,15 @@ const DEFAULT_HTTP3_STREAMS_PER_CONNECTION: usize = 16;
 const MAX_HTTP3_SERVER_CONNECTIONS: usize = 256;
 // Keep slow QUIC handshakes from serializing admission for valid peers.
 const MAX_HTTP3_SERVER_HANDSHAKES: usize = 16;
-// Four in-flight requests can each hold a 16 MiB request and response body.
-// Application body vectors are therefore capped at 128 MiB across this server,
-// alongside Quinn's separately bounded transport windows.
 const MAX_HTTP3_SERVER_CONCURRENT_REQUESTS: usize = 4;
+// Request bodies a server holds at once, and the part one connection may use.
+// They are charged as they arrive, so a peer that sends nothing holds nothing.
+// Quinn's transport windows are bounded separately.
+const MAX_HTTP3_SERVER_BODY_BYTES: usize = 8 * MAX_HTTP_BUFFERED_BODY_BYTES;
+const MAX_HTTP3_CONNECTION_BODY_BYTES: usize = 2 * MAX_HTTP_BUFFERED_BODY_BYTES;
+// A peer must take a response at this rate on average, besides taking each
+// piece in time. Time the handler needs to produce a piece does not count.
+const MIN_RESPONSE_BYTES_PER_SECOND: u64 = 16 * 1024;
 const QUIC_STREAM_WINDOW_BYTES: u64 = MAX_HTTP_BUFFERED_BODY_BYTES as u64;
 const QUIC_CONNECTION_WINDOW_BYTES: u64 = (MAX_HTTP_BUFFERED_BODY_BYTES as u64) * 4;
 const HTTP3_CLOSE_REASON: &[u8] = b"request complete";
@@ -54,11 +59,117 @@ macro_rules! write_h3 {
     };
 }
 
+/// How long one response has waited for its peer.
+struct ResponsePace {
+    allowance: Duration,
+    waited: Duration,
+}
+
+impl ResponsePace {
+    fn new(timeout: Duration) -> Self {
+        Self {
+            allowance: timeout,
+            waited: Duration::ZERO,
+        }
+    }
+
+    /// The time the peer has to take a piece of `bytes`.
+    fn limit(&mut self, bytes: usize, timeout: Duration) -> Duration {
+        self.allowance += Duration::from_micros(
+            (bytes as u64).saturating_mul(1_000_000) / MIN_RESPONSE_BYTES_PER_SECOND,
+        );
+        timeout.min(self.allowance.saturating_sub(self.waited))
+    }
+}
+
+/// The QUIC handshakes in progress, by source address.
+#[derive(Default)]
+struct PendingHandshakes(std::sync::Mutex<HashMap<std::net::IpAddr, usize>>);
+
+/// What to do with a connection attempt before it takes a shared slot.
+#[derive(Debug, PartialEq, Eq)]
+enum HandshakeAdmission {
+    Start,
+    /// Ask the peer to prove its address first.
+    Validate,
+    /// Drop the packet. A real client sends it again shortly.
+    Ignore,
+}
+
+/// The network a peer controls: its IPv4 address, or the /64 of an IPv6 one,
+/// where a single host can pick any address.
+fn handshake_source(address: std::net::IpAddr) -> std::net::IpAddr {
+    match address.to_canonical() {
+        std::net::IpAddr::V6(address) => {
+            std::net::Ipv6Addr::from_bits(address.to_bits() & !u128::from(u64::MAX)).into()
+        }
+        address => address,
+    }
+}
+
+impl PendingHandshakes {
+    fn sources(&self) -> std::sync::MutexGuard<'_, HashMap<std::net::IpAddr, usize>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Everybody is welcome while at least half of the slots are free. After
+    /// that a peer must own its address, and no source may hold more than a
+    /// quarter of the slots.
+    fn admission(
+        &self,
+        source: std::net::IpAddr,
+        validated: bool,
+        max_handshakes: usize,
+    ) -> HandshakeAdmission {
+        let sources = self.sources();
+        let pending = sources.values().sum::<usize>();
+        if pending == 0 || pending * 2 < max_handshakes {
+            HandshakeAdmission::Start
+        } else if !validated {
+            HandshakeAdmission::Validate
+        } else if pending >= max_handshakes
+            || sources.get(&source).copied().unwrap_or(0) >= (max_handshakes / 4).max(1)
+        {
+            HandshakeAdmission::Ignore
+        } else {
+            HandshakeAdmission::Start
+        }
+    }
+
+    fn begin(self: &Arc<Self>, source: std::net::IpAddr) -> PendingHandshake {
+        *self.sources().entry(source).or_default() += 1;
+        PendingHandshake {
+            pending: Arc::clone(self),
+            source,
+        }
+    }
+}
+
+struct PendingHandshake {
+    pending: Arc<PendingHandshakes>,
+    source: std::net::IpAddr,
+}
+
+impl Drop for PendingHandshake {
+    fn drop(&mut self) {
+        let mut sources = self.pending.sources();
+        if let Some(count) = sources.get_mut(&self.source) {
+            *count -= 1;
+            if *count == 0 {
+                sources.remove(&self.source);
+            }
+        }
+    }
+}
+
 struct Http3ServerAdmission {
     max_requests: usize,
     admitted_requests: std::sync::atomic::AtomicUsize,
     request_limit: tokio::sync::watch::Sender<bool>,
     active_requests: std::sync::Arc<tokio::sync::Semaphore>,
+    request_body_bytes: std::sync::Arc<tokio::sync::Semaphore>,
     response_queue_bytes: std::sync::Arc<tokio::sync::Semaphore>,
     max_queued_response_bytes: usize,
     active_handler_tasks: std::sync::Mutex<HashSet<crate::task::TaskId>>,
@@ -82,6 +193,9 @@ impl Http3ServerAdmission {
             admitted_requests: std::sync::atomic::AtomicUsize::new(0),
             request_limit,
             active_requests: std::sync::Arc::new(tokio::sync::Semaphore::new(max_handler_tasks)),
+            request_body_bytes: std::sync::Arc::new(tokio::sync::Semaphore::new(
+                MAX_HTTP3_SERVER_BODY_BYTES,
+            )),
             response_queue_bytes: std::sync::Arc::new(tokio::sync::Semaphore::new(
                 max_queued_response_bytes,
             )),
@@ -592,6 +706,7 @@ pub(crate) fn serve_endpoint_with_limits(
     let _handler_cancellation = ServerHandlerCancellation(Arc::clone(&admission));
     let served = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let handshake_slots = std::sync::Arc::new(tokio::sync::Semaphore::new(max_handshakes));
+    let pending_handshakes = Arc::new(PendingHandshakes::default());
     let mut connection_tasks = std::collections::VecDeque::new();
     while !admission.is_exhausted() {
         if *shutdown.borrow() {
@@ -631,6 +746,24 @@ pub(crate) fn serve_endpoint_with_limits(
         .map_err(map_network_future_error)?
         .map_err(|_| super::http_runtime::HttpRuntimeError::Transport)??;
         let Some(incoming) = incoming else { break };
+        let source = handshake_source(incoming.remote_address().ip());
+        match pending_handshakes.admission(
+            source,
+            incoming.remote_address_validated(),
+            max_handshakes,
+        ) {
+            HandshakeAdmission::Start => {}
+            HandshakeAdmission::Validate => {
+                // It fails only for a peer that has proved its address.
+                let _ = incoming.retry();
+                continue;
+            }
+            HandshakeAdmission::Ignore => {
+                incoming.ignore();
+                continue;
+            }
+        }
+        let pending_handshake = pending_handshakes.begin(source);
         let handler = handler.clone();
         let connection_admission = std::sync::Arc::clone(&admission);
         let connection_served = std::sync::Arc::clone(&served);
@@ -639,6 +772,7 @@ pub(crate) fn serve_endpoint_with_limits(
         let task = crate::executor::spawn(move || {
             let handshake = crate::network_future::block_on_current(
                 crate::network_future::spawn_on_reactor(async move {
+                    let _pending = pending_handshake;
                     if *request_limit.borrow() {
                         return None;
                     }
@@ -957,6 +1091,7 @@ async fn serve_connection_inner(
     let mut accepted = 0;
     let mut streams = tokio::task::JoinSet::new();
     let mut request_limit = admission.subscribe_to_limit();
+    let body_share = Arc::new(tokio::sync::Semaphore::new(MAX_HTTP3_CONNECTION_BODY_BYTES));
 
     while accepted < max_requests && !admission.is_exhausted() {
         // Each stream in flight has its own bounds, and a stalled one is reset
@@ -976,8 +1111,10 @@ async fn serve_connection_inner(
                 accepted += 1;
                 let request_tx = request_tx.clone();
                 let admission = std::sync::Arc::clone(&admission);
+                let body_share = Arc::clone(&body_share);
                 streams.spawn(async move {
-                    serve_h3_request_stream(resolver, executor, request_tx, admission).await
+                    serve_h3_request_stream(resolver, executor, request_tx, admission, body_share)
+                        .await
                 });
             }
             completed = streams.join_next(), if !streams.is_empty() => {
@@ -1017,6 +1154,7 @@ async fn serve_h3_request_stream(
     executor: u64,
     request_tx: tokio::sync::mpsc::Sender<Http3ServerRequest>,
     admission: std::sync::Arc<Http3ServerAdmission>,
+    body_share: Arc<tokio::sync::Semaphore>,
 ) -> Result<bool, super::http_runtime::HttpRuntimeError> {
     let (request, mut stream) =
         tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, resolver.resolve_request())
@@ -1038,8 +1176,63 @@ async fn serve_h3_request_stream(
         reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
         return Ok(false);
     }
+    let (mut parts, ()) = request.into_parts();
+    let mut body = Vec::new();
+    // As over HTTP/1.1, a body over the limit is read and thrown away up to the
+    // fixed bound, so that the peer can read the 413.
+    let mut received = 0_usize;
+    let mut held = None;
+    let mut overloaded = false;
+    let deadline = tokio::time::Instant::now() + admission.transfer_timeout;
+    let read = tokio::time::timeout_at(deadline, async {
+        loop {
+            let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, stream.recv_data())
+                .await
+                .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
+                .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
+            let Some(mut chunk) = chunk else { break };
+            let size = chunk.remaining();
+            received = received.saturating_add(size);
+            let data = chunk.copy_to_bytes(size);
+            if received <= limits.body_bytes {
+                // Never waits: two half-read bodies could wait for each other.
+                if !hold_body_bytes(
+                    &mut held,
+                    [&body_share, &admission.request_body_bytes],
+                    size,
+                ) {
+                    overloaded = true;
+                    break;
+                }
+                body.extend_from_slice(&data);
+            } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
+                break;
+            } else {
+                body = Vec::new();
+                held = None;
+            }
+        }
+        Ok::<_, super::http_runtime::HttpRuntimeError>(())
+    })
+    .await;
+    if overloaded {
+        drop((body, held));
+        reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
+        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        return Ok(false);
+    }
+    if received > limits.body_bytes {
+        let refusal = rejection(super::http_runtime::HttpRuntimeError::BodyTooLarge);
+        answer_h3_stream(&mut stream, refusal, admission.transfer_timeout).await?;
+        stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        return Ok(false);
+    }
+    read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
+
+    // Only a complete request takes one of the places all connections share,
+    // so a stalled upload keeps nobody else out.
     let mut request_limit = admission.subscribe_to_limit();
-    let _active_request = tokio::select! {
+    let active_request = tokio::select! {
         permit = tokio::time::timeout(
             HTTP3_SERVER_IO_TIMEOUT,
             std::sync::Arc::clone(&admission.active_requests).acquire_owned(),
@@ -1059,37 +1252,7 @@ async fn serve_h3_request_stream(
         return Ok(false);
     }
 
-    let (mut parts, ()) = request.into_parts();
-    let mut body = Vec::new();
-    // As over HTTP/1.1, a body over the limit is read and thrown away up to the
-    // fixed bound, so that the peer can read the 413.
-    let mut received = 0_usize;
-    let deadline = tokio::time::Instant::now() + admission.transfer_timeout;
-    let read = tokio::time::timeout_at(deadline, async {
-        loop {
-            let chunk = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, stream.recv_data())
-                .await
-                .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
-                .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
-            let Some(mut chunk) = chunk else { break };
-            let size = chunk.remaining();
-            received = received.saturating_add(size);
-            let data = chunk.copy_to_bytes(size);
-            if received <= limits.body_bytes {
-                body.extend_from_slice(&data);
-            } else if received > MAX_HTTP_BUFFERED_BODY_BYTES {
-                break;
-            } else {
-                body = Vec::new();
-            }
-        }
-        Ok::<_, super::http_runtime::HttpRuntimeError>(())
-    })
-    .await;
-    let refused = if received > limits.body_bytes {
-        Some(super::http_runtime::HttpRuntimeError::BodyTooLarge)
-    } else {
-        read.map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)??;
+    let refused = {
         let decoded = tokio::time::timeout_at(
             deadline,
             decode_h3_content(&mut parts.headers, &mut body, limits.body_bytes),
@@ -1112,6 +1275,21 @@ async fn serve_h3_request_stream(
     if let Some(error) = refused {
         answer_h3_stream(&mut stream, rejection(error), admission.transfer_timeout).await?;
         stream.stop_sending(h3::error::Code::H3_NO_ERROR);
+        return Ok(false);
+    }
+
+    // Decoding can make a body larger. Its place among the handlers bounds the
+    // work until here; from now on the request holds what it really uses.
+    let holding = held.as_ref().map_or(0, |[share, _]| share.num_permits());
+    if body.len() > holding
+        && !hold_body_bytes(
+            &mut held,
+            [&body_share, &admission.request_body_bytes],
+            body.len() - holding,
+        )
+    {
+        drop((body, held));
+        reject_h3_request_stream(&mut stream, admission.transfer_timeout).await?;
         return Ok(false);
     }
 
@@ -1154,6 +1332,7 @@ async fn serve_h3_request_stream(
         .await?;
         return Ok(true);
     };
+    drop(held);
     let _response_queue_permit = queued._queue_permit;
     let outgoing = queued.response;
     if outgoing.headers().len() > MAX_HTTP_HEADER_COUNT
@@ -1173,6 +1352,7 @@ async fn serve_h3_request_stream(
     let mut response = Response::from_parts(parts, ());
     *response.version_mut() = Version::HTTP_3;
     write_h3!(stream.send_response(response), admission.transfer_timeout)?;
+    let mut pace = ResponsePace::new(admission.transfer_timeout);
     match body {
         Http3ResponseBody::Buffered(body) => {
             if body.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
@@ -1180,10 +1360,15 @@ async fn serve_h3_request_stream(
             }
             // In pieces, so that the limit is for progress and not for the
             // size of the body.
+            // The handler has ended, so a slow reader does not keep its place.
+            drop(active_request);
             let mut body = Bytes::from(body);
             while !body.is_empty() {
                 let piece = body.split_to(body.len().min(RESPONSE_PIECE_BYTES));
-                write_h3!(stream.send_data(piece), admission.transfer_timeout)?;
+                let limit = pace.limit(piece.len(), admission.transfer_timeout);
+                let started = tokio::time::Instant::now();
+                write_h3!(stream.send_data(piece), limit)?;
+                pace.waited += started.elapsed();
             }
         }
         Http3ResponseBody::Stream(mut receiver) => loop {
@@ -1198,7 +1383,10 @@ async fn serve_h3_request_stream(
                     if chunk.len() > crate::http_api::MAX_HTTP_SERVER_PRODUCER_CHUNK_BYTES {
                         return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
                     }
-                    write_h3!(stream.send_data(chunk), admission.transfer_timeout)?;
+                    let limit = pace.limit(chunk.len(), admission.transfer_timeout);
+                    let started = tokio::time::Instant::now();
+                    write_h3!(stream.send_data(chunk), limit)?;
+                    pace.waited += started.elapsed();
                 }
                 Some(Err(_)) => {
                     stream.stop_stream(h3::error::Code::H3_INTERNAL_ERROR);
@@ -1210,6 +1398,30 @@ async fn serve_h3_request_stream(
     }
     write_h3!(stream.finish(), admission.transfer_timeout)?;
     Ok(true)
+}
+
+/// Adds `size` bytes to what a request holds of each budget, or reports that
+/// one of them is used up.
+fn hold_body_bytes(
+    held: &mut Option<[tokio::sync::OwnedSemaphorePermit; 2]>,
+    budgets: [&Arc<tokio::sync::Semaphore>; 2],
+    size: usize,
+) -> bool {
+    let Ok(size) = u32::try_from(size) else {
+        return false;
+    };
+    let [share, total] = budgets.map(|budget| Arc::clone(budget).try_acquire_many_owned(size));
+    let (Ok(share), Ok(total)) = (share, total) else {
+        return false;
+    };
+    match held {
+        Some([held_share, held_total]) => {
+            held_share.merge(share);
+            held_total.merge(total);
+        }
+        None => *held = Some([share, total]),
+    }
+    true
 }
 
 /// Decodes a request body as the HTTP/1.1 and HTTP/2 server does, and drops

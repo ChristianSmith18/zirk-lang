@@ -1749,7 +1749,9 @@ async fn run_http2_request(
                 raw.extend_from_slice(&chunk);
             }
         }
-        let (headers, mut body, _decoder) = decode_response_body(
+        // This runs on the reactor, so it awaits the decoder instead of
+        // blocking a Zirk task on it.
+        let (headers, mut body, starting) = begin_decoding(
             headers,
             HttpStreamingBody::Buffered {
                 bytes: Bytes::from(raw),
@@ -1757,6 +1759,12 @@ async fn run_http2_request(
             },
             &command.accepted,
         )?;
+        let _decoder = match starting {
+            Some(starting) => Some(AbortOnDrop(
+                starting.await.map_err(|_| HttpRuntimeError::Transport)?,
+            )),
+            None => None,
+        };
         let mut decoded = Vec::new();
         while let HttpStreamingBody::Chunks(ref mut chunks) = body {
             let chunk = tokio::select! {
@@ -3915,6 +3923,10 @@ impl AsyncRead for FramingGuardIo {
                         return Poll::Ready(Ok(()));
                     }
                     self.probe.extend_from_slice(received);
+                    // The parser skips empty lines before the request line, so
+                    // the block that is checked must start after them too.
+                    let blank = leading_blank_lines(&self.probe);
+                    self.probe.drain(..blank);
                     let end = self.probe.windows(4).position(|bytes| bytes == b"\r\n\r\n");
                     let block = end.map_or(self.probe.len(), |end| end + 4);
                     if block > zirk_runtime_core::http_values::MAX_HTTP_HEADER_BYTES {
@@ -3971,6 +3983,18 @@ impl AsyncWrite for FramingGuardIo {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// The length of the empty lines before a request line.
+fn leading_blank_lines(bytes: &[u8]) -> usize {
+    let mut start = 0;
+    loop {
+        match &bytes[start..] {
+            [b'\r', b'\n', ..] => start += 2,
+            [b'\n', ..] => start += 1,
+            _ => return start,
+        }
     }
 }
 
@@ -7028,6 +7052,24 @@ impl RequestTaskCancellation {
     }
 }
 
+/// The `host[:port]` a request names. The request URL is built from it, so a
+/// Host header with anything else, such as a path, is refused, and so are
+/// several of them.
+fn request_authority(
+    uri: &hyper::Uri,
+    headers: &hyper::HeaderMap,
+) -> Option<hyper::http::uri::Authority> {
+    let mut hosts = headers.get_all(hyper::header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return None;
+    }
+    uri.authority()
+        .cloned()
+        .or_else(|| hyper::http::uri::Authority::try_from(host?.as_bytes()).ok())
+        .filter(|authority| !authority.as_str().contains('@'))
+}
+
 async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
@@ -7058,16 +7100,7 @@ async fn parse_incoming_request(
         .get(hyper::header::EXPECT)
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
         && request.body().size_hint().lower() > limits.body_bytes as u64;
-    let authority = request
-        .uri()
-        .authority()
-        .map(|authority| authority.as_str())
-        .or_else(|| {
-            request
-                .headers()
-                .get(hyper::header::HOST)
-                .and_then(|host| host.to_str().ok())
-        })
+    let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
     let scheme = if secure { "https" } else { "http" };
     let uri = request.uri();
@@ -7468,6 +7501,29 @@ mod tests {
     use crate::executor::{Executor, await_task, spawn};
     use crate::network_future::block_on_current;
     use zirk_runtime_core::http_values::{HttpMethod, HttpStatusCode, Url};
+
+    #[test]
+    fn a_host_header_names_only_a_host_and_port() {
+        let read = |target: &str, hosts: &[&str]| {
+            let mut headers = hyper::HeaderMap::new();
+            for host in hosts {
+                headers.append(hyper::header::HOST, host.parse().unwrap());
+            }
+            request_authority(&target.parse().unwrap(), &headers)
+                .map(|authority| authority.to_string())
+        };
+        for host in ["example.com", "example.com:8080", "[::1]:80"] {
+            assert_eq!(read("/public", &[host]).as_deref(), Some(host));
+        }
+        for host in [
+            "", "x/admin?", "x?a", "x#a", "x\\admin", "user@x", "@x", "x y",
+        ] {
+            assert_eq!(read("/public", &[host]), None, "{host:?}");
+        }
+        assert_eq!(read("/public", &["a", "b"]), None);
+        assert_eq!(read("/public", &[]), None);
+        assert_eq!(read("http://a/public", &["b"]).as_deref(), Some("a"));
+    }
 
     #[test]
     fn http3_proxy_policy_falls_back_only_in_auto_and_rejects_forced_http3() {
@@ -12358,6 +12414,62 @@ mod tests {
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
         assert!(!called.load(Ordering::Acquire));
         assert!(response.is_empty(), "ambiguous request was not dispatched");
+    }
+
+    #[test]
+    fn leading_blank_lines_do_not_skip_the_framing_check() {
+        use crate::executor::{await_task, spawn};
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_handler = Arc::clone(&called);
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .write_all(b"\r\n\r\nPOST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            stream
+                .write_all(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
+                .unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+            response
+        });
+        let outcome = Executor::new().run_with_root(move || {
+            let server = spawn(move || {
+                let accepted = crate::network_future::block_on_current(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    listener.accept().await.unwrap().0
+                })
+                .unwrap();
+                let _ = serve_once(HttpServerIo::from(accepted), false, move |_| {
+                    called_by_handler.store(true, Ordering::Release);
+                    simple_response(200, b"unexpected")
+                });
+                0
+            });
+            assert_eq!(await_task(server), 0);
+            0
+        });
+        let response = client.join().unwrap();
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+        assert!(!called.load(Ordering::Acquire));
+        assert!(response.is_empty(), "ambiguous request was not dispatched");
+    }
+
+    #[test]
+    fn blank_lines_are_measured_only_before_the_request_line() {
+        assert_eq!(leading_blank_lines(b"GET / HTTP/1.1\r\n\r\n"), 0);
+        assert_eq!(leading_blank_lines(b"\r\n\n\r\nGET"), 5);
+        assert_eq!(leading_blank_lines(b"\r\n\r"), 2);
     }
 
     #[test]

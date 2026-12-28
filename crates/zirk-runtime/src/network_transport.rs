@@ -2229,9 +2229,20 @@ impl TlsServerConfig {
     }
 }
 
+/// Handshakes one TLS listener runs at a time. More peers wait in the queue of
+/// the operating system.
+const MAX_PENDING_TLS_HANDSHAKES: usize = 128;
+
+type TlsHandshakes = tokio::task::JoinSet<
+    Result<(tokio_rustls::server::TlsStream<TokioTcpStream>, SocketAddr), NetworkTransportError>,
+>;
+
 pub struct TlsListener {
     inner: TokioTcpListener,
     config: TlsServerConfig,
+    /// Handshakes in progress, and finished ones no `accept` has returned yet.
+    /// Only the owner task accepts, so nothing waits for this lock.
+    handshakes: tokio::sync::Mutex<TlsHandshakes>,
 }
 
 impl TlsListener {
@@ -2244,6 +2255,7 @@ impl TlsListener {
         Ok(Self {
             inner: listener.inner,
             config,
+            handshakes: tokio::sync::Mutex::new(TlsHandshakes::new()),
         })
     }
 
@@ -2251,64 +2263,63 @@ impl TlsListener {
         self.inner.local_addr().map_err(crate::network_cause::io)
     }
 
+    /// Returns the next peer that ends its handshake, or the error of one that
+    /// fails. A peer that stays silent does not hold up the others.
     pub fn accept(&self) -> Result<(TlsServerStream, SocketAddr), NetworkTransportError> {
-        let (stream, peer) = map_wait(crate::network_future::block_on_current(async {
-            self.inner.accept().await.map_err(crate::network_cause::io)
-        }))??;
-        let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config.0));
-        let inner = map_wait(crate::network_future::block_on_current(async move {
-            crate::network_future::spawn_on_reactor(async move {
-                tokio::time::timeout(DEFAULT_NETWORK_TIMEOUT, acceptor.accept(stream))
-                    .await
-                    .map_err(|_| NetworkTransportError::Timeout)?
-                    .map_err(|_| NetworkTransportError::TlsHandshake)
-            })
-            .await
-            .map_err(|_| NetworkTransportError::TlsHandshake)?
-        }))??;
-        Ok((
-            TlsServerStream {
-                inner,
-                peer,
-                io: StreamIo::default(),
-            },
-            peer,
-        ))
+        map_wait(crate::network_future::block_on_current(
+            self.next_handshake(),
+        ))?
     }
 
     /// Accepts a TLS connection or wakes when the server control requests
-    /// shutdown. A pending TCP accept and its TLS handshake are both
-    /// cancellation-safe; shutdown does not consume the listener.
+    /// shutdown. Shutdown does not consume the listener; handshakes still in
+    /// progress end with it.
     pub fn accept_until_shutdown(
         &self,
-        shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<(TlsServerStream, SocketAddr)>, NetworkTransportError> {
-        let Some(pending) = self.accept_pending_until_shutdown(shutdown.clone())? else {
-            return Ok(None);
-        };
-        let peer = pending.peer;
-        Ok(pending
-            .handshake_until_shutdown(DEFAULT_NETWORK_TIMEOUT, shutdown)?
-            .map(|stream| (stream, peer)))
-    }
-
-    /// Accepts the TCP connection of one peer without running its handshake.
-    fn accept_pending_until_shutdown(
-        &self,
         mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<PendingTlsStream>, NetworkTransportError> {
+    ) -> Result<Option<(TlsServerStream, SocketAddr)>, NetworkTransportError> {
         if *shutdown.borrow() {
             return Ok(None);
         }
-        let accepted = map_wait(crate::network_future::block_on_current(async {
+        map_wait(crate::network_future::block_on_current(async {
             tokio::select! {
-                accepted = self.inner.accept() => accepted
-                    .map(|(stream, peer)| Some((stream, peer)))
-                    .map_err(crate::network_cause::io),
+                accepted = self.next_handshake() => accepted.map(Some),
                 _ = shutdown.changed() => Ok(None),
             }
-        }))??;
-        Ok(accepted.map(|(stream, peer)| self.pending(stream, peer)))
+        }))?
+    }
+
+    /// Dropping this future loses no connection: both waits are cancel-safe.
+    async fn next_handshake(&self) -> Result<(TlsServerStream, SocketAddr), NetworkTransportError> {
+        let mut handshakes = self.handshakes.lock().await;
+        loop {
+            tokio::select! {
+                finished = handshakes.join_next(), if !handshakes.is_empty() => {
+                    let (inner, peer) = finished
+                        .ok_or(NetworkTransportError::TlsHandshake)?
+                        .map_err(|_| NetworkTransportError::TlsHandshake)??;
+                    let stream = TlsServerStream {
+                        inner,
+                        peer,
+                        io: StreamIo::default(),
+                    };
+                    return Ok((stream, peer));
+                }
+                accepted = self.inner.accept(),
+                    if handshakes.len() < MAX_PENDING_TLS_HANDSHAKES =>
+                {
+                    let (stream, peer) = accepted.map_err(crate::network_cause::io)?;
+                    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::clone(&self.config.0));
+                    handshakes.spawn(async move {
+                        tokio::time::timeout(DEFAULT_NETWORK_TIMEOUT, acceptor.accept(stream))
+                            .await
+                            .map_err(|_| NetworkTransportError::Timeout)?
+                            .map(|inner| (inner, peer))
+                            .map_err(|_| NetworkTransportError::TlsHandshake)
+                    });
+                }
+            }
+        }
     }
 
     /// An accepted connection of this listener, before its handshake.
@@ -2337,42 +2348,26 @@ impl PendingTlsStream {
         self,
         timeout: Duration,
     ) -> Result<TlsServerStream, NetworkTransportError> {
-        // The sender lives until the handshake ends, so this never fires.
-        let (_keep, never) = tokio::sync::watch::channel(false);
-        self.handshake_until_shutdown(timeout, never)?
-            .ok_or(NetworkTransportError::Cancelled)
-    }
-
-    fn handshake_until_shutdown(
-        self,
-        timeout: Duration,
-        mut shutdown: tokio::sync::watch::Receiver<bool>,
-    ) -> Result<Option<TlsServerStream>, NetworkTransportError> {
         let Self {
             stream,
             peer,
             acceptor,
         } = self;
-        let handshake = map_wait(crate::network_future::block_on_current(async move {
+        let inner = map_wait(crate::network_future::block_on_current(async move {
             crate::network_future::spawn_on_reactor(async move {
-                tokio::select! {
-                    result = tokio::time::timeout(timeout, acceptor.accept(stream)) => {
-                        result
-                            .map_err(|_| NetworkTransportError::Timeout)?
-                            .map_err(|_| NetworkTransportError::TlsHandshake)
-                            .map(Some)
-                    }
-                    _ = shutdown.changed() => Ok(None),
-                }
+                tokio::time::timeout(timeout, acceptor.accept(stream))
+                    .await
+                    .map_err(|_| NetworkTransportError::Timeout)?
+                    .map_err(|_| NetworkTransportError::TlsHandshake)
             })
             .await
             .map_err(|_| NetworkTransportError::TlsHandshake)?
         }))??;
-        Ok(handshake.map(|inner| TlsServerStream {
+        Ok(TlsServerStream {
             inner,
             peer,
             io: StreamIo::default(),
-        }))
+        })
     }
 }
 
@@ -4185,6 +4180,56 @@ mod tests {
             let rebound = std::net::TcpListener::bind(address)
                 .expect("controlled TLS shutdown must release the listening socket");
             drop(rebound);
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn a_silent_peer_does_not_hold_up_other_tls_connections() {
+        use tokio_rustls::rustls::pki_types::{CertificateDer, ServerName};
+
+        let certificate = include_bytes!("../testdata/tls-loopback-cert.der").to_vec();
+        let private_key = include_bytes!("../testdata/tls-loopback-key.der").to_vec();
+        let server_config =
+            TlsServerConfig::from_der(vec![certificate], private_key, false).unwrap();
+        let client_config = build_client_tls_config(
+            false,
+            vec![CertificateDer::from(
+                include_bytes!("../testdata/tls-loopback-root.der").to_vec(),
+            )],
+            true,
+        )
+        .unwrap();
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let origin = format!("https://127.0.0.1:{}", address.port());
+        let grant = Arc::new(
+            EffectiveNetworkGrant::from_verified_scopes([origin.clone()], [address.to_string()])
+                .unwrap(),
+        );
+        let outcome = Executor::new().run_with_root(move || {
+            let listener = TlsListener::bind(address, &grant, server_config).unwrap();
+            // Connected first, and never sends a byte.
+            let silent = std::net::TcpStream::connect(address).unwrap();
+            let client_grant = Arc::clone(&grant);
+            let client = spawn(move || {
+                let name = ServerName::IpAddress("127.0.0.1".parse::<IpAddr>().unwrap().into());
+                let stream = TlsClientStream::connect_with_config(
+                    Url::parse(&origin).unwrap(),
+                    client_grant,
+                    name,
+                    client_config,
+                );
+                usize::from(stream.is_ok())
+            });
+            let started = std::time::Instant::now();
+            let (stream, peer) = listener.accept().unwrap();
+            assert!(started.elapsed() < DEFAULT_NETWORK_TIMEOUT / 2);
+            assert_ne!(peer, silent.local_addr().unwrap());
+            assert_eq!(await_task(client), 1);
+            drop(stream);
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));

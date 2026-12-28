@@ -1,0 +1,8 @@
+parallel for at 2
+parallel overflow
+parallel for_each at 2
+parallel map item 2
+parallel filter at 2
+parallel reduce at 2
+Parallel.each at 2
+28

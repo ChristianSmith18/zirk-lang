@@ -73,7 +73,11 @@ fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
         .ok_or_else(|| ApprovalError("the project manifest has no parent directory".into()))?
         .to_path_buf();
     let manifest = project::read_manifest(&manifest_path).map_err(project_error)?;
-    let project_id = project_id(&root, &manifest.name);
+    let script = standalone_script(start, &root, &manifest);
+    let project_id = match &script {
+        Some(script) => script_id(script),
+        None => project_id(&root, &manifest.name),
+    };
     let mut fingerprint = Sha256::new();
     fingerprint.update(b"zirk-permission-approval-v2\0");
     // Direct `requires` declarations describe possible operations, while
@@ -82,7 +86,10 @@ fn context(start: &Path) -> Result<ApprovalContext, ApprovalError> {
     // `.zkinit` without invalidating the exact resource grant it just saved.
     // All other project fields and the full locked dependency graph remain
     // part of the fingerprint.
-    let mut identity_manifest = manifest.clone();
+    let mut identity_manifest = match &script {
+        Some(script) => standalone_manifest(script)?.1,
+        None => manifest.clone(),
+    };
     identity_manifest.requires.clear();
     digest_field(
         &mut fingerprint,
@@ -924,10 +931,10 @@ fn ensure_private_directory(path: &Path) -> Result<(), ApprovalError> {
 pub fn runtime_environment_for_path(
     path: &Path,
 ) -> Result<Option<BTreeMap<String, String>>, ApprovalError> {
-    let Some(project_root) = project_root_for_execution_path(path) else {
+    if project_root_for_execution_path(path).is_none() {
         return standalone_runtime_environment(path);
-    };
-    let context = context(&project_root)?;
+    }
+    let context = context(path)?;
     let manifest_template = project::format_manifest(
         &project::read_manifest(&context.root.join(".zkinit")).map_err(project_error)?,
     );
@@ -1000,11 +1007,44 @@ fn standalone_runtime_environment(
             source_path.display()
         ))
     })?;
-    let root = source_path
+    let (root, manifest) = standalone_manifest(&source_path)?;
+    let manifest_template = project::format_manifest(&manifest);
+    let mut fingerprint = Sha256::new();
+    fingerprint.update(b"zirk-permission-approval-v2\0");
+    digest_field(&mut fingerprint, manifest_template.as_bytes());
+    let manifest_digest = format!("{:x}", fingerprint.finalize());
+    let package_paths = serde_json::to_string(&BTreeMap::<String, Vec<String>>::new())
+        .map_err(|error| ApprovalError(format!("could not encode package provenance: {error}")))?;
+    let mut environment = BTreeMap::new();
+    environment.insert("ZIRK_RUNTIME_PROJECT_ID".into(), script_id(&source_path));
+    environment.insert("ZIRK_RUNTIME_MANIFEST_DIGEST".into(), manifest_digest);
+    environment.insert("ZIRK_RUNTIME_PROJECT_NAME".into(), manifest.name);
+    environment.insert(
+        "ZIRK_RUNTIME_PROJECT_ROOT".into(),
+        root.display().to_string(),
+    );
+    environment.insert(
+        "ZIRK_RUNTIME_MANIFEST".into(),
+        root.join(".zkinit").display().to_string(),
+    );
+    environment.insert("ZIRK_RUNTIME_REQUIRES".into(), String::new());
+    environment.insert("ZIRK_RUNTIME_PACKAGE_PATHS".into(), package_paths);
+    environment.insert("ZIRK_RUNTIME_MANIFEST_TEMPLATE".into(), manifest_template);
+    environment.insert(
+        "ZIRK_RUNTIME_SECURITY_DIR".into(),
+        data_root()?.display().to_string(),
+    );
+    Ok(Some(environment))
+}
+
+/// The directory of a script that belongs to no project, and the manifest
+/// written there once one of its permissions is approved.
+fn standalone_manifest(script: &Path) -> Result<(PathBuf, ProjectManifest), ApprovalError> {
+    let root = script
         .parent()
         .ok_or_else(|| ApprovalError("standalone source has no parent directory".into()))?
         .to_path_buf();
-    let entry = source_path
+    let entry = script
         .file_name()
         .map(PathBuf::from)
         .ok_or_else(|| ApprovalError("standalone source has no file name".into()))?;
@@ -1033,36 +1073,36 @@ fn standalone_runtime_environment(
         environment_permissions: Default::default(),
         network_permissions: Default::default(),
     };
-    let manifest_template = project::format_manifest(&manifest);
-    let mut fingerprint = Sha256::new();
-    fingerprint.update(b"zirk-permission-approval-v2\0");
-    digest_field(&mut fingerprint, manifest_template.as_bytes());
-    let manifest_digest = format!("{:x}", fingerprint.finalize());
-    let package_paths = serde_json::to_string(&BTreeMap::<String, Vec<String>>::new())
-        .map_err(|error| ApprovalError(format!("could not encode package provenance: {error}")))?;
-    let mut environment = BTreeMap::new();
-    environment.insert(
-        "ZIRK_RUNTIME_PROJECT_ID".into(),
-        project_id(&root, &manifest.name),
-    );
-    environment.insert("ZIRK_RUNTIME_MANIFEST_DIGEST".into(), manifest_digest);
-    environment.insert("ZIRK_RUNTIME_PROJECT_NAME".into(), manifest.name);
-    environment.insert(
-        "ZIRK_RUNTIME_PROJECT_ROOT".into(),
-        root.display().to_string(),
-    );
-    environment.insert(
-        "ZIRK_RUNTIME_MANIFEST".into(),
-        root.join(".zkinit").display().to_string(),
-    );
-    environment.insert("ZIRK_RUNTIME_REQUIRES".into(), String::new());
-    environment.insert("ZIRK_RUNTIME_PACKAGE_PATHS".into(), package_paths);
-    environment.insert("ZIRK_RUNTIME_MANIFEST_TEMPLATE".into(), manifest_template);
-    environment.insert(
-        "ZIRK_RUNTIME_SECURITY_DIR".into(),
-        data_root()?.display().to_string(),
-    );
-    Ok(Some(environment))
+    Ok((root, manifest))
+}
+
+/// The script `start` names when `manifest` was only written to record the
+/// permissions of a script. Such a manifest makes its directory no project:
+/// each script there has its own approvals. A directory stands for the entry of
+/// its manifest. A manifest that says anything else is a project, and all of
+/// its files share one approval.
+fn standalone_script(start: &Path, root: &Path, manifest: &ProjectManifest) -> Option<PathBuf> {
+    let entry = root.join(&manifest.entry);
+    let (_, mut generated) = standalone_manifest(&entry).ok()?;
+    if !manifest.name.starts_with("local.") {
+        return None;
+    }
+    // The directory can have been renamed since.
+    generated.name.clone_from(&manifest.name);
+    generated.requires.clone_from(&manifest.requires);
+    if project::format_manifest(&generated) != project::format_manifest(manifest) {
+        return None;
+    }
+    let script = if start
+        .extension()
+        .is_some_and(|extension| extension == "zrk")
+        && !start.is_dir()
+    {
+        start.to_path_buf()
+    } else {
+        entry
+    };
+    Some(script.canonicalize().unwrap_or(script))
 }
 
 fn normalize_project_slug(value: &str) -> String {
@@ -1121,6 +1161,15 @@ fn project_id(root: &Path, name: &str) -> String {
     format!("{:x}", identity.finalize())
 }
 
+/// Identifies a script outside a project by its own path, so that approving one
+/// script approves nothing for its neighbours.
+fn script_id(script: &Path) -> String {
+    let mut identity = Sha256::new();
+    identity.update(b"zirk-permission-script-v1\0");
+    digest_path_field(&mut identity, script);
+    format!("{:x}", identity.finalize())
+}
+
 #[cfg(test)]
 fn scopes(manifest: &ProjectManifest) -> PermissionScopes {
     let application = ResourceScopes {
@@ -1172,6 +1221,17 @@ pub fn revoke(start: &Path) -> Result<(), ApprovalError> {
 /// Removes a project approval from an explicit security directory.
 pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
+    // A running program may be saving an approval; without the directory there
+    // is nothing to wait for.
+    let _lock = match private_storage::lock(security_directory) {
+        Ok(lock) => Some(lock),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not lock the permission approvals: {error}"
+            )));
+        }
+    };
     let consent = load_consent_state(&context, security_directory)?;
     let grant_path = grant_path(
         &security_directory.join("permissions.key"),
@@ -1300,10 +1360,10 @@ pub fn verified_token_in(
 /// Creates the child runtime's authenticated grant token for `zirk run`.
 /// Projects with missing/stale approval receive no token and stay denied.
 pub fn runtime_token_for_path(path: &Path) -> Result<Option<String>, ApprovalError> {
-    let Some(project_path) = project_root_for_execution_path(path) else {
+    if project_root_for_execution_path(path).is_none() {
         return Ok(None);
-    };
-    verified_token(&project_path)
+    }
+    verified_token(path)
 }
 
 fn project_root_for_execution_path(path: &Path) -> Option<PathBuf> {
@@ -1576,6 +1636,59 @@ mod tests {
         assert_eq!(manifest.source_roots, [PathBuf::from(".")]);
         assert!(manifest.requires.is_empty());
         assert_eq!(environment["ZIRK_RUNTIME_PROJECT_NAME"], manifest.name);
+
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn each_standalone_script_has_its_own_approvals() {
+        let root = std::env::temp_dir().join(format!(
+            "zirk-standalone-identity-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(root.join("nested")).unwrap();
+        let [first, second, nested] =
+            ["first.zrk", "second.zrk", "nested/first.zrk"].map(|name| root.join(name));
+        for script in [&first, &second, &nested] {
+            std::fs::write(script, "fn main(): Void {}\n").unwrap();
+        }
+        let identity = |path: &Path| {
+            let environment = runtime_environment_for_path(path).unwrap().unwrap();
+            (
+                environment["ZIRK_RUNTIME_PROJECT_ID"].clone(),
+                environment["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
+            )
+        };
+
+        // Approving the first script writes its manifest, which changes no
+        // identity: neither its own nor the one of another script.
+        let before = [&first, &second, &nested].map(|script| identity(script));
+        let environment = runtime_environment_for_path(&first).unwrap().unwrap();
+        let generated = format!(
+            "{}\nrequires {{\n    filesystem.read;\n}}\n",
+            environment["ZIRK_RUNTIME_MANIFEST_TEMPLATE"].trim_end()
+        );
+        std::fs::write(root.join(".zkinit"), &generated).unwrap();
+        assert_eq!(
+            [&first, &second, &nested].map(|script| identity(script)),
+            before
+        );
+        assert_ne!(before[0].0, before[1].0);
+        assert_ne!(before[0].0, before[2].0);
+        assert_ne!(before[1].0, before[2].0);
+        // Editing the script keeps its approvals, and its directory names it.
+        std::fs::write(&first, "fn main(): Void { }\n// edited\n").unwrap();
+        assert_eq!(identity(&first), before[0]);
+        assert_eq!(identity(&root), before[0]);
+
+        // A manifest somebody wrote makes the directory one project.
+        std::fs::write(root.join(".zkinit"), generated.replace("0.1.0", "0.2.0")).unwrap();
+        assert_eq!(identity(&first), identity(&second));
+        assert_ne!(identity(&first).0, before[0].0);
 
         std::fs::remove_dir_all(root).unwrap();
     }

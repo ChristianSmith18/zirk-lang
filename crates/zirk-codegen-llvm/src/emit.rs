@@ -18,7 +18,7 @@ use inkwell::debug_info::{
     DISubprogram, DIType, DWARFEmissionKind, DWARFSourceLanguage, DebugInfoBuilder,
 };
 use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
-use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue,
     FunctionValue, GlobalValue, InstructionOpcode, IntValue, PointerValue,
@@ -5881,13 +5881,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// index (the chunk's element is recovered *inside* that function, via
     /// an ordinary `ArrayListLoad`, not here).
     ///
-    /// Unlike a branch thunk, there is no scope to fail: the auto-parallel
-    /// lowering only applies to a loop body with no `throw` of its own
-    /// (`Self::block_has_loop_incompatible_control_flow`), so a pending
-    /// exception here can only come from a *called* function's own throw —
-    /// a documented residual gap (`InstKind::ParallelForStart`'s own doc).
-    /// It is still taken unconditionally before returning, so it cannot leak
-    /// into whatever this pool thread runs next.
+    /// An exception the body leaves pending stays so: the runtime takes it
+    /// from this thread and hands it to the one that started the region.
     fn build_parallel_for_thunk(
         &self,
         target: &str,
@@ -5936,14 +5931,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_call(self.functions[target], &args, "parallel_for_body")
             .expect("parallel_for body call");
-
-        self.builder
-            .build_call(
-                self.runtime.take_pending_exception,
-                &[],
-                "parallel_for_drop_exc",
-            )
-            .expect("take_pending_exception");
 
         let zero = i64_type.const_zero();
         self.builder
@@ -19949,20 +19936,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let park = self.context.append_basic_block(function, "safepoint.park");
         let done = self.context.append_basic_block(function, "safepoint.done");
         let byte = self.context.i8_type();
-        let value = self
-            .builder
-            .build_load(
-                byte,
-                self.runtime.stw_requested.as_pointer_value(),
-                "stw_requested",
-            )
-            .expect("read the runtime flag")
-            .into_int_value();
-        value
-            .as_instruction()
-            .expect("a load is an instruction")
-            .set_atomic_ordering(AtomicOrdering::Monotonic)
-            .expect("an atomic load");
+        let value = self.runtime_flag(byte, self.runtime.stw_requested);
         let requested = self
             .builder
             .build_int_compare(IntPredicate::NE, value, byte.const_zero(), "requested")
@@ -19980,17 +19954,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder.position_at_end(done);
     }
 
-    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
-    /// which the generated code reads itself.
-    fn flag_guarded_query(
-        &self,
-        flag: GlobalValue<'ctx>,
-        query: FunctionValue<'ctx>,
-    ) -> IntValue<'ctx> {
-        let word = self.context.i64_type();
+    /// Reads a flag that another thread may write.
+    ///
+    /// It has at most 32 bits. The module has no data layout yet, and LLVM's
+    /// default aligns an `i64` to 4 bytes: an atomic load below its natural
+    /// alignment becomes a call to `__atomic_load`, which only macOS links by
+    /// default, and some 32-bit targets cannot read 64 bits at once at all.
+    fn runtime_flag(&self, ty: IntType<'ctx>, flag: GlobalValue<'ctx>) -> IntValue<'ctx> {
         let value = self
             .builder
-            .build_load(word, flag.as_pointer_value(), "flag")
+            .build_load(ty, flag.as_pointer_value(), "flag")
             .expect("read the runtime flag")
             .into_int_value();
         value
@@ -19998,6 +19971,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("a load is an instruction")
             .set_atomic_ordering(AtomicOrdering::Monotonic)
             .expect("an atomic load");
+        value
+    }
+
+    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
+    /// which the generated code reads itself.
+    fn flag_guarded_query(
+        &self,
+        flag: GlobalValue<'ctx>,
+        query: FunctionValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let word = self.context.i32_type();
+        let value = self.runtime_flag(word, flag);
         let set = self
             .builder
             .build_int_compare(IntPredicate::NE, value, word.const_zero(), "flag.set")

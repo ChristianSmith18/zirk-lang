@@ -210,8 +210,58 @@ pub unsafe extern "C" fn zirk_rt_native_call_check(package: *const std::ffi::c_v
     i32::from(approved || request_resource_for(package, "native.call", NATIVE_RESOURCE))
 }
 
+/// Whether an operation could read or change the signed approvals. No approval
+/// allows that: with the key, a program could approve anything for itself.
+fn reaches_approval_store(capability: &str, resource: &str, operation: Option<&str>) -> bool {
+    static STORE: OnceLock<PathBuf> = OnceLock::new();
+    if !capability.starts_with("filesystem.") {
+        return false;
+    }
+    if let Some(store) = STORE.get() {
+        return reaches_directory(store, resource, operation);
+    }
+    let Some(store) = std::env::var_os("ZIRK_RUNTIME_SECURITY_DIR").map(PathBuf::from) else {
+        return false;
+    };
+    match store.canonicalize() {
+        Ok(canonical) => reaches_directory(STORE.get_or_init(|| canonical), resource, operation),
+        Err(_) => reaches_directory(&store, resource, operation),
+    }
+}
+
+/// Whether `resource` is in `directory`, or `operation` takes the whole tree
+/// at `resource` with `directory` in it.
+fn reaches_directory(directory: &Path, resource: &str, operation: Option<&str>) -> bool {
+    let Ok(resource) = paths::host_path(resource) else {
+        return true;
+    };
+    // The last name of a resource can be spelled in another case than the
+    // entry has, on the hosts that ignore it.
+    let names = |path: &Path| {
+        path.components()
+            .map(|name| name.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let (directory, resource) = (names(directory), names(&resource));
+    resource.starts_with(&directory)
+        || directory.starts_with(&resource)
+            && operation.is_some_and(|operation| {
+                operation.starts_with("directory.copy.")
+                    || operation == "directory.remove_all"
+                    || operation.contains(".move.")
+            })
+}
+
+/// Whether the user can see the question and type the answer. A prompt that
+/// goes to a file or a pipe would take an answer to something never shown.
+fn can_ask(input_is_terminal: bool, errors_are_terminal: bool) -> bool {
+    input_is_terminal && errors_are_terminal
+}
+
 fn request_resource_for(identity: &str, capability: &str, resource: &str) -> bool {
-    if !is_canonical_resource(capability, resource) {
+    if !is_canonical_resource(capability, resource)
+        || reaches_approval_store(capability, resource, None)
+    {
         let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
@@ -228,7 +278,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     if scope_contains(&current.of(identity), capability, resource) {
         return true;
     }
-    if !io::stdin().is_terminal() {
+    if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
@@ -259,8 +309,11 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
         return false;
     }
 
+    let add = |scopes: &mut PermissionScopes| {
+        add_scope(scopes.of_mut(identity), capability, resource);
+    };
     let mut updated = current;
-    add_scope(updated.of_mut(identity), capability, resource);
+    add(&mut updated);
     if identity == APPLICATION_REQUESTER {
         if !add_manifest_requirement(capability) {
             warn_denied(capability, resource, &requester);
@@ -270,7 +323,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
         warn_denied(capability, resource, &requester);
         return false;
     }
-    if persist_scopes(&updated).is_err() {
+    if persist_scope(add).is_err() {
         warn_denied(capability, resource, &requester);
         return false;
     }
@@ -311,6 +364,7 @@ pub fn request_filesystem_operation(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || !is_canonical_resource(capability, resource)
+        || reaches_approval_store(capability, resource, Some(operation))
     {
         let requester = requester_text(&active_requester());
         warn_scoped_denial(capability, resource, operation, extent, &requester);
@@ -337,7 +391,7 @@ pub fn request_filesystem_operation(
         return true;
     }
     let requester = requester_text(&active_requester());
-    if !io::stdin().is_terminal() {
+    if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
     }
@@ -366,8 +420,11 @@ pub fn request_filesystem_operation(
         return false;
     }
 
+    let add = |scopes: &mut PermissionScopes| {
+        scopes.filesystem_operations.insert(requested.clone());
+    };
     let mut updated = current;
-    updated.filesystem_operations.insert(requested);
+    add(&mut updated);
     if should_add_direct_requirement() {
         if !add_manifest_requirement(capability) {
             warn_scoped_denial(capability, resource, operation, extent, &requester);
@@ -377,7 +434,7 @@ pub fn request_filesystem_operation(
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
     }
-    if persist_scopes(&updated).is_err() {
+    if persist_scope(add).is_err() {
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
     }
@@ -933,40 +990,80 @@ fn is_word_byte(byte: u8) -> bool {
     byte.is_ascii_alphanumeric() || byte == b'_'
 }
 
+/// Adds one approval to the saved record of this project.
 #[cfg(not(target_arch = "wasm32"))]
-fn persist_scopes(scopes: &PermissionScopes) -> Result<(), ()> {
+fn persist_scope(add: impl FnOnce(&mut PermissionScopes)) -> Result<(), ()> {
     let project_id = std::env::var("ZIRK_RUNTIME_PROJECT_ID").map_err(|_| ())?;
     let digest = std::env::var("ZIRK_RUNTIME_MANIFEST_DIGEST").map_err(|_| ())?;
     let security = std::env::var("ZIRK_RUNTIME_SECURITY_DIR")
         .map(PathBuf::from)
         .map_err(|_| ())?;
-    private_storage::create_dir_all(&security).map_err(refusal)?;
-    secure_directory(&security)?;
-    let key_path = security.join("permissions.key");
-    let key = load_or_create_key(&key_path)?;
     let declarations = std::env::var_os("ZIRK_RUNTIME_NATIVE_DECLARATIONS_FILE")
         .map(|path| private_storage::read_to_string(Path::new(&path)).map_err(refusal))
         .transpose()?;
-    let signed =
-        SignedPermissionGrant::sign(project_id.clone(), digest.clone(), scopes.clone(), &key)
-            .map_err(|_| ())?;
-    let encoded = signed.encode().map_err(|_| ())?;
+    persist_scope_in(&security, project_id, digest, declarations.as_deref(), add)
+}
+
+/// The record on disk decides what is already approved, not this process: an
+/// approval revoked while the program runs must not come back, and one saved
+/// by another run must not be lost.
+#[cfg(not(target_arch = "wasm32"))]
+fn persist_scope_in(
+    security: &Path,
+    project_id: String,
+    digest: String,
+    declarations: Option<&str>,
+    add: impl FnOnce(&mut PermissionScopes),
+) -> Result<(), ()> {
+    private_storage::create_dir_all(security).map_err(refusal)?;
+    secure_directory(security)?;
+    let _lock = private_storage::lock(security).map_err(refusal)?;
+    let key = load_or_create_key(&security.join("permissions.key"))?;
     let directory = security.join("approvals");
     private_storage::create_dir_all(&directory).map_err(refusal)?;
     secure_directory(&directory)?;
+    let record = directory.join(format!("{project_id}.json"));
+    let mut scopes = saved_scopes(&record, &project_id, &digest, &key)?;
+    add(&mut scopes);
+    let encoded = SignedPermissionGrant::sign(project_id.clone(), digest.clone(), scopes, &key)
+        .and_then(|signed| signed.encode())
+        .map_err(|_| ())?;
     if let Some(declarations) = declarations {
-        let record = declarations_record(&project_id, digest, &declarations, &key)?;
+        let declared = declarations_record(&project_id, digest, declarations, &key)?;
         atomic_replace(
             &directory.join(format!("{project_id}.native.json")),
-            record.as_bytes(),
+            declared.as_bytes(),
             true,
         )?;
     }
-    atomic_replace(
-        &directory.join(format!("{project_id}.json")),
-        encoded.as_bytes(),
-        true,
-    )
+    atomic_replace(&record, encoded.as_bytes(), true)
+}
+
+/// The approvals of the record at `path`. One that is missing, was signed for
+/// another manifest, or does not verify approves nothing.
+#[cfg(not(target_arch = "wasm32"))]
+fn saved_scopes(
+    path: &Path,
+    project_id: &str,
+    digest: &str,
+    key: &[u8],
+) -> Result<PermissionScopes, ()> {
+    let encoded = match private_storage::read_to_string(path) {
+        Ok(encoded) => encoded,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {
+            return Ok(PermissionScopes::default());
+        }
+        Err(error) => {
+            refusal(error);
+            return Err(());
+        }
+    };
+    Ok(SignedPermissionGrant::decode(&encoded)
+        .and_then(|signed| signed.verify(key))
+        .ok()
+        .filter(|saved| saved.project_id() == project_id && saved.manifest_digest() == digest)
+        .map(|saved| saved.scopes().clone())
+        .unwrap_or_default())
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -1039,7 +1136,7 @@ fn append_approval_history(
 }
 
 #[cfg(target_arch = "wasm32")]
-fn persist_scopes(_: &PermissionScopes) -> Result<(), ()> {
+fn persist_scope(_: impl FnOnce(&mut PermissionScopes)) -> Result<(), ()> {
     Err(())
 }
 
@@ -1271,6 +1368,91 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_operation_reaches_the_approval_store() {
+        let store = Path::new("/home/ana/.local/share/zirk/security");
+        let reaches = |resource, operation| reaches_directory(store, resource, operation);
+        for inside in [
+            "/home/ana/.local/share/zirk/security",
+            "/home/ana/.local/share/zirk/security/permissions.key",
+            "/home/ana/.local/share/zirk/SECURITY",
+        ] {
+            assert!(reaches(inside, None), "{inside}");
+            assert!(reaches(inside, Some("directory.entries")), "{inside}");
+        }
+        for whole_tree in [
+            "directory.copy.source",
+            "directory.copy.replace",
+            "directory.move.source",
+            "directory.remove_all",
+            "file.move.source",
+        ] {
+            assert!(reaches("/home/ana", Some(whole_tree)), "{whole_tree}");
+            assert!(!reaches("/home/ana/project", Some(whole_tree)));
+        }
+        assert!(!reaches("/home/ana", Some("directory.entries")));
+        assert!(!reaches("/home/ana/.local/share/zirk/security-notes", None));
+    }
+
+    #[test]
+    fn a_question_nobody_can_see_is_not_asked() {
+        assert!(can_ask(true, true));
+        assert!(!can_ask(true, false));
+        assert!(!can_ask(false, true));
+    }
+
+    #[test]
+    fn saving_an_approval_starts_from_the_record_on_disk() {
+        let security = std::env::temp_dir().join(format!(
+            "zirk-runtime-approvals-{}-{}",
+            std::process::id(),
+            NEXT_TEMP_FILE.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+        ));
+        let (project, digest) = ("a".repeat(64), "b".repeat(64));
+        let save = |digest: &str, name: &str| {
+            persist_scope_in(&security, project.clone(), digest.into(), None, |scopes| {
+                add_scope(
+                    scopes.of_mut(APPLICATION_REQUESTER),
+                    "environment.read",
+                    name,
+                );
+            })
+            .unwrap();
+        };
+        let record = security.join("approvals").join(format!("{project}.json"));
+        let saved = |digest: &str| {
+            let key = load_or_create_key(&security.join("permissions.key")).unwrap();
+            saved_scopes(&record, &project, digest, &key)
+                .unwrap()
+                .of(APPLICATION_REQUESTER)
+                .environment_read
+                .into_iter()
+                .collect::<Vec<_>>()
+        };
+        save(&digest, "FIRST");
+        save(&digest, "SECOND");
+        assert_eq!(saved(&digest), ["FIRST", "SECOND"]);
+
+        // `zirk permissions revoke` while the program runs.
+        std::fs::remove_file(&record).unwrap();
+        save(&digest, "THIRD");
+        assert_eq!(saved(&digest), ["THIRD"]);
+
+        let changed = "c".repeat(64);
+        save(&changed, "FOURTH");
+        assert_eq!(saved(&changed), ["FOURTH"]);
+
+        std::thread::scope(|threads| {
+            for index in 0..8 {
+                let (save, changed) = (&save, &changed);
+                threads.spawn(move || save(changed, &format!("PARALLEL_{index}")));
+            }
+        });
+        assert_eq!(saved(&changed).len(), 9);
+        std::fs::remove_dir_all(&security).unwrap();
     }
 
     #[test]

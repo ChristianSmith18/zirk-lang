@@ -2339,10 +2339,15 @@ pub unsafe extern "C" fn zirk_network_local_connect(endpoint: *const c_void, out
         unsafe { set_out(out, empty_out(1, 0)) };
         return;
     };
-    let Some(grant) = crate::permissions::network_grant_for("network.local.connect", unsafe {
-        endpoint.as_str()
-    })
-    .ok() else {
+    let request =
+        |endpoint: &str| crate::permissions::network_grant_for("network.local.connect", endpoint);
+    let grant = request(unsafe { endpoint.as_str() }).and_then(|grant| {
+        match crate::local_transport::linked_connect_endpoint(unsafe { endpoint.as_str() }) {
+            Some(target) => request(&target),
+            None => Ok(grant),
+        }
+    });
+    let Ok(grant) = grant else {
         unsafe { set_out(out, empty_out(1, 1)) };
         return;
     };

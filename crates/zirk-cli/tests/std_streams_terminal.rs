@@ -719,3 +719,59 @@ main();
     output.wait_for("got second");
     assert!(wait(&mut child).success());
 }
+
+const ASKING: &str = r#"
+import { stdout } from std.io;
+import { Env } from std.environment;
+
+fn main(): Void {
+    stdout.println("ready");
+    Timer.sleep(400ms);
+    match Env.get("ZIRK_PROMPT_TEST") {
+        Ok(_) => stdout.println("allowed");
+        Error(_) => stdout.println("denied");
+    }
+}
+
+main();
+"#;
+
+#[test]
+fn only_an_answer_typed_after_a_visible_question_counts() {
+    let program = build("asking", ASKING);
+
+    let mut pty = Pty::open();
+    let (mut child, output) = pty.spawn(&program, &[]);
+    output.wait_for("ready");
+    pty.send(b"y\n");
+    output.wait_for("[y/N]");
+    std::thread::sleep(Duration::from_millis(500));
+    assert!(
+        child.try_wait().unwrap().is_none(),
+        "text typed before the question answered it: {:?}",
+        output.text()
+    );
+    pty.send(b"n\n");
+    output.wait_for("denied");
+    assert!(wait(&mut child).success());
+
+    let mut pty = Pty::open();
+    let stream = || Stdio::from(pty.terminal.try_clone().unwrap());
+    let mut child = Command::new(&program)
+        .stdin(stream())
+        .stdout(stream())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let output = Transcript::default();
+    output.follow(pty.master.try_clone().unwrap());
+    let errors = Transcript::default();
+    let reader = errors.follow(child.stderr.take().unwrap());
+    output.wait_for("ready");
+    std::thread::sleep(Duration::from_millis(600));
+    pty.send(b"y\n");
+    output.wait_for("denied");
+    assert!(wait(&mut child).success());
+    reader.join().unwrap();
+    assert!(!errors.text().contains("[y/N]"), "{}", errors.text());
+}

@@ -2,6 +2,7 @@
 //! server adapter and its conformance tests.
 
 use percent_encoding::percent_decode_str;
+use std::borrow::Cow;
 
 use crate::http_values::HttpMethod;
 
@@ -155,11 +156,10 @@ impl HttpRouteTable {
             .iter()
             .zip(&request_segments)
             .filter_map(|(segment, request)| match segment {
-                Segment::Parameter(name) => Some((name.clone(), *request)),
+                Segment::Parameter(name) => Some((name.clone(), request.to_string())),
                 Segment::Static(_) => None,
             })
-            .map(|(name, request)| Ok((name, decode_parameter(request)?)))
-            .collect::<Result<Vec<_>, HttpRouteError>>()?;
+            .collect();
         Ok(Some(HttpRouteMatch {
             route_index,
             parameters,
@@ -225,14 +225,16 @@ fn parse_pattern(pattern: &str) -> Result<Vec<Segment>, HttpRouteError> {
             } else if segment.starts_with('*') {
                 Err(HttpRouteError::InvalidPattern)
             } else {
-                Ok(Segment::Static(segment.to_owned()))
+                Ok(Segment::Static(decoded_segment(segment).into_owned()))
             }
         })
         .collect::<Result<Vec<_>, _>>()?;
     Ok(segments)
 }
 
-fn parse_request_path(path: &str) -> Result<Vec<&str>, HttpRouteError> {
+/// The decoded segments of a request path. Static segments and parameters are
+/// both read from them, so one spelling cannot reach a different route.
+fn parse_request_path(path: &str) -> Result<Vec<Cow<'_, str>>, HttpRouteError> {
     if path.len() > MAX_HTTP_ROUTE_PATTERN_BYTES
         || !path.starts_with('/')
         || path.contains(['?', '#', '\\'])
@@ -261,7 +263,12 @@ fn parse_request_path(path: &str) -> Result<Vec<&str>, HttpRouteError> {
     {
         return Err(HttpRouteError::InvalidPath);
     }
-    Ok(segments)
+    Ok(segments.into_iter().map(decoded_segment).collect())
+}
+
+/// Decodes a segment that `unsafe_encoded_path_segment` accepted.
+fn decoded_segment(segment: &str) -> Cow<'_, str> {
+    percent_decode_str(segment).decode_utf8_lossy()
 }
 
 fn unsafe_encoded_path_segment(segment: &str) -> bool {
@@ -307,7 +314,7 @@ fn static_segment_count(segments: &[Segment]) -> usize {
         .count()
 }
 
-fn route_path_matches(pattern: &[Segment], request: &[&str]) -> bool {
+fn route_path_matches(pattern: &[Segment], request: &[Cow<'_, str>]) -> bool {
     pattern.len() == request.len()
         && pattern
             .iter()
@@ -345,24 +352,28 @@ fn valid_percent_escapes(value: &str) -> bool {
     true
 }
 
-fn decode_parameter(value: &str) -> Result<String, HttpRouteError> {
-    let decoded = percent_decode_str(value)
-        .decode_utf8()
-        .map_err(|_| HttpRouteError::InvalidParameter)?;
-    if decoded.is_empty()
-        || decoded == "."
-        || decoded == ".."
-        || decoded.contains(['/', '\\'])
-        || decoded.chars().any(char::is_control)
-    {
-        return Err(HttpRouteError::InvalidParameter);
-    }
-    Ok(decoded.into_owned())
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_encoded_spelling_reaches_the_same_static_route() {
+        let mut routes = HttpRouteTable::new();
+        routes.register(HttpMethod::Get, "/users/:id").unwrap();
+        let reserved = routes.register(HttpMethod::Get, "/users/admin").unwrap();
+        for path in ["/users/admin", "/users/%61dmin", "/%75sers/%61%64min"] {
+            let matched = routes.resolve(HttpMethod::Get, path).unwrap().unwrap();
+            assert_eq!(matched.route_index, reserved, "{path}");
+        }
+        assert_eq!(
+            routes.register(HttpMethod::Get, "/users/%61dmin"),
+            Err(HttpRouteError::DuplicateRoute)
+        );
+        assert_eq!(
+            routes.allowed_methods("/%75sers/x").unwrap(),
+            [HttpMethod::Get]
+        );
+    }
 
     #[test]
     fn method_aware_routes_match_and_decode_parameters() {

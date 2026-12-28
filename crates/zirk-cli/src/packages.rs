@@ -45,6 +45,8 @@ struct Resolver {
     requires: BTreeMap<String, BTreeSet<project::Capability>>,
     /// The package whose dependencies are being resolved.
     importer: Importer,
+    /// The origin of the next manifest to resolve.
+    origin: Origin,
     /// Who first asked for each package.
     requests: BTreeMap<String, Request>,
     /// The content resolved for each package, and where each artifact is.
@@ -57,6 +59,17 @@ struct Importer {
     name: String,
     /// The relative paths an artifact declares are those of its build.
     is_artifact: bool,
+    origin: Origin,
+}
+
+/// Where the manifest being resolved came from, which limits what it can name.
+#[derive(Default, Clone)]
+struct Origin {
+    /// The root of the acquired package its paths must stay in. `None` for
+    /// the project and the packages it names by path.
+    boundary: Option<PathBuf>,
+    /// It came over the network, so it cannot name a repository on this host.
+    network: bool,
 }
 
 struct Request {
@@ -136,6 +149,7 @@ pub(crate) fn resolve_project(
         warnings: Vec::new(),
         requires: BTreeMap::new(),
         importer: Importer::default(),
+        origin: Origin::default(),
         requests: BTreeMap::new(),
         contents: HashMap::new(),
         artifacts: BTreeMap::new(),
@@ -1091,6 +1105,7 @@ impl Resolver {
         let importer = Importer {
             name: manifest.name.clone(),
             is_artifact: importer_is_artifact,
+            origin: self.origin.clone(),
         };
         let dev_dependencies = include_root_dev_dependencies
             .then(|| manifest.dev_dependencies.values())
@@ -1118,6 +1133,7 @@ impl Resolver {
             return self.check_same_request(importer_root, dependency, &locator, &existing);
         }
 
+        self.check_source(importer_root, dependency)?;
         let (package_root, revision) = self.materialize(importer_root, dependency)?;
         let package_manifest = project::read_manifest(&package_root.join(".zkinit"))?;
         if package_manifest.kind != ProjectKind::Package {
@@ -1205,7 +1221,66 @@ impl Resolver {
             .insert(dependency.name.clone(), package_manifest.requires.clone());
 
         if self.visited.insert(dependency.name.clone()) {
+            self.origin = self.origin_of(dependency, &package_root, artifact);
             self.resolve_dependencies(&package_root, &package_manifest, false, artifact)?;
+        }
+        Ok(())
+    }
+
+    /// The origin of a package the current importer names.
+    fn origin_of(&self, dependency: &Dependency, root: &Path, artifact: bool) -> Origin {
+        let importer = &self.importer.origin;
+        let (acquired, network) = match &dependency.source {
+            DependencySource::Local(_) | DependencySource::Vendored(_) => (artifact, false),
+            DependencySource::Git(repository) => (true, !is_local_repository(repository)),
+            DependencySource::Registry(registry) => (
+                true,
+                self.registries
+                    .get(registry)
+                    .is_none_or(|endpoint| local_registry_path(endpoint).is_none()),
+            ),
+        };
+        Origin {
+            boundary: if acquired {
+                Some(root.to_path_buf())
+            } else {
+                importer.boundary.clone()
+            },
+            network: importer.network || network,
+        }
+    }
+
+    /// Refuses a source an acquired package may not name: a path outside its
+    /// own files, or a repository on this host.
+    fn check_source(
+        &self,
+        importer_root: &Path,
+        dependency: &Dependency,
+    ) -> Result<(), ProjectError> {
+        let origin = &self.importer.origin;
+        let refused = match &dependency.source {
+            DependencySource::Local(path) | DependencySource::Vendored(path) => {
+                match &origin.boundary {
+                    None => false,
+                    Some(boundary) => {
+                        let boundary = boundary.canonicalize().map_err(|error| {
+                            ProjectError(format!("could not resolve package root: {error}"))
+                        })?;
+                        !resolve_local_path(importer_root, path, &dependency.name)?
+                            .starts_with(boundary)
+                    }
+                }
+            }
+            DependencySource::Git(repository) => origin.network && is_local_repository(repository),
+            DependencySource::Registry(_) => false,
+        };
+        if refused {
+            return Err(ProjectError(format!(
+                "package `{}` names dependency `{}` at `{}`, which is outside the package; a package that was not written in this project can only name its own files or a remote source",
+                self.importer.name,
+                dependency.name,
+                project::dependency_locator(&dependency.source)
+            )));
         }
         Ok(())
     }
@@ -1368,7 +1443,7 @@ impl Resolver {
             if verify_cached_package(&cached, dependency, old).is_ok() {
                 return Ok((cached, Some(revision.into())));
             }
-            return self.clone_git_revision(dependency, repository, revision);
+            return self.clone_git_revision(dependency, repository, revision, Some(old));
         }
 
         let revision = dependency.revision.as_deref().ok_or_else(|| {
@@ -1377,7 +1452,7 @@ impl Resolver {
                 dependency.name
             ))
         })?;
-        self.clone_git_revision(dependency, repository, revision)
+        self.clone_git_revision(dependency, repository, revision, None)
     }
 
     fn clone_git_revision(
@@ -1385,8 +1460,15 @@ impl Resolver {
         dependency: &Dependency,
         repository: &str,
         requested_revision: &str,
+        locked: Option<&LockedPackage>,
     ) -> Result<(PathBuf, Option<String>), ProjectError> {
         let (staged_repo, revision) = self.checkout_git(repository, requested_revision)?;
+        if let Some(lock) = locked
+            && let Err(error) = verify_locked_checkout(&staged_repo, &revision, dependency, lock)
+        {
+            let _ = fs::remove_dir_all(&staged_repo);
+            return Err(error);
+        }
         self.install_git_checkout(dependency, &staged_repo, revision)
     }
 
@@ -1423,7 +1505,10 @@ impl Resolver {
         git_command()
             .arg("-C")
             .arg(git_path(&staged_repo))
-            .args(["checkout", "--quiet", "--detach", requested_revision])
+            // A lock made on one platform must verify on another.
+            .args(["-c", "core.autocrlf=false"])
+            .args(["checkout", "--quiet", "--detach"])
+            .arg(git_commit_name(requested_revision))
             .stdout(Stdio::null())
             .output()
             .map_err(|error| ProjectError(format!("could not start Git: {error}")))
@@ -2252,6 +2337,10 @@ pub(crate) fn verify_locked_registry_package(
     )
 }
 
+fn is_local_repository(repository: &str) -> bool {
+    repository.starts_with("file:")
+}
+
 fn local_artifact_path(source: &DependencySource) -> Option<&Path> {
     match source {
         DependencySource::Local(path) | DependencySource::Vendored(path)
@@ -2305,6 +2394,37 @@ fn verify_cached_package(
         )));
     }
     Ok(())
+}
+
+/// Requires a new checkout to hold exactly the commit and sources in the lock.
+fn verify_locked_checkout(
+    checkout: &Path,
+    revision: &str,
+    dependency: &Dependency,
+    lock: &LockedPackage,
+) -> Result<(), ProjectError> {
+    let matches = lock
+        .revision
+        .as_deref()
+        .is_some_and(|locked| locked.eq_ignore_ascii_case(revision))
+        && verify_cached_package(checkout, dependency, lock).is_ok();
+    if matches {
+        return Ok(());
+    }
+    Err(ProjectError(format!(
+        "Git repository for `{}` does not match the commit and integrity value in `zirk.lock`; the lock and the package cache were not changed. If you trust the new contents, run `zirk install --update`",
+        dependency.name
+    )))
+}
+
+/// Names a full object id as a commit object, because Git gives a branch with
+/// the same name priority over the bare id.
+fn git_commit_name(revision: &str) -> String {
+    if matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("{revision}^{{commit}}")
+    } else {
+        revision.to_owned()
+    }
 }
 
 fn install_cached_tree(
@@ -2574,6 +2694,29 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_from_the_network_cannot_name_a_repository_on_this_host() {
+        let dependency = |source| Dependency {
+            name: "acme.other".into(),
+            source,
+            constraint: String::new(),
+            revision: Some("v1".into()),
+            integrity: None,
+        };
+        let local = dependency(DependencySource::Git("file:///srv/other".into()));
+        let mut resolver = Resolver::default();
+        assert!(resolver.check_source(Path::new("."), &local).is_ok());
+
+        let remote = dependency(DependencySource::Git("https://code.example/a".into()));
+        resolver.importer.origin = resolver.origin_of(&remote, Path::new("."), false);
+        assert!(resolver.check_source(Path::new("."), &local).is_err());
+        assert!(resolver.check_source(Path::new("."), &remote).is_ok());
+        // What it names by path inherits that.
+        let nested = dependency(DependencySource::Local("nested".into()));
+        resolver.importer.origin = resolver.origin_of(&nested, Path::new("."), false);
+        assert!(resolver.check_source(Path::new("."), &local).is_err());
+    }
     use ring::signature::KeyPair as _;
 
     fn package(root: &Path, name: &str, version: &str) {
@@ -4461,6 +4604,92 @@ mod tests {
         let refreshed_revision = refreshed.packages["acme.moving"].revision.as_ref().unwrap();
         assert_ne!(refreshed_revision, &original_revision);
         assert!(old_cache.join(".zkinit").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locked_git_dependency_is_restored_exactly_or_not_at_all() {
+        let root = scratch("git-locked-restore");
+        let repository = root.join("upstream");
+        package(&repository, "acme.pinned", "1.0.0");
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "zirk-test@example.invalid"]);
+        git(&["config", "user.name", "Zirk Test"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "first package revision"]);
+        git(&["tag", "v1.0.0"]);
+
+        let consumer = root.join("consumer");
+        fs::create_dir_all(&consumer).unwrap();
+        let repository_url = file_url(&repository);
+        let require = |revision: &str| {
+            fs::write(
+                consumer.join(".zkinit"),
+                format!(
+                    "project {{ name: \"app\"; version: \"0.1.0\"; type: application; }}\ndependencies {{ acme.pinned: {{ from: \"git+{repository_url}\"; rev: \"{revision}\"; }} }}\n"
+                ),
+            )
+            .unwrap();
+        };
+        require("v1.0.0");
+        let first = install_project(&consumer, false).unwrap();
+        let locked = first.packages["acme.pinned"].clone();
+        let revision = locked.revision.clone().unwrap();
+        let lock_path = consumer.join("zirk.lock");
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        let cache = consumer.join(".zirk/packages");
+
+        // The default branch of the repository now has the name of the commit.
+        fs::write(
+            repository.join("src/package.zrk"),
+            "share class Api { fn changed(): Void { } }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "second package revision"]);
+        let branch = format!("refs/heads/{revision}");
+        git(&["update-ref", &branch, "HEAD"]);
+        git(&["symbolic-ref", "HEAD", &branch]);
+
+        fs::remove_dir_all(&cache).unwrap();
+        let restored = install_project(&consumer, false).unwrap();
+        assert_eq!(restored.packages["acme.pinned"], locked);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+
+        // A full commit id in the manifest names that commit, also on update.
+        require(&revision);
+        let updated = install_project(&consumer, true).unwrap();
+        assert_eq!(updated.packages["acme.pinned"].revision, locked.revision);
+        assert_eq!(updated.packages["acme.pinned"].hash, locked.hash);
+
+        // Contents that differ from the lock change neither lock nor cache.
+        let other = format!("sha256:{}", "a".repeat(64));
+        let altered = fs::read_to_string(&lock_path)
+            .unwrap()
+            .replace(&locked.hash, &other);
+        assert!(altered.contains(&other));
+        fs::write(&lock_path, &altered).unwrap();
+        fs::remove_dir_all(&cache).unwrap();
+        let error = install_project(&consumer, false).unwrap_err().to_string();
+        assert!(
+            error.contains("does not match the commit and integrity value"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), altered);
+        assert!(!cache.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
