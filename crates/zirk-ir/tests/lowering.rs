@@ -5376,3 +5376,24 @@ fn comparing_a_long_chain_of_enums_builds_one_function_per_type() {
         .count();
     assert_eq!(built, types);
 }
+
+/// How many places in `main` raise a failure of their own.
+fn native_raises(body: &str) -> usize {
+    instructions(&main_body(body))
+        .iter()
+        .filter(
+            |kind| matches!(kind, InstKind::Call { callee, .. } if callee.starts_with("$raise$")),
+        )
+        .count()
+}
+
+#[test]
+fn a_nan_check_stands_for_the_operations_it_reads() {
+    let names = "mut a: Float64 = 1.0f; mut b: Float64 = 2.0f; mut c: Float64 = 3.0f;\n";
+    assert_eq!(native_raises(&format!("{names}a = a + b * c;")), 1);
+    assert_eq!(native_raises(&format!("{names}a = a * b + c * a + b;")), 1);
+    // What runs after the product may fail its own way, so it is checked first.
+    assert_eq!(native_raises(&format!("{names}a = a * b + c.sqrt();")), 3);
+    // A comparison does not hand a `NaN` on.
+    assert_eq!(native_raises(&format!("{names}inmut low = a * b < c;")), 1);
+}

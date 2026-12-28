@@ -6029,6 +6029,8 @@ impl CollectionLikeElement for ast::Arg {
 }
 
 struct FunctionLowering<'a> {
+    /// Set while lowering an operand whose `NaN` the reading operation checks.
+    nan_covered: bool,
     module: &'a mut Module,
     checked: &'a CheckedProgram,
     declarations: &'a HashMap<&'a str, &'a ast::FnDecl>,
@@ -6507,6 +6509,7 @@ impl<'a> FunctionLowering<'a> {
         enum_instance_base: u32,
     ) -> Self {
         Self {
+            nan_covered: false,
             module,
             checked,
             declarations,
@@ -12058,7 +12061,16 @@ impl<'a> FunctionLowering<'a> {
                 {
                     return result;
                 }
+                // Whether the operation reading this one checks for `NaN`, which
+                // then stands for this one too.
+                let nan_covered = std::mem::take(&mut self.nan_covered);
+                let checks_nan = is_checked_on_nan(e.op)
+                    && matches!(self.type_of(expr, expr.span()), IrType::Float(_));
+                self.nan_covered = checks_nan
+                    && self.is_float_arithmetic(&e.left)
+                    && self.cannot_fail_but_on_nan(&e.right);
                 let left = self.lower_expr(&e.left);
+                self.nan_covered = checks_nan && self.is_float_arithmetic(&e.right);
                 let right = self.lower_expr(&e.right);
 
                 if e.op == ast::BinaryOp::Sub
@@ -12218,6 +12230,10 @@ impl<'a> FunctionLowering<'a> {
 
                 if operand_type == IrType::Decimal {
                     return self.lower_decimal_binary(op, left, right, span);
+                }
+                if nan_covered {
+                    let result_type = op.result_type(operand_type);
+                    return self.emit(InstKind::Binary { op, left, right }, result_type, span);
                 }
 
                 self.emit_checked_binary(op, left, right, operand_type, span)
@@ -23921,6 +23937,30 @@ impl<'a> FunctionLowering<'a> {
             IrType::Int(IntWidth::I64),
             span,
         )
+    }
+
+    /// Whether `expr` is one of the built-in operations on `Float` that
+    /// hand a `NaN` operand on as their result and check for it.
+    fn is_float_arithmetic(&mut self, expr: &ast::Expr) -> bool {
+        matches!(expr, ast::Expr::Binary(e)
+            if is_checked_on_nan(e.op) && self.operator_method_of(e).is_none())
+            && matches!(self.type_of(expr, expr.span()), IrType::Float(_))
+    }
+
+    /// Whether evaluating `expr` can do nothing anyone sees but raise
+    /// `FloatNanError`: it reads names and literals and does `Float`
+    /// arithmetic on them. An operation before it may then leave its `NaN`
+    /// to a check after it, since no position goes with that error.
+    fn cannot_fail_but_on_nan(&mut self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Path(_) | ast::Expr::Float(_) | ast::Expr::Int(_) => true,
+            ast::Expr::Binary(e) => {
+                self.is_float_arithmetic(expr)
+                    && self.cannot_fail_but_on_nan(&e.left)
+                    && self.cannot_fail_but_on_nan(&e.right)
+            }
+            _ => false,
+        }
     }
 
     /// `NaN` guard (D10): after a `Float` arithmetic operation runs (unlike
@@ -43314,6 +43354,17 @@ fn is_string_operator(left: IrType, right: IrType, op: ast::BinaryOp) -> bool {
         (IrType::String, IrType::String, ast::BinaryOp::Add)
             | (IrType::String, IrType::Int(_), ast::BinaryOp::Mul)
             | (IrType::Int(_), IrType::String, ast::BinaryOp::Mul)
+    )
+}
+
+fn is_checked_on_nan(op: ast::BinaryOp) -> bool {
+    matches!(
+        op,
+        ast::BinaryOp::Add
+            | ast::BinaryOp::Sub
+            | ast::BinaryOp::Mul
+            | ast::BinaryOp::Div
+            | ast::BinaryOp::Rem
     )
 }
 

@@ -1,0 +1,35 @@
+// A `NaN` made inside an expression is reported by the whole of it, and before
+// anything after the operation that made it can be observed.
+import { stdout } from std.io;
+
+fn seen(value: Float64): Float64 {
+    stdout.println("evaluated");
+    return value;
+}
+
+fn main(): Void {
+    inmut infinity: Float64 = 1.0f / 0.0f;
+    inmut zero: Float64 = 0.0f;
+    try {
+        stdout.println(1.0f + infinity * zero);
+    } catch FloatNanError(e) {
+        stdout.println("right operand");
+    }
+    try {
+        stdout.println(infinity * zero + zero * zero + 1.0f);
+    } catch FloatNanError(e) {
+        stdout.println("left operand");
+    }
+    try {
+        stdout.println(infinity * zero + seen(1.0f));
+    } catch FloatNanError(e) {
+        stdout.println("before the call");
+    }
+    try {
+        stdout.println((infinity - infinity) / 2.0f < 1.0f);
+    } catch FloatNanError(e) {
+        stdout.println("before the comparison");
+    }
+}
+
+main();
