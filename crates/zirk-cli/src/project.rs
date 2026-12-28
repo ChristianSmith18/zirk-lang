@@ -2644,6 +2644,37 @@ generators {
     }
 
     #[test]
+    fn a_dependency_name_is_never_a_path() {
+        let read = |name: &str| {
+            parse_manifest(&format!(
+                "project {{ name: \"app\"; version: \"0.1.0\"; type: application; }}\ndependencies {{ {}: \"=1.0.0\"; }}\n",
+                serde_json::Value::from(name)
+            ))
+        };
+        for name in ["http", "acme.http-client", "acme_models.v2"] {
+            assert!(
+                read(name).unwrap().dependencies.contains_key(name),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            "..",
+            "../up",
+            "a/../../b",
+            "/tmp/x",
+            "a\\b",
+            "C:x",
+            ".git",
+            "a..b",
+            "-a",
+        ] {
+            let error = read(name).unwrap_err().to_string();
+            assert!(error.contains("dependency name"), "{name:?}: {error}");
+        }
+    }
+
+    #[test]
     fn generator_validation_checks_exact_lock_identity_and_resolves_paths_inside_project() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
