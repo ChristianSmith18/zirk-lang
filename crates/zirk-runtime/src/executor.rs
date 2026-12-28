@@ -1759,7 +1759,8 @@ fn drive(terminate_on_deadline: bool) {
                 Some(task) => NextStep::Run(task),
                 None if exec.all_tasks_terminal()
                     && !regions_outstanding
-                    && pool_shutdown_finished =>
+                    && (pool_shutdown_finished
+                        || (!pool_shutdown_started && !managed_pool_is_running())) =>
                 {
                     NextStep::Done
                 }
@@ -1861,6 +1862,16 @@ fn drive(terminate_on_deadline: bool) {
 #[cfg(not(test))]
 fn begin_managed_pool_shutdown() -> std::thread::JoinHandle<()> {
     std::thread::spawn(crate::managed_blocking::shutdown_managed_pool)
+}
+
+#[cfg(not(test))]
+fn managed_pool_is_running() -> bool {
+    crate::managed_blocking::managed_pool_is_running()
+}
+
+#[cfg(test)]
+fn managed_pool_is_running() -> bool {
+    true
 }
 
 #[cfg(test)]
