@@ -4201,6 +4201,8 @@ fn compile_time_helper_dependencies(
     let mut dependencies = reachable
         .into_iter()
         .filter(|index| *index != entry_index)
+        // Built by the compiler, not a helper of the source.
+        .filter(|index| !zirk_ir::is_native_raiser(&module.functions[*index].name))
         .map(|index| {
             let function = &module.functions[index];
             CompileTimeFunctionIdentity {
