@@ -3395,7 +3395,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let map_is_empty = module.add_function(
         symbols::MAP_IS_EMPTY,
-        context.bool_type().fn_type(&[ptr.into()], false),
+        i32.fn_type(&[ptr.into()], false),
         external,
     );
     let map_set = module.add_function(
@@ -3425,21 +3425,17 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let set_contains_word = module.add_function(
         symbols::SET_CONTAINS_WORD,
-        context
-            .bool_type()
-            .fn_type(&[ptr.into(), i64.into()], false),
+        i32.fn_type(&[ptr.into(), i64.into()], false),
         external,
     );
     let map_contains_key = module.add_function(
         symbols::MAP_CONTAINS_KEY,
-        context
-            .bool_type()
-            .fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
+        i32.fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
         external,
     );
     let map_get = module.add_function(
         symbols::MAP_GET,
-        context.bool_type().fn_type(
+        i32.fn_type(
             &[ptr.into(), ptr.into(), i64.into(), ptr.into(), i64.into()],
             false,
         ),
@@ -3447,9 +3443,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let map_remove = module.add_function(
         symbols::MAP_REMOVE,
-        context
-            .bool_type()
-            .fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
+        i32.fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
         external,
     );
     let map_clear = module.add_function(
@@ -3816,7 +3810,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let set_is_empty = module.add_function(
         symbols::SET_IS_EMPTY,
-        context.bool_type().fn_type(&[ptr.into()], false),
+        i32.fn_type(&[ptr.into()], false),
         external,
     );
     let set_add = module.add_function(
@@ -3828,16 +3822,12 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let set_contains = module.add_function(
         symbols::SET_CONTAINS,
-        context
-            .bool_type()
-            .fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
+        i32.fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
         external,
     );
     let set_remove = module.add_function(
         symbols::SET_REMOVE,
-        context
-            .bool_type()
-            .fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
+        i32.fn_type(&[ptr.into(), ptr.into(), i64.into()], false),
         external,
     );
     let set_clear = module.add_function(
