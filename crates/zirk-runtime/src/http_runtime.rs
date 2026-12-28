@@ -6818,23 +6818,13 @@ fn serve_http1_request(
     let connection_task = crate::network_future::spawn_on_reactor(async move {
         connection.await.map_err(|_| HttpRuntimeError::Protocol)
     });
+    // The longest a connection may take to hand over a request or to refuse
+    // one: its headers, its body, and the refusal.
+    let deadline = timeouts.response_headers + transfer_timeout + transfer_timeout;
     let Some((request, accepted, response_tx, cancellation, expired)) =
-        crate::network_future::block_on_current(request_rx.recv()).map_err(
-            |error| match error {
-                crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-                crate::network_future::NetworkFutureError::CapacityExceeded => {
-                    HttpRuntimeError::Transport
-                }
-            },
-        )?
+        within_limit(deadline, request_rx.recv())?
     else {
-        let result = crate::network_future::block_on_current(connection_task)
-            .map_err(|error| match error {
-                crate::network_future::NetworkFutureError::Cancelled => HttpRuntimeError::Cancelled,
-                crate::network_future::NetworkFutureError::CapacityExceeded => {
-                    HttpRuntimeError::Transport
-                }
-            })?
+        let result = within_limit(transfer_timeout, connection_task)?
             .map_err(|_| HttpRuntimeError::Protocol);
         if rejected.load(std::sync::atomic::Ordering::Acquire) {
             return Err(HttpRuntimeError::Protocol);
