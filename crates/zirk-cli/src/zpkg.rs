@@ -4081,6 +4081,23 @@ fn collect_package_documentation(
         let relative = path
             .strip_prefix(root)
             .map_err(|_| ProjectError("documentation path escaped package root".into()))?;
+/// What `path` itself is, if it exists. A link is refused: it could publish a
+/// file from outside the package.
+#[cfg(feature = "backend")]
+fn documentation_kind(path: &Path) -> Result<Option<std::fs::FileType>, ProjectError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(ProjectError(format!(
+            "package documentation `{}` is a symbolic link; replace it with a copy of the file",
+            path.display()
+        ))),
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ProjectError(format!(
+            "could not inspect package documentation: {error}"
+        ))),
+    }
+}
+
         let relative = normalize_relative_path(relative)?;
         let package_path = format!("docs/{}", relative.display());
         validate_entry_path(&package_path)?;
@@ -4095,7 +4112,7 @@ fn collect_package_documentation(
         directory: &Path,
         entries: &mut BTreeMap<String, (String, Vec<u8>)>,
     ) -> Result<(), ProjectError> {
-        if !directory.exists() {
+        if documentation_kind(directory)?.is_none() {
             return Ok(());
         }
         let mut stack = vec![directory.to_path_buf()];
@@ -4126,7 +4143,7 @@ fn collect_package_documentation(
     read_tree(root, &root.join("docs"), entries)?;
     for name in ["README.md", "LICENSE", "LICENSE.md", "COPYING"] {
         let path = root.join(name);
-        if path.is_file() {
+        if documentation_kind(&path)?.is_some_and(|kind| kind.is_file()) {
             let bytes = std::fs::read(&path).map_err(|error| {
                 ProjectError(format!("could not read package documentation: {error}"))
             })?;
