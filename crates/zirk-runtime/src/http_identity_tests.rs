@@ -502,3 +502,66 @@ fn http3_presents_the_identity_only_to_listed_origins() {
         assert_eq!(crate::executor::await_task(server), 1);
     });
 }
+
+#[test]
+fn a_shared_http2_client_reads_a_compressed_response() {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let mut config = tokio_rustls::rustls::ServerConfig::builder()
+        .with_no_client_auth()
+        .with_single_cert(
+            vec![CertificateDer::from(SERVER.to_vec())],
+            PrivateKeyDer::try_from(SERVER_KEY.to_vec()).unwrap(),
+        )
+        .unwrap();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(config));
+    std::thread::spawn(move || {
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async move {
+                use tokio::io::AsyncReadExt;
+                let mut coded = Vec::new();
+                async_compression::tokio::bufread::GzipEncoder::new(&b"hello"[..])
+                    .read_to_end(&mut coded)
+                    .await
+                    .unwrap();
+                let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                let (socket, _) = listener.accept().await.unwrap();
+                let tls = acceptor.accept(socket).await.unwrap();
+                let service = hyper::service::service_fn(move |_| {
+                    let mut response = hyper::Response::new(Full::new(Bytes::from(coded.clone())));
+                    response
+                        .headers_mut()
+                        .insert("content-encoding", "gzip".parse().unwrap());
+                    std::future::ready(Ok::<_, std::convert::Infallible>(response))
+                });
+                let _ = hyper::server::conn::http2::Builder::new(TokioExecutor::new())
+                    .serve_connection(TokioIo::new(tls), service)
+                    .await;
+            });
+    });
+    let origin = format!("https://127.0.0.1:{port}");
+    run(move || {
+        let mut client = pool(HttpProtocolPreference::Http2, None, &[]);
+        let grant =
+            Arc::new(EffectiveNetworkGrant::from_verified_scopes([origin.clone()], []).unwrap());
+        let mut request =
+            HttpRequestValues::new(HttpMethod::Get, Url::parse(&format!("{origin}/")).unwrap());
+        client
+            .ensure_shared_connection(&request, Arc::clone(&grant))
+            .unwrap();
+        let sender = client
+            .prepare_shared_http2(&mut request, &grant)
+            .unwrap()
+            .expect("a shared HTTP/2 connection");
+        let response = sender.send(request, &grant, client.timeouts());
+        assert_eq!(
+            response.map(|response| response.body),
+            Ok(b"hello".to_vec())
+        );
+    });
+}

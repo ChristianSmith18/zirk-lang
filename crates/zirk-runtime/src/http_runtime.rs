@@ -1749,7 +1749,9 @@ async fn run_http2_request(
                 raw.extend_from_slice(&chunk);
             }
         }
-        let (headers, mut body, _decoder) = decode_response_body(
+        // This runs on the reactor, so it awaits the decoder instead of
+        // blocking a Zirk task on it.
+        let (headers, mut body, starting) = begin_decoding(
             headers,
             HttpStreamingBody::Buffered {
                 bytes: Bytes::from(raw),
