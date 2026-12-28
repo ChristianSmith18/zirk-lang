@@ -70,6 +70,11 @@ pub fn take() -> Option<i32> {
     SIGNAL_STATE.take()
 }
 
+/// Whether [`take`] would return a signal.
+pub(crate) fn is_pending() -> bool {
+    SIGNAL_STATE.pending.load(Ordering::Acquire) != 0
+}
+
 pub fn reset() {
     SIGNAL_STATE.reset();
     SHUTDOWN_GRACE_NANOS.store(DEFAULT_GRACE_NANOS, Ordering::Release);

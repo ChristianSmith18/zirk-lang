@@ -858,7 +858,7 @@ pub unsafe extern "C" fn zirk_rt_scope_cancel(scope: u64) {
     executor::scope_cancel_current(task::ScopeId::from_bits(scope));
 }
 
-/// Runs the join-or-cancel-and-clean protocol for `scope`, yielding until every
+/// Runs the join-or-cancel-and-clean protocol for `scope`, suspended until every
 /// registered branch is terminal, then re-raises a primary branch failure into
 /// the pending-exception slot and returns.
 ///
@@ -871,7 +871,7 @@ pub unsafe extern "C-unwind" fn zirk_rt_scope_exit(scope: u64) -> bool {
     let scope = task::ScopeId::from_bits(scope);
     loop {
         match executor::scope_exit_poll(scope) {
-            None => executor::yield_now(),
+            None => executor::park_in_scope_exit(scope),
             Some(primary_failure) => {
                 if let Some(bits) = primary_failure {
                     // Re-raise the branch's exception into this frame; the
@@ -901,7 +901,7 @@ pub unsafe extern "C" fn zirk_rt_scope_exit_collect_all(scope: u64) -> bool {
     let scope = task::ScopeId::from_bits(scope);
     loop {
         match executor::scope_exit_collect_all_poll(scope) {
-            None => executor::yield_now(),
+            None => executor::park_in_scope_exit(scope),
             Some(()) => return true,
         }
     }
