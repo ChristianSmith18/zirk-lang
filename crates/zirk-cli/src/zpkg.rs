@@ -2673,6 +2673,17 @@ fn validate_api_range(
     Ok(())
 }
 
+/// Whether text from a package can only name a declaration or a type when it is
+/// placed in generated source: it cannot end a statement, open a block, a
+/// string or a comment, or start another line.
+pub(crate) fn is_source_reference_text(value: &str) -> bool {
+    value.chars().all(|character| {
+        character.is_alphanumeric()
+            || matches!(character, '_' | '-' | ' ')
+            || "$.:,?&|<>()[]".contains(character)
+    })
+}
+
 fn validate_portable_framework_metadata(
     metadata: &PortableFrameworkMetadata,
     package: &str,
@@ -2692,6 +2703,8 @@ fn validate_portable_framework_metadata(
         if reference.package != package
             || reference.module.is_empty()
             || reference.declaration.is_empty()
+            || !is_source_reference_text(&reference.module)
+            || !is_source_reference_text(&reference.declaration)
             || reference.source_anchor.is_empty()
             || !matches!(
                 reference.visibility.as_str(),
@@ -4068,19 +4081,6 @@ fn normalize_relative_path(path: &Path) -> Result<PathBuf, ProjectError> {
     Ok(normalized)
 }
 
-#[cfg(feature = "backend")]
-fn collect_package_documentation(
-    root: &Path,
-    entries: &mut BTreeMap<String, (String, Vec<u8>)>,
-) -> Result<(), ProjectError> {
-    fn read_file(
-        root: &Path,
-        path: &Path,
-        entries: &mut BTreeMap<String, (String, Vec<u8>)>,
-    ) -> Result<(), ProjectError> {
-        let relative = path
-            .strip_prefix(root)
-            .map_err(|_| ProjectError("documentation path escaped package root".into()))?;
 /// What `path` itself is, if it exists. A link is refused: it could publish a
 /// file from outside the package.
 #[cfg(feature = "backend")]
@@ -4098,6 +4098,19 @@ fn documentation_kind(path: &Path) -> Result<Option<std::fs::FileType>, ProjectE
     }
 }
 
+#[cfg(feature = "backend")]
+fn collect_package_documentation(
+    root: &Path,
+    entries: &mut BTreeMap<String, (String, Vec<u8>)>,
+) -> Result<(), ProjectError> {
+    fn read_file(
+        root: &Path,
+        path: &Path,
+        entries: &mut BTreeMap<String, (String, Vec<u8>)>,
+    ) -> Result<(), ProjectError> {
+        let relative = path
+            .strip_prefix(root)
+            .map_err(|_| ProjectError("documentation path escaped package root".into()))?;
         let relative = normalize_relative_path(relative)?;
         let package_path = format!("docs/{}", relative.display());
         validate_entry_path(&package_path)?;
@@ -6283,6 +6296,66 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    #[test]
+    fn package_documentation_never_follows_a_link() {
+        let root = std::env::temp_dir().join(format!(
+            "zirk-zpkg-docs-{}-{}",
+            std::process::id(),
+            NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let package = root.join("package");
+        std::fs::create_dir_all(package.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("outside/private"), "private").unwrap();
+        std::fs::write(package.join("README.md"), "readme").unwrap();
+        std::fs::write(package.join("docs/guide.md"), "guide").unwrap();
+        let mut entries = BTreeMap::new();
+        collect_package_documentation(&package, &mut entries).unwrap();
+        assert_eq!(
+            entries.keys().collect::<Vec<_>>(),
+            ["README.md", "docs/docs/guide.md"]
+        );
+
+        for (name, target) in [("LICENSE", "outside/private"), ("docs", "outside")] {
+            let _ = std::fs::remove_dir_all(package.join(name));
+            std::os::unix::fs::symlink(root.join(target), package.join(name)).unwrap();
+            let mut entries = BTreeMap::new();
+            let error = collect_package_documentation(&package, &mut entries)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("symbolic link"), "{name}: {error}");
+            std::fs::remove_file(package.join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_placed_in_generated_source_can_only_name_things() {
+        for name in [
+            "User",
+            "User.save(String, Int32?)",
+            "models.user-row",
+            "Año",
+            "List<A> | B",
+        ] {
+            assert!(is_source_reference_text(name), "{name}");
+        }
+        for text in [
+            "a;b",
+            "a{b",
+            "a}b",
+            "a\nb",
+            "a\"b",
+            "a/*b",
+            "a//b",
+            "a=b",
+            "a\u{2028}b",
+        ] {
+            assert!(!is_source_reference_text(text), "{text:?}");
+        }
     }
 
     #[cfg(feature = "backend")]
