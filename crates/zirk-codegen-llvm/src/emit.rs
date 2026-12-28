@@ -16228,9 +16228,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 None
             }
             ir::InstKind::SafepointPoll => {
-                self.builder
-                    .build_call(self.runtime.safepoint_poll, &[], "")
-                    .expect("zirk_rt_safepoint_poll");
+                self.safepoint_poll();
                 None
             }
             ir::InstKind::JobWait { job, result } => {
@@ -19322,6 +19320,47 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
     /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
     /// which the generated code reads itself.
+    /// Parks for a collection only while one is being requested.
+    fn safepoint_poll(&self) {
+        let function = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .expect("a poll is inside a function");
+        let park = self.context.append_basic_block(function, "safepoint.park");
+        let done = self.context.append_basic_block(function, "safepoint.done");
+        let byte = self.context.i8_type();
+        let value = self
+            .builder
+            .build_load(
+                byte,
+                self.runtime.stw_requested.as_pointer_value(),
+                "stw_requested",
+            )
+            .expect("read the runtime flag")
+            .into_int_value();
+        value
+            .as_instruction()
+            .expect("a load is an instruction")
+            .set_atomic_ordering(AtomicOrdering::Monotonic)
+            .expect("an atomic load");
+        let requested = self
+            .builder
+            .build_int_compare(IntPredicate::NE, value, byte.const_zero(), "requested")
+            .expect("compare the runtime flag");
+        self.builder
+            .build_conditional_branch(requested, park, done)
+            .expect("branch on the runtime flag");
+        self.builder.position_at_end(park);
+        self.builder
+            .build_call(self.runtime.safepoint_poll, &[], "")
+            .expect("zirk_rt_safepoint_poll");
+        self.builder
+            .build_unconditional_branch(done)
+            .expect("rejoin after the poll");
+        self.builder.position_at_end(done);
+    }
+
     fn flag_guarded_query(
         &self,
         flag: GlobalValue<'ctx>,

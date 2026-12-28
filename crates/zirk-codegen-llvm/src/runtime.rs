@@ -511,6 +511,8 @@ pub mod symbols {
     pub const PENDING_THREADS: &str = "ZIRK_RT_PENDING_THREADS";
     /// Zero until a task is asked to cancel.
     pub const CANCEL_REQUESTED: &str = "ZIRK_RT_CANCEL_REQUESTED";
+    /// Set while a stop-the-world collection waits for every mutator.
+    pub const STW_REQUESTED: &str = "ZIRK_RT_STW_REQUESTED";
     /// Consulted on entry to every function lowered from source.
     pub const STACK_EXHAUSTED: &str = "zirk_rt_stack_exhausted";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
@@ -1069,6 +1071,7 @@ pub struct Runtime<'ctx> {
     pub pending_threads: GlobalValue<'ctx>,
     /// Read before calling [`Self::is_cancelled`].
     pub cancel_requested: GlobalValue<'ctx>,
+    pub stw_requested: GlobalValue<'ctx>,
     /// `zirk_rt_stack_exhausted`: the function-entry stack check.
     pub stack_exhausted: FunctionValue<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
@@ -2915,6 +2918,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
     );
     let pending_threads = module.add_global(context.i64_type(), None, symbols::PENDING_THREADS);
     let cancel_requested = module.add_global(context.i64_type(), None, symbols::CANCEL_REQUESTED);
+    let stw_requested = module.add_global(context.i8_type(), None, symbols::STW_REQUESTED);
     let stack_exhausted = module.add_function(
         symbols::STACK_EXHAUSTED,
         context.bool_type().fn_type(&[], false),
@@ -4403,6 +4407,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         is_cancelled,
         pending_threads,
         cancel_requested,
+        stw_requested,
         stack_exhausted,
         cancel_shield_enter,
         cancel_shield_exit,
