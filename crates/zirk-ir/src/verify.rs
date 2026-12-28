@@ -8626,6 +8626,37 @@ fn verify_instruction(
                 ));
             }
         }
+        InstKind::MapFind { receiver, key } => {
+            let (expected_key, value) = if let Some(IrType::Map(id)) = type_of(receiver) {
+                module
+                    .map_types
+                    .get(id as usize)
+                    .copied()
+                    .unwrap_or((IrType::Void, IrType::Void))
+            } else {
+                (IrType::Void, IrType::Void)
+            };
+            let expected = match value {
+                IrType::Nullable(_) => value,
+                _ => Nullable::of(value).map_or(IrType::Void, IrType::Nullable),
+            };
+            if inst.ty != expected {
+                report(format!(
+                    "{position}: MapFind declares {}, expected {}",
+                    inst.ty.as_str(),
+                    expected.as_str()
+                ));
+            }
+            if let Some(ty) = type_of(key)
+                && ty != expected_key
+            {
+                report(format!(
+                    "{position}: MapFind key is {}, expected {}",
+                    ty.as_str(),
+                    expected_key.as_str()
+                ));
+            }
+        }
         InstKind::MapRemove { receiver, key } => {
             expect(inst.ty, IrType::Boolean, position, "MapRemove", report);
             let expected_key = if let Some(IrType::Map(id)) = type_of(receiver) {

@@ -1,0 +1,20 @@
+256 0 127 255
+256 255 55
+-1 1 false
+true false true
+true false 2
+-2 3 -7
+true false false
+2 still yes no
+2 true false
+1 2 false
+2 2 3
+true false 2
+-1 5 -1
+one none
+4967 4967 12495847
+order 1 2 4 5 7 3
+500 value 1500 value 1999
+{1: 11, 2: 12}
+map changed during iteration
+set changed during iteration

@@ -485,6 +485,50 @@ pub unsafe extern "C" fn zirk_rt_set_add_typed(
     0
 }
 
+/// `zirk_rt_set_add_typed` with the element, at most eight bytes widened with
+/// zeros, in a register.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_set_add_word(set: *mut c_void, value: u64) -> i32 {
+    if set.is_null() {
+        return 0;
+    }
+    let body = unsafe { &mut *body(set) };
+    if !body.elements.fast() {
+        return unsafe { add_word_general(set, value) };
+    }
+    match body.elements.set_word(value, 0) {
+        Ok(added) => {
+            body.structural_version = body.structural_version.wrapping_add(added as u64);
+            added as i32
+        }
+        Err(()) => 2,
+    }
+}
+
+#[inline(never)]
+unsafe fn add_word_general(set: *mut c_void, value: u64) -> i32 {
+    let size = unsafe { (*body(set)).element_size };
+    unsafe { zirk_rt_set_add_typed(set, value.to_le_bytes().as_ptr(), size) }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_set_contains_word(set: *mut c_void, value: u64) -> i32 {
+    if set.is_null() {
+        return 0;
+    }
+    let body = unsafe { &*body(set) };
+    if !body.elements.fast() {
+        return unsafe { contains_word_general(set, value) };
+    }
+    body.elements.find_word(value).is_some() as i32
+}
+
+#[inline(never)]
+unsafe fn contains_word_general(set: *mut c_void, value: u64) -> i32 {
+    let size = unsafe { (*body(set)).element_size };
+    unsafe { zirk_rt_set_contains_typed(set, value.to_le_bytes().as_ptr(), size) }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_set_version(set: *mut c_void) -> u64 {
     if set.is_null() {
@@ -756,6 +800,23 @@ unsafe fn set_elements_snapshot(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn word_entry_points_answer_with_and_without_removed_elements() {
+        let set = zirk_rt_set_new();
+        unsafe {
+            assert_eq!(zirk_rt_set_add_word(set, 7), 1);
+            assert_eq!(zirk_rt_set_add_word(set, 7), 0);
+            assert_eq!(zirk_rt_set_add_word(set, 8), 1);
+            assert_eq!(zirk_rt_set_contains_word(set, 7), 1);
+            assert_eq!(zirk_rt_set_remove(set, 7), 1);
+            assert_eq!(zirk_rt_set_contains_word(set, 7), 0);
+            assert_eq!(zirk_rt_set_contains_word(set, 8), 1);
+            assert_eq!(zirk_rt_set_add_word(set, 7), 1);
+            assert_eq!(zirk_rt_set_contains_word(set, 7), 1);
+        }
+        assert_eq!(zirk_rt_set_length(set), 2);
+    }
 
     #[test]
     fn set_operations_preserve_word_value_semantics() {

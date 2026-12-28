@@ -3381,6 +3381,13 @@ pub enum InstKind {
         receiver: Operand,
         key: Operand,
     },
+    /// The value of `key`, or null when the map has no such key, found with one
+    /// search. Its type is the map's value type made nullable; a value that is
+    /// itself nullable is returned as stored.
+    MapFind {
+        receiver: Operand,
+        key: Operand,
+    },
     /// `map.remove(key)` — returns `Boolean`.
     MapRemove {
         receiver: Operand,
@@ -4295,7 +4302,9 @@ impl InstKind {
                 key,
                 value,
             } => vec![receiver, key, value],
-            InstKind::MapContainsKey { receiver, key } => vec![receiver, key],
+            InstKind::MapContainsKey { receiver, key } | InstKind::MapFind { receiver, key } => {
+                vec![receiver, key]
+            }
             InstKind::MapGet { receiver, key } => vec![receiver, key],
             InstKind::MapRemove { receiver, key } => vec![receiver, key],
             InstKind::SetAdd { receiver, value }
