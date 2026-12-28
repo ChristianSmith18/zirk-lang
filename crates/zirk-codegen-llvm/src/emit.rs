@@ -33,6 +33,8 @@ use zirk_ir as ir;
 use zirk_runtime_core::collections::CollectionHashEq;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
+mod levels;
+
 fn uses_direct_text_collection_snapshot(capability: &CollectionHashEq) -> bool {
     match capability {
         CollectionHashEq::Text(_) => true,
@@ -669,12 +671,24 @@ fn emit_inner<'ctx>(
         })
         .collect();
 
+    // The levels of the self-recursive ones among them, outermost first.
+    let mut levels = HashMap::new();
+    for function in &module.functions {
+        if let Some(&(_, passed)) = passing.get(function.name.as_str()) {
+            let variants = (1..=levels::plan(context, module, function))
+                .map(|level| levels::declare(context, &llvm, passed, &function.name, level))
+                .collect::<Vec<_>>();
+            levels.insert(function.name.as_str(), variants);
+        }
+    }
+
     for function in &module.functions {
         let subprogram = debug
             .as_ref()
             .filter(|_| !function.span.is_empty())
             .map(|debug| debug.function(function, functions[&function.name]));
-        let emitter = |stack_limit| FunctionEmitter {
+        let emitter = |stack_limit, recursive| FunctionEmitter {
+            recursive,
             context,
             passing: &passing,
             cycle: passing.get(function.name.as_str()).map(|&(cycle, _)| cycle),
@@ -704,10 +718,27 @@ fn emit_inner<'ctx>(
             has_gc_frame: false,
             blocks: HashMap::new(),
         };
-        emitter(None).emit(function, functions[&function.name]);
+        emitter(None, None).emit(function, functions[&function.name]);
         if let Some(&(_, variant)) = passing.get(function.name.as_str()) {
-            let limit = variant.get_last_param().expect("the stack limit");
-            emitter(Some(limit.into_int_value())).emit(function, variant);
+            // The checked body, then each level: `depth` counts them.
+            let levels = &levels[function.name.as_str()];
+            let bodies = std::iter::once(variant).chain(levels.iter().copied());
+            for (depth, body) in bodies.enumerate() {
+                let next = levels.get(depth).copied();
+                let recursive = (!levels.is_empty()).then(|| levels::Recursive {
+                    next: next.unwrap_or(variant),
+                    next_is_level: next.is_some(),
+                    own: variant,
+                    is_level: depth > 0,
+                    pending: None,
+                });
+                // A level's last parameter is where it reports; the limit
+                // is the one before.
+                let limit = body
+                    .get_nth_param(variant.count_params() - 1)
+                    .expect("the stack limit");
+                emitter(Some(limit.into_int_value()), recursive).emit(function, body);
+            }
         }
     }
 
@@ -2201,6 +2232,8 @@ struct FunctionEmitter<'ctx, 'a> {
     cycle: Option<usize>,
     /// The limit this variant was handed.
     stack_limit: Option<IntValue<'ctx>>,
+    /// How this variant of a self-recursive function differs.
+    recursive: Option<levels::Recursive<'ctx>>,
     strings: &'a [PointerValue<'ctx>],
     /// The literals of the current block that are only concatenated, which
     /// need no `String` of their own.
@@ -2378,6 +2411,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             self.slots.insert(ir::SlotId(index as u32), pointer);
             self.slot_types.insert(ir::SlotId(index as u32), slot.ty);
         }
+        self.open_level();
 
         // Collection/channel helpers take element values by pointer. Keep one
         // scratch slot per static helper instruction in the entry frame so a
@@ -2630,6 +2664,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         self.context,
                     ));
                 }
+                self.note_effects(&instruction.kind, &function.name);
                 self.emit_instruction(instruction);
             }
 
@@ -9713,19 +9748,26 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
 
-            ir::InstKind::HasPendingException => Some(
-                self.flag_guarded_query(
-                    self.runtime.pending_threads,
-                    self.runtime.has_pending_exception,
-                )
-                .into(),
-            ),
+            ir::InstKind::HasPendingException => Some(self.has_pending_exception().into()),
 
-            ir::InstKind::StackExhausted => Some(self.stack_exhausted().into()),
+            // A level's frame is part of the one already checked.
+            ir::InstKind::StackExhausted if self.is_level() => {
+                Some(self.context.bool_type().const_zero().into())
+            }
+
+            ir::InstKind::StackExhausted => {
+                self.checked_entry();
+                Some(self.stack_exhausted().into())
+            }
 
             ir::InstKind::IsCancelled => Some(
-                self.flag_guarded_query(self.runtime.cancel_requested, self.runtime.is_cancelled)
-                    .into(),
+                self.when_maybe_pending(|emitter| {
+                    emitter.flag_guarded_query(
+                        emitter.runtime.cancel_requested,
+                        emitter.runtime.is_cancelled,
+                    )
+                })
+                .into(),
             ),
             ir::InstKind::CancelShieldEnter => {
                 self.builder
@@ -9907,11 +9949,17 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         target = variant;
                         arguments.push(self.current_stack_limit().into());
                     }
-                    let call = self
-                        .builder
-                        .build_call(target, &arguments, "call")
-                        .expect("function call");
-                    call.try_as_basic_value().basic()
+                    match self.recursive {
+                        Some(recursive) if recursive.next_is_level && target == recursive.own => {
+                            self.call_level(recursive.next, &arguments)
+                        }
+                        _ => self
+                            .builder
+                            .build_call(target, &arguments, "call")
+                            .expect("function call")
+                            .try_as_basic_value()
+                            .basic(),
+                    }
                 }
             }
 
@@ -19990,6 +20038,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.query_when(set, query, &[])
     }
 
+    /// Tells the optimizer that `branch` almost never takes its first target,
+    /// so that it lays the other out as the straight path.
+    fn expect_false(&self, branch: inkwell::values::InstructionValue<'ctx>) {
+        let weight = |value| self.context.i32_type().const_int(value, false).into();
+        let weights = self.context.metadata_node(&[
+            self.context.metadata_string("branch_weights").into(),
+            weight(1),
+            weight(2000),
+        ]);
+        branch
+            .set_metadata(weights, self.context.get_kind_id("prof"))
+            .expect("weigh a branch");
+    }
+
     /// `query(arguments)` when `condition` holds, and "no" otherwise.
     fn query_when(
         &self,
@@ -20004,9 +20066,11 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let function = before.get_parent().expect("a block has a function");
         let ask = self.context.append_basic_block(function, "flag.ask");
         let done = self.context.append_basic_block(function, "flag.done");
-        self.builder
+        let branch = self
+            .builder
             .build_conditional_branch(condition, ask, done)
             .expect("branch on the condition");
+        self.expect_false(branch);
 
         self.builder.position_at_end(ask);
         let answer = self
@@ -20236,11 +20300,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
             ir::Terminator::Return(None) => {
                 self.pop_gc_frame();
+                self.report_failure(false);
                 self.builder.build_return(None).expect("empty return");
             }
             ir::Terminator::Return(Some(operand)) => {
                 let value = self.operand(*operand);
                 self.pop_gc_frame();
+                self.report_failure(false);
                 self.builder
                     .build_return(Some(&value as &dyn BasicValue))
                     .expect("return with a value");
@@ -20257,6 +20323,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .get_type()
                     .get_return_type()
                     .map(|ty| ty.const_zero());
+                self.report_failure(true);
                 self.builder
                     .build_return(result.as_ref().map(|value| value as &dyn BasicValue))
                     .expect("return cancellation marker");

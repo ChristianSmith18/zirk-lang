@@ -1,0 +1,77 @@
+import { stdout } from std.io;
+
+// A cancellation that arrives while a self-recursive task is deep in its own
+// levels leaves every one of them, running each cleanup, and ends promptly.
+fn walk(n: Int64, depth: Int64, open: List<Int64>): Int64 {
+    if depth == 0 {
+        if n % 64 == 0 {
+            Timer.sleep(1ms);
+        }
+        return 1;
+    }
+    open.add(depth);
+    try {
+        return walk(n * 2, depth - 1, open) + walk(n * 2 + 1, depth - 1, open);
+    } finally {
+        open.remove(open.length - 1);
+    }
+    return 0;
+}
+
+fn chain(depth: Int64, open: List<Int64>): Int64 {
+    if depth == 0 {
+        Timer.sleep(10s);
+        return 0;
+    }
+    open.add(depth);
+    try {
+        return chain(depth - 1, open) + 1;
+    } finally {
+        open.remove(open.length - 1);
+    }
+    return 0;
+}
+
+fn wide(): Void {
+    inmut open: List<Int64> = [];
+    try {
+        stdout.println(walk(1, 40, open));
+    } finally {
+        stdout.println("wide left {open.length} open");
+    }
+}
+
+fn deep(): Void {
+    inmut open: List<Int64> = [];
+    try {
+        stdout.println(chain(200, open));
+    } finally {
+        stdout.println("deep left {open.length} open");
+    }
+}
+
+fn cancel_and_report(first: Job<Void>, second: Job<Void>): Boolean {
+    Timer.sleep(30ms);
+    first.cancel();
+    Timer.sleep(30ms);
+    second.cancel();
+    return true;
+}
+
+fn main(): Void {
+    concurrent {
+        inmut first = spawn {
+            wide();
+        };
+        inmut second = spawn {
+            deep();
+        };
+        inmut stop = spawn cancel_and_report(first, second);
+        _ = first;
+        _ = second;
+        _ = stop;
+    }
+    stdout.println("done");
+}
+
+main();

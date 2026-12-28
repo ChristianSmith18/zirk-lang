@@ -1,0 +1,310 @@
+import { stdout } from std.io;
+
+// Self-recursive functions run several activations in one frame in release
+// builds; every failure must still leave each of them as a call would.
+class Boom implements Throwable {
+    inmut at: Int64;
+
+    construct(at: Int64) {
+        this.at = at;
+    }
+
+    message(): String {
+        return "boom {this.at}";
+    }
+
+    code(): String {
+        return "BOOM";
+    }
+
+    cause(): Error? {
+        return null;
+    }
+
+    stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+class Pair {
+    sum: Int64;
+    depth: Int64;
+
+    construct(sum: Int64, depth: Int64) {
+        this.sum = sum;
+        this.depth = depth;
+    }
+}
+
+class Node {
+    left: Node?;
+    right: Node?;
+
+    construct(left: Node?, right: Node?) {
+        this.left = left;
+        this.right = right;
+    }
+}
+
+// Overflows in the activations whose depth is `at`.
+fn spike(n: Int64, at: Int64): Int64 {
+    mut bonus: Int64 = 0;
+    if n == at {
+        bonus = 9223372036854775807;
+    }
+    if n == 0 {
+        return bonus + 1;
+    }
+    return spike(n - 1, at) + spike(n - 1, at) + bonus;
+}
+
+fn sink(n: Int64, at: Int64): Int64 throws Boom {
+    if n == at {
+        throw Boom(n);
+    }
+    if n == 0 {
+        return 0;
+    }
+    return sink(n - 1, at) + 1;
+}
+
+// Catches at one depth and cleans up at every one.
+fn guarded(n: Int64, at: Int64, catch_at: Int64, seen: List<Int64>): Int64 throws Boom {
+    if n == at {
+        throw Boom(n);
+    }
+    if n == 0 {
+        return 0;
+    }
+    if n == catch_at {
+        try {
+            return guarded(n - 1, at, catch_at, seen) + 1;
+        } catch Boom(e) {
+            stdout.println("caught {e.message()} at {n}");
+            return 100;
+        }
+    }
+    try {
+        return guarded(n - 1, at, catch_at, seen) + 1;
+    } finally {
+        seen.add(n);
+    }
+    return 0;
+}
+
+fn visit(n: Int64, path: Int64, seen: List<Int64>): Void {
+    if n == 0 {
+        seen.add(path);
+        return;
+    }
+    visit(n - 1, path * 2, seen);
+    visit(n - 1, path * 2 + 1, seen);
+}
+
+fn tribonacci(n: Int64): Int64 {
+    if n < 3 {
+        return n;
+    }
+    return tribonacci(n - 1) + tribonacci(n - 2) + tribonacci(n - 3);
+}
+
+fn halves(n: Int64): Float64 {
+    if n < 2 {
+        return 1.0 as Float64;
+    }
+    return halves(n - 1) / (2.0 as Float64) + halves(n - 2);
+}
+
+fn last_even(n: Int64): Int64? {
+    if n <= 0 {
+        return null;
+    }
+    inmut deeper = last_even(n - 3);
+    if deeper != null {
+        return deeper;
+    }
+    if n % 2 == 0 {
+        return n;
+    }
+    return last_even(n - 4);
+}
+
+fn span(n: Int64): Pair {
+    if n < 2 {
+        return Pair(n, n);
+    }
+    inmut left = span(n - 1);
+    inmut right = span(n - 2);
+    return Pair(left.sum + right.sum, left.depth + 1);
+}
+
+fn ackermann(m: Int64, n: Int64): Int64 {
+    if m == 0 {
+        return n + 1;
+    }
+    if n == 0 {
+        return ackermann(m - 1, 1);
+    }
+    return ackermann(m - 1, ackermann(m, n - 1));
+}
+
+fn grow(n: Int64): Node {
+    if n == 0 {
+        return Node(null, null);
+    }
+    return Node(grow(n - 1), grow(n - 1));
+}
+
+fn count(node: Node?): Int64 {
+    inmut here = node ?? Node(null, null);
+    mut total: Int64 = 1;
+    if here.left != null {
+        total = total + count(here.left);
+    }
+    if here.right != null {
+        total = total + count(here.right);
+    }
+    return total;
+}
+
+fn text(n: Int64): String {
+    if n == 0 {
+        return "";
+    }
+    return "{text(n - 1)}{n % 10}{text(n - 1)}";
+}
+
+fn queens(row: Int64, size: Int64, columns: List<Int64>): Int64 {
+    if row == size {
+        return 1;
+    }
+    mut found: Int64 = 0;
+    mut column: Int64 = -1;
+    while column + 1 < size {
+        column = column + 1;
+        mut free = true;
+        mut other: Int64 = 0;
+        for used in columns {
+            if used == column || used - column == row - other || column - used == row - other {
+                free = false;
+            }
+            other = other + 1;
+        }
+        if free {
+            columns.add(column);
+            found = found + queens(row + 1, size, columns);
+            columns.remove(columns.length - 1);
+        }
+    }
+    return found;
+}
+
+fn endless(n: Int64): Int64 {
+    return endless(n + 1) + 1;
+}
+
+fn forked(n: Int64): Int64 {
+    if n < 0 {
+        return 0;
+    }
+    return forked(n + 1) + forked(n + 2);
+}
+
+fn straight(): String {
+    try {
+        return "{endless(0)}";
+    } catch StackOverflowError(e) {
+        return e.code();
+    }
+}
+
+fn overflowed(): String {
+    inmut first = straight();
+    try {
+        return "{forked(0)}";
+    } catch StackOverflowError(e) {
+        return "{first} {e.code()}";
+    }
+}
+
+fn deeper(n: Int64): Int64 {
+    return deeper(n + 1) + 1;
+}
+
+fn threaded(): Int64 {
+    try {
+        return deeper(0);
+    } catch StackOverflowError(e) {
+        return -7;
+    }
+}
+
+fn main(): Void {
+    for at in 0..8 {
+        try {
+            stdout.println(spike(6, at as Int64));
+        } catch ArithmeticOverflowError(e) {
+            stdout.println("overflow {at}");
+        }
+    }
+
+    for at in 0..10 {
+        try {
+            stdout.println(sink(8, at as Int64));
+        } catch Boom(e) {
+            stdout.println(e.message());
+        }
+    }
+
+    for at in 0..6 {
+        for catch_at in 1..10 {
+            inmut seen: List<Int64> = [];
+            try {
+                stdout.println(guarded(9, at as Int64, catch_at as Int64, seen));
+            } catch Boom(e) {
+                stdout.println(e.message());
+            }
+            mut order: Int64 = 0;
+            for depth in seen {
+                order = order * 10 + depth;
+            }
+            stdout.println(order);
+        }
+    }
+
+    inmut leaves: List<Int64> = [];
+    visit(6, 1, leaves);
+    mut mixed: Int64 = 0;
+    for leaf in leaves {
+        mixed = mixed * 3 % 1000003 + leaf;
+    }
+    stdout.println("{leaves.length} {mixed}");
+
+    stdout.println(tribonacci(20));
+    stdout.println(halves(20));
+    stdout.println(last_even(31) ?? -1);
+    stdout.println(last_even(1) ?? -1);
+    inmut pair = span(18);
+    stdout.println("{pair.sum} {pair.depth}");
+    stdout.println(ackermann(2, 9));
+    stdout.println(ackermann(3, 6));
+
+    mut kept: Int64 = 0;
+    for round in 0..40 {
+        kept = kept + count(grow(12));
+    }
+    stdout.println(kept);
+    stdout.println(text(6).length);
+    inmut columns: List<Int64> = [];
+    stdout.println(queens(0, 7, columns));
+
+    stdout.println(overflowed());
+    stdout.println(Thread.run(threaded));
+    inmut::strict items: List<Int32> = [1];
+    mut tasks = Concurrent.each(items, (item: Int32): String => overflowed());
+    for code in tasks {
+        stdout.println("task {code}");
+    }
+}
+
+main();
