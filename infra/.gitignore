@@ -1,0 +1,10 @@
+# This repository is public: whatever names a project, an account, or a run stays on this computer.
+/settings.env
+/results/
+.terraform/
+*.tfstate
+*.tfstate.*
+*.tfplan
+*.tfvars
+crash.log
+crash.*.log

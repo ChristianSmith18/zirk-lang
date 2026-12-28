@@ -1,6 +1,6 @@
 ## Why
 
-A local revision can only be tested on macOS arm64. Linux and Windows results come from GitHub Actions, which needs the code pushed to a public repository and takes about 1 h 35 min on Linux and 2 h on Windows. Revisions that are not ready to publish therefore reach their first Linux or Windows run too late.
+A local revision can only be tested on macOS arm64. Linux and Windows results come from GitHub Actions, which needs the code pushed and takes about 1 h 35 min on Linux and 2 h on Windows. Revisions that are not ready to share therefore reach their first Linux or Windows run too late.
 
 ## What Changes
 

@@ -5,7 +5,7 @@ See proposal.md for the motivation. Facts that shape the approach:
 - `ci.yml` is the executable reference for the toolchain: LLVM 20.1.8, Rust 1.97.1, Python 3.14 for the HTTP/3 peer, and on Windows a third-party LLVM build plus the MSVC tools.
 - In the successful run of 27 December 2026, on four-core runners, the workspace test step took 76 minutes on Linux and 85 on Windows. It uses `--test-threads=1` because LLVM keeps process-wide state, so extra cores do not help as it stands.
 - A `target/` directory reaches 9 to 29 GB.
-- The repository is public, and the revision under test may not be.
+- The repository is public, the revision under test may not be, and the cloud project may be shared.
 - `git archive` of the tree is about 180 MB compressed, of which about 7 MB remain without `releases/`.
 
 ## Goals / Non-Goals
@@ -23,19 +23,20 @@ The owner chose it. It also fits best: a VM accepts `max_run_duration` with `ins
 ```
 infra/
   README.md
-  scripts/     terraform.sh  platform-tests.sh
+  settings.env.example
+  scripts/     terraform.sh  platform-tests.sh  tests/
   guest/       linux.sh  windows.ps1  suite.sh  nextest.toml
   terraform/
     modules/   project-services  network  results-bucket  test-vm
-    envs/tests/  versions, backend, providers, variables, main, outputs
+    envs/tests/  versions, variables, main, outputs, tests/
 ```
-This follows the owner's reference: small modules, one root per environment, a GCS backend, Terraform through its Docker image, and a README that states what exists. Unlike the reference, `backend.hcl` and `terraform.tfvars` are git-ignored with `.example` files, because this repository is public. No default names a project or an account.
+This follows the owner's reference: small modules, one root per environment, a GCS backend, Terraform through its Docker image, and a README that states what exists. Unlike the reference, nothing in Git names a project or an account, because this repository is public: one git-ignored `settings.env` holds both, and the scripts pass them to Terraform, state bucket included.
 
 ### Permanent base, temporary machines
 The network, the service account, and the bucket stay between runs and cost almost nothing. Machines come from a `systems` variable that defaults to empty. A plain `apply` therefore creates none, and also removes any left over. Recreating accounts and bindings on every run was rejected: Google Cloud takes minutes to propagate them.
 
 ### Four independent stops
-1. The machine deletes itself after uploading results, on success or failure. Its account can delete only that instance.
+1. The machine deletes itself after uploading results, on success or failure. Its account can manage only that instance.
 2. If that call fails, it powers off, which ends compute and licence charges.
 3. `max_run_duration` deletes it at 150 minutes. This needs neither the guest nor the Mac.
 4. The local command applies an empty `systems` when results arrive.
@@ -53,7 +54,9 @@ A failed test is retried once and reported as flaky, never as a plain pass. Loop
 Order: build, interpreter harness, Clippy, workspace tests, documentation tests, HTTP/3 runtime tests, HTTP/3 peer script, optimized build. A failed step does not stop the later ones. Formatting and licences are skipped because they do not depend on the platform.
 
 ### Private transfer
-The local command exports the commit with `git archive`, without history and without `releases/`, and uploads it to the bucket. The bucket has uniform access, public access prevention, no soft delete, and deletes objects after three days. The machines have their own network with no inbound rule, so there is no SSH or RDP. They hold a temporary address only to download tools. A `git bundle` over SSH was considered; it would need an open tunnel and a Mac that stays awake.
+The local command exports the commit with `git archive`, without history and without `releases/`, and uploads one copy for each machine. A machine deletes its copy as soon as it has read it, before it installs anything, so the code stays in the bucket for a few minutes whatever happens later. The local command deletes the results once it has downloaded them. Expiry, one day for code and three for results, only covers a failure of both.
+
+The bucket has uniform access, public access prevention, and no soft delete. Its policy replaces the default one, which lets every project editor and viewer read it. Project owners and accounts with storage roles on the whole project can still read it, so a shared project needs the owner's consent first. The machines have their own network with no inbound rule, so there is no SSH or RDP. They hold a temporary address only to download tools. A `git bundle` over SSH was considered; it would need an open tunnel and a Mac that stays awake.
 
 ### Tests run as an ordinary user
 Linux uses a normal account, because root bypasses the permission checks under test. Windows uses a new local administrator through a scheduled task, like GitHub's runners, instead of the system account. Its password is random, stays on the machine, and disappears with it.
@@ -68,9 +71,9 @@ Scripts require the project and the account in a git-ignored settings file and p
 
 - [Parallel tests show failures that serial CI does not] → Timing tests run alone, one retry, and flaky tests are listed separately.
 - [Windows setup takes 15 to 20 minutes per run] → Accepted for now. A saved image would cost storage every month; revisit if runs become frequent.
-- [A new project has a low CPU quota, or a trial account that cannot create Windows machines] → `check` reads quota before anything is created, and the README says so.
+- [A new project has a low CPU quota, or a trial account that cannot create Windows machines] → A failed creation removes whatever was created, and the machine type is a variable.
 - [Self-deletion lacks a permission in practice] → The other three stops remain; the first run confirms it.
-- [Unpublished code leaves the Mac] → It needs the owner's explicit approval, stays in the owner's project, and expires in three days.
+- [Unpublished code leaves the Mac] → It needs the owner's explicit approval, and leaves the bucket within minutes.
 - [Third-party LLVM build on Windows] → The same accepted risk as CI, with the same digest.
 
 ## Migration Plan

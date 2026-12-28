@@ -1,0 +1,273 @@
+#!/usr/bin/env bash
+# Tests a local commit on temporary Linux and Windows machines in Google Cloud.
+#
+#   platform-tests.sh setup                     creates what stays between runs; no machines
+#   platform-tests.sh run COMMIT [options]      tests a commit, brings the results, cleans up
+#       --only linux|windows    one system
+#       --filter EXPRESSION     only the tests that match a nextest filter
+#       --yes                   does not ask about the cost
+#       --dry-run               shows what it would do and changes nothing
+#   platform-tests.sh status                    machines, disks, and files that exist now
+#   platform-tests.sh follow RUN                waits for a run that already started, then does the same
+#   platform-tests.sh stop                      deletes the machines and any code left in the bucket
+#
+# A run survives this command: if it is interrupted, the machines finish, upload their results,
+# and delete themselves. Use `follow` later.
+set -euo pipefail
+
+INFRA="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+TERRAFORM="${ZIRK_TERRAFORM:-$INFRA/scripts/terraform.sh}"
+SETTINGS="${ZIRK_SETTINGS:-$INFRA/settings.env}"
+RESULTS="${ZIRK_RESULTS:-$INFRA/results}"
+POLL="${ZIRK_POLL_SECONDS:-60}"
+LABEL="labels.purpose=zirk-platform-tests"
+API="https://storage.googleapis.com/storage/v1/b"
+# Matches max_minutes in terraform/envs/tests/variables.tf.
+MAX_MINUTES=150
+
+die() { echo "error: $*" >&2; exit 1; }
+usage() { sed -n '2,17p' "$0" | sed 's/^# \{0,1\}//' >&2; exit 2; }
+
+[[ $# -ge 1 ]] || usage
+# shellcheck source=/dev/null
+[[ ! -f "$SETTINGS" ]] || . "$SETTINGS"
+[[ -n "${ZIRK_GCP_PROJECT:-}" ]] || die "ZIRK_GCP_PROJECT is not set; copy infra/settings.env.example to infra/settings.env"
+[[ -n "${ZIRK_GCP_ACCOUNT:-}" ]] || die "ZIRK_GCP_ACCOUNT is not set; copy infra/settings.env.example to infra/settings.env"
+BUCKET="$ZIRK_GCP_PROJECT-zirk-platform-tests"
+STATE_BUCKET="$ZIRK_GCP_PROJECT-zirk-tfstate"
+
+gc() {
+    gcloud "$@" --project "$ZIRK_GCP_PROJECT" --billing-project "$ZIRK_GCP_PROJECT" \
+        --account "$ZIRK_GCP_ACCOUNT" --quiet </dev/null
+}
+
+# The header goes through a file descriptor, so the token never shows up in the process list.
+gcs() {
+    local token
+    token="$(gcloud auth print-access-token --account "$ZIRK_GCP_ACCOUNT" --quiet </dev/null)" || return 1
+    curl -sS --connect-timeout 20 --retry 3 -H @<(printf 'Authorization: Bearer %s\n' "$token") "$@"
+}
+
+machines() { gc compute instances list --filter="$LABEL" --format="value(name,zone.basename(),status,creationTimestamp)"; }
+disks() { gc compute disks list --filter="$LABEL" --format="value(name,zone.basename(),sizeGb)"; }
+
+objects() { # PREFIX: names, one per line; nothing when the bucket does not exist
+    gcs "$API/$BUCKET/o?prefix=$1" | python3 -I -c '
+import json, sys
+data = json.load(sys.stdin)
+error = data.get("error")
+if error and error["code"] != 404:
+    sys.exit("could not list the bucket: " + error["message"])
+for item in data.get("items", []):
+    print(item["name"])'
+}
+
+encoded() { python3 -I -c 'import sys, urllib.parse; print(urllib.parse.quote(sys.argv[1], safe=""))' "$1"; }
+
+delete_objects() { # PREFIX
+    local names name
+    names="$(objects "$1")" || return 1
+    [[ -n "$names" ]] || return 0
+    while IFS= read -r name; do
+        gcs -f -o /dev/null -X DELETE "$API/$BUCKET/o/$(encoded "$name")" || echo "could not delete $name" >&2
+    done <<<"$names"
+}
+
+remove_machines() { "$TERRAFORM" apply -input=false -auto-approve -no-color >/dev/null; }
+
+status() {
+    local vms volumes files
+    vms="$(machines)" || die "could not list the machines"
+    volumes="$(disks)" || die "could not list the disks"
+    files="$(objects "")" || die "could not list the bucket"
+    if [[ -n "$files" ]]; then
+        printf 'Files in the private bucket (they expire on their own):\n%s\n' "$files"
+    fi
+    if [[ -z "$vms$volumes" ]]; then
+        echo "No machine or disk exists."
+        return 0
+    fi
+    printf 'STILL THERE\nmachines:\n%s\ndisks:\n%s\n' "${vms:-none}" "${volumes:-none}"
+    return 1
+}
+
+fetch() { # RUN
+    local names name file
+    names="$(objects "results/$1/")" || die "could not list the results"
+    [[ -n "$names" ]] || die "there are no results for $1"
+    while IFS= read -r name; do
+        file="$RESULTS/${name#results/}"
+        mkdir -p "$(dirname "$file")"
+        gcs -f -o "$file" "$API/$BUCKET/o/$(encoded "$name")?alt=media" || die "could not download $name; nothing was deleted"
+    done <<<"$names"
+    delete_objects "results/$1/"
+    echo "Results: $RESULTS/$1"
+}
+
+report() { # RUN SYSTEM...: fails unless every planned step of every system passed
+    local run="$1" system dir step line failed=0
+    shift
+    [[ ! -f "$RESULTS/$run/commit.txt" ]] || printf '\nCommit %s\n' "$(cat "$RESULTS/$run/commit.txt")"
+    for system in "$@"; do
+        dir="$RESULTS/$run/$system"
+        printf '\n%s: %s\n' "$system" "$(cat "$dir/done" 2>/dev/null || echo "no result")"
+        [[ "$(cat "$dir/done" 2>/dev/null)" == complete ]] || failed=1
+        if [[ ! -f "$dir/planned.txt" ]]; then
+            echo "  no step ran"
+            failed=1
+            continue
+        fi
+        while IFS= read -r step; do
+            line="$(awk -F'\t' -v s="$step" '$1 == s { printf "%-8s %d min", $2, ($3 + 30) / 60 }' "$dir/summary.tsv" 2>/dev/null || true)"
+            printf '  %-16s %s\n' "$step" "${line:-not run}"
+            [[ "$line" == pass* ]] || failed=1
+        done <"$dir/planned.txt"
+        if [[ -s "$dir/flaky.txt" ]]; then
+            echo "  flaky, passed only on the second attempt:"
+            sed 's/^/  /' "$dir/flaky.txt"
+        fi
+    done
+    return "$failed"
+}
+
+setup() {
+    local code
+    code="$(gcs -o /dev/null -w '%{http_code}' "$API/$STATE_BUCKET")"
+    if [[ "$code" == 404 ]]; then
+        gcs -f -o /dev/null -X POST -H 'Content-Type: application/json' \
+            "https://storage.googleapis.com/storage/v1/b?project=$ZIRK_GCP_PROJECT" -d '{
+                "name": "'"$STATE_BUCKET"'", "location": "us-central1",
+                "labels": {"purpose": "zirk-platform-tests"}, "versioning": {"enabled": true},
+                "iamConfiguration": {"publicAccessPrevention": "enforced", "uniformBucketLevelAccess": {"enabled": true}}}'
+    elif [[ "$code" != 200 ]]; then
+        die "could not read the state bucket (HTTP $code)"
+    fi
+    "$TERRAFORM" init
+    "$TERRAFORM" apply -input=false -auto-approve -no-color
+}
+
+run() {
+    local commit="" only="" filter="" yes=false dry=false
+    while [[ $# -gt 0 ]]; do
+        case "$1" in
+        --only) only="${2:-}"; [[ "$only" == linux || "$only" == windows ]] || usage; shift 2 ;;
+        --filter) filter="${2:?}"; shift 2 ;;
+        --yes) yes=true; shift ;;
+        --dry-run) dry=true; shift ;;
+        -*) usage ;;
+        *) [[ -z "$commit" ]] || usage; commit="$1"; shift ;;
+        esac
+    done
+    [[ -n "$commit" ]] || usage
+    local sha systems run system json existing answer cost
+    sha="$(git -C "$INFRA" rev-parse --verify --quiet "$commit^{commit}")" || die "$commit is not a commit of this repository"
+    systems=(linux windows)
+    [[ -z "$only" ]] || systems=("$only")
+    run="$(date -u +%Y%m%d-%H%M%S)-${sha:0:8}"
+    case "$only" in linux) cost=1.00 ;; windows) cost=1.90 ;; *) cost=2.90 ;; esac
+
+    echo "Commit   $sha $(git -C "$INFRA" log -1 --format=%s "$sha")"
+    echo "Systems  ${systems[*]}"
+    echo "Project  $ZIRK_GCP_PROJECT, as $ZIRK_GCP_ACCOUNT"
+    echo "Limit    $MAX_MINUTES minutes, about USD $cost at most at list price"
+    if $dry; then
+        echo "Dry run: nothing was changed."
+        return 0
+    fi
+    existing="$(machines)" || die "could not list the machines"
+    [[ -z "$existing" ]] || die "a run is still active:
+$existing"
+    if ! $yes; then
+        printf 'Copy this commit to the project and create the machines? Type yes: '
+        read -r answer || answer=""
+        [[ "$answer" == yes ]] || die "not confirmed; nothing was created"
+    fi
+
+    local work
+    work="$(mktemp -d)"
+    # shellcheck disable=SC2064
+    trap "rm -rf '$work'" EXIT
+    # Without history, and without the old release packages, which weigh 25 times the rest.
+    git -C "$INFRA/.." archive --format=tar "$sha" -- . ':(exclude)releases' | gzip >"$work/source.tar.gz"
+    # Each machine deletes its own copy as soon as it has read it.
+    for system in "${systems[@]}"; do
+        gcs -f -o /dev/null -T "$work/source.tar.gz" \
+            "https://storage.googleapis.com/$BUCKET/source/$run/$system/source.tar.gz" || {
+            delete_objects "source/$run/" || true
+            die "could not upload the source"
+        }
+    done
+    mkdir -p "$RESULTS/$run"
+    echo "$sha" >"$RESULTS/$run/commit.txt"
+
+    json="[\"${systems[0]}\"${systems[1]:+,\"${systems[1]}\"}]"
+    if ! "$TERRAFORM" apply -input=false -auto-approve -no-color \
+        -var "systems=$json" -var "run_id=$run" -var "test_filter=$filter" -var "max_minutes=$MAX_MINUTES"; then
+        echo "The machines could not be created; removing what was." >&2
+        remove_machines || true
+        delete_objects "source/$run/" || true
+        status || true
+        exit 1
+    fi
+    echo "Run $run started. It goes on even if this command stops; then use: $0 follow $run"
+
+    follow "$run" "${systems[@]}"
+}
+
+# Waits for a run, brings its results, removes what is left, and reports. It can start at any time.
+follow() { # RUN SYSTEM...
+    local run="$1" system pending found alive misses=0 delay=0
+    shift
+    while sleep "$delay"; do
+        delay="$POLL"
+        # A failed query is not an answer: the network may be down or the computer just woke up.
+        if ! found="$(objects "results/$run/")" || ! alive="$(machines)"; then
+            continue
+        fi
+        pending=""
+        for system in "$@"; do
+            grep -qx "results/$run/$system/done" <<<"$found" || pending="$pending $system"
+        done
+        [[ -n "$pending" ]] || break
+        if [[ -z "$alive" ]]; then
+            misses=$((misses + 1))
+            if [[ "$misses" -ge 2 ]]; then
+                echo "The machines are gone without a complete result:$pending" >&2
+                break
+            fi
+        fi
+    done
+
+    delete_objects "source/$run/" || true
+    (fetch "$run") || true
+    remove_machines || echo "Terraform could not clean up; run: $0 stop" >&2
+    local result=0
+    report "$run" "$@" || result=1
+    echo
+    status || result=1
+    return "$result"
+}
+
+command="$1"
+shift
+case "$command" in
+setup) setup ;;
+run) run "$@" ;;
+status) status ;;
+follow)
+    [[ $# -eq 1 && "$1" =~ ^[a-z0-9-]+$ ]] || usage
+    found="$(objects "results/$1/" && machines)" || die "could not look up the run"
+    systems=()
+    for system in linux windows; do
+        ! grep -qE "^results/$1/$system/|^zirk-test-$system-$1" <<<"$found" || systems+=("$system")
+    done
+    [[ ${#systems[@]} -gt 0 ]] || die "nothing is left of $1; look in $RESULTS/$1"
+    follow "$1" "${systems[@]}"
+    ;;
+stop)
+    remove_machines
+    delete_objects source/
+    status
+    ;;
+*) usage ;;
+esac
