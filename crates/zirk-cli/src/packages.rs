@@ -3,6 +3,8 @@
 //! Package directories contain source and manifests only. Installation reads
 //! metadata and files; it never invokes Zirk package code.
 
+use crate::build_record::{PackageContent, check_built_against, content_of};
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,6 +43,9 @@ struct Resolver {
     warnings: Vec<String>,
     /// The capabilities each resolved package declares.
     requires: BTreeMap<String, BTreeSet<project::Capability>>,
+    /// The content resolved for each package, and where each artifact is.
+    contents: HashMap<String, PackageContent>,
+    artifacts: BTreeMap<String, PathBuf>,
 }
 
 /// Resolves runtime and root development dependencies, then atomically writes
@@ -112,9 +117,14 @@ pub(crate) fn resolve_project(
         update,
         warnings: Vec::new(),
         requires: BTreeMap::new(),
+        contents: HashMap::new(),
+        artifacts: BTreeMap::new(),
     };
 
     resolver.resolve_dependencies(root, manifest, true, false)?;
+    for (name, artifact) in &resolver.artifacts {
+        check_built_against(name, artifact, &resolver.contents)?;
+    }
     Ok(Resolution {
         lock: Lockfile {
             packages: resolver.new_lock,
@@ -1148,11 +1158,21 @@ impl Resolver {
         };
         self.new_lock
             .insert(dependency.name.clone(), package.clone());
+        let artifact = project::is_artifact_dependency(&dependency.source);
+        let content = content_of(
+            &package_root,
+            &package_manifest,
+            artifact.then_some(package.hash.as_str()),
+        )?;
+        self.contents.insert(dependency.name.clone(), content);
+        if artifact {
+            self.artifacts
+                .insert(dependency.name.clone(), package_root.clone());
+        }
         self.requires
             .insert(dependency.name.clone(), package_manifest.requires.clone());
 
         if self.visited.insert(dependency.name.clone()) {
-            let artifact = project::is_artifact_dependency(&dependency.source);
             self.resolve_dependencies(&package_root, &package_manifest, false, artifact)?;
         }
         Ok(())

@@ -15,3 +15,11 @@ The compiler SHALL compile a Git, path, vendored-directory, or workspace depende
 #### Scenario: Transitive dependency installed from a registry or artifact
 - **WHEN** a source dependency depends on a registry, Git, or `.zpkg` package
 - **THEN** the build takes it from the cache of the project being built
+
+### Requirement: A package is linked with the content it was compiled against
+
+A `.zpkg` SHALL record the version and content fingerprint of every dependency, direct and indirect, whatever its source. Resolution and linking SHALL refuse a different version or content and name both. A package without the record that has a dependency not covered by its linked modules SHALL be refused with a request to rebuild it.
+
+#### Scenario: Another content is resolved
+- **WHEN** a project resolves other content of a dependency than a package was built against
+- **THEN** installing and building stop, naming the package, the dependency and both contents

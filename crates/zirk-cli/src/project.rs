@@ -4,7 +4,9 @@
 //! intentionally not the source parser: executable declarations and imports
 //! are rejected before module loading begins.
 
+use crate::build_record::{PackageContent, check_built_against, content_of};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::Program;
@@ -1833,6 +1835,8 @@ pub struct ResolvedPackages {
     /// Package name to the root materialized from its verified `.zpkg`, for
     /// the packages that have one.
     pub artifacts: BTreeMap<String, PathBuf>,
+    /// Package name to the content that was resolved for it.
+    pub contents: HashMap<String, PackageContent>,
 }
 
 pub fn resolve_packages_with_dev(
@@ -1937,6 +1941,12 @@ pub fn resolve_packages_with_dev(
                     .artifacts
                     .insert(dependency.name.clone(), canonical_root.clone());
             }
+            if !resolved.contents.contains_key(&dependency.name) {
+                let digest =
+                    is_artifact_dependency(&dependency.source).then_some(entry.hash.as_str());
+                let content = content_of(&canonical_root, &package_manifest, digest)?;
+                resolved.contents.insert(dependency.name.clone(), content);
+            }
             if visited.insert(canonical_root.clone()) {
                 visit(
                     &canonical_root,
@@ -1964,6 +1974,9 @@ pub fn resolve_packages_with_dev(
         &mut BTreeSet::new(),
         include_root_dev_dependencies,
     )?;
+    for (name, artifact) in &resolved.artifacts {
+        check_built_against(name, artifact, &resolved.contents)?;
+    }
     Ok(resolved)
 }
 

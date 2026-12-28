@@ -108,6 +108,13 @@ pub struct PortableIrEnvelope {
     pub exports: Vec<PortableIrExport>,
     #[serde(default)]
     pub dependencies: Vec<PortableIrDependency>,
+    /// The hash of the sources this module was compiled from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
+    /// Every dependency, direct and indirect, this module was compiled
+    /// against. Absent from artifacts that predate the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_against: Option<Vec<crate::build_record::BuiltAgainst>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,6 +1453,28 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
 
     let api = build_portable_api(&manifest.name, &manifest.version, &frontend)?;
     let exports = build_portable_ir_exports(&api, &module)?;
+    // A generator that only runs at build time is not part of the module.
+    let build_only = |name: &str| {
+        manifest
+            .generators
+            .values()
+            .any(|generator| generator.package == name)
+            && !portable_dependencies
+                .iter()
+                .any(|dependency| dependency.package == name)
+    };
+    let mut built_against = frontend
+        .module_roots
+        .contents
+        .iter()
+        .filter(|(name, _)| !build_only(name))
+        .map(|(name, resolved)| crate::build_record::BuiltAgainst {
+            package: name.clone(),
+            version: resolved.version.clone(),
+            content: resolved.content.clone(),
+        })
+        .collect::<Vec<_>>();
+    built_against.sort_by(|left, right| left.package.cmp(&right.package));
     let ir = PortableIrEnvelope {
         schema_version: 1,
         package: manifest.name.clone(),
@@ -1455,6 +1484,11 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         generic_templates,
         exports,
         dependencies: portable_dependencies,
+        source_fingerprint: Some(crate::build_record::source_fingerprint(
+            project_root,
+            &manifest,
+        )?),
+        built_against: Some(built_against),
     };
     let origins = frontend
         .decorator_origins

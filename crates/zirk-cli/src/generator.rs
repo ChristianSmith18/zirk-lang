@@ -876,6 +876,8 @@ mod tests {
                 abi_fingerprint: "sha256:test".into(),
             }],
             dependencies: vec![],
+            source_fingerprint: None,
+            built_against: None,
         };
         let ir_directory = root.join(".zirk");
         std::fs::create_dir_all(&ir_directory).unwrap();

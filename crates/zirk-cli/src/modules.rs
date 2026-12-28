@@ -61,6 +61,8 @@ pub struct ModuleRoots {
     /// Package name to its root, for the packages materialized from a
     /// verified `.zpkg`. Precompiled files are read from these alone.
     pub precompiled: HashMap<String, PathBuf>,
+    /// Package name to the content that was resolved for it.
+    pub contents: HashMap<String, crate::build_record::PackageContent>,
 }
 
 pub struct Unit {
@@ -263,6 +265,7 @@ fn load_standalone(
             local_root,
             packages: package_directories(&package_roots),
             precompiled: HashMap::new(),
+            contents: HashMap::new(),
         },
         project: None,
     })
@@ -403,6 +406,7 @@ fn load_with_project(
             local_root,
             packages: package_directories(&package_roots),
             precompiled: resolved.artifacts.into_iter().collect(),
+            contents: resolved.contents,
         },
         project: Some(ProjectContext {
             manifest: manifest.clone(),

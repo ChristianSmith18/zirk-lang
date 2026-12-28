@@ -718,6 +718,12 @@ pub(crate) fn load_portable_package_links(
     let mut links = Vec::new();
     let mut native_call_required = Vec::new();
     for (package_name, package_root) in packages {
+        crate::build_record::check_built_against(
+            package_name,
+            package_root,
+            &module_roots.contents,
+        )
+        .map_err(|error| error.0)?;
         let sidecar = package_root.join(".zirk/portable.ir.json");
         let ir_bytes = match std::fs::read(&sidecar) {
             Ok(bytes) => bytes,

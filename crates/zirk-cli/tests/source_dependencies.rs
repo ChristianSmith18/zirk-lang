@@ -209,3 +209,244 @@ fn a_source_generator_is_compiled_from_its_sources() {
         "sources"
     );
 }
+
+/// Writes a package whose one public function, `name`, returns `body`.
+fn library(
+    root: &Path,
+    directory: &str,
+    name: &str,
+    dependencies: &str,
+    imports: &str,
+    body: &str,
+) {
+    write(
+        &root.join(directory).join(".zkinit"),
+        &format!(
+            "project {{ name: \"acme.{name}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\ndependencies {{ {dependencies} }}\n"
+        ),
+    );
+    write(
+        &root.join(directory).join("src/package.zrk"),
+        &format!(
+            "package acme.{name};\n{imports}\nshare fn {name}(): String {{ return {body}; }}\n"
+        ),
+    );
+}
+
+fn uses(function: &str) -> String {
+    format!("import {{ {function} }} from acme.{function};")
+}
+
+/// An application that prints what `function` of `acme.{function}` returns.
+fn consumer(root: &Path, dependencies: &str, function: &str) {
+    application(root, dependencies);
+    write(
+        &root.join("app/src/main.zrk"),
+        &format!(
+            "{}\nimport {{ stdout }} from std.io;\nstdout.println({function}());\n",
+            uses(function)
+        ),
+    );
+}
+
+fn refused(output: Output, expected: &[&str]) {
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(!output.status.success(), "{stderr}");
+    for text in expected {
+        assert!(stderr.contains(text), "missing `{text}` in: {stderr}");
+    }
+}
+
+/// A repository holding `acme.open`, tagged `v1` and `v2` with different
+/// sources. Returns its locator and the commit of `v1`.
+fn repository(root: &Path) -> (String, String) {
+    let git = |args: &[&str]| {
+        succeed(
+            Command::new("git")
+                .arg("-C")
+                .arg(root.join("repository"))
+                .args(["-c", "user.name=Zirk Test", "-c", "user.email=test@invalid"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    library(root, "repository", "open", "", "", "\"one\"");
+    git(&["init", "--quiet"]);
+    git(&["add", "."]);
+    git(&["commit", "--quiet", "-m", "one"]);
+    git(&["tag", "v1"]);
+    let first = git(&["rev-parse", "HEAD"]).trim().to_owned();
+    library(root, "repository", "open", "", "", "\"two\"");
+    git(&["commit", "--quiet", "-am", "two"]);
+    git(&["tag", "v2"]);
+    let path = root.join("repository").to_string_lossy().replace('\\', "/");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    (format!("git+file://{slash}{path}"), first)
+}
+
+fn git_dependency(locator: &str, revision: &str) -> String {
+    format!("acme.open: {{ from: \"{locator}\"; rev: \"{revision}\"; }}")
+}
+
+/// Publishes `acme.closed` as `closed.zpkg`, built against `dependencies`.
+fn publish_closed(root: &Path, dependencies: &str, through: &str) {
+    library(
+        root,
+        "closed",
+        "closed",
+        dependencies,
+        &uses(through),
+        &format!("{through}()"),
+    );
+    succeed(zirk(root, "closed", &["install"]));
+    succeed(zirk(
+        root,
+        ".",
+        &["package", "create", "closed", "--output", "closed.zpkg"],
+    ));
+}
+
+fn consumer_of_closed(root: &Path, others: &str) {
+    consumer(
+        root,
+        &format!("acme.closed: {{ from: \"path:../closed.zpkg\"; version: \"^1.0\"; }} {others}"),
+        "closed",
+    );
+}
+
+#[test]
+fn other_content_than_an_artifact_was_built_against_is_refused_at_install() {
+    let root = workspace("record-git");
+    let (locator, _) = repository(&root);
+    let open = git_dependency(&locator, "v1");
+    publish_closed(&root, &open, "open");
+    consumer_of_closed(&root, &open);
+    assert_eq!(run_application(&root), "one\n");
+
+    let moved = root.join("repository");
+    succeed(
+        Command::new("git")
+            .arg("-C")
+            .arg(moved)
+            .args(["tag", "-f", "v1", "v2"])
+            .output()
+            .unwrap(),
+    );
+    fs::remove_dir_all(root.join("app/.zirk")).unwrap();
+    fs::remove_file(root.join("app/zirk.lock")).unwrap();
+    refused(
+        zirk(&root, "app", &["install"]),
+        &["`acme.closed` was built against `acme.open` 1.0.0 (content sha256:"],
+    );
+}
+
+#[test]
+fn other_content_than_an_artifact_was_built_against_is_refused_at_build() {
+    let root = workspace("record-build");
+    let (locator, _) = repository(&root);
+    let open = git_dependency(&locator, "v1");
+    publish_closed(&root, &open, "open");
+    consumer_of_closed(&root, &open);
+    assert_eq!(run_application(&root), "one\n");
+
+    // A lock and a cache written for the other revision, without resolving.
+    let second = succeed(
+        Command::new("git")
+            .arg("-C")
+            .arg(root.join("repository"))
+            .args(["rev-parse", "v2"])
+            .output()
+            .unwrap(),
+    )
+    .trim()
+    .to_owned();
+    let cached = format!("app/.zirk/packages/acme.open/1.0.0/{second}");
+    library(&root, &cached, "open", "", "", "\"two\"");
+    let manifest = zirk_cli::project::read_manifest(&root.join(&cached).join(".zkinit")).unwrap();
+    let hash = zirk_cli::project::package_integrity_hash(&root.join(&cached), &manifest).unwrap();
+    let path = root.join("app/zirk.lock");
+    let mut lock = zirk_cli::project::read_lockfile(&path).unwrap();
+    let locked = lock.packages.get_mut("acme.open").unwrap();
+    locked.revision = Some(second);
+    locked.hash = format!("sha256:{hash}");
+    fs::write(&path, zirk_cli::project::format_lockfile(&lock)).unwrap();
+    refused(
+        zirk(&root, "app", &["run", "."]),
+        &["was built against `acme.open`"],
+    );
+}
+
+#[test]
+fn an_indirect_dependency_is_part_of_the_record() {
+    let root = workspace("record-indirect");
+    let (locator, _) = repository(&root);
+    library(
+        &root,
+        "middle",
+        "middle",
+        &git_dependency(&locator, "v1"),
+        &uses("open"),
+        "open()",
+    );
+    let git = |directory: &str, args: &[&str]| {
+        succeed(
+            Command::new("git")
+                .arg("-C")
+                .arg(root.join(directory))
+                .args(["-c", "user.name=Zirk Test", "-c", "user.email=test@invalid"])
+                .args(args)
+                .output()
+                .unwrap(),
+        )
+    };
+    git("middle", &["init", "--quiet"]);
+    git("middle", &["add", "."]);
+    git("middle", &["commit", "--quiet", "-m", "middle"]);
+    git("middle", &["tag", "v1"]);
+    let path = root.join("middle").to_string_lossy().replace('\\', "/");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    let middle = format!("acme.middle: {{ from: \"git+file://{slash}{path}\"; rev: \"v1\"; }}");
+    publish_closed(&root, &middle, "middle");
+    consumer_of_closed(&root, &middle);
+    assert_eq!(run_application(&root), "one\n");
+
+    git("repository", &["tag", "-f", "v1", "v2"]);
+    fs::remove_dir_all(root.join("app/.zirk")).unwrap();
+    fs::remove_file(root.join("app/zirk.lock")).unwrap();
+    refused(
+        zirk(&root, "app", &["install"]),
+        &["was built against `acme.open`"],
+    );
+}
+
+#[test]
+fn an_artifact_without_the_record_has_to_be_rebuilt() {
+    let root = workspace("record-absent");
+    let (locator, _) = repository(&root);
+    let open = git_dependency(&locator, "v1");
+    publish_closed(&root, &open, "open");
+    let artifact = zirk_cli::zpkg::read(&root.join("closed.zpkg")).unwrap();
+    let entries = artifact
+        .index
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut bytes = artifact.entries[&entry.path].clone();
+            if entry.path == "portable.ir.json" {
+                let mut module: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+                module.as_object_mut().unwrap().remove("built_against");
+                bytes = serde_json::to_vec(&module).unwrap();
+            }
+            (entry.path.clone(), (entry.kind.clone(), bytes))
+        })
+        .collect();
+    let bytes =
+        zirk_cli::zpkg::encode("acme.closed", artifact.index.version.clone(), entries).unwrap();
+    fs::write(root.join("closed.zpkg"), bytes).unwrap();
+    consumer_of_closed(&root, &open);
+    refused(
+        zirk(&root, "app", &["install"]),
+        &["does not record", "`acme.open`", "rebuild `acme.closed`"],
+    );
+}
