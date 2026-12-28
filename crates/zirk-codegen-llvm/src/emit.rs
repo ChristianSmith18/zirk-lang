@@ -19556,6 +19556,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         );
         let builder = self.context.create_builder();
         let entry = self.context.append_basic_block(function, "entry");
+        let other = self.context.append_basic_block(function, "index.other");
         let fail = self.context.append_basic_block(function, "index.outside");
         let inside = self.context.append_basic_block(function, "index.inside");
         builder.position_at_end(entry);
@@ -19564,29 +19565,42 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let index = parameter(1).into_int_value();
         let element_size = parameter(2).into_int_value();
         let length = self.load_array_length(&builder, array);
-        let negative = builder
-            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
-            .expect("test the index sign");
-        let from_end = builder
-            .build_int_add(length, index, "from_end")
-            .expect("index from the end");
-        let index = builder
-            .build_select(negative, from_end, index, "element_index")
-            .expect("choose the index")
-            .into_int_value();
-        // Unsigned, so an index still below zero is out of bounds too.
+        // Unsigned, so one comparison admits exactly the indexes from the
+        // start. An index from the end fails it and is resolved apart, which
+        // leaves every other access with nothing more to do.
         let outside = builder
             .build_int_compare(IntPredicate::UGE, index, length, "outside")
             .expect("test the bounds");
         builder
-            .build_conditional_branch(outside, fail, inside)
+            .build_conditional_branch(outside, other, inside)
             .expect("branch on the bounds");
+        builder.position_at_end(other);
+        let from_end = builder
+            .build_int_add(length, index, "from_end")
+            .expect("index from the end");
+        let negative = builder
+            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
+            .expect("test the index sign");
+        let within = builder
+            .build_int_compare(IntPredicate::ULT, from_end, length, "within")
+            .expect("test the bounds from the end");
+        let admitted = builder
+            .build_and(negative, within, "admitted")
+            .expect("an index from the end inside the array");
+        builder
+            .build_conditional_branch(admitted, inside, fail)
+            .expect("branch on the index from the end");
         builder.position_at_end(fail);
         builder
             .build_call(self.runtime.index_out_of_bounds, &[], "")
             .expect("report the index");
         builder.build_unreachable().expect("never returns");
         builder.position_at_end(inside);
+        let resolved = builder
+            .build_phi(word, "element_index")
+            .expect("choose the index");
+        resolved.add_incoming(&[(&index, entry), (&from_end, other)]);
+        let index = resolved.as_basic_value().into_int_value();
         let offset = builder
             .build_int_mul(index, element_size, "element_bytes")
             .expect("element offset");
