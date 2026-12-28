@@ -14,9 +14,9 @@ variable "labels" {
   type = map(string)
 }
 
-variable "machine_member" {
-  description = "IAM member of the test machines."
-  type        = string
+variable "machine_members" {
+  description = "IAM member of the machine of each system."
+  type        = map(string)
 }
 
 variable "project_id" {
@@ -59,9 +59,22 @@ resource "google_storage_bucket" "this" {
 # Replaces the default policy, which also lets every project editor and viewer read the bucket.
 # Roles granted on the whole project still apply.
 data "google_iam_policy" "this" {
-  binding {
-    role    = "roles/storage.objectUser"
-    members = [var.machine_member]
+  # Each machine reaches only source/<run>/<its system>/ and results/<run>/<its system>/.
+  # Comparing both extracts keeps <run> to a single folder name.
+  dynamic "binding" {
+    for_each = var.machine_members
+    content {
+      role    = "roles/storage.objectUser"
+      members = [binding.value]
+      condition {
+        title = "only-${binding.key}"
+        expression = join(" || ", [for folder in ["source", "results"] : join(" && ", [
+          "(resource.name.startsWith('projects/_/buckets/${var.name}/objects/${folder}/')",
+          "resource.name.extract('/objects/${folder}/{run}/${binding.key}/') != ''",
+          "resource.name.extract('/objects/${folder}/{run}/${binding.key}/') == resource.name.extract('/objects/${folder}/{run}/'))",
+        ])])
+      }
+    }
   }
   binding {
     role    = "roles/storage.legacyBucketOwner"

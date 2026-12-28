@@ -19,7 +19,7 @@ cp infra/settings.env.example infra/settings.env   # then set the project and th
 infra/scripts/platform-tests.sh setup
 ```
 
-This creates a network, a private bucket, a service account, and the bucket of the Terraform state. It creates no machine. The scripts never use the project or the account that `gcloud` has active.
+This creates a network, a private bucket, a service account for each system, and the bucket of the Terraform state. It creates no machine. The scripts never use the project or the account that `gcloud` has active.
 
 ## Test a commit
 
@@ -33,6 +33,8 @@ Results arrive in `infra/results/<run>/<system>/`: one log per step, `junit.xml`
 
 If the command is interrupted, the machines go on. `infra/scripts/platform-tests.sh follow <run>` picks the run up again.
 
+A full run took 78 minutes on 28 December 2026: 75 on Linux and 78 on Windows, of which the tests took 62 and 59. That is about USD 1.50 at list price for both machines.
+
 ## Check that nothing is left
 
 ```sh
@@ -45,7 +47,7 @@ Four things end a machine, each without the others: it deletes itself when it fi
 
 ## Where the code goes
 
-`run` uploads the commit without history to the private bucket. Each machine deletes its copy from the bucket as soon as it has read it, and results are deleted there once downloaded. If that fails, code expires after one day and results after three. The machines accept no inbound connection.
+`run` uploads the commit without history to the private bucket. Each machine deletes its copy from the bucket as soon as it has read it, and results are deleted there once downloaded. If that fails, code expires after one day and results after three. The machines accept no inbound connection, and each one can reach only its own folders in the bucket.
 
 In a shared project, its owners and any account with storage permissions on the whole project can read the bucket meanwhile.
 

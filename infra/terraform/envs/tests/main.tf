@@ -25,19 +25,22 @@ module "network" {
   depends_on = [module.project_services]
 }
 
+# One account for each system, so one machine cannot change the results or the life of the other.
 resource "google_service_account" "machine" {
-  account_id   = "zirk-platform-tests"
-  display_name = "Zirk temporary test machines"
+  for_each = local.images
+
+  account_id   = "zirk-test-${each.key}"
+  display_name = "Zirk temporary test machine, ${each.key}"
   depends_on   = [module.project_services]
 }
 
 module "results_bucket" {
-  source         = "../../modules/results-bucket"
-  project_id     = var.project_id
-  name           = "${var.project_id}-zirk-platform-tests"
-  location       = var.region
-  labels         = local.labels
-  machine_member = google_service_account.machine.member
+  source          = "../../modules/results-bucket"
+  project_id      = var.project_id
+  name            = "${var.project_id}-zirk-platform-tests"
+  location        = var.region
+  labels          = local.labels
+  machine_members = { for system, account in google_service_account.machine : system => account.member }
 }
 
 module "vm" {
@@ -50,7 +53,7 @@ module "vm" {
   disk_size_gb          = var.disk_size_gb
   image                 = local.images[each.key]
   subnetwork            = module.network.subnetwork
-  service_account_email = google_service_account.machine.email
+  service_account_email = google_service_account.machine[each.key].email
   labels                = merge(local.labels, { system = each.key, run = var.run_id })
   max_minutes           = var.max_minutes
 

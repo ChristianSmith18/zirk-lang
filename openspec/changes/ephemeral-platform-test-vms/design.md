@@ -33,7 +33,7 @@ infra/
 This follows the owner's reference: small modules, one root per environment, a GCS backend, Terraform through its Docker image, and a README that states what exists. Unlike the reference, nothing in Git names a project or an account, because this repository is public: one git-ignored `settings.env` holds both, and the scripts pass them to Terraform, state bucket included.
 
 ### Permanent base, temporary machines
-The network, the service account, and the bucket stay between runs and cost almost nothing. Machines come from a `systems` variable that defaults to empty. A plain `apply` therefore creates none, and also removes any left over. Recreating accounts and bindings on every run was rejected: Google Cloud takes minutes to propagate them.
+The network, one service account for each system, and the bucket stay between runs and cost almost nothing. Machines come from a `systems` variable that defaults to empty. A plain `apply` therefore creates none, and also removes any left over. Recreating accounts and bindings on every run was rejected: Google Cloud takes minutes to propagate them.
 
 ### Four independent stops
 1. The machine deletes itself after uploading results, on success or failure. Its account can manage only that instance.
@@ -70,7 +70,7 @@ Scripts require the project and the account in a git-ignored settings file and p
 ## Risks / Trade-offs
 
 - [Parallel tests show failures that serial CI does not] → Timing tests run alone, one retry, and flaky tests are listed separately.
-- [Windows setup takes 15 to 20 minutes per run] → Accepted for now. A saved image would cost storage every month; revisit if runs become frequent.
+- [Windows setup took 4 minutes in the first run] → Accepted for now. A saved image would cost storage every month; revisit if runs become frequent.
 - [A new project has a low CPU quota, or a trial account that cannot create Windows machines] → A failed creation removes whatever was created, and the machine type is a variable.
 - [Self-deletion lacks a permission in practice] → The other three stops remain; the first run confirms it.
 - [Unpublished code leaves the Mac] → It needs the owner's explicit approval, and leaves the bucket within minutes.

@@ -63,7 +63,13 @@ if [[ "$ZIRK_SYSTEM" == windows ]]; then
 else
     PYTHON="$ZIRK_WORK/python/bin/python"
 fi
-export PATH="$TOOLS:$HOME/.cargo/bin:$PATH"
+# Some tests clear the environment except PATH, so `clang` has to be found there.
+if [[ "$ZIRK_SYSTEM" == windows ]]; then
+    LLVM_BIN="$(cygpath -u "$LLVM_SYS_201_PREFIX")/bin"
+else
+    LLVM_BIN="$LLVM_SYS_201_PREFIX/bin"
+fi
+export PATH="$TOOLS:$HOME/.cargo/bin:$PATH:$LLVM_BIN"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_TERM_COLOR=never
 export RUST_BACKTRACE=1 ZIRK_TRACE=1
 
@@ -81,7 +87,8 @@ tools() {
     "./rustup-init$EXE" -y --no-modify-path --profile minimal --default-toolchain none
     tar xzf nextest.tar.gz
     case "$UV_FILE" in
-    *.zip) unzip -qo "$UV_FILE" ;;
+    # Git Bash has no unzip, and its tar cannot read this format. The one in Windows can.
+    *.zip) /c/Windows/System32/tar.exe -xf "$UV_FILE" ;;
     *) tar xzf "$UV_FILE" --strip-components=1 ;;
     esac
     cd "$ZIRK_WORK/src"
@@ -147,7 +154,10 @@ steps+=(optimized-build)
 printf '%s\n' "${steps[@]}" >"$OUT/planned.txt"
 put "$OUT/planned.txt" planned.txt
 
-step tools tools || exit 1
+# Not `step tools tools || exit 1`: bash ignores the `set -e` of a step whose status is tested.
+step tools tools
+# shellcheck disable=SC2181
+[[ $? -eq 0 ]] || exit 1
 cd "$ZIRK_WORK/src" || exit 1
 # The parity tests start the interpreter harness as a separate program.
 step build bash -c 'cargo build --workspace && cargo build -p zirk-browser --example interp_repro'

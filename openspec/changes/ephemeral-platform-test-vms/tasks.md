@@ -9,7 +9,7 @@
 ## 2. Work inside the machines
 
 - [ ] 2.1 Add `guest/suite.sh` and `guest/nextest.toml` with the steps, the tests that run alone, the retry, and the summary; verify with ShellCheck and in the first run
-- [ ] 2.2 Add `guest/linux.sh`: pinned tools, ordinary user, time limit, upload, self-deletion, and power-off fallback; verify with ShellCheck and in the first run
+- [x] 2.2 Add `guest/linux.sh`: pinned tools, ordinary user, time limit, upload, self-deletion, and power-off fallback; verify with ShellCheck and in the first run
 - [ ] 2.3 Add `guest/windows.ps1` with the same duties, the MSVC environment, and the scheduled task; verify that it parses in PowerShell, and leave execution to task 4.4
 
 ## 3. Local command
@@ -22,6 +22,6 @@
 
 - [x] 4.1 Get the owner's project, billing, approval to copy the code there, and approval of the cost; record only the decision, not the identifiers
 - [x] 4.2 Apply the base; verify that `status` reports no machine or disk
-- [ ] 4.3 Verify that a machine deletes itself without the local command, and that an unauthenticated request for the bucket is denied
-- [ ] 4.4 Run both systems on the commit agreed with the hardening work; verify that both summaries name it and that `status` is clean afterwards
-- [ ] 4.5 Update the durations and the cost in `infra/README.md` from the measured run, and hand each platform failure to the work that owns it
+- [x] 4.3 Verify that a machine deletes itself without the local command, and that an unauthenticated request for the bucket is denied
+- [x] 4.4 Run both systems on the commit agreed with the hardening work; verify that both summaries name it and that `status` is clean afterwards
+- [x] 4.5 Update the durations and the cost in `infra/README.md` from the measured run, and hand each platform failure to the work that owns it

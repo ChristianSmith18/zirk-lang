@@ -29,4 +29,4 @@ None. `target-matrix` keeps continuous integration as the authoritative evidence
 - New: `infra/` (Terraform modules, one environment, scripts, README). Compiler, runtime, and `ci.yml` do not change.
 - Needs on the Mac: `gcloud` and Docker, both already installed. Terraform runs from its official Docker image.
 - Needs from the owner: a Google Cloud project with billing, permission to copy the unpublished code to a private bucket there, and approval of the cost before the first machine is created.
-- Cost, at `us-central1` list prices read on 28 December 2026: about USD 1.15 per hour with both machines on. A run is expected to take 60 to 90 minutes, so about USD 1.15 to 1.75. The 150-minute limit caps it near USD 2.90. Durations are estimates until the first run.
+- Cost, at `us-central1` list prices read on 28 December 2026: about USD 1.15 per hour with both machines on. The first full run took 78 minutes, about USD 1.50. The 150-minute limit caps a run near USD 2.90.
