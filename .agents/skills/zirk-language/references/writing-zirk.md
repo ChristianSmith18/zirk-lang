@@ -35,9 +35,9 @@ decision tables and current range/collection forms.
 
 ## Cross-category invariants
 
-- Values copy independently; whole reference assignment aliases. Projections
-  (attribute, index, slice, destructuring, pattern binding, or projected
-  capture) are independent values unless used as an assignment place.
+- Values copy; references are shared, by assignment and by reading them from an
+  attribute, index, destructuring or pattern binding. `clone()` is explicit; on
+  a collection it copies the container, not the elements.
 - `mut` permits rebinding; `inmut` does not; `inmut::strict` freezes the
   reachable graph.
 - Conditions are Boolean. `Result` must be consumed. `throws` is explicit.

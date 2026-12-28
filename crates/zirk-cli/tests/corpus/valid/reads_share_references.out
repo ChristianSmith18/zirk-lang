@@ -1,0 +1,15 @@
+field field
+inmut field inmut field
+inmut binding inmut binding
+scalar 1 5
+string Inmut binding
+index index
+returned returned
+iterated iterated
+tuple 2
+pattern
+map map
+generic generic
+slice slice element, z
+rest head, rest tail
+closure new lead

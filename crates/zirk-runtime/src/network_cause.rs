@@ -108,16 +108,26 @@ pub(crate) fn forget(task: TaskId) {
 mod tests {
     use super::*;
 
+    #[cfg(unix)]
+    const REFUSED: i32 = libc::ECONNREFUSED;
+    #[cfg(unix)]
+    const IN_USE: i32 = libc::EADDRINUSE;
+    // `WSAECONNREFUSED` and `WSAEADDRINUSE`.
+    #[cfg(windows)]
+    const REFUSED: i32 = 10061;
+    #[cfg(windows)]
+    const IN_USE: i32 = 10048;
+
     #[test]
     fn a_cause_carries_only_a_category_and_a_code() {
-        let error = std::io::Error::from_raw_os_error(libc::ECONNREFUSED);
+        let error = std::io::Error::from_raw_os_error(REFUSED);
         assert_eq!(io(error), NetworkTransportError::Io);
         settle(true);
         assert_eq!(
             last(),
             vec![PlatformCause {
                 category: "connection_refused",
-                code: libc::ECONNREFUSED
+                code: REFUSED
             }]
         );
         settle(false);
@@ -127,15 +137,15 @@ mod tests {
     #[test]
     fn an_operation_does_not_inherit_what_other_users_of_the_transport_recorded() {
         // An HTTP request fails on the same task and never settles.
-        io(std::io::Error::from_raw_os_error(libc::ECONNREFUSED));
+        io(std::io::Error::from_raw_os_error(REFUSED));
         begin();
-        io(std::io::Error::from_raw_os_error(libc::EADDRINUSE));
+        io(std::io::Error::from_raw_os_error(IN_USE));
         settle(true);
         assert_eq!(
             last(),
             vec![PlatformCause {
                 category: "address_in_use",
-                code: libc::EADDRINUSE
+                code: IN_USE
             }]
         );
     }

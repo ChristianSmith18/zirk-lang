@@ -111,6 +111,16 @@ fn with_managed_pool<R>(f: impl FnOnce(&ManagedBlockingPool) -> R) -> R {
     f(pool.as_ref().expect("managed pool initialized"))
 }
 
+/// Whether a program that is ending has managed workers to join. Meaningful
+/// once no task is left that could submit the first callback.
+pub fn managed_pool_is_running() -> bool {
+    MANAGED_POOL.get().is_some_and(|pool| {
+        pool.lock()
+            .unwrap_or_else(|error| error.into_inner())
+            .is_some()
+    })
+}
+
 /// Stops accepting managed callbacks at runtime shutdown, drains every
 /// accepted callback, joins the fixed workers, and releases the process-wide
 /// worker reservation. An already-running callback cannot be forcibly stopped.

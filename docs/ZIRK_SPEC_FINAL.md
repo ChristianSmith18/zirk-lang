@@ -48,6 +48,12 @@ Distributable package: `.zpkg`
 > earlier Decimal, immutable-String, code-point Char and undifferentiated Date
 > descriptions.
 
+> **Correction — 28 December 2026.** The two statements below that a read of an
+> attribute, element, slice or binding makes a deep clone no longer apply. A
+> read yields the stored value: a value copies and a reference shares the same
+> object. `clone()` is explicit. See `CORE_LANGUAGE_SEMANTICS.md` and
+> `decisions/ADR-029-reads-share-references.md`.
+
 > **Historical authorial core-language checkpoint — 16 August 2026.** This
 > dated snapshot does not supersede later accepted changes; in particular, the
 > former `record` and `interface` declaration forms have since been removed.
@@ -256,7 +262,8 @@ stdout.println("Hello from Zirk");
 - A class field without modifiers is `public mut`; constructors may have
   distinct signatures although ordinary functions remain non-overloaded.
 - Whole references alias; projections read as values deep-clone, while
-  projections used as assignment places retain direct access to storage.
+  projections used as assignment places retain direct access to storage
+  (superseded on 28 December 2026: a read shares the reference).
 
 ## 7. Distribution and security
 

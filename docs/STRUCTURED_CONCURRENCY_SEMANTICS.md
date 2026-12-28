@@ -121,7 +121,7 @@ or open contracts, function values without capture provenance, task handles,
 pointers, weak/native views, and opaque native handles conservatively fail the
 proof; this is not a universal ownership guarantee for arbitrary native code.
 
-- Values and projections cross by value under the normal projection rules.
+- Values cross by value.
 - A complete `inmut::strict` reference may be shared.
 - An exclusive mutable reference may transfer only when the compiler proves
   the sender cannot continue to use it.

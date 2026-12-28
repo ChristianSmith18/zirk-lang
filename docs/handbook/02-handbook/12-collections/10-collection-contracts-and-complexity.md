@@ -15,8 +15,8 @@ Choose a collection by its invariant, not only its literal syntax.
 | `PriorityQueue<T>` | stable minimum heap | dequeue priority order | enqueue/dequeue | natural total order | enqueue/dequeue O(log n) |
 | `Range<T>` | lazy value progression | progression order | none | definition | iteration O(n) |
 
-Complexities describe ordinary operation, excluding the cost of deep-cloning a
-projected result. Allocation overflow, capacity overflow, invalid bounds,
+Complexities describe ordinary operation. Reading an element does not copy the
+object it refers to. Allocation overflow, capacity overflow, invalid bounds,
 missing direct access, and iterator invalidation are controlled errors rather
 than undefined behavior.
 
@@ -68,13 +68,13 @@ last by one, `[n:w]` uses step one, and `[::-1]` reverses. With a negative step,
 omitted bounds mean last element through just before the first. Step zero and
 explicit out-of-range bounds fail; explicit bounds are not Python-clamped.
 
-Every slice is a deep independent collection. Slice assignment requires an
-equal number of replacement elements. Use `splice` or another named structural
+Every slice is a new collection that holds the same elements. Slice assignment
+requires an equal number of replacement elements. Use `splice` or another named structural
 operation when a list must change length.
 
 ## Iteration and invalidation
 
-Iteration yields independent projection copies. Structural mutation after an
+Iteration yields the stored elements. Structural mutation after an
 iterator is created invalidates it; its next operation deterministically
 reports an invalidation error. Explicit read-only views are the only shared
 subcollection form. Mutable iteration is not in the initial language.

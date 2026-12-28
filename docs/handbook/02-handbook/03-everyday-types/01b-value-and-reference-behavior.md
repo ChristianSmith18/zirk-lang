@@ -1,7 +1,8 @@
 # Value and Reference Behavior
 
 A value assignment produces an independent semantic value. A reference
-assignment produces another path to the same instance.
+assignment produces another path to the same instance. Reading a field or
+element follows the same rule as assignment.
 
 ```zirk
 mut first: Int32 = 3;

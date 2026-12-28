@@ -39,6 +39,11 @@ from destructured values when a new identity is intended.
 
 `clone()` is the explicit escape from shared-reference behavior. Its contract must specify depth: a deep clone recursively produces independent mutable referents, while an explicitly documented shallow clone may retain nested aliases. `inmut::strict` does not itself clone; clone first, then choose the binding permission for the independent result.
 
+Reading a field or element never clones; it shares the referenced object. The
+derived `clone()` of a class, tuple or enum copies the objects it reaches. The
+`clone()` of an `Array`, `List`, `Map` or `Set` makes a new collection that holds
+the same elements.
+
 ---
 
 **Previous:** [← Object Identity](10-object-identity.md) · **Next:** [ Nested, Inner, and Local Classes](12-nested-classes.md)

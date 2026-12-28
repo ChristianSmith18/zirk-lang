@@ -43,28 +43,25 @@ second.name = "Grace";
 println(first.name); // Grace
 ```
 
-Reading inside a reference—an attribute, index, slice, destructured component,
-iterator item, or projected closure capture—produces an independent logical
-value. If that value is reference-backed, the read performs its deep `Clone`:
+Reading inside a reference—an attribute, index, destructured component, or
+iterator item—yields the stored value. A value is copied. A reference shares the
+same object, and no `Clone` is needed:
 
 ```zirk
 mut users = [User(name: "Ada")];
 mut selected = users[0];
 
 selected.name = "Grace";
-println(users[0].name); // Ada
+println(users[0].name); // Grace
 ```
 
-A place expression on the left of assignment retains access to original
-storage:
+A place expression on the left of assignment writes original storage:
 
 ```zirk
 users[0].name = "Grace"; // writes through the place
 ```
 
-If a projected reference-backed type does not implement `Clone`, reading it as
-an independent value is a compile-time error. An API must offer an explicit
-borrowed view or ownership-transfer operation instead.
+`clone()` is how a program asks for an independent copy (section 6).
 
 ## 3. Mutability and alias safety
 
@@ -146,6 +143,10 @@ escape, cross an unsupported suspension point, or outlive the native operation.
 
 If `a.left is a.right`, then after `mut b = a.clone()`, `b.left is b.right` is
 true while `b.left is a.left` is false.
+
+A collection is the exception: `clone()` on an `Array`, `List`, `Map`, or `Set`
+makes a new collection that holds the same elements. A class whose fields hold a
+collection does not derive `Clone`.
 
 ## 7. Raw pointers
 

@@ -1,0 +1,68 @@
+## MODIFIED Requirements
+
+### Requirement: Collection families and alias boundary
+Array and fixed `T[n]` SHALL be ordered fixed-size references, List an ordered dynamic reference, Map and Set insertion-ordered references, Deque an ordered double-ended sequence reference, PriorityQueue a priority-ordered reference with stable tie ordering, Queue a FIFO-restricted reference, Stack a LIFO-restricted reference, Range a lazy value, and Tuple a heterogeneous value. Whole reference assignment SHALL alias; extraction SHALL yield the stored value, copying a value type and sharing a reference. `String` map keys and set elements SHALL be stored and handed out as copies. Map and Set iteration SHALL preserve insertion order independently of their internal hash-table order.
+
+#### Scenario: List element extraction
+- **WHEN** `mut first = users[0]` extracts a User and first is mutated
+- **THEN** the stored users[0] observes the change
+
+#### Scenario: Indexed place mutation
+- **WHEN** `users[0].name = "Grace"` is assigned
+- **THEN** the User stored in the list is mutated
+
+#### Scenario: Map and Set preserve insertion order
+- **WHEN** entries or elements are inserted into a map or set and then iterated
+- **THEN** they are observed in insertion order regardless of hash seed or bucket layout
+
+### Requirement: Python-style slice components with strict bounds
+String, Array, and List slices SHALL accept `[start:end:step]` with omitted positive defaults `(0,length,1)` and omitted negative defaults `(last,before-first,negative step)`. End SHALL be exclusive, zero step and explicitly out-of-range bounds SHALL fail, and slices SHALL produce a new collection that holds the same elements. Tuple, Map, and Set SHALL not slice.
+
+#### Scenario: Complete reverse slice
+- **WHEN** `values[::-1]` is evaluated
+- **THEN** it returns a new collection in reverse order
+
+#### Scenario: Omitted ordinary step
+- **WHEN** `values[n:w]` is evaluated
+- **THEN** its step is one
+
+### Requirement: Iteration, invalidation, views, and equality
+Iteration SHALL use `Iteration<T>.Item/Done`, yield the stored elements, and make `Iterable<out T>` create a new iterator. Structural mutation SHALL invalidate existing iterators deterministically. Ordinary views SHALL be explicit read-only shared storage with bounded lifetime. Collection equality SHALL follow order for arrays/lists, mappings for Map, membership for Set, and range definition for Range.
+
+#### Scenario: Structural invalidation
+- **WHEN** a List grows after an iterator is created and that iterator advances
+- **THEN** it produces IteratorInvalidatedError rather than observing stale storage
+
+### Requirement: Collection clone and rendering
+
+`Array<T>` and `List<T>` SHALL expose `clone()` producing a new collection that holds the same elements, and `to_string()` producing `[e0, e1, …]`. `Map<K, V>`, `Set<T>`, and `Range<T>` SHALL expose deterministic `{k: v, …}`, `{e, …}`, and literal-mirroring rendering. All collection types SHALL be valid in print/println and string interpolation.
+
+#### Scenario: Clone separates
+
+- **WHEN** `l.clone()` is taken and the clone is mutated
+- **THEN** the source list is unchanged
+
+#### Scenario: Rendering
+
+- **WHEN** `List(1, 2).to_string()` runs
+- **THEN** the result is `[1, 2]`
+
+#### Scenario: Map rendering
+- **WHEN** `Map<Int32, String>` holds keys `2` and `1`
+- **THEN** it renders `{1: a, 2: b}` in deterministic order
+
+### Requirement: Tuple value product type
+
+The language SHALL provide a `Tuple(A, B, ...)` value type constructed with `(a, b, ...)` and indexed only by a compile-time constant. Tuples SHALL copy as values, sharing the references they hold, and SHALL support destructuring and direct pattern matching.
+
+#### Scenario: Tuple construction and indexing
+- **WHEN** `inmut t: Tuple(Int32, String) = (42, "x");` is declared
+- **THEN** `t[0]` is `Int32` and `t[1]` is `String`
+
+#### Scenario: Tuple destructuring
+- **WHEN** `inmut (n, s) = (42, "x");` is evaluated
+- **THEN** `n` is `42` and `s` is `"x"`
+
+#### Scenario: Tuple in match
+- **WHEN** `match t { (0, _) => {} (n, s) => {} }` is evaluated
+- **THEN** the matching branch is selected and binds `n` and `s`

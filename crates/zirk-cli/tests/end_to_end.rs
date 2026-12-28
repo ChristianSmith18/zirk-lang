@@ -17134,16 +17134,6 @@ fn main(): Void {
         String::from_utf8_lossy(&run.stdout),
         String::from_utf8_lossy(&run.stderr)
     );
-    if cfg!(windows) {
-        assert_eq!(
-            normalize(&String::from_utf8_lossy(&run.stdout)),
-            "file-unsupported\nsecond-file-unsupported\ndirectory-unsupported\nreleased-file-unsupported\n",
-            "stderr: {}",
-            String::from_utf8_lossy(&run.stderr)
-        );
-        assert_eq!(std::fs::read_dir(project.join("src")).unwrap().count(), 1);
-        return;
-    }
     let lines = normalize(&String::from_utf8_lossy(&run.stdout))
         .lines()
         .map(str::to_owned)

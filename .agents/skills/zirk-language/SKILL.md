@@ -54,8 +54,9 @@ several categories and needs a compact cross-category checklist.
   functions, `UpperCamelCase` types. Do not import TypeScript/Python/Rust/C#
   syntax by analogy.
 - Treat whole reference assignment as aliasing; reads from an attribute,
-  index, slice, destructuring, pattern, or projected capture are independent
-  values. A projection on the left side of `=` writes original storage.
+  index, destructuring, or pattern share a referenced object too. Use `clone()`
+  for an independent copy. A projection on the left side of `=` writes original
+  storage.
 - Select one explicit failure channel: `Result<T, E>` for expected outcomes,
   `throws` for exceptional recoverable failure, and `fatalError` only for an
   unrecoverable invariant. There is no `?` propagation operator.

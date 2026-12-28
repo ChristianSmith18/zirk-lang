@@ -276,9 +276,10 @@ partially changing collection contents. Empty sequence reads return the typed
 
 Collections offer `map`, `filter`, `reduce`, search, sorting and explicit
 conversion. Functional operations do not mutate the source. Whole collection
-assignment shares the container; index, slice, iterator, key/value/entry and
-view materialization reads produce deep independent values and require `Clone`
-where necessary. A projection used as a mutation place writes original storage.
+assignment shares the container; index, iterator, value and entry reads yield the
+stored values, so references are shared and no `Clone` is needed. `String` map
+keys and set elements are stored and handed out as copies. A projection used as
+a mutation place writes original storage.
 
 Index access is bounds-checked and accepts negative positions for ordered
 families. Direct absence raises a typed controlled error; collection `get`
@@ -286,11 +287,12 @@ returns a typed `Result`; nullable value contexts project that same result to
 the value or null. Collections do not expose a parallel `get_or_null` method.
 This follows the language-wide contextual projection of `Result<T, E>`.
 Slices use direction-sensitive Python-style omitted defaults, reject explicit
-out-of-range bounds, deep-copy results and require equal-length replacement.
+out-of-range bounds, make a new collection that holds the same elements and
+require equal-length replacement.
 List resizing uses explicit add/insert/remove/splice APIs; Array never resizes.
 
 Iteration uses `Iterable<out T>`, `Iterator<T>` and
-`Iteration<T>.Item/Done`, yields independent values and fails deterministically
+`Iteration<T>.Item/Done`, yields the stored elements and fails deterministically
 after structural invalidation. A read-only `view` shares its source without
 copying, keeps it alive, and raises `ViewInvalidatedError` when read after a
 structural change; mutable iteration waits for the memory/reference model.
@@ -692,9 +694,9 @@ tests use isolated runner environments.
 Network, environment, and delivered filesystem APIs use exact operation-boundary consent and return typed permission denial. Process execution and shell APIs remain unavailable and require their own runtime enforcement before use.
 
 `Function(P...) => R` is the long callable type and `Fn(P...) => R` its
-preferred alias. `Clone` means deep logical independence, is required for a
-reference-valued projection read, and is never inserted for whole-reference
-assignment. Enums are data-only; enum domain transformations are ordinary
+preferred alias. `clone()` is explicit and is never inserted by a read or an
+assignment. On a class instance, tuple or enum it copies the objects reached; on
+a collection it makes a new collection that holds the same elements. Enums are data-only; enum domain transformations are ordinary
 external functions, while native name/mapping lookup remains part of the enum
 runtime contract.
 

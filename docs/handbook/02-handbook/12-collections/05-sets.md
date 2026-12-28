@@ -65,7 +65,7 @@ Unique values under `T`'s equality/hash contract; insertion-order iteration.
 | `s.to_list()` | `List<T>` | Materializes as a list | implemented |
 | `s.to_array()` | `Array<T>` | Materializes as an array | implemented |
 | `for value in s` | `T` per iteration | Insertion order; a structural change in the loop invalidates it | implemented |
-| `s.clone()` | `Set<T>` | Independent set | implemented |
+| `s.clone()` | `Set<T>` | New set with the same elements | implemented |
 | `s.to_string()` | `String` | Rendering, with elements sorted | implemented |
 
 Mutable class elements use identity, so changing their fields does not change

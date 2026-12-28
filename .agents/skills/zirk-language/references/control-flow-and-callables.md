@@ -48,5 +48,5 @@ optional/named parameter, or a union and `match` instead. A non-`Void` function
 must return a compatible value on every path.
 
 Before writing a closure that captures mutable state, read the source guide on
-captures. Whole-reference captures alias while projections become independent
-values.
+captures. Whole-reference captures alias, and a member read through a capture is
+read when the closure runs.

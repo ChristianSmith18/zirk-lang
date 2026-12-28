@@ -44,7 +44,7 @@ assignment obeys permissions and equal-width replacement rules.
 Tuple values use `(a, b)` and constant `result.n` access. Match has no guards,
 is exhaustive over closed domains in both forms, and unpacks algebraic enums
 only inside match. Slice components may be omitted; explicit bounds remain
-strict and slice results are independent deep copies.
+strict and a slice is a new collection that holds the same elements.
 
 ---
 
