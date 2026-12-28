@@ -296,7 +296,7 @@ outcomes that distinguish success, closure, and temporary absence/fullness.
 Channels support explicit closing,
 wake waiters, drain queued values, and apply backpressure on bounded channels.
 
-At concurrent boundaries values and projections copy, strict immutable
+At concurrent boundaries values copy, strict immutable
 references may share, exclusive mutable references may transfer, clones become
 independent, and synchronization-aware references may share. `Transfer` and
 `Share` are internal compiler-derived properties, not forgeable user traits.

@@ -34,9 +34,9 @@ Expected failure uses `Result<T, E>` and exhaustive `match`. Exceptions remain f
 
 Zirk callable annotations use `Fn(P...) => R`, not TypeScript's arrow type
 syntax. Objects expose attributes and ordinary `get_`/`set_` methods rather
-than a `property` construct. Assigning a complete reference aliases it, but
-reading an attribute, index, slice, or destructured part returns an independent
-deep projection; this differs from JavaScript's usual nested-reference sharing.
+than a `property` construct. As in JavaScript, assigning a reference or reading
+it from an attribute, index, or destructured part shares the same object. Call
+`clone()` for an independent copy.
 
 ## Recommended route
 

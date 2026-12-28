@@ -1048,7 +1048,7 @@ fn render_failure(sink: &DiagnosticSink, json: bool, color: zirk_diagnostics::Co
             *text = shown_lines(text);
         }
         if let Some(location) = &mut diagnostic.location {
-            location.file = shown(&location.file).into_owned();
+            location.file = shown_path(&location.file).into_owned();
         }
         // An escape before the column would move the marker off its character.
         let column = diagnostic.location.as_ref().map_or(0, |at| at.column);
@@ -1069,7 +1069,7 @@ fn render_failure(sink: &DiagnosticSink, json: bool, color: zirk_diagnostics::Co
         }
         for related in &mut diagnostic.related {
             related.message = shown(&related.message).into_owned();
-            related.location.file = shown(&related.location.file).into_owned();
+            related.location.file = shown_path(&related.location.file).into_owned();
         }
     });
     frontend::render(&sink, false, color)
@@ -1078,6 +1078,15 @@ fn render_failure(sink: &DiagnosticSink, json: bool, color: zirk_diagnostics::Co
 /// One value on one line of a readable answer.
 fn shown(text: &str) -> Cow<'_, str> {
     escape_display(text)
+}
+
+/// A path, with the separators of the host as they are typed.
+fn shown_path(path: &str) -> Cow<'_, str> {
+    if cfg!(windows) && path.contains('\\') {
+        let parts: Vec<_> = path.split('\\').map(escape_display).collect();
+        return parts.join("\\").into();
+    }
+    escape_display(path)
 }
 
 /// Text whose line breaks are part of the layout.
@@ -1126,7 +1135,7 @@ fn to_json(answer: &impl Serialize) -> String {
 fn readable_position(position: &SourcePosition) -> String {
     format!(
         "{}:{}:{}",
-        shown(&position.file),
+        shown_path(&position.file),
         position.line,
         position.column
     )

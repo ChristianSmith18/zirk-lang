@@ -5403,3 +5403,136 @@ fn a_nan_check_stands_for_the_operations_it_reads() {
     // A comparison does not hand a `NaN` on.
     assert_eq!(native_raises(&format!("{names}inmut low = a * b < c;")), 1);
 }
+
+/// How many accesses of `name` run unchecked once its loops are versioned.
+fn unchecked_accesses(source: &str) -> usize {
+    let lowered = compile(source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("versioned IR stays well formed");
+    module
+        .function("f")
+        .expect("f lowered")
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.kind,
+                InstKind::ArrayLoadInBounds { .. } | InstKind::ArrayStoreInBounds { .. }
+            )
+        })
+        .count()
+}
+
+fn of_body(body: &str) -> usize {
+    unchecked_accesses(&format!(
+        "fn g(): Void {{}}\n\
+         fn f(a: Array<Int64>, b: Array<Int64>, n: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    ))
+}
+
+#[test]
+fn counted_loops_of_every_spelling_are_versioned() {
+    for body in [
+        "for mut i: Int64 = 0; i < n; i++ { a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i <= n; i++ { a[i] = b[i]; }",
+        "mut i: Int64 = 0; while i < n { a[i] = b[i]; i++; }",
+        "mut i: Int64 = 0; while i < n { a[i] = b[i]; i = i + 1; }",
+        "for mut i: Int64 = 0; i < n; i++ { a[n * 2 + i] = b[n - 1 + i]; }",
+        "for mut i: Int64 = 0; i < n; i++ { inmut at: Int64 = i + n; a[at] = b[at]; }",
+    ] {
+        assert_eq!(of_body(body), 2, "{body}");
+    }
+}
+
+#[test]
+fn loops_that_can_do_more_than_compute_keep_their_checks() {
+    for body in [
+        "for mut i: Int64 = 0; i < n; i++ { g(); a[i] = b[i]; }",
+        // A call through a value can leave an exception pending too.
+        "inmut h = (x: Int64): Int64 => x; for mut i: Int64 = 0; i < n; i++ { a[i] = h(b[i]); }",
+        "for mut i: Int64 = 0; i < n; i++ { if i == 3 { break; } a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i < n; i += 2 { a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i < n; i++ { a[b[i]] = 0; i = i + 0; }",
+        "for mut i: Int64 = 0; i < n; i++ { if n > 3 { a[i] = b[i]; } }",
+        "mut k: Int64 = n; unsafe { inmut p: Pointer<Int64> = Pointer.from(k); } \
+         for mut i: Int64 = 0; i < k; i++ { a[i] = b[i]; }",
+        // A step some turns skip.
+        "mut i: Int64 = 0; while i < n { if a[i] > 0 { i++; } }",
+        "mut i: Int64 = 0; while i < n { a[i] = a[i] - 1; if a[i] == 0 { i++; } }",
+        // A length that a narrower type changes.
+        "for mut i: Int64 = 0; i < n; i++ { a[i - ((b.length as Int8) as Int64) + 200] = 0; }",
+        "mut k: Int64 = n; for mut i: Int64 = 0; i < k; i++ { a[i] = b[i]; k = k - 1; }",
+        "for mut i: Int64 = 0; i < n; i++ { inmut c: Array<Int64> = Array(1); c[0] = a[i]; }",
+    ] {
+        assert_eq!(of_body(body), 0, "{body}");
+    }
+}
+
+/// Each variable uses the one before twice, so its value as a tree doubles.
+#[test]
+fn versioning_a_loop_with_doubling_values_takes_no_time() {
+    let mut body = String::from("for mut i: Int64 = 0; i < n; i++ { inmut v0: Int64 = n; ");
+    for step in 1..=40 {
+        body.push_str(&format!(
+            "inmut v{step}: Int64 = v{last} + v{last}; ",
+            last = step - 1
+        ));
+    }
+    body.push_str("a[i] = b[i]; a[v40] = 0; }");
+    assert_eq!(of_body(&body), 2);
+}
+
+/// Whether the copy of `f`'s loop tests its checks once per block of turns.
+fn tests_by_the_block(body: &str) -> bool {
+    let lowered = compile(&format!(
+        "fn f(a: Array<Float64>, b: Array<Int64>, n: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    ));
+    let module = version_loops(&lowered).expect("the loop is versioned");
+    verify(&module).expect("versioned IR stays well formed");
+    module
+        .function("f")
+        .expect("f lowered")
+        .slots
+        .iter()
+        .any(|slot| slot.name == "<marked>")
+}
+
+#[test]
+fn only_a_loop_that_writes_no_array_tests_its_checks_by_the_block() {
+    for body in [
+        "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i] * a[i]; }",
+        "mut s: Float64 = 1.0f; for mut i: Int64 = 0; i < n; i++ { s = s * a[i]; }",
+        "mut s: Int64 = 0; for mut i: Int64 = 0; i < n; i++ { s = s + b[i] * 3; }",
+        // A range leaves the loop it was copied from behind.
+        "mut s: Float64 = 0.0f; inmut z: Int64 = 0; for i in {z}..{n} { s = s + a[i]; }",
+        // Values passed between blocks are not carried on to another turn.
+        "mut s: Float64 = 0.0f; inmut z: Int64 = 0; \
+         for i in {z}..{n} { s = s + a[i] * a[i]; }",
+    ] {
+        assert!(tests_by_the_block(body), "{body}");
+    }
+    for body in [
+        "for mut i: Int64 = 0; i < n; i++ { a[i] = a[i] * 2.0f; }",
+        // The access with a check of its own could fail on a wrapped index.
+        "mut s: Int64 = 0; for mut i: Int64 = 0; i < n; i++ { s = s + b[b[i]]; }",
+        // A variable the collector follows cannot be restored.
+        "mut last: Array<Int64> = b; mut s: Int64 = 0; \
+         for mut i: Int64 = 0; i < n; i++ { s = s + b[i] + last.length as Int64; last = b; }",
+    ] {
+        assert!(!tests_by_the_block(body), "{body}");
+    }
+}
+
+#[test]
+fn a_range_loop_gets_a_copy_for_an_upwards_walk_by_one() {
+    for body in [
+        "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {z}..{n} { s = s + b[i]; }",
+        "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {n}..={z} { s = s + b[i]; }",
+        "inmut z: Int64 = 0; for i in {z}..{n}:{n} { a[i] = a[i] * 2; }",
+    ] {
+        assert!(of_body(body) > 0, "{body}");
+    }
+}

@@ -478,6 +478,8 @@ pub fn compile_to_object_with_debug_info(
         .with_help("use the source mutex API after payload access, runtime, and cleanup lowering are implemented")
         .boxed());
     }
+    // Loops are not versioned here: a release build with debug information keeps
+    // every check in its turn, so that the program stops where its source says.
     let context = inkwell::context::Context::create();
     let llvm = emit_with_sources(&context, module, name, sources);
     emit_object_for_host_with_optimization(&llvm, output, optimization)
@@ -512,9 +514,22 @@ pub fn compile_to_object_with_optimization(
         .with_help("use the source mutex API after payload access, runtime, and cleanup lowering are implemented")
         .boxed());
     }
+    let module = &versioned(module, optimization);
     let context = inkwell::context::Context::create();
     let llvm = emit::emit_for_optimization(&context, module, name);
     emit_object_for_host_with_optimization(&llvm, output, optimization)
+}
+
+/// The module to emit: an optimized build without debug information first
+/// versions its counted loops.
+fn versioned(
+    module: &zirk_ir::Module,
+    optimization: CodegenOptimizationLevel,
+) -> std::borrow::Cow<'_, zirk_ir::Module> {
+    optimization
+        .pipeline()
+        .and_then(|_| zirk_ir::version_loops(module))
+        .map_or(std::borrow::Cow::Borrowed(module), std::borrow::Cow::Owned)
 }
 
 /// Emits an object file for the host.

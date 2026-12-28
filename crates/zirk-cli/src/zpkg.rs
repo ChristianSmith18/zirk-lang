@@ -4022,6 +4022,23 @@ fn is_sha256(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The path of `source` below `root`. The two may be spelled differently for
+/// the same place, such as with and without the verbatim prefix of Windows.
+#[cfg(feature = "backend")]
+fn path_below(source: &str, root: &str) -> Option<String> {
+    let (source, root) = (Path::new(source), Path::new(root));
+    let relative = match source.strip_prefix(root) {
+        Ok(relative) => relative.to_path_buf(),
+        Err(_) => source
+            .canonicalize()
+            .ok()?
+            .strip_prefix(root.canonicalize().ok()?)
+            .ok()?
+            .to_path_buf(),
+    };
+    Some(relative.to_string_lossy().replace('\\', "/"))
+}
+
 #[cfg(feature = "backend")]
 fn remap_local_range(
     range: zirk_decorators::PortableSourceRange,
@@ -4039,10 +4056,9 @@ fn remap_local_range(
         {
             continue;
         }
-        let Ok(relative) = Path::new(source.name()).strip_prefix(&identity.package_root) else {
+        let Some(relative) = path_below(source.name(), &identity.package_root) else {
             continue;
         };
-        let relative = relative.to_string_lossy().replace('\\', "/");
         let expected = format!("{package}/{relative}");
         let local_relative = range.file.strip_prefix("local/");
         if range.file == expected || local_relative == Some(relative.as_str()) {

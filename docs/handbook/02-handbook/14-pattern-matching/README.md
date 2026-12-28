@@ -4,9 +4,9 @@ Patterns describe the shape a value must have and bind the data inside that shap
 
 Both statement and expression matches must be exhaustive for a closed domain.
 Zirk has no pattern guards; place conditional logic in the selected branch or
-a nested match. Proven unreachable patterns are compile-time errors. Every
-binding is an independent projection, so a reference-backed binding is deeply
-cloned and requires `Clone`.
+a nested match. Proven unreachable patterns are compile-time errors. A binding
+holds the matched value: a value is copied and a reference shares the same
+object.
 
 1. [Value Patterns](./01-value-patterns.md)
 2. [Multiple Patterns](./02-multiple-patterns.md)

@@ -34,9 +34,9 @@ dispatch (delivered by `fase-3-abstract-dispatch`).
 | `obj is other` | `Boolean` | Reference identity | implemented |
 | user methods / `abstract` members | varies | Dynamic dispatch through `abstract class` | implemented |
 
-Assignment shares the reference; reads through attribute/index/slice/
-destructuring/argument/return/closure capture are independent projections
-requiring `Clone` when reference-backed.
+Assignment shares the reference. So does reading it through an attribute,
+index, destructuring, argument, return, or closure capture. `clone()` is the
+only way to get an independent instance.
 
 ### Examples
 

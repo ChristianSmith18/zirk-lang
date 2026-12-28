@@ -23,7 +23,7 @@ safe transfer contracts.
 Prefer returning processed data rather than a live handle when callers do not need ownership.
 
 A non-cloneable resource inside a collection is extracted by a moving operation
-such as `take(index)`, not ordinary projection-copy indexing.
+such as `take(index)`, not ordinary indexing.
 
 ---
 

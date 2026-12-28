@@ -25,8 +25,8 @@ negative-step bounds mean start at the last element and stop just before the
 first. Step zero and explicitly out-of-bounds values are errors. Zirk does not
 clamp explicit bounds as Python does.
 
-Every slice is a deep independent collection. Slice assignment requires an
-equal-sized replacement. Use an explicit view API to share storage, or a named
+Every slice is a new collection that holds the same elements. Slice assignment
+requires an equal-sized replacement. Use an explicit view API to share storage, or a named
 structural operation such as `splice` when a list must change length.
 
 ---

@@ -26,7 +26,7 @@ native delivery rows do not imply browser execution support.
 
 The type taxonomy, Decimal and Float families, grapheme Char, shared mutable String, binding
 permissions, native operators, temporal family, callable types, escaping
-closures, projection-copy semantics, object/contract model, complete generics,
+closures, reference-sharing read semantics, object/contract model, complete generics,
 algebraic data, collections, and matching rules are authorial definitions even
 where compiler delivery is pending.
 

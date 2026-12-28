@@ -55,6 +55,11 @@ fn workspace(name: &str) -> PathBuf {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("workspace");
     let dir = std::fs::canonicalize(dir).expect("canonical workspace");
+    // The command shows paths without the verbatim prefix of Windows.
+    let dir = match dir.to_str().and_then(|dir| dir.strip_prefix(r"\\?\")) {
+        Some(plain) => PathBuf::from(plain),
+        None => dir,
+    };
     std::fs::write(dir.join("lib.zrk"), LIB).unwrap();
     std::fs::write(dir.join("main.zrk"), MAIN).unwrap();
     dir
@@ -154,6 +159,7 @@ fn info_describes_locals_members_and_standard_library_symbols() {
         definition
             .as_str()
             .unwrap()
+            .replace('\\', "/")
             .ends_with("stdlib/std/path/path.zrk")
     );
 
@@ -255,11 +261,17 @@ fn api_marks_types_built_into_the_compiler() {
 fn info_reads_crlf_sources_and_paths_with_colons() {
     let dir = workspace("query-crlf");
     let source = MAIN.replace('\n', "\r\n");
-    std::fs::write(dir.join("a:b.zrk"), source).unwrap();
-    let value = info(&dir, "a:b.zrk:6:35");
+    // On Windows a drive already puts a colon in the path.
+    let file = if cfg!(windows) {
+        dir.join("ab.zrk").to_str().unwrap().to_owned()
+    } else {
+        "a:b.zrk".to_owned()
+    };
+    std::fs::write(dir.join(&file), source).unwrap();
+    let value = info(&dir, &format!("{file}:6:35"));
     assert_eq!(value["symbol"]["name"], "double");
     assert_eq!(value["position"]["line"], 6);
-    assert_eq!(info(&dir, "a:b.zrk:6:48")["symbol"], Value::Null);
+    assert_eq!(info(&dir, &format!("{file}:6:48"))["symbol"], Value::Null);
 }
 
 #[test]
@@ -517,8 +529,15 @@ fn api_names_the_target_it_cannot_find() {
 }
 
 /// ESC, the 8-bit CSI, and a right-to-left override.
+#[cfg(not(windows))]
 const HOSTILE: [char; 3] = ['\u{1b}', '\u{9b}', '\u{202e}'];
+#[cfg(not(windows))]
 const HOSTILE_SHOWN: &str = r"\u{1b}\u{9b}\u{202e}";
+// Windows refuses a control below U+0020 in a file name.
+#[cfg(windows)]
+const HOSTILE: [char; 2] = ['\u{9b}', '\u{202e}'];
+#[cfg(windows)]
+const HOSTILE_SHOWN: &str = r"\u{9b}\u{202e}";
 
 /// The output carries none of the hostile characters as bytes.
 fn harmless(bytes: &[u8]) -> String {
@@ -630,6 +649,8 @@ fn the_documented_examples_match_real_output() {
         let output = run(&dir, &command.split(' ').collect::<Vec<_>>());
         assert!(output.status.success(), "{label}");
         let shown = text(&output.stdout).replace(dir.to_str().unwrap(), "/project");
+        #[cfg(windows)]
+        let shown = shown.replace('\\', "/");
         assert_eq!(shown, body, "{label}");
         commands += 1;
     }

@@ -12,7 +12,7 @@ users do not implement or place them in ordinary `Fn` types.
 
 At a concurrent boundary:
 
-- values and projections copy;
+- values copy;
 - complete `inmut::strict` references may share when the implemented rules
   permit it;
 - exclusive mutable references may transfer, disabling sender use until they
@@ -25,7 +25,7 @@ At a concurrent boundary:
   available.
 
 Concurrent branch captures use those same rules in the design. Capturing
-`users[0]` captures an independent projected value, while capturing complete
+`users[0]` follows those rules for the element, while capturing complete
 `users` would share or transfer the complete reference only when safe. An
 ambiguous mutable alias is intended to be a compile-time error with suggestions
 for strict sharing, transfer, synchronization, or clone; those diagnostics and

@@ -32,11 +32,11 @@ machine code. Runtime identity remains complete, so `List<Int>` and
 `List<String>` remain distinct for casts and reflection. Associated types and
 higher-kinded parameters are deferred.
 
-Generic extraction follows projection-copy semantics. Returning an element
-from a reference container requires `Clone` when `T` can be reference-backed:
+Returning an element from a container needs no `Clone`. When `T` is a reference
+type, the caller gets the same object:
 
 ```zirk
-fn first<T from Clone>(values: List<T>): T { return values[0]; }
+fn first<T>(values: List<T>): T { return values[0]; }
 ```
 
 ---

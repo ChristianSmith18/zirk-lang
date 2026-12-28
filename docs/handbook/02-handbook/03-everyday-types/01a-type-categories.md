@@ -50,9 +50,9 @@ mut second = first;
 second[0] = 'H'; // both observe "Hello"
 ```
 
-A dynamic object's nested object property preserves reference identity when
-read. `clone()` creates an independent graph only when the relevant type
-implements `Clone`.
+A reference read from a property, field, or element keeps its identity.
+`clone()` creates an independent copy only when the relevant type implements
+`Clone`.
 
 ## User-defined structural and nominal types
 

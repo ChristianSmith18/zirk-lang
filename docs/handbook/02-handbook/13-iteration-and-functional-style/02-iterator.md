@@ -14,7 +14,7 @@ contract Iterator<out T> {
 }
 ```
 
-An item is an independent projection. Expected iteration failure appears in a
+An item that is a reference shares the source's object. Expected iteration failure appears in a
 declared `Result`-shaped item or completion contract, never as a hidden third
 meaning of `Done`. Structural mutation of a source invalidates existing
 iterators; the next operation reports a deterministic controlled error.

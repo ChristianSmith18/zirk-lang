@@ -67,9 +67,9 @@ inmut::strict values = [1, 2];
 values[0], values[1] = values[1], values[0]; // compile-time error
 ```
 
-Projection reads on the right keep the normal Zirk rule: they produce
-independent values, requiring `Clone` for reference-backed results. Projected
-destinations on the left remain places in original storage.
+Projection reads on the right keep the normal Zirk rule: they yield the stored
+values, so references are shared. Projected destinations on the left remain
+places in original storage.
 
 This feature is not destructuring. Destructuring introduces new names by
 matching a product shape; simultaneous assignment updates existing places with

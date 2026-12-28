@@ -1,0 +1,50 @@
+import { stdout } from std.io;
+
+// `clone()` is how a program asks for an independent copy. A class, tuple or
+// enum clone copies the objects it reaches. A collection clone makes a new
+// collection that holds the same elements.
+
+class User {
+    mut name: String;
+
+    construct(name: String) {
+        this.name = name;
+    }
+}
+
+class Pair {
+    inmut left: User;
+    inmut right: User;
+
+    construct(user: User) {
+        this.left = user;
+        this.right = user;
+    }
+}
+
+fn main(): Void {
+    mut pair = Pair(User("original"));
+    mut copy = pair.clone();
+    mut left = copy.left;
+    left.name = "copy";
+    stdout.println("class: {pair.left.name}, {copy.right.name}");
+
+    mut tuple =(User("original"), 1);
+    mut tupleCopy = tuple.clone();
+    mut member = tupleCopy[0];
+    member.name = "copy";
+    mut kept = tuple[0];
+    stdout.println("tuple: {kept.name}");
+
+    mut users: List<User> = [User("original")];
+    mut usersCopy = users.clone();
+    usersCopy[0].name = "shared";
+    usersCopy.add(User("added"));
+    stdout.println("list: {users.length}, {users[0].name}");
+
+    usersCopy[0] = users[0].clone();
+    usersCopy[0].name = "independent";
+    stdout.println("element clone: {users[0].name}, {usersCopy[0].name}");
+}
+
+main();

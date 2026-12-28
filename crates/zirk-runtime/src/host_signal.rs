@@ -10,7 +10,9 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 
 const DEFAULT_GRACE_NANOS: u64 = 5_000_000_000;
-const WATCHDOG_POLL: Duration = Duration::from_millis(1);
+/// How late the watchdog may notice a signal. Ending the program does not wait
+/// for it: [`CliShutdownWatchdog::stop`] wakes the thread.
+const WATCHDOG_POLL: Duration = Duration::from_millis(10);
 
 struct SignalState {
     pending: AtomicUsize,
@@ -265,7 +267,7 @@ impl CliShutdownWatchdog {
                             hard_exit_124();
                         }
                     }
-                    std::thread::sleep(WATCHDOG_POLL);
+                    std::thread::park_timeout(WATCHDOG_POLL);
                 }
             })
             .expect("failed to start CLI shutdown watchdog");
@@ -276,8 +278,13 @@ impl CliShutdownWatchdog {
     }
 
     pub fn disarm(mut self) {
+        self.stop();
+    }
+
+    fn stop(&mut self) {
         self.stop.store(true, Ordering::Release);
         if let Some(thread) = self.thread.take() {
+            thread.thread().unpark();
             let _ = thread.join();
         }
     }
@@ -285,10 +292,7 @@ impl CliShutdownWatchdog {
 
 impl Drop for CliShutdownWatchdog {
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::Release);
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
+        self.stop();
     }
 }
 
