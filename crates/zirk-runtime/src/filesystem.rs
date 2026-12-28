@@ -1716,18 +1716,40 @@ fn create_private_directory(parent: &Dir, name: &std::ffi::OsStr) -> Result<(), 
     parent.create_dir(name).map_err(map_io)
 }
 
-/// Gives an open file or directory the access mode of `source`. Set-id and
-/// sticky bits are not carried to a new entry.
+/// The access mode a copy takes from `source`. Set-id and sticky bits are not
+/// carried to a new entry.
+#[cfg(unix)]
+fn copied_mode(source: &cap_std::fs::Metadata) -> libc::mode_t {
+    use cap_std::fs::PermissionsExt;
+    (source.permissions().mode() & 0o777) as libc::mode_t
+}
+
 #[cfg(unix)]
 fn copy_mode(
     source: &cap_std::fs::Metadata,
     destination: &impl std::os::fd::AsRawFd,
 ) -> Result<(), FsError> {
-    use cap_std::fs::PermissionsExt;
-    let mode = source.permissions().mode() & 0o777;
     // SAFETY: the descriptor is owned by `destination` for this call.
-    if unsafe { libc::fchmod(destination.as_raw_fd(), mode as libc::mode_t) } != 0 {
+    if unsafe { libc::fchmod(destination.as_raw_fd(), copied_mode(source)) } != 0 {
         return Err(map_io(io::Error::last_os_error()));
+    }
+    Ok(())
+}
+
+/// Gives a directory a mode by name, because on Linux a [`Dir`] holds an
+/// `O_PATH` descriptor, which `fchmod` refuses.
+#[cfg(unix)]
+fn set_directory_mode(
+    parent: &Dir,
+    name: &std::ffi::CStr,
+    mode: libc::mode_t,
+    flags: libc::c_int,
+) -> io::Result<()> {
+    use std::os::fd::AsRawFd;
+    // SAFETY: the descriptor is owned by `parent` for this call and `name` is
+    // a C string.
+    if unsafe { libc::fchmodat(parent.as_raw_fd(), name.as_ptr(), mode, flags) } != 0 {
+        return Err(io::Error::last_os_error());
     }
     Ok(())
 }
@@ -1877,7 +1899,13 @@ fn copy_directory_tree(
     }
     // Last, because the source may not allow writing in its directory.
     #[cfg(unix)]
-    copy_mode(&source.dir_metadata().map_err(map_io)?, destination)?;
+    set_directory_mode(
+        destination,
+        c".",
+        copied_mode(&source.dir_metadata().map_err(map_io)?),
+        0,
+    )
+    .map_err(map_io)?;
     Ok(())
 }
 
@@ -2151,13 +2179,15 @@ impl Drop for StagedDirectory<'_> {
 /// Removes a directory this process made. Copied directories can have a mode
 /// that does not allow removing their entries.
 fn discard_copied_tree(parent: &Dir, name: &std::ffi::OsStr) -> io::Result<()> {
-    let directory = parent.open_dir_nofollow(name)?;
     #[cfg(unix)]
     {
-        use std::os::fd::AsRawFd;
-        // SAFETY: the descriptor is owned by `directory` for this call.
-        unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) };
+        use std::os::unix::ffi::OsStrExt;
+        let name = std::ffi::CString::new(name.as_bytes())?;
+        // Where links cannot be refused this fails, and the removal below
+        // decides whether the mode mattered.
+        let _ = set_directory_mode(parent, &name, 0o700, libc::AT_SYMLINK_NOFOLLOW);
     }
+    let directory = parent.open_dir_nofollow(name)?;
     for entry in directory.entries()? {
         let entry = entry?;
         if entry.file_type()?.is_dir() {
