@@ -110,12 +110,12 @@ pub(crate) fn count_objects(count: u64) {
 }
 
 /// Every collector allocation is aligned to at least this many bytes,
-/// regardless of what codegen actually requested for a given class'
-/// fields: slot sizes are multiples of it. The widest field type this compiler builds today
-/// is `Float128`, so 16 bytes covers every alignment codegen can ask for; a
-/// wider one later would need this constant raised, not a fourth header
-/// word, since over-aligning the base allocation never perturbs the
-/// *internal* field offsets LLVM computed independently.
+/// regardless of what codegen actually requested for a given class' fields:
+/// slot sizes are multiples of it. The widest field type this compiler builds
+/// today is `Float128`, so 16 bytes covers every alignment codegen can ask for;
+/// a wider one later would need this constant raised, not a fourth header word,
+/// since over-aligning the base allocation never perturbs the *internal* field
+/// offsets LLVM computed independently.
 const GC_ALIGN: usize = 16;
 
 /// Byte size of the three-word header every collector allocation carries
@@ -1441,6 +1441,12 @@ pub(crate) fn allocate(size: usize) -> *mut c_void {
 /// under the threshold, beyond that one slot.
 #[cold]
 fn refill(class: usize) {
+    // A collection writes the runs of a blocked mutator, so one must not
+    // allocate. Only this slow path checks: the inline one takes no lock.
+    debug_assert!(
+        MUTATOR_ID.get().is_none_or(|id| !stw::is_quiescent(id)),
+        "a mutator allocated while blocked"
+    );
     maybe_collect(blocks::CLASS_SIZES[class]);
     with_heap(|heap| {
         let budget = heap.threshold.saturating_sub(heap.live_bytes);
@@ -1510,11 +1516,11 @@ unsafe fn teardown(object: *mut c_void) {
 
 /// The alignment every collector allocation actually uses: always exactly
 /// [`GC_ALIGN`], regardless of `requested` — not `requested.max(GC_ALIGN)`.
-/// Slot sizes are multiples of it and a large object's `Layout` uses it, so
-/// no alignment is recorded per object. `GC_ALIGN` (16 bytes) already covers every alignment this
-/// compiler's own types can demand (see its own doc comment) — the debug
-/// assertion is what would catch it the day that stops being true, instead
-/// of silently under-aligning.
+/// Slot sizes are multiples of it and a large object's `Layout` uses it, so no
+/// alignment is recorded per object. `GC_ALIGN` (16 bytes) already covers every
+/// alignment this compiler's own types can demand (see its own doc comment);
+/// the debug assertion is what would catch it the day that stops being true,
+/// instead of silently under-aligning.
 pub(crate) fn allocation_align(requested: usize) -> usize {
     debug_assert!(
         requested <= GC_ALIGN,
@@ -3415,6 +3421,40 @@ mod tests {
         unpublish_executor_heap();
         free_all(&mut heap);
         drop(world);
+    }
+
+    #[test]
+    fn a_new_mutator_starts_over_with_a_short_run() {
+        let _guard = reset_state();
+        let _gc_world = crate::executor::lock_gc_world_for_test();
+        let mut heap = PublishedHeap::new();
+        publish_executor_heap(&mut *heap as *mut _);
+        let world = enter_executor_world();
+        set_threshold_bytes(usize::MAX / 2);
+        for _ in 0..20 {
+            let mutator = register_managed_mutator();
+            let before = live_bytes_total();
+            allocate(40);
+            assert!(live_bytes_total() - before <= blocks::FIRST_RUN_BYTES);
+            drop(mutator);
+        }
+        unpublish_executor_heap();
+        free_all(&mut heap);
+        drop(world);
+    }
+
+    #[test]
+    fn a_collection_keeps_the_length_a_thread_reached() {
+        let _guard = reset_state();
+        set_threshold_bytes(usize::MAX / 2);
+        for _ in 0..100 {
+            allocate(40);
+        }
+        collect();
+        let before = live_bytes_total();
+        allocate(40);
+        assert!(live_bytes_total() - before > blocks::FIRST_RUN_BYTES);
+        reset_state_for_tests();
     }
 
     #[test]

@@ -17,11 +17,12 @@
 //! not honor it.
 //!
 //! `fase-4e-colector-mark-sweep` is that trace-based collector, real: this
-//! function takes a slot from [`crate::collector`]'s blocks and triggers a mark-sweep collection
-//! cooperatively (design D3) when the configured live-byte threshold is
-//! crossed, before serving a new allocation. `crate::collector` owns mark and
-//! sweep; this module stays the single entry point that decides an
-//! allocation happens at all and hands back zeroed memory, exactly as before.
+//! function takes a slot from [`crate::collector`]'s blocks and triggers a
+//! mark-sweep collection cooperatively (design D3) when the configured
+//! live-byte threshold is crossed, before serving a new allocation.
+//! `crate::collector` owns mark and sweep; this module stays the single entry
+//! point that decides an allocation happens at all and hands back zeroed memory,
+//! exactly as before.
 
 use std::ffi::c_void;
 

@@ -67,7 +67,7 @@ const WORDS: usize = MAX_SLOTS.div_ceil(64);
 /// The longest run a thread takes, in bytes. A thread's first run of a class is
 /// [`FIRST_RUN_BYTES`] long, and each refill doubles it up to this.
 const LARGEST_RUN_BYTES: usize = 16 << 10;
-const FIRST_RUN_BYTES: usize = 512;
+pub(crate) const FIRST_RUN_BYTES: usize = 512;
 
 #[repr(C)]
 struct BlockHeader {
@@ -606,6 +606,9 @@ pub(crate) fn used_slots() -> u64 {
 /// Drops this thread's runs without returning their unused slots, which the
 /// next sweep finds free. Every change of the heap a thread allocates in, and
 /// the end of the thread, goes through here.
+///
+/// The run lengths start over too, so that a short-lived mutator takes short
+/// runs. A collection, which [`retire_all`] serves, keeps them.
 pub(crate) fn forget_runs() {
     let thread = thread_heap();
     let used = used_slots();
@@ -618,6 +621,7 @@ pub(crate) fn forget_runs() {
         limit: 0,
     }; CLASS_COUNT];
     thread.starts = [0; CLASS_COUNT];
+    thread.lengths = [0; CLASS_COUNT];
     thread.heap = 0;
     drop(holders);
     crate::collector::count_objects(used);
@@ -634,8 +638,12 @@ pub(crate) fn take_run(
 ) -> usize {
     let thread = thread_heap();
     // SAFETY: as in `bump`.
-    if unsafe { (*thread).heap } != space.id {
-        forget_runs();
+    let held = unsafe { (*thread).heap };
+    if held != space.id {
+        // Zero means no runs, as at first and after a collection.
+        if held != 0 {
+            forget_runs();
+        }
         THREAD_EXIT.with(|_| {});
         // SAFETY: as in `bump`.
         unsafe { (*thread).heap = space.id };
