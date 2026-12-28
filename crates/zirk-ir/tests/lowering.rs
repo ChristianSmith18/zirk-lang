@@ -5520,3 +5520,14 @@ fn only_a_loop_that_writes_no_array_tests_its_checks_by_the_block() {
         assert!(!tests_by_the_block(body), "{body}");
     }
 }
+
+#[test]
+fn a_range_loop_gets_a_copy_for_an_upwards_walk_by_one() {
+    for body in [
+        "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {z}..{n} { s = s + b[i]; }",
+        "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {n}..={z} { s = s + b[i]; }",
+        "inmut z: Int64 = 0; for i in {z}..{n}..{n} { a[i] = a[i] * 2; }",
+    ] {
+        assert!(of_body(body) > 0, "{body}");
+    }
+}

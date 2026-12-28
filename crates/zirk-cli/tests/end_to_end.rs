@@ -23669,6 +23669,21 @@ fn rewound(a: Array<Float64>, b: Array<Float64>, n: Int64, start: Float64): Void
     stdout.println("rewound {s}");
 }
 
+fn spread(a: Array<Float64>, first: Int64, last: Int64, step: Int64): Void {
+    mut s: Float64 = 0.0f;
+    mut at: Int64 = -1;
+    try {
+        for i in {first}..={last}..{step} {
+            at = i;
+            s = s + a[i];
+        }
+    } catch FloatNanError(e) {
+        stdout.println("spread {e.code()} at {at} {s}");
+        return;
+    }
+    stdout.println("spread {s} {at}");
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23822,6 +23837,19 @@ fn main(): Void {
         // Infinity less infinity, in a value the turn then writes over.
         a[at] = Float64.NEGATIVE_INFINITY;
         rewound(a, b, 136, Float64.POSITIVE_INFINITY);
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 0.5f;
+        }
+        a[0] = Float64.POSITIVE_INFINITY;
+        a[at] = Float64.NEGATIVE_INFINITY;
+        spread(a, 0, 135, 1);
+        spread(a, 135, 0, -1);
+        spread(a, 0, 135, 3);
+        spread(a, 1, 135, 1);
+        spread(a, 5, 5, 1);
     }
     stdout.println("failing");
     // An index outside its array ends the program: one per run.
