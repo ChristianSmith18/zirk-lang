@@ -314,8 +314,10 @@ fn emit_inner<'ctx>(
             &module.values,
             &module.enums,
         );
-        if function.name.starts_with("raise$") {
+        if zirk_ir::is_native_raiser(&function.name) {
             keep_out_of_line(context, declared);
+            // Its name holds ids of this module only.
+            declared.as_global_value().set_linkage(Linkage::Internal);
         }
         functions.insert(function.name.clone(), declared);
     }

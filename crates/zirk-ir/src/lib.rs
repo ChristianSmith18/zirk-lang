@@ -55,3 +55,13 @@ pub use unions::{
 };
 pub use verify::verify_functions;
 pub use verify::{IrError, verify};
+
+/// Starts the name of each function raising a native failure. No source name
+/// begins with `$`.
+pub(crate) const NATIVE_RAISER: &str = "$raise$";
+
+/// Whether `function` raises a native failure, also under the prefix a
+/// precompiled package gives its functions.
+pub fn is_native_raiser(function: &str) -> bool {
+    function.starts_with(NATIVE_RAISER) || function.contains("$$raise$")
+}

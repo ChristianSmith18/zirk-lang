@@ -22993,7 +22993,11 @@ impl<'a> FunctionLowering<'a> {
             .or_insert_with(|| {
                 let mut hasher = std::collections::hash_map::DefaultHasher::new();
                 message.hash(&mut hasher);
-                format!("raise${class_id}${:016x}", hasher.finish())
+                format!(
+                    "{}{class_id}${:016x}",
+                    crate::NATIVE_RAISER,
+                    hasher.finish()
+                )
             })
             .clone();
         self.emit_effect(

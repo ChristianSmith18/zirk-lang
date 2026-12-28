@@ -4480,7 +4480,7 @@ fn temporal_construction_lowers_to_validated_runtime_calls() {
     // The invalid branch throws the native failure classes, each from the
     // function raising it.
     assert!(
-        calls.iter().any(|c| c.starts_with("raise$")),
+        calls.iter().any(|c| zirk_ir::is_native_raiser(c)),
         "the invalid branch raises: {calls:?}"
     );
 }
