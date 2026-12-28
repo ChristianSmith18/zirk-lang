@@ -6648,7 +6648,7 @@ impl<'a> FunctionLowering<'a> {
         let operand = Operand(result);
 
         if ty.is_managed_reference(self.module) {
-            let slot = self.declare_slot("<gc_root>", ty, span);
+            let slot = self.declare_slot(ROOT_SLOT, ty, span);
             self.emit_effect(InstKind::Store(slot, operand), span);
         }
 
@@ -11659,6 +11659,12 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_expr_unprojected(expr);
         };
 
+        if let ast::Expr::Call(call) = expr
+            && let Some(value) = self.lower_map_get_or_null(call)
+        {
+            return value;
+        }
+
         let result = self.lower_expr_unprojected(expr);
         let result_ir = self.ir_type(result_ty);
         let IrType::Enum(enum_id) = result_ir else {
@@ -12035,12 +12041,27 @@ impl<'a> FunctionLowering<'a> {
                         e.op,
                     ) =>
             {
+                if e.op == ast::BinaryOp::Add {
+                    let operands = self.string_chain(&e.left, &e.right);
+                    // Literals are made last: they have no effects, and then
+                    // they stay in the block of the concatenation.
+                    let literal = |operand: &ast::Expr| matches!(operand, ast::Expr::Str(_));
+                    let lowered: Vec<Option<Operand>> = operands
+                        .iter()
+                        .map(|&operand| (!literal(operand)).then(|| self.lower_expr(operand)))
+                        .collect();
+                    let pieces = operands
+                        .into_iter()
+                        .zip(lowered)
+                        .map(|(operand, value)| value.unwrap_or_else(|| self.lower_expr(operand)))
+                        .collect();
+                    return self.concat_pieces(pieces, span);
+                }
+
                 let left = self.lower_expr(&e.left);
                 let right = self.lower_expr(&e.right);
 
-                if e.op == ast::BinaryOp::Add {
-                    self.emit(InstKind::Concat { left, right }, IrType::String, span)
-                } else {
+                {
                     let (string, count) = if self.type_of(&e.left, e.left.span()) == IrType::String
                     {
                         (left, right)
@@ -15948,7 +15969,11 @@ impl<'a> FunctionLowering<'a> {
                 };
                 let instance =
                     &self.checked.enum_instances[(enum_id - self.enum_instance_base) as usize];
-                Nullable::of(self.ir_type(instance.args[0])).map(IrType::Nullable)
+                // A payload that may itself be null projects to its own type.
+                match self.ir_type(instance.args[0]) {
+                    payload @ IrType::Nullable(_) => Some(payload),
+                    payload => Nullable::of(payload).map(IrType::Nullable),
+                }
             })
             .unwrap_or_else(|| self.type_of(&expr.left, expr.left.span()));
         // A literal `null` fallback (`nullable ?? null`) has no type of its
@@ -34165,6 +34190,75 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(result), result_ty, span)
     }
 
+    /// `map.get(key)` where only the value or null is wanted: the same two
+    /// steps as its `Result`, without building the error that nothing reads.
+    fn lower_map_get_or_null(&mut self, call: &ast::CallExpr) -> Option<Operand> {
+        let ast::Expr::Field(field) = &*call.callee else {
+            return None;
+        };
+        if field.name.name != "get" || call.args.len() != 1 {
+            return None;
+        }
+        if let ast::Expr::Path(ident) = &*field.object
+            && self.try_lookup_slot(&ident.name).is_none()
+        {
+            return None;
+        }
+        let receiver_ty = self.type_of(&field.object, field.object.span());
+        let IrType::Map(id) = receiver_ty else {
+            return None;
+        };
+        let (key_ty, value_ty) = *self.module.map_types.get(id as usize)?;
+        let (base, result_ty) = match value_ty {
+            IrType::Nullable(base) => (base, value_ty),
+            _ => {
+                let base = Nullable::of(value_ty)?;
+                (base, IrType::Nullable(base))
+            }
+        };
+        let span = call.span;
+        let receiver = self.lower_expr(&field.object);
+        let receiver_slot = self.spill(receiver, receiver_ty, span);
+        let key = self.lower_expr_as(&call.args[0].value, key_ty);
+        let key_slot = self.spill(key, key_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        let present = self.emit(
+            InstKind::MapContainsKey { receiver, key },
+            IrType::Boolean,
+            span,
+        );
+
+        let result = self.declare_slot("<map_get>", result_ty, span);
+        let present_block = self.new_block();
+        let absent_block = self.new_block();
+        let continue_block = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: present,
+            then_block: present_block,
+            else_block: absent_block,
+        });
+
+        self.current = present_block;
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        let value = self.emit(InstKind::MapGet { receiver, key }, value_ty, span);
+        let value = match value_ty {
+            IrType::Nullable(_) => value,
+            _ => self.emit(InstKind::Wrap { base, value }, result_ty, span),
+        };
+        self.emit_effect(InstKind::Store(result, value), span);
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = absent_block;
+        let absent = self.emit(InstKind::NullValue(base), result_ty, span);
+        self.emit_effect(InstKind::Store(result, absent), span);
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = continue_block;
+        Some(self.emit(InstKind::Load(result), result_ty, span))
+    }
+
     /// Evaluates one complete expression with its ordinary semantics, then
     /// converts only that final value to the requested native scalar type.
     fn lower_scalar_conversion(&mut self, target: IrType, expr: &ast::Expr, span: Span) -> Operand {
@@ -38720,6 +38814,16 @@ impl<'a> FunctionLowering<'a> {
                 self.emit(InstKind::Load(result), ty, span)
             }
             IrType::Object(_) | IrType::Callable(_) => self.emit(InstKind::Clone(value), ty, span),
+            // A String can be modified through an indexed write, so a clone
+            // needs a handle of its own.
+            IrType::String => self.emit(
+                InstKind::Call {
+                    callee: "zirk_str_clone".to_string(),
+                    args: vec![value],
+                },
+                ty,
+                span,
+            ),
             IrType::Value(id) => {
                 let field_tys: Vec<IrType> = self.module.values[id as usize]
                     .fields
@@ -40777,40 +40881,78 @@ impl<'a> FunctionLowering<'a> {
     /// Lowers `"text {expr} text"` into a chain of `Concat`, converting each
     /// `{expr}` the same way `println`'s own argument is (roadmap Phase 3b).
     fn lower_interpolated(&mut self, expr: &ast::InterpolatedStrExpr, span: Span) -> Operand {
-        let mut pieces = Vec::with_capacity(expr.parts.len());
-        for part in &expr.parts {
-            pieces.push(match part {
+        // Literals are made after everything else: they have no effects, and
+        // then they stay in the block of the concatenation that reads them.
+        let lowered: Vec<Option<Operand>> = expr
+            .parts
+            .iter()
+            .map(|part| match part {
+                ast::InterpolatedPart::Literal(_) => None,
+                ast::InterpolatedPart::Expr(inner) => {
+                    let operand = self.lower_render_operand(inner, span);
+                    Some(self.lower_to_string_expr(inner, operand, span))
+                }
+            })
+            .collect();
+        let pieces = expr
+            .parts
+            .iter()
+            .zip(lowered)
+            .map(|(part, value)| match part {
                 ast::InterpolatedPart::Literal(text) => {
                     let id = self.module.intern_string(text);
                     self.emit(InstKind::ConstString(id), IrType::String, span)
                 }
-                ast::InterpolatedPart::Expr(inner) => {
-                    let operand = self.lower_render_operand(inner, span);
-                    self.lower_to_string_expr(inner, operand, span)
-                }
-            });
-        }
+                ast::InterpolatedPart::Expr(_) => value.expect("lowered above"),
+            })
+            .collect();
 
-        let mut iter = pieces.into_iter();
-        // An interpolation always has at least one `StrPart` — the lexer
-        // never produces an empty one, a plain `""` lexes as `TokenKind::Str`
-        // instead — but an empty fallback keeps this total rather than
-        // leaning on that invariant holding forever.
-        let Some(mut acc) = iter.next() else {
-            let id = self.module.intern_string("");
-            return self.emit(InstKind::ConstString(id), IrType::String, span);
+        self.concat_pieces(pieces, span)
+    }
+
+    /// One `String` holding `pieces` in order.
+    fn concat_pieces(&mut self, pieces: Vec<Operand>, span: Span) -> Operand {
+        let kind = match pieces[..] {
+            // Total rather than leaning on an interpolation never being empty.
+            [] => InstKind::ConstString(self.module.intern_string("")),
+            [only] => return only,
+            [left, right] => InstKind::Concat { left, right },
+            _ => InstKind::ConcatParts(pieces),
         };
-        for piece in iter {
-            acc = self.emit(
-                InstKind::Concat {
-                    left: acc,
-                    right: piece,
-                },
-                IrType::String,
-                span,
-            );
+        self.emit(kind, IrType::String, span)
+    }
+
+    /// The operands of the `+` chain `left + right`, as far as they can all be
+    /// evaluated before anything is concatenated. Concatenating one level at a
+    /// time would read each left part before evaluating what follows it, so
+    /// only the first two operands may be anything but a literal or a local
+    /// read, which cannot modify an earlier one.
+    fn string_chain<'e>(&self, left: &'e ast::Expr, right: &'e ast::Expr) -> Vec<&'e ast::Expr> {
+        let inert = |expr: &ast::Expr| matches!(expr, ast::Expr::Str(_) | ast::Expr::Path(_));
+        let split = |expr: &'e ast::Expr| match expr {
+            ast::Expr::Binary(e)
+                if e.op == ast::BinaryOp::Add
+                    && self.type_of(&e.left, e.left.span()) == IrType::String
+                    && self.type_of(&e.right, e.right.span()) == IrType::String =>
+            {
+                Some((&*e.left, &*e.right))
+            }
+            _ => None,
+        };
+        if !inert(right) {
+            return vec![left, right];
         }
-        acc
+        let mut operands = vec![right];
+        let mut head = left;
+        while let Some((first, second)) = split(head)
+            && (inert(second) || split(first).is_none())
+        {
+            operands.push(second);
+            head = first;
+        }
+        operands.push(head);
+        operands.reverse();
+        operands
     }
 
     /// Asks the runtime whether `package` may call native code and throws

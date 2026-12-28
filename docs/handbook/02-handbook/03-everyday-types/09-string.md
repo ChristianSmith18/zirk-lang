@@ -76,6 +76,10 @@ text[1:3] = "i"; // slice length mismatch
 text[0] = "Hello"; // expected Char
 ```
 
+An indexed write modifies the String itself, so every alias of it sees the
+change. `clone()` gives independent content, and a `mut` String cannot be bound
+as an `inmut::strict` alias, or the reverse.
+
 ## Concatenation and conversion
 
 Only two Strings concatenate directly:

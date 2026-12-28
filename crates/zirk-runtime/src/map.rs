@@ -2,16 +2,15 @@
 
 use std::ffi::c_void;
 
-use crate::ordered::{
-    CollectionTextField, CompositeKey, IncomingRoots, OrderedMap, TemporaryRoots, UnionField,
-};
+use crate::ordered::{CollectionTextField, IncomingRoots, TemporaryRoots, UnionField};
+use crate::table::{Key, KeyKind, Probe, Table};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 
 #[repr(C)]
 struct MapBody {
-    entries: MapEntries,
+    entries: Table,
     key_reference_offsets: Box<[usize]>,
     value_reference_offsets: Box<[usize]>,
     key_union_roots: Box<[CollectionUnionRoot]>,
@@ -27,48 +26,6 @@ struct CollectionUnionRoot {
     descriptor: *const usize,
     present_offset: Option<usize>,
     enum_guards: Box<[(usize, u32)]>,
-}
-
-enum MapEntries {
-    Words(OrderedMap<Vec<u8>, Vec<u8>>),
-    Text(OrderedMap<Option<Box<str>>, Vec<u8>>),
-    Composite(OrderedMap<CompositeKey, Vec<u8>>),
-}
-
-impl MapEntries {
-    fn len(&self) -> usize {
-        match self {
-            Self::Words(entries) => entries.len(),
-            Self::Text(entries) => entries.len(),
-            Self::Composite(entries) => entries.len(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Words(entries) => entries.is_empty(),
-            Self::Text(entries) => entries.is_empty(),
-            Self::Composite(entries) => entries.is_empty(),
-        }
-    }
-}
-
-fn text_key(bytes: &[u8]) -> Option<Box<str>> {
-    let word = if bytes.len() == WORD {
-        read_word(bytes)
-    } else {
-        if bytes.first().copied().unwrap_or(0) == 0 {
-            return None;
-        }
-        let pointer_offset = WORD;
-        read_word(bytes.get(pointer_offset..)?)
-    };
-    let handle = word as usize as *mut c_void;
-    if handle.is_null() {
-        return None;
-    }
-    let text = unsafe { (*crate::string::payload_ptr(handle)).as_str() };
-    Some(zirk_runtime_core::text::normalize(text, "NFC").into_boxed_str())
 }
 
 fn encode_text_key(size: usize, key: Option<&str>) -> Vec<u8> {
@@ -199,11 +156,14 @@ pub unsafe extern "C" fn zirk_rt_map_new_with_layout(
     unsafe {
         *(object as *mut *mut c_void) = map_descriptor();
         body(object).write(MapBody {
-            entries: if string_content_keys {
-                MapEntries::Text(OrderedMap::default())
-            } else {
-                MapEntries::Words(OrderedMap::default())
-            },
+            entries: Table::new(
+                if string_content_keys {
+                    KeyKind::Text
+                } else {
+                    KeyKind::Raw { size: key_size }
+                },
+                value_size,
+            ),
             key_reference_offsets,
             value_reference_offsets,
             key_union_roots,
@@ -253,7 +213,7 @@ pub unsafe extern "C" fn zirk_rt_map_new_with_text_fields(
         )
     };
     let map_body = unsafe { &mut *body(map) };
-    map_body.entries = MapEntries::Composite(OrderedMap::default());
+    map_body.entries = Table::new(KeyKind::Composite, value_size);
     map_body.key_text_fields = unsafe {
         crate::ordered::collection_text_fields(text_fields, text_field_word_count, key_size)
     };
@@ -352,7 +312,19 @@ pub(crate) unsafe fn mark_entries(
     mark: &mut dyn FnMut(*mut c_void),
 ) {
     let body = unsafe { &*body(map) };
-    let mut visit = |key: Option<&[u8]>, value: &[u8]| {
+    if body.key_reference_offsets.is_empty()
+        && body.value_reference_offsets.is_empty()
+        && body.key_union_roots.is_empty()
+        && body.value_union_roots.is_empty()
+    {
+        return;
+    }
+    for (key, value) in body.entries.iter() {
+        let key = match key {
+            Key::Raw(bytes) => Some(bytes),
+            Key::Text(_) => None,
+            Key::Composite(key) => Some(&key.raw[..]),
+        };
         if let Some(key) = key {
             for &offset in &body.key_reference_offsets {
                 let candidate = unsafe {
@@ -375,15 +347,6 @@ pub(crate) unsafe fn mark_entries(
             }
         }
         mark_collection_union_roots(value, &body.value_union_roots, mark);
-    };
-    match &body.entries {
-        MapEntries::Words(entries) => entries
-            .iter()
-            .for_each(|(key, value)| visit(Some(key), value)),
-        MapEntries::Text(entries) => entries.iter().for_each(|(_, value)| visit(None, value)),
-        MapEntries::Composite(entries) => entries
-            .iter()
-            .for_each(|(key, value)| visit(Some(&key.raw), value)),
     }
 }
 
@@ -500,23 +463,15 @@ pub unsafe extern "C" fn zirk_rt_map_keys(
         )
     };
     let _result = TemporaryRoots::keeping(result);
-    match entries {
-        MapEntries::Words(entries) => {
-            for (index, (key, _)) in entries.iter().enumerate() {
-                unsafe { crate::array::write_bytes(result, index, element_size, key) };
-            }
-        }
-        MapEntries::Text(entries) => {
-            for (index, (key, _)) in entries.iter().enumerate() {
-                write_text_key(result, index, element_size, 0, element_size, key.as_deref());
-            }
-        }
-        MapEntries::Composite(entries) => {
-            for (index, (key, _)) in entries.iter().enumerate() {
-                unsafe {
-                    key.write_into(&map_body.key_text_fields, result, index, element_size, 0)
-                };
-            }
+    for (index, (key, _)) in entries.iter().enumerate() {
+        match key {
+            Key::Raw(bytes) => unsafe {
+                crate::array::write_bytes(result, index, element_size, bytes)
+            },
+            Key::Text(text) => write_text_key(result, index, element_size, 0, element_size, text),
+            Key::Composite(key) => unsafe {
+                key.write_into(&map_body.key_text_fields, result, index, element_size, 0)
+            },
         }
     }
     result
@@ -557,22 +512,8 @@ pub unsafe extern "C" fn zirk_rt_map_values(
             &unions,
         )
     };
-    match entries {
-        MapEntries::Words(entries) => {
-            for (index, (_, value)) in entries.iter().enumerate() {
-                unsafe { crate::array::write_bytes(result, index, element_size, value) };
-            }
-        }
-        MapEntries::Text(entries) => {
-            for (index, (_, value)) in entries.iter().enumerate() {
-                unsafe { crate::array::write_bytes(result, index, element_size, value) };
-            }
-        }
-        MapEntries::Composite(entries) => {
-            for (index, (_, value)) in entries.iter().enumerate() {
-                unsafe { crate::array::write_bytes(result, index, element_size, value) };
-            }
-        }
+    for (index, (_, value)) in entries.iter().enumerate() {
+        unsafe { crate::array::write_bytes(result, index, element_size, value) };
     }
     result
 }
@@ -622,61 +563,24 @@ pub unsafe extern "C" fn zirk_rt_map_entries(
         )
     };
     let _result = TemporaryRoots::keeping(result);
-    match entries {
-        MapEntries::Words(entries) => {
-            for (index, (key, value)) in entries.iter().enumerate() {
-                unsafe {
-                    crate::array::write_bytes_at(result, index, tuple_size, key_offset, key);
-                    crate::array::write_bytes_at(
-                        result,
-                        index,
-                        tuple_size,
-                        value_offset,
-                        &value[..value_size],
-                    );
+    for (index, (key, value)) in entries.iter().enumerate() {
+        unsafe {
+            match key {
+                Key::Raw(bytes) => {
+                    crate::array::write_bytes_at(result, index, tuple_size, key_offset, bytes)
                 }
-            }
-        }
-        MapEntries::Text(entries) => {
-            for (index, (key, value)) in entries.iter().enumerate() {
-                unsafe {
-                    write_text_key(
-                        result,
-                        index,
-                        tuple_size,
-                        key_offset,
-                        key_size,
-                        key.as_deref(),
-                    );
-                    crate::array::write_bytes_at(
-                        result,
-                        index,
-                        tuple_size,
-                        value_offset,
-                        &value[..value_size],
-                    );
+                Key::Text(text) => {
+                    write_text_key(result, index, tuple_size, key_offset, key_size, text)
                 }
+                Key::Composite(key) => key.write_into(
+                    &map_body.key_text_fields,
+                    result,
+                    index,
+                    tuple_size,
+                    key_offset,
+                ),
             }
-        }
-        MapEntries::Composite(entries) => {
-            for (index, (key, value)) in entries.iter().enumerate() {
-                unsafe {
-                    key.write_into(
-                        &map_body.key_text_fields,
-                        result,
-                        index,
-                        tuple_size,
-                        key_offset,
-                    );
-                    crate::array::write_bytes_at(
-                        result,
-                        index,
-                        tuple_size,
-                        value_offset,
-                        &value[..value_size],
-                    );
-                }
-            }
+            crate::array::write_bytes_at(result, index, tuple_size, value_offset, value);
         }
     }
     result
@@ -716,27 +620,13 @@ unsafe fn map_set_bytes(map: *mut c_void, key: &[u8], value: &[u8]) -> i32 {
             unsafe { (*body(map)).value_size },
             "map value size differs from its declared layout"
         );
-        let Ok(key) = try_copy_bytes(key) else {
-            return 2;
-        };
-        let Ok(value) = try_copy_bytes(value) else {
-            return 2;
-        };
         let body = unsafe { &mut *body(map) };
-        let inserted = match &mut body.entries {
-            MapEntries::Words(entries) => match entries.insert(key, value) {
-                Ok(previous) => previous.is_none(),
-                Err(()) => return 2,
-            },
-            MapEntries::Text(entries) => match entries.insert(text_key(&key), value) {
-                Ok(previous) => previous.is_none(),
-                Err(()) => return 2,
-            },
-            MapEntries::Composite(entries) => {
-                let Ok(mut composite) = CompositeKey::from_bytes(&key, &body.key_text_fields)
-                else {
-                    return 2;
-                };
+        let kind = body.entries.kind();
+        let Ok(probe) = (unsafe { Probe::new(kind, key, &body.key_text_fields) }) else {
+            return 2;
+        };
+        let inserted = match probe {
+            Probe::Composite(mut composite) => {
                 // Snapshotting allocates, and neither the key nor the value is
                 // in the map yet.
                 let mut incoming = IncomingRoots::new();
@@ -758,11 +648,12 @@ unsafe fn map_set_bytes(map: *mut c_void, key: &[u8], value: &[u8]) -> i32 {
                 let Ok(_roots) = composite.snapshot_handles(&body.key_text_fields) else {
                     return 2;
                 };
-                match entries.insert(composite, value) {
-                    Ok(previous) => previous.is_none(),
-                    Err(()) => return 2,
-                }
+                body.entries.insert(Key::Composite(&composite), value)
             }
+            probe => body.entries.insert(probe.key(), value),
+        };
+        let Ok(inserted) = inserted else {
+            return 2;
         };
         if inserted {
             body.structural_version = body.structural_version.wrapping_add(1);
@@ -772,12 +663,6 @@ unsafe fn map_set_bytes(map: *mut c_void, key: &[u8], value: &[u8]) -> i32 {
     0
 }
 
-fn try_copy_bytes(bytes: &[u8]) -> Result<Vec<u8>, ()> {
-    let mut copy = Vec::new();
-    copy.try_reserve_exact(bytes.len()).map_err(|_| ())?;
-    copy.extend_from_slice(bytes);
-    Ok(copy)
-}
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_map_contains_key(map: *mut c_void, key: i64) -> i32 {
     let bytes = unsafe { std::slice::from_raw_parts((&key as *const i64).cast::<u8>(), WORD) };
@@ -800,16 +685,12 @@ pub unsafe extern "C" fn zirk_rt_map_contains_key_typed(
         unsafe { (*body(map)).key_size },
         "map key size differs from its declared layout"
     );
-    match &unsafe { &*body(map) }.entries {
-        MapEntries::Words(entries) => entries.get(&key.to_vec()).is_some() as i32,
-        MapEntries::Text(entries) => entries.get(&text_key(key)).is_some() as i32,
-        MapEntries::Composite(entries) => {
-            CompositeKey::from_bytes(key, &unsafe { &*body(map) }.key_text_fields)
-                .ok()
-                .is_some_and(|key| entries.get(&key).is_some()) as i32
-        }
-    }
+    let map_body = unsafe { &*body(map) };
+    let kind = map_body.entries.kind();
+    unsafe { Probe::new(kind, key, &map_body.key_text_fields) }
+        .is_ok_and(|probe| map_body.entries.contains(probe.key())) as i32
 }
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_map_get(map: *mut c_void, key: i64) -> i64 {
     let bytes = unsafe { std::slice::from_raw_parts((&key as *const i64).cast::<u8>(), WORD) };
@@ -844,40 +725,20 @@ pub unsafe extern "C" fn zirk_rt_map_get_keyed(
         value_size <= map_body.value_size,
         "map output exceeds its declared layout"
     );
-    match &map_body.entries {
-        MapEntries::Words(entries) => {
-            copy_map_value(entries.get(&key.to_vec()), output, value_size)
-        }
-        MapEntries::Text(entries) => {
-            copy_map_value(entries.get(&text_key(key)), output, value_size)
-        }
-        MapEntries::Composite(entries) => {
-            let Some(key) = CompositeKey::from_bytes(key, &map_body.key_text_fields).ok() else {
-                return 0;
-            };
-            copy_map_value(entries.get(&key), output, value_size)
-        }
-    }
-}
-
-fn copy_map_value(value: Option<&Vec<u8>>, output: *mut u8, size: usize) -> i32 {
-    let Some(value) = value else {
+    let kind = map_body.entries.kind();
+    let Ok(probe) = (unsafe { Probe::new(kind, key, &map_body.key_text_fields) }) else {
+        return 0;
+    };
+    let Some(value) = map_body.entries.get(probe.key()) else {
         return 0;
     };
     assert_eq!(
         value.len(),
-        size,
+        value_size,
         "map output layout does not match stored value"
     );
-    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), output, size) };
+    unsafe { std::ptr::copy_nonoverlapping(value.as_ptr(), output, value_size) };
     1
-}
-
-fn read_word(bytes: &[u8]) -> i64 {
-    let mut word = 0i64;
-    let count = bytes.len().min(WORD);
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (&mut word as *mut i64).cast(), count) };
-    word
 }
 
 #[unsafe(no_mangle)]
@@ -916,14 +777,9 @@ pub unsafe extern "C" fn zirk_rt_map_remove_typed(
         "map key size differs from its declared layout"
     );
     let map_body = unsafe { &mut *body(map) };
-    let removed = match &mut map_body.entries {
-        MapEntries::Words(entries) => entries.remove(&key.to_vec()).is_some() as i32,
-        MapEntries::Text(entries) => entries.remove(&text_key(key)).is_some() as i32,
-        MapEntries::Composite(entries) => CompositeKey::from_bytes(key, &map_body.key_text_fields)
-            .ok()
-            .is_some_and(|key| entries.remove(&key).is_some())
-            as i32,
-    };
+    let kind = map_body.entries.kind();
+    let removed = unsafe { Probe::new(kind, key, &map_body.key_text_fields) }
+        .is_ok_and(|probe| map_body.entries.remove(probe.key())) as i32;
     if removed != 0 {
         map_body.structural_version = map_body.structural_version.wrapping_add(1);
     }
@@ -935,11 +791,7 @@ pub extern "C" fn zirk_rt_map_clear(map: *mut c_void) {
     if !map.is_null() {
         let map_body = unsafe { &mut *body(map) };
         let was_nonempty = !map_body.entries.is_empty();
-        match &mut map_body.entries {
-            MapEntries::Words(entries) => entries.clear(),
-            MapEntries::Text(entries) => entries.clear(),
-            MapEntries::Composite(entries) => entries.clear(),
-        }
+        map_body.entries.clear();
         if was_nonempty {
             map_body.structural_version = map_body.structural_version.wrapping_add(1);
         }
@@ -969,11 +821,14 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
         let mut keys: Vec<Option<Box<str>>> = if map.is_null() {
             Vec::new()
         } else {
-            match &unsafe { &*body(map) }.entries {
-                MapEntries::Text(entries) => entries.iter().map(|(key, _)| key.clone()).collect(),
-                MapEntries::Words(entries) => entries.iter().map(|_| None).collect(),
-                MapEntries::Composite(entries) => entries.iter().map(|_| None).collect(),
-            }
+            unsafe { &*body(map) }
+                .entries
+                .iter()
+                .map(|(key, _)| match key {
+                    Key::Text(text) => text.map(Box::from),
+                    Key::Raw(_) | Key::Composite(_) => None,
+                })
+                .collect()
         };
         if sorted {
             keys.sort();
@@ -990,9 +845,9 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
     let map_body = unsafe { &*body(map) };
     let size = map_body.key_size;
     // A text key is always written as a new String, which the array must trace.
-    let offsets = match &map_body.entries {
-        MapEntries::Text(_) if size > WORD => vec![WORD],
-        MapEntries::Text(_) => vec![0],
+    let offsets = match map_body.entries.kind() {
+        KeyKind::Text if size > WORD => vec![WORD],
+        KeyKind::Text => vec![0],
         _ => map_body.key_reference_offsets.to_vec(),
     };
     let mut unions = Vec::new();
@@ -1008,33 +863,17 @@ unsafe fn map_keys_snapshot(map: *mut c_void, string_keys: i64, sorted: bool) ->
         )
     };
     let _array = TemporaryRoots::keeping(array);
-    match &map_body.entries {
-        MapEntries::Words(entries) => {
-            let mut keys: Vec<&Vec<u8>> = entries.iter().map(|(key, _)| key).collect();
-            if sorted {
-                keys.sort_unstable();
-            }
-            for (index, key) in keys.into_iter().enumerate() {
-                unsafe { crate::array::write_bytes(array, index, size, key) };
-            }
-        }
-        MapEntries::Text(entries) => {
-            let mut keys: Vec<&Option<Box<str>>> = entries.iter().map(|(key, _)| key).collect();
-            if sorted {
-                keys.sort();
-            }
-            for (index, key) in keys.into_iter().enumerate() {
-                write_text_key(array, index, size, 0, size, key.as_deref());
-            }
-        }
-        MapEntries::Composite(entries) => {
-            let mut keys: Vec<&CompositeKey> = entries.iter().map(|(key, _)| key).collect();
-            if sorted {
-                keys.sort_by(|left, right| left.order_bytes().cmp(right.order_bytes()));
-            }
-            for (index, key) in keys.into_iter().enumerate() {
-                unsafe { key.write_into(&map_body.key_text_fields, array, index, size, 0) };
-            }
+    let mut keys: Vec<Key<'_>> = map_body.entries.iter().map(|(key, _)| key).collect();
+    if sorted {
+        keys.sort_by(|left, right| left.order(right));
+    }
+    for (index, key) in keys.into_iter().enumerate() {
+        match key {
+            Key::Raw(bytes) => unsafe { crate::array::write_bytes(array, index, size, bytes) },
+            Key::Text(text) => write_text_key(array, index, size, 0, size, text),
+            Key::Composite(key) => unsafe {
+                key.write_into(&map_body.key_text_fields, array, index, size, 0)
+            },
         }
     }
     array

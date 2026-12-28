@@ -402,6 +402,8 @@ pub mod symbols {
     pub const ALLOCATION_FAILED: &str = "zirk_rt_allocation_failed";
     /// Concatenates two strings.
     pub const STR_CONCAT: &str = "zirk_str_concat";
+    /// Concatenates any number of strings.
+    pub const STR_CONCAT_MANY: &str = "zirk_str_concat_many";
     /// Repeats a string a non-negative number of times.
     pub const STR_REPEAT: &str = "zirk_str_repeat";
     /// Reports an invalid repetition count and terminates.
@@ -1022,6 +1024,7 @@ pub struct Runtime<'ctx> {
     pub contract_table: FunctionValue<'ctx>,
     pub missing_contract: FunctionValue<'ctx>,
     pub str_concat: FunctionValue<'ctx>,
+    pub str_concat_many: FunctionValue<'ctx>,
     pub str_repeat: FunctionValue<'ctx>,
     pub check_cast: FunctionValue<'ctx>,
     pub invalid_cast: FunctionValue<'ctx>,
@@ -3989,6 +3992,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ptr.fn_type(&[ptr.into(), ptr.into()], false),
         external,
     );
+    let str_concat_many = module.add_function(
+        symbols::STR_CONCAT_MANY,
+        ptr.fn_type(&[ptr.into(), context.i64_type().into()], false),
+        external,
+    );
     let str_repeat = module.add_function(
         symbols::STR_REPEAT,
         ptr.fn_type(&[ptr.into(), context.i32_type().into()], false),
@@ -4385,6 +4393,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         contract_table,
         missing_contract,
         str_concat,
+        str_concat_many,
         str_repeat,
         check_cast,
         invalid_cast,

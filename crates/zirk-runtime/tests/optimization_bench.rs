@@ -86,6 +86,8 @@ mod stack_limit;
 mod string;
 #[path = "../src/sync_mutex.rs"]
 mod sync_mutex;
+#[path = "../src/table.rs"]
+mod table;
 #[path = "../src/task.rs"]
 mod task;
 #[path = "../src/temporal.rs"]

@@ -3236,6 +3236,20 @@ impl<'module> Interpreter<'module> {
                     .to_owned();
                 self.allocate_char(value).map(|id| Some(Value::Heap(id)))
             }
+            InstKind::ConcatParts(parts) => {
+                let mut text = String::new();
+                for part in parts {
+                    let part = self.string_operand(frame_index, *part)?;
+                    let length = text
+                        .len()
+                        .checked_add(part.len())
+                        .ok_or(ExecutionFault::Limit(LimitFailure::Heap))?;
+                    self.ensure_string_allocation_fits(length)?;
+                    text.push_str(&part);
+                }
+                self.allocate_string(text)
+                    .map(|id| Some(Value::Heap(id)))
+            }
             InstKind::Concat { left, right } => {
                 let left = self.string_operand(frame_index, *left)?;
                 let right = self.string_operand(frame_index, *right)?;
@@ -9535,8 +9549,15 @@ impl<'module> Interpreter<'module> {
                     ));
                 };
                 let (shallow, fields) = match entry {
-                    HeapEntry::String(_)
-                    | HeapEntry::Char(_)
+                    // A String can be modified through an indexed write, so it
+                    // is copied; it holds no reference to patch later.
+                    HeapEntry::String(text) => {
+                        let text = text.clone();
+                        let copy = self.allocate_string(text)?;
+                        cloned.insert(source, copy);
+                        return Ok(Value::Heap(copy));
+                    }
+                    HeapEntry::Char(_)
                     | HeapEntry::Regex(_)
                     | HeapEntry::Range(_)
                     | HeapEntry::RuntimeError { .. } => return Ok(Value::Heap(source)),
@@ -11529,6 +11550,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::CheckedCast { .. }
         | InstKind::IsInstance { .. }
         | InstKind::Concat { .. }
+        | InstKind::ConcatParts(_)
         | InstKind::Repeat { .. }
         | InstKind::CallContract { .. }
         | InstKind::CallVirtual { .. }

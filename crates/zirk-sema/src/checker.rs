@@ -21161,7 +21161,9 @@ impl<'a> Checker<'a> {
         target_name: &str,
         span: Span,
     ) {
-        if !self.is_reference_type(ty) {
+        // A String is modified through an indexed write, which every alias of
+        // its handle observes.
+        if !self.is_reference_type(ty) && ty.base != Base::String {
             return;
         }
         let Some((source_name, source_mutability)) = self.root_binding_mutability(init) else {

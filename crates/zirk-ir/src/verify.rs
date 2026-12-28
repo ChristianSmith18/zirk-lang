@@ -262,6 +262,7 @@ fn has_intrinsic_borrow_boundary(kind: &InstKind) -> bool {
             | InstKind::MakeClosure { .. }
             | InstKind::MakeCallable { .. }
             | InstKind::Concat { .. }
+            | InstKind::ConcatParts(_)
             | InstKind::Repeat { .. }
             | InstKind::ToString(_)
             | InstKind::Float128Format { .. }
@@ -2659,6 +2660,20 @@ fn verify_instruction(
                     "{position}: reads the discriminant of {}, which is not an algebraic enum",
                     ty.as_str()
                 ));
+            }
+        }
+
+        InstKind::ConcatParts(parts) => {
+            expect(inst.ty, IrType::String, position, "ConcatParts", report);
+            for operand in parts {
+                if let Some(ty) = type_of(operand)
+                    && ty != IrType::String
+                {
+                    report(format!(
+                        "{position}: concatenates {}, which is not a String",
+                        ty.as_str()
+                    ));
+                }
             }
         }
 

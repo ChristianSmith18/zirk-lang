@@ -1,0 +1,53 @@
+// A clone owns independent content, including a String held by a cloned
+// object, record or list element of a field; aliases inside one object graph
+// stay aliases.
+import { stdout } from std.io;
+
+class Box implements Clone {
+    mut text: String;
+    mut same: String;
+    construct(text: String) {
+        this.text = text;
+        this.same = text;
+    }
+}
+
+enum Label {
+    Named(name: String),
+    Unnamed,
+}
+
+fn text_of(label: Label): String {
+    return match label {
+        Label.Named(name) => name;
+        Label.Unnamed => "";
+    };
+}
+
+fn main(): Void {
+    mut original: Box = Box("aaaa");
+    mut copy: Box = original.clone();
+    copy.text[0] = "z";
+    stdout.println(original.text);
+    stdout.println(copy.text);
+    stdout.println(copy.same);
+    original.text[1] = "q";
+    stdout.println(original.text);
+    stdout.println(copy.text);
+
+    mut plain: String = "plain";
+    mut independent: String = plain.clone();
+    plain[0] = "P";
+    independent[1] = "L";
+    stdout.println(plain);
+    stdout.println(independent);
+
+    mut label: Label = Label.Named("name");
+    mut copied: Label = label.clone();
+    mut name: String = text_of(copied);
+    name[0] = "N";
+    stdout.println(text_of(label));
+    stdout.println(text_of(copied));
+    stdout.println(name);
+}
+main();
