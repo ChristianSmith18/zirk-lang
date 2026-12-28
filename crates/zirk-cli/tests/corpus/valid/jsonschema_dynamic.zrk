@@ -28,8 +28,16 @@ fn main(): Void {
         );
         stdout.println(resolved_invalid.length);
         stdout.println(JSON.stringify(resolved_invalid[0]));
+
+        inmut large = JSON.parse("1e308");
+        stdout.println(JSON.validate(large, "\{\"type\":\"integer\"\}").length);
     } catch JsonConversionError(error) {
         stdout.println(error.message());
+    }
+    try {
+        stdout.println(JSON.validate(JSON.parse("1e400"), "\{\"type\":\"integer\"\}").length);
+    } catch JsonConversionError(_) {
+        stdout.println("number limit");
     }
 }
 

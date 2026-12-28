@@ -1132,28 +1132,24 @@ pub fn validate_json_schema_with_resolver(
     validate_document_with_limits(instance_document, limits)
         .map_err(JsonSchemaError::InstanceDocument)?;
 
-    let schema: serde_json::Value = serde_json::from_str(schema_document)
-        .map(canonicalize_schema_object_order)
+    let schema = serde_json::from_str(schema_document)
         .map_err(|_| JsonSchemaError::InvalidSchema("schema is not valid JSON".into()))?;
-    let instance: serde_json::Value = serde_json::from_str(instance_document)
-        .map(canonicalize_schema_object_order)
-        .map_err(|_| JsonSchemaError::InvalidInstance)?;
+    let schema = prepare_schema_value(schema).map_err(JsonSchemaError::SchemaDocument)?;
+    let instance =
+        serde_json::from_str(instance_document).map_err(|_| JsonSchemaError::InvalidInstance)?;
+    let instance = prepare_schema_value(instance).map_err(JsonSchemaError::InstanceDocument)?;
 
     let mut resolver_values = Vec::with_capacity(resolver_documents.len());
     for (uri, document) in resolver_documents {
-        validate_document_with_limits(document, limits).map_err(|error| {
-            JsonSchemaError::ResolverDocument {
-                uri: uri.clone(),
-                error,
-            }
+        let resolver_error = |error| JsonSchemaError::ResolverDocument {
+            uri: uri.clone(),
+            error,
+        };
+        validate_document_with_limits(document, limits).map_err(resolver_error)?;
+        let value = serde_json::from_str::<serde_json::Value>(document).map_err(|_| {
+            JsonSchemaError::InvalidSchema(format!("resolver resource `{uri}` is not valid JSON"))
         })?;
-        let value = serde_json::from_str::<serde_json::Value>(document)
-            .map(canonicalize_schema_object_order)
-            .map_err(|_| {
-                JsonSchemaError::InvalidSchema(format!(
-                    "resolver resource `{uri}` is not valid JSON"
-                ))
-            })?;
+        let value = prepare_schema_value(value).map_err(resolver_error)?;
         if !jsonschema::draft202012::meta::is_valid(&value) {
             return Err(JsonSchemaError::InvalidSchema(format!(
                 "resolver resource `{uri}` does not conform to the Draft 2020-12 meta-schema"
@@ -1266,25 +1262,35 @@ fn collect_schema_resource_uris(
 // enable serde_json's insertion-ordered Map, whose Value equality is then
 // order-sensitive. Sort recursively before schema compilation so `const`,
 // `enum`, and `uniqueItems` keep JSON Schema's order-independent object rules.
-fn canonicalize_schema_object_order(value: serde_json::Value) -> serde_json::Value {
-    match value {
+fn prepare_schema_value(
+    value: serde_json::Value,
+) -> Result<serde_json::Value, JsonValidationError> {
+    Ok(match value {
         serde_json::Value::Object(properties) => {
             let mut entries: Vec<_> = properties.into_iter().collect();
             entries.sort_by(|left, right| left.0.cmp(&right.0));
             let mut normalized = serde_json::Map::new();
             for (key, value) in entries {
-                normalized.insert(key, canonicalize_schema_object_order(value));
+                normalized.insert(key, prepare_schema_value(value)?);
             }
             serde_json::Value::Object(normalized)
         }
         serde_json::Value::Array(items) => serde_json::Value::Array(
             items
                 .into_iter()
-                .map(canonicalize_schema_object_order)
-                .collect(),
+                .map(prepare_schema_value)
+                .collect::<Result<_, _>>()?,
         ),
+        serde_json::Value::Number(number) => {
+            // The validator compares numbers as Float64, so one it cannot
+            // represent has no defined result.
+            if number.as_f64().is_none() {
+                return Err(JsonValidationError::NumberTooLarge);
+            }
+            serde_json::Value::Number(number)
+        }
         scalar => scalar,
-    }
+    })
 }
 
 fn reject_external_schema_references(
@@ -2538,6 +2544,50 @@ mod tests {
         assert_eq!(errors.len(), 1);
         assert_eq!(errors[0].instance_pointer, "/count");
         assert!(errors[0].message.contains("minimum"));
+    }
+
+    #[test]
+    fn json_schema_rejects_numbers_beyond_float64_in_every_document() {
+        let limits = JsonLimits::default();
+        let error = JsonValidationError::NumberTooLarge;
+        let uri = "https://example.test/schema";
+        for schema in [
+            r#"{"type":"integer"}"#,
+            r#"{"minimum":1}"#,
+            r#"{"multipleOf":2}"#,
+            r#"{"enum":[1]}"#,
+            r#"{"uniqueItems":true}"#,
+        ] {
+            for instance in ["1e400", "[1e400,1e400]"] {
+                assert_eq!(
+                    validate_json_schema(schema, instance, limits),
+                    Err(JsonSchemaError::InstanceDocument(error)),
+                    "{schema} with {instance}"
+                );
+            }
+        }
+        let digits = "9".repeat(400);
+        for number in ["1e400", "-1e400", "1e999999999", &digits] {
+            let document = format!(r#"{{"enum":[{number}]}}"#);
+            assert_eq!(
+                validate_json_schema(&document, "0", limits),
+                Err(JsonSchemaError::SchemaDocument(error))
+            );
+            assert_eq!(
+                validate_json_schema_with_resolver("true", "0", limits, &[(uri.into(), document)]),
+                Err(JsonSchemaError::ResolverDocument {
+                    uri: uri.into(),
+                    error
+                })
+            );
+        }
+        for number in ["1e308", "-1e308", "1e-400", "99999999999999999999999"] {
+            assert_eq!(
+                validate_json_schema(r#"{"type":"number"}"#, number, limits),
+                Ok(Vec::new()),
+                "{number}"
+            );
+        }
     }
 
     #[test]
