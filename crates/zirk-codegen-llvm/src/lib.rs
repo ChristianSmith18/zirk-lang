@@ -15,7 +15,9 @@
 //! Phase 0 provides the target and emission infrastructure, verified end to
 //! end, but not the translation from `zirk-ir` — that IR is still empty.
 
+mod c_abi;
 mod emit;
+mod roots;
 mod runtime;
 
 pub use emit::{emit, emit_with_sources};
@@ -294,6 +296,9 @@ pub fn emit_object_for_triple_with_optimization(
         .boxed());
     }
 
+    if optimization.pipeline().is_some() {
+        roots::write_roots_at_safepoints(module);
+    }
     verify(module, &machine)?;
     if let Some(pipeline) = optimization.pipeline() {
         optimize(module, &machine, pipeline)?;

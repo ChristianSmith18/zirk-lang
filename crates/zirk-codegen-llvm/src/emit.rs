@@ -692,6 +692,7 @@ fn emit_inner<'ctx>(
         debug.builder.finalize();
     }
 
+    crate::c_abi::extend_narrow_values(context, &llvm);
     llvm
 }
 
@@ -1192,6 +1193,8 @@ const CALLABLE_DISPATCH_FIELD: u32 = 2;
 
 /// Where `zirk-runtime` keeps an array's length and its first element, past
 /// the object header. The runtime asserts the same two numbers.
+/// The function each module generates to check and address an array element.
+pub(crate) const ARRAY_ELEMENT: &str = "zirk.array.element";
 const ARRAY_LENGTH_OFFSET: u64 = 24;
 const ARRAY_DATA_OFFSET: u64 = 32;
 
@@ -1906,6 +1909,19 @@ fn parse_decimal_literal(text: &str) -> (i128, u8) {
     (coef, scale.clamp(0, 38) as u8)
 }
 
+/// How a value of `ty` is extended when it crosses into C, if it is narrow.
+fn extension_of(ty: ir::IrType) -> Option<crate::c_abi::Extension> {
+    use crate::c_abi::Extension;
+    match ty {
+        ir::IrType::Boolean => Some(Extension::Zero),
+        ir::IrType::Int(width @ (ir::IntWidth::I8 | ir::IntWidth::I16)) if width.signed() => {
+            Some(Extension::Sign)
+        }
+        ir::IrType::Int(ir::IntWidth::U8 | ir::IntWidth::U16) => Some(Extension::Zero),
+        _ => None,
+    }
+}
+
 fn declare_extern_fn<'ctx>(
     context: &'ctx Context,
     llvm: &LlvmModule<'ctx>,
@@ -1998,6 +2014,15 @@ fn declare_extern_fn<'ctx>(
     // set explicitly so the declaration states it rather than relying on
     // the default (spec scenario "Declaration becomes an external symbol").
     declared.set_call_conventions(0);
+    let offset = u32::from(returns_by_pointer || returns_nullable_by_pointer);
+    for (position, &ty) in extern_fn.params.iter().enumerate() {
+        if let Some(extension) = extension_of(ty) {
+            crate::c_abi::mark(context, declared, Some(position as u32 + offset), extension);
+        }
+    }
+    if let Some(extension) = extension_of(extern_fn.return_type) {
+        crate::c_abi::mark(context, declared, None, extension);
+    }
     declared
 }
 
@@ -19934,15 +19959,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// optimization every value of an inlined copy takes a stack slot, and a
     /// task's stack has no room to spare for them.
     fn array_element_function(&self) -> FunctionValue<'ctx> {
-        const NAME: &str = "zirk.array.element";
-        if let Some(existing) = self.llvm.get_function(NAME) {
+        if let Some(existing) = self.llvm.get_function(ARRAY_ELEMENT) {
             return existing;
         }
         let word = self.context.i64_type();
         let byte = self.context.i8_type();
         let pointer = self.context.ptr_type(AddressSpace::default());
         let function = self.llvm.add_function(
-            NAME,
+            ARRAY_ELEMENT,
             pointer.fn_type(&[pointer.into(), word.into(), word.into()], false),
             Some(Linkage::Internal),
         );
@@ -19954,6 +19978,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         );
         let builder = self.context.create_builder();
         let entry = self.context.append_basic_block(function, "entry");
+        let other = self.context.append_basic_block(function, "index.other");
         let fail = self.context.append_basic_block(function, "index.outside");
         let inside = self.context.append_basic_block(function, "index.inside");
         builder.position_at_end(entry);
@@ -19962,29 +19987,42 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let index = parameter(1).into_int_value();
         let element_size = parameter(2).into_int_value();
         let length = self.load_array_length(&builder, array);
-        let negative = builder
-            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
-            .expect("test the index sign");
-        let from_end = builder
-            .build_int_add(length, index, "from_end")
-            .expect("index from the end");
-        let index = builder
-            .build_select(negative, from_end, index, "element_index")
-            .expect("choose the index")
-            .into_int_value();
-        // Unsigned, so an index still below zero is out of bounds too.
+        // Unsigned, so one comparison admits exactly the indexes from the
+        // start. An index from the end fails it and is resolved apart, which
+        // leaves every other access with nothing more to do.
         let outside = builder
             .build_int_compare(IntPredicate::UGE, index, length, "outside")
             .expect("test the bounds");
         builder
-            .build_conditional_branch(outside, fail, inside)
+            .build_conditional_branch(outside, other, inside)
             .expect("branch on the bounds");
+        builder.position_at_end(other);
+        let from_end = builder
+            .build_int_add(length, index, "from_end")
+            .expect("index from the end");
+        let negative = builder
+            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
+            .expect("test the index sign");
+        let within = builder
+            .build_int_compare(IntPredicate::ULT, from_end, length, "within")
+            .expect("test the bounds from the end");
+        let admitted = builder
+            .build_and(negative, within, "admitted")
+            .expect("an index from the end inside the array");
+        builder
+            .build_conditional_branch(admitted, inside, fail)
+            .expect("branch on the index from the end");
         builder.position_at_end(fail);
         builder
             .build_call(self.runtime.index_out_of_bounds, &[], "")
             .expect("report the index");
         builder.build_unreachable().expect("never returns");
         builder.position_at_end(inside);
+        let resolved = builder
+            .build_phi(word, "element_index")
+            .expect("choose the index");
+        resolved.add_incoming(&[(&index, entry), (&from_end, other)]);
+        let index = resolved.as_basic_value().into_int_value();
         let offset = builder
             .build_int_mul(index, element_size, "element_bytes")
             .expect("element offset");
@@ -20004,7 +20042,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         function
     }
 
-    /// Reads the length every array object holds after its header.
+    /// Reads the length every array object holds after its header. The runtime
+    /// writes it when it creates the array and never again.
     fn load_array_length(
         &self,
         builder: &Builder<'ctx>,
@@ -20021,10 +20060,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
         }
         .expect("length address");
-        builder
+        let length = builder
             .build_load(word, address, "array_length")
             .expect("read the length")
-            .into_int_value()
+            .into_int_value();
+        // No operation changes the length of an array, so one read serves every
+        // access that follows, whatever is written in between.
+        length
+            .as_instruction()
+            .expect("a load")
+            .set_metadata(
+                self.context.metadata_node(&[]),
+                self.context.get_kind_id("invariant.load"),
+            )
+            .expect("metadata on a load");
+        length
     }
 
     fn pop_gc_frame(&self) {

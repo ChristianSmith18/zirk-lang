@@ -23224,3 +23224,44 @@ fn union_values_survive_collection_wherever_they_are_stored() {
         include_str!("corpus/valid/union_storage_under_collection.out")
     );
 }
+
+/// A narrow value handed to the runtime or returned by it is extended to the
+/// width the C convention asks for, whatever the upper bits of the register it
+/// was computed in held.
+#[test]
+fn narrow_values_keep_their_value_across_the_runtime() {
+    let source = r#"
+import { stdout } from std.io;
+
+mut i8s: Array<Int8> = [-5, 120];
+mut i16s: Array<Int16> = [-500, 32000];
+mut u8s: Array<UInt8> = [5, 200];
+mut u16s: Array<UInt16> = [5, 60000];
+mut flags: Array<Boolean> = [true, false];
+stdout.println(i8s[0]);
+stdout.println(i16s[0]);
+stdout.println(~u8s[0]);
+stdout.println(~u16s[0]);
+stdout.println(!flags[0]);
+stdout.println("{i8s[0]} {i16s[0]} {~u8s[0]} {~u16s[0]} {!flags[1]} {~i8s[1]}");
+"#;
+    let expected = "-5\n-500\n250\n65530\nfalse\n-5 -500 250 65530 true -121\n";
+    let dir = workspace("narrow_values");
+    write_entry(dir.join("narrow.zrk"), source).expect("write the program");
+    for mode in [
+        &["run", "narrow.zrk"][..],
+        &["run", "narrow.zrk", "--release"],
+    ] {
+        let output = TestCommand::new(compiler())
+            .args(mode)
+            .current_dir(&dir)
+            .output()
+            .expect("run the compiler");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
