@@ -37,6 +37,13 @@ transitive dependency's requirement is not copied into the app manually. No
 denies only that operation and writes no approval. Without a terminal, Zirk
 fails closed without waiting for input.
 
+A `.zrk` file outside a project has its own approvals: they apply to that file,
+also after you edit it, and to no other script in its directory or below. The
+`.zkinit` that the first approval writes there does not change this. Name the
+file to manage its approvals, as in `zirk permissions revoke script.zrk`. Once
+you edit that `.zkinit` beyond its `requires` block, the directory is a project
+whose files share one approval.
+
 Missing consent does not stop application startup. A preserved `Result` can be
 handled with `match`; in an ordinary value context, the language's existing
 error projection produces `null`. Zirk prints a deduplicated warning that the
