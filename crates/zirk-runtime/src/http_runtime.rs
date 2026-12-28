@@ -6533,8 +6533,26 @@ fn serve_http2_many_offloaded(
                     connection.as_mut().graceful_shutdown();
                     await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
                 }
-                // Dropping the connection gives up what was not taken.
-                Expired::Stalled => Err(HttpRuntimeError::Timeout),
+                // Neither protocol nor server can reset one stream while its
+                // peer grants no room, so no more are admitted and the others
+                // get one transfer limit to finish. Dropping the connection
+                // then gives up what was not taken.
+                Expired::Stalled => {
+                    connection.as_mut().graceful_shutdown();
+                    let others = async {
+                        activity.only_stalled(transfer_timeout).await;
+                        // Time to write out what the protocol has accepted.
+                        tokio::time::sleep(DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await;
+                    };
+                    let _ = tokio::time::timeout(transfer_timeout, async {
+                        tokio::select! {
+                            _ = &mut connection => {}
+                            _ = others => {}
+                        }
+                    })
+                    .await;
+                    Err(HttpRuntimeError::Timeout)
+                }
             }
         }
     });
@@ -6566,7 +6584,7 @@ fn serve_http2_many_offloaded(
             expired: Arc::clone(&expired),
             response_tx,
             accepted: None,
-            transfer_timeout: HTTP_SERVER_TRANSFER_TIMEOUT,
+            transfer_timeout,
         };
         let task = crate::executor::spawn(move || {
             let outcome = dispatch.respond(request, handler);

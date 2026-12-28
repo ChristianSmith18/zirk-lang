@@ -22,6 +22,16 @@ A server SHALL NOT wait without a deadline for a step that only the peer can com
 
 A multiplexed connection SHALL be held open only by requests in flight and their responses, not by protocol control traffic.
 
+A response left untaken SHALL NOT cut off other responses on the same connection before one further transfer limit, and a peer that keeps taking data, however large the body, SHALL receive it whole.
+
+#### Scenario: One stream of several is not read
+- **WHEN** a peer takes one response of a multiplexed connection and never the other
+- **THEN** the response being taken is delivered whole and the connection is then closed
+
+#### Scenario: Large body taken slowly
+- **WHEN** a large response takes longer than the transfer limit while each piece is taken within it
+- **THEN** the whole body is delivered
+
 #### Scenario: Control frames only
 - **WHEN** a peer sends periodic control frames and no further request
 - **THEN** the connection is closed at the idle limit

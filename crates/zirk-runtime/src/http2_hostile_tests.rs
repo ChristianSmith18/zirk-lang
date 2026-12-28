@@ -104,15 +104,22 @@ fn serve<T: Send + 'static>(
     body_bytes: usize,
     peer: impl FnOnce(TcpStream) -> T + Send + 'static,
 ) -> (Served, T) {
-    serve_with_idle(max_requests, header_timeout, TRANSFER, body_bytes, peer)
+    serve_handling(
+        max_requests,
+        header_timeout,
+        None,
+        move |_| simple_response(200, &vec![b'x'; body_bytes]),
+        peer,
+    )
 }
 
-/// As [`serve`], with the time a multiplexed connection may have no stream.
-fn serve_with_idle<T: Send + 'static>(
+/// As [`serve`], with a handler, and optionally with small socket buffers so
+/// that a peer that does not read soon stops the server's writes.
+fn serve_handling<T: Send + 'static>(
     max_requests: u64,
     header_timeout: Duration,
-    idle_timeout: Duration,
-    body_bytes: usize,
+    socket_buffer: Option<usize>,
+    respond: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
     peer: impl FnOnce(TcpStream) -> T + Send + 'static,
 ) -> (Served, T) {
     let _gc_guard = crate::collector::test_support::test_guard();
@@ -123,6 +130,11 @@ fn serve_with_idle<T: Send + 'static>(
         let peer = std::thread::spawn(move || {
             let stream = TcpStream::connect(address).unwrap();
             stream.set_write_timeout(Some(BOUND)).unwrap();
+            if let Some(size) = socket_buffer {
+                socket2::SockRef::from(&stream)
+                    .set_recv_buffer_size(size)
+                    .unwrap();
+            }
             peer(stream)
         });
         let handled = Arc::new(AtomicUsize::new(0));
@@ -136,9 +148,14 @@ fn serve_with_idle<T: Send + 'static>(
                     listener.accept().await.unwrap().0
                 })
                 .unwrap();
-                let handler = move |_| {
+                if let Some(size) = socket_buffer {
+                    socket2::SockRef::from(&accepted)
+                        .set_send_buffer_size(size)
+                        .unwrap();
+                }
+                let handler = move |request| {
                     calls.fetch_add(1, Ordering::SeqCst);
-                    simple_response(200, &vec![b'x'; body_bytes])
+                    respond(request)
                 };
                 let started = Instant::now();
                 let io = HttpServerIo::from(accepted);
@@ -158,7 +175,7 @@ fn serve_with_idle<T: Send + 'static>(
                         max_requests,
                         HttpTimeouts {
                             response_headers: header_timeout,
-                            response_idle: idle_timeout,
+                            response_idle: TRANSFER,
                             ..DEFAULT_HTTP_SERVER_TIMEOUTS
                         },
                         TRANSFER,
@@ -733,43 +750,210 @@ fn a_multiplexed_request_body_that_stops_halfway_is_given_up() {
     );
 }
 
-#[test]
-fn a_slow_download_that_keeps_being_read_is_delivered_whole() {
-    const BODY: usize = 512 * 1024;
-    // The download takes longer than the connection may be idle.
-    let idle = Duration::from_millis(500);
-    let (served, (received, elapsed)) = serve_with_idle(2, BOUND, idle, BODY, |mut stream| {
-        open_connection(&mut stream, &[]);
-        // Unencoded, so that the body is as long on the wire.
-        let mut block = request_block(false);
-        for text in [&b""[..], b"accept-encoding", b"identity"] {
-            block.push(text.len() as u8);
-            block.extend(text);
-        }
-        let request = frame(HEADERS, END_STREAM | END_HEADERS, 1, &block);
-        stream.write_all(&request).unwrap();
-        let started = Instant::now();
-        let mut received = 0;
-        while received < BODY && started.elapsed() < BOUND {
-            let (frames, closed) = read_frames(&mut stream, Duration::from_millis(200));
-            let taken: usize = frames
-                .iter()
-                .filter(|(kind, ..)| *kind == DATA)
-                .map(|(.., payload)| payload.len())
-                .sum();
-            received += taken;
-            if closed {
-                break;
-            }
-            if taken > 0 {
-                let increment = (taken as u32).to_be_bytes();
-                for id in [0, 1] {
-                    let _ = stream.write_all(&frame(WINDOW_UPDATE, 0, id, &increment));
+/// A request whose answer is not encoded, so that it is as long on the wire.
+fn unencoded_request(id: u32) -> Vec<u8> {
+    let mut block = request_block(false);
+    block.push(0);
+    for text in ["accept-encoding", "identity"] {
+        block.push(text.len() as u8);
+        block.extend(text.bytes());
+    }
+    frame(HEADERS, END_STREAM | END_HEADERS, id, &block)
+}
+
+/// Reads stream `id`, granting more room every `pause` as data arrives, until
+/// `expected` bytes have come or the server closes.
+fn read_slowly(stream: &mut TcpStream, id: u32, expected: usize, pause: Duration) -> Vec<u8> {
+    let started = Instant::now();
+    let mut body = Vec::new();
+    while body.len() < expected && started.elapsed() < BOUND {
+        let (frames, closed) = read_frames(stream, pause);
+        let mut taken = 0;
+        for (kind, on, payload) in frames {
+            if kind == DATA {
+                taken += payload.len();
+                if on == id {
+                    body.extend(payload);
                 }
             }
         }
-        (received, started.elapsed())
+        if closed {
+            break;
+        }
+        if taken > 0 {
+            let increment = (taken as u32).to_be_bytes();
+            for target in [0, id] {
+                let _ = stream.write_all(&frame(WINDOW_UPDATE, 0, target, &increment));
+            }
+        }
+    }
+    body
+}
+
+const LARGE_BODY: usize = 512 * 1024;
+
+#[test]
+fn a_large_body_read_slowly_but_steadily_is_delivered_whole() {
+    let (served, (body, elapsed)) = serve(2, BOUND, LARGE_BODY, |mut stream| {
+        open_connection(&mut stream, &[]);
+        stream.write_all(&unencoded_request(1)).unwrap();
+        let started = Instant::now();
+        let body = read_slowly(&mut stream, 1, LARGE_BODY, Duration::from_millis(600));
+        (body, started.elapsed())
     });
-    assert_eq!(received, BODY, "after {elapsed:?}: {:?}", served.outcome);
-    assert!(elapsed > idle * 2, "{elapsed:?}");
+    assert_eq!(
+        body.len(),
+        LARGE_BODY,
+        "after {elapsed:?}: {:?}",
+        served.outcome
+    );
+    // The download takes longer than any one piece may.
+    assert!(elapsed > TRANSFER, "{elapsed:?}");
+}
+
+#[test]
+fn a_stream_that_is_never_taken_does_not_cut_off_the_others() {
+    let (served, body) = serve(3, BOUND, LARGE_BODY, |mut stream| {
+        // SETTINGS_INITIAL_WINDOW_SIZE of zero: stream 1 is given no room,
+        // stream 3 is, a part at a time.
+        open_connection(&mut stream, &[0, 4, 0, 0, 0, 0]);
+        stream.write_all(&unencoded_request(1)).unwrap();
+        stream.write_all(&unencoded_request(3)).unwrap();
+        stream
+            .write_all(&frame(WINDOW_UPDATE, 0, 3, &65_535u32.to_be_bytes()))
+            .unwrap();
+        read_slowly(&mut stream, 3, LARGE_BODY, Duration::from_millis(500))
+    });
+    assert_eq!(body.len(), LARGE_BODY, "{:?}", served.outcome);
+    assert_eq!(served.outcome, Err(HttpRuntimeError::Timeout));
+}
+
+/// The first chunk of the body being produced, then a pause, then another.
+unsafe fn produce_around_a_pause(
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+    first: usize,
+    pause_ms: i64,
+    last: &[u8],
+) -> i32 {
+    let bytes = match chunk_index {
+        0 => vec![b'x'; first],
+        1 => {
+            crate::executor::sleep(pause_ms * 1_000_000);
+            last.to_vec()
+        }
+        _ => Vec::new(),
+    };
+    unsafe { out.write(crate::array::alloc_byte_array(&bytes)) };
+    0
+}
+
+/// A chunk small enough to be one piece, a pause, and the end.
+unsafe extern "C" fn short_then_ending_producer(
+    _context: *mut std::ffi::c_void,
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    unsafe { produce_around_a_pause(chunk_index, out, 1_000, 500, b"") }
+}
+
+/// More than small socket buffers hold, a pause, and the end.
+unsafe extern "C" fn large_then_ending_producer(
+    _context: *mut std::ffi::c_void,
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    let bytes = match chunk_index {
+        0..4 => vec![b'x'; 64 * 1024],
+        4 => {
+            crate::executor::sleep(500_000_000);
+            Vec::new()
+        }
+        _ => Vec::new(),
+    };
+    unsafe { out.write(crate::array::alloc_byte_array(&bytes)) };
+    0
+}
+
+unsafe extern "C" fn producer_slower_than_the_limit(
+    _context: *mut std::ffi::c_void,
+    chunk_index: u64,
+    out: *mut *mut std::ffi::c_void,
+) -> i32 {
+    unsafe { produce_around_a_pause(chunk_index, out, 5, 4_000, b"last") }
+}
+
+fn streamed(callback: crate::http_api::HttpUploadProducerCallback) -> HttpResponseValues {
+    let mut response = simple_response(200, b"");
+    response.body_producer = Some(registered(callback, 0));
+    response
+}
+
+#[test]
+fn a_streamed_response_without_room_to_be_sent_closes_the_connection() {
+    let (served, closed) = serve_handling(
+        3,
+        BOUND,
+        None,
+        |_| streamed(short_then_ending_producer),
+        |mut stream| {
+            open_connection(&mut stream, &[0, 4, 0, 0, 0, 0]);
+            stream.write_all(&unencoded_request(1)).unwrap();
+            ping_until_closed(&mut stream)
+        },
+    );
+    assert!(closed);
+    assert_eq!(served.outcome, Err(HttpRuntimeError::Timeout));
+    assert!(
+        served.elapsed < Duration::from_secs(10),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_streamed_response_that_ends_while_the_socket_is_not_read_closes_the_connection() {
+    let (served, ()) = serve_handling(
+        3,
+        BOUND,
+        Some(4 * 1024),
+        |_| streamed(large_then_ending_producer),
+        |mut stream| {
+            // All the room HTTP/2 allows, and then nothing is read.
+            let most = 0x7fff_ffffu32;
+            let mut settings = vec![0, 4];
+            settings.extend(most.to_be_bytes());
+            open_connection(&mut stream, &settings);
+            stream
+                .write_all(&frame(WINDOW_UPDATE, 0, 0, &(most - 65_535).to_be_bytes()))
+                .unwrap();
+            stream.write_all(&unencoded_request(1)).unwrap();
+            std::thread::sleep(Duration::from_secs(12));
+        },
+    );
+    assert_eq!(served.outcome, Err(HttpRuntimeError::Timeout));
+    assert!(
+        served.elapsed < Duration::from_secs(10),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_handler_and_a_producer_slower_than_the_limit_are_waited_for() {
+    let (served, body) = serve_handling(
+        2,
+        BOUND,
+        None,
+        |_| {
+            crate::executor::sleep(4_000_000_000);
+            streamed(producer_slower_than_the_limit)
+        },
+        |mut stream| {
+            open_connection(&mut stream, &[]);
+            stream.write_all(&unencoded_request(1)).unwrap();
+            read_slowly(&mut stream, 1, 9, Duration::from_millis(200))
+        },
+    );
+    assert_eq!(body, b"xxxxxlast", "{:?}", served.outcome);
 }
