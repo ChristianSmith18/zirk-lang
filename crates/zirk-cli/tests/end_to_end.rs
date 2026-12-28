@@ -23455,6 +23455,203 @@ fn run_ranged(a: Array<Int64>, scale: Int64, count: Int64): Void {
     }
 }
 
+fn sum64(a: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("sum64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("sum64 {s}");
+}
+fn less64(a: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s - a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("less64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("less64 {s}");
+}
+fn dot64(a: Array<Float64>, b: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("dot64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("dot64 {s}");
+}
+fn product64(a: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("product64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("product64 {s}");
+}
+fn sum32(a: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("sum32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("sum32 {s}");
+}
+fn less32(a: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s - a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("less32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("less32 {s}");
+}
+fn dot32(a: Array<Float32>, b: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("dot32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("dot32 {s}");
+}
+fn product32(a: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("product32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("product32 {s}");
+}
+fn total64(a: Array<Int64>, n: Int64, start: Int64): Void {
+    mut s: Int64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("total64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("total64 {s}");
+}
+fn times64(a: Array<Int64>, n: Int64, start: Int64): Void {
+    mut s: Int64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("times64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("times64 {s}");
+}
+fn inner64(a: Array<Int64>, b: Array<Int64>, n: Int64, start: Int64): Void {
+    mut s: Int64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("inner64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("inner64 {s}");
+}
+fn total32(a: Array<Int32>, n: Int64, start: Int32): Void {
+    mut s: Int32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("total32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("total32 {s}");
+}
+fn times32(a: Array<Int32>, n: Int64, start: Int32): Void {
+    mut s: Int32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("times32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("times32 {s}");
+}
+fn inner32(a: Array<Int32>, b: Array<Int32>, n: Int64, start: Int32): Void {
+    mut s: Int32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("inner32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("inner32 {s}");
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23489,6 +23686,116 @@ fn main(): Void {
     report("reads ahead", ahead, ahead, 1, 199, 2);
     inmut behind: Array<Int64> = fresh(200);
     report("reads behind", behind, behind, -1, 150, 1);
+    inmut inf: Float64 = Float64.POSITIVE_INFINITY;
+    inmut minus: Float64 = Float64.NEGATIVE_INFINITY;
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = Array(136);
+        inmut b: Array<Float64> = Array(136);
+        inmut c: Array<Float64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 0.5f;
+            b[i] = 1.0f;
+            c[i] = 1.0f;
+        }
+        sum64(a, 136, 0.0f);
+        less64(a, 136, 0.0f);
+        dot64(a, b, 136, 0.0f);
+        product64(b, 136, 1.0f);
+        // Zero times infinity, in the turn `at`.
+        c[at] = 0.0f;
+        b[at] = inf;
+        dot64(c, b, 136, 0.0f);
+        b[at] = 1.0f;
+        // Infinity less infinity.
+        a[0] = inf;
+        a[at] = minus;
+        if at == 0 {
+            sum64(a, 136, inf);
+            less64(a, 136, minus);
+        } else {
+            sum64(a, 136, 0.0f);
+            a[at] = inf;
+            less64(a, 136, 0.0f);
+        }
+        // Zero times infinity, against the product so far.
+        c[0] = 0.0f;
+        c[at] = inf;
+        if at == 0 {
+            product64(c, 136, 0.0f);
+        } else {
+            product64(c, 136, 1.0f);
+        }
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float32> = Array(136);
+        inmut b: Array<Float32> = Array(136);
+        inmut c: Array<Float32> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 0.5f as Float32;
+            b[i] = 1.0f as Float32;
+            c[i] = 1.0f as Float32;
+        }
+        sum32(a, 136, 0.0f as Float32);
+        less32(a, 136, 0.0f as Float32);
+        dot32(a, b, 136, 0.0f as Float32);
+        product32(b, 136, 1.0f as Float32);
+        // Zero times infinity, in the turn `at`.
+        c[at] = 0.0f as Float32;
+        b[at] = inf as Float32;
+        dot32(c, b, 136, 0.0f as Float32);
+        b[at] = 1.0f as Float32;
+        // Infinity less infinity.
+        a[0] = inf as Float32;
+        a[at] = minus as Float32;
+        if at == 0 {
+            sum32(a, 136, inf as Float32);
+            less32(a, 136, minus as Float32);
+        } else {
+            sum32(a, 136, 0.0f as Float32);
+            a[at] = inf as Float32;
+            less32(a, 136, 0.0f as Float32);
+        }
+        // Zero times infinity, against the product so far.
+        c[0] = 0.0f as Float32;
+        c[at] = inf as Float32;
+        if at == 0 {
+            product32(c, 136, 0.0f as Float32);
+        } else {
+            product32(c, 136, 1.0f as Float32);
+        }
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Int64> = Array(136);
+        inmut ones: Array<Int64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 1;
+            ones[i] = 1;
+        }
+        total64(a, 136, 1);
+        times64(a, 136, 2);
+        inner64(a, ones, 136, 1);
+        inmut top: Int64 = 9223372036854775807;
+        a[at] = top;
+        total64(a, 136, 1);
+        times64(a, 136, 2);
+        inner64(a, ones, 136, 1);
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Int32> = Array(136);
+        inmut ones: Array<Int32> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 1;
+            ones[i] = 1;
+        }
+        total32(a, 136, 1);
+        times32(a, 136, 2);
+        inner32(a, ones, 136, 1);
+        inmut top: Int32 = 2147483647;
+        a[at] = top;
+        total32(a, 136, 1);
+        times32(a, 136, 2);
+        inner32(a, ones, 136, 1);
+    }
     stdout.println("failing");
     // An index outside its array ends the program: one per run.
     FAILING
