@@ -6,10 +6,14 @@
 //! holds one reference can stay private to the function, where LLVM keeps it
 //! in a register, with a second cell registered in its place and brought up to
 //! date before each call that can collect.
-//! At every such call a cell holds what its slot holds, so the collector sees
-//! the same references as it would in the slots themselves.
+//!
+//! The cell of a variable follows its slot at every such call, so a variable
+//! keeps its object for as long as it holds it. A temporary the compiler made
+//! only needs one while its value is still going to be used: it is cleared
+//! afterwards, and a temporary that no call separates from its last use gets no
+//! cell and leaves the frame.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_char;
 
 use inkwell::module::Module;
@@ -46,6 +50,8 @@ pub(crate) fn write_roots_at_safepoints(module: &Module<'_>) {
 /// One slot whose address is used for nothing but registering it.
 struct Slot {
     address: LLVMValueRef,
+    /// Whether the compiler made it, not the program.
+    temporary: bool,
     registrations: Vec<LLVMValueRef>,
 }
 
@@ -86,48 +92,76 @@ unsafe fn rewrite(function: LLVMValueRef, builder: LLVMBuilderRef) {
             .map(|(index, &block)| (block, index))
             .collect::<HashMap<_, _>>();
         let mut predecessors = vec![Vec::new(); blocks.len()];
+        let mut successors = vec![Vec::new(); blocks.len()];
         for (from, &block) in blocks.iter().enumerate() {
             let terminator = LLVMGetBasicBlockTerminator(block);
             for successor in 0..LLVMGetNumSuccessors(terminator) {
                 let to = block_index[&LLVMGetSuccessor(terminator, successor)];
                 predecessors[to].push(from);
+                successors[from].push(to);
             }
         }
 
-        // Which cells already hold what their slot holds, on every path into a
-        // block. A new cell and a new slot are both null.
-        let start = Set::full(slots.len());
+        let live = live_at_safepoints(&code, &successors, &slots, &index);
+        // The slots the collector ever has to see.
+        let mut rooted = Set::empty(slots.len());
+        for now in live.values() {
+            rooted.add(now);
+        }
+        for (slot, root) in slots.iter().enumerate() {
+            if !root.temporary {
+                rooted.insert(slot);
+            }
+        }
+
+        // Which cells hold what their slot holds, and which hold null, on every
+        // path into a block. A new cell and a new slot are both null.
+        let start = Cells {
+            current: Set::full(slots.len()),
+            null: Set::full(slots.len()),
+        };
         let mut out = vec![start.clone(); blocks.len()];
-        let entering = |at: usize, out: &[Set]| {
-            let mut current = start.clone();
+        let entering = |at: usize, out: &[Cells]| {
+            let mut cells = start.clone();
             for &from in &predecessors[at] {
-                current.keep(&out[from]);
+                cells.current.keep(&out[from].current);
+                cells.null.keep(&out[from].null);
             }
-            current
+            cells
         };
-        // Brings `current` past one instruction, and reports the cells a
-        // safepoint has to write first.
-        let step = |instruction: LLVMValueRef, current: &mut Set, write: &mut Vec<usize>| {
-            write.clear();
-            if let Some(slot) = stored_slot(instruction, &index) {
-                current.remove(slot);
-            } else if is_safepoint(instruction) {
-                write.extend((0..slots.len()).filter(|&slot| !current.has(slot)));
-                for &slot in write.iter() {
-                    current.insert(slot);
+        // Brings `state` past one instruction, and reports the cells a
+        // safepoint has to write first: the slot's value, or null.
+        let step =
+            |instruction: LLVMValueRef, state: &mut Cells, write: &mut Vec<(usize, bool)>| {
+                write.clear();
+                if let Some(slot) = stored_slot(instruction, &index) {
+                    state.current.remove(slot);
+                } else if let Some(live) = live.get(&instruction) {
+                    for (slot, root) in slots.iter().enumerate() {
+                        if !rooted.has(slot) || state.current.has(slot) {
+                            continue;
+                        }
+                        if !root.temporary || live.has(slot) {
+                            write.push((slot, true));
+                            state.current.insert(slot);
+                            state.null.remove(slot);
+                        } else if !state.null.has(slot) {
+                            write.push((slot, false));
+                            state.null.insert(slot);
+                        }
+                    }
                 }
-            }
-        };
+            };
         let mut write = Vec::new();
         loop {
             let mut changed = false;
             for (at, instructions) in code.iter().enumerate() {
-                let mut current = entering(at, &out);
+                let mut state = entering(at, &out);
                 for &instruction in instructions {
-                    step(instruction, &mut current, &mut write);
+                    step(instruction, &mut state, &mut write);
                 }
-                if current != out[at] {
-                    out[at] = current;
+                if state != out[at] {
+                    out[at] = state;
                     changed = true;
                 }
             }
@@ -138,22 +172,25 @@ unsafe fn rewrite(function: LLVMValueRef, builder: LLVMBuilderRef) {
 
         let cells = slots
             .iter()
-            .map(|slot| {
-                let after = LLVMGetNextInstruction(slot.address);
-                LLVMPositionBuilderBefore(builder, after);
-                let cell = LLVMBuildAlloca(builder, pointer, c"root_cell".as_ptr());
-                LLVMBuildStore(builder, LLVMConstNull(pointer), cell);
-                for &registration in &slot.registrations {
-                    LLVMSetOperand(registration, 0, cell);
-                }
-                cell
+            .enumerate()
+            .map(|(slot, root)| {
+                rooted.has(slot).then(|| {
+                    let after = LLVMGetNextInstruction(root.address);
+                    LLVMPositionBuilderBefore(builder, after);
+                    let cell = LLVMBuildAlloca(builder, pointer, c"root_cell".as_ptr());
+                    LLVMBuildStore(builder, LLVMConstNull(pointer), cell);
+                    for &registration in &root.registrations {
+                        LLVMSetOperand(registration, 0, cell);
+                    }
+                    cell
+                })
             })
             .collect::<Vec<_>>();
 
         for (at, instructions) in code.iter().enumerate() {
-            let mut current = entering(at, &out);
+            let mut state = entering(at, &out);
             for &instruction in instructions {
-                step(instruction, &mut current, &mut write);
+                step(instruction, &mut state, &mut write);
                 if write.is_empty() {
                     continue;
                 }
@@ -161,12 +198,180 @@ unsafe fn rewrite(function: LLVMValueRef, builder: LLVMBuilderRef) {
                 // An inlined call must keep a location in a function with
                 // debug information.
                 LLVMSetCurrentDebugLocation2(builder, LLVMInstructionGetDebugLoc(instruction));
-                for &slot in &write {
-                    let value =
-                        LLVMBuildLoad2(builder, pointer, slots[slot].address, c"root".as_ptr());
-                    LLVMBuildStore(builder, value, cells[slot]);
+                for &(slot, value) in &write {
+                    let cell = cells[slot].expect("only rooted slots are written");
+                    let value = if value {
+                        LLVMBuildLoad2(builder, pointer, slots[slot].address, c"root".as_ptr())
+                    } else {
+                        LLVMConstNull(pointer)
+                    };
+                    LLVMBuildStore(builder, value, cell);
                 }
             }
+        }
+
+        let unrooted = slots
+            .iter()
+            .enumerate()
+            .filter(|&(slot, _)| !rooted.has(slot))
+            .flat_map(|(_, root)| root.registrations.iter().copied())
+            .collect::<Vec<_>>();
+        leave_frame(&blocks, &unrooted);
+    }
+}
+
+#[derive(Clone, PartialEq)]
+struct Cells {
+    current: Set,
+    null: Set,
+}
+
+/// For each safepoint, the slots whose value is still going to be used there or
+/// afterwards: read again from the slot, or already in a value that is.
+unsafe fn live_at_safepoints(
+    code: &[Vec<LLVMValueRef>],
+    successors: &[Vec<usize>],
+    slots: &[Slot],
+    index: &HashMap<LLVMValueRef, usize>,
+) -> HashMap<LLVMValueRef, Set> {
+    unsafe {
+        let mut uses: HashMap<LLVMValueRef, Set> = HashMap::new();
+        for (slot, root) in slots.iter().enumerate() {
+            // The value is used wherever it is read back from the slot, and
+            // wherever what was stored there is used without reading it.
+            let mut pending = vec![root.address];
+            let mut next = LLVMGetFirstUse(root.address);
+            while !next.is_null() {
+                let user = LLVMGetUser(next);
+                next = LLVMGetNextUse(next);
+                if !LLVMIsAStoreInst(user).is_null() && LLVMGetOperand(user, 1) == root.address {
+                    let stored = LLVMGetOperand(user, 0);
+                    if LLVMIsAConstant(stored).is_null() {
+                        pending.push(stored);
+                    }
+                }
+            }
+            let mut seen = HashSet::new();
+            while let Some(value) = pending.pop() {
+                let mut next = LLVMGetFirstUse(value);
+                while !next.is_null() {
+                    let user = LLVMGetUser(next);
+                    next = LLVMGetNextUse(next);
+                    if value == root.address && LLVMIsALoadInst(user).is_null() {
+                        continue;
+                    }
+                    uses.entry(user)
+                        .or_insert_with(|| Set::empty(slots.len()))
+                        .insert(slot);
+                    if !seen.insert(user) {
+                        continue;
+                    }
+                    if !LLVMIsAStoreInst(user).is_null() {
+                        // Kept in memory of the function that is not a root of
+                        // its own, the value comes back from whatever reads it.
+                        if LLVMGetOperand(user, 0) == value {
+                            let mut base = LLVMGetOperand(user, 1);
+                            while !LLVMIsAGetElementPtrInst(base).is_null() {
+                                base = LLVMGetOperand(base, 0);
+                            }
+                            if !LLVMIsAAllocaInst(base).is_null() && !index.contains_key(&base) {
+                                pending.push(base);
+                            }
+                        }
+                    } else if carries_a_reference(user) {
+                        pending.push(user);
+                    }
+                }
+            }
+        }
+
+        let mut entering = vec![Set::empty(slots.len()); code.len()];
+        let mut live = HashMap::new();
+        loop {
+            let mut changed = false;
+            for (at, instructions) in code.iter().enumerate().rev() {
+                let mut now = Set::empty(slots.len());
+                for &to in &successors[at] {
+                    now.add(&entering[to]);
+                }
+                for &instruction in instructions.iter().rev() {
+                    if let Some(slot) = stored_slot(instruction, index) {
+                        now.remove(slot);
+                    }
+                    if let Some(used) = uses.get(&instruction) {
+                        now.add(used);
+                    }
+                    if is_safepoint(instruction) {
+                        live.insert(instruction, now.clone());
+                    }
+                }
+                if now != entering[at] {
+                    entering[at] = now;
+                    changed = true;
+                }
+            }
+            if !changed {
+                return live;
+            }
+        }
+    }
+}
+
+/// Whether the result of `instruction` can hold or point into an object.
+unsafe fn carries_a_reference(instruction: LLVMValueRef) -> bool {
+    unsafe {
+        !matches!(
+            LLVMGetTypeKind(LLVMTypeOf(instruction)),
+            LLVMTypeKind::LLVMVoidTypeKind
+                | LLVMTypeKind::LLVMIntegerTypeKind
+                | LLVMTypeKind::LLVMFloatTypeKind
+                | LLVMTypeKind::LLVMDoubleTypeKind
+        ) || !LLVMIsAPtrToIntInst(instruction).is_null()
+    }
+}
+
+/// Takes `registrations` out of the frame's root table, and closes the gaps.
+unsafe fn leave_frame(blocks: &[LLVMBasicBlockRef], registrations: &[LLVMValueRef]) {
+    if registrations.is_empty() {
+        return;
+    }
+    unsafe {
+        let gone = registrations.iter().copied().collect::<HashSet<_>>();
+        for &block in blocks {
+            for instruction in instructions_of(block) {
+                if called_name(instruction) != Some(crate::runtime::symbols::PUSH_FRAME.as_bytes())
+                {
+                    continue;
+                }
+                let table = LLVMGetOperand(instruction, 0);
+                let mut entries = Vec::new();
+                for &other in blocks {
+                    entries.extend(instructions_of(other).into_iter().filter(|&store| {
+                        if LLVMIsAStoreInst(store).is_null() {
+                            return false;
+                        }
+                        let entry = LLVMGetOperand(store, 1);
+                        entry == table
+                            || (!LLVMIsAGetElementPtrInst(entry).is_null()
+                                && LLVMGetOperand(entry, 0) == table)
+                    }));
+                }
+                let kept = entries.iter().filter(|store| !gone.contains(store));
+                let mut count = 0;
+                for &store in kept {
+                    let entry = LLVMGetOperand(store, 1);
+                    if entry != table {
+                        let word = LLVMTypeOf(LLVMGetOperand(entry, 2));
+                        LLVMSetOperand(entry, 2, LLVMConstInt(word, count, 0));
+                    }
+                    count += 1;
+                }
+                let count_type = LLVMTypeOf(LLVMGetOperand(instruction, 1));
+                LLVMSetOperand(instruction, 1, LLVMConstInt(count_type, count, 0));
+            }
+        }
+        for &store in registrations {
+            LLVMInstructionEraseFromParent(store);
         }
     }
 }
@@ -176,6 +381,14 @@ unsafe fn rewrite(function: LLVMValueRef, builder: LLVMBuilderRef) {
 struct Set(Vec<u64>);
 
 impl Set {
+    fn empty(length: usize) -> Self {
+        Self(vec![0; length.div_ceil(64)])
+    }
+    fn add(&mut self, other: &Set) {
+        for (all, one) in self.0.iter_mut().zip(&other.0) {
+            *all |= one;
+        }
+    }
     fn full(length: usize) -> Self {
         Self(vec![u64::MAX; length.div_ceil(64)])
     }
@@ -283,6 +496,7 @@ unsafe fn private_slot(alloca: LLVMValueRef) -> Option<Slot> {
         }
         (!registrations.is_empty()).then_some(Slot {
             address: alloca,
+            temporary: name_of(alloca).starts_with(b"<"),
             registrations,
         })
     }
@@ -346,9 +560,9 @@ mod tests {
              define void @f(i1 %again) {{\n\
              entry:\n\
              %root = alloca ptr\n\
-             %gc_roots = alloca [1 x ptr]\n\
+             %gc_roots = alloca [3 x ptr]\n\
              store ptr null, ptr %root\n\
-             %entry0 = getelementptr [1 x ptr], ptr %gc_roots, i64 0, i64 0\n\
+             %entry0 = getelementptr [3 x ptr], ptr %gc_roots, i64 0, i64 0\n\
              store ptr %root, ptr %entry0\n\
              call void @zirk_rt_push_frame(ptr %gc_roots, i64 1)\n\
              {body}\n\
@@ -382,6 +596,27 @@ mod tests {
         // slot: not in the loop, and not again before the last call.
         assert_eq!(ir.matches(", ptr %root_cell").count(), 3, "{ir}");
         assert!(ir.contains("%first = call ptr @make()\n  %second"), "{ir}");
+    }
+
+    #[test]
+    fn a_temporary_is_rooted_only_while_it_is_still_going_to_be_used() {
+        let ir = rewritten(
+            "%\"<kept>\" = alloca ptr\n\
+             %\"<spent>\" = alloca ptr\n\
+             %entry1 = getelementptr [3 x ptr], ptr %gc_roots, i64 0, i64 1\n\
+             store ptr %\"<spent>\", ptr %entry1\n\
+             %entry2 = getelementptr [3 x ptr], ptr %gc_roots, i64 0, i64 2\n\
+             store ptr %\"<kept>\", ptr %entry2\n\
+             %made = call ptr @make()\n\
+             store ptr %made, ptr %\"<spent>\"\n\
+             store ptr %made, ptr %\"<kept>\"\n\
+             %other = call ptr @make()\n\
+             %read = load ptr, ptr %\"<kept>\"\n\
+             %last = call ptr @make()",
+        );
+        // `<spent>` is never read, so no call needs it and it leaves the frame.
+        assert!(!ir.contains("<spent>\", ptr %entry"), "{ir}");
+        assert!(ir.contains("store ptr null, ptr %root_cell1"), "{ir}");
     }
 
     #[test]
