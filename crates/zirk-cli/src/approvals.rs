@@ -1172,6 +1172,17 @@ pub fn revoke(start: &Path) -> Result<(), ApprovalError> {
 /// Removes a project approval from an explicit security directory.
 pub fn revoke_in(start: &Path, security_directory: &Path) -> Result<(), ApprovalError> {
     let context = context(start)?;
+    // A running program may be saving an approval; without the directory there
+    // is nothing to wait for.
+    let _lock = match private_storage::lock(security_directory) {
+        Ok(lock) => Some(lock),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => None,
+        Err(error) => {
+            return Err(ApprovalError(format!(
+                "could not lock the permission approvals: {error}"
+            )));
+        }
+    };
     let consent = load_consent_state(&context, security_directory)?;
     let grant_path = grant_path(
         &security_directory.join("permissions.key"),
