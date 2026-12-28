@@ -115,6 +115,11 @@ pub(crate) fn note_throw(exception: *const c_void) {
     }
 }
 
+/// Remembers here a stack exhaustion error raised on another thread.
+pub(crate) fn adopt_stack_overflow(exception: *const c_void) {
+    RAISED.set(exception);
+}
+
 /// Whether `exception` is the stack exhaustion error raised on this thread.
 pub(crate) fn is_stack_overflow(exception: *const c_void) -> bool {
     !exception.is_null() && RAISED.get() == exception

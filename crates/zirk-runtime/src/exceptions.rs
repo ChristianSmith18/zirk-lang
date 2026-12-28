@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 static STACK_TRACES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
@@ -114,6 +114,84 @@ fn set_pending(exception: *const c_void) -> *const c_void {
     }
     ZIRK_RT_PENDING_THREADS.store(roots.len() as u32, Ordering::Relaxed);
     previous
+}
+
+/// The error of a parallel region: the one its lowest failing iteration
+/// raised, which is the error the sequential loop would have ended with.
+pub(crate) struct RegionFailure {
+    /// The iteration that raised it, or `usize::MAX`. Written only while the
+    /// lock of [`pending_roots`] is held.
+    index: AtomicUsize,
+    stack_overflow: AtomicBool,
+}
+
+impl RegionFailure {
+    pub(crate) fn new() -> Self {
+        Self {
+            index: AtomicUsize::new(usize::MAX),
+            stack_overflow: AtomicBool::new(false),
+        }
+    }
+
+    /// Whether iteration `index` comes after one that already failed, so it
+    /// no longer has to run.
+    pub(crate) fn precedes(&self, index: usize) -> bool {
+        self.index.load(Ordering::Relaxed) < index
+    }
+
+    /// Takes the exception iteration `index` left pending on this thread, if
+    /// any, and keeps it when no earlier iteration has failed.
+    pub(crate) fn record(&self, index: usize) {
+        let exception = PENDING.with(|cell| cell.get());
+        if exception.is_null() {
+            return;
+        }
+        {
+            let mut roots = pending_roots();
+            if index < self.index.load(Ordering::Relaxed) {
+                self.index.store(index, Ordering::Relaxed);
+                self.stack_overflow.store(
+                    crate::stack_limit::is_stack_overflow(exception),
+                    Ordering::Relaxed,
+                );
+                roots.insert(self.root_key(), exception as usize);
+            }
+        }
+        set_pending(std::ptr::null());
+    }
+
+    /// Leaves the recorded exception pending on this thread. Called once every
+    /// iteration has finished.
+    pub(crate) fn rethrow(&self) {
+        let recorded = pending_roots().get(&self.root_key()).copied();
+        let Some(exception) = recorded else { return };
+        let exception = exception as *const c_void;
+        if self.stack_overflow.load(Ordering::Relaxed) {
+            crate::stack_limit::adopt_stack_overflow(exception);
+        }
+        // Rooted by this thread's slot before the region's own root goes.
+        set_pending(exception);
+        self.release();
+    }
+
+    /// The region's key among the pending roots: its address, which no thread
+    /// slot can share while it is alive.
+    fn root_key(&self) -> usize {
+        std::ptr::from_ref(self) as usize
+    }
+
+    fn release(&self) {
+        let mut roots = pending_roots();
+        if roots.remove(&self.root_key()).is_some() {
+            ZIRK_RT_PENDING_THREADS.store(roots.len() as u32, Ordering::Relaxed);
+        }
+    }
+}
+
+impl Drop for RegionFailure {
+    fn drop(&mut self) {
+        self.release();
+    }
 }
 
 /// Records `exception` as the pending one (roadmap Phase 4b) — `throw`'s own

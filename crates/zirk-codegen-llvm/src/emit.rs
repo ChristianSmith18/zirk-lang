@@ -5858,13 +5858,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// index (the chunk's element is recovered *inside* that function, via
     /// an ordinary `ArrayListLoad`, not here).
     ///
-    /// Unlike a branch thunk, there is no scope to fail: the auto-parallel
-    /// lowering only applies to a loop body with no `throw` of its own
-    /// (`Self::block_has_loop_incompatible_control_flow`), so a pending
-    /// exception here can only come from a *called* function's own throw —
-    /// a documented residual gap (`InstKind::ParallelForStart`'s own doc).
-    /// It is still taken unconditionally before returning, so it cannot leak
-    /// into whatever this pool thread runs next.
+    /// An exception the body leaves pending stays so: the runtime takes it
+    /// from this thread and hands it to the one that started the region.
     fn build_parallel_for_thunk(
         &self,
         target: &str,
@@ -5913,14 +5908,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_call(self.functions[target], &args, "parallel_for_body")
             .expect("parallel_for body call");
-
-        self.builder
-            .build_call(
-                self.runtime.take_pending_exception,
-                &[],
-                "parallel_for_drop_exc",
-            )
-            .expect("take_pending_exception");
 
         let zero = i64_type.const_zero();
         self.builder

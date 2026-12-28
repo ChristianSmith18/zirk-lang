@@ -1,0 +1,46 @@
+import { stdout } from std.io;
+
+// An error raised inside a parallel region reaches the caller: it is the one
+// of the first failing element, whatever order the workers ran in.
+
+class Item {
+    public text: String;
+    construct(text: String) { this.text = text; }
+}
+
+fn risky(i: Int64): Int64 throws InvalidArgumentError {
+    if i >= 2 { throw InvalidArgumentError("at {i}"); }
+    return i;
+}
+
+fn item(i: Int64): Item throws InvalidArgumentError {
+    if i >= 2 { throw InvalidArgumentError("item {i}"); }
+    return Item("n{i}");
+}
+
+fn region(): Void throws InvalidArgumentError {
+    inmut::strict values: List<Int64> = [0, 1, 2, 3, 4, 5, 6, 7];
+    parallel {
+        for i in values { risky(i); }
+    }
+}
+
+fn overflow(): Void {
+    inmut::strict values: List<Int64> = [0, 1, 2, 3];
+    parallel {
+        for i in values { inmut large: Int64 = i * 9223372036854775807; }
+    }
+}
+
+fn main(): Void {
+    inmut::strict values: List<Int64> = [0, 1, 2, 3, 4, 5, 6, 7];
+    inmut zero: Int64 = 0;
+    try { region(); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel for {error.message()}"); }
+    try { overflow(); stdout.println("lost"); } catch ArithmeticOverflowError(error) { stdout.println("parallel overflow"); }
+    try { values.parallel.for_each((i: Int64): Void => { risky(i); }); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel for_each {error.message()}"); }
+    try { values.parallel.map((i: Int64): Item => item(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel map {error.message()}"); }
+    try { values.parallel.filter((i: Int64): Boolean => risky(i) > 0); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel filter {error.message()}"); }
+    try { values.parallel.reduce(zero,(a: Int64, b: Int64): Int64 => a + risky(b)); stdout.println("lost"); } catch Throwable(error) { stdout.println("parallel reduce {error.message()}"); }
+    try { Parallel.each(values,(i: Int64): Int64 => risky(i)); stdout.println("lost"); } catch Throwable(error) { stdout.println("Parallel.each {error.message()}"); }
+    stdout.println(values.parallel.sum());
+}
