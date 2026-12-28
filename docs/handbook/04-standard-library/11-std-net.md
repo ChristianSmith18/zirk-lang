@@ -600,7 +600,8 @@ and cannot return to plaintext use.
 `LocalStream` and `LocalListener` provide task-owned inter-process byte
 streams. Unix targets use domain sockets; Windows uses named pipes with the
 `npipe://./pipe/name` endpoint form. Connect and listen require distinct exact
-endpoint grants. Reads and writes are bounded, `read` reports EOF through
+endpoint grants. When a Unix endpoint is a symbolic link, connecting also
+requires the grant of the socket it leads to. Reads and writes are bounded, `read` reports EOF through
 `LocalReadResult.End`, and closing a listener removes only the socket entry it
 owns. `LocalListener.bind` requires an explicit
 `LocalStaleEndpointPolicy`: `RejectExisting` is the usual choice;
