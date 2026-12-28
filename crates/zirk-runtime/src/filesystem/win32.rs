@@ -38,17 +38,16 @@ use windows_sys::Win32::Storage::FileSystem::{
     FILE_ATTRIBUTE_NORMAL, FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT,
     FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_FLAG_DELETE,
     FILE_DISPOSITION_FLAG_IGNORE_READONLY_ATTRIBUTE, FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
-    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FLAG_BACKUP_SEMANTICS,
-    FILE_FLAG_OVERLAPPED, FILE_FULL_DIR_INFO, FILE_ID_INFO, FILE_INFO_BY_HANDLE_CLASS,
-    FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES, FILE_NOTIFY_CHANGE_CREATION,
-    FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME, FILE_NOTIFY_CHANGE_LAST_WRITE,
-    FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE,
-    FILE_SHARE_READ, FILE_SHARE_WRITE, FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo,
-    FileDispositionInfo, FileDispositionInfoEx, FileFullDirectoryInfo,
-    FileFullDirectoryRestartInfo, FileIdInfo, GetFileInformationByHandle,
-    GetFileInformationByHandleEx, GetVolumeInformationByHandleW, LOCKFILE_EXCLUSIVE_LOCK,
-    LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReOpenFile, ReadDirectoryChangesW, SYNCHRONIZE,
-    SetFileInformationByHandle, UnlockFileEx,
+    FILE_DISPOSITION_INFO, FILE_DISPOSITION_INFO_EX, FILE_FULL_DIR_INFO, FILE_ID_INFO,
+    FILE_INFO_BY_HANDLE_CLASS, FILE_LIST_DIRECTORY, FILE_NOTIFY_CHANGE_ATTRIBUTES,
+    FILE_NOTIFY_CHANGE_CREATION, FILE_NOTIFY_CHANGE_DIR_NAME, FILE_NOTIFY_CHANGE_FILE_NAME,
+    FILE_NOTIFY_CHANGE_LAST_WRITE, FILE_NOTIFY_CHANGE_SECURITY, FILE_NOTIFY_CHANGE_SIZE,
+    FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
+    FILE_WRITE_ATTRIBUTES, FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo,
+    FileDispositionInfoEx, FileFullDirectoryInfo, FileFullDirectoryRestartInfo, FileIdInfo,
+    GetFileInformationByHandle, GetFileInformationByHandleEx, GetVolumeInformationByHandleW,
+    LOCKFILE_EXCLUSIVE_LOCK, LOCKFILE_FAIL_IMMEDIATELY, LockFileEx, ReOpenFile,
+    ReadDirectoryChangesW, SYNCHRONIZE, SetFileInformationByHandle, UnlockFileEx,
 };
 use windows_sys::Win32::System::IO::{
     CancelIoEx, GetOverlappedResult, IO_STATUS_BLOCK, OVERLAPPED,
@@ -108,8 +107,8 @@ fn owned(handle: HANDLE) -> Result<OwnedHandle, FsError> {
     Ok(unsafe { OwnedHandle::from_raw_handle(handle.cast()) })
 }
 
-/// A second file object for the object behind `handle`, so no path is
-/// resolved again.
+/// A second file object for the file behind `handle`, so no path is resolved
+/// again. It does not serve for a directory: see [`reopen_directory`].
 fn reopen(handle: &impl AsRawHandle, access: u32, flags: u32) -> Result<OwnedHandle, FsError> {
     // SAFETY: the source handle is live for the call.
     owned(unsafe { ReOpenFile(raw(handle), access, SHARE_ALL, flags) })
@@ -221,11 +220,54 @@ fn open_at(
     options: u32,
     security: Option<&SECURITY_DESCRIPTOR>,
 ) -> Result<std::fs::File, FsError> {
-    let mut wide = name.encode_wide().collect::<Vec<_>>();
+    let wide = name.encode_wide().collect::<Vec<_>>();
     let special = |unit: u16| matches!(unit, 0 | 0x2F | 0x3A | 0x5C);
     if wide.is_empty() || wide.iter().any(|unit| special(*unit)) || name == "." || name == ".." {
         return Err(FsError::InvalidPath);
     }
+    Ok(create_at(
+        parent,
+        wide,
+        access,
+        disposition,
+        options | FILE_SYNCHRONOUS_IO_NONALERT,
+        security,
+    )?
+    .into())
+}
+
+/// A second file object for the directory behind `handle`, so no path is
+/// resolved again: an empty name below it is the directory itself. The object
+/// is for overlapped calls when `overlapped` is set.
+fn reopen_directory(
+    handle: &impl AsRawHandle,
+    access: u32,
+    overlapped: bool,
+) -> Result<OwnedHandle, FsError> {
+    let waiting = if overlapped {
+        0
+    } else {
+        FILE_SYNCHRONOUS_IO_NONALERT
+    };
+    create_at(
+        handle,
+        Vec::new(),
+        access,
+        FILE_OPEN,
+        FILE_DIRECTORY_FILE | FILE_OPEN_FOR_BACKUP_INTENT | waiting,
+        None,
+    )
+}
+
+/// `NtCreateFile` with a name whose units were checked by the caller.
+fn create_at(
+    parent: &impl AsRawHandle,
+    mut wide: Vec<u16>,
+    access: u32,
+    disposition: u32,
+    options: u32,
+    security: Option<&SECURITY_DESCRIPTOR>,
+) -> Result<OwnedHandle, FsError> {
     let bytes = u16::try_from(wide.len() * 2).map_err(|_| FsError::InvalidPath)?;
     let object_name = UNICODE_STRING {
         Length: bytes,
@@ -257,7 +299,7 @@ fn open_at(
             FILE_ATTRIBUTE_NORMAL,
             SHARE_ALL,
             disposition,
-            options | FILE_OPEN_REPARSE_POINT | FILE_SYNCHRONOUS_IO_NONALERT,
+            options | FILE_OPEN_REPARSE_POINT,
             null(),
             0,
         )
@@ -265,7 +307,7 @@ fn open_at(
     if status < 0 {
         return Err(status_error(status));
     }
-    Ok(owned(handle)?.into())
+    owned(handle)
 }
 
 /// Opens the entry `name` itself, a file or a directory.
@@ -575,7 +617,7 @@ fn remove_contents(
     if depth > MAX_DIRECTORY_DEPTH {
         return Err(FsError::Limit);
     }
-    let listing = reopen(directory, FILE_LIST_DIRECTORY, FILE_FLAG_BACKUP_SEMANTICS)?;
+    let listing = reopen_directory(directory, FILE_LIST_DIRECTORY, false)?;
     let names = names_in(&listing, MAX_DIRECTORY_ENTRIES - *visited)?;
     *visited += names.len() as u64;
     for name in names {
@@ -693,11 +735,7 @@ impl DirectoryWatch {
         in_place: impl Fn(&OwnedHandle) -> bool + Send + 'static,
         mut notify: impl FnMut(Notice) + Send + 'static,
     ) -> Result<Self, FsError> {
-        let handle = reopen(
-            directory,
-            FILE_LIST_DIRECTORY,
-            FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OVERLAPPED,
-        )?;
+        let handle = reopen_directory(directory, FILE_LIST_DIRECTORY, true)?;
         let stop = Arc::new(event()?);
         let completed = event()?;
         let stopped = Arc::clone(&stop);
