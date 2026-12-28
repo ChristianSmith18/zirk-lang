@@ -5403,3 +5403,64 @@ fn a_nan_check_stands_for_the_operations_it_reads() {
     // A comparison does not hand a `NaN` on.
     assert_eq!(native_raises(&format!("{names}inmut low = a * b < c;")), 1);
 }
+
+/// How many accesses of `name` run unchecked once its loops are versioned.
+fn unchecked_accesses(source: &str) -> usize {
+    let lowered = compile(source);
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("versioned IR stays well formed");
+    module
+        .function("f")
+        .expect("f lowered")
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| {
+            matches!(
+                instruction.kind,
+                InstKind::ArrayLoadInBounds { .. } | InstKind::ArrayStoreInBounds { .. }
+            )
+        })
+        .count()
+}
+
+fn of_body(body: &str) -> usize {
+    unchecked_accesses(&format!(
+        "fn g(): Void {{}}\n\
+         fn f(a: Array<Int64>, b: Array<Int64>, n: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    ))
+}
+
+#[test]
+fn counted_loops_of_every_spelling_are_versioned() {
+    for body in [
+        "for mut i: Int64 = 0; i < n; i++ { a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i <= n; i++ { a[i] = b[i]; }",
+        "mut i: Int64 = 0; while i < n { a[i] = b[i]; i++; }",
+        "mut i: Int64 = 0; while i < n { a[i] = b[i]; i = i + 1; }",
+        "for i in 0..{n} { a[i] = b[i]; }",
+        "for i in 0..={n} { a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i < n; i++ { a[n * 2 + i] = b[n - 1 + i]; }",
+        "for mut i: Int64 = 0; i < n; i++ { inmut at: Int64 = i + n; a[at] = b[at]; }",
+    ] {
+        assert_eq!(of_body(body), 2, "{body}");
+    }
+}
+
+#[test]
+fn loops_that_can_do_more_than_compute_keep_their_checks() {
+    for body in [
+        "for mut i: Int64 = 0; i < n; i++ { g(); a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i < n; i++ { if i == 3 { break; } a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i < n; i += 2 { a[i] = b[i]; }",
+        "for mut i: Int64 = 0; i < n; i++ { a[b[i]] = 0; i = i + 0; }",
+        "for mut i: Int64 = 0; i < n; i++ { if n > 3 { a[i] = b[i]; } }",
+        "mut k: Int64 = n; unsafe { inmut p: Pointer<Int64> = Pointer.from(k); } \
+         for mut i: Int64 = 0; i < k; i++ { a[i] = b[i]; }",
+        "mut k: Int64 = n; for mut i: Int64 = 0; i < k; i++ { a[i] = b[i]; k = k - 1; }",
+        "for mut i: Int64 = 0; i < n; i++ { inmut c: Array<Int64> = Array(1); c[0] = a[i]; }",
+    ] {
+        assert_eq!(of_body(body), 0, "{body}");
+    }
+}

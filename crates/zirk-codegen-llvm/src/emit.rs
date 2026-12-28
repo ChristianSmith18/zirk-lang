@@ -15244,6 +15244,35 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("array/list store");
                 None
             }
+            ir::InstKind::ArrayLoadInBounds { receiver, index } => {
+                let element = instruction.ty;
+                let ptr = self.element_in_bounds(
+                    self.operand(*receiver).into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(element),
+                );
+                let llvm_element = self.llvm_type(element).expect("an element is never Void");
+                Some(
+                    self.builder
+                        .build_load(llvm_element, ptr, "array_load")
+                        .expect("array load"),
+                )
+            }
+            ir::InstKind::ArrayStoreInBounds {
+                receiver,
+                index,
+                value,
+            } => {
+                let ptr = self.element_in_bounds(
+                    self.operand(*receiver).into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(self.value_types[&value.0]),
+                );
+                self.builder
+                    .build_store(ptr, self.operand(*value))
+                    .expect("array store");
+                None
+            }
             ir::InstKind::DequePushFront { receiver, value }
             | ir::InstKind::DequePushBack { receiver, value } => {
                 let receiver = self.operand(*receiver).into_pointer_value();
@@ -20047,6 +20076,34 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .basic()
             .expect("element pointer")
             .into_pointer_value()
+    }
+
+    /// The address of an element of an array, for an index already known to be
+    /// inside it.
+    fn element_in_bounds(
+        &self,
+        array: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+        element_size: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let offset = self
+            .builder
+            .build_int_mul(index, element_size, "element_bytes")
+            .expect("element offset");
+        let offset = self
+            .builder
+            .build_int_add(
+                self.context.i64_type().const_int(ARRAY_DATA_OFFSET, false),
+                offset,
+                "element_offset",
+            )
+            .expect("offset from the array");
+        // SAFETY: the loop's proof admits only indexes inside the array.
+        unsafe {
+            self.builder
+                .build_gep(self.context.i8_type(), array, &[offset], "element")
+        }
+        .expect("element address")
     }
 
     /// The module's own `zirk_rt_array_element`, built on first use.

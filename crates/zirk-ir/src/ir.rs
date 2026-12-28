@@ -3320,6 +3320,18 @@ pub enum InstKind {
         index: Operand,
         value: Operand,
     },
+    /// [`InstKind::ArrayListLoad`] of an array, at an index already known to
+    /// be inside it and not negative. Only [`crate::version_loops`] writes it.
+    ArrayLoadInBounds {
+        receiver: Operand,
+        index: Operand,
+    },
+    /// The store that goes with [`InstKind::ArrayLoadInBounds`].
+    ArrayStoreInBounds {
+        receiver: Operand,
+        index: Operand,
+        value: Operand,
+    },
     /// `list.add(value)`: appends `value` to the list. `ty` is `Void`.
     ListAdd {
         receiver: Operand,
@@ -4250,7 +4262,8 @@ impl InstKind {
             | InstKind::PriorityQueueNew { .. }
             | InstKind::MapNew { .. }
             | InstKind::SetNew { .. } => Vec::new(),
-            InstKind::ArrayListLoad { receiver, index } => vec![receiver, index],
+            InstKind::ArrayListLoad { receiver, index }
+            | InstKind::ArrayLoadInBounds { receiver, index } => vec![receiver, index],
             InstKind::DequeLength(receiver)
             | InstKind::DequeIsEmpty(receiver)
             | InstKind::DequeVersion(receiver)
@@ -4270,6 +4283,11 @@ impl InstKind {
             InstKind::DequePushFront { receiver, value }
             | InstKind::DequePushBack { receiver, value } => vec![receiver, value],
             InstKind::ArrayListStore {
+                receiver,
+                index,
+                value,
+            }
+            | InstKind::ArrayStoreInBounds {
                 receiver,
                 index,
                 value,
@@ -4488,6 +4506,20 @@ pub enum Terminator {
 }
 
 impl Terminator {
+    /// The blocks control may go to next, to change them.
+    pub(crate) fn successors_mut(&mut self) -> Vec<&mut BlockId> {
+        match self {
+            Terminator::Return(_) | Terminator::Cancel | Terminator::Unreachable => Vec::new(),
+            Terminator::Jump(target) => vec![target],
+            Terminator::Branch {
+                then_block,
+                else_block,
+                ..
+            } => vec![then_block, else_block],
+            Terminator::UnionDispatch { targets, .. } => targets.iter_mut().collect(),
+        }
+    }
+
     /// Blocks this terminator can transfer control to.
     pub fn successors(&self) -> Vec<BlockId> {
         match self {

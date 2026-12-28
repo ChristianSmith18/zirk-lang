@@ -8085,7 +8085,8 @@ fn verify_instruction(
                 ));
             }
         }
-        InstKind::ArrayListLoad { receiver, index } => {
+        InstKind::ArrayListLoad { receiver, index }
+        | InstKind::ArrayLoadInBounds { receiver, index } => {
             let element = match type_of(receiver).unwrap_or(IrType::Void) {
                 IrType::Array(id) => module
                     .array_types
@@ -8116,6 +8117,11 @@ fn verify_instruction(
             }
         }
         InstKind::ArrayListStore {
+            receiver,
+            index,
+            value,
+        }
+        | InstKind::ArrayStoreInBounds {
             receiver,
             index,
             value,
