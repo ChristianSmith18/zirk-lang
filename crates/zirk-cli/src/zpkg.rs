@@ -2673,6 +2673,17 @@ fn validate_api_range(
     Ok(())
 }
 
+/// Whether text from a package can only name a declaration or a type when it is
+/// placed in generated source: it cannot end a statement, open a block, a
+/// string or a comment, or start another line.
+pub(crate) fn is_source_reference_text(value: &str) -> bool {
+    value.chars().all(|character| {
+        character.is_alphanumeric()
+            || matches!(character, '_' | '-' | ' ')
+            || "$.:,?&|<>()[]".contains(character)
+    })
+}
+
 fn validate_portable_framework_metadata(
     metadata: &PortableFrameworkMetadata,
     package: &str,
@@ -2692,6 +2703,8 @@ fn validate_portable_framework_metadata(
         if reference.package != package
             || reference.module.is_empty()
             || reference.declaration.is_empty()
+            || !is_source_reference_text(&reference.module)
+            || !is_source_reference_text(&reference.declaration)
             || reference.source_anchor.is_empty()
             || !matches!(
                 reference.visibility.as_str(),
@@ -3946,9 +3959,9 @@ fn validate_generic_template_spans(
 }
 
 fn validate_provenance(origins: &[PortableDecoratorOrigin]) -> Result<(), ProjectError> {
-    let mut ids = std::collections::BTreeSet::new();
+    let mut by_id = HashMap::with_capacity(origins.len());
     for origin in origins {
-        if !is_sha256(&origin.id) || !ids.insert(origin.id.as_str()) {
+        if !is_sha256(&origin.id) || by_id.insert(origin.id.as_str(), origin).is_some() {
             return Err(ProjectError(
                 "`.zpkg` provenance has an invalid or duplicate origin id".into(),
             ));
@@ -3983,7 +3996,7 @@ fn validate_provenance(origins: &[PortableDecoratorOrigin]) -> Result<(), Projec
         if origin
             .parent
             .as_ref()
-            .is_some_and(|parent| !ids.contains(parent.as_str()) || parent == &origin.id)
+            .is_some_and(|parent| !by_id.contains_key(parent.as_str()) || parent == &origin.id)
         {
             return Err(ProjectError(format!(
                 "`.zpkg` provenance `{}` refers to a missing parent",
@@ -3991,37 +4004,14 @@ fn validate_provenance(origins: &[PortableDecoratorOrigin]) -> Result<(), Projec
             )));
         }
     }
-    let by_id = origins
-        .iter()
-        .map(|origin| (origin.id.as_str(), origin))
-        .collect::<BTreeMap<_, _>>();
-    for origin in origins {
-        let mut parent = origin.parent.as_deref();
-        let mut rounds = origin.expansion_round;
-        let mut visited = std::collections::BTreeSet::new();
-        visited.insert(origin.id.as_str());
-        while let Some(parent_id) = parent {
-            if !visited.insert(parent_id) {
-                return Err(ProjectError(
-                    "`.zpkg` provenance contains a parent cycle".into(),
-                ));
-            }
-            let parent_origin = by_id.get(parent_id).ok_or_else(|| {
-                ProjectError(format!(
-                    "`.zpkg` provenance `{}` refers to a missing parent",
-                    origin.id
-                ))
-            })?;
-            if parent_origin.expansion_round > rounds {
-                return Err(ProjectError(
-                    "`.zpkg` provenance parent round follows its child".into(),
-                ));
-            }
-            rounds = parent_origin.expansion_round;
-            parent = parent_origin.parent.as_deref();
-        }
-    }
-    Ok(())
+    zirk_package_core::validate_provenance_chains(
+        origins.iter().map(|origin| origin.id.as_str()),
+        |id| {
+            let origin = by_id.get(id)?;
+            Some((origin.parent.as_deref(), origin.expansion_round))
+        },
+    )
+    .map_err(ProjectError)
 }
 
 fn is_sha256(value: &str) -> bool {
@@ -4091,6 +4081,23 @@ fn normalize_relative_path(path: &Path) -> Result<PathBuf, ProjectError> {
     Ok(normalized)
 }
 
+/// What `path` itself is, if it exists. A link is refused: it could publish a
+/// file from outside the package.
+#[cfg(feature = "backend")]
+fn documentation_kind(path: &Path) -> Result<Option<std::fs::FileType>, ProjectError> {
+    match std::fs::symlink_metadata(path) {
+        Ok(metadata) if metadata.file_type().is_symlink() => Err(ProjectError(format!(
+            "package documentation `{}` is a symbolic link; replace it with a copy of the file",
+            path.display()
+        ))),
+        Ok(metadata) => Ok(Some(metadata.file_type())),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(ProjectError(format!(
+            "could not inspect package documentation: {error}"
+        ))),
+    }
+}
+
 #[cfg(feature = "backend")]
 fn collect_package_documentation(
     root: &Path,
@@ -4118,7 +4125,7 @@ fn collect_package_documentation(
         directory: &Path,
         entries: &mut BTreeMap<String, (String, Vec<u8>)>,
     ) -> Result<(), ProjectError> {
-        if !directory.exists() {
+        if documentation_kind(directory)?.is_none() {
             return Ok(());
         }
         let mut stack = vec![directory.to_path_buf()];
@@ -4149,7 +4156,7 @@ fn collect_package_documentation(
     read_tree(root, &root.join("docs"), entries)?;
     for name in ["README.md", "LICENSE", "LICENSE.md", "COPYING"] {
         let path = root.join(name);
-        if path.is_file() {
+        if documentation_kind(&path)?.is_some_and(|kind| kind.is_file()) {
             let bytes = std::fs::read(&path).map_err(|error| {
                 ProjectError(format!("could not read package documentation: {error}"))
             })?;
@@ -6197,10 +6204,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn provenance_rejects_parent_cycles_and_non_sha256_ids() {
-        let first_id = format!("sha256:{}", "a".repeat(64));
-        let second_id = format!("sha256:{}", "b".repeat(64));
+    fn provenance_origin(id: String, parent: Option<String>) -> PortableDecoratorOrigin {
         let range = || PortableSourceRange {
             file: "acme.demo/src/main.zrk".into(),
             start: 0,
@@ -6208,7 +6212,7 @@ mod tests {
             start_line: 1,
             start_column: 1,
         };
-        let origin = |id: String, parent: String| PortableDecoratorOrigin {
+        PortableDecoratorOrigin {
             id,
             decorator_name: "Trace".into(),
             decorator_declaration: range(),
@@ -6221,8 +6225,30 @@ mod tests {
             generated_range: range(),
             original_range: range(),
             expansion_round: 1,
-            parent: Some(parent),
-        };
+            parent,
+        }
+    }
+
+    #[test]
+    fn provenance_checks_the_edge_into_an_already_validated_chain() {
+        let mut origins = Vec::new();
+        for i in 0..4096usize {
+            let parent = i.checked_sub(1).map(|p| format!("sha256:{p:064x}"));
+            origins.push(provenance_origin(format!("sha256:{i:064x}"), parent));
+        }
+        validate_provenance(&origins).unwrap();
+        origins.last_mut().unwrap().expansion_round = 0;
+        assert_eq!(
+            validate_provenance(&origins).unwrap_err().0,
+            "`.zpkg` provenance parent round follows its child"
+        );
+    }
+
+    #[test]
+    fn provenance_rejects_parent_cycles_and_non_sha256_ids() {
+        let first_id = format!("sha256:{}", "a".repeat(64));
+        let second_id = format!("sha256:{}", "b".repeat(64));
+        let origin = |id, parent| provenance_origin(id, Some(parent));
         assert!(
             validate_provenance(&[
                 origin(first_id.clone(), second_id.clone()),
@@ -6270,6 +6296,66 @@ mod tests {
             .count();
         assert_eq!(leftovers, 0);
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(all(feature = "backend", unix))]
+    #[test]
+    fn package_documentation_never_follows_a_link() {
+        let root = std::env::temp_dir().join(format!(
+            "zirk-zpkg-docs-{}-{}",
+            std::process::id(),
+            NEXT_TEMPORARY_FILE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let package = root.join("package");
+        std::fs::create_dir_all(package.join("docs")).unwrap();
+        std::fs::create_dir_all(root.join("outside")).unwrap();
+        std::fs::write(root.join("outside/private"), "private").unwrap();
+        std::fs::write(package.join("README.md"), "readme").unwrap();
+        std::fs::write(package.join("docs/guide.md"), "guide").unwrap();
+        let mut entries = BTreeMap::new();
+        collect_package_documentation(&package, &mut entries).unwrap();
+        assert_eq!(
+            entries.keys().collect::<Vec<_>>(),
+            ["README.md", "docs/docs/guide.md"]
+        );
+
+        for (name, target) in [("LICENSE", "outside/private"), ("docs", "outside")] {
+            let _ = std::fs::remove_dir_all(package.join(name));
+            std::os::unix::fs::symlink(root.join(target), package.join(name)).unwrap();
+            let mut entries = BTreeMap::new();
+            let error = collect_package_documentation(&package, &mut entries)
+                .unwrap_err()
+                .to_string();
+            assert!(error.contains("symbolic link"), "{name}: {error}");
+            std::fs::remove_file(package.join(name)).unwrap();
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn text_placed_in_generated_source_can_only_name_things() {
+        for name in [
+            "User",
+            "User.save(String, Int32?)",
+            "models.user-row",
+            "Año",
+            "List<A> | B",
+        ] {
+            assert!(is_source_reference_text(name), "{name}");
+        }
+        for text in [
+            "a;b",
+            "a{b",
+            "a}b",
+            "a\nb",
+            "a\"b",
+            "a/*b",
+            "a//b",
+            "a=b",
+            "a\u{2028}b",
+        ] {
+            assert!(!is_source_reference_text(text), "{text:?}");
+        }
     }
 
     #[cfg(feature = "backend")]

@@ -2933,8 +2933,8 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context.bool_type().fn_type(&[], false),
         external,
     );
-    let pending_threads = module.add_global(context.i64_type(), None, symbols::PENDING_THREADS);
-    let cancel_requested = module.add_global(context.i64_type(), None, symbols::CANCEL_REQUESTED);
+    let pending_threads = module.add_global(context.i32_type(), None, symbols::PENDING_THREADS);
+    let cancel_requested = module.add_global(context.i32_type(), None, symbols::CANCEL_REQUESTED);
     let stw_requested = module.add_global(context.i8_type(), None, symbols::STW_REQUESTED);
     let stack_check = module.add_function(
         symbols::STACK_CHECK,

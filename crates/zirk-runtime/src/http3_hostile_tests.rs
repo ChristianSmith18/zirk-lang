@@ -111,6 +111,24 @@ where
     T: Send + 'static,
     F: std::future::Future<Output = T>,
 {
+    serve_handlers(4, limits, window, handler, peer)
+}
+
+/// [`serve_handler`] with room for `handlers` requests at once.
+fn serve_handlers<T, F>(
+    handlers: usize,
+    limits: ServerLimits,
+    window: Option<u32>,
+    handler: impl Fn(http::Request<Vec<u8>>) -> http::Response<Http3ResponseBody>
+    + Clone
+    + Send
+    + 'static,
+    peer: impl FnOnce(Requests) -> F + Send + 'static,
+) -> (usize, Duration, T)
+where
+    T: Send + 'static,
+    F: std::future::Future<Output = T>,
+{
     let _gc_guard = crate::collector::test_support::test_guard();
     crate::http_serve::within(2 * BOUND, move || {
         let config = crate::network_transport::TlsServerConfig::from_der(
@@ -154,7 +172,7 @@ where
                 }))
                 .unwrap()
                 .unwrap();
-                let mut admission = Http3ServerAdmission::new(1_000, 4, 64 * 1024 * 1024);
+                let mut admission = Http3ServerAdmission::new(1_000, handlers, 64 * 1024 * 1024);
                 let settings = Arc::get_mut(&mut admission).unwrap();
                 settings.transfer_timeout = TRANSFER;
                 settings.limits = limits;
@@ -162,7 +180,7 @@ where
                 let _ = serve_connection(
                     connection,
                     PER_CONNECTION,
-                    4,
+                    handlers,
                     move |request| {
                         calls.fetch_add(1, Ordering::SeqCst);
                         Http3ServerResponse {
@@ -238,6 +256,141 @@ fn a_trickled_body_is_cut_off_at_the_total_deadline() {
     });
     assert!(cut_off, "the body was still being read");
     assert_eq!(handled, 0);
+}
+
+#[test]
+fn a_stalled_upload_does_not_keep_a_complete_request_out() {
+    // The stalled upload ends, empty, when its peer leaves.
+    let (_, _, answered) = serve_handlers(
+        1,
+        ServerLimits::default(),
+        None,
+        echo,
+        |mut requests| async move {
+            let _stalled = requests.send_request(request(&[])).await.unwrap();
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let started = Instant::now();
+            let mut stream = requests.send_request(request(&[])).await.unwrap();
+            stream.finish().await.unwrap();
+            assert!(stream.recv_response().await.unwrap().status().is_success());
+            started.elapsed()
+        },
+    );
+    assert!(answered < TRANSFER / 2, "waited {answered:?}");
+}
+
+#[test]
+fn body_bytes_are_charged_to_the_connection_and_the_server() {
+    let budget = |bytes| Arc::new(tokio::sync::Semaphore::new(bytes));
+    let (share, total) = (budget(10), budget(15));
+    let mut first = None;
+    assert!(hold_body_bytes(&mut first, [&share, &total], 4));
+    assert!(hold_body_bytes(&mut first, [&share, &total], 4));
+    assert!(!hold_body_bytes(&mut first, [&share, &total], 4));
+    // Another connection has its own share, up to the total of the server.
+    let (other, mut second) = (budget(10), None);
+    assert!(!hold_body_bytes(&mut second, [&other, &total], 8));
+    assert!(hold_body_bytes(&mut second, [&other, &total], 7));
+    drop((first, second));
+    assert_eq!(
+        [&share, &other, &total].map(|budget| budget.available_permits()),
+        [10, 10, 15]
+    );
+}
+
+#[test]
+fn a_peer_must_take_a_response_at_a_minimum_rate() {
+    let mut pace = ResponsePace::new(TRANSFER);
+    let mut taken = 0;
+    // Each piece arrives just in time for its own limit.
+    while taken < MAX_HTTP_BUFFERED_BODY_BYTES {
+        let limit = pace.limit(RESPONSE_PIECE_BYTES, TRANSFER);
+        if limit < TRANSFER {
+            break;
+        }
+        pace.waited += limit;
+        taken += RESPONSE_PIECE_BYTES;
+    }
+    assert!(taken < 4 * RESPONSE_PIECE_BYTES, "{taken} bytes were sent");
+}
+
+#[test]
+fn unproven_and_crowded_sources_do_not_take_the_last_handshake_slots() {
+    use HandshakeAdmission::{Ignore, Start, Validate};
+    let pending = Arc::new(PendingHandshakes::default());
+    let source = |last| std::net::IpAddr::from([192, 0, 2, last]);
+    let mut held = Vec::new();
+    for last in 0..8 {
+        assert_eq!(pending.admission(source(last), false, 16), Start);
+        held.push(pending.begin(source(last)));
+    }
+    assert_eq!(pending.admission(source(20), false, 16), Validate);
+    for _ in 0..4 {
+        assert_eq!(pending.admission(source(20), true, 16), Start);
+        held.push(pending.begin(source(20)));
+    }
+    assert_eq!(pending.admission(source(20), true, 16), Ignore);
+    assert_eq!(pending.admission(source(21), true, 16), Start);
+    for last in 30..33 {
+        held.push(pending.begin(source(last)));
+    }
+    held.push(pending.begin(source(33)));
+    assert_eq!(pending.admission(source(21), true, 16), Ignore);
+    held.clear();
+    assert!(pending.sources().is_empty());
+    assert_eq!(pending.admission(source(20), false, 1), Start);
+}
+
+#[test]
+fn a_handshake_source_is_the_network_a_peer_controls() {
+    let source = |text: &str| handshake_source(text.parse().unwrap()).to_string();
+    assert_eq!(source("2001:db8:1:2:3:4:5:6"), "2001:db8:1:2::");
+    assert_eq!(source("2001:db8:1:2:ffff::1"), "2001:db8:1:2::");
+    assert_eq!(source("::ffff:192.0.2.7"), "192.0.2.7");
+    assert_eq!(source("192.0.2.7"), "192.0.2.7");
+}
+
+#[test]
+fn a_decoded_body_is_charged_to_the_connection() {
+    // Three bodies of 12 MiB fit a connection's share only while coded.
+    const DECODED: usize = 12 * 1024 * 1024;
+    let limits = ServerLimits {
+        body_bytes: MAX_HTTP_BUFFERED_BODY_BYTES,
+        ..ServerLimits::default()
+    };
+    let handler = |_: http::Request<Vec<u8>>| {
+        // Keeps the body while the others arrive, without blocking their tasks.
+        block_on_current(async { tokio::time::sleep(Duration::from_secs(1)).await }).unwrap();
+        http::Response::new(Http3ResponseBody::Buffered(Vec::new()))
+    };
+    // Varied enough to stay well inside the expansion ratio.
+    let mut state = 0x2545_f491_u32;
+    let varied = (0..DECODED)
+        .map(|_| {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (state & 0x0f) as u8
+        })
+        .collect();
+    let coded = Bytes::from(gzip(varied));
+    let (_, _, codes) = serve_handler(limits, None, handler, |mut requests| async move {
+        let mut streams = Vec::new();
+        for _ in 0..3 {
+            let headers = [("content-encoding", "gzip".to_owned())];
+            let mut stream = requests.send_request(request(&headers)).await.unwrap();
+            stream.send_data(coded.clone()).await.unwrap();
+            stream.finish().await.unwrap();
+            streams.push(stream);
+        }
+        let mut codes = Vec::new();
+        for mut stream in streams {
+            codes.push(stream.recv_response().await.unwrap().status().as_u16());
+        }
+        codes.sort_unstable();
+        codes
+    });
+    assert_eq!(codes, [200, 200, 503]);
 }
 
 #[test]

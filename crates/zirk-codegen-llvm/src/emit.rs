@@ -18,7 +18,7 @@ use inkwell::debug_info::{
     DISubprogram, DIType, DWARFEmissionKind, DWARFSourceLanguage, DebugInfoBuilder,
 };
 use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
-use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType};
+use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue,
     GlobalValue, InstructionOpcode, IntValue, PointerValue,
@@ -266,7 +266,7 @@ fn callable_dispatch_signature<'ctx>(
 
 /// Translates an IR module into an LLVM module.
 pub fn emit<'ctx>(context: &'ctx Context, module: &ir::Module, name: &str) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None)
+    emit_inner(context, module, name, None, false)
 }
 
 /// Translates an IR module into LLVM IR and attaches source-level DWARF data.
@@ -280,7 +280,17 @@ pub fn emit_with_sources<'ctx>(
     name: &str,
     sources: &SourceMap,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, Some(sources))
+    emit_inner(context, module, name, Some(sources), false)
+}
+
+/// [`emit`], for a module the optimizer will run over: functions that recurse
+/// also get a variant that receives the stack limit from its caller.
+pub(crate) fn emit_for_optimization<'ctx>(
+    context: &'ctx Context,
+    module: &ir::Module,
+    name: &str,
+) -> LlvmModule<'ctx> {
+    emit_inner(context, module, name, None, true)
 }
 
 fn emit_inner<'ctx>(
@@ -288,6 +298,7 @@ fn emit_inner<'ctx>(
     module: &ir::Module,
     name: &str,
     sources: Option<&SourceMap>,
+    pass_stack_limits: bool,
 ) -> LlvmModule<'ctx> {
     let llvm = context.create_module(name);
     if sources.is_some() {
@@ -320,6 +331,16 @@ fn emit_inner<'ctx>(
             declared.as_global_value().set_linkage(Linkage::Internal);
         }
         functions.insert(function.name.clone(), declared);
+    }
+
+    let mut passing = HashMap::new();
+    if pass_stack_limits {
+        for (name, cycle) in crate::recursion::cycles(module) {
+            passing.insert(
+                name,
+                (cycle, takes_stack_limit(context, &llvm, functions[name])),
+            );
+        }
     }
 
     // `extern "C" fn` declarations (roadmap Phase 4e, design D7) — declared
@@ -653,8 +674,11 @@ fn emit_inner<'ctx>(
             .as_ref()
             .filter(|_| !function.span.is_empty())
             .map(|debug| debug.function(function, functions[&function.name]));
-        FunctionEmitter {
+        let emitter = |stack_limit| FunctionEmitter {
             context,
+            passing: &passing,
+            cycle: passing.get(function.name.as_str()).map(|&(cycle, _)| cycle),
+            stack_limit,
             builder: &builder,
             llvm: &llvm,
             module,
@@ -679,8 +703,12 @@ fn emit_inner<'ctx>(
             caller_requester: None,
             has_gc_frame: false,
             blocks: HashMap::new(),
+        };
+        emitter(None).emit(function, functions[&function.name]);
+        if let Some(&(_, variant)) = passing.get(function.name.as_str()) {
+            let limit = variant.get_last_param().expect("the stack limit");
+            emitter(Some(limit.into_int_value())).emit(function, variant);
         }
-        .emit(function, functions[&function.name]);
     }
 
     builder.unset_current_debug_location();
@@ -692,6 +720,7 @@ fn emit_inner<'ctx>(
         debug.builder.finalize();
     }
 
+    crate::c_abi::extend_narrow_values(context, &llvm);
     llvm
 }
 
@@ -1192,6 +1221,8 @@ const CALLABLE_DISPATCH_FIELD: u32 = 2;
 
 /// Where `zirk-runtime` keeps an array's length and its first element, past
 /// the object header. The runtime asserts the same two numbers.
+/// The function each module generates to check and address an array element.
+pub(crate) const ARRAY_ELEMENT: &str = "zirk.array.element";
 const ARRAY_LENGTH_OFFSET: u64 = 24;
 const ARRAY_DATA_OFFSET: u64 = 32;
 
@@ -1867,6 +1898,26 @@ fn declare_function<'ctx>(
     declared
 }
 
+/// The variant of `function` whose last parameter is the limit of the stack it
+/// runs on.
+fn takes_stack_limit<'ctx>(
+    context: &'ctx Context,
+    llvm: &LlvmModule<'ctx>,
+    function: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let signature = function.get_type();
+    let mut params = signature.get_param_types().into_iter().collect::<Vec<_>>();
+    params.push(context.i64_type().into());
+    let signature = match signature.get_return_type() {
+        Some(ty) => ty.fn_type(&params, false),
+        None => context.void_type().fn_type(&params, false),
+    };
+    let name = format!("{}$passed_limit", function.get_name().to_string_lossy());
+    let variant = llvm.add_function(&name, signature, Some(Linkage::Internal));
+    set_uwtable(context, variant);
+    variant
+}
+
 /// `extern "C" fn` (roadmap Phase 4e, design D7, `ADR-015`): an ordinary
 /// LLVM external function declaration, with no body and the real (unprefixed)
 /// native symbol name — unlike an ordinary Zirk function, which gets
@@ -1904,6 +1955,19 @@ fn parse_decimal_literal(text: &str) -> (i128, u8) {
         coef = -coef;
     }
     (coef, scale.clamp(0, 38) as u8)
+}
+
+/// How a value of `ty` is extended when it crosses into C, if it is narrow.
+fn extension_of(ty: ir::IrType) -> Option<crate::c_abi::Extension> {
+    use crate::c_abi::Extension;
+    match ty {
+        ir::IrType::Boolean => Some(Extension::Zero),
+        ir::IrType::Int(width @ (ir::IntWidth::I8 | ir::IntWidth::I16)) if width.signed() => {
+            Some(Extension::Sign)
+        }
+        ir::IrType::Int(ir::IntWidth::U8 | ir::IntWidth::U16) => Some(Extension::Zero),
+        _ => None,
+    }
 }
 
 fn declare_extern_fn<'ctx>(
@@ -1998,6 +2062,15 @@ fn declare_extern_fn<'ctx>(
     // set explicitly so the declaration states it rather than relying on
     // the default (spec scenario "Declaration becomes an external symbol").
     declared.set_call_conventions(0);
+    let offset = u32::from(returns_by_pointer || returns_nullable_by_pointer);
+    for (position, &ty) in extern_fn.params.iter().enumerate() {
+        if let Some(extension) = extension_of(ty) {
+            crate::c_abi::mark(context, declared, Some(position as u32 + offset), extension);
+        }
+    }
+    if let Some(extension) = extension_of(extern_fn.return_type) {
+        crate::c_abi::mark(context, declared, None, extension);
+    }
     declared
 }
 
@@ -2121,6 +2194,13 @@ struct FunctionEmitter<'ctx, 'a> {
     functions: &'a HashMap<String, FunctionValue<'ctx>>,
     /// Whether the function being emitted pushed a shadow-stack frame.
     has_gc_frame: bool,
+    /// The variants that take the stack limit, by function, with the cycle
+    /// each belongs to.
+    passing: &'a HashMap<&'a str, (usize, FunctionValue<'ctx>)>,
+    /// The cycle of the function being emitted, if it recurses.
+    cycle: Option<usize>,
+    /// The limit this variant was handed.
+    stack_limit: Option<IntValue<'ctx>>,
     strings: &'a [PointerValue<'ctx>],
     /// The literals of the current block that are only concatenated, which
     /// need no `String` of their own.
@@ -5778,13 +5858,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// index (the chunk's element is recovered *inside* that function, via
     /// an ordinary `ArrayListLoad`, not here).
     ///
-    /// Unlike a branch thunk, there is no scope to fail: the auto-parallel
-    /// lowering only applies to a loop body with no `throw` of its own
-    /// (`Self::block_has_loop_incompatible_control_flow`), so a pending
-    /// exception here can only come from a *called* function's own throw —
-    /// a documented residual gap (`InstKind::ParallelForStart`'s own doc).
-    /// It is still taken unconditionally before returning, so it cannot leak
-    /// into whatever this pool thread runs next.
+    /// An exception the body leaves pending stays so: the runtime takes it
+    /// from this thread and hands it to the one that started the region.
     fn build_parallel_for_thunk(
         &self,
         target: &str,
@@ -5833,14 +5908,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder
             .build_call(self.functions[target], &args, "parallel_for_body")
             .expect("parallel_for body call");
-
-        self.builder
-            .build_call(
-                self.runtime.take_pending_exception,
-                &[],
-                "parallel_for_drop_exc",
-            )
-            .expect("take_pending_exception");
 
         let zero = i64_type.const_zero();
         self.builder
@@ -9806,10 +9873,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             .expect("load zirk_regex_find's result"),
                     )
                 } else {
-                    let arguments: Vec<_> = args.iter().map(|a| self.operand(*a).into()).collect();
+                    let mut arguments: Vec<_> =
+                        args.iter().map(|a| self.operand(*a).into()).collect();
+                    let mut target = self.functions[callee];
+                    // Within a cycle the next activation runs on this stack,
+                    // and this one's check has already met the runtime.
+                    if let Some(&(cycle, variant)) = self.passing.get(callee.as_str())
+                        && self.cycle == Some(cycle)
+                    {
+                        target = variant;
+                        arguments.push(self.current_stack_limit().into());
+                    }
                     let call = self
                         .builder
-                        .build_call(self.functions[callee], &arguments, "call")
+                        .build_call(target, &arguments, "call")
                         .expect("function call");
                     call.try_as_basic_value().basic()
                 }
@@ -19773,11 +19850,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let probe = self.entry_alloca(self.context.i8_type(), "stack_probe");
         let word = self.context.i64_type();
         let cell = self.runtime.stack_limit.as_pointer_value();
-        let limit = self
-            .builder
-            .build_load(word, cell, "stack_limit")
-            .expect("read the stack limit")
-            .into_int_value();
+        let limit = self.current_stack_limit();
         let address = self
             .builder
             .build_ptr_to_int(probe, word, "frame_address")
@@ -19787,6 +19860,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .build_int_compare(IntPredicate::ULT, address, limit, "below_limit")
             .expect("compare with the stack limit");
         self.query_when(below, self.runtime.stack_check, &[cell.into()])
+    }
+
+    /// The limit of the running stack: handed down by the caller, or read from
+    /// this thread's copy.
+    fn current_stack_limit(&self) -> IntValue<'ctx> {
+        self.stack_limit.unwrap_or_else(|| {
+            let cell = self.runtime.stack_limit.as_pointer_value();
+            self.builder
+                .build_load(self.context.i64_type(), cell, "stack_limit")
+                .expect("read the stack limit")
+                .into_int_value()
+        })
     }
 
     /// Parks for a collection only while one is being requested.
@@ -19799,20 +19884,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let park = self.context.append_basic_block(function, "safepoint.park");
         let done = self.context.append_basic_block(function, "safepoint.done");
         let byte = self.context.i8_type();
-        let value = self
-            .builder
-            .build_load(
-                byte,
-                self.runtime.stw_requested.as_pointer_value(),
-                "stw_requested",
-            )
-            .expect("read the runtime flag")
-            .into_int_value();
-        value
-            .as_instruction()
-            .expect("a load is an instruction")
-            .set_atomic_ordering(AtomicOrdering::Monotonic)
-            .expect("an atomic load");
+        let value = self.runtime_flag(byte, self.runtime.stw_requested);
         let requested = self
             .builder
             .build_int_compare(IntPredicate::NE, value, byte.const_zero(), "requested")
@@ -19830,17 +19902,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder.position_at_end(done);
     }
 
-    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
-    /// which the generated code reads itself.
-    fn flag_guarded_query(
-        &self,
-        flag: GlobalValue<'ctx>,
-        query: FunctionValue<'ctx>,
-    ) -> IntValue<'ctx> {
-        let word = self.context.i64_type();
+    /// Reads a flag that another thread may write.
+    ///
+    /// It has at most 32 bits. The module has no data layout yet, and LLVM's
+    /// default aligns an `i64` to 4 bytes: an atomic load below its natural
+    /// alignment becomes a call to `__atomic_load`, which only macOS links by
+    /// default, and some 32-bit targets cannot read 64 bits at once at all.
+    fn runtime_flag(&self, ty: IntType<'ctx>, flag: GlobalValue<'ctx>) -> IntValue<'ctx> {
         let value = self
             .builder
-            .build_load(word, flag.as_pointer_value(), "flag")
+            .build_load(ty, flag.as_pointer_value(), "flag")
             .expect("read the runtime flag")
             .into_int_value();
         value
@@ -19848,6 +19919,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("a load is an instruction")
             .set_atomic_ordering(AtomicOrdering::Monotonic)
             .expect("an atomic load");
+        value
+    }
+
+    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
+    /// which the generated code reads itself.
+    fn flag_guarded_query(
+        &self,
+        flag: GlobalValue<'ctx>,
+        query: FunctionValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let word = self.context.i32_type();
+        let value = self.runtime_flag(word, flag);
         let set = self
             .builder
             .build_int_compare(IntPredicate::NE, value, word.const_zero(), "flag.set")
@@ -19934,15 +20017,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// optimization every value of an inlined copy takes a stack slot, and a
     /// task's stack has no room to spare for them.
     fn array_element_function(&self) -> FunctionValue<'ctx> {
-        const NAME: &str = "zirk.array.element";
-        if let Some(existing) = self.llvm.get_function(NAME) {
+        if let Some(existing) = self.llvm.get_function(ARRAY_ELEMENT) {
             return existing;
         }
         let word = self.context.i64_type();
         let byte = self.context.i8_type();
         let pointer = self.context.ptr_type(AddressSpace::default());
         let function = self.llvm.add_function(
-            NAME,
+            ARRAY_ELEMENT,
             pointer.fn_type(&[pointer.into(), word.into(), word.into()], false),
             Some(Linkage::Internal),
         );
@@ -19954,6 +20036,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         );
         let builder = self.context.create_builder();
         let entry = self.context.append_basic_block(function, "entry");
+        let other = self.context.append_basic_block(function, "index.other");
         let fail = self.context.append_basic_block(function, "index.outside");
         let inside = self.context.append_basic_block(function, "index.inside");
         builder.position_at_end(entry);
@@ -19962,29 +20045,42 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let index = parameter(1).into_int_value();
         let element_size = parameter(2).into_int_value();
         let length = self.load_array_length(&builder, array);
-        let negative = builder
-            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
-            .expect("test the index sign");
-        let from_end = builder
-            .build_int_add(length, index, "from_end")
-            .expect("index from the end");
-        let index = builder
-            .build_select(negative, from_end, index, "element_index")
-            .expect("choose the index")
-            .into_int_value();
-        // Unsigned, so an index still below zero is out of bounds too.
+        // Unsigned, so one comparison admits exactly the indexes from the
+        // start. An index from the end fails it and is resolved apart, which
+        // leaves every other access with nothing more to do.
         let outside = builder
             .build_int_compare(IntPredicate::UGE, index, length, "outside")
             .expect("test the bounds");
         builder
-            .build_conditional_branch(outside, fail, inside)
+            .build_conditional_branch(outside, other, inside)
             .expect("branch on the bounds");
+        builder.position_at_end(other);
+        let from_end = builder
+            .build_int_add(length, index, "from_end")
+            .expect("index from the end");
+        let negative = builder
+            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
+            .expect("test the index sign");
+        let within = builder
+            .build_int_compare(IntPredicate::ULT, from_end, length, "within")
+            .expect("test the bounds from the end");
+        let admitted = builder
+            .build_and(negative, within, "admitted")
+            .expect("an index from the end inside the array");
+        builder
+            .build_conditional_branch(admitted, inside, fail)
+            .expect("branch on the index from the end");
         builder.position_at_end(fail);
         builder
             .build_call(self.runtime.index_out_of_bounds, &[], "")
             .expect("report the index");
         builder.build_unreachable().expect("never returns");
         builder.position_at_end(inside);
+        let resolved = builder
+            .build_phi(word, "element_index")
+            .expect("choose the index");
+        resolved.add_incoming(&[(&index, entry), (&from_end, other)]);
+        let index = resolved.as_basic_value().into_int_value();
         let offset = builder
             .build_int_mul(index, element_size, "element_bytes")
             .expect("element offset");
@@ -20004,7 +20100,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         function
     }
 
-    /// Reads the length every array object holds after its header.
+    /// Reads the length every array object holds after its header. The runtime
+    /// writes it when it creates the array and never again.
     fn load_array_length(
         &self,
         builder: &Builder<'ctx>,
@@ -20021,10 +20118,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
         }
         .expect("length address");
-        builder
+        let length = builder
             .build_load(word, address, "array_length")
             .expect("read the length")
-            .into_int_value()
+            .into_int_value();
+        // No operation changes the length of an array, so one read serves every
+        // access that follows, whatever is written in between.
+        length
+            .as_instruction()
+            .expect("a load")
+            .set_metadata(
+                self.context.metadata_node(&[]),
+                self.context.get_kind_id("invariant.load"),
+            )
+            .expect("metadata on a load");
+        length
     }
 
     fn pop_gc_frame(&self) {

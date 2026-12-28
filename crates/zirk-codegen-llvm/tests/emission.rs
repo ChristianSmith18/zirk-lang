@@ -1845,7 +1845,7 @@ fn concurrent_block_emits_scope_calls_a_branch_thunk_and_a_spawn() {
         "fn load(): Int32 { return 1; }\n         fn main(): Void {\n           concurrent {\n             inmut a: Int32 = load();\n           }\n           stdout.println(a);\n         }",
     );
     assert!(ir.contains(&format!("call i64 @{}", symbols::SCOPE_ENTER)));
-    assert!(ir.contains(&format!("call i1 @{}", symbols::SCOPE_EXIT)));
+    assert!(ir.contains(&format!("call zeroext i1 @{}", symbols::SCOPE_EXIT)));
     assert!(ir.contains(&format!("@{}", symbols::SPAWN)));
     assert!(ir.contains(&format!("@{}", symbols::BRANCH_REGISTER)));
     assert!(ir.contains("zk.branch_thunk."));
@@ -1894,7 +1894,7 @@ fn collect_all_scope_ir_emits_its_distinct_runtime_abi() {
         "{ir}"
     );
     assert!(
-        ir.contains("declare i1 @zirk_rt_scope_exit_collect_all(i64)"),
+        ir.contains("declare zeroext i1 @zirk_rt_scope_exit_collect_all(i64)"),
         "{ir}"
     );
     assert!(
@@ -1902,7 +1902,7 @@ fn collect_all_scope_ir_emits_its_distinct_runtime_abi() {
         "{ir}"
     );
     assert!(
-        ir.contains("call i1 @zirk_rt_scope_exit_collect_all(i64 "),
+        ir.contains("call zeroext i1 @zirk_rt_scope_exit_collect_all(i64 "),
         "{ir}"
     );
 }
@@ -1952,7 +1952,7 @@ fn concurrent_protect_emits_shield_calls_and_post_cleanup_cancellation_check() {
         .find(&format!("call void @{}", symbols::CANCEL_SHIELD_EXIT))
         .expect("cancellation shield exit call");
     let cancelled = ir[exit..]
-        .find(&format!("call i1 @{}", symbols::IS_CANCELLED))
+        .find(&format!("call zeroext i1 @{}", symbols::IS_CANCELLED))
         .map(|offset| exit + offset)
         .expect("cancellation check after cleanup");
     assert!(
@@ -2547,11 +2547,11 @@ fn map_and_set_constructors_receive_content_key_semantics_for_string_and_char() 
         "all Set constructors use the typed ABI:\n{ir}"
     );
     assert!(
-        ir.contains("i1 true"),
+        ir.contains("i1 zeroext true"),
         "String/Char constructors pass content mode:\n{ir}"
     );
     assert!(
-        ir.contains("i1 false"),
+        ir.contains("i1 zeroext false"),
         "scalar constructors pass word mode:\n{ir}"
     );
     assert!(
@@ -3194,5 +3194,32 @@ fn native_debug_information_describes_no_object_members() {
         "DIDerivedType(tag: DW_TAG_pointer",
     ] {
         assert!(!text.contains(tag), "debug information gained `{tag}`");
+    }
+}
+
+/// Below its natural alignment, an atomic load becomes a call to
+/// `__atomic_load`, a library function that Linux and Windows do not link.
+#[test]
+fn atomic_loads_are_naturally_aligned() {
+    let text = llvm_ir(
+        "fn risky(n: Int64): Int64 { return n * n; }\n\
+         fn main(): Void { mut total: Int64 = 0;\n\
+         for mut i: Int64 = 0; i < 9; i++ { total = total + risky(i); } }",
+    );
+    let loads = text
+        .lines()
+        .filter(|line| line.contains("load atomic"))
+        .collect::<Vec<_>>();
+    assert!(
+        loads.iter().any(|line| line.contains("atomic i32")),
+        "{text}"
+    );
+    for load in loads {
+        let natural = if load.contains("atomic i32") {
+            "align 4"
+        } else {
+            "align 1"
+        };
+        assert!(load.contains(natural), "{load}");
     }
 }

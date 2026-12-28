@@ -39,7 +39,9 @@ At an unapproved protected operation, an interactive terminal displays the
 project, operation, capability, concrete resource, requesting package, and
 dependency path, then asks for `y` or `n`. `y` persists only that exact scope
 and permits the current operation. `n` stores no consent and denies that
-operation. A non-interactive run denies the operation immediately and does not
+operation. Text typed before the question appears does not answer it. A
+non-interactive run, or one whose standard error is redirected so that the
+question would not be visible, denies the operation immediately and does not
 hang or infer approval.
 
 Consent belongs to the requester named in the prompt. Approving an environment

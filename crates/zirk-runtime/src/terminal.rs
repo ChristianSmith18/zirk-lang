@@ -85,7 +85,9 @@ fn mark_restored(bit: u32) {
 }
 
 /// Keeps the shared input buffer off the host and the terminal in line mode
-/// while a consent prompt reads its answer.
+/// while a consent prompt reads its answer. What was typed before the prompt
+/// appeared is dropped, since it cannot be an answer to it. The caller has
+/// checked that standard input is a terminal.
 pub(crate) struct PromptGuard {
     _paused: input::Paused,
     reenter: bool,
@@ -98,6 +100,7 @@ pub(crate) fn prompt_guard() -> PromptGuard {
     if reenter {
         sys::restore_mode();
     }
+    sys::discard_input();
     PromptGuard {
         _paused: paused,
         reenter,

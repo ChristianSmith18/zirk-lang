@@ -1076,6 +1076,14 @@ messages and stack traces are not sent to the client. The request is cleaned
 up and the finite server continues to its next admitted request. CPU-only
 handlers still cannot be preempted before a cooperative safe point.
 
+An HTTP/3 request takes one of the server's handler places once its body is
+complete. Bodies that arrive or wait for their handler share a budget of 128 MiB,
+counted after decoding, of which one connection may use 32 MiB; a request over it is answered with 503. The peer must
+take a response at 16 KiB per second on average, not counting the time the
+handler needs to produce it. When half of the handshake places are in use, new
+peers must first prove their address, and one IPv4 address or IPv6 /64 network
+may hold a quarter of them.
+
 ## Response construction
 
 The current public constructors are:

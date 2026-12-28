@@ -1368,7 +1368,7 @@ impl Resolver {
             if verify_cached_package(&cached, dependency, old).is_ok() {
                 return Ok((cached, Some(revision.into())));
             }
-            return self.clone_git_revision(dependency, repository, revision);
+            return self.clone_git_revision(dependency, repository, revision, Some(old));
         }
 
         let revision = dependency.revision.as_deref().ok_or_else(|| {
@@ -1377,7 +1377,7 @@ impl Resolver {
                 dependency.name
             ))
         })?;
-        self.clone_git_revision(dependency, repository, revision)
+        self.clone_git_revision(dependency, repository, revision, None)
     }
 
     fn clone_git_revision(
@@ -1385,8 +1385,15 @@ impl Resolver {
         dependency: &Dependency,
         repository: &str,
         requested_revision: &str,
+        locked: Option<&LockedPackage>,
     ) -> Result<(PathBuf, Option<String>), ProjectError> {
         let (staged_repo, revision) = self.checkout_git(repository, requested_revision)?;
+        if let Some(lock) = locked
+            && let Err(error) = verify_locked_checkout(&staged_repo, &revision, dependency, lock)
+        {
+            let _ = fs::remove_dir_all(&staged_repo);
+            return Err(error);
+        }
         self.install_git_checkout(dependency, &staged_repo, revision)
     }
 
@@ -1397,6 +1404,9 @@ impl Resolver {
         repository: &str,
         requested_revision: &str,
     ) -> Result<(PathBuf, String), ProjectError> {
+        if requested_revision.starts_with('-') {
+            return Err(ProjectError("Git revision must not start with `-`".into()));
+        }
         let cache_parent = self
             .project_root
             .join(".zirk/git")
@@ -1420,7 +1430,10 @@ impl Resolver {
         git_command()
             .arg("-C")
             .arg(git_path(&staged_repo))
-            .args(["checkout", "--quiet", "--detach", requested_revision])
+            // A lock made on one platform must verify on another.
+            .args(["-c", "core.autocrlf=false"])
+            .args(["checkout", "--quiet", "--detach"])
+            .arg(git_commit_name(requested_revision))
             .stdout(Stdio::null())
             .output()
             .map_err(|error| ProjectError(format!("could not start Git: {error}")))
@@ -2302,6 +2315,37 @@ fn verify_cached_package(
         )));
     }
     Ok(())
+}
+
+/// Requires a new checkout to hold exactly the commit and sources in the lock.
+fn verify_locked_checkout(
+    checkout: &Path,
+    revision: &str,
+    dependency: &Dependency,
+    lock: &LockedPackage,
+) -> Result<(), ProjectError> {
+    let matches = lock
+        .revision
+        .as_deref()
+        .is_some_and(|locked| locked.eq_ignore_ascii_case(revision))
+        && verify_cached_package(checkout, dependency, lock).is_ok();
+    if matches {
+        return Ok(());
+    }
+    Err(ProjectError(format!(
+        "Git repository for `{}` does not match the commit and integrity value in `zirk.lock`; the lock and the package cache were not changed. If you trust the new contents, run `zirk install --update`",
+        dependency.name
+    )))
+}
+
+/// Names a full object id as a commit object, because Git gives a branch with
+/// the same name priority over the bare id.
+fn git_commit_name(revision: &str) -> String {
+    if matches!(revision.len(), 40 | 64) && revision.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        format!("{revision}^{{commit}}")
+    } else {
+        revision.to_owned()
+    }
 }
 
 fn install_cached_tree(
@@ -4313,6 +4357,21 @@ mod tests {
     }
 
     #[test]
+    fn git_checkout_rejects_leading_hyphens_before_cloning() {
+        let root = scratch("git-revision");
+        let resolver = Resolver {
+            project_root: root.clone(),
+            ..Resolver::default()
+        };
+        let error = resolver
+            .checkout_git(&file_url(&root), "--help")
+            .unwrap_err();
+        assert_eq!(error.0, "Git revision must not start with `-`");
+        assert!(!root.join(".zirk").exists());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn git_dependency_lock_records_the_resolved_commit_and_source_hash() {
         let root = scratch("git-install");
         let repository = root.join("upstream");
@@ -4443,6 +4502,92 @@ mod tests {
         let refreshed_revision = refreshed.packages["acme.moving"].revision.as_ref().unwrap();
         assert_ne!(refreshed_revision, &original_revision);
         assert!(old_cache.join(".zkinit").is_file());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn locked_git_dependency_is_restored_exactly_or_not_at_all() {
+        let root = scratch("git-locked-restore");
+        let repository = root.join("upstream");
+        package(&repository, "acme.pinned", "1.0.0");
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .arg("-C")
+                .arg(&repository)
+                .args(args)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init"]);
+        git(&["config", "user.email", "zirk-test@example.invalid"]);
+        git(&["config", "user.name", "Zirk Test"]);
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "first package revision"]);
+        git(&["tag", "v1.0.0"]);
+
+        let consumer = root.join("consumer");
+        fs::create_dir_all(&consumer).unwrap();
+        let repository_url = file_url(&repository);
+        let require = |revision: &str| {
+            fs::write(
+                consumer.join(".zkinit"),
+                format!(
+                    "project {{ name: \"app\"; version: \"0.1.0\"; type: application; }}\ndependencies {{ acme.pinned: {{ from: \"git+{repository_url}\"; rev: \"{revision}\"; }} }}\n"
+                ),
+            )
+            .unwrap();
+        };
+        require("v1.0.0");
+        let first = install_project(&consumer, false).unwrap();
+        let locked = first.packages["acme.pinned"].clone();
+        let revision = locked.revision.clone().unwrap();
+        let lock_path = consumer.join("zirk.lock");
+        let lock = fs::read_to_string(&lock_path).unwrap();
+        let cache = consumer.join(".zirk/packages");
+
+        // The default branch of the repository now has the name of the commit.
+        fs::write(
+            repository.join("src/package.zrk"),
+            "share class Api { fn changed(): Void { } }\n",
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "second package revision"]);
+        let branch = format!("refs/heads/{revision}");
+        git(&["update-ref", &branch, "HEAD"]);
+        git(&["symbolic-ref", "HEAD", &branch]);
+
+        fs::remove_dir_all(&cache).unwrap();
+        let restored = install_project(&consumer, false).unwrap();
+        assert_eq!(restored.packages["acme.pinned"], locked);
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), lock);
+
+        // A full commit id in the manifest names that commit, also on update.
+        require(&revision);
+        let updated = install_project(&consumer, true).unwrap();
+        assert_eq!(updated.packages["acme.pinned"].revision, locked.revision);
+        assert_eq!(updated.packages["acme.pinned"].hash, locked.hash);
+
+        // Contents that differ from the lock change neither lock nor cache.
+        let other = format!("sha256:{}", "a".repeat(64));
+        let altered = fs::read_to_string(&lock_path)
+            .unwrap()
+            .replace(&locked.hash, &other);
+        assert!(altered.contains(&other));
+        fs::write(&lock_path, &altered).unwrap();
+        fs::remove_dir_all(&cache).unwrap();
+        let error = install_project(&consumer, false).unwrap_err().to_string();
+        assert!(
+            error.contains("does not match the commit and integrity value"),
+            "{error}"
+        );
+        assert_eq!(fs::read_to_string(&lock_path).unwrap(), altered);
+        assert!(!cache.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }

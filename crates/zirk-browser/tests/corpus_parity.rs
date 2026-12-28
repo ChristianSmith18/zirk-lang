@@ -103,6 +103,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("mutex_with_mutates_payload", "type Mutex"),
     ("parallel_adapter", "`parallel` regions"),
     ("parallel_cores_option", "`parallel` regions"),
+    ("parallel_errors", "`parallel` regions"),
     ("parallel_for", "`parallel` regions"),
     ("application_spawn_service_capacity_catch", "ServiceReady"),
     ("application_spawn_service_lambda", "ServiceStart"),

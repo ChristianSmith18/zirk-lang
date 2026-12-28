@@ -6029,6 +6029,8 @@ impl CollectionLikeElement for ast::Arg {
 }
 
 struct FunctionLowering<'a> {
+    /// Set while lowering an operand whose `NaN` the reading operation checks.
+    nan_covered: bool,
     module: &'a mut Module,
     checked: &'a CheckedProgram,
     declarations: &'a HashMap<&'a str, &'a ast::FnDecl>,
@@ -6507,6 +6509,7 @@ impl<'a> FunctionLowering<'a> {
         enum_instance_base: u32,
     ) -> Self {
         Self {
+            nan_covered: false,
             module,
             checked,
             declarations,
@@ -12079,8 +12082,19 @@ impl<'a> FunctionLowering<'a> {
                 {
                     return result;
                 }
+                // Whether the operation reading this one checks for `NaN`, which
+                // then stands for this one too.
+                let nan_covered = std::mem::take(&mut self.nan_covered);
+                let checks_nan = is_checked_on_nan(e.op)
+                    && matches!(self.type_of(expr, expr.span()), IrType::Float(_));
+                self.nan_covered = checks_nan
+                    && self.is_float_arithmetic(&e.left)
+                    && self.cannot_fail_but_on_nan(&e.right);
                 let left = self.lower_expr(&e.left);
+                self.nan_covered = checks_nan && self.is_float_arithmetic(&e.right);
                 let right = self.lower_expr(&e.right);
+                // An operand that leaves early must not leave this set.
+                self.nan_covered = false;
 
                 if e.op == ast::BinaryOp::Sub
                     && [&e.left, &e.right].iter().all(|side| {
@@ -12239,6 +12253,10 @@ impl<'a> FunctionLowering<'a> {
 
                 if operand_type == IrType::Decimal {
                     return self.lower_decimal_binary(op, left, right, span);
+                }
+                if nan_covered {
+                    let result_type = op.result_type(operand_type);
+                    return self.emit(InstKind::Binary { op, left, right }, result_type, span);
                 }
 
                 self.emit_checked_binary(op, left, right, operand_type, span)
@@ -23948,6 +23966,30 @@ impl<'a> FunctionLowering<'a> {
         )
     }
 
+    /// Whether `expr` is one of the built-in operations on `Float` that
+    /// hand a `NaN` operand on as their result and check for it.
+    fn is_float_arithmetic(&mut self, expr: &ast::Expr) -> bool {
+        matches!(expr, ast::Expr::Binary(e)
+            if is_checked_on_nan(e.op) && self.operator_method_of(e).is_none())
+            && matches!(self.type_of(expr, expr.span()), IrType::Float(_))
+    }
+
+    /// Whether evaluating `expr` can do nothing anyone sees but raise
+    /// `FloatNanError`: it reads names and literals and does `Float`
+    /// arithmetic on them. An operation before it may then leave its `NaN`
+    /// to a check after it, since no position goes with that error.
+    fn cannot_fail_but_on_nan(&mut self, expr: &ast::Expr) -> bool {
+        match expr {
+            ast::Expr::Path(_) | ast::Expr::Float(_) | ast::Expr::Int(_) => true,
+            ast::Expr::Binary(e) => {
+                self.is_float_arithmetic(expr)
+                    && self.cannot_fail_but_on_nan(&e.left)
+                    && self.cannot_fail_but_on_nan(&e.right)
+            }
+            _ => false,
+        }
+    }
+
     /// `NaN` guard (D10): after a `Float` arithmetic operation runs (unlike
     /// the other three, this checks the *result*, not an operand — a `Float`
     /// division's own zero divisor is a valid infinity, never a check target
@@ -25359,7 +25401,7 @@ impl<'a> FunctionLowering<'a> {
         );
         let count = self.emit(InstKind::IntCast(length), i64_ty, span);
 
-        self.emit_effect(
+        self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body: callable,
@@ -25371,6 +25413,14 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         true
+    }
+
+    /// Emits a [`InstKind::ParallelForStart`] and the check for the error one
+    /// of its iterations may have left pending on this thread.
+    fn emit_parallel_for(&mut self, start: InstKind, span: Span) {
+        self.emit_effect(start, span);
+        let done = self.emit(InstKind::Undefined, IrType::Void, span);
+        self.lower_throws_check(done, IrType::Void, span);
     }
 
     /// Lifts a `parallel`-region `for` loop's body to its own module
@@ -30468,7 +30518,8 @@ impl<'a> FunctionLowering<'a> {
         );
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
         let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
-        self.emit_effect(
+        let result_slot = self.spill(result, result_array_ty, span);
+        self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
@@ -30479,6 +30530,7 @@ impl<'a> FunctionLowering<'a> {
             },
             span,
         );
+        let result = self.emit(InstKind::Load(result_slot), result_array_ty, span);
 
         if matches!(public_result_ty, IrType::List(_)) {
             self.lower_sequence_collect(result, result_array_ty, result_element, span)
@@ -30535,6 +30587,9 @@ impl<'a> FunctionLowering<'a> {
             result_element,
             span,
         );
+        let mapped = inner.lower_throws_check(mapped, result_element, span);
+        let index = inner.emit(InstKind::Load(index_slot), IrType::Int(IntWidth::I64), span);
+        let index = inner.emit(InstKind::IntCast(index), IrType::Int(IntWidth::U64), span);
         let output = inner.emit(InstKind::Load(result_slot), result_array_ty, span);
         inner.emit_effect(
             InstKind::ArrayListStore {
@@ -30743,7 +30798,7 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         let callback = inner.emit(InstKind::Load(callback_slot), callback_ty, span);
-        inner.emit(
+        let result = inner.emit(
             InstKind::CallCallable {
                 callable: callback,
                 args: vec![value],
@@ -30751,6 +30806,7 @@ impl<'a> FunctionLowering<'a> {
             IrType::Void,
             span,
         );
+        inner.lower_throws_check(result, IrType::Void, span);
         inner.terminate(Terminator::Return(None));
         inner.scopes.pop();
         let nested = std::mem::take(&mut inner.lifted);
@@ -30776,7 +30832,7 @@ impl<'a> FunctionLowering<'a> {
         let length = self.sequence_length(receiver, receiver_ty, span);
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
         let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
-        self.emit_effect(
+        self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
@@ -30868,7 +30924,10 @@ impl<'a> FunctionLowering<'a> {
         );
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
         let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
-        self.emit_effect(
+        let partials_slot = self.spill(partials, array_ty, span);
+        let identity_slot = self.spill(identity, result_ty, span);
+        let callback_slot = self.spill(callback, callback_ty, span);
+        self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
@@ -30879,6 +30938,9 @@ impl<'a> FunctionLowering<'a> {
             },
             span,
         );
+        let partials = self.emit(InstKind::Load(partials_slot), array_ty, span);
+        let identity = self.emit(InstKind::Load(identity_slot), result_ty, span);
+        let callback = self.emit(InstKind::Load(callback_slot), callback_ty, span);
         self.lower_sequence_reduce_operands(
             partials,
             array_ty,
@@ -30939,6 +31001,9 @@ impl<'a> FunctionLowering<'a> {
             result_ty,
             span,
         );
+        let partial = inner.lower_throws_check(partial, result_ty, span);
+        let index = inner.emit(InstKind::Load(index_slot), IrType::Int(IntWidth::I64), span);
+        let index = inner.emit(InstKind::IntCast(index), IrType::Int(IntWidth::U64), span);
         let output = inner.emit(InstKind::Load(result_slot), result_array_ty, span);
         inner.emit_effect(
             InstKind::ArrayListStore {
@@ -31018,7 +31083,8 @@ impl<'a> FunctionLowering<'a> {
         );
         let count = self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span);
         let zero = self.const_int_at(0, IrType::Int(IntWidth::I64), span);
-        self.emit_effect(
+        let partials_slot = self.spill(partials, array_ty, span);
+        self.emit_parallel_for(
             InstKind::ParallelForStart {
                 target: name,
                 body,
@@ -31029,6 +31095,7 @@ impl<'a> FunctionLowering<'a> {
             },
             span,
         );
+        let partials = self.emit(InstKind::Load(partials_slot), array_ty, span);
         self.lower_sequence_sum(partials, array_ty, element_ty, span)
     }
 
@@ -31432,6 +31499,9 @@ impl<'a> FunctionLowering<'a> {
             element_ty,
             span,
         );
+        // The check after the call opens a block, so what the filter keeps
+        // has to cross it in a slot.
+        let value_slot = filtering.then(|| self.spill(value, element_ty, span));
         let callback = self.emit(InstKind::Load(callback_slot), callback_ty, span);
         let callback_result = self.emit(
             InstKind::CallCallable {
@@ -31441,10 +31511,10 @@ impl<'a> FunctionLowering<'a> {
             callback_returns,
             span,
         );
+        let callback_result = self.lower_throws_check(callback_result, callback_returns, span);
         if discarding {
             // `for_each` deliberately discards the callback result.
-        } else if filtering {
-            let value_slot = self.spill(value, element_ty, span);
+        } else if let Some(value_slot) = value_slot {
             let add_block = self.new_block();
             let next_block = self.new_block();
             self.terminate(Terminator::Branch {
@@ -31629,6 +31699,7 @@ impl<'a> FunctionLowering<'a> {
             callback_returns,
             span,
         );
+        let mapped = self.lower_throws_check(mapped, callback_returns, span);
         let result = self.emit(InstKind::Load(result_slot), result_ty, span);
         let index = self.emit(InstKind::Load(counter), IrType::Int(IntWidth::U64), span);
         self.emit_effect(
@@ -31745,6 +31816,7 @@ impl<'a> FunctionLowering<'a> {
             returns,
             span,
         );
+        let next = self.lower_throws_check(next, returns, span);
         self.emit_effect(InstKind::Store(accumulator, next), span);
         self.terminate(Terminator::Jump(step));
         self.current = step;
@@ -31842,6 +31914,7 @@ impl<'a> FunctionLowering<'a> {
             returns,
             span,
         );
+        let next = self.lower_throws_check(next, returns, span);
         self.emit_effect(InstKind::Store(accumulator, next), span);
         self.terminate(Terminator::Jump(step));
         self.current = step;
@@ -32782,6 +32855,7 @@ impl<'a> FunctionLowering<'a> {
                 IrType::Int(IntWidth::I32),
                 span,
             );
+            let result = self.lower_throws_check(result, IrType::Int(IntWidth::I32), span);
             Self::emit_ptr(
                 this,
                 InstKind::Binary {
@@ -43420,6 +43494,17 @@ fn is_string_operator(left: IrType, right: IrType, op: ast::BinaryOp) -> bool {
         (IrType::String, IrType::String, ast::BinaryOp::Add)
             | (IrType::String, IrType::Int(_), ast::BinaryOp::Mul)
             | (IrType::Int(_), IrType::String, ast::BinaryOp::Mul)
+    )
+}
+
+fn is_checked_on_nan(op: ast::BinaryOp) -> bool {
+    matches!(
+        op,
+        ast::BinaryOp::Add
+            | ast::BinaryOp::Sub
+            | ast::BinaryOp::Mul
+            | ast::BinaryOp::Div
+            | ast::BinaryOp::Rem
     )
 }
 

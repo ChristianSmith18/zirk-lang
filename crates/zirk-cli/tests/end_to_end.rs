@@ -23224,3 +23224,91 @@ fn union_values_survive_collection_wherever_they_are_stored() {
         include_str!("corpus/valid/union_storage_under_collection.out")
     );
 }
+
+/// A narrow value handed to the runtime or returned by it is extended to the
+/// width the C convention asks for, whatever the upper bits of the register it
+/// was computed in held.
+#[test]
+fn narrow_values_keep_their_value_across_the_runtime() {
+    let source = r#"
+import { stdout } from std.io;
+
+mut i8s: Array<Int8> = [-5, 120];
+mut i16s: Array<Int16> = [-500, 32000];
+mut u8s: Array<UInt8> = [5, 200];
+mut u16s: Array<UInt16> = [5, 60000];
+mut flags: Array<Boolean> = [true, false];
+stdout.println(i8s[0]);
+stdout.println(i16s[0]);
+stdout.println(~u8s[0]);
+stdout.println(~u16s[0]);
+stdout.println(!flags[0]);
+stdout.println("{i8s[0]} {i16s[0]} {~u8s[0]} {~u16s[0]} {!flags[1]} {~i8s[1]}");
+"#;
+    let expected = "-5\n-500\n250\n65530\nfalse\n-5 -500 250 65530 true -121\n";
+    let dir = workspace("narrow_values");
+    write_entry(dir.join("narrow.zrk"), source).expect("write the program");
+    for mode in [
+        &["run", "narrow.zrk"][..],
+        &["run", "narrow.zrk", "--release"],
+    ] {
+        let output = TestCommand::new(compiler())
+            .args(mode)
+            .current_dir(&dir)
+            .output()
+            .expect("run the compiler");
+        assert_eq!(
+            String::from_utf8_lossy(&output.stdout),
+            expected,
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+/// An optimized build hands the stack limit from one recursive activation to
+/// the next; exhaustion is still an error that can be caught, on the root stack
+/// and on a task's, for a function that calls itself and for two that call each
+/// other.
+#[test]
+fn optimized_recursion_still_reports_stack_exhaustion() {
+    let source = r#"
+import { stdout } from std.io;
+
+fn down(n: Int64): Int64 { return down(n + 1) + 1; }
+fn ping(n: Int64): Int64 { return pong(n + 1) + 1; }
+fn pong(n: Int64): Int64 { return ping(n + 1) + 1; }
+
+fn both(label: String): Void {
+    try {
+        stdout.println(down(0));
+    } catch StackOverflowError(e) {
+        stdout.println("{label} self");
+    }
+    try {
+        stdout.println(ping(0));
+    } catch StackOverflowError(e) {
+        stdout.println("{label} mutual");
+    }
+}
+
+both("root");
+concurrent {
+    spawn both("task");
+}
+both("after");
+"#;
+    let dir = workspace("optimized_stack_exhaustion");
+    write_entry(dir.join("stack.zrk"), source).expect("write the program");
+    let output = TestCommand::new(compiler())
+        .args(["run", "stack.zrk", "--release"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "root self\nroot mutual\ntask self\ntask mutual\nafter self\nafter mutual\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

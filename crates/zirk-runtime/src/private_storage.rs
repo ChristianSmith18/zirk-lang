@@ -56,6 +56,21 @@ pub(crate) fn append(options: &OpenOptions, path: &Path) -> io::Result<File> {
     options.open(path)
 }
 
+/// Waits until no other process changes the approval records in `directory`.
+/// The returned file holds the lock until it is dropped.
+pub(crate) fn lock(directory: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.create(true).append(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600).custom_flags(libc::O_NOFOLLOW);
+    }
+    let file = append(&options, &directory.join("approvals.lock"))?;
+    file.lock()?;
+    Ok(file)
+}
+
 /// Writes a whole file, replacing what was at `path`.
 pub(crate) fn write(path: &Path, contents: &[u8]) -> io::Result<()> {
     #[cfg(windows)]

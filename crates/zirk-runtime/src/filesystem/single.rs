@@ -134,16 +134,7 @@ impl<'a> Staged<'a> {
 
     fn set_permissions_of(&self, source: &cap_std::fs::Metadata) -> Result<(), FsError> {
         #[cfg(unix)]
-        {
-            use cap_std::fs::PermissionsExt;
-            use std::os::fd::AsRawFd;
-            // Set-id and sticky bits are not carried to a new file.
-            let mode = source.permissions().mode() & 0o777;
-            // SAFETY: the descriptor is owned by `self.file` for this call.
-            if unsafe { libc::fchmod(self.file.as_raw_fd(), mode as libc::mode_t) } != 0 {
-                return Err(map_io(io::Error::last_os_error()));
-            }
-        }
+        super::copy_mode(source, &self.file)?;
         #[cfg(not(unix))]
         self.file
             .set_permissions(source.permissions())
@@ -151,7 +142,7 @@ impl<'a> Staged<'a> {
         Ok(())
     }
 
-    fn publish(mut self, name: &std::ffi::OsStr, replace: bool) -> Result<(), FsError> {
+    fn publish(&mut self, name: &std::ffi::OsStr, replace: bool) -> Result<(), FsError> {
         let temporary = std::ffi::OsStr::new(&self.name);
         if replace {
             self.parent
@@ -192,13 +183,40 @@ impl Drop for Staged<'_> {
     }
 }
 
+/// Publishes an entry, and overwrites the destination only after its
+/// replacement was approved.
+fn publish_or_replace(
+    destination: &ResolvedPath,
+    replace: bool,
+    approved: bool,
+    approve_replace: Checkpoint<'_>,
+    mut publish: impl FnMut(bool) -> Result<(), FsError>,
+) -> Result<(), FsError> {
+    if approved {
+        return publish(true);
+    }
+    match publish(false) {
+        // The destination appeared after it was looked up.
+        Err(FsError::AlreadyExists) if replace => {
+            if entry_metadata(destination)?.is_some_and(|existing| existing.is_dir()) {
+                return Err(FsError::WrongType);
+            }
+            approve_replace()?;
+            publish(true)
+        }
+        other => other,
+    }
+}
+
 /// Copies one regular file and returns the byte count and the metadata of the
-/// copied source object.
+/// copied source object. `approve_replace` runs before an existing destination
+/// is replaced, also when it appears while the copy is running.
 fn copy_entry(
     source: &ResolvedPath,
     destination: &ResolvedPath,
     replace: bool,
     checkpoint: Checkpoint<'_>,
+    approve_replace: Checkpoint<'_>,
 ) -> Result<(u64, cap_std::fs::Metadata), FsError> {
     checkpoint()?;
     let mut input = open_source(source)?;
@@ -207,13 +225,15 @@ fn copy_entry(
     {
         return Err(FsError::InvalidPath);
     }
-    if let Some(existing) = entry_metadata(destination)? {
+    let existing = entry_metadata(destination)?;
+    if let Some(existing) = &existing {
         if !replace {
             return Err(FsError::AlreadyExists);
         }
         if existing.is_dir() {
             return Err(FsError::WrongType);
         }
+        approve_replace()?;
     }
     checkpoint()?;
     let mut staged = Staged::create(&destination.parent)?;
@@ -237,7 +257,13 @@ fn copy_entry(
     staged.set_permissions_of(&metadata)?;
     staged.file.sync_all().map_err(map_io)?;
     checkpoint()?;
-    staged.publish(&destination.name, replace)?;
+    publish_or_replace(
+        destination,
+        replace,
+        existing.is_some(),
+        approve_replace,
+        |replace| staged.publish(&destination.name, replace),
+    )?;
     Ok((copied, metadata))
 }
 
@@ -260,7 +286,15 @@ pub(super) fn copy_file(
             "file.copy.destination",
         )
     };
-    copy_entry(&source, &destination, replace, &checkpoint).map(|(copied, _)| copied)
+    let approve_replace = || exact("filesystem.write", &destination_scope, "file.copy.replace");
+    copy_entry(
+        &source,
+        &destination,
+        replace,
+        &checkpoint,
+        &approve_replace,
+    )
+    .map(|(copied, _)| copied)
 }
 
 /// Removes the source of a completed copy, unless the name now holds another
@@ -282,11 +316,12 @@ fn move_by_copying(
     destination: &ResolvedPath,
     replace: bool,
     checkpoint: Checkpoint<'_>,
+    approve_replace: Checkpoint<'_>,
 ) -> Result<(), FsError> {
     if entry_metadata(source)?.is_some_and(|metadata| !metadata.is_file()) {
         return Err(FsError::CrossDevice);
     }
-    let (_, copied) = copy_entry(source, destination, replace, checkpoint)?;
+    let (_, copied) = copy_entry(source, destination, replace, checkpoint, approve_replace)?;
     checkpoint()?;
     remove_copied_source(source, &copied)
 }
@@ -346,7 +381,9 @@ pub(super) fn move_file(
     if source.canonical == destination.canonical {
         return Ok(());
     }
-    if let Some(existing) = entry_metadata(&destination)? {
+    let approve_replace = || exact("filesystem.write", &destination_scope, "file.move.replace");
+    let existing = entry_metadata(&destination)?;
+    if let Some(existing) = &existing {
         // Two names of one file: a rename would succeed and move nothing.
         if existing.dev() == metadata.dev()
             && existing.ino() == metadata.ino()
@@ -360,17 +397,30 @@ pub(super) fn move_file(
         if existing.is_dir() {
             return Err(FsError::WrongType);
         }
-        exact("filesystem.write", &destination_scope, "file.move.replace")?;
+        approve_replace()?;
     }
     authorize()?;
-    match rename_entry(&source, &destination, replace) {
+    let renamed = publish_or_replace(
+        &destination,
+        replace,
+        existing.is_some(),
+        &approve_replace,
+        |replace| rename_entry(&source, &destination, replace),
+    );
+    match renamed {
         Err(FsError::CrossDevice) => {
             // Only this path reads the content, so only it needs read authority.
             let checkpoint = || {
                 authorize()?;
                 exact("filesystem.read", &source_scope, "file.move.source")
             };
-            move_by_copying(&source, &destination, replace, &checkpoint)
+            move_by_copying(
+                &source,
+                &destination,
+                replace,
+                &checkpoint,
+                &approve_replace,
+            )
         }
         other => other,
     }

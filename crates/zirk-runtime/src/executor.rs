@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -2472,8 +2472,9 @@ pub fn check_cancelled() {
 
 /// How many tasks of the process have a cancellation request and have not
 /// ended. Generated code asks about its own task only while this is not zero.
+/// 32 bits, which every target reads atomically without a library call.
 #[unsafe(no_mangle)]
-pub static ZIRK_RT_CANCEL_REQUESTED: AtomicU64 = AtomicU64::new(0);
+pub static ZIRK_RT_CANCEL_REQUESTED: AtomicU32 = AtomicU32::new(0);
 
 /// One task counted by [`ZIRK_RT_CANCEL_REQUESTED`].
 #[derive(Debug)]

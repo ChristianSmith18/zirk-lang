@@ -462,6 +462,10 @@ pub unsafe extern "C" fn zirk_rt_pool_join() {
 /// return. The runtime may invoke `body` concurrently for disjoint index
 /// ranges; compiler-emitted capture access must obey the parallel ownership
 /// contract. The capture block must remain rooted until this call returns.
+///
+/// When iterations fail, those after the lowest failing one are skipped and
+/// its exception is left pending on the calling thread, which has to check
+/// for it as after any other call.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_parallel_for(
     kind: u8,
@@ -487,12 +491,18 @@ pub unsafe extern "C" fn zirk_rt_parallel_for(
     let capture = CaptureArg(capture);
 
     let n = count.max(0) as usize;
+    let failure = Arc::new(crate::exceptions::RegionFailure::new());
     let chunks = parallel_for_ranges(n).into_iter().map(|range| {
         let capture = CaptureArg(capture.0);
+        let failure = Arc::clone(&failure);
         move || {
             let capture = capture;
             for i in range {
+                if failure.precedes(i) {
+                    break;
+                }
                 body(capture.0, i as i64);
+                failure.record(i);
                 // Preserve the previous per-iteration post-job safepoint
                 // while grouping work to bound closure and queue memory.
                 safepoint_poll_rust();
@@ -503,6 +513,7 @@ pub unsafe extern "C" fn zirk_rt_parallel_for(
     if let Err(e) = run_region(budget, chunks) {
         crate::failure::fatal(&e.message);
     }
+    failure.rethrow();
 }
 
 /// A parallel `map`: applies `f` to each element, preserving input order
