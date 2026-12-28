@@ -108,6 +108,13 @@ pub struct PortableIrEnvelope {
     pub exports: Vec<PortableIrExport>,
     #[serde(default)]
     pub dependencies: Vec<PortableIrDependency>,
+    /// The hash of the sources this module was compiled from.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_fingerprint: Option<String>,
+    /// Every dependency, direct and indirect, this module was compiled
+    /// against. Absent from artifacts that predate the record.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub built_against: Option<Vec<crate::build_record::BuiltAgainst>>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1446,6 +1453,28 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
 
     let api = build_portable_api(&manifest.name, &manifest.version, &frontend)?;
     let exports = build_portable_ir_exports(&api, &module)?;
+    // A generator that only runs at build time is not part of the module.
+    let build_only = |name: &str| {
+        manifest
+            .generators
+            .values()
+            .any(|generator| generator.package == name)
+            && !portable_dependencies
+                .iter()
+                .any(|dependency| dependency.package == name)
+    };
+    let mut built_against = frontend
+        .module_roots
+        .contents
+        .iter()
+        .filter(|(name, _)| !build_only(name))
+        .map(|(name, resolved)| crate::build_record::BuiltAgainst {
+            package: name.clone(),
+            version: resolved.version.clone(),
+            content: resolved.content.clone(),
+        })
+        .collect::<Vec<_>>();
+    built_against.sort_by(|left, right| left.package.cmp(&right.package));
     let ir = PortableIrEnvelope {
         schema_version: 1,
         package: manifest.name.clone(),
@@ -1455,6 +1484,11 @@ pub fn create_from_project(root: &Path, output: &Path) -> Result<VerifiedArtifac
         generic_templates,
         exports,
         dependencies: portable_dependencies,
+        source_fingerprint: Some(crate::build_record::source_fingerprint(
+            project_root,
+            &manifest,
+        )?),
+        built_against: Some(built_against),
     };
     let origins = frontend
         .decorator_origins
@@ -1963,15 +1997,9 @@ pub(crate) fn load_portable_generic_templates(
     sources: &mut zirk_diagnostics::SourceMap,
     module_roots: &crate::modules::ModuleRoots,
 ) -> Result<(), ProjectError> {
-    let mut packages = module_roots.packages.iter().collect::<Vec<_>>();
+    let mut packages = module_roots.precompiled.iter().collect::<Vec<_>>();
     packages.sort_by(|left, right| left.0.cmp(right.0));
-    for (package_name, source_root) in packages {
-        let Some(package_root) = source_root
-            .ancestors()
-            .find(|candidate| candidate.join(".zkinit").is_file())
-        else {
-            continue;
-        };
+    for (package_name, package_root) in packages {
         let sidecar = package_root.join(".zirk/portable.ir.json");
         let bytes = match std::fs::read(&sidecar) {
             Ok(bytes) => bytes,
@@ -2927,7 +2955,7 @@ fn portable_value_matches_framework_type(value: &PortableFrameworkValue, expecte
 
 pub(crate) fn load_reachable_framework_metadata(
     sources: &zirk_diagnostics::SourceMap,
-    packages: &HashMap<String, PathBuf>,
+    precompiled: &HashMap<String, PathBuf>,
 ) -> Result<Vec<PortableFrameworkRecord>, ProjectError> {
     let reachable = sources
         .files()
@@ -2937,34 +2965,19 @@ pub(crate) fn load_reachable_framework_metadata(
         .collect::<std::collections::BTreeSet<_>>();
     let mut records = Vec::new();
     for package in reachable {
-        let Some(root) = packages.get(&package) else {
+        let Some(root) = precompiled.get(&package) else {
             continue;
         };
-        let mut sidecars = vec![root.join(".zirk/framework-metadata.json")];
-        if let Some(package_root) = root.parent() {
-            let package_sidecar = package_root.join(".zirk/framework-metadata.json");
-            if !sidecars.contains(&package_sidecar) {
-                sidecars.push(package_sidecar);
+        let sidecar = root.join(".zirk/framework-metadata.json");
+        let bytes = match std::fs::read(&sidecar) {
+            Ok(bytes) => bytes,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => {
+                return Err(ProjectError(format!(
+                    "could not read framework metadata for package `{package}` from `{}`: {error}",
+                    sidecar.display()
+                )));
             }
-        }
-        let mut bytes = None;
-        for sidecar in sidecars {
-            match std::fs::read(&sidecar) {
-                Ok(contents) => {
-                    bytes = Some(contents);
-                    break;
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-                Err(error) => {
-                    return Err(ProjectError(format!(
-                        "could not read framework metadata for package `{package}` from `{}`: {error}",
-                        sidecar.display()
-                    )));
-                }
-            }
-        }
-        let Some(bytes) = bytes else {
-            continue;
         };
         let metadata: PortableFrameworkMetadata =
             serde_json::from_slice(&bytes).map_err(|error| {
@@ -5490,10 +5503,9 @@ pub(crate) fn attach_imported_decorator_origins(
     sink: &mut zirk_diagnostics::DiagnosticSink,
 ) -> Result<(), ProjectError> {
     let mut mappings = Vec::new();
-    let mut packages = module_roots.packages.iter().collect::<Vec<_>>();
+    let mut packages = module_roots.precompiled.iter().collect::<Vec<_>>();
     packages.sort_by(|left, right| left.0.cmp(right.0));
-    for (package, package_root) in packages {
-        let package_base = package_root.parent().unwrap_or(package_root);
+    for (package, package_base) in packages {
         let metadata_root = package_base.join(".zirk");
         let api_path = metadata_root.join("public.api.json");
         if !api_path.is_file() {

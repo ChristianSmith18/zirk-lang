@@ -453,7 +453,7 @@ fn load_package_framework_metadata(
 ) -> Option<Vec<crate::zpkg::PortableFrameworkRecord>> {
     match crate::zpkg::load_reachable_framework_metadata(
         &loaded.sources,
-        &loaded.module_roots.packages,
+        &loaded.module_roots.precompiled,
     ) {
         Ok(metadata) => Some(metadata),
         Err(error) => {

@@ -56,7 +56,12 @@ pub fn run_project_generators(root: &Path, check: bool) -> Result<Vec<String>, P
                     "generator `{id}` has no resolved locked package root"
                 ))
             })?;
-        let run = execute_locked_generator(&generator, &package_root)?;
+        let run = if crate::project::is_artifact_dependency(&dependency.source) {
+            execute_locked_generator(&generator, &package_root)?
+        } else {
+            let built = build_source_generator(&root, &package_root)?;
+            execute_portable_generator(&generator, built)?
+        };
         runs.push((generator, run));
     }
     if check {
@@ -79,6 +84,24 @@ pub fn run_project_generators(root: &Path, check: bool) -> Result<Vec<String>, P
             )
         })
         .collect())
+}
+
+/// Compiles a generator package that is a source dependency, and returns its
+/// portable IR.
+fn build_source_generator(root: &Path, package_root: &Path) -> Result<Vec<u8>, ProjectError> {
+    let id = NEXT_GENERATOR_STAGE.fetch_add(1, Ordering::Relaxed);
+    let output = root.join(format!(
+        ".zirk/generator-build-{}-{id}.zpkg",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(root.join(".zirk"))
+        .map_err(|error| ProjectError(format!("could not create the build directory: {error}")))?;
+    let built = crate::zpkg::create_from_project(package_root, &output);
+    let _ = std::fs::remove_file(&output);
+    built?
+        .entries
+        .remove("portable.ir.json")
+        .ok_or_else(|| ProjectError("built generator package has no portable IR".into()))
 }
 
 /// Returns verified generated Zirk sources without executing their generator.
@@ -428,8 +451,7 @@ struct PublishedGeneratorFile {
     sha256: String,
 }
 
-/// Loads and verifies the package's portable IR, then runs the manifest-bound
-/// `generate_<id>` export over immutable input snapshots.
+/// Runs a generator from a package materialized from its verified `.zpkg`.
 pub fn execute_locked_generator(
     generator: &ValidatedGeneratorDeclaration,
     package_root: &Path,
@@ -447,6 +469,15 @@ pub fn execute_locked_generator(
             generator.declaration.package
         ))
     })?;
+    execute_portable_generator(generator, ir_bytes)
+}
+
+/// Verifies portable IR and runs the manifest-bound `generate_<id>` export over
+/// immutable input snapshots.
+fn execute_portable_generator(
+    generator: &ValidatedGeneratorDeclaration,
+    ir_bytes: Vec<u8>,
+) -> Result<GeneratorRun, ProjectError> {
     if ir_bytes.len() > crate::zpkg::MAX_ENTRY_BYTES {
         return Err(ProjectError(format!(
             "generator package `{}` portable IR exceeds the package entry limit",
@@ -845,6 +876,8 @@ mod tests {
                 abi_fingerprint: "sha256:test".into(),
             }],
             dependencies: vec![],
+            source_fingerprint: None,
+            built_against: None,
         };
         let ir_directory = root.join(".zirk");
         std::fs::create_dir_all(&ir_directory).unwrap();

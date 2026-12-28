@@ -108,7 +108,8 @@ zirk generate [PROJECT] --check
 
 Generation is explicit: ordinary `check`, `build`, and `run` do not execute
 project generators. The command requires the project's `zirk.lock`, verifies
-the exact locked package and its portable IR, reads only manifest-declared
+the exact locked package, takes its portable IR from the verified artifact or
+compiles a source package, reads only manifest-declared
 inputs, and runs the exported generator in the bounded compile-time profile.
 Output paths, file count, and total bytes are checked before publication.
 Generated roots are staged and replaced as a rollback-capable batch;

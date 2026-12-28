@@ -3,6 +3,8 @@
 //! Package directories contain source and manifests only. Installation reads
 //! metadata and files; it never invokes Zirk package code.
 
+use crate::build_record::{PackageContent, check_built_against, content_of};
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,6 +43,27 @@ struct Resolver {
     warnings: Vec<String>,
     /// The capabilities each resolved package declares.
     requires: BTreeMap<String, BTreeSet<project::Capability>>,
+    /// The package whose dependencies are being resolved.
+    importer: Importer,
+    /// Who first asked for each package.
+    requests: BTreeMap<String, Request>,
+    /// The content resolved for each package, and where each artifact is.
+    contents: HashMap<String, PackageContent>,
+    artifacts: BTreeMap<String, PathBuf>,
+}
+
+#[derive(Default, Clone)]
+struct Importer {
+    name: String,
+    /// The relative paths an artifact declares are those of its build.
+    is_artifact: bool,
+}
+
+struct Request {
+    importer: String,
+    revision: Option<String>,
+    /// The directory or file a path or vendored request named.
+    path: Option<PathBuf>,
 }
 
 /// Resolves runtime and root development dependencies, then atomically writes
@@ -112,9 +135,16 @@ pub(crate) fn resolve_project(
         update,
         warnings: Vec::new(),
         requires: BTreeMap::new(),
+        importer: Importer::default(),
+        requests: BTreeMap::new(),
+        contents: HashMap::new(),
+        artifacts: BTreeMap::new(),
     };
 
-    resolver.resolve_dependencies(root, manifest, true)?;
+    resolver.resolve_dependencies(root, manifest, true, false)?;
+    for (name, artifact) in &resolver.artifacts {
+        check_built_against(name, artifact, &resolver.contents)?;
+    }
     Ok(Resolution {
         lock: Lockfile {
             packages: resolver.new_lock,
@@ -1042,8 +1072,9 @@ impl Resolver {
         importer_root: &Path,
         manifest: &ProjectManifest,
         include_root_dev_dependencies: bool,
+        importer_is_artifact: bool,
     ) -> Result<(), ProjectError> {
-        let build_only_generators = if include_root_dev_dependencies {
+        let build_only_generators = if !importer_is_artifact {
             BTreeSet::new()
         } else {
             portable_runtime_dependencies(importer_root)
@@ -1057,16 +1088,22 @@ impl Resolver {
                 })
                 .unwrap_or_default()
         };
-        for dependency in manifest.dependencies.values() {
-            if build_only_generators.contains(dependency.name.as_str()) {
-                continue;
-            }
+        let importer = Importer {
+            name: manifest.name.clone(),
+            is_artifact: importer_is_artifact,
+        };
+        let dev_dependencies = include_root_dev_dependencies
+            .then(|| manifest.dev_dependencies.values())
+            .into_iter()
+            .flatten();
+        for dependency in manifest
+            .dependencies
+            .values()
+            .filter(|dependency| !build_only_generators.contains(dependency.name.as_str()))
+            .chain(dev_dependencies)
+        {
+            self.importer = importer.clone();
             self.resolve_one(importer_root, dependency)?;
-        }
-        if include_root_dev_dependencies {
-            for dependency in manifest.dev_dependencies.values() {
-                self.resolve_one(importer_root, dependency)?;
-            }
         }
         Ok(())
     }
@@ -1077,16 +1114,8 @@ impl Resolver {
         dependency: &Dependency,
     ) -> Result<(), ProjectError> {
         let locator = project::dependency_locator(&dependency.source);
-        if let Some(existing) = self.new_lock.get(&dependency.name) {
-            if existing.locator != locator
-                || !project::lock_version_satisfies(&dependency.constraint, &existing.version)?
-            {
-                return Err(ProjectError(format!(
-                    "dependency `{}` is required with incompatible sources or versions in the locked graph",
-                    dependency.name
-                )));
-            }
-            return Ok(());
+        if let Some(existing) = self.new_lock.get(&dependency.name).cloned() {
+            return self.check_same_request(importer_root, dependency, &locator, &existing);
         }
 
         let (package_root, revision) = self.materialize(importer_root, dependency)?;
@@ -1147,13 +1176,110 @@ impl Resolver {
         };
         self.new_lock
             .insert(dependency.name.clone(), package.clone());
+        let artifact = project::is_artifact_dependency(&dependency.source);
+        let content = content_of(
+            &package_root,
+            &package_manifest,
+            artifact.then_some(package.hash.as_str()),
+        )?;
+        self.contents.insert(dependency.name.clone(), content);
+        if artifact {
+            self.artifacts
+                .insert(dependency.name.clone(), package_root.clone());
+        }
+        let path = match &dependency.source {
+            DependencySource::Local(path) | DependencySource::Vendored(path) => {
+                Some(resolve_local_path(importer_root, path, &dependency.name)?)
+            }
+            DependencySource::Git(_) | DependencySource::Registry(_) => None,
+        };
+        self.requests.insert(
+            dependency.name.clone(),
+            Request {
+                importer: self.importer.name.clone(),
+                revision: dependency.revision.clone(),
+                path,
+            },
+        );
         self.requires
             .insert(dependency.name.clone(), package_manifest.requires.clone());
 
         if self.visited.insert(dependency.name.clone()) {
-            self.resolve_dependencies(&package_root, &package_manifest, false)?;
+            self.resolve_dependencies(&package_root, &package_manifest, false, artifact)?;
         }
         Ok(())
+    }
+
+    /// A second request for a package must name what the first one did.
+    fn check_same_request(
+        &self,
+        importer_root: &Path,
+        dependency: &Dependency,
+        locator: &str,
+        existing: &LockedPackage,
+    ) -> Result<(), ProjectError> {
+        let name = &dependency.name;
+        let importer = &self.importer.name;
+        let first = self.requests.get(name);
+        let first_importer = first.map_or("the project", |request| request.importer.as_str());
+        if existing.locator != locator
+            || !project::lock_version_satisfies(&dependency.constraint, &existing.version)?
+        {
+            return Err(ProjectError(format!(
+                "dependency `{name}` is required with incompatible sources or versions in the locked graph: `{first_importer}` selected {} {}, `{importer}` asks for {locator} {}",
+                existing.locator, existing.version, dependency.constraint
+            )));
+        }
+        if let Some(expected) = &dependency.integrity
+            && expected != &existing.hash
+        {
+            return Err(ProjectError(format!(
+                "dependency `{name}` as selected for `{first_importer}` does not match the integrity value `{importer}` declares"
+            )));
+        }
+        match &dependency.source {
+            DependencySource::Git(repository) => {
+                let Some(revision) = &dependency.revision else {
+                    return Ok(());
+                };
+                let first_revision = first.and_then(|request| request.revision.as_deref());
+                if first_revision == Some(revision) {
+                    return Ok(());
+                }
+                let commit = self.git_commit(repository, revision)?;
+                let first_commit = match first_revision {
+                    Some(first_revision) => self.git_commit(repository, first_revision)?,
+                    None => existing.revision.clone().unwrap_or_default(),
+                };
+                if commit != first_commit {
+                    return Err(ProjectError(format!(
+                        "dependency `{name}` is required at two revisions: `{first_importer}` asks for `{}` (commit {first_commit}), `{importer}` asks for `{revision}` (commit {commit})",
+                        first_revision.unwrap_or("the locked revision")
+                    )));
+                }
+            }
+            DependencySource::Local(path) | DependencySource::Vendored(path) => {
+                let Some(first_path) = first.and_then(|request| request.path.as_ref()) else {
+                    return Ok(());
+                };
+                if !self.importer.is_artifact
+                    && resolve_local_path(importer_root, path, name)? != *first_path
+                {
+                    return Err(ProjectError(format!(
+                        "dependency `{name}` is required from two places: `{first_importer}` and `{importer}` name different paths"
+                    )));
+                }
+            }
+            DependencySource::Registry(_) => {}
+        }
+        Ok(())
+    }
+
+    /// The commit a revision of a repository names.
+    fn git_commit(&self, repository: &str, revision: &str) -> Result<String, ProjectError> {
+        let (checkout, commit) = self.checkout_git(repository, revision)?;
+        let _ = fs::remove_dir_all(checkout);
+        Ok(commit)
     }
 
     fn materialize(
@@ -1260,8 +1386,21 @@ impl Resolver {
         repository: &str,
         requested_revision: &str,
     ) -> Result<(PathBuf, Option<String>), ProjectError> {
-        let root = self.project_root.clone();
-        let cache_parent = root.join(".zirk/git").join(stable_hash(repository));
+        let (staged_repo, revision) = self.checkout_git(repository, requested_revision)?;
+        self.install_git_checkout(dependency, &staged_repo, revision)
+    }
+
+    /// Clones `repository` at `requested_revision` and returns the checkout
+    /// with the commit it resolved to.
+    fn checkout_git(
+        &self,
+        repository: &str,
+        requested_revision: &str,
+    ) -> Result<(PathBuf, String), ProjectError> {
+        let cache_parent = self
+            .project_root
+            .join(".zirk/git")
+            .join(stable_hash(repository));
         fs::create_dir_all(&cache_parent).map_err(|error| {
             ProjectError(format!("could not create Git cache directory: {error}"))
         })?;
@@ -1293,6 +1432,16 @@ impl Resolver {
             .output()
             .map_err(|error| ProjectError(format!("could not start Git: {error}")))
             .and_then(|output| git_stdout(output, "resolve immutable dependency revision"))?;
+        Ok((staged_repo, revision))
+    }
+
+    fn install_git_checkout(
+        &self,
+        dependency: &Dependency,
+        staged_repo: &Path,
+        revision: String,
+    ) -> Result<(PathBuf, Option<String>), ProjectError> {
+        let root = &self.project_root;
         let git_manifest = project::read_manifest(&staged_repo.join(".zkinit"))?;
         if git_manifest.kind != ProjectKind::Package || git_manifest.name != dependency.name {
             return Err(ProjectError(format!(
@@ -1307,9 +1456,9 @@ impl Resolver {
             )));
         }
         let destination =
-            package_cache_path(&root, &dependency.name, &git_manifest.version, &revision);
-        let package_root = install_cached_tree(&staged_repo, &destination, &dependency.name)?;
-        let _ = fs::remove_dir_all(&staged_repo);
+            package_cache_path(root, &dependency.name, &git_manifest.version, &revision);
+        let package_root = install_cached_tree(staged_repo, &destination, &dependency.name)?;
+        let _ = fs::remove_dir_all(staged_repo);
         Ok((package_root, Some(revision)))
     }
 
@@ -1875,11 +2024,10 @@ impl Resolver {
     }
 }
 
-/// A verified package's portable IR lists the packages needed at runtime.
+/// A verified artifact's portable IR lists the packages needed at runtime.
 /// Locked generator packages absent from that list were build-only inputs and
 /// must not be resolved again when a consumer installs the produced artifact.
-/// If there is no portable IR (for a source package), keep the conservative
-/// behavior and resolve every declared dependency.
+/// A source package resolves every declared dependency.
 fn portable_runtime_dependencies(importer_root: &Path) -> Option<BTreeSet<String>> {
     let bytes = fs::read(importer_root.join(".zirk/portable.ir.json")).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -4155,7 +4303,7 @@ mod tests {
             ..Resolver::default()
         };
         resolver
-            .resolve_dependencies(&project_root, &manifest, true)
+            .resolve_dependencies(&project_root, &manifest, true, false)
             .unwrap();
         assert_eq!(resolver.new_lock["acme.alpha"].locator, "registry:default");
         assert_eq!(resolver.new_lock["acme.beta"].locator, "registry:company");
