@@ -263,6 +263,7 @@ fn single_files_are_copied_moved_and_removed_with_both_authorities() {
         std::fs::write(data.join("a"), "alpha").unwrap();
         std::fs::write(data.join("b"), "beta").unwrap();
         std::fs::write(data.join("secret"), "secret").unwrap();
+        std::fs::write(data.join("kept"), "kept").unwrap();
         std::fs::create_dir(data.join("dir")).unwrap();
         std::os::unix::fs::symlink(data.join("a"), data.join("link")).unwrap();
 
@@ -293,6 +294,14 @@ fn single_files_are_copied_moved_and_removed_with_both_authorities() {
             "file.copy.destination",
             fixture.resource("src/data/stolen"),
         ));
+        // Without the replacement scope, only an absent name can be written.
+        for name in ["kept", "fresh"] {
+            operations.insert(scope(
+                "filesystem.write",
+                "file.copy.destination",
+                fixture.resource(&format!("src/data/{name}")),
+            ));
+        }
         for name in ["moved", "link", "dir", "absent"] {
             operations.insert(scope(
                 "filesystem.write",
@@ -341,6 +350,8 @@ fn main(): Void {{
     copy("dir", "dir-copy", false);
     copy("secret", "denied", false);
     copy("denied", "stolen", false);
+    copy("a", "kept", true);
+    copy("a", "fresh", true);
     moved("copy", "b", false);
     moved("copy", "moved", false);
     moved("secret", "denied", false);
@@ -363,6 +374,8 @@ fn main(): Void {{
                 "WrongType\n",
                 "PermissionDenied\n",
                 "PermissionDenied\n",
+                "PermissionDenied\n",
+                "5\n",
                 "AlreadyExists\n",
                 "moved\n",
                 "PermissionDenied\n",
@@ -377,6 +390,8 @@ fn main(): Void {{
         assert_eq!(read(&data.join("a")), "alpha", "the link target survives");
         assert_eq!(read(&data.join("b")), "beta");
         assert_eq!(read(&data.join("secret")), "secret");
+        assert_eq!(read(&data.join("kept")), "kept");
+        assert_eq!(read(&data.join("fresh")), "alpha");
         for absent in ["copy", "moved", "link", "denied", "stolen", "dir-copy"] {
             assert!(!data.join(absent).exists(), "{absent}");
         }

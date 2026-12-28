@@ -22,7 +22,8 @@ fn allow() -> Result<(), FsError> {
 }
 
 fn copy(source: &Path, destination: &Path, replace: bool) -> Result<u64, FsError> {
-    copy_entry(&entry(source), &entry(destination), replace, &allow).map(|(copied, _)| copied)
+    copy_entry(&entry(source), &entry(destination), replace, &allow, &allow)
+        .map(|(copied, _)| copied)
 }
 
 fn names(directory: &Path) -> Vec<String> {
@@ -75,7 +76,13 @@ fn an_interrupted_copy_leaves_the_destination_as_it_was() {
                     Ok(())
                 }
             };
-            let result = copy_entry(&entry(&source), &entry(&destination), replace, &checkpoint);
+            let result = copy_entry(
+                &entry(&source),
+                &entry(&destination),
+                replace,
+                &checkpoint,
+                &allow,
+            );
             assert_eq!(
                 result.map(|_| ()),
                 Err(FsError::Cancelled),
@@ -143,6 +150,37 @@ fn existing_destinations_and_source_links_are_not_followed_or_overwritten() {
 }
 
 #[test]
+fn a_destination_that_appears_late_is_replaced_only_after_approval() {
+    let root = scratch("late");
+    let source = root.join("source");
+    std::fs::write(&source, "new").unwrap();
+    for approval in [Err(FsError::PermissionDenied), Ok(())] {
+        let destination = root.join("destination");
+        let _ = std::fs::remove_file(&destination);
+        let steps = Cell::new(0);
+        // The second checkpoint runs after the destination was looked up.
+        let checkpoint = || {
+            steps.set(steps.get() + 1);
+            if steps.get() == 2 {
+                std::fs::write(&destination, "late").unwrap();
+            }
+            Ok(())
+        };
+        let result = copy_entry(
+            &entry(&source),
+            &entry(&destination),
+            true,
+            &checkpoint,
+            &|| approval,
+        );
+        assert_eq!(result.map(|_| ()), approval);
+        let expected = if approval.is_ok() { "new" } else { "late" };
+        assert_eq!(std::fs::read_to_string(&destination).unwrap(), expected);
+        assert_eq!(names(&root), ["destination", "source"]);
+    }
+}
+
+#[test]
 fn only_one_of_competing_copies_without_replacement_wins() {
     let root = scratch("race");
     let destination = root.join("destination");
@@ -178,14 +216,15 @@ fn moving_by_copying_removes_only_the_object_it_copied() {
     let destination = root.join("destination");
     std::fs::write(&source, "content").unwrap();
     assert_eq!(
-        move_by_copying(&entry(&source), &entry(&destination), false, &allow),
+        move_by_copying(&entry(&source), &entry(&destination), false, &allow, &allow),
         Ok(())
     );
     assert!(!source.exists());
     assert_eq!(std::fs::read_to_string(&destination).unwrap(), "content");
 
     std::fs::write(&source, "second").unwrap();
-    let (_, copied) = copy_entry(&entry(&source), &entry(&destination), true, &allow).unwrap();
+    let (_, copied) =
+        copy_entry(&entry(&source), &entry(&destination), true, &allow, &allow).unwrap();
     std::fs::write(root.join("intruder"), "unrelated").unwrap();
     std::fs::rename(root.join("intruder"), &source).unwrap();
     assert_eq!(
@@ -196,7 +235,13 @@ fn moving_by_copying_removes_only_the_object_it_copied() {
 
     symlink(&destination, root.join("link")).unwrap();
     assert_eq!(
-        move_by_copying(&entry(&root.join("link")), &entry(&source), true, &allow),
+        move_by_copying(
+            &entry(&root.join("link")),
+            &entry(&source),
+            true,
+            &allow,
+            &allow
+        ),
         Err(FsError::CrossDevice)
     );
 }
@@ -231,7 +276,7 @@ fn a_move_between_devices_copies_then_removes() {
         Err(FsError::CrossDevice)
     );
     assert_eq!(
-        move_by_copying(&entry(&source), &entry(&destination), false, &allow),
+        move_by_copying(&entry(&source), &entry(&destination), false, &allow, &allow),
         Ok(())
     );
     assert!(!source.exists());
