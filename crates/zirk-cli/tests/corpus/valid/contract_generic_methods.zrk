@@ -1,0 +1,80 @@
+import { stdout } from std.io;
+
+class Tag {
+    inmut name: String;
+    construct(name: String) { this.name = name; }
+}
+
+contract Shower {
+    show<U>(label: String, value: U): U;
+    pair<A, B>(first: A, second: B, count: Int32): B;
+}
+class Plain implements Shower {
+    show<U>(label: String, value: U): U {
+        stdout.println("plain {label}");
+        return value;
+    }
+    pair<A, B>(first: A, second: B, count: Int32): B {
+        stdout.println("plain pair {count}");
+        return second;
+    }
+}
+class Loud implements Shower {
+    show<U>(label: String, value: U): U {
+        stdout.println("loud {label}!");
+        return value;
+    }
+    pair<A, B>(first: A, second: B, count: Int32): B {
+        stdout.println("loud pair {count}!");
+        return second;
+    }
+}
+
+contract Keeper<T> {
+    keep<U>(item: T, extra: U): T;
+    keep_both<U>(item: T, extra: U): U;
+}
+class TagKeeper implements Keeper<Tag> {
+    keep<U>(item: Tag, extra: U): Tag { return item; }
+    keep_both<U>(item: Tag, extra: U): U { return extra; }
+}
+
+trait Forwarder {
+    forward<U>(value: U): U { return value; }
+}
+class Inherits implements Forwarder { }
+class Replaces implements Forwarder {
+    #override forward<U>(value: U): U {
+        stdout.println("replaced");
+        return value;
+    }
+}
+
+fn use_forwarder(forwarder: Forwarder): Void {
+    stdout.println(forwarder.forward(3));
+    inmut tag: Tag = forwarder.forward(Tag("forwarded"));
+    stdout.println(tag.name);
+}
+
+fn use_shower(shower: Shower): Void {
+    stdout.println(shower.show("number", 5));
+    stdout.println(shower.show("text", "five"));
+    inmut tag: Tag = shower.show("managed", Tag("kept"));
+    stdout.println(tag.name);
+    stdout.println(shower.pair(Tag("first"), "second", 7));
+    stdout.println(shower.pair("first", Tag("second tag"), 8).name);
+}
+
+fn main(): Void {
+    use_shower(Plain());
+    use_shower(Loud());
+    mut keeper: Keeper<Tag> = TagKeeper();
+    stdout.println(keeper.keep(Tag("item"), 1).name);
+    stdout.println(keeper.keep_both(Tag("item"), "extra"));
+    stdout.println(keeper.keep_both(Tag("item"), Tag("other")).name);
+    use_forwarder(Inherits());
+    use_forwarder(Replaces());
+    inmut inherits = Inherits();
+    stdout.println(inherits.forward("direct"));
+}
+main();

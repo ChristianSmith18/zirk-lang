@@ -5803,6 +5803,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         &self,
         contract: u32,
         index: u32,
+        specialization: Option<u32>,
         result: ir::IrType,
         args: &[ir::IrType],
     ) -> inkwell::types::FunctionType<'ctx> {
@@ -5821,10 +5822,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             let Some(table) = layout.contracts.iter().find(|t| t.contract == contract) else {
                 continue;
             };
-            let Some(symbol) = table.methods.get(index as usize) else {
-                continue;
+            // A generic method is implemented per instantiation; its plain
+            // entry only stands for the ones never called.
+            let symbol = match specialization {
+                Some(at) => table.specializations.get(at as usize),
+                None => table.methods.get(index as usize),
             };
-            let Some(function) = self.functions.get(symbol) else {
+            let Some(function) = symbol
+                .filter(|symbol| !ir::is_unreachable_method(symbol))
+                .and_then(|symbol| self.functions.get(symbol))
+            else {
                 continue;
             };
             let ft = function.get_type();
@@ -6521,8 +6528,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let result_ty = instruction.ty;
                 let arg_tys: Vec<ir::IrType> =
                     args.iter().map(|a| self.value_types[&a.0]).collect();
-                let call_signature =
-                    self.contract_signature(*contract, *index, result_ty, &arg_tys);
+                let call_signature = self.contract_signature(
+                    *contract,
+                    *index,
+                    *specialization,
+                    result_ty,
+                    &arg_tys,
+                );
 
                 self.builder.position_at_end(class_block);
                 let descriptor = self
