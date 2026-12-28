@@ -819,6 +819,7 @@ fn format_float(value: f64, spec: &str) -> String {
         }
     }
 
+    let width = width.min(core_scalar::MAX_FLOAT_FORMAT_COUNT);
     let mut precision = None::<usize>;
     if chars.peek() == Some(&'.') {
         chars.next();
@@ -831,7 +832,7 @@ fn format_float(value: f64, spec: &str) -> String {
                 break;
             }
         }
-        precision = Some(p);
+        precision = Some(p.min(core_scalar::MAX_FLOAT_FORMAT_COUNT));
     }
 
     let mut exp = None::<char>;
