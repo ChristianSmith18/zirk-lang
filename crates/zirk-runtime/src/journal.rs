@@ -6,7 +6,9 @@
 //! (the same category as `Weak<T>`'s WeakCell context or `fase-4e-clone`'s
 //! memoization table, `crates/zirk-codegen-llvm/src/emit.rs`'s own doc
 //! comment on `InstKind::JournalBegin`): codegen never spills its handle to a
-//! GC root, and nothing here ever touches `crate::collector`.
+//! GC root. What a journal saves may be the only reference left to an object
+//! that a rollback brings back, so the collector traces the saved words of
+//! every open journal ([`mark_saved`]).
 //!
 //! `zirk_rt_journal_record` snapshots `len` bytes at `address` into the log
 //! *before* the write it guards executes. `zirk_rt_journal_commit` discards
@@ -19,7 +21,35 @@
 //! resolve correctly to the original, pre-block value rather than an
 //! intermediate one (roadmap tasks.md 1.2).
 
+use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+/// For each open journal, the words it saved that may be object references.
+static SAVED: Mutex<Option<HashMap<usize, Vec<usize>>>> = Mutex::new(None);
+
+fn saved() -> MutexGuard<'static, Option<HashMap<usize, Vec<usize>>>> {
+    SAVED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Offers the collector everything an open journal could restore.
+///
+/// The words are not typed: the collector ignores those that are not the
+/// address of an object.
+pub(crate) fn mark_saved(mark: &mut dyn FnMut(*mut c_void)) {
+    for words in saved().iter().flat_map(HashMap::values) {
+        for &word in words {
+            mark(word as *mut c_void);
+        }
+    }
+}
+
+/// Stops tracing what `journal` saved.
+fn forget(journal: *mut c_void) {
+    if let Some(open) = saved().as_mut() {
+        open.remove(&(journal as usize));
+    }
+}
 
 /// One block's own undo log: every snapshot recorded so far, in the order
 /// `zirk_rt_journal_record` was called.
@@ -65,12 +95,26 @@ pub unsafe extern "C" fn zirk_rt_journal_record(
     len: usize,
 ) {
     // Null stands for a journal already committed or rolled back.
+    let handle = journal;
     let Some(journal) = (unsafe { (journal as *mut Journal).as_mut() }) else {
         return;
     };
     let mut before = vec![0u8; len];
     if len > 0 {
         unsafe { std::ptr::copy_nonoverlapping(address, before.as_mut_ptr(), len) };
+    }
+    // A reference is a whole, aligned word of what is being overwritten.
+    let mut references = before
+        .chunks_exact(std::mem::size_of::<usize>())
+        .map(|word| usize::from_ne_bytes(word.try_into().expect("a whole word")))
+        .filter(|&word| word != 0 && word % std::mem::align_of::<usize>() == 0)
+        .peekable();
+    if references.peek().is_some() {
+        saved()
+            .get_or_insert_with(HashMap::new)
+            .entry(handle as usize)
+            .or_default()
+            .extend(references);
     }
     journal.records.push(Record { address, before });
 }
@@ -106,6 +150,7 @@ pub unsafe extern "C" fn zirk_rt_journal_record_string_backing(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_rt_journal_commit(journal: *mut c_void) {
     if !journal.is_null() {
+        forget(journal);
         drop(unsafe { Box::from_raw(journal as *mut Journal) });
     }
 }
@@ -121,6 +166,7 @@ pub unsafe extern "C" fn zirk_rt_journal_rollback(journal: *mut c_void) {
     if journal.is_null() {
         return;
     }
+    let handle = journal;
     let journal = unsafe { Box::from_raw(journal as *mut Journal) };
     for record in journal.records.into_iter().rev() {
         if !record.before.is_empty() {
@@ -133,11 +179,42 @@ pub unsafe extern "C" fn zirk_rt_journal_rollback(journal: *mut c_void) {
             }
         }
     }
+    // Only once everything is back where the collector can see it.
+    forget(handle);
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_an_open_journal_saved_survives_a_collection() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::reset_state_for_tests();
+        unsafe {
+            let mut slot = crate::string::alloc_owned("before");
+            let mut roots = [(&raw mut slot).cast::<c_void>()];
+            crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1);
+            let journal = zirk_rt_journal_begin();
+            zirk_rt_journal_record(
+                journal,
+                (&raw mut slot).cast(),
+                std::mem::size_of::<*mut c_void>(),
+            );
+            // The journal now holds the only reference.
+            slot = crate::string::alloc_owned("after");
+            crate::collector::set_threshold_for_tests(1);
+            for _ in 0..4 {
+                crate::string::alloc_owned("garbage");
+            }
+            zirk_rt_journal_rollback(journal);
+            assert_eq!(
+                crate::string::borrow(slot).map(|text| text.as_str()),
+                Some("before")
+            );
+            crate::collector::zirk_rt_pop_frame();
+        }
+    }
 
     #[test]
     fn record_then_commit_leaves_memory_unchanged() {

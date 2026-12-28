@@ -169,6 +169,10 @@ const EXCLUDED: &[(&str, &str)] = &[
         "`unsafe` journal blocks",
     ),
     (
+        "unsafe_journal_rollback_after_collection",
+        "`unsafe` journal blocks",
+    ),
+    (
         "unsafe_rollback_after_calls_and_exits",
         "`unsafe` journal blocks",
     ),
