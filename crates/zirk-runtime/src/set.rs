@@ -2,17 +2,15 @@
 
 use std::ffi::c_void;
 
-use crate::ordered::{
-    CollectionTextField, CompositeKey, IncomingRoots, OrderedMap, TemporaryRoots, TryKeyClone,
-    UnionField,
-};
+use crate::ordered::{CollectionTextField, IncomingRoots, TemporaryRoots, UnionField};
+use crate::table::{Key, KeyKind, Probe, Table};
 
 const WORD: usize = std::mem::size_of::<usize>();
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 
 #[repr(C)]
 struct SetBody {
-    elements: SetElements,
+    elements: Table,
     reference_offsets: Box<[usize]>,
     union_roots: Box<[CollectionUnionRoot]>,
     text_fields: Box<[CollectionTextField]>,
@@ -27,47 +25,6 @@ struct CollectionUnionRoot {
     descriptor: *const usize,
     present_offset: Option<usize>,
     enum_guards: Box<[(usize, u32)]>,
-}
-
-enum SetElements {
-    Words(OrderedMap<Vec<u8>, ()>),
-    Text(OrderedMap<Option<Box<str>>, ()>),
-    Composite(OrderedMap<CompositeKey, ()>),
-}
-
-impl SetElements {
-    fn len(&self) -> usize {
-        match self {
-            Self::Words(elements) => elements.len(),
-            Self::Text(elements) => elements.len(),
-            Self::Composite(elements) => elements.len(),
-        }
-    }
-
-    fn is_empty(&self) -> bool {
-        match self {
-            Self::Words(elements) => elements.is_empty(),
-            Self::Text(elements) => elements.is_empty(),
-            Self::Composite(elements) => elements.is_empty(),
-        }
-    }
-}
-
-fn text_element(bytes: &[u8]) -> Option<Box<str>> {
-    let word = if bytes.len() == WORD {
-        read_word(bytes)
-    } else {
-        if bytes.first().copied().unwrap_or(0) == 0 {
-            return None;
-        }
-        read_word(bytes.get(WORD..)?)
-    };
-    let handle = word as usize as *mut c_void;
-    if handle.is_null() {
-        return None;
-    }
-    let text = unsafe { (*crate::string::payload_ptr(handle)).as_str() };
-    Some(zirk_runtime_core::text::normalize(text, "NFC").into_boxed_str())
 }
 
 fn encode_text_element(size: usize, text: Option<&str>) -> Vec<u8> {
@@ -86,13 +43,6 @@ fn encode_text_element(size: usize, text: Option<&str>) -> Vec<u8> {
         bytes[WORD..WORD * 2].copy_from_slice(&(handle as usize).to_ne_bytes());
     }
     bytes
-}
-
-fn read_word(bytes: &[u8]) -> i64 {
-    let mut word = 0_i64;
-    let count = bytes.len().min(WORD);
-    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), (&mut word as *mut i64).cast(), count) };
-    word
 }
 
 #[unsafe(no_mangle)]
@@ -153,11 +103,14 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_layout(
     unsafe {
         *(object as *mut *mut c_void) = set_descriptor();
         body(object).write(SetBody {
-            elements: if string_content {
-                SetElements::Text(OrderedMap::default())
-            } else {
-                SetElements::Words(OrderedMap::default())
-            },
+            elements: Table::new(
+                if string_content {
+                    KeyKind::Text
+                } else {
+                    KeyKind::Raw { size: element_size }
+                },
+                0,
+            ),
             reference_offsets,
             union_roots: Box::new([]),
             text_fields: Box::new([]),
@@ -205,7 +158,7 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_text_fields(
 ) -> *mut c_void {
     let set = unsafe { zirk_rt_set_new_with_layout(offsets, offset_count, element_size, false) };
     let set_body = unsafe { &mut *body(set) };
-    set_body.elements = SetElements::Composite(OrderedMap::default());
+    set_body.elements = Table::new(KeyKind::Composite, 0);
     set_body.text_fields = unsafe {
         crate::ordered::collection_text_fields(text_fields, text_field_word_count, element_size)
     };
@@ -237,7 +190,7 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_text_fields_and_union_roots(
         )
     };
     let set_body = unsafe { &mut *body(set) };
-    set_body.elements = SetElements::Composite(OrderedMap::default());
+    set_body.elements = Table::new(KeyKind::Composite, 0);
     set_body.text_fields = unsafe {
         crate::ordered::collection_text_fields(text_fields, text_field_word_count, element_size)
     };
@@ -351,6 +304,9 @@ pub(crate) unsafe fn mark_entries(
     mark: &mut dyn FnMut(*mut c_void),
 ) {
     let body = unsafe { &*body(set) };
+    if body.reference_offsets.is_empty() && body.union_roots.is_empty() {
+        return;
+    }
     let mut visit = |element: &[u8]| {
         for &offset in &body.reference_offsets {
             let candidate = unsafe {
@@ -387,11 +343,11 @@ pub(crate) unsafe fn mark_entries(
             );
         }
     };
-    match &body.elements {
-        SetElements::Words(elements) => elements.iter().for_each(|(value, _)| visit(value)),
-        SetElements::Text(_) => {}
-        SetElements::Composite(elements) => {
-            elements.iter().for_each(|(value, _)| visit(&value.raw))
+    for (element, _) in body.elements.iter() {
+        match element {
+            Key::Raw(bytes) => visit(bytes),
+            Key::Text(_) => {}
+            Key::Composite(key) => visit(&key.raw),
         }
     }
 }
@@ -447,15 +403,13 @@ pub unsafe extern "C" fn zirk_rt_set_values(
     };
     let result = unsafe { snapshot_array(set_body, elements.len(), element_align, offsets) };
     let _result = TemporaryRoots::keeping(result);
-    match elements {
-        SetElements::Words(elements) => {
-            for (index, (value, _)) in elements.iter().enumerate() {
-                unsafe { crate::array::write_bytes(result, index, element_size, value) };
-            }
-        }
-        SetElements::Text(elements) => {
-            for (index, (text, _)) in elements.iter().enumerate() {
-                let bytes = encode_text_element(element_size, text.as_deref());
+    for (index, (element, _)) in elements.iter().enumerate() {
+        match element {
+            Key::Raw(bytes) => unsafe {
+                crate::array::write_bytes(result, index, element_size, bytes)
+            },
+            Key::Text(text) => {
+                let bytes = encode_text_element(element_size, text);
                 if element_size == WORD {
                     let word = i64::from_ne_bytes(
                         bytes
@@ -468,11 +422,9 @@ pub unsafe extern "C" fn zirk_rt_set_values(
                     unsafe { crate::array::write_bytes(result, index, element_size, &bytes) };
                 }
             }
-        }
-        SetElements::Composite(elements) => {
-            for (index, (value, _)) in elements.iter().enumerate() {
-                unsafe { value.write_into(&set_body.text_fields, result, index, element_size, 0) };
-            }
+            Key::Composite(key) => unsafe {
+                key.write_into(&set_body.text_fields, result, index, element_size, 0)
+            },
         }
     }
     result
@@ -498,25 +450,12 @@ pub unsafe extern "C" fn zirk_rt_set_add_typed(
             size, body.element_size,
             "set element size differs from its declared layout"
         );
-        let mut value_copy = Vec::new();
-        if value_copy.try_reserve_exact(value.len()).is_err() {
+        let kind = body.elements.kind();
+        let Ok(probe) = (unsafe { Probe::new(kind, value, &body.text_fields) }) else {
             return 2;
-        }
-        value_copy.extend_from_slice(value);
-        let value = value_copy;
-        let status = match &mut body.elements {
-            SetElements::Words(elements) => match elements.insert(value, ()) {
-                Ok(previous) => previous.is_none() as i32,
-                Err(()) => 2,
-            },
-            SetElements::Text(elements) => match elements.insert(text_element(&value), ()) {
-                Ok(previous) => previous.is_none() as i32,
-                Err(()) => 2,
-            },
-            SetElements::Composite(elements) => {
-                let Ok(mut composite) = CompositeKey::from_bytes(&value, &body.text_fields) else {
-                    return 2;
-                };
+        };
+        let inserted = match probe {
+            Probe::Composite(mut composite) => {
                 // Snapshotting allocates, and the element is not in the set yet.
                 let mut incoming = IncomingRoots::new();
                 unsafe {
@@ -530,11 +469,13 @@ pub unsafe extern "C" fn zirk_rt_set_add_typed(
                 let Ok(_roots) = composite.snapshot_handles(&body.text_fields) else {
                     return 2;
                 };
-                match elements.insert(composite, ()) {
-                    Ok(previous) => previous.is_none() as i32,
-                    Err(()) => 2,
-                }
+                body.elements.insert(Key::Composite(&composite), &[])
             }
+            probe => body.elements.insert(probe.key(), &[]),
+        };
+        let status = match inserted {
+            Ok(new) => new as i32,
+            Err(()) => 2,
         };
         if status == 1 {
             body.structural_version = body.structural_version.wrapping_add(1);
@@ -573,16 +514,12 @@ pub unsafe extern "C" fn zirk_rt_set_contains_typed(
         unsafe { (*body(set)).element_size },
         "set element size differs from its declared layout"
     );
-    match &unsafe { &*body(set) }.elements {
-        SetElements::Words(elements) => elements.get(&value.to_vec()).is_some() as i32,
-        SetElements::Text(elements) => elements.get(&text_element(value)).is_some() as i32,
-        SetElements::Composite(elements) => {
-            CompositeKey::from_bytes(value, &unsafe { &*body(set) }.text_fields)
-                .ok()
-                .is_some_and(|value| elements.get(&value).is_some()) as i32
-        }
-    }
+    let set_body = unsafe { &*body(set) };
+    let kind = set_body.elements.kind();
+    unsafe { Probe::new(kind, value, &set_body.text_fields) }
+        .is_ok_and(|probe| set_body.elements.contains(probe.key())) as i32
 }
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_set_remove(set: *mut c_void, value: i64) -> i32 {
     let bytes = unsafe { std::slice::from_raw_parts((&value as *const i64).cast::<u8>(), WORD) };
@@ -605,15 +542,10 @@ pub unsafe extern "C" fn zirk_rt_set_remove_typed(
         unsafe { (*body(set)).element_size },
         "set element size differs from its declared layout"
     );
-    let removed = match &mut unsafe { &mut *body(set) }.elements {
-        SetElements::Words(elements) => elements.remove(&value.to_vec()).is_some(),
-        SetElements::Text(elements) => elements.remove(&text_element(value)).is_some(),
-        SetElements::Composite(elements) => {
-            CompositeKey::from_bytes(value, &unsafe { &*body(set) }.text_fields)
-                .ok()
-                .is_some_and(|value| elements.remove(&value).is_some())
-        }
-    };
+    let set_body = unsafe { &mut *body(set) };
+    let kind = set_body.elements.kind();
+    let removed = unsafe { Probe::new(kind, value, &set_body.text_fields) }
+        .is_ok_and(|probe| set_body.elements.remove(probe.key()));
     if removed {
         let body = unsafe { &mut *body(set) };
         body.structural_version = body.structural_version.wrapping_add(1);
@@ -628,11 +560,7 @@ pub extern "C" fn zirk_rt_set_clear(set: *mut c_void) {
             let body = unsafe { &mut *body(set) };
             body.structural_version = body.structural_version.wrapping_add(1);
         }
-        match &mut unsafe { &mut *body(set) }.elements {
-            SetElements::Words(elements) => elements.clear(),
-            SetElements::Text(elements) => elements.clear(),
-            SetElements::Composite(elements) => elements.clear(),
-        }
+        unsafe { &mut *body(set) }.elements.clear();
     }
 }
 
@@ -650,8 +578,8 @@ fn new_like_without_unions(set: *mut c_void) -> *mut c_void {
         return zirk_rt_set_new();
     }
     let source_body = unsafe { &*body(set) };
-    match &source_body.elements {
-        SetElements::Words(_) => unsafe {
+    match source_body.elements.kind() {
+        KeyKind::Raw { .. } => unsafe {
             zirk_rt_set_new_with_layout(
                 source_body.reference_offsets.as_ptr(),
                 source_body.reference_offsets.len(),
@@ -659,10 +587,8 @@ fn new_like_without_unions(set: *mut c_void) -> *mut c_void {
                 false,
             )
         },
-        SetElements::Text(_) => unsafe {
-            zirk_rt_set_new_with_layout(std::ptr::null(), 0, WORD, true)
-        },
-        SetElements::Composite(_) => {
+        KeyKind::Text => unsafe { zirk_rt_set_new_with_layout(std::ptr::null(), 0, WORD, true) },
+        KeyKind::Composite => {
             let result = unsafe {
                 zirk_rt_set_new_with_layout(
                     source_body.reference_offsets.as_ptr(),
@@ -672,7 +598,7 @@ fn new_like_without_unions(set: *mut c_void) -> *mut c_void {
                 )
             };
             let result_body = unsafe { &mut *body(result) };
-            result_body.elements = SetElements::Composite(OrderedMap::default());
+            result_body.elements = Table::new(KeyKind::Composite, 0);
             result_body.text_fields = source_body.text_fields.clone();
             result
         }
@@ -694,113 +620,31 @@ pub extern "C" fn zirk_rt_set_algebra(
     let left_elements = &unsafe { &*body(left) }.elements;
     let right_elements = &unsafe { &*body(right) }.elements;
     let result_elements = &mut unsafe { &mut *body(result) }.elements;
-    match (left_elements, right_elements, result_elements) {
-        (SetElements::Words(left), SetElements::Words(right), SetElements::Words(result)) => {
-            for (value, _) in left.iter() {
-                let in_right = right.get(value).is_some();
-                if operation == 0
-                    || (operation == 1 && in_right)
-                    || (operation == 2 && !in_right)
-                    || (operation == 3 && !in_right)
-                {
-                    result
-                        .insert(
-                            value
-                                .try_clone_key()
-                                .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed()),
-                            (),
-                        )
-                        .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
-                }
-            }
-            if matches!(operation, 0 | 3) {
-                for (value, _) in right.iter() {
-                    let in_left = left.get(value).is_some();
-                    if (operation == 0 || operation == 3) && !in_left {
-                        result
-                            .insert(
-                                value.try_clone_key().unwrap_or_else(|()| {
-                                    crate::failure::zirk_rt_allocation_failed()
-                                }),
-                                (),
-                            )
-                            .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
-                    }
-                }
+    if std::mem::discriminant(&left_elements.kind())
+        != std::mem::discriminant(&right_elements.kind())
+    {
+        crate::failure::fatal("set algebra received incompatible layouts");
+    }
+    let mut add = |element: Key<'_>| {
+        result_elements
+            .insert(element, &[])
+            .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
+    };
+    for (element, _) in left_elements.iter() {
+        let in_right = right_elements.contains(element);
+        if operation == 0
+            || (operation == 1 && in_right)
+            || (matches!(operation, 2 | 3) && !in_right)
+        {
+            add(element);
+        }
+    }
+    if matches!(operation, 0 | 3) {
+        for (element, _) in right_elements.iter() {
+            if !left_elements.contains(element) {
+                add(element);
             }
         }
-        (SetElements::Text(left), SetElements::Text(right), SetElements::Text(result)) => {
-            for (value, _) in left.iter() {
-                let in_right = right.get(value).is_some();
-                if operation == 0
-                    || (operation == 1 && in_right)
-                    || (operation == 2 && !in_right)
-                    || (operation == 3 && !in_right)
-                {
-                    result
-                        .insert(
-                            value
-                                .try_clone_key()
-                                .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed()),
-                            (),
-                        )
-                        .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
-                }
-            }
-            if matches!(operation, 0 | 3) {
-                for (value, _) in right.iter() {
-                    let in_left = left.get(value).is_some();
-                    if (operation == 0 || operation == 3) && !in_left {
-                        result
-                            .insert(
-                                value.try_clone_key().unwrap_or_else(|()| {
-                                    crate::failure::zirk_rt_allocation_failed()
-                                }),
-                                (),
-                            )
-                            .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
-                    }
-                }
-            }
-        }
-        (
-            SetElements::Composite(left),
-            SetElements::Composite(right),
-            SetElements::Composite(result),
-        ) => {
-            for (value, _) in left.iter() {
-                let in_right = right.get(value).is_some();
-                if operation == 0
-                    || (operation == 1 && in_right)
-                    || (operation == 2 && !in_right)
-                    || (operation == 3 && !in_right)
-                {
-                    result
-                        .insert(
-                            value
-                                .try_clone_key()
-                                .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed()),
-                            (),
-                        )
-                        .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
-                }
-            }
-            if matches!(operation, 0 | 3) {
-                for (value, _) in right.iter() {
-                    if left.get(value).is_none() {
-                        result
-                            .insert(
-                                value.try_clone_key().unwrap_or_else(|()| {
-                                    crate::failure::zirk_rt_allocation_failed()
-                                }),
-                                (),
-                            )
-                            .unwrap_or_else(|()| crate::failure::zirk_rt_allocation_failed());
-                    }
-                }
-            }
-        }
-        _ => crate::failure::fatal("set algebra received incompatible layouts"),
     }
     result
 }
@@ -817,25 +661,13 @@ pub extern "C" fn zirk_rt_set_relation(
     }
     let left = &unsafe { &*body(left) }.elements;
     let right = &unsafe { &*body(right) }.elements;
-    match (left, right) {
-        (SetElements::Words(left), SetElements::Words(right)) => match relation {
-            0 => left.iter().all(|(value, _)| right.get(value).is_some()) as i32,
-            1 => right.iter().all(|(value, _)| left.get(value).is_some()) as i32,
-            2 => left.iter().all(|(value, _)| right.get(value).is_none()) as i32,
-            _ => 0,
-        },
-        (SetElements::Text(left), SetElements::Text(right)) => match relation {
-            0 => left.iter().all(|(value, _)| right.get(value).is_some()) as i32,
-            1 => right.iter().all(|(value, _)| left.get(value).is_some()) as i32,
-            2 => left.iter().all(|(value, _)| right.get(value).is_none()) as i32,
-            _ => 0,
-        },
-        (SetElements::Composite(left), SetElements::Composite(right)) => match relation {
-            0 => left.iter().all(|(value, _)| right.get(value).is_some()) as i32,
-            1 => right.iter().all(|(value, _)| left.get(value).is_some()) as i32,
-            2 => left.iter().all(|(value, _)| right.get(value).is_none()) as i32,
-            _ => 0,
-        },
+    if std::mem::discriminant(&left.kind()) != std::mem::discriminant(&right.kind()) {
+        return 0;
+    }
+    match relation {
+        0 => left.iter().all(|(element, _)| right.contains(element)) as i32,
+        1 => right.iter().all(|(element, _)| left.contains(element)) as i32,
+        2 => left.iter().all(|(element, _)| !right.contains(element)) as i32,
         _ => 0,
     }
 }
@@ -867,14 +699,14 @@ unsafe fn set_elements_snapshot(
         let mut elements: Vec<Option<Box<str>>> = if set.is_null() {
             Vec::new()
         } else {
-            match &unsafe { &*body(set) }.elements {
-                SetElements::Text(elements) => elements
-                    .iter()
-                    .map(|(element, _)| element.clone())
-                    .collect(),
-                SetElements::Words(elements) => elements.iter().map(|_| None).collect(),
-                SetElements::Composite(elements) => elements.iter().map(|_| None).collect(),
-            }
+            unsafe { &*body(set) }
+                .elements
+                .iter()
+                .map(|(element, _)| match element {
+                    Key::Text(text) => text.map(Box::from),
+                    Key::Raw(_) | Key::Composite(_) => None,
+                })
+                .collect()
         };
         if sorted {
             elements.sort();
@@ -899,27 +731,23 @@ unsafe fn set_elements_snapshot(
         )
     };
     let _array = TemporaryRoots::keeping(array);
-    match &set_body.elements {
-        SetElements::Words(elements) => {
-            let mut values: Vec<&Vec<u8>> = elements.iter().map(|(value, _)| value).collect();
-            if sorted {
-                values.sort_unstable();
-            }
-            for (index, value) in values.into_iter().enumerate() {
-                unsafe { crate::array::write_bytes(array, index, size, value) };
-            }
-        }
-        // Text content is asked for with `string_content`; without it the
-        // elements are left empty.
-        SetElements::Text(_) => {}
-        SetElements::Composite(elements) => {
-            let mut values: Vec<&CompositeKey> = elements.iter().map(|(value, _)| value).collect();
-            if sorted {
-                values.sort_by(|left, right| left.order_bytes().cmp(right.order_bytes()));
-            }
-            for (index, value) in values.into_iter().enumerate() {
-                unsafe { value.write_into(&set_body.text_fields, array, index, size, 0) };
-            }
+    let mut elements: Vec<Key<'_>> = set_body
+        .elements
+        .iter()
+        .map(|(element, _)| element)
+        .collect();
+    if sorted {
+        elements.sort_by(|left, right| left.order(right));
+    }
+    for (index, element) in elements.into_iter().enumerate() {
+        match element {
+            Key::Raw(bytes) => unsafe { crate::array::write_bytes(array, index, size, bytes) },
+            // Text content is asked for with `string_content`; without it the
+            // elements are left empty.
+            Key::Text(_) => {}
+            Key::Composite(key) => unsafe {
+                key.write_into(&set_body.text_fields, array, index, size, 0)
+            },
         }
     }
     array

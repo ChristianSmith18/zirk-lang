@@ -1,0 +1,46 @@
+import { Map, Set } from std.collections;
+import { stdout } from std.io;
+
+fn main(): Void {
+    // Growth and removal keep insertion order.
+    inmut numbers: Map<Int64, Int64> = Map();
+    for mut i: Int64 = 0; i < 2000; i ++ {
+        numbers.set(i,(numbers.get(i) ?? 0) + i);
+    }
+    for mut i: Int64 = 0; i < 2000; i ++ {
+        if i % 500 != 7 {
+            _ = numbers.remove(i);
+        }
+    }
+    numbers.set(7,(numbers.get(7) ?? 0) + 1);
+    numbers.set(3,(numbers.get(3) ?? 100) + 1);
+    stdout.println(numbers.length, numbers.keys(), numbers.values());
+
+    // Text keys, short and long, are equal by content.
+    inmut words: Map<String, Int64> = Map();
+    words.set("é", 1);
+    words.set("e\u{301}",(words.get("e\u{301}") ?? 0) + 1);
+    words.set("a key longer than sixteen bytes", 3);
+    words.set("a key longer than " + "sixteen bytes", 4);
+    words.set("", 5);
+    stdout.println(words.length, words.get("é") ?? 0, words.get("") ?? 0);
+    stdout.println(words.get("a key longer than sixteen bytes") ?? 0);
+    stdout.println(words.get("a key longer than sixteen byteZ") ?? 0);
+    _ = words.remove("é");
+    words.set("é", 6);
+    stdout.println(words.keys(), words.values());
+
+    // A stored null is told apart from an absent key.
+    inmut maybe: Map<Int64, Int64?> = Map();
+    maybe.set(1, null);
+    stdout.println(maybe.contains_key(1), maybe.get(1) ?? 9, maybe.get(2) ?? 9);
+
+    inmut seen: Set<String> = Set();
+    stdout.println(seen.add("one"), seen.add("two"), seen.add("one"));
+    stdout.println(seen.remove("one"), seen.add("one"));
+    for element in seen {
+        stdout.println(element);
+    }
+}
+
+main();
