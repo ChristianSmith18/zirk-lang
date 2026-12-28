@@ -2783,6 +2783,25 @@ generators { assets: { package: "acme.gen"; version: "1.0.0"; inputs: ["template
     }
 
     #[test]
+    fn git_dependency_revisions_cannot_start_with_a_hyphen() {
+        let manifest = r#"project { name: "a"; version: "0.1.0"; type: application; }
+dependencies {
+    dep: { from: "git+https://example.test/dep"; rev: "release-1"; }
+}"#;
+        parse_manifest(manifest).unwrap();
+        for revision in ["-", "-v", "--help"] {
+            let error = parse_manifest(&manifest.replace("release-1", revision))
+                .unwrap_err()
+                .to_string();
+            assert!(
+                error.contains("Git `dependency.rev` must not start with `-`"),
+                "{error}"
+            );
+            assert!(error.contains("at 3:"), "{error}");
+        }
+    }
+
+    #[test]
     fn canonical_dependency_errors_point_to_the_offending_field() {
         let error = parse_manifest(
             "project { name: \"a\"; version: \"0.1.0\"; type: application; }\ndependencies {\n dep: { from: \"git+https://example.test/dep\"; version: \"^1\"; }\n}",

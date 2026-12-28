@@ -422,6 +422,10 @@ pub fn format_integer_radix(value: i128, radix: i32) -> String {
     digits.iter().rev().collect()
 }
 
+/// Cap both dynamic format counts below Rust's u16 limit, matching the
+/// precision budget for binary128.
+pub const MAX_FLOAT_FORMAT_COUNT: usize = 10_000;
+
 /// Formats a float using Zirk's small `[0][width][.precision][e|E]` format
 /// subset. Invalid trailing characters are ignored for native compatibility.
 pub fn format_float(value: f64, spec: &str) -> String {
@@ -432,13 +436,14 @@ pub fn format_float(value: f64, spec: &str) -> String {
         width = width.saturating_mul(10).saturating_add(digit as usize);
         chars.next();
     }
+    let width = width.min(MAX_FLOAT_FORMAT_COUNT);
     let precision = if chars.next_if_eq(&'.').is_some() {
         let mut precision = 0usize;
         while let Some(digit) = chars.peek().and_then(|character| character.to_digit(10)) {
             precision = precision.saturating_mul(10).saturating_add(digit as usize);
             chars.next();
         }
-        Some(precision)
+        Some(precision.min(MAX_FLOAT_FORMAT_COUNT))
     } else {
         None
     };
@@ -542,6 +547,21 @@ pub fn f64_to_float128_bits(value: f64) -> u128 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn float_format_bounds_width_and_precision_before_rendering() {
+        for (spec, bounded) in [
+            ("70000", "10000"),
+            (".70000", ".10000"),
+            ("070000.2E", "010000.2E"),
+            (
+                "999999999999999999999999.999999999999999999999999e",
+                "10000.10000e",
+            ),
+        ] {
+            assert_eq!(format_float(1.5, spec), format_float(1.5, bounded));
+        }
+    }
 
     #[test]
     fn scalar_parse_and_format_are_platform_neutral() {

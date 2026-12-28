@@ -4,7 +4,7 @@
 
 pub mod api;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
 
 use ed25519_dalek::{Signature, VerifyingKey};
 use serde::{Deserialize, Serialize};
@@ -229,6 +229,40 @@ fn typed_api_fingerprint(
     Ok(format!("sha256:{:x}", hasher.finalize()))
 }
 
+/// Walk each origin once, looking up its parent and expansion round. Callers
+/// without round metadata use zero for every origin.
+pub fn validate_provenance_chains<'a>(
+    ids: impl IntoIterator<Item = &'a str>,
+    mut lookup: impl FnMut(&'a str) -> Option<(Option<&'a str>, u32)>,
+) -> Result<(), String> {
+    let mut seen = HashMap::new();
+    for (walk, start) in ids.into_iter().enumerate() {
+        let mut cursor = Some(start);
+        let mut child_round = u32::MAX;
+        while let Some(id) = cursor {
+            // A previous walk reached a root. Only the edge into that
+            // validated chain still needs its round checked.
+            let (parent, round) = if let Some(&(previous, round)) = seen.get(id) {
+                if previous == walk {
+                    return Err("`.zpkg` provenance contains a parent cycle".into());
+                }
+                (None, round)
+            } else {
+                let (parent, round) =
+                    lookup(id).ok_or("`.zpkg` provenance refers to a missing parent")?;
+                seen.insert(id, (walk, round));
+                (parent, round)
+            };
+            if round > child_round {
+                return Err("`.zpkg` provenance parent round follows its child".into());
+            }
+            child_round = round;
+            cursor = parent;
+        }
+    }
+    Ok(())
+}
+
 fn validate_provenance_links(
     api: &serde_json::Value,
     provenance: &serde_json::Value,
@@ -237,7 +271,8 @@ fn validate_provenance_links(
         .get("origins")
         .and_then(serde_json::Value::as_array)
         .ok_or("invalid `.zpkg` provenance origins")?;
-    let mut by_id = BTreeMap::new();
+    let mut by_id = HashMap::with_capacity(origins.len());
+    let mut ids = Vec::with_capacity(origins.len());
     for origin in origins {
         let id = origin
             .get("id")
@@ -246,32 +281,12 @@ fn validate_provenance_links(
         if !is_sha256(id) || by_id.insert(id, origin).is_some() {
             return Err("invalid or duplicate `.zpkg` provenance id".into());
         }
+        ids.push(id);
     }
-    for origin in origins {
-        let mut cursor = origin.get("parent").and_then(serde_json::Value::as_str);
-        let mut seen = std::collections::BTreeSet::new();
-        seen.insert(
-            origin
-                .get("id")
-                .and_then(serde_json::Value::as_str)
-                .unwrap_or_default(),
-        );
-        while let Some(parent) = cursor {
-            if !seen.insert(parent) {
-                return Err("`.zpkg` provenance contains a parent cycle".into());
-            }
-            let parent_origin = by_id
-                .get(parent)
-                .ok_or("`.zpkg` provenance refers to a missing parent")?;
-            cursor = parent_origin
-                .get("parent")
-                .and_then(serde_json::Value::as_str);
-        }
-    }
-    let known = by_id
-        .keys()
-        .copied()
-        .collect::<std::collections::BTreeSet<_>>();
+    validate_provenance_chains(ids, |id| {
+        let origin = by_id.get(id)?;
+        Some((origin.get("parent").and_then(serde_json::Value::as_str), 0))
+    })?;
     for declaration in api
         .get("declarations")
         .and_then(serde_json::Value::as_array)
@@ -291,7 +306,7 @@ fn validate_provenance_links(
                 .flatten()
                 .filter_map(serde_json::Value::as_str)
             {
-                if !known.contains(id) {
+                if !by_id.contains_key(id) {
                     return Err("`.zpkg` API references missing decorator provenance".into());
                 }
             }
@@ -626,8 +641,31 @@ fn hex(bytes: &[u8]) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{typed_api_fingerprint, validate_provenance_links};
+    use super::{typed_api_fingerprint, validate_provenance_chains, validate_provenance_links};
     use serde_json::json;
+
+    #[test]
+    fn provenance_looks_up_each_origin_only_once_in_a_long_chain() {
+        let ids: Vec<_> = (0..4096).map(|i| i.to_string()).collect();
+        let mut lookups = 0;
+        validate_provenance_chains(ids.iter().map(String::as_str), |id| {
+            lookups += 1;
+            let index = id.parse::<usize>().unwrap();
+            Some((index.checked_sub(1).map(|i| ids[i].as_str()), 0))
+        })
+        .unwrap();
+        assert_eq!(lookups, ids.len());
+    }
+
+    #[test]
+    fn provenance_rejects_duplicate_ids() {
+        let id = format!("sha256:{}", "a".repeat(64));
+        let provenance = json!({ "origins": [{ "id": id }, { "id": id }] });
+        assert_eq!(
+            validate_provenance_links(&json!({ "declarations": [] }), &provenance).unwrap_err(),
+            "invalid or duplicate `.zpkg` provenance id"
+        );
+    }
 
     #[test]
     fn provenance_rejects_parent_cycles_and_missing_api_links() {

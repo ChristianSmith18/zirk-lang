@@ -256,13 +256,13 @@ impl SourceFile {
         let (line, column) = self.line_column(span.start);
         let text = self.line_text(line);
 
-        let chars_to_end = text.chars().count() as u32 + 1 - column;
+        let chars_to_end = text.chars().count().saturating_sub((column - 1) as usize);
         let width = self
             .slice(span)
             .chars()
             .count()
             .max(1)
-            .min(chars_to_end.max(1) as usize) as u32;
+            .min(chars_to_end.max(1)) as u32;
 
         Snippet::new(text, width)
     }
@@ -329,6 +329,14 @@ mod tests {
         let s = f.snippet(Span::new(1, 5));
         assert_eq!(s.line_text, "ab");
         assert!(s.width <= 2);
+    }
+
+    #[test]
+    fn a_span_in_the_trimmed_line_ending_has_a_single_marker() {
+        let f = SourceFile::new("t.zrk", "ab  \r\ncd");
+        let snippet = f.snippet(Span::new(5, 8));
+        assert_eq!(snippet.line_text, "ab  ");
+        assert_eq!(snippet.width, 1);
     }
 
     #[test]

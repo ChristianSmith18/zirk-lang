@@ -11,7 +11,7 @@ use zirk_ast::{
     Block, ClassDecl, ContractDecl, EnumDecl, Expr, FieldDecl, MethodDecl, Program, Stmt,
 };
 use zirk_diagnostics::{DiagnosticSink, SourceFile};
-use zirk_lexer::TokenKind;
+use zirk_lexer::{Token, TokenKind};
 
 /// The canonical maximum line width.
 pub const LINE_WIDTH: usize = 100;
@@ -134,7 +134,7 @@ pub fn format_with_warnings(name: &str, text: &str) -> Result<FormatResult, Stri
     if let Some(start) = disabled_start {
         disabled_ranges.push(start..text.len());
     }
-    let declarations = format_declaration_headers(text, &program);
+    let declarations = format_declaration_headers(text, &program, &tokens);
     let source = if disabled_ranges.is_empty() {
         let declarations = normalize_comment_attachment(&declarations);
         let staged = SourceFile::new(name.to_owned(), declarations.clone());
@@ -691,7 +691,7 @@ struct Replacement {
 /// is measured against `source`; applying the complete set back-to-front
 /// makes independent AST replacements safe even when earlier replacements
 /// change byte lengths.
-fn format_declaration_headers(source: &str, program: &Program) -> String {
+fn format_declaration_headers(source: &str, program: &Program, tokens: &[Token]) -> String {
     let mut replacements = Vec::new();
     for function in &program.functions {
         replacements.push(Replacement {
@@ -702,16 +702,16 @@ fn format_declaration_headers(source: &str, program: &Program) -> String {
                 function.span.start as usize,
                 function.name.span.end as usize,
                 function.body.span.start as usize,
-                &function.params,
+                tokens,
             ),
         });
         collect_long_call_replacements(source, &function.body, &mut replacements);
     }
     for class in &program.classes {
-        collect_class_header_replacements(source, class, &mut replacements);
+        collect_class_header_replacements(source, tokens, class, &mut replacements);
     }
     for contract in &program.contracts {
-        collect_contract_header_replacements(source, contract, &mut replacements);
+        collect_contract_header_replacements(source, tokens, contract, &mut replacements);
     }
     for enumeration in &program.enums {
         collect_enum_header_replacements(source, enumeration, &mut replacements);
@@ -726,6 +726,7 @@ fn format_declaration_headers(source: &str, program: &Program) -> String {
 
 fn collect_class_header_replacements(
     source: &str,
+    tokens: &[Token],
     class: &ClassDecl,
     replacements: &mut Vec<Replacement>,
 ) {
@@ -742,27 +743,28 @@ fn collect_class_header_replacements(
                 construct.span.start as usize,
                 construct.span.start as usize + "construct".len(),
                 construct.body.span.start as usize,
-                &construct.params,
+                tokens,
             ),
         });
         collect_long_call_replacements(source, &construct.body, replacements);
     }
     for method in &class.methods {
-        collect_method_header_replacement(source, method, replacements);
+        collect_method_header_replacement(source, tokens, method, replacements);
     }
     for nested in &class.nested {
-        collect_class_header_replacements(source, nested, replacements);
+        collect_class_header_replacements(source, tokens, nested, replacements);
     }
 }
 
 fn collect_contract_header_replacements(
     source: &str,
+    tokens: &[Token],
     contract: &ContractDecl,
     replacements: &mut Vec<Replacement>,
 ) {
     collect_braced_header_replacement(source, contract.span.start as usize, replacements);
     for method in &contract.methods {
-        collect_method_header_replacement(source, method, replacements);
+        collect_method_header_replacement(source, tokens, method, replacements);
     }
 }
 
@@ -884,15 +886,36 @@ fn format_field_replacement(source: &str, field: &FieldDecl) -> Replacement {
 
 fn collect_method_header_replacement(
     source: &str,
+    tokens: &[Token],
     method: &MethodDecl,
     replacements: &mut Vec<Replacement>,
 ) {
     let Some(body) = &method.body else {
         let start = method.span.start as usize;
-        let semicolon = source[start..]
-            .find(';')
-            .map(|offset| start + offset)
-            .expect("parsed abstract method ends with a semicolon");
+        // A method span without a body ends at its name. Look for a real
+        // terminator after the return type, never punctuation in a literal.
+        // Leave the header alone if its optional semicolon is absent or the
+        // boundary is ambiguous (e.g. a structural return type).
+        let Some(result) = &method.return_type else {
+            return;
+        };
+        let first = tokens.partition_point(|token| token.span.start < result.span.start);
+        let Some(end) = tokens[first..].iter().find(|token| {
+            matches!(
+                token.kind,
+                TokenKind::Semicolon
+                    | TokenKind::LBrace
+                    | TokenKind::RBrace
+                    | TokenKind::LParen
+                    | TokenKind::Colon
+            )
+        }) else {
+            return;
+        };
+        if !matches!(end.kind, TokenKind::Semicolon) {
+            return;
+        }
+        let semicolon = end.span.start as usize;
         replacements.push(Replacement {
             start,
             end: semicolon + 1,
@@ -903,7 +926,7 @@ fn collect_method_header_replacement(
                     start,
                     method.name.span.end as usize,
                     semicolon,
-                    &method.params
+                    tokens
                 )
                 .trim_end()
             ),
@@ -918,7 +941,7 @@ fn collect_method_header_replacement(
             method.span.start as usize,
             method.name.span.end as usize,
             body.span.start as usize,
-            &method.params,
+            tokens,
         ),
     });
     collect_long_call_replacements(source, body, replacements);
@@ -929,14 +952,12 @@ fn callable_header(
     start: usize,
     name_end: usize,
     body_start: usize,
-    _parameters: &[zirk_ast::Param],
+    tokens: &[Token],
 ) -> String {
-    let open = source[name_end..body_start]
-        .find('(')
-        .map(|offset| name_end + offset)
-        .expect("parsed callable has an opening parenthesis");
-    let close = matching_paren(source, open, body_start)
-        .expect("parsed callable has a closing parenthesis");
+    let first = tokens.partition_point(|token| (token.span.start as usize) < name_end);
+    let Some((open, close)) = parameter_list(&tokens[first..], body_start) else {
+        return source[start..body_start].to_owned();
+    };
     let prefix = collapse_inline_whitespace(&source[start..open]);
     let suffix = collapse_inline_whitespace(&source[close + 1..body_start]);
     let parameters = split_top_level_commas(&source[open + 1..close])
@@ -1036,15 +1057,23 @@ fn same_tokens(before: &str, after: &str) -> bool {
     kinds(before) == kinds(after)
 }
 
-fn matching_paren(source: &str, open: usize, limit: usize) -> Option<usize> {
+fn parameter_list(tokens: &[Token], limit: usize) -> Option<(usize, usize)> {
+    let mut open = None;
     let mut depth = 0usize;
-    for (offset, character) in source[open..limit].char_indices() {
-        match character {
-            '(' => depth += 1,
-            ')' => {
+    for token in tokens {
+        let offset = token.span.start as usize;
+        if offset >= limit {
+            break;
+        }
+        match token.kind {
+            TokenKind::LParen => {
+                open.get_or_insert(offset);
+                depth += 1;
+            }
+            TokenKind::RParen => {
                 depth = depth.checked_sub(1)?;
                 if depth == 0 {
-                    return Some(open + offset);
+                    return Some((open?, offset));
                 }
             }
             _ => {}
@@ -1855,6 +1884,20 @@ mod tests {
         assert!(formatted.contains("construct(public name: String) { }"));
         assert!(formatted.contains("greet(value: Int32): String { return \"ok\"; }"));
         assert_eq!(format("class.zrk", &formatted).unwrap(), formatted);
+    }
+
+    #[test]
+    fn contract_headers_ignore_delimiters_inside_literal_types() {
+        let source = r#"contract Watched<T> {
+    on<K from String & keyof T>(
+        event: "{K}Ch;ang@d",
+    ): Void;
+    next(event: "a(;b"): Void;
+}
+"#;
+        let formatted = format("contract.zrk", source).unwrap();
+        assert!(same_tokens(source, &formatted));
+        assert_eq!(format("contract.zrk", &formatted).unwrap(), formatted);
     }
 
     #[test]
