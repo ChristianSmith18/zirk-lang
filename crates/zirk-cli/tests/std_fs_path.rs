@@ -263,6 +263,7 @@ fn single_files_are_copied_moved_and_removed_with_both_authorities() {
         std::fs::write(data.join("a"), "alpha").unwrap();
         std::fs::write(data.join("b"), "beta").unwrap();
         std::fs::write(data.join("secret"), "secret").unwrap();
+        std::fs::write(data.join("kept"), "kept").unwrap();
         std::fs::create_dir(data.join("dir")).unwrap();
         std::os::unix::fs::symlink(data.join("a"), data.join("link")).unwrap();
 
@@ -293,6 +294,14 @@ fn single_files_are_copied_moved_and_removed_with_both_authorities() {
             "file.copy.destination",
             fixture.resource("src/data/stolen"),
         ));
+        // Without the replacement scope, only an absent name can be written.
+        for name in ["kept", "fresh"] {
+            operations.insert(scope(
+                "filesystem.write",
+                "file.copy.destination",
+                fixture.resource(&format!("src/data/{name}")),
+            ));
+        }
         for name in ["moved", "link", "dir", "absent"] {
             operations.insert(scope(
                 "filesystem.write",
@@ -341,6 +350,8 @@ fn main(): Void {{
     copy("dir", "dir-copy", false);
     copy("secret", "denied", false);
     copy("denied", "stolen", false);
+    copy("a", "kept", true);
+    copy("a", "fresh", true);
     moved("copy", "b", false);
     moved("copy", "moved", false);
     moved("secret", "denied", false);
@@ -363,6 +374,8 @@ fn main(): Void {{
                 "WrongType\n",
                 "PermissionDenied\n",
                 "PermissionDenied\n",
+                "PermissionDenied\n",
+                "5\n",
                 "AlreadyExists\n",
                 "moved\n",
                 "PermissionDenied\n",
@@ -377,6 +390,8 @@ fn main(): Void {{
         assert_eq!(read(&data.join("a")), "alpha", "the link target survives");
         assert_eq!(read(&data.join("b")), "beta");
         assert_eq!(read(&data.join("secret")), "secret");
+        assert_eq!(read(&data.join("kept")), "kept");
+        assert_eq!(read(&data.join("fresh")), "alpha");
         for absent in ["copy", "moved", "link", "denied", "stolen", "dir-copy"] {
             assert!(!data.join(absent).exists(), "{absent}");
         }
@@ -445,6 +460,12 @@ fn suspending_counterparts_return_the_same_results_under_the_same_authority() {
     );
     let data = fixture.project.join("src/data");
     std::fs::write(data.join("file"), "first\nsecond\n").unwrap();
+    std::fs::write(data.join("atomic"), "old").unwrap();
+    #[cfg(unix)]
+    for name in ["file", "atomic"] {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(data.join(name), std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
     let resource = |name: &str| match name {
         "" => fixture.resource("src/data"),
         _ => fixture.resource(&format!("src/data/{name}")),
@@ -639,7 +660,76 @@ fn main(): Void {
         )
     );
     assert_eq!(read(&data.join("atomic")), "A");
+    // Neither replacing a file nor making it writable again exposes it.
+    #[cfg(unix)]
+    for name in ["file", "atomic"] {
+        assert_eq!(mode(&data.join(name)), 0o600, "{name}");
+    }
     for absent in ["made", "tree", "twin", "other"] {
         assert!(!data.join(absent).exists(), "{absent}");
     }
+}
+
+#[cfg(unix)]
+fn mode(path: &std::path::Path) -> u32 {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+}
+
+#[cfg(unix)]
+#[test]
+fn a_copied_directory_keeps_the_modes_of_its_source() {
+    use std::os::unix::fs::PermissionsExt;
+    let fixture = Fixture::new(
+        "copymodes",
+        "requires { filesystem.read; filesystem.write; }\n",
+    );
+    let data = fixture.project.join("src/data");
+    std::fs::create_dir_all(data.join("tree/closed")).unwrap();
+    for (name, bits) in [("closed/key", 0o600), ("script", 0o755)] {
+        let path = data.join("tree").join(name);
+        std::fs::write(&path, name).unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+    for (name, bits) in [("tree/closed", 0o500), ("tree", 0o700)] {
+        std::fs::set_permissions(data.join(name), std::fs::Permissions::from_mode(bits)).unwrap();
+    }
+    let operation = |capability: &str, name: &str, path: &str| FilesystemOperationScope {
+        extent: FilesystemScopeExtent::Descendants,
+        ..scope(capability, name, fixture.resource(path))
+    };
+    fixture.consent(PermissionScopes {
+        filesystem_operations: [
+            operation("filesystem.read", "directory.copy.source", "src/data/tree"),
+            operation(
+                "filesystem.write",
+                "directory.copy.destination",
+                "src/data/twin",
+            ),
+        ]
+        .into(),
+        ..PermissionScopes::default()
+    });
+    let output = fixture.run(
+        r#"
+import { Directory } from std.fs::fs;
+import { Path } from std.path::path;
+import { stdout } from std.io;
+
+fn main(): Void {
+    match Directory.copy(Path("src/data/tree"), Path("src/data/twin"), false, 8 as UInt32, 16) {
+        Ok(_) => stdout.println("ok");
+        Error(error) => stdout.println(error.to_string());
+    }
+}
+"#,
+    );
+    assert_eq!(output, "ok\n");
+    let modes =
+        ["", "script", "closed", "closed/key"].map(|name| mode(&data.join("twin").join(name)));
+    // Lets the fixture remove the directory again.
+    for name in ["tree/closed", "twin/closed"] {
+        std::fs::set_permissions(data.join(name), std::fs::Permissions::from_mode(0o700)).unwrap();
+    }
+    assert_eq!(modes, [0o700, 0o755, 0o500, 0o600]);
 }

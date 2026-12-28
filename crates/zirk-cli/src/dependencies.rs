@@ -64,12 +64,7 @@ fn section(development: bool) -> &'static str {
 /// reads it, so none can add syntax.
 fn member(added: &Added) -> Result<String, String> {
     let name = &added.name;
-    if name.is_empty()
-        || !name
-            .chars()
-            .all(|character| character.is_ascii_alphanumeric() || "._-".contains(character))
-        || name.starts_with(['.', '-'])
-    {
+    if !crate::manifest_parser::is_package_name(name) {
         return Err(format!(
             "`{name}` is not a package name: use letters, digits, `.`, `_` and `-`"
         ));

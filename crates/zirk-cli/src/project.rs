@@ -309,6 +309,11 @@ pub fn validate_generators(
                 "generator `{id}` output root cannot be the project root"
             )));
         }
+        if let Some(reserved) = reserved_generator_output(manifest, &root, &output_root) {
+            return Err(ProjectError(format!(
+                "generator `{id}` output root would replace `{reserved}`; choose a separate directory such as `generated/{id}`"
+            )));
+        }
         if output_root.exists() && !output_root.is_dir() {
             return Err(ProjectError(format!(
                 "generator `{id}` output root is not a directory"
@@ -345,6 +350,44 @@ pub fn validate_generators(
         }
     }
     Ok(validated)
+}
+
+/// The project content that publishing to `output_root` would replace, if any.
+/// An output below a source root is fine: only that directory is replaced.
+fn reserved_generator_output(
+    manifest: &ProjectManifest,
+    root: &Path,
+    output_root: &Path,
+) -> Option<String> {
+    let inside = output_root.strip_prefix(root).unwrap_or(output_root);
+    if let Some(component) = inside.components().find(|component| {
+        [".git", ".zirk"]
+            .iter()
+            .any(|reserved| component.as_os_str().eq_ignore_ascii_case(reserved))
+    }) {
+        return Some(component.as_os_str().to_string_lossy().into_owned());
+    }
+    let dependencies = manifest
+        .dependencies
+        .values()
+        .chain(manifest.dev_dependencies.values())
+        .filter_map(|dependency| match &dependency.source {
+            DependencySource::Local(path) | DependencySource::Vendored(path) => Some(path),
+            _ => None,
+        });
+    manifest
+        .source_roots
+        .iter()
+        .chain([&manifest.entry])
+        .chain(dependencies)
+        .find(|path| {
+            let requested = root.join(path);
+            requested
+                .canonicalize()
+                .unwrap_or(requested)
+                .starts_with(output_root)
+        })
+        .map(|path| path.display().to_string())
 }
 
 fn resolve_generator_output_root(root: &Path, relative: &Path) -> Result<PathBuf, ProjectError> {
@@ -2601,6 +2644,37 @@ generators {
     }
 
     #[test]
+    fn a_dependency_name_is_never_a_path() {
+        let read = |name: &str| {
+            parse_manifest(&format!(
+                "project {{ name: \"app\"; version: \"0.1.0\"; type: application; }}\ndependencies {{ {}: \"=1.0.0\"; }}\n",
+                serde_json::Value::from(name)
+            ))
+        };
+        for name in ["http", "acme.http-client", "acme_models.v2"] {
+            assert!(
+                read(name).unwrap().dependencies.contains_key(name),
+                "{name}"
+            );
+        }
+        for name in [
+            "",
+            "..",
+            "../up",
+            "a/../../b",
+            "/tmp/x",
+            "a\\b",
+            "C:x",
+            ".git",
+            "a..b",
+            "-a",
+        ] {
+            let error = read(name).unwrap_err().to_string();
+            assert!(error.contains("dependency name"), "{name:?}: {error}");
+        }
+    }
+
+    #[test]
     fn generator_validation_checks_exact_lock_identity_and_resolves_paths_inside_project() {
         let unique = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -2638,6 +2712,25 @@ generators { assets: { package: "acme.gen"; version: "1.0.0"; inputs: ["template
                 .output_root
                 .starts_with(root.canonicalize().unwrap())
         );
+
+        std::fs::create_dir_all(root.join("src/generated")).unwrap();
+        for (output, accepted) in [
+            (".git", false),
+            (".GIT/hooks", false),
+            (".zirk", false),
+            ("src", false),
+            ("src/generated", true),
+        ] {
+            let mut declared = manifest.clone();
+            declared.generators.get_mut("assets").unwrap().output_root = PathBuf::from(output);
+            match validate_generators(&declared, &lockfile, &root) {
+                Ok(_) => assert!(accepted, "{output}"),
+                Err(error) => {
+                    assert!(!accepted, "{output}: {error}");
+                    assert!(error.to_string().contains("would replace"), "{error}");
+                }
+            }
+        }
 
         let mut wrong_lock = lockfile.clone();
         wrong_lock.packages.get_mut("acme.gen").unwrap().version = "1.1.0".into();

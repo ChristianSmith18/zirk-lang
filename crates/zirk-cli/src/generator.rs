@@ -309,9 +309,36 @@ fn content_sha256(content: &[u8]) -> String {
     format!("sha256:{:x}", hasher.finalize())
 }
 
+/// Publishing replaces the whole output directory, so an existing one must be
+/// empty or come from an earlier run.
+fn require_replaceable_output(id: &str, output_root: &Path) -> Result<(), ProjectError> {
+    let inspect = |error: std::io::Error| {
+        ProjectError(format!(
+            "could not inspect generator `{id}` output: {error}"
+        ))
+    };
+    let mut entries = match std::fs::read_dir(output_root) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(inspect(error)),
+    };
+    let published = std::fs::symlink_metadata(output_root.join(".zirk-generator.json"))
+        .is_ok_and(|marker| marker.is_file());
+    if published || entries.next().transpose().map_err(inspect)?.is_none() {
+        return Ok(());
+    }
+    Err(ProjectError(format!(
+        "generator `{id}` output `{}` holds files that `zirk generate` did not publish; move them or choose another output directory",
+        output_root.display()
+    )))
+}
+
 fn publish_generated_roots(
     runs: &[(ValidatedGeneratorDeclaration, GeneratorRun)],
 ) -> Result<(), ProjectError> {
+    for (generator, run) in runs {
+        require_replaceable_output(&run.id, &generator.output_root)?;
+    }
     let mut stages = Vec::new();
     for (generator, run) in runs {
         let parent = generator
@@ -1043,6 +1070,16 @@ mod tests {
             steps_limit: 100,
             memory_limit_bytes: GENERATOR_MAX_HEAP_BYTES,
         };
+        let error = publish_generated_roots(&[(generator.clone(), run.clone())])
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("did not publish"), "{error}");
+        assert_eq!(
+            std::fs::read_to_string(output_root.join("stale.zrk")).unwrap(),
+            "old"
+        );
+
+        std::fs::write(output_root.join(".zirk-generator.json"), "{}").unwrap();
         publish_generated_roots(&[(generator.clone(), run.clone())]).unwrap();
         assert!(!output_root.join("stale.zrk").exists());
         assert_eq!(

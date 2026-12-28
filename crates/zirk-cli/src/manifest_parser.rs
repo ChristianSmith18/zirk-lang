@@ -622,7 +622,25 @@ fn quote(value: &str) -> String {
     serde_json::to_string(value).unwrap_or_else(|_| "\"\"".into())
 }
 
+/// Whether `name` is dot-separated parts of letters, digits, `_` and `-`. A
+/// package name becomes part of a path, so it must never contain more.
+pub(crate) fn is_package_name(name: &str) -> bool {
+    name.split('.').all(|part| {
+        !part.is_empty()
+            && !part.starts_with('-')
+            && part
+                .bytes()
+                .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-'))
+    })
+}
+
 fn parse_dependency(parser: &Parser<'_>, member: &Member) -> Result<Dependency, ProjectError> {
+    if !is_package_name(&member.key) {
+        return Err(parser.error_at(
+            member.key_span,
+            "dependency name must be letters, digits, `_` and `-` in parts separated by `.`",
+        ));
+    }
     let (source, constraint, revision, integrity) = match &member.value {
         Value::String(version) => (
             DependencySource::Registry("default".into()),

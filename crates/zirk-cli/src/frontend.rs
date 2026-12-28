@@ -1436,6 +1436,17 @@ fn check_generated_persistence_mappings(
                     ));
                     return None;
                 };
+                if !portable_component_field(target_key, "field")
+                    .and_then(portable_framework_string)
+                    .is_some_and(is_framework_identifier)
+                {
+                    sink.emit(persistence_record_error(
+                        sources,
+                        &entity.record,
+                        "related entity key is not a valid field name",
+                    ));
+                    return None;
+                }
                 let key_codec = portable_component_field(target_key, "codec")
                     .and_then(portable_framework_string);
                 let key_type = key_codec.and_then(persistence_codec_type);
@@ -3242,7 +3253,7 @@ fn provider_declared_effects(
     throws
         .split(" | ")
         .map(str::trim)
-        .filter(|effect| !effect.is_empty())
+        .filter(|effect| !effect.is_empty() && crate::zpkg::is_source_reference_text(effect))
         .map(str::to_owned)
         .collect()
 }

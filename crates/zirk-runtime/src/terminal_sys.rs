@@ -93,6 +93,12 @@ mod unix {
         }
     }
 
+    /// Drops what was typed but not read yet.
+    pub(crate) fn discard_input() {
+        // SAFETY: tcflush accepts any descriptor and fails on other files.
+        unsafe { libc::tcflush(0, libc::TCIFLUSH) };
+    }
+
     pub(crate) fn write_raw(stream: Stream, mut bytes: &[u8]) {
         let descriptor = match stream {
             Stream::Out => 1,
@@ -202,9 +208,9 @@ mod windows {
     use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
     use windows_sys::Win32::System::Console::{
         CONSOLE_SCREEN_BUFFER_INFO, ENABLE_ECHO_INPUT, ENABLE_LINE_INPUT, ENABLE_PROCESSED_INPUT,
-        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, GetConsoleMode,
-        GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
-        STD_OUTPUT_HANDLE, SetConsoleMode, WriteConsoleA,
+        ENABLE_VIRTUAL_TERMINAL_INPUT, ENABLE_VIRTUAL_TERMINAL_PROCESSING, FlushConsoleInputBuffer,
+        GetConsoleMode, GetConsoleScreenBufferInfo, GetStdHandle, STD_ERROR_HANDLE,
+        STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, SetConsoleMode, WriteConsoleA,
     };
     use zirk_runtime_core::terminal::errors;
 
@@ -284,6 +290,12 @@ mod windows {
         }
     }
 
+    /// Drops what was typed but not read yet.
+    pub(crate) fn discard_input() {
+        // SAFETY: a standard handle; it fails on anything but a console.
+        unsafe { FlushConsoleInputBuffer(handle(0)) };
+    }
+
     pub(crate) fn write_raw(stream: Stream, bytes: &[u8]) {
         let stream = match stream {
             Stream::Out => 1,
@@ -344,6 +356,7 @@ mod unsupported {
         Err(errors::UNSUPPORTED)
     }
     pub(crate) fn restore_mode() {}
+    pub(crate) fn discard_input() {}
     pub(crate) fn write_raw(_stream: Stream, _bytes: &[u8]) {}
     pub(crate) fn guard_changes() {}
     pub(crate) fn release_guard() {}

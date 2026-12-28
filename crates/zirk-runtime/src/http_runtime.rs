@@ -7028,6 +7028,24 @@ impl RequestTaskCancellation {
     }
 }
 
+/// The `host[:port]` a request names. The request URL is built from it, so a
+/// Host header with anything else, such as a path, is refused, and so are
+/// several of them.
+fn request_authority(
+    uri: &hyper::Uri,
+    headers: &hyper::HeaderMap,
+) -> Option<hyper::http::uri::Authority> {
+    let mut hosts = headers.get_all(hyper::header::HOST).iter();
+    let host = hosts.next();
+    if hosts.next().is_some() {
+        return None;
+    }
+    uri.authority()
+        .cloned()
+        .or_else(|| hyper::http::uri::Authority::try_from(host?.as_bytes()).ok())
+        .filter(|authority| !authority.as_str().contains('@'))
+}
+
 async fn parse_incoming_request(
     request: Request<hyper::body::Incoming>,
     secure: bool,
@@ -7058,16 +7076,7 @@ async fn parse_incoming_request(
         .get(hyper::header::EXPECT)
         .is_some_and(|value| value.as_bytes().eq_ignore_ascii_case(b"100-continue"))
         && request.body().size_hint().lower() > limits.body_bytes as u64;
-    let authority = request
-        .uri()
-        .authority()
-        .map(|authority| authority.as_str())
-        .or_else(|| {
-            request
-                .headers()
-                .get(hyper::header::HOST)
-                .and_then(|host| host.to_str().ok())
-        })
+    let authority = request_authority(request.uri(), request.headers())
         .ok_or(HttpRuntimeError::InvalidRequest)?;
     let scheme = if secure { "https" } else { "http" };
     let uri = request.uri();
@@ -7468,6 +7477,29 @@ mod tests {
     use crate::executor::{Executor, await_task, spawn};
     use crate::network_future::block_on_current;
     use zirk_runtime_core::http_values::{HttpMethod, HttpStatusCode, Url};
+
+    #[test]
+    fn a_host_header_names_only_a_host_and_port() {
+        let read = |target: &str, hosts: &[&str]| {
+            let mut headers = hyper::HeaderMap::new();
+            for host in hosts {
+                headers.append(hyper::header::HOST, host.parse().unwrap());
+            }
+            request_authority(&target.parse().unwrap(), &headers)
+                .map(|authority| authority.to_string())
+        };
+        for host in ["example.com", "example.com:8080", "[::1]:80"] {
+            assert_eq!(read("/public", &[host]).as_deref(), Some(host));
+        }
+        for host in [
+            "", "x/admin?", "x?a", "x#a", "x\\admin", "user@x", "@x", "x y",
+        ] {
+            assert_eq!(read("/public", &[host]), None, "{host:?}");
+        }
+        assert_eq!(read("/public", &["a", "b"]), None);
+        assert_eq!(read("/public", &[]), None);
+        assert_eq!(read("http://a/public", &["b"]).as_deref(), Some("a"));
+    }
 
     #[test]
     fn http3_proxy_policy_falls_back_only_in_auto_and_rejects_forced_http3() {

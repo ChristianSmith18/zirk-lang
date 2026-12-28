@@ -1456,7 +1456,7 @@ fn permissions(args: &[String]) -> i32 {
             "invalid permissions command",
             "requirements and exact consent can be inspected or diffed; approval is requested at protected operations and recorded in history",
             Some(
-                "write `zirk permissions inspect|diff|history|revoke <project-directory-or-.zkinit>`; exact consent is requested by `zirk run` at the protected operation",
+                "write `zirk permissions inspect|diff|history|revoke <project-directory, .zkinit, or script.zrk>`; exact consent is requested by `zirk run` at the protected operation",
             ),
         ),
     }
