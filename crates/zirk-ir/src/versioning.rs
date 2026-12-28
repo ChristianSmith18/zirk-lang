@@ -575,16 +575,33 @@ impl<'a> Shape<'a> {
             .map(|position| &self.block(block).instructions[position])
     }
 
-    /// Whether `block` ends by testing for an overflow or for a `NaN`, and
-    /// leaves by its first edge to raise the error. The test for a `NaN` that
+    /// Whether `block` ends by testing for an overflow, for a `NaN` or for the
+    /// square root of a negative value, and leaves by its first edge to raise
+    /// the error. The test for a `NaN` that
     /// the lowering adds compares one value with itself; `x == x` in a program
     /// reads `x` twice.
     fn is_check(&self, block: BlockId) -> bool {
-        let Some(Terminator::Branch { condition, .. }) = &self.block(block).terminator else {
+        let Some(Terminator::Branch {
+            condition,
+            else_block,
+            ..
+        }) = &self.block(block).terminator
+        else {
             return false;
         };
         let kind = |value| self.producer(block, value).map(|i| &i.kind);
         match kind(*condition) {
+            // The guard of `sqrt`: below zero, with the root on the other side.
+            Some(InstKind::Binary {
+                op: BinaryOp::Lt,
+                right,
+                ..
+            }) => {
+                matches!(kind(*right), Some(InstKind::ConstFloat(..)))
+                    && self.block(*else_block).instructions.iter().any(|i| {
+                        matches!(&i.kind, InstKind::Call { callee, .. } if callee == "zirk_float_sqrt")
+                    })
+            }
             Some(InstKind::CheckedArithmetic { .. }) => true,
             Some(InstKind::Unary {
                 op: UnaryOp::Not,
@@ -618,9 +635,34 @@ impl<'a> Shape<'a> {
     }
 }
 
+/// The `Float` helpers that only compute, which native code lowers to
+/// instructions of its own.
+pub fn is_float_intrinsic(callee: &str) -> bool {
+    matches!(
+        callee.strip_prefix("zirk_float_"),
+        Some(
+            "abs"
+                | "floor"
+                | "ceil"
+                | "round"
+                | "truncate"
+                | "fraction"
+                | "sqrt"
+                | "sign"
+                | "is_zero"
+                | "is_finite"
+                | "is_infinite"
+                | "is_negative"
+        )
+    )
+}
+
 /// Whether the copy of a loop may hold `kind`: nothing that calls, allocates,
 /// suspends or can be seen from outside the function but a write to an array.
 fn is_plain(kind: &InstKind) -> bool {
+    if let InstKind::Call { callee, .. } = kind {
+        return is_float_intrinsic(callee);
+    }
     matches!(
         kind,
         InstKind::Load(_)

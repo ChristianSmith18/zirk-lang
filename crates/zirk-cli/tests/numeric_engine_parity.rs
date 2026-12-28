@@ -411,3 +411,63 @@ main();"#,
         assert_failure_parity(name, &program, "ArithmeticOverflowError");
     }
 }
+
+#[test]
+fn float_members_give_the_same_answers_in_both_engines_and_in_release() {
+    // `-0.0`, the ties of `round`, the largest values with a fraction, and
+    // both infinities.
+    let values = [
+        "0.0f",
+        "-1.0f * 0.0f",
+        "0.5f",
+        "-0.5f",
+        "1.5f",
+        "-1.5f",
+        "2.5f",
+        "-2.5f",
+        "0.49999999999999994f",
+        "4503599627370495.5f",
+        "-4503599627370495.5f",
+        "9007199254740993.0f",
+        "Float64.POSITIVE_INFINITY",
+        "Float64.NEGATIVE_INFINITY",
+    ];
+    let mut program = "import { stdout } from std.io;\n".to_string();
+    for width in ["Float32", "Float64"] {
+        program.push_str(&format!(
+            "fn show{width}(x: {width}): Void {{\n    \
+                 stdout.println(\"{{x.abs()}} {{x.floor()}} {{x.ceil()}} {{x.round()}} {{x.truncate()}} {{x.fraction()}}\");\n    \
+                 stdout.println(\"{{x.sign()}} {{x.is_zero()}} {{x.is_finite()}} {{x.is_infinite()}} {{x.is_negative()}}\");\n    \
+                 stdout.println(\"{{x.abs().sqrt()}} {{x.floor().is_negative()}} {{x.ceil().is_negative()}} {{x.round().is_negative()}} {{x.truncate().is_negative()}} {{x.fraction().is_negative()}}\");\n    \
+                 try {{\n        stdout.println(\"{{x.sqrt()}}\");\n    }} catch FloatNanError(e) {{\n        stdout.println(e.code());\n    }}\n\
+             }}\n"
+        ));
+    }
+    program.push_str("fn main(): Void {\n");
+    for (number, value) in values.iter().enumerate() {
+        program.push_str(&format!(
+            "    inmut v{number}: Float64 = {value};\n    showFloat64(v{number});\n    \
+             showFloat32(v{number} as Float32);\n"
+        ));
+    }
+    program.push_str("}\nmain();\n");
+
+    let dir = case_dir("float_members");
+    let source = dir.join("float_members.zrk");
+    std::fs::write(&source, &program).expect("write test program");
+    let debug = run_native(&source, &dir);
+    let release = Command::new(env!("CARGO_BIN_EXE_zirk"))
+        .arg("run")
+        .arg(&source)
+        .arg("--release")
+        .current_dir(&dir)
+        .output()
+        .expect("run native compiler");
+    assert_eq!(debug.status.code(), Some(0), "{debug:?}");
+    assert_eq!(text(&release.stdout), text(&debug.stdout));
+    let interpreted = run_interpreter(&source);
+    assert_eq!(
+        interpreter_payload(&interpreted),
+        text(&debug.stdout).trim_end()
+    );
+}

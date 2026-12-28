@@ -5527,6 +5527,19 @@ fn only_a_loop_that_writes_no_array_tests_its_checks_by_the_block() {
 }
 
 #[test]
+fn a_loop_computing_with_float_members_is_versioned() {
+    for body in [
+        "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i].abs().floor(); }",
+        "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i].sqrt(); }",
+        "for mut i: Int64 = 0; i < n; i++ { a[i] = a[i].round(); }",
+    ] {
+        let source =
+            format!("fn f(a: Array<Float64>, n: Int64): Void {{ {body} }}\nfn main(): Void {{}}");
+        assert!(unchecked_accesses(&source) > 0, "{body}");
+    }
+}
+
+#[test]
 fn a_range_loop_gets_a_copy_for_an_upwards_walk_by_one() {
     for body in [
         "mut s: Int64 = 0; inmut z: Int64 = 0; for i in {z}..{n} { s = s + b[i]; }",

@@ -56,7 +56,7 @@ pub use unions::{
 };
 pub use verify::verify_functions;
 pub use verify::{IrError, verify};
-pub use versioning::version_loops;
+pub use versioning::{is_float_intrinsic, version_loops};
 
 /// Starts the name of each function raising a native failure. No source name
 /// begins with `$`.
