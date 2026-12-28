@@ -14563,7 +14563,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) =>
             {
                 let receiver = self.operand(*receiver).into_pointer_value();
-                Some(self.array_length(receiver).into())
+                Some(self.load_array_length(self.builder, receiver).into())
             }
             ir::InstKind::ArrayLength(receiver) => {
                 let receiver = self.operand(*receiver).into_pointer_value();
@@ -19421,7 +19421,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// end, and one outside the collection ends the program.
     ///
     /// An array never changes length or moves its elements, so its check is
-    /// made here. A list can do both, and asks the runtime.
+    /// generated code. A list can do both, and asks the runtime.
     fn element_address(
         &self,
         receiver_ty: ir::IrType,
@@ -19429,83 +19429,110 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         index: IntValue<'ctx>,
         element_size: IntValue<'ctx>,
     ) -> PointerValue<'ctx> {
-        if !matches!(receiver_ty, ir::IrType::Array(_)) {
-            return self
-                .builder
-                .build_call(
-                    self.runtime.list_element,
-                    &[receiver.into(), index.into(), element_size.into()],
-                    "list_elem_ptr",
-                )
-                .expect("list element pointer")
-                .try_as_basic_value()
-                .basic()
-                .expect("element pointer")
-                .into_pointer_value();
+        let function = if matches!(receiver_ty, ir::IrType::Array(_)) {
+            self.array_element_function()
+        } else {
+            self.runtime.list_element
+        };
+        self.builder
+            .build_call(
+                function,
+                &[receiver.into(), index.into(), element_size.into()],
+                "array_list_elem_ptr",
+            )
+            .expect("array/list element pointer")
+            .try_as_basic_value()
+            .basic()
+            .expect("element pointer")
+            .into_pointer_value()
+    }
+
+    /// The module's own `zirk_rt_array_element`, built on first use.
+    ///
+    /// It is a function so that only an optimized build inlines it: without
+    /// optimization every value of an inlined copy takes a stack slot, and a
+    /// task's stack has no room to spare for them.
+    fn array_element_function(&self) -> FunctionValue<'ctx> {
+        const NAME: &str = "zirk.array.element";
+        if let Some(existing) = self.llvm.get_function(NAME) {
+            return existing;
         }
         let word = self.context.i64_type();
         let byte = self.context.i8_type();
-        let at = |offset: IntValue<'ctx>, name: &str| {
-            // SAFETY: callers only pass offsets inside the array object.
-            unsafe {
-                self.builder
-                    .build_gep(byte, receiver, &[offset], name)
-                    .expect("offset into an array")
-            }
-        };
-        let length = self.array_length(receiver);
-        let negative = self
-            .builder
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let function = self.llvm.add_function(
+            NAME,
+            pointer.fn_type(&[pointer.into(), word.into(), word.into()], false),
+            Some(Linkage::Internal),
+        );
+        set_uwtable(self.context, function);
+        let inline = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+        function.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            self.context.create_enum_attribute(inline, 0),
+        );
+        let builder = self.context.create_builder();
+        let entry = self.context.append_basic_block(function, "entry");
+        let fail = self.context.append_basic_block(function, "index.outside");
+        let inside = self.context.append_basic_block(function, "index.inside");
+        builder.position_at_end(entry);
+        let parameter = |at| function.get_nth_param(at).expect("declared parameter");
+        let array = parameter(0).into_pointer_value();
+        let index = parameter(1).into_int_value();
+        let element_size = parameter(2).into_int_value();
+        let length = self.load_array_length(&builder, array);
+        let negative = builder
             .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
             .expect("test the index sign");
-        let from_end = self
-            .builder
+        let from_end = builder
             .build_int_add(length, index, "from_end")
             .expect("index from the end");
-        let index = self
-            .builder
+        let index = builder
             .build_select(negative, from_end, index, "element_index")
             .expect("choose the index")
             .into_int_value();
         // Unsigned, so an index still below zero is out of bounds too.
-        let outside = self
-            .builder
+        let outside = builder
             .build_int_compare(IntPredicate::UGE, index, length, "outside")
             .expect("test the bounds");
-        let function = self
-            .builder
-            .get_insert_block()
-            .and_then(|block| block.get_parent())
-            .expect("an element access is inside a function");
-        let fail = self.context.append_basic_block(function, "index.outside");
-        let inside = self.context.append_basic_block(function, "index.inside");
-        self.builder
+        builder
             .build_conditional_branch(outside, fail, inside)
             .expect("branch on the bounds");
-        self.builder.position_at_end(fail);
-        self.builder
+        builder.position_at_end(fail);
+        builder
             .build_call(self.runtime.index_out_of_bounds, &[], "")
             .expect("report the index");
-        self.builder.build_unreachable().expect("never returns");
-        self.builder.position_at_end(inside);
-        let offset = self
-            .builder
+        builder.build_unreachable().expect("never returns");
+        builder.position_at_end(inside);
+        let offset = builder
             .build_int_mul(index, element_size, "element_bytes")
             .expect("element offset");
-        let data = at(word.const_int(ARRAY_DATA_OFFSET, false), "array_data");
+        let offset = builder
+            .build_int_add(
+                word.const_int(ARRAY_DATA_OFFSET, false),
+                offset,
+                "element_offset",
+            )
+            .expect("offset from the array");
         // SAFETY: the index was just checked against the length.
-        unsafe {
-            self.builder
-                .build_gep(byte, data, &[offset], "element")
-                .expect("element address")
-        }
+        let element = unsafe { builder.build_gep(byte, array, &[offset], "element") }
+            .expect("element address");
+        builder
+            .build_return(Some(&element))
+            .expect("return the address");
+        function
     }
 
-    fn array_length(&self, array: PointerValue<'ctx>) -> IntValue<'ctx> {
+    /// Reads the length every array object holds after its header.
+    fn load_array_length(
+        &self,
+        builder: &Builder<'ctx>,
+        array: PointerValue<'ctx>,
+    ) -> IntValue<'ctx> {
         let word = self.context.i64_type();
         // SAFETY: every array object holds its length at this offset.
         let address = unsafe {
-            self.builder.build_gep(
+            builder.build_gep(
                 self.context.i8_type(),
                 array,
                 &[word.const_int(ARRAY_LENGTH_OFFSET, false)],
@@ -19513,7 +19540,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
         }
         .expect("length address");
-        self.builder
+        builder
             .build_load(word, address, "array_length")
             .expect("read the length")
             .into_int_value()

@@ -1494,12 +1494,18 @@ fn an_array_access_and_a_loop_poll_call_nothing_while_all_is_well() {
          fn main(): Void { }",
     );
     let body = function_body(&ir, "zk_total");
-    for symbol in ["zirk_rt_array_element", "zirk_rt_array_length"] {
-        assert!(!body.contains(symbol), "`{symbol}` is inline:\n{body}");
+    for symbol in ["@zirk_rt_array_element", "@zirk_rt_array_length"] {
+        assert!(!body.contains(symbol), "`{symbol}` is not called:\n{body}");
     }
+    // The check is the module's own, inlined by an optimized build.
+    assert!(body.contains("call ptr @zirk.array.element"), "{body}");
+    let definition = ir
+        .find("define internal ptr @zirk.array.element(")
+        .expect("the check is defined");
+    let check = ir[definition..].split("\n}").next().expect("a whole body");
     assert!(
-        body.contains("call void @zirk_rt_index_out_of_bounds"),
-        "{body}"
+        check.contains("call void @zirk_rt_index_out_of_bounds"),
+        "{check}"
     );
 }
 
