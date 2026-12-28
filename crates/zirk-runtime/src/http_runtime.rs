@@ -1759,6 +1759,12 @@ async fn run_http2_request(
             },
             &command.accepted,
         )?;
+        let _decoder = match starting {
+            Some(starting) => Some(AbortOnDrop(
+                starting.await.map_err(|_| HttpRuntimeError::Transport)?,
+            )),
+            None => None,
+        };
         let mut decoded = Vec::new();
         while let HttpStreamingBody::Chunks(ref mut chunks) = body {
             let chunk = tokio::select! {
@@ -3917,6 +3923,10 @@ impl AsyncRead for FramingGuardIo {
                         return Poll::Ready(Ok(()));
                     }
                     self.probe.extend_from_slice(received);
+                    // The parser skips empty lines before the request line, so
+                    // the block that is checked must start after them too.
+                    let blank = leading_blank_lines(&self.probe);
+                    self.probe.drain(..blank);
                     let end = self.probe.windows(4).position(|bytes| bytes == b"\r\n\r\n");
                     let block = end.map_or(self.probe.len(), |end| end + 4);
                     if block > zirk_runtime_core::http_values::MAX_HTTP_HEADER_BYTES {
@@ -3973,6 +3983,18 @@ impl AsyncWrite for FramingGuardIo {
 
     fn poll_shutdown(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
         Pin::new(&mut self.get_mut().inner).poll_shutdown(cx)
+    }
+}
+
+/// The length of the empty lines before a request line.
+fn leading_blank_lines(bytes: &[u8]) -> usize {
+    let mut start = 0;
+    loop {
+        match &bytes[start..] {
+            [b'\r', b'\n', ..] => start += 2,
+            [b'\n', ..] => start += 1,
+            _ => return start,
+        }
     }
 }
 
@@ -12392,6 +12414,62 @@ mod tests {
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
         assert!(!called.load(Ordering::Acquire));
         assert!(response.is_empty(), "ambiguous request was not dispatched");
+    }
+
+    #[test]
+    fn leading_blank_lines_do_not_skip_the_framing_check() {
+        use crate::executor::{await_task, spawn};
+        use std::io::{Read, Write};
+        use std::sync::atomic::{AtomicBool, Ordering};
+
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let called = Arc::new(AtomicBool::new(false));
+        let called_by_handler = Arc::clone(&called);
+        let client = std::thread::spawn(move || {
+            let mut stream = std::net::TcpStream::connect(address).unwrap();
+            stream
+                .write_all(b"\r\n\r\nPOST / HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 1\r\n")
+                .unwrap();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+            stream
+                .write_all(b"Transfer-Encoding: chunked\r\nConnection: close\r\n\r\n0\r\n\r\n")
+                .unwrap();
+            stream
+                .set_read_timeout(Some(std::time::Duration::from_secs(3)))
+                .unwrap();
+            let mut response = Vec::new();
+            let _ = stream.read_to_end(&mut response);
+            response
+        });
+        let outcome = Executor::new().run_with_root(move || {
+            let server = spawn(move || {
+                let accepted = crate::network_future::block_on_current(async move {
+                    let listener = tokio::net::TcpListener::from_std(listener).unwrap();
+                    listener.accept().await.unwrap().0
+                })
+                .unwrap();
+                let _ = serve_once(HttpServerIo::from(accepted), false, move |_| {
+                    called_by_handler.store(true, Ordering::Release);
+                    simple_response(200, b"unexpected")
+                });
+                0
+            });
+            assert_eq!(await_task(server), 0);
+            0
+        });
+        let response = client.join().unwrap();
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+        assert!(!called.load(Ordering::Acquire));
+        assert!(response.is_empty(), "ambiguous request was not dispatched");
+    }
+
+    #[test]
+    fn blank_lines_are_measured_only_before_the_request_line() {
+        assert_eq!(leading_blank_lines(b"GET / HTTP/1.1\r\n\r\n"), 0);
+        assert_eq!(leading_blank_lines(b"\r\n\n\r\nGET"), 5);
+        assert_eq!(leading_blank_lines(b"\r\n\r"), 2);
     }
 
     #[test]
