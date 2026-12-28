@@ -298,7 +298,7 @@ pub extern "C" fn zirk_rt_object_new() -> *mut c_void {
         )
     };
     unsafe {
-        *(object as *mut *mut c_void) = object_descriptor();
+        crate::collector::set_descriptor(object, object_descriptor());
         object_body(object).write(ObjectBody {
             properties: Vec::new(),
             sealed: false,
@@ -352,7 +352,7 @@ pub unsafe extern "C" fn zirk_rt_dynamic_value_new(
         )
     };
     unsafe {
-        *(value as *mut *mut c_void) = dynamic_value_descriptor();
+        crate::collector::set_descriptor(value, dynamic_value_descriptor());
         dynamic_body(value).write(DynamicValueBody {
             tag,
             bytes: payload,
@@ -2254,11 +2254,9 @@ mod tests {
         assert_eq!(found, property);
 
         let mut marked = Vec::new();
-        let mut allocations = crate::collector::AllocationSet::default();
-        allocations.insert(property as usize);
-        unsafe {
-            mark_properties(instance, &allocations, &mut |value| marked.push(value));
-        }
+        crate::collector::with_space_for_tests(|space| unsafe {
+            mark_properties(instance, space, &mut |value| marked.push(value));
+        });
         assert_eq!(marked, [property]);
         drop_dead_owners(|owner| owner == instance as usize);
         assert_eq!(zirk_rt_object_length(instance), 0);

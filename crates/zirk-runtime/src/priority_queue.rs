@@ -214,7 +214,7 @@ pub unsafe extern "C" fn zirk_rt_priority_queue_new_with_layout(
         )
     };
     unsafe {
-        *(object as *mut *mut c_void) = priority_queue_descriptor();
+        crate::collector::set_descriptor(object, priority_queue_descriptor());
         body(object).write(PriorityQueueBody {
             elements: Vec::new(),
             sorted_snapshot: None,

@@ -120,12 +120,10 @@ pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
 }
 
 /// The header's field region starts right after its three fixed words
-/// (`crate::collector`'s own module doc comment: descriptor, next, size) —
+/// (`crate::collector`'s own module doc comment: descriptor, unused, size) —
 /// only that region is ever copied byte-for-byte from `source` into a fresh
-/// destination; `next`/`size` are left exactly as [`crate::memory::zirk_rt_alloc`]'s
-/// own registration already set them for the destination, never overwritten
-/// with `source`'s (which would corrupt the collector's own intrusive
-/// allocation list).
+/// destination; the size word is left as [`crate::memory::zirk_rt_alloc`]
+/// wrote it for the destination.
 const FIELD_REGION_START: usize = crate::collector::HEADER_BYTES;
 
 /// Copies one node and records it before any child is queued. Graph traversal
@@ -160,7 +158,7 @@ unsafe fn shallow_clone(
 
     // The descriptor must be valid before the next allocation:
     // `crate::collector::mark_object` reads it for every object it reaches.
-    unsafe { *(dest as *mut *mut c_void) = descriptor };
+    unsafe { crate::collector::set_descriptor(dest, descriptor) };
 
     if size > FIELD_REGION_START {
         unsafe {

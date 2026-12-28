@@ -17,14 +17,12 @@
 //! not honor it.
 //!
 //! `fase-4e-colector-mark-sweep` is that trace-based collector, real: this
-//! function now links every allocation onto [`crate::collector`]'s own
-//! intrusive all-allocations list and triggers a mark-sweep collection
+//! function takes a slot from [`crate::collector`]'s blocks and triggers a mark-sweep collection
 //! cooperatively (design D3) when the configured live-byte threshold is
 //! crossed, before serving a new allocation. `crate::collector` owns mark and
 //! sweep; this module stays the single entry point that decides an
 //! allocation happens at all and hands back zeroed memory, exactly as before.
 
-use std::alloc::{Layout, alloc_zeroed};
 use std::ffi::c_void;
 
 /// Allocates an object of `size` bytes aligned to at least `align`.
@@ -56,35 +54,19 @@ pub unsafe extern "C" fn zirk_rt_alloc(size: usize, align: usize) -> *mut c_void
     // its own: `is` compares references, and two zero-sized objects that
     // shared an address would be indistinguishable. Every real allocation is
     // already at least header-sized (`object_struct` emits the header as its
-    // first three fields), but this floor is enforced regardless: `register`
-    // unconditionally writes into the header's `next`/`size` words, so
-    // serving anything smaller would write past the allocation.
+    // first three fields), but this floor is enforced regardless: the size word
+    // is always written, so serving anything smaller would write past the
+    // allocation.
     let size = size.max(1).max(crate::collector::HEADER_BYTES);
-    let align = crate::collector::allocation_align(align);
+    crate::collector::allocation_align(align);
+    crate::collector::allocate(size)
+}
 
-    crate::collector::maybe_collect(size);
-
-    let Ok(layout) = Layout::from_size_align(size, align) else {
-        crate::failure::zirk_rt_allocation_failed()
-    };
-
-    let pointer = unsafe { alloc_zeroed(layout) };
-    if pointer.is_null() {
-        crate::failure::zirk_rt_allocation_failed()
-    }
-    let pointer = pointer as *mut c_void;
-
-    // Links this allocation onto the collector's own intrusive list and
-    // initializes its `next`/`size` header words (design D1) — the
-    // descriptor word (word 0) is left exactly as `alloc_zeroed` left it
-    // (null) until the caller's own codegen stores it right after this call
-    // returns; nothing can trigger a collection in that window (single-
-    // threaded, and a collection only ever runs at the top of this
-    // function), so a momentarily null descriptor is never observed by the
-    // collector.
-    unsafe { crate::collector::register(pointer, size) };
-
-    pointer
+/// The calling OS thread's allocation runs, for generated code that allocates
+/// inline: see [`crate::collector::blocks::ThreadHeap`].
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_thread_heap() -> *mut c_void {
+    crate::collector::blocks::thread_heap().cast()
 }
 
 /// Finds the dispatch table a descriptor holds for a contract.

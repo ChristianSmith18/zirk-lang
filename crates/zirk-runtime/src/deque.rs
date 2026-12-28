@@ -130,7 +130,7 @@ pub unsafe extern "C" fn zirk_rt_deque_new_with_union_layout(
         )
     };
     unsafe {
-        *(object as *mut *mut c_void) = deque_descriptor();
+        crate::collector::set_descriptor(object, deque_descriptor());
         body(object).write(DequeBody {
             elements: VecDeque::new(),
             reference_offsets: offsets,

@@ -154,7 +154,7 @@ pub unsafe extern "C" fn zirk_rt_map_new_with_layout(
         collection_union_roots(value_union_roots, value_union_root_word_count, value_size)
     };
     unsafe {
-        *(object as *mut *mut c_void) = map_descriptor();
+        crate::collector::set_descriptor(object, map_descriptor());
         body(object).write(MapBody {
             entries: Table::new(
                 if string_content_keys {

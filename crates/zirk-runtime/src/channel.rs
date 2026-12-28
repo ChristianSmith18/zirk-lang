@@ -165,7 +165,7 @@ pub unsafe extern "C" fn zirk_rt_chan_new(
 ) -> *mut c_void {
     let allocation_size = HEADER_BYTES + std::mem::size_of::<ChannelBody>();
     let channel = unsafe { crate::memory::zirk_rt_alloc(allocation_size, element_align.max(1)) };
-    unsafe { *(channel as *mut *mut c_void) = channel_descriptor() };
+    unsafe { crate::collector::set_descriptor(channel, channel_descriptor()) };
     let offsets = if reference_offset_count == 0 {
         Vec::new()
     } else {

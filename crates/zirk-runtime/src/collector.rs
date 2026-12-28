@@ -26,16 +26,12 @@
 //! the dispatch descriptor):
 //!
 //! ```text
-//!    [ descriptor | next | size (mark bit in the high bit) | field₁ | … ]
+//!    [ descriptor | unused | size | field₁ | … ]
 //! ```
 //!
-//! `descriptor` is written by codegen (`FunctionEmitter`'s `Alloc` case),
-//! exactly as before this change. `next` and `size` are this module's own —
-//! nothing outside the collector reads or writes them. `next` threads every
-//! live allocation onto one intrusive singly-linked list, walked by sweep.
-//! The mark bit lives in the otherwise-unused high bit of the size word:
-//! valid `Layout`s are bounded by `isize::MAX`. Keeping `next` as a pointer
-//! (rather than packing its address into an integer) preserves provenance.
+//! `descriptor` is written by codegen (`FunctionEmitter`'s `Alloc` case) or by
+//! the runtime for its own objects. `size` is what was asked for. Which objects
+//! exist and which are marked lives outside them: see [`blocks`].
 //!
 //! The descriptor itself carries one more table than it used to
 //! (`crates/zirk-codegen-llvm/src/emit.rs`'s own descriptor-building loop,
@@ -62,11 +58,13 @@ pub(crate) mod gc_mutex;
 static REGISTERED_OBJECTS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn reset_registered_object_count() {
+    blocks::forget_runs();
     REGISTERED_OBJECTS.store(0, Ordering::Relaxed);
 }
 
 pub(crate) fn registered_object_count() -> u64 {
-    REGISTERED_OBJECTS.load(Ordering::Relaxed)
+    // Other threads add theirs when they stop using the heap.
+    REGISTERED_OBJECTS.load(Ordering::Relaxed) + blocks::used_slots()
 }
 
 /// Allocation membership is indexed only by allocator-issued addresses. A
@@ -98,36 +96,35 @@ impl std::hash::Hasher for AddressHasher {
     }
 }
 
-pub(crate) type AllocationSet = HashSet<usize, std::hash::BuildHasherDefault<AddressHasher>>;
+#[path = "blocks.rs"]
+pub(crate) mod blocks;
+
+/// What the heap holds, as the marking functions of other modules see it.
+pub(crate) type AllocationSet = blocks::Space;
+
+/// Adds the objects taken from a thread's runs, or allocated on their own.
+pub(crate) fn count_objects(count: u64) {
+    if count != 0 {
+        REGISTERED_OBJECTS.fetch_add(count, Ordering::Relaxed);
+    }
+}
 
 /// Every collector allocation is aligned to at least this many bytes,
 /// regardless of what codegen actually requested for a given class'
-/// fields — which is what lets [`sweep`] `dealloc` correctly using only the
-/// `size` the header stores (design D1 names `size`, not alignment, as the
-/// header's third word). The widest field type this compiler builds today
+/// fields: slot sizes are multiples of it. The widest field type this compiler builds today
 /// is `Float128`, so 16 bytes covers every alignment codegen can ask for; a
 /// wider one later would need this constant raised, not a fourth header
 /// word, since over-aligning the base allocation never perturbs the
 /// *internal* field offsets LLVM computed independently.
 const GC_ALIGN: usize = 16;
 
-/// Word offset of `next` inside an object's header (design D1).
-const NEXT_WORD: usize = 1;
-/// Word offset of `size` inside an object's header (design D1).
-const SIZE_WORD: usize = 2;
-
 /// Byte size of the three-word header every collector allocation carries
-/// (design D1) — every real, codegen-driven allocation is already at least
-/// this large (`object_struct` always emits the header as its first three
-/// fields), but [`crate::memory::zirk_rt_alloc`] clamps up to this floor
-/// regardless: [`register`] unconditionally writes `next`/`size` into words
-/// 1 and 2, so serving anything smaller would write past the allocation.
+/// (design D1): the descriptor, an unused word and the size. Every real,
+/// codegen-driven allocation is already at least this large (`object_struct`
+/// always emits the header as its first three fields), but
+/// [`crate::memory::zirk_rt_alloc`] clamps up to this floor regardless, since
+/// the size word is always written.
 pub(crate) const HEADER_BYTES: usize = 3 * std::mem::size_of::<usize>();
-/// The mark bit hidden in the size word's high bit. `Layout` rejects sizes
-/// larger than `isize::MAX`, so this bit is clear for every valid allocation.
-const MARK_BIT: usize = 1usize << (usize::BITS - 1);
-const SIZE_MASK: usize = !MARK_BIT;
-
 /// Raw descriptors used by dynamic array/list backing buffers. They are
 /// metadata rather than collector objects, so sweep must release them with
 /// the exact layout used at allocation time.
@@ -379,16 +376,12 @@ thread_local! {
 /// races the executor's own parked workers (`ADR-019` D4) — never another
 /// executor.
 mod heap {
-    use super::c_void;
     use std::cell::RefCell;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicPtr, Ordering};
 
     pub(super) struct HeapState {
-        /// Head of the intrusive all-allocations list `next` threads through
-        /// (design D1/D6).
-        pub(super) head: *mut c_void,
-        /// Sum of every live allocation's own `size` — compared against
+        /// Bytes charged to live slots and large objects — compared against
         /// `threshold` before serving a new allocation (design D3).
         pub(super) live_bytes: usize,
         /// Bytes of live allocation allowed before a collection runs.
@@ -399,20 +392,19 @@ mod heap {
         /// Stress mode: `threshold` stays at `min_threshold`, however much
         /// survives a collection.
         pub(super) fixed_threshold: bool,
-        /// Exact base addresses of current allocations. Membership is checked
-        /// before reading a candidate object's header.
-        pub(super) allocations: super::AllocationSet,
+        /// The blocks and large objects. Membership is checked before reading
+        /// a candidate object's header.
+        pub(super) space: super::AllocationSet,
     }
 
     impl HeapState {
         fn new() -> Self {
             HeapState {
-                head: std::ptr::null_mut(),
                 live_bytes: 0,
                 threshold: super::default_threshold(),
                 min_threshold: super::default_threshold(),
                 fixed_threshold: super::stress_mode(),
-                allocations: super::AllocationSet::default(),
+                space: super::AllocationSet::default(),
             }
         }
     }
@@ -458,6 +450,10 @@ mod heap {
     /// Marks the calling thread as part of the executor's world for as long as
     /// the returned guard lives.
     pub(super) fn enter_world() -> WorldGuard {
+        if !IN_EXECUTOR_WORLD.get() {
+            // The runs held so far are of this thread's own heap.
+            super::blocks::forget_runs();
+        }
         let previous = IN_EXECUTOR_WORLD.replace(true);
         WorldGuard(previous)
     }
@@ -465,6 +461,9 @@ mod heap {
     pub(crate) struct WorldGuard(bool);
     impl Drop for WorldGuard {
         fn drop(&mut self) {
+            if !self.0 {
+                super::blocks::forget_runs();
+            }
             IN_EXECUTOR_WORLD.with(|c| c.set(self.0));
         }
     }
@@ -504,10 +503,10 @@ pub(crate) fn enter_executor_world() -> heap::WorldGuard {
     heap::enter_world()
 }
 
-/// The head of the intrusive all-allocations list, as a raw pointer.
+/// Test-only: run `f` over what the current heap holds.
 #[cfg(test)]
-fn all_objects_head() -> *mut c_void {
-    with_heap(|h| h.head)
+pub(crate) fn with_space_for_tests<R>(f: impl FnOnce(&AllocationSet) -> R) -> R {
+    with_heap(|heap| f(&heap.space))
 }
 
 /// Current live-byte total.
@@ -526,28 +525,28 @@ pub(crate) fn unpublish_executor_heap() {
 }
 pub(crate) use heap::PublishedHeap;
 
-/// Frees every allocation still on `heap`'s list — the executor calls this on
-/// its own heap right after unpublishing it, at the end of a run, so a program
-/// does not leak its whole live set until process exit (`ADR-003`'s bound is
-/// now met eagerly). No marking: at end of run nothing is a root any more.
+/// Frees every allocation of `heap` — the executor calls this on its own heap
+/// right after unpublishing it, at the end of a run, so a program does not leak
+/// its whole live set until process exit (`ADR-003`'s bound is now met
+/// eagerly). No marking: at end of run nothing is a root any more.
 pub(crate) fn free_all(heap: &mut heap::PublishedHeap) {
-    let state = heap.0.get_mut().unwrap();
-    let _ = sweep(state.head, &mut state.allocations);
-    state.head = std::ptr::null_mut();
-    state.live_bytes = 0;
-    state.allocations.clear();
+    empty(heap.0.get_mut().unwrap());
 }
 
-/// Test-only: free every object currently on the heap list (none is marked
-/// outside a collection) and zero the totals.
+/// Tears down and frees everything. Nothing is marked outside a collection, so
+/// a sweep does it.
+fn empty(heap: &mut heap::HeapState) {
+    // No run of this thread may outlive the blocks it points into.
+    blocks::forget_runs();
+    let _ = sweep(&mut heap.space);
+    heap.space.release_blocks();
+    heap.live_bytes = 0;
+}
+
+/// Test-only: free every object of the heap and zero the totals.
 #[cfg(test)]
 fn heap_hard_reset() {
-    with_heap(|heap| {
-        let _ = sweep(heap.head, &mut heap.allocations);
-        heap.head = std::ptr::null_mut();
-        heap.live_bytes = 0;
-        heap.allocations.clear();
-    });
+    with_heap(empty);
 }
 
 /// Test-only: pin the current heap's collection threshold.
@@ -603,26 +602,6 @@ unsafe fn header_word(object: *mut c_void, word: usize) -> *mut usize {
     unsafe { (object as *mut usize).add(word) }
 }
 
-#[inline]
-unsafe fn get_next(object: *mut c_void) -> *mut c_void {
-    unsafe { *((object as *mut *mut c_void).add(NEXT_WORD)) }
-}
-
-#[inline]
-unsafe fn set_next(object: *mut c_void, value: *mut c_void) {
-    unsafe { *((object as *mut *mut c_void).add(NEXT_WORD)) = value };
-}
-
-#[inline]
-unsafe fn get_size(object: *mut c_void) -> usize {
-    unsafe { get_size_raw(object) & SIZE_MASK }
-}
-
-#[inline]
-unsafe fn get_size_raw(object: *mut c_void) -> usize {
-    unsafe { *header_word(object, SIZE_WORD) }
-}
-
 /// `object`'s own header size word — [`crate::clone`]'s own read of "how
 /// many bytes does this allocation occupy", the same word [`get_size`]
 /// reads, exposed across the module boundary since the deep-clone
@@ -632,7 +611,7 @@ unsafe fn get_size_raw(object: *mut c_void) -> usize {
 ///
 /// `object` must be a live, non-null allocation this collector produced.
 pub(crate) unsafe fn object_size(object: *mut c_void) -> usize {
-    unsafe { get_size(object) }
+    unsafe { *header_word(object, blocks::OBJECT_SIZE_WORD / size_of::<usize>()) }
 }
 
 /// `object`'s own header descriptor word (word 0) — [`crate::clone`]'s own
@@ -650,27 +629,7 @@ pub(crate) unsafe fn object_descriptor(object: *mut c_void) -> *mut c_void {
 /// Runtime handle ABIs use this before inspecting a managed object supplied by
 /// generated code.
 pub(crate) fn is_managed_allocation(object: *mut c_void) -> bool {
-    !object.is_null() && with_heap(|heap| heap.allocations.contains(&(object as usize)))
-}
-
-#[inline]
-unsafe fn set_size(object: *mut c_void, value: usize) {
-    unsafe { *header_word(object, SIZE_WORD) = value & SIZE_MASK };
-}
-
-#[inline]
-unsafe fn mark_object(object: *mut c_void) {
-    unsafe { *header_word(object, SIZE_WORD) |= MARK_BIT };
-}
-
-#[inline]
-fn is_marked(object: *mut c_void) -> bool {
-    unsafe { get_size_raw(object) & MARK_BIT != 0 }
-}
-
-#[inline]
-fn next_ptr(object: *mut c_void) -> *mut c_void {
-    unsafe { get_next(object) }
+    !object.is_null() && with_heap(|heap| heap.space.contains(&(object as usize)))
 }
 
 /// Reads a class descriptor's own GC-field-offset table
@@ -982,6 +941,16 @@ mod stw {
             "only an InNative GC mutator may resume"
         );
         participant_mut(&mut gate, id).state = ParticipantState::Running;
+    }
+
+    /// Whether mutator `id` is parked at a safepoint or in a blocked section.
+    /// While a collection runs it can leave neither.
+    pub(super) fn is_quiescent(id: u64) -> bool {
+        GATE.lock()
+            .unwrap()
+            .participants
+            .get(&id)
+            .is_some_and(|participant| participant.state != ParticipantState::Running)
     }
 
     pub(super) fn has_participants() -> bool {
@@ -1320,6 +1289,8 @@ impl MutatorRegistration {
 
 impl Drop for MutatorRegistration {
     fn drop(&mut self) {
+        // While still registered and running: no collection is under way.
+        blocks::forget_runs();
         stw::unregister(self.id);
         MUTATOR_ID.set(None);
         BOOTSTRAP_FRAMES.with(|frames| frames.borrow_mut().clear());
@@ -1361,6 +1332,8 @@ pub(crate) fn register_managed_mutator() -> MutatorRegistration {
         "mutator already registered on this thread"
     );
     let world = enter_executor_world();
+    // Runs taken before this thread was a mutator are not known to be one's.
+    blocks::forget_runs();
     let roots = BOOTSTRAP_FRAMES.with(|frames| frames.as_ptr());
     let id = stw::register(roots);
     MUTATOR_ID.set(Some(id));
@@ -1439,39 +1412,106 @@ pub(crate) fn safepoint_poll() {
     }
 }
 
-/// Links a freshly allocated object onto the intrusive all-allocations
-/// list and initializes its `next`/`size` header words (design D1) —
-/// called by [`crate::memory::zirk_rt_alloc`] right after the underlying
-/// allocation succeeds, before it stores the descriptor into word 0.
+/// Returns `size` zeroed bytes, `size` at least [`HEADER_BYTES`], with the size
+/// word written. May collect first.
+pub(crate) fn allocate(size: usize) -> *mut c_void {
+    let object = match blocks::class_of(size) {
+        Some(class) => loop {
+            if let Some(slot) = blocks::bump(class) {
+                break slot as *mut c_void;
+            }
+            refill(class);
+        },
+        None => {
+            maybe_collect(size);
+            count_objects(1);
+            with_heap(|heap| {
+                heap.live_bytes += size;
+                heap.space.allocate_large(size)
+            })
+        }
+    };
+    // SAFETY: the object is at least a header long.
+    unsafe { *header_word(object, blocks::OBJECT_SIZE_WORD / size_of::<usize>()) = size };
+    object
+}
+
+/// Takes a new run of `class` for this thread, collecting first if its first
+/// slot would cross the threshold. The run never charges more than what is left
+/// under the threshold, beyond that one slot.
+#[cold]
+fn refill(class: usize) {
+    maybe_collect(blocks::CLASS_SIZES[class]);
+    with_heap(|heap| {
+        let budget = heap.threshold.saturating_sub(heap.live_bytes);
+        heap.live_bytes += blocks::take_run(&mut heap.space, class, budget, MUTATOR_ID.get());
+    });
+    blocks::zero_run(class);
+}
+
+/// Stores a fresh object's descriptor, recording the teardown that objects of
+/// this kind owe when they die. The runtime's own objects get theirs here;
+/// generated code writes a class descriptor, which owes none.
 ///
 /// # Safety
 ///
-/// `object` must be a fresh, zeroed allocation of at least `size` bytes,
-/// not yet reachable from any root.
-pub(crate) unsafe fn register(object: *mut c_void, size: usize) {
-    with_heap(|heap| {
-        let head = heap.head;
-        unsafe {
-            // Store the link as a pointer to retain allocator provenance.
-            set_next(object, head);
-            set_size(object, size);
+/// `object` must be a fresh allocation of this thread's heap.
+pub(crate) unsafe fn set_descriptor(object: *mut c_void, descriptor: *mut c_void) {
+    unsafe { *(object as *mut *mut c_void) = descriptor };
+    if owes_teardown(descriptor) {
+        with_heap(|heap| heap.space.set_teardown(object as usize));
+    }
+}
+
+/// How to release what an object of this kind holds outside the heap.
+fn native_drop(descriptor: *mut c_void) -> Option<unsafe fn(*mut c_void)> {
+    let is = |other: *mut c_void| std::ptr::eq(descriptor, other);
+    Some(match () {
+        () if is(crate::channel::channel_descriptor()) => crate::channel::drop_body,
+        () if is(gc_mutex::descriptor()) => gc_mutex::drop_object,
+        () if is(crate::list::list_descriptor()) => crate::list::drop_body,
+        () if is(crate::map::map_descriptor()) => crate::map::drop_body,
+        () if is(crate::object::object_descriptor()) => crate::object::drop_object_body,
+        () if is(crate::object::dynamic_value_descriptor()) => {
+            crate::object::drop_dynamic_value_body
         }
-        heap.head = object;
-        heap.live_bytes += size;
-        heap.allocations.insert(object as usize);
-    });
-    REGISTERED_OBJECTS.fetch_add(1, Ordering::Relaxed);
+        () if is(crate::set::set_descriptor()) => crate::set::drop_body,
+        () if is(crate::deque::deque_descriptor()) => crate::deque::drop_body,
+        () if is(crate::priority_queue::priority_queue_descriptor()) => {
+            crate::priority_queue::drop_body
+        }
+        () => return None,
+    })
+}
+
+fn owes_teardown(descriptor: *mut c_void) -> bool {
+    native_drop(descriptor).is_some()
+        || (DYNAMIC_DESCRIPTORS_LEN.load(Ordering::Relaxed) != 0
+            && DYNAMIC_DESCRIPTORS
+                .get_or_init(Mutex::default)
+                .lock()
+                .expect("dynamic descriptor registry poisoned")
+                .contains_key(&(descriptor as usize)))
+}
+
+/// Releases what a dead object holds outside the heap.
+///
+/// # Safety
+///
+/// `object` must be a dead object of the heap being swept, not freed yet.
+unsafe fn teardown(object: *mut c_void) {
+    let descriptor = unsafe { object_descriptor(object) };
+    let drop = native_drop(descriptor);
+    unsafe { release_dynamic_descriptor(descriptor) };
+    if let Some(drop) = drop {
+        unsafe { drop(object) };
+    }
 }
 
 /// The alignment every collector allocation actually uses: always exactly
 /// [`GC_ALIGN`], regardless of `requested` — not `requested.max(GC_ALIGN)`.
-/// Design D1 stores only `size` in the header, not the alignment a
-/// particular class asked for, so [`sweep`]'s `dealloc` has no way to
-/// recover anything wider than a single fixed constant known at both ends;
-/// pinning every allocation to that one constant (rather than letting it
-/// float upward with `requested`) is what keeps allocation and
-/// deallocation's `Layout`s provably identical without a fourth header
-/// word. `GC_ALIGN` (16 bytes) already covers every alignment this
+/// Slot sizes are multiples of it and a large object's `Layout` uses it, so
+/// no alignment is recorded per object. `GC_ALIGN` (16 bytes) already covers every alignment this
 /// compiler's own types can demand (see its own doc comment) — the debug
 /// assertion is what would catch it the day that stops being true, instead
 /// of silently under-aligning.
@@ -1503,18 +1543,19 @@ fn collect_with(walk_mutator_chains: bool) {
     // registered thread is parked or in the stable native-call state, so no
     // participant mutates the list or object headers during mark/sweep.
     with_heap(|heap| {
-        mark(walk_mutator_chains, &heap.allocations);
-        clear_dead_weak_cells(heap.head);
-        let (survivors, live_bytes) = sweep(heap.head, &mut heap.allocations);
-        heap.head = survivors;
-        heap.live_bytes = live_bytes;
+        blocks::retire_all(&mut heap.space, stw::is_quiescent);
+        let weak_cells = mark(walk_mutator_chains, &heap.space);
+        clear_dead_weak_cells(&heap.space, &weak_cells);
+        heap.live_bytes = sweep(&mut heap.space);
         if !heap.fixed_threshold {
-            heap.threshold = next_threshold(heap.min_threshold, live_bytes);
+            heap.threshold = next_threshold(heap.min_threshold, heap.live_bytes);
         }
     });
 }
 
-fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
+/// Marks everything reachable and returns the live WeakCells.
+fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) -> Vec<*mut c_void> {
+    let mut weak_cells = Vec::new();
     let pending = std::cell::RefCell::new(Vec::new());
     let mut enqueue = |object| enqueue_candidate(&pending, allocations, object);
 
@@ -1564,21 +1605,12 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
         loop {
             let object = { pending.borrow_mut().pop() };
             let Some(object) = object else { break };
-            // Every worklist entry was membership-checked by enqueue_candidate.
-            // The heap is stable for the duration of this stop-the-world/inline
-            // collection, so no allocation can be freed between enqueue and
-            // this header read; a second hash lookup here only duplicates the
-            // exact-address safety check.
-            if is_marked(object) {
-                continue;
-            }
-            unsafe { mark_object(object) };
-
             let descriptor = unsafe { *(object as *mut *mut c_void) };
             unsafe { crate::array::mark_union_entries(object, descriptor, &mut enqueue) };
 
             // WeakCell is a live object but its target is deliberately weak.
             if std::ptr::eq(descriptor, weak_cell_descriptor()) {
+                weak_cells.push(object);
                 continue;
             }
             if std::ptr::eq(descriptor, crate::channel::channel_descriptor()) {
@@ -1637,8 +1669,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
 
         let mut added_exception_edge = false;
         crate::exceptions::visit_owned_edges(|owner, edge| {
-            if allocations.contains(&(owner as usize))
-                && is_marked(owner)
+            if allocations.is_marked(owner as usize)
                 && visited_exception_edges.insert((owner as usize, edge as usize))
             {
                 enqueue_candidate(&pending, allocations, edge);
@@ -1649,6 +1680,7 @@ fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
             break;
         }
     }
+    weak_cells
 }
 
 /// Marks everything one shadow-stack frame holds: its reference slots and the
@@ -1757,10 +1789,7 @@ fn enqueue_candidate(
     allocations: &AllocationSet,
     object: *mut c_void,
 ) {
-    if object.is_null() {
-        return;
-    }
-    if !allocations.contains(&(object as usize)) {
+    if !allocations.mark(object as usize) {
         return;
     }
     let mut pending = pending.borrow_mut();
@@ -1776,11 +1805,9 @@ fn enqueue_candidate(
 /// must never observe reclaimed memory, by construction, not by a race
 /// against `dealloc`.
 ///
-/// Walks the same intrusive all-allocations list [`sweep`] does, once, but
-/// skips the walk entirely when no `Weak<T>` has ever been allocated in the
-/// running program (design's own risk mitigation) — a program that never
-/// uses `Weak<T>` pays only [`weak_cell_ever_allocated`]'s own check.
-fn clear_dead_weak_cells(list_head: *mut c_void) {
+/// The cells are those the mark traced; the walk is skipped entirely when no
+/// `Weak<T>` has ever been allocated in the running program.
+fn clear_dead_weak_cells(space: &AllocationSet, cells: &[*mut c_void]) {
     if !weak_cell_ever_allocated() {
         return;
     }
@@ -1788,84 +1815,30 @@ fn clear_dead_weak_cells(list_head: *mut c_void) {
     #[cfg(test)]
     tests::note_clear_dead_weak_cells_ran();
 
-    let mut current = list_head;
-    while !current.is_null() {
-        let next_object = next_ptr(current);
-
-        if is_marked(current) {
-            let descriptor = unsafe { *(current as *mut *mut c_void) };
-            if descriptor == weak_cell_descriptor() {
-                let target = unsafe { get_weak_target(current) };
-                if !target.is_null() && !is_marked(target) {
-                    unsafe { set_weak_target(current, std::ptr::null_mut()) };
-                }
-            }
+    for &cell in cells {
+        let target = unsafe { get_weak_target(cell) };
+        if !target.is_null() && !space.is_marked(target as usize) {
+            unsafe { set_weak_target(cell, std::ptr::null_mut()) };
         }
-
-        current = next_object;
     }
 }
 
-fn sweep(list_head: *mut c_void, allocations: &mut AllocationSet) -> (*mut c_void, usize) {
-    let mut current = list_head;
-    let mut survivors: *mut c_void = std::ptr::null_mut();
-    let mut live_bytes = 0usize;
-
+/// Frees what is not marked and returns the bytes that stay allocated.
+fn sweep(space: &mut AllocationSet) -> usize {
     // Before anything is freed, so that no address is reused while a side
     // table still speaks of the object that had it.
-    let is_dead = |owner: usize| allocations.contains(&owner) && !is_marked(owner as *mut c_void);
-    crate::exceptions::drop_dead_owners(is_dead);
-    crate::object::drop_dead_owners(is_dead);
-
-    while !current.is_null() {
-        let next_object = next_ptr(current);
-
-        if is_marked(current) {
-            // Relinks `current` onto the survivors list being built, in the
-            // process clearing its size-word mark bit for the next cycle.
-            let size = unsafe { get_size(current) };
-            unsafe { set_next(current, survivors) };
-            unsafe { set_size(current, size) };
-            survivors = current;
-            live_bytes += size;
-        } else {
-            let size = unsafe { get_size(current) };
-            let descriptor = unsafe { object_descriptor(current) };
-            unsafe { release_dynamic_descriptor(descriptor) };
-            // A channel owns Rust collections after its three-word GC header.
-            // Run their destructor before freeing the raw collector block.
-            if std::ptr::eq(descriptor, crate::channel::channel_descriptor()) {
-                unsafe { crate::channel::drop_body(current) };
-            } else if std::ptr::eq(descriptor, gc_mutex::descriptor()) {
-                unsafe { gc_mutex::drop_object(current) };
-            } else if std::ptr::eq(descriptor, crate::list::list_descriptor()) {
-                unsafe { crate::list::drop_body(current) };
-            } else if std::ptr::eq(descriptor, crate::map::map_descriptor()) {
-                unsafe { crate::map::drop_body(current) };
-            } else if std::ptr::eq(descriptor, crate::object::object_descriptor()) {
-                unsafe { crate::object::drop_object_body(current) };
-            } else if std::ptr::eq(descriptor, crate::object::dynamic_value_descriptor()) {
-                unsafe { crate::object::drop_dynamic_value_body(current) };
-            } else if std::ptr::eq(descriptor, crate::set::set_descriptor()) {
-                unsafe { crate::set::drop_body(current) };
-            } else if std::ptr::eq(descriptor, crate::deque::deque_descriptor()) {
-                unsafe { crate::deque::drop_body(current) };
-            } else if std::ptr::eq(
-                descriptor,
-                crate::priority_queue::priority_queue_descriptor(),
-            ) {
-                unsafe { crate::priority_queue::drop_body(current) };
-            }
-            let layout = Layout::from_size_align(size, GC_ALIGN)
-                .expect("this is the exact layout `zirk_rt_alloc` used to allocate it");
-            unsafe { dealloc(current as *mut u8, layout) };
-            allocations.remove(&(current as usize));
-        }
-
-        current = next_object;
-    }
-
-    (survivors, live_bytes)
+    crate::exceptions::drop_dead_owners(|owner| space.is_dead(owner));
+    crate::object::drop_dead_owners(|owner| space.is_dead(owner));
+    space.sweep(
+        |object| unsafe { teardown(object) },
+        |object| {
+            let descriptor = unsafe { object_descriptor(object) };
+            assert!(
+                !owes_teardown(descriptor),
+                "a dead object owes a teardown that was never recorded"
+            );
+        },
+    )
 }
 
 /// Test-only support for `crate::clone`'s own synthetic-object tests
@@ -1875,7 +1848,6 @@ fn sweep(list_head: *mut c_void, allocations: &mut AllocationSet) -> (*mut c_voi
 #[cfg(test)]
 pub(crate) mod test_support {
     use super::*;
-    use std::alloc::alloc_zeroed;
 
     /// The one process-wide lock every collector-touching test holds for its
     /// whole body. The heap list, the live-byte total and the WeakCell
@@ -1902,12 +1874,8 @@ pub(crate) mod test_support {
         descriptor: *const c_void,
         extra_bytes: usize,
     ) -> *mut c_void {
-        let size = HEADER_BYTES + extra_bytes;
-        let align = allocation_align(std::mem::align_of::<usize>());
-        let layout = Layout::from_size_align(size, align).unwrap();
-        let object = unsafe { alloc_zeroed(layout) } as *mut c_void;
-        unsafe { *(object as *mut *mut c_void) = descriptor as *mut c_void };
-        unsafe { register(object, size) };
+        let object = allocate(HEADER_BYTES + extra_bytes);
+        unsafe { set_descriptor(object, descriptor as *mut c_void) };
         object
     }
 
@@ -1936,7 +1904,8 @@ pub(crate) mod test_support {
     }
 
     pub(crate) fn is_live_for_tests(object: *mut c_void) -> bool {
-        with_heap(|heap| heap.allocations.contains(&(object as usize)))
+        blocks::forget_runs();
+        with_heap(|heap| heap.space.contains(&(object as usize)))
     }
 
     /// Resets every piece of this thread's own collector state to a fresh
@@ -1965,7 +1934,6 @@ pub(crate) use test_support::{
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::alloc::alloc_zeroed;
 
     #[test]
     fn union_gc_root_visits_only_the_active_alternatives_references() {
@@ -2986,13 +2954,15 @@ mod tests {
     /// fields beyond the header — enough to exercise the collector without
     /// going through codegen at all.
     unsafe fn synthetic_object(descriptor: *const c_void, extra_bytes: usize) -> *mut c_void {
-        let size = HEADER_BYTES + extra_bytes;
-        let align = allocation_align(std::mem::align_of::<usize>());
-        let layout = Layout::from_size_align(size, align).unwrap();
-        let object = unsafe { alloc_zeroed(layout) } as *mut c_void;
-        unsafe { *(object as *mut *mut c_void) = descriptor as *mut c_void };
-        unsafe { register(object, size) };
+        let object = allocate(HEADER_BYTES + extra_bytes);
+        unsafe { set_descriptor(object, descriptor as *mut c_void) };
         object
+    }
+
+    /// The bytes the heap charges for `object`: its whole slot.
+    unsafe fn charged(object: *mut c_void) -> usize {
+        let size = unsafe { object_size(object) };
+        blocks::class_of(size).map_or(size, |class| blocks::CLASS_SIZES[class])
     }
 
     /// A descriptor whose only content this test cares about is the
@@ -3061,7 +3031,7 @@ mod tests {
             0,
             "a cycle with no root must be fully collected"
         );
-        assert!(all_objects_head().is_null());
+        assert_eq!(live_bytes_total(), 0);
     }
 
     #[test]
@@ -3077,7 +3047,7 @@ mod tests {
         collect();
         assert_eq!(
             live_bytes_total(),
-            unsafe { get_size(object) },
+            unsafe { charged(object) },
             "a rooted object must survive collection"
         );
         zirk_rt_pop_frame();
@@ -3112,7 +3082,7 @@ mod tests {
 
             let descriptor = descriptor_with_fields(&[]);
             let object = unsafe { synthetic_object(descriptor.as_ptr() as *const c_void, 0) };
-            let size = unsafe { get_size(object) };
+            let size = unsafe { charged(object) };
 
             // Root the object through a pushed frame — routed to *this task's*
             // chain by the executor.
@@ -3169,7 +3139,7 @@ mod tests {
             collect();
             assert_eq!(
                 live_bytes_total(),
-                get_size(parent) + get_size(leaf),
+                charged(parent) + charged(leaf),
                 "a field reached transitively through a root must survive too"
             );
             zirk_rt_pop_frame();
@@ -3209,7 +3179,7 @@ mod tests {
         // Below the threshold: no collection, nothing to reclaim yet since
         // nothing is unreachable.
         maybe_collect(8);
-        assert!(all_objects_head().is_null());
+        assert_eq!(live_bytes_total(), 0);
 
         let descriptor = descriptor_with_fields(&[]);
         unsafe { synthetic_object(descriptor.as_ptr() as *const c_void, 0) };
@@ -3296,7 +3266,7 @@ mod tests {
             );
             assert_eq!(
                 live_bytes_total(),
-                get_size(cell),
+                charged(cell),
                 "only the WeakCell itself should remain live; its collected referent's bytes \
                  must be gone from the live total"
             );
@@ -3317,7 +3287,7 @@ mod tests {
                 0,
                 "an unrooted WeakCell is an ordinary allocation once nothing reaches it"
             );
-            assert!(all_objects_head().is_null());
+            assert_eq!(live_bytes_total(), 0);
         }
     }
 
@@ -3342,6 +3312,109 @@ mod tests {
             );
             zirk_rt_pop_frame();
         }
+    }
+
+    #[test]
+    fn only_the_first_byte_of_a_slot_is_an_object() {
+        let _guard = reset_state();
+        let object = allocate(64);
+        let large = allocate(100_000);
+        for base in [object, large] {
+            assert!(is_managed_allocation(base));
+            assert!(!is_managed_allocation(unsafe { base.byte_add(8) }));
+        }
+        let literal = [0usize; 4];
+        assert!(!is_managed_allocation(literal.as_ptr().cast_mut().cast()));
+        reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_large_object_is_charged_what_it_asked_for_and_freed_when_it_dies() {
+        let _guard = reset_state();
+        set_threshold_bytes(usize::MAX / 2);
+        let large = allocate(100_001);
+        assert_eq!(live_bytes_total(), 100_001);
+        collect();
+        assert_eq!(live_bytes_total(), 0);
+        assert!(!is_managed_allocation(large));
+    }
+
+    #[test]
+    fn a_reused_slot_does_not_inherit_a_teardown() {
+        let _guard = reset_state();
+        set_threshold_bytes(usize::MAX / 2);
+        let descriptor = descriptor_with_fields(&[]);
+        let size = 256;
+        let first = allocate(size);
+        with_heap(|heap| heap.space.set_teardown(first as usize));
+        collect();
+        // The same slot comes back, without the teardown of its first owner.
+        let again = unsafe { synthetic_object(descriptor.as_ptr().cast(), size - HEADER_BYTES) };
+        assert_eq!(again, first);
+        with_heap(|heap| assert!(!heap.space.owes_teardown(again as usize)));
+        reset_state_for_tests();
+    }
+
+    #[test]
+    fn every_allocation_is_counted_once_whatever_run_it_came_from() {
+        let _guard = reset_state();
+        set_threshold_bytes(4096);
+        reset_registered_object_count();
+        for _ in 0..1_000 {
+            allocate(40);
+        }
+        allocate(100_000);
+        assert_eq!(registered_object_count(), 1_001);
+        collect();
+        assert_eq!(registered_object_count(), 1_001);
+        reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_collection_takes_back_the_run_of_a_parked_mutator() {
+        let _guard = reset_state();
+        let _gc_world = crate::executor::lock_gc_world_for_test();
+        let mut heap = PublishedHeap::new();
+        publish_executor_heap(&mut *heap as *mut _);
+        let world = enter_executor_world();
+        let (ready_tx, ready_rx) = std::sync::mpsc::channel();
+        let (resume_tx, resume_rx) = std::sync::mpsc::channel();
+        let worker = std::thread::spawn(move || {
+            // Allocating before registering must not leave a run behind that a
+            // collection would take for a running thread's.
+            let world = enter_executor_world();
+            allocate(40);
+            let mutator = register_managed_mutator();
+            let mut kept = allocate(40);
+            let mut roots = [(&raw mut kept).cast::<c_void>()];
+            unsafe { zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+            let native = mutator.enter_blocking_native();
+            ready_tx.send(kept as usize).unwrap();
+            resume_rx.recv().unwrap();
+            drop(native);
+            // The run was taken back, so this comes from a new one.
+            let next = allocate(40);
+            assert_ne!(next, kept);
+            assert!(is_managed_allocation(kept));
+            zirk_rt_pop_frame();
+            drop(mutator);
+            drop(world);
+        });
+        let kept = ready_rx.recv().unwrap();
+        stw::request_collection();
+        stw::coordinate(collect_stw);
+        with_heap(|heap| {
+            assert!(heap.space.contains(&kept));
+            assert!(
+                !heap.space.contains(&(kept + 48)),
+                "an unused slot of the run"
+            );
+        });
+        resume_tx.send(()).unwrap();
+        worker.join().unwrap();
+        unpublish_executor_heap();
+        free_all(&mut heap);
+        drop(world);
     }
 
     #[test]

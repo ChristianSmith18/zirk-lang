@@ -1,0 +1,708 @@
+//! Where collector objects live: blocks of one size class each, the runs of
+//! free slots that threads allocate from, and the large objects.
+//!
+//! # Blocks
+//!
+//! A block is [`BLOCK_BYTES`] long and aligned to its length. It starts with a
+//! [`BlockHeader`] and holds equal slots from [`FIRST_SLOT`] on. Whether a slot
+//! is allocated, reached by the current collection, or owes a teardown is a bit
+//! in the header, so a sweep reads no dead object.
+//!
+//! # Runs
+//!
+//! A thread never allocates from a block directly. It takes a run of adjacent
+//! free slots, whose allocation bits are set and whose memory is zeroed when it
+//! is taken, and then only advances a cursor: see [`ThreadHeap`]. Several
+//! threads can hold runs of one block.
+//!
+//! Every function that reads or writes a header needs the heap's lock or a
+//! stopped world.
+
+use crate::collector::AddressHasher;
+use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
+use std::cell::{Cell, UnsafeCell};
+use std::collections::HashMap;
+use std::ffi::c_void;
+use std::sync::atomic::{AtomicPtr, AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
+
+pub(crate) const BLOCK_BYTES: usize = 1 << 16;
+/// Offset of the first slot, past the header.
+const FIRST_SLOT: usize = 1024;
+
+/// Number of size classes of small objects.
+pub(crate) const CLASS_COUNT: usize = 31;
+/// The slot size of each class: steps of 16 bytes up to 128, then four per
+/// doubling.
+pub(crate) const CLASS_SIZES: [usize; CLASS_COUNT] = [
+    32, 48, 64, 80, 96, 112, 128, 160, 192, 224, 256, 320, 384, 448, 512, 640, 768, 896, 1024,
+    1280, 1536, 1792, 2048, 2560, 3072, 3584, 4096, 5120, 6144, 7168, 8192,
+];
+/// Anything larger is allocated on its own.
+const LARGEST_SLOT: usize = CLASS_SIZES[CLASS_COUNT - 1];
+
+/// The class of each size, indexed by `size.div_ceil(16)`.
+const CLASS_OF: [u8; LARGEST_SLOT / 16 + 1] = {
+    let mut table = [0u8; LARGEST_SLOT / 16 + 1];
+    let mut units = 0;
+    let mut class = 0;
+    while units < table.len() {
+        if units * 16 > CLASS_SIZES[class] {
+            class += 1;
+        }
+        table[units] = class as u8;
+        units += 1;
+    }
+    table
+};
+
+/// The class that serves `size` bytes, or `None` for a large object.
+#[inline]
+pub(crate) fn class_of(size: usize) -> Option<usize> {
+    (size <= LARGEST_SLOT).then(|| usize::from(CLASS_OF[size.div_ceil(16)]))
+}
+
+const MAX_SLOTS: usize = (BLOCK_BYTES - FIRST_SLOT) / CLASS_SIZES[0];
+const WORDS: usize = MAX_SLOTS.div_ceil(64);
+/// The longest run a thread takes, in bytes. A thread's first run of a class is
+/// [`FIRST_RUN_BYTES`] long, and each refill doubles it up to this.
+const LARGEST_RUN_BYTES: usize = 16 << 10;
+const FIRST_RUN_BYTES: usize = 512;
+
+#[repr(C)]
+struct BlockHeader {
+    slot_size: usize,
+    slots: usize,
+    class: usize,
+    /// `ceil(2^32 / slot_size)`, to divide an offset by the slot size.
+    reciprocal: u64,
+    /// The first bitmap word that may still hold a free slot.
+    search: usize,
+    allocated: [u64; WORDS],
+    marked: [Cell<u64>; WORDS],
+    /// Slots whose object must be torn down when it dies.
+    teardown: [Cell<u64>; WORDS],
+}
+
+const _: () = assert!(size_of::<BlockHeader>() <= FIRST_SLOT && FIRST_SLOT.is_multiple_of(16));
+
+/// The page map: which heap, if any, has a block in each [`BLOCK_BYTES`]
+/// stretch of the address space. Two loads answer whether a pointer can be a
+/// small object, on any platform and without reserving address space.
+const LEAF_BITS: u32 = 16;
+/// Owning heap ids; zero where there is no block.
+type Leaf = [AtomicU64; 1 << LEAF_BITS];
+static PAGE_MAP: [AtomicPtr<Leaf>; 1 << LEAF_BITS] =
+    [const { AtomicPtr::new(std::ptr::null_mut()) }; 1 << LEAF_BITS];
+
+/// The page map entry for `address`, or `None` where no block ever was.
+#[inline]
+fn map_entry(address: usize) -> Option<&'static AtomicU64> {
+    let key = address / BLOCK_BYTES;
+    let leaf = PAGE_MAP.get(key >> LEAF_BITS)?.load(Ordering::Acquire);
+    // SAFETY: a leaf, once published, is never freed.
+    unsafe { leaf.as_ref() }.map(|leaf| &leaf[key & ((1 << LEAF_BITS) - 1)])
+}
+
+fn publish_block(block: *mut BlockHeader, heap: u64) {
+    let key = block as usize / BLOCK_BYTES;
+    let Some(root) = PAGE_MAP.get(key >> LEAF_BITS) else {
+        crate::failure::fatal("internal error: the heap lies outside the collector's address map")
+    };
+    if root.load(Ordering::Acquire).is_null() {
+        let layout = Layout::new::<Leaf>();
+        // SAFETY: an all-zero leaf says there is no block anywhere in it.
+        let leaf = unsafe { alloc_zeroed(layout) }.cast::<Leaf>();
+        if leaf.is_null() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+        if root
+            .compare_exchange(
+                std::ptr::null_mut(),
+                leaf,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_err()
+        {
+            // SAFETY: nobody else saw this leaf.
+            unsafe { dealloc(leaf.cast(), layout) };
+        }
+    }
+    if let Some(entry) = map_entry(block as usize) {
+        entry.store(heap, Ordering::Release);
+    }
+}
+
+fn block_layout() -> Layout {
+    Layout::from_size_align(BLOCK_BYTES, BLOCK_BYTES).expect("block layout")
+}
+
+/// A large object's own record.
+struct Large {
+    size: usize,
+    marked: Cell<bool>,
+    teardown: Cell<bool>,
+}
+
+fn large_layout(size: usize) -> Layout {
+    Layout::from_size_align(size, 16)
+        .unwrap_or_else(|_| crate::failure::zirk_rt_allocation_failed())
+}
+
+/// Where a live pointer's bits are.
+enum Slot<'a> {
+    Small(&'a BlockHeader, usize),
+    Large(&'a Large),
+}
+
+static NEXT_HEAP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// One heap's blocks and large objects.
+pub(crate) struct Space {
+    id: u64,
+    blocks: Vec<*mut BlockHeader>,
+    /// Blocks of each class that may have a free slot.
+    partial: [Vec<*mut BlockHeader>; CLASS_COUNT],
+    /// Blocks with no allocated slot, ready for any class.
+    empty: Vec<*mut BlockHeader>,
+    large: HashMap<usize, Large, std::hash::BuildHasherDefault<AddressHasher>>,
+}
+
+impl Default for Space {
+    fn default() -> Self {
+        Space {
+            id: NEXT_HEAP_ID.fetch_add(1, Ordering::Relaxed),
+            blocks: Vec::new(),
+            partial: std::array::from_fn(|_| Vec::new()),
+            empty: Vec::new(),
+            large: HashMap::default(),
+        }
+    }
+}
+
+impl Space {
+    /// The block `address` is an allocated slot of, and which one. Only the
+    /// first byte of a slot counts: a pointer into an object is not the object.
+    #[inline]
+    fn small(&self, address: usize) -> Option<(&BlockHeader, usize)> {
+        if map_entry(address)?.load(Ordering::Acquire) != self.id {
+            return None;
+        }
+        // SAFETY: this heap has a block there, which only it releases, after
+        // removing it from the map.
+        let block = unsafe { &*((address / BLOCK_BYTES * BLOCK_BYTES) as *const BlockHeader) };
+        let offset = (address % BLOCK_BYTES).checked_sub(FIRST_SLOT)?;
+        let index = ((offset as u64 * block.reciprocal) >> 32) as usize;
+        let exact = index * block.slot_size == offset && index < block.slots;
+        (exact && block.allocated[index / 64] >> (index % 64) & 1 != 0).then_some((block, index))
+    }
+
+    #[inline]
+    fn slot(&self, address: usize) -> Option<Slot<'_>> {
+        match self.small(address) {
+            Some((block, index)) => Some(Slot::Small(block, index)),
+            None if self.large.is_empty() => None,
+            None => self.large.get(&address).map(Slot::Large),
+        }
+    }
+
+    /// Whether `address` is the base of an object of this heap. A slot of a run
+    /// that no allocation has used yet counts too: it is all zero.
+    pub(crate) fn contains(&self, address: &usize) -> bool {
+        self.slot(*address).is_some()
+    }
+
+    /// Marks the object at `address`. True if it is one and was not marked.
+    #[inline]
+    pub(crate) fn mark(&self, address: usize) -> bool {
+        match self.slot(address) {
+            Some(Slot::Small(block, index)) => {
+                let word = &block.marked[index / 64];
+                let bit = 1u64 << (index % 64);
+                let before = word.get();
+                word.set(before | bit);
+                before & bit == 0
+            }
+            Some(Slot::Large(large)) => !large.marked.replace(true),
+            None => false,
+        }
+    }
+
+    pub(crate) fn is_marked(&self, address: usize) -> bool {
+        match self.slot(address) {
+            Some(Slot::Small(block, index)) => {
+                block.marked[index / 64].get() >> (index % 64) & 1 != 0
+            }
+            Some(Slot::Large(large)) => large.marked.get(),
+            None => false,
+        }
+    }
+
+    /// Whether `address` is an object this collection did not reach.
+    pub(crate) fn is_dead(&self, address: usize) -> bool {
+        self.contains(&address) && !self.is_marked(address)
+    }
+
+    /// Records that the object at `address` must be torn down when it dies.
+    pub(crate) fn set_teardown(&self, address: usize) {
+        match self.slot(address) {
+            Some(Slot::Small(block, index)) => {
+                let word = &block.teardown[index / 64];
+                word.set(word.get() | 1 << (index % 64));
+            }
+            Some(Slot::Large(large)) => large.teardown.set(true),
+            None => crate::failure::fatal(
+                "internal error: a teardown was recorded for something the heap does not hold",
+            ),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn owes_teardown(&self, address: usize) -> bool {
+        match self.slot(address) {
+            Some(Slot::Small(block, index)) => {
+                block.teardown[index / 64].get() >> (index % 64) & 1 != 0
+            }
+            Some(Slot::Large(large)) => large.teardown.get(),
+            None => false,
+        }
+    }
+
+    /// Allocates `size` zeroed bytes on their own.
+    pub(crate) fn allocate_large(&mut self, size: usize) -> *mut c_void {
+        // SAFETY: `size` is larger than a slot, so it is not zero.
+        let object = unsafe { alloc_zeroed(large_layout(size)) };
+        if object.is_null() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+        self.large.insert(
+            object as usize,
+            Large {
+                size,
+                marked: Cell::new(false),
+                teardown: Cell::new(false),
+            },
+        );
+        object.cast()
+    }
+
+    /// Takes up to `want` adjacent free slots of `class`, sets their allocation
+    /// bits and returns the first one's address and how many they are. The
+    /// memory still holds what was there.
+    pub(crate) fn take_run(&mut self, class: usize, want: usize) -> (usize, usize) {
+        loop {
+            let Some(&block) = self.partial[class].last() else {
+                let block = self.empty.pop().unwrap_or_else(|| self.new_block());
+                // SAFETY: the block is this heap's and has no allocated slot.
+                unsafe { self.format(block, class) };
+                self.partial[class].push(block);
+                continue;
+            };
+            // SAFETY: the heap's lock is held, and no reference to this header
+            // outlives this call.
+            let header = unsafe { &mut *block };
+            match free_run(header, want) {
+                Some((first, count)) => {
+                    for index in first..first + count {
+                        header.allocated[index / 64] |= 1 << (index % 64);
+                    }
+                    let start = block as usize + FIRST_SLOT + first * header.slot_size;
+                    return (start, count);
+                }
+                None => {
+                    self.partial[class].pop();
+                }
+            }
+        }
+    }
+
+    fn new_block(&mut self) -> *mut BlockHeader {
+        // SAFETY: the layout is not empty.
+        let block = unsafe { alloc(block_layout()) }.cast::<BlockHeader>();
+        if block.is_null() {
+            crate::failure::zirk_rt_allocation_failed();
+        }
+        self.blocks.push(block);
+        block
+    }
+
+    /// Writes the header of a block that is about to serve `class`.
+    ///
+    /// # Safety
+    /// `block` must belong to this heap and hold no allocated slot.
+    unsafe fn format(&mut self, block: *mut BlockHeader, class: usize) {
+        let slot_size = CLASS_SIZES[class];
+        // SAFETY: the header fits before the first slot, and all zero is valid
+        // for each of its fields.
+        unsafe {
+            block.cast::<u8>().write_bytes(0, size_of::<BlockHeader>());
+            (*block).slot_size = slot_size;
+            (*block).slots = (BLOCK_BYTES - FIRST_SLOT) / slot_size;
+            (*block).class = class;
+            (*block).reciprocal = (1u64 << 32).div_ceil(slot_size as u64);
+        }
+        publish_block(block, self.id);
+    }
+
+    /// Returns a run's unused slots, from `from` up to `limit`.
+    pub(crate) fn free_tail(&mut self, from: usize, limit: usize) {
+        if from == limit {
+            return;
+        }
+        let block = (from / BLOCK_BYTES * BLOCK_BYTES) as *mut BlockHeader;
+        // SAFETY: a run lies inside one block of this heap, and the world is
+        // stopped.
+        let header = unsafe { &mut *block };
+        let first = (from - block as usize - FIRST_SLOT) / header.slot_size;
+        let count = (limit - from) / header.slot_size;
+        for index in first..first + count {
+            header.allocated[index / 64] &= !(1 << (index % 64));
+        }
+    }
+
+    /// Frees every object that is not marked, calling `teardown` first for
+    /// those that owe one, and clears the marks. Returns the bytes that stay
+    /// allocated. A dead object that owes no teardown is not read; in debug
+    /// builds `inspect` sees each of them.
+    pub(crate) fn sweep(
+        &mut self,
+        mut teardown: impl FnMut(*mut c_void),
+        inspect: impl Fn(*mut c_void),
+    ) -> usize {
+        let mut live_bytes = 0;
+        for list in &mut self.partial {
+            list.clear();
+        }
+        self.empty.clear();
+        for &block in &self.blocks {
+            // SAFETY: the world is stopped, and teardowns only reach the object
+            // they are given.
+            let header = unsafe { &mut *block };
+            let mut live = 0;
+            for word in 0..WORDS {
+                let allocated = header.allocated[word];
+                let marked = header.marked[word].replace(0);
+                let owed = header.teardown[word].get();
+                let base = block as usize + FIRST_SLOT + word * 64 * header.slot_size;
+                if cfg!(debug_assertions) {
+                    for bit in bits(allocated & !marked & !owed) {
+                        inspect((base + bit * header.slot_size) as *mut c_void);
+                    }
+                }
+                for bit in bits(owed & !marked) {
+                    teardown((base + bit * header.slot_size) as *mut c_void);
+                }
+                header.allocated[word] = allocated & marked;
+                header.teardown[word].set(owed & marked);
+                live += (allocated & marked).count_ones() as usize;
+            }
+            header.search = 0;
+            live_bytes += live * header.slot_size;
+            if live == 0 {
+                self.empty.push(block);
+            } else if live < header.slots {
+                self.partial[header.class].push(block);
+            }
+        }
+        self.large.retain(|&address, large| {
+            let object = address as *mut c_void;
+            if large.marked.replace(false) {
+                live_bytes += large.size;
+                return true;
+            }
+            if large.teardown.get() {
+                teardown(object);
+            } else if cfg!(debug_assertions) {
+                inspect(object);
+            }
+            // SAFETY: the layout `allocate_large` used.
+            unsafe { dealloc(address as *mut u8, large_layout(large.size)) };
+            false
+        });
+        live_bytes
+    }
+
+    /// Gives every block back. Call only after a sweep that left nothing.
+    pub(crate) fn release_blocks(&mut self) {
+        for list in &mut self.partial {
+            list.clear();
+        }
+        self.empty.clear();
+        for block in self.blocks.drain(..) {
+            if let Some(entry) = map_entry(block as usize) {
+                entry.store(0, Ordering::Release);
+            }
+            // SAFETY: allocated by `new_block` with this layout.
+            unsafe { dealloc(block.cast(), block_layout()) };
+        }
+    }
+}
+
+/// The positions of the set bits of `word`.
+fn bits(mut word: u64) -> impl Iterator<Item = usize> {
+    std::iter::from_fn(move || {
+        (word != 0).then(|| {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            bit
+        })
+    })
+}
+
+/// The first run of at most `want` free slots at or after the block's search
+/// position, which moves up to it.
+fn free_run(header: &mut BlockHeader, want: usize) -> Option<(usize, usize)> {
+    let mut word = header.search;
+    let first = loop {
+        if word * 64 >= header.slots {
+            header.search = word;
+            return None;
+        }
+        let free = !header.allocated[word];
+        if free != 0 {
+            break word * 64 + free.trailing_zeros() as usize;
+        }
+        word += 1;
+    };
+    header.search = word;
+    if first >= header.slots {
+        return None;
+    }
+    let end = header.slots.min(first + want);
+    let mut index = first;
+    while index < end {
+        let used = header.allocated[index / 64] >> (index % 64);
+        let room = (used.trailing_zeros() as usize).min(64 - index % 64);
+        index += room;
+        if room == 0 || !index.is_multiple_of(64) {
+            break;
+        }
+    }
+    Some((first, index.min(end) - first))
+}
+
+/// A run of free slots: the next one to use, and where the run ends.
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub(crate) struct Run {
+    pub(crate) cursor: usize,
+    pub(crate) limit: usize,
+}
+
+/// One OS thread's runs.
+///
+/// # What generated code may do with it
+///
+/// To allocate an object of at most 8192 bytes of class `c` (see
+/// [`CLASS_SIZES`]), with `p` the address of this structure:
+///
+/// ```text
+/// cursor = load(p + 16 * c)            ; RUN_CURSOR
+/// if cursor == load(p + 16 * c + 8):   ; RUN_LIMIT
+///     object = zirk_rt_alloc(size, 8)  ; refills
+/// else:
+///     store(p + 16 * c, cursor + CLASS_SIZES[c])
+///     store(cursor + 16, size)         ; OBJECT_SIZE_WORD
+///     object = cursor
+/// store(object, descriptor)
+/// ```
+///
+/// The memory is already zeroed. There is no safepoint between the load of the
+/// cursor and the store of the descriptor. An object that needs a teardown must
+/// not be allocated this way.
+///
+/// **The address belongs to the OS thread that asked for it** and must not be
+/// kept across a point where the code can be suspended or resumed on another
+/// thread: ask for it again after any such point.
+#[repr(C)]
+pub(crate) struct ThreadHeap {
+    pub(crate) runs: [Run; CLASS_COUNT],
+    /// Where each run started, to count what was allocated from it.
+    starts: [usize; CLASS_COUNT],
+    /// The length of the next run of each class, in bytes.
+    lengths: [u32; CLASS_COUNT],
+    /// The heap these runs are of, or zero for none.
+    heap: u64,
+}
+
+/// Fixed offsets that generated code relies on.
+pub(crate) const RUN_STRIDE: usize = 16;
+pub(crate) const RUN_CURSOR: usize = 0;
+pub(crate) const RUN_LIMIT: usize = 8;
+pub(crate) const OBJECT_SIZE_WORD: usize = 16;
+
+const _: () = {
+    assert!(std::mem::offset_of!(ThreadHeap, runs) == 0);
+    assert!(size_of::<Run>() == RUN_STRIDE);
+    assert!(std::mem::offset_of!(Run, cursor) == RUN_CURSOR);
+    assert!(std::mem::offset_of!(Run, limit) == RUN_LIMIT);
+    assert!(OBJECT_SIZE_WORD == 2 * size_of::<usize>());
+};
+
+thread_local! {
+    static THREAD_HEAP: UnsafeCell<ThreadHeap> = const {
+        UnsafeCell::new(ThreadHeap {
+            runs: [Run { cursor: 0, limit: 0 }; CLASS_COUNT],
+            starts: [0; CLASS_COUNT],
+            lengths: [0; CLASS_COUNT],
+            heap: 0,
+        })
+    };
+    static THREAD_EXIT: ForgetAtExit = const { ForgetAtExit };
+}
+
+struct ForgetAtExit;
+impl Drop for ForgetAtExit {
+    fn drop(&mut self) {
+        forget_runs();
+    }
+}
+
+/// A thread holding runs, so that a collection can take them back.
+struct Holder {
+    heap: u64,
+    thread: usize,
+    /// The id of the registered mutator, or `None` for any other thread.
+    mutator: Option<u64>,
+}
+
+static HOLDERS: Mutex<Vec<Holder>> = Mutex::new(Vec::new());
+
+fn holders() -> MutexGuard<'static, Vec<Holder>> {
+    HOLDERS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// This thread's [`ThreadHeap`].
+#[inline]
+pub(crate) fn thread_heap() -> *mut ThreadHeap {
+    THREAD_HEAP.with(UnsafeCell::get)
+}
+
+/// The next free slot of this thread's run of `class`, if it has one.
+#[inline]
+pub(crate) fn bump(class: usize) -> Option<usize> {
+    // SAFETY: only this thread writes its runs, except a collection while this
+    // thread is stopped.
+    let run = unsafe { &mut (*thread_heap()).runs[class] };
+    let slot = run.cursor;
+    (slot != run.limit).then(|| {
+        run.cursor = slot + CLASS_SIZES[class];
+        slot
+    })
+}
+
+/// How many slots this thread has used of the runs it holds.
+pub(crate) fn used_slots() -> u64 {
+    // SAFETY: as in `bump`.
+    let thread = unsafe { &*thread_heap() };
+    (0..CLASS_COUNT)
+        .map(|class| {
+            ((thread.runs[class].cursor - thread.starts[class]) / CLASS_SIZES[class]) as u64
+        })
+        .sum()
+}
+
+/// Drops this thread's runs without returning their unused slots, which the
+/// next sweep finds free. Every change of the heap a thread allocates in, and
+/// the end of the thread, goes through here.
+pub(crate) fn forget_runs() {
+    let thread = thread_heap();
+    let used = used_slots();
+    let mut holders = holders();
+    holders.retain(|holder| holder.thread != thread as usize);
+    // SAFETY: as in `bump`.
+    let thread = unsafe { &mut *thread };
+    thread.runs = [Run {
+        cursor: 0,
+        limit: 0,
+    }; CLASS_COUNT];
+    thread.starts = [0; CLASS_COUNT];
+    thread.heap = 0;
+    drop(holders);
+    crate::collector::count_objects(used);
+}
+
+/// Gives this thread a new run of `class` from `space`, of at most `budget`
+/// bytes and at least one slot, and returns how many bytes it charges. Call
+/// with the heap's lock held; [`zero_run`] must follow before the run is used.
+pub(crate) fn take_run(
+    space: &mut Space,
+    class: usize,
+    budget: usize,
+    mutator: Option<u64>,
+) -> usize {
+    let thread = thread_heap();
+    // SAFETY: as in `bump`.
+    if unsafe { (*thread).heap } != space.id {
+        forget_runs();
+        THREAD_EXIT.with(|_| {});
+        // SAFETY: as in `bump`.
+        unsafe { (*thread).heap = space.id };
+        holders().push(Holder {
+            heap: space.id,
+            thread: thread as usize,
+            mutator,
+        });
+    }
+    // SAFETY: as in `bump`.
+    let thread = unsafe { &mut *thread };
+    let size = CLASS_SIZES[class];
+    let run = thread.runs[class];
+    crate::collector::count_objects(((run.cursor - thread.starts[class]) / size) as u64);
+    let length = (thread.lengths[class] as usize).max(FIRST_RUN_BYTES);
+    thread.lengths[class] = (length * 2).min(LARGEST_RUN_BYTES) as u32;
+    let want = (length.min(budget) / size).max(1);
+    let (start, count) = space.take_run(class, want);
+    thread.starts[class] = start;
+    thread.runs[class] = Run {
+        cursor: start,
+        limit: start + count * size,
+    };
+    count * size
+}
+
+/// Zeroes the run [`take_run`] just gave this thread.
+pub(crate) fn zero_run(class: usize) {
+    // SAFETY: the run's slots are this thread's alone until it uses them.
+    unsafe {
+        let run = (*thread_heap()).runs[class];
+        (run.cursor as *mut u8).write_bytes(0, run.limit - run.cursor);
+    }
+}
+
+/// Takes back the runs of every thread that holds some of `space`, so that its
+/// allocation bits are exact and the sweep may free what was not used.
+///
+/// Call with the world stopped. `is_quiescent` says whether a mutator is parked
+/// at a safepoint or in a blocked section it cannot leave before the collection
+/// ends, which is what makes writing its runs sound.
+pub(crate) fn retire_all(space: &mut Space, is_quiescent: impl Fn(u64) -> bool) {
+    let current = thread_heap() as usize;
+    let mut used = 0;
+    holders().retain(|holder| {
+        if holder.heap != space.id {
+            return true;
+        }
+        assert!(
+            holder.thread == current || holder.mutator.is_some_and(&is_quiescent),
+            "a collection reached the runs of a thread that is still running"
+        );
+        // SAFETY: the thread is this one or is stopped, and it removes itself
+        // from the holders, under this lock, before it goes away.
+        let thread = unsafe { &mut *(holder.thread as *mut ThreadHeap) };
+        let runs = thread.runs.iter_mut().zip(&mut thread.starts);
+        for ((run, start), size) in runs.zip(CLASS_SIZES) {
+            used += ((run.cursor - *start) / size) as u64;
+            space.free_tail(run.cursor, run.limit);
+            *run = Run {
+                cursor: 0,
+                limit: 0,
+            };
+            *start = 0;
+        }
+        thread.heap = 0;
+        false
+    });
+    crate::collector::count_objects(used);
+}
