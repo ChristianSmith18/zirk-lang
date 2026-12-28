@@ -119,10 +119,19 @@ http3_runtime() {
         | test(network_interfaces::tests) | test(network_transport::tests::tls_) | test(http3_transport)'
 }
 
-# Two programs compiled, linked, and run. When these fail, most of the suite would fail as well.
+# One program compiled, linked, and run. When this fails, most of the suite would fail as well.
+# It does not use the test suite, whose tests can fail for reasons other than linking.
 link_check() {
-    nextest -p zirk-cli --test end_to_end -E 'test(=the_executable_stays_on_disk_after_run)
-        | test(=an_approved_dependency_native_call_runs)'
+    set -e
+    local dir="$ZIRK_WORK/link-check" zirk="$PWD/target/debug/zirk$EXE"
+    mkdir -p "$dir"
+    cp crates/zirk-cli/tests/corpus/valid/hello.zrk "$dir/"
+    # `main` does not run on its own.
+    printf '\nmain();\n' >>"$dir/hello.zrk"
+    cd "$dir"
+    "$zirk" build hello.zrk
+    "./build/hello$EXE" | tee hello.out
+    grep -q "Hola desde Zirk" hello.out
 }
 
 optimized_build() {
