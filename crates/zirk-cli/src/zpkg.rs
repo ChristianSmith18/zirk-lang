@@ -3946,9 +3946,9 @@ fn validate_generic_template_spans(
 }
 
 fn validate_provenance(origins: &[PortableDecoratorOrigin]) -> Result<(), ProjectError> {
-    let mut ids = std::collections::BTreeSet::new();
+    let mut by_id = HashMap::with_capacity(origins.len());
     for origin in origins {
-        if !is_sha256(&origin.id) || !ids.insert(origin.id.as_str()) {
+        if !is_sha256(&origin.id) || by_id.insert(origin.id.as_str(), origin).is_some() {
             return Err(ProjectError(
                 "`.zpkg` provenance has an invalid or duplicate origin id".into(),
             ));
@@ -3983,7 +3983,7 @@ fn validate_provenance(origins: &[PortableDecoratorOrigin]) -> Result<(), Projec
         if origin
             .parent
             .as_ref()
-            .is_some_and(|parent| !ids.contains(parent.as_str()) || parent == &origin.id)
+            .is_some_and(|parent| !by_id.contains_key(parent.as_str()) || parent == &origin.id)
         {
             return Err(ProjectError(format!(
                 "`.zpkg` provenance `{}` refers to a missing parent",
@@ -3991,37 +3991,14 @@ fn validate_provenance(origins: &[PortableDecoratorOrigin]) -> Result<(), Projec
             )));
         }
     }
-    let by_id = origins
-        .iter()
-        .map(|origin| (origin.id.as_str(), origin))
-        .collect::<BTreeMap<_, _>>();
-    for origin in origins {
-        let mut parent = origin.parent.as_deref();
-        let mut rounds = origin.expansion_round;
-        let mut visited = std::collections::BTreeSet::new();
-        visited.insert(origin.id.as_str());
-        while let Some(parent_id) = parent {
-            if !visited.insert(parent_id) {
-                return Err(ProjectError(
-                    "`.zpkg` provenance contains a parent cycle".into(),
-                ));
-            }
-            let parent_origin = by_id.get(parent_id).ok_or_else(|| {
-                ProjectError(format!(
-                    "`.zpkg` provenance `{}` refers to a missing parent",
-                    origin.id
-                ))
-            })?;
-            if parent_origin.expansion_round > rounds {
-                return Err(ProjectError(
-                    "`.zpkg` provenance parent round follows its child".into(),
-                ));
-            }
-            rounds = parent_origin.expansion_round;
-            parent = parent_origin.parent.as_deref();
-        }
-    }
-    Ok(())
+    zirk_package_core::validate_provenance_chains(
+        origins.iter().map(|origin| origin.id.as_str()),
+        |id| {
+            let origin = by_id.get(id)?;
+            Some((origin.parent.as_deref(), origin.expansion_round))
+        },
+    )
+    .map_err(ProjectError)
 }
 
 fn is_sha256(value: &str) -> bool {
@@ -6197,10 +6174,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn provenance_rejects_parent_cycles_and_non_sha256_ids() {
-        let first_id = format!("sha256:{}", "a".repeat(64));
-        let second_id = format!("sha256:{}", "b".repeat(64));
+    fn provenance_origin(id: String, parent: Option<String>) -> PortableDecoratorOrigin {
         let range = || PortableSourceRange {
             file: "acme.demo/src/main.zrk".into(),
             start: 0,
@@ -6208,7 +6182,7 @@ mod tests {
             start_line: 1,
             start_column: 1,
         };
-        let origin = |id: String, parent: String| PortableDecoratorOrigin {
+        PortableDecoratorOrigin {
             id,
             decorator_name: "Trace".into(),
             decorator_declaration: range(),
@@ -6221,8 +6195,30 @@ mod tests {
             generated_range: range(),
             original_range: range(),
             expansion_round: 1,
-            parent: Some(parent),
-        };
+            parent,
+        }
+    }
+
+    #[test]
+    fn provenance_checks_the_edge_into_an_already_validated_chain() {
+        let mut origins = Vec::new();
+        for i in 0..4096usize {
+            let parent = i.checked_sub(1).map(|p| format!("sha256:{p:064x}"));
+            origins.push(provenance_origin(format!("sha256:{i:064x}"), parent));
+        }
+        validate_provenance(&origins).unwrap();
+        origins.last_mut().unwrap().expansion_round = 0;
+        assert_eq!(
+            validate_provenance(&origins).unwrap_err().0,
+            "`.zpkg` provenance parent round follows its child"
+        );
+    }
+
+    #[test]
+    fn provenance_rejects_parent_cycles_and_non_sha256_ids() {
+        let first_id = format!("sha256:{}", "a".repeat(64));
+        let second_id = format!("sha256:{}", "b".repeat(64));
+        let origin = |id, parent| provenance_origin(id, Some(parent));
         assert!(
             validate_provenance(&[
                 origin(first_id.clone(), second_id.clone()),

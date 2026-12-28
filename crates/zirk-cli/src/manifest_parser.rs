@@ -702,6 +702,13 @@ fn parse_dependency(parser: &Parser<'_>, member: &Member) -> Result<Dependency, 
                             "`dependency.from` Git locator requires an immutable `dependency.rev`",
                         ));
                     }
+                    if revision.as_deref().is_some_and(|rev| rev.starts_with('-')) {
+                        let field = values.get("rev").expect("revision came from field");
+                        return Err(parser.error_at(
+                            field.key_span,
+                            "Git `dependency.rev` must not start with `-`",
+                        ));
+                    }
                     if let Some(field) = values.get("version") {
                         return Err(parser
                             .error_at(field.key_span, "git dependency uses `rev`, not `version`"));

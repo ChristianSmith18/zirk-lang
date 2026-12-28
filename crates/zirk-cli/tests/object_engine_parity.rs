@@ -1063,6 +1063,23 @@ main();"#;
 }
 
 #[test]
+fn float_format_counts_are_bounded_in_both_engines() {
+    assert_parity(
+        "float_format_limits",
+        r#"import { stdout } from std.io;
+fn main(): Void {
+    inmut x: Float64 = 1.5;
+    stdout.println(x.format(".70000").length);
+    stdout.println(x.format("70000").length);
+    stdout.println((1.5 as Float128).format("070000.2").length);
+    stdout.println(x.format("08.2"));
+}
+main();"#,
+        "10002\n10000\n10000\n00001.50\n",
+    );
+}
+
+#[test]
 fn floating_collection_keys_normalize_signed_zero_in_both_engines() {
     let program = r#"import { stdout } from std.io;
 fn main(): Void {

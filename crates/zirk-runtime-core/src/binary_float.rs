@@ -10,6 +10,8 @@ use std::cmp::Ordering;
 use num_bigint::{BigInt, BigUint, Sign};
 use num_traits::{One, Signed, ToPrimitive, Zero};
 
+use crate::scalar::MAX_FLOAT_FORMAT_COUNT;
+
 const FRACTION_BITS: u32 = 112;
 const PRECISION: u32 = FRACTION_BITS + 1;
 const EXPONENT_BIAS: i32 = 16_383;
@@ -231,6 +233,7 @@ impl Float128 {
             width = width.saturating_mul(10).saturating_add(digit as usize);
             chars.next();
         }
+        let width = width.min(MAX_FLOAT_FORMAT_COUNT);
         let precision = if chars.next_if_eq(&'.').is_some() {
             let mut precision = 0usize;
             while let Some(digit) = chars.peek().and_then(|character| character.to_digit(10)) {
@@ -270,7 +273,7 @@ impl Float128 {
             return Ok(value);
         }
 
-        let requested_precision = precision.unwrap_or(6).min(10_000);
+        let requested_precision = precision.unwrap_or(6).min(MAX_FLOAT_FORMAT_COUNT);
         let decimal_exponent = if significand.is_zero() {
             0
         } else {
@@ -932,6 +935,7 @@ mod tests {
         assert_eq!(value.format(".3").unwrap(), "1.235");
         assert_eq!(value.format(".3e").unwrap(), "1.235e0");
         assert_eq!(value.format("010.2").unwrap(), "0000001.23");
+        assert_eq!(value.format("70000").unwrap().len(), 10_000);
         assert_eq!(Float128::zero(false).format(".2").unwrap(), "0.00");
         assert_eq!(
             Float128::from_bits(0x7fff_u128 << 112)

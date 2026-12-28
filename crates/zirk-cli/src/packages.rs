@@ -1397,6 +1397,9 @@ impl Resolver {
         repository: &str,
         requested_revision: &str,
     ) -> Result<(PathBuf, String), ProjectError> {
+        if requested_revision.starts_with('-') {
+            return Err(ProjectError("Git revision must not start with `-`".into()));
+        }
         let cache_parent = self
             .project_root
             .join(".zirk/git")
@@ -4309,6 +4312,21 @@ mod tests {
         assert_eq!(resolver.new_lock["acme.beta"].locator, "registry:company");
         assert_eq!(resolver.new_lock["acme.alpha"].name, "acme.alpha");
         assert_eq!(resolver.new_lock["acme.beta"].name, "acme.beta");
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn git_checkout_rejects_leading_hyphens_before_cloning() {
+        let root = scratch("git-revision");
+        let resolver = Resolver {
+            project_root: root.clone(),
+            ..Resolver::default()
+        };
+        let error = resolver
+            .checkout_git(&file_url(&root), "--help")
+            .unwrap_err();
+        assert_eq!(error.0, "Git revision must not start with `-`");
+        assert!(!root.join(".zirk").exists());
         fs::remove_dir_all(root).unwrap();
     }
 
