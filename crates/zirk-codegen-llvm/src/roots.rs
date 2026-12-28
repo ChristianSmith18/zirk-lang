@@ -138,16 +138,11 @@ unsafe fn rewrite(function: LLVMValueRef, builder: LLVMBuilderRef) {
                     state.current.remove(slot);
                 } else if let Some(live) = live.get(&instruction) {
                     for (slot, root) in slots.iter().enumerate() {
-                        if !rooted.has(slot) || state.current.has(slot) {
-                            continue;
-                        }
-                        if !root.temporary || live.has(slot) {
-                            write.push((slot, true));
-                            state.current.insert(slot);
-                            state.null.remove(slot);
-                        } else if !state.null.has(slot) {
-                            write.push((slot, false));
-                            state.null.insert(slot);
+                        if rooted.has(slot) {
+                            let kept = !root.temporary || live.has(slot);
+                            if state.at_safepoint(slot, kept) {
+                                write.push((slot, kept));
+                            }
                         }
                     }
                 }
@@ -224,6 +219,25 @@ unsafe fn rewrite(function: LLVMValueRef, builder: LLVMBuilderRef) {
 struct Cells {
     current: Set,
     null: Set,
+}
+
+impl Cells {
+    /// Leaves the cell of `slot` holding the slot's value if it is `kept`,
+    /// and null otherwise, and returns whether that takes a write.
+    ///
+    /// What the cell holds afterwards must not depend on what it held before:
+    /// that is what lets the states of a loop settle.
+    fn at_safepoint(&mut self, slot: usize, kept: bool) -> bool {
+        let (wanted, other) = if kept {
+            (&mut self.current, &mut self.null)
+        } else {
+            (&mut self.null, &mut self.current)
+        };
+        let write = !wanted.has(slot);
+        wanted.insert(slot);
+        other.remove(slot);
+        write
+    }
 }
 
 /// For each safepoint, the slots whose value is still going to be used there or
@@ -617,6 +631,41 @@ mod tests {
         // `<spent>` is never read, so no call needs it and it leaves the frame.
         assert!(!ir.contains("<spent>\", ptr %entry"), "{ir}");
         assert!(ir.contains("store ptr null, ptr %root_cell1"), "{ir}");
+    }
+
+    /// Knowing less on the way into a safepoint never means knowing more on
+    /// the way out, or the search for the states of a loop would not end.
+    #[test]
+    fn knowing_less_before_a_safepoint_never_means_knowing_more_after_it() {
+        let states = [(false, false), (false, true), (true, false), (true, true)];
+        let after = |(current, null): (bool, bool), kept| {
+            let set = |member: bool| {
+                let mut set = super::Set::empty(1);
+                if member {
+                    set.insert(0);
+                }
+                set
+            };
+            let mut cells = super::Cells {
+                current: set(current),
+                null: set(null),
+            };
+            cells.at_safepoint(0, kept);
+            (cells.current.has(0), cells.null.has(0))
+        };
+        for kept in [false, true] {
+            for less in states {
+                for more in states {
+                    if less.0 <= more.0 && less.1 <= more.1 {
+                        let (less_after, more_after) = (after(less, kept), after(more, kept));
+                        assert!(
+                            less_after.0 <= more_after.0 && less_after.1 <= more_after.1,
+                            "{less:?} {more:?} {kept}"
+                        );
+                    }
+                }
+            }
+        }
     }
 
     #[test]
