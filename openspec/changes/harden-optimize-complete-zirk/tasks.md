@@ -29,7 +29,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
 - [x] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
 - [x] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
-- [ ] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
+- [x] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
 - [ ] 4.6 Reduce the cost of the stack check by raising the error in one runtime call instead of in every function; verify `fib(38)` and the collector root count of a function without managed values.
 
 ## 5. Collector and generated code
@@ -42,6 +42,11 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
 - [ ] 5.7 Measure what function calls, array reads, integer and text maps, and object allocation spend in the runtime, and generate direct code for the paths that dominate; verify each with a before-and-after measurement in release mode and with the whole corpus in both modes.
 - [ ] 5.8 Find the wait of about 14 ms in a program that only prints one line, and remove it; verify wall time against CPU time.
+- [ ] 5.9 Poll for collections by reading a flag in generated code, keep array base and length in registers across a loop, and remove bounds checks that the loop condition proves; verify that a collection still stops every loop and that overflow, index, and NaN errors are unchanged.
+- [ ] 5.10 Store integer and text keys of maps and sets once and inline, with one probe and no allocation for each lookup; verify insertion order, key equality, and peak memory.
+- [ ] 5.11 Share text literals until they are modified, and concatenate with one copy; verify that changing a text by index never changes a literal.
+- [ ] 5.12 Allocate and sweep by blocks of one size, without a global table entry or lock for each object; verify the collector stress suites, finalizers, weak references, and allocation from several threads.
+- [ ] 5.13 Compare release builds with C++, Rust, Java, Bun, Node, and Python on the eight benchmark programs after each of these tasks, and record time and peak memory; for each program that is not faster than the fastest of them, record where the remaining time goes and what would remove it.
 
 ## 6. Compiler scalability
 
@@ -127,6 +132,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
 - [ ] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
 - [ ] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
+- [ ] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
 
 ## 9. Testing tools
 
