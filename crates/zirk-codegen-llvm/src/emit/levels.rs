@@ -45,11 +45,7 @@ pub(super) struct Recursive<'ctx> {
 
 /// How many levels `function` gets: as many as keep the frame they build
 /// within the budgets, counting every copy each self-call adds.
-pub(super) fn plan<'ctx>(
-    context: &'ctx Context,
-    module: &ir::Module,
-    function: &ir::Function,
-) -> usize {
+pub(super) fn plan(context: &Context, module: &ir::Module, function: &ir::Function) -> usize {
     let mut instructions = 0;
     let mut self_calls = 0usize;
     for block in &function.blocks {
@@ -103,8 +99,9 @@ fn calls(kind: &ir::InstKind, name: &str) -> bool {
 fn words_of(ty: BasicTypeEnum<'_>) -> usize {
     match ty {
         BasicTypeEnum::StructType(ty) => ty.get_field_types().into_iter().map(words_of).sum(),
-        BasicTypeEnum::ArrayType(ty) => (ty.len() as usize)
-            .saturating_mul(BasicTypeEnum::try_from(ty.get_element_type()).map_or(1, words_of)),
+        BasicTypeEnum::ArrayType(ty) => {
+            (ty.len() as usize).saturating_mul(words_of(ty.get_element_type()))
+        }
         BasicTypeEnum::IntType(ty) => (ty.get_bit_width() as usize).div_ceil(64),
         _ => 2,
     }

@@ -112,7 +112,7 @@ fn halves(n: Int64): Float64 {
     if n < 2 {
         return 1.0 as Float64;
     }
-    return halves(n - 1) / (2.0 as Float64) + halves(n - 2);
+    return halves(n - 1) /(2.0 as Float64) + halves(n - 2);
 }
 
 fn last_even(n: Int64): Int64? {
@@ -240,7 +240,7 @@ fn threaded(): Int64 {
 }
 
 fn main(): Void {
-    for at in 0..8 {
+    for at in 0 .. 8 {
         try {
             stdout.println(spike(6, at as Int64));
         } catch ArithmeticOverflowError(e) {
@@ -248,7 +248,7 @@ fn main(): Void {
         }
     }
 
-    for at in 0..10 {
+    for at in 0 .. 10 {
         try {
             stdout.println(sink(8, at as Int64));
         } catch Boom(e) {
@@ -256,8 +256,8 @@ fn main(): Void {
         }
     }
 
-    for at in 0..6 {
-        for catch_at in 1..10 {
+    for at in 0 .. 6 {
+        for catch_at in 1 .. 10 {
             inmut seen: List<Int64> = [];
             try {
                 stdout.println(guarded(9, at as Int64, catch_at as Int64, seen));
@@ -290,7 +290,7 @@ fn main(): Void {
     stdout.println(ackermann(3, 6));
 
     mut kept: Int64 = 0;
-    for round in 0..40 {
+    for round in 0 .. 40 {
         kept = kept + count(grow(12));
     }
     stdout.println(kept);
@@ -301,7 +301,7 @@ fn main(): Void {
     stdout.println(overflowed());
     stdout.println(Thread.run(threaded));
     inmut::strict items: List<Int32> = [1];
-    mut tasks = Concurrent.each(items, (item: Int32): String => overflowed());
+    mut tasks = Concurrent.each(items,(item: Int32): String => overflowed());
     for code in tasks {
         stdout.println("task {code}");
     }
