@@ -29,7 +29,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 4.2 Report stack exhaustion as a Zirk failure on root, task, and worker stacks; verify with end-to-end recursion tests.
 - [x] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
 - [x] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
-- [ ] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
+- [x] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
 - [ ] 4.6 Reduce the cost of the stack check by raising the error in one runtime call instead of in every function; verify `fib(38)` and the collector root count of a function without managed values.
 
 ## 5. Collector and generated code
