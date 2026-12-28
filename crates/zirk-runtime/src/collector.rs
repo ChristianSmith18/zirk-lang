@@ -590,6 +590,15 @@ fn stress_mode() -> bool {
     std::env::var_os("ZIRK_GC_STRESS").is_some_and(|value| value != "0")
 }
 
+/// How many empty blocks a heap keeps after a collection: what the next cycle
+/// can fill, so that it does not give blocks back only to ask for them again,
+/// and never fewer than [`MIN_CACHED_BLOCKS`].
+fn cached_blocks(threshold: usize, live: usize) -> usize {
+    (threshold.saturating_sub(live) / blocks::BLOCK_BYTES).max(MIN_CACHED_BLOCKS)
+}
+
+const MIN_CACHED_BLOCKS: usize = 16;
+
 /// The threshold that follows a collection which left `live` bytes: twice the
 /// survivors, so the work spent marking them is amortized over at least as many
 /// newly allocated bytes, and never below the configured minimum.
@@ -1556,6 +1565,8 @@ fn collect_with(walk_mutator_chains: bool) {
         if !heap.fixed_threshold {
             heap.threshold = next_threshold(heap.min_threshold, heap.live_bytes);
         }
+        heap.space
+            .release_empty(cached_blocks(heap.threshold, heap.live_bytes));
     });
 }
 
@@ -3454,6 +3465,28 @@ mod tests {
         let before = live_bytes_total();
         allocate(40);
         assert!(live_bytes_total() - before > blocks::FIRST_RUN_BYTES);
+        reset_state_for_tests();
+    }
+
+    #[test]
+    fn empty_blocks_beyond_the_cache_go_back_after_a_collection() {
+        let _guard = reset_state();
+        set_threshold_bytes(usize::MAX / 2);
+        let objects: Vec<_> = (0..1_000).map(|_| allocate(8192)).collect();
+        let kept_blocks = MIN_CACHED_BLOCKS;
+        with_heap(|heap| assert!(heap.space.block_counts().0 > kept_blocks * 4));
+        // A fixed threshold this low leaves only the minimum cached.
+        set_threshold_bytes(1);
+        collect();
+        with_heap(|heap| {
+            assert_eq!(heap.space.block_counts(), (kept_blocks, kept_blocks));
+        });
+        for object in objects {
+            assert!(!is_managed_allocation(object));
+        }
+        // What is left serves again.
+        let again = allocate(8192);
+        assert!(is_managed_allocation(again));
         reset_state_for_tests();
     }
 

@@ -19,7 +19,7 @@
 //! stopped world.
 
 use crate::collector::AddressHasher;
-use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
+use std::alloc::{Layout, alloc_zeroed, dealloc};
 use std::cell::{Cell, UnsafeCell};
 use std::collections::HashMap;
 use std::ffi::c_void;
@@ -134,8 +134,90 @@ fn publish_block(block: *mut BlockHeader, heap: u64) {
     }
 }
 
-fn block_layout() -> Layout {
-    Layout::from_size_align(BLOCK_BYTES, BLOCK_BYTES).expect("block layout")
+fn unpublish_block(block: *mut BlockHeader) {
+    if let Some(entry) = map_entry(block as usize) {
+        entry.store(0, Ordering::Release);
+    }
+}
+
+/// A new block's memory, [`BLOCK_BYTES`] long and aligned to its length.
+///
+/// It comes straight from the system, and not from the C allocator, so that
+/// giving a block back lowers what the process holds.
+#[cfg(unix)]
+fn map_block() -> *mut BlockHeader {
+    // SAFETY: a new anonymous mapping overlaps nothing.
+    let raw = unsafe {
+        libc::mmap(
+            std::ptr::null_mut(),
+            2 * BLOCK_BYTES,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANON,
+            -1,
+            0,
+        )
+    };
+    if raw == libc::MAP_FAILED {
+        crate::failure::zirk_rt_allocation_failed();
+    }
+    // Twice the length holds an aligned block; what is around it goes back.
+    let before = (raw as usize).next_multiple_of(BLOCK_BYTES) - raw as usize;
+    // SAFETY: all of these lie inside the mapping, and only the block is used.
+    unsafe {
+        let block = raw.byte_add(before);
+        if before != 0 {
+            libc::munmap(raw, before);
+        }
+        libc::munmap(block.byte_add(BLOCK_BYTES), BLOCK_BYTES - before);
+        block.cast()
+    }
+}
+
+/// # Safety
+///
+/// `block` must come from [`map_block`] and be used no more.
+#[cfg(unix)]
+unsafe fn unmap_block(block: *mut BlockHeader) {
+    // A refusal, which a system short of room to record mappings can give,
+    // leaves the block mapped and unused.
+    // SAFETY: the caller's promise; the block is a mapping of this length.
+    unsafe { libc::munmap(block.cast(), BLOCK_BYTES) };
+}
+
+/// A new block's memory. The system places every allocation on a
+/// [`BLOCK_BYTES`] boundary.
+#[cfg(windows)]
+fn map_block() -> *mut BlockHeader {
+    use windows_sys::Win32::System::Memory::{
+        MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc,
+    };
+    // SAFETY: a new allocation overlaps nothing.
+    let block = unsafe {
+        VirtualAlloc(
+            std::ptr::null(),
+            BLOCK_BYTES,
+            MEM_COMMIT | MEM_RESERVE,
+            PAGE_READWRITE,
+        )
+    };
+    if block.is_null() {
+        crate::failure::zirk_rt_allocation_failed();
+    }
+    assert!(
+        (block as usize).is_multiple_of(BLOCK_BYTES),
+        "a block is not aligned"
+    );
+    block.cast()
+}
+
+/// # Safety
+///
+/// `block` must come from [`map_block`] and be used no more.
+#[cfg(windows)]
+unsafe fn unmap_block(block: *mut BlockHeader) {
+    use windows_sys::Win32::System::Memory::{MEM_RELEASE, VirtualFree};
+    // SAFETY: the caller's promise; releasing takes the base and no length.
+    unsafe { VirtualFree(block.cast(), 0, MEM_RELEASE) };
 }
 
 /// A large object's own record.
@@ -318,11 +400,7 @@ impl Space {
     }
 
     fn new_block(&mut self) -> *mut BlockHeader {
-        // SAFETY: the layout is not empty.
-        let block = unsafe { alloc(block_layout()) }.cast::<BlockHeader>();
-        if block.is_null() {
-            crate::failure::zirk_rt_allocation_failed();
-        }
+        let block = map_block();
         self.blocks.push(block);
         block
     }
@@ -423,6 +501,33 @@ impl Space {
         live_bytes
     }
 
+    /// Gives back the empty blocks beyond `keep`. Call after a sweep, while the
+    /// heap is still locked.
+    pub(crate) fn release_empty(&mut self, keep: usize) {
+        if self.empty.len() <= keep {
+            return;
+        }
+        let excess = self.empty.split_off(keep);
+        // The map entry goes first. Once freed, the address can be anyone's: an
+        // entry left behind would have a lookup read it as a header of this
+        // heap, and one cleared later could be another heap's new block.
+        for &block in &excess {
+            unpublish_block(block);
+        }
+        self.blocks.retain(|&block| {
+            map_entry(block as usize).is_some_and(|entry| entry.load(Ordering::Relaxed) != 0)
+        });
+        for block in excess {
+            // SAFETY: nothing refers to the block any more.
+            unsafe { unmap_block(block) };
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn block_counts(&self) -> (usize, usize) {
+        (self.blocks.len(), self.empty.len())
+    }
+
     /// Gives every block back. Call only after a sweep that left nothing.
     pub(crate) fn release_blocks(&mut self) {
         for list in &mut self.partial {
@@ -430,11 +535,9 @@ impl Space {
         }
         self.empty.clear();
         for block in self.blocks.drain(..) {
-            if let Some(entry) = map_entry(block as usize) {
-                entry.store(0, Ordering::Release);
-            }
-            // SAFETY: allocated by `new_block` with this layout.
-            unsafe { dealloc(block.cast(), block_layout()) };
+            unpublish_block(block);
+            // SAFETY: nothing refers to the block any more.
+            unsafe { unmap_block(block) };
         }
     }
 }

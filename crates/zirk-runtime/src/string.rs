@@ -1587,7 +1587,10 @@ mod tests {
     }
 
     /// Length, every index and each grapheme's text, as the runtime answers.
-    fn indexed(handle: *const c_void) -> (i32, Vec<Option<String>>) {
+    fn indexed(mut handle: *const c_void) -> (i32, Vec<Option<String>>) {
+        // Slicing allocates, and a collection frees what no frame holds.
+        let mut roots = [(&raw mut handle).cast::<c_void>()];
+        unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
         let length = unsafe { zirk_str_length(handle) };
         let items = (-i64::from(length) - 1..=i64::from(length))
             .map(|index| {
@@ -1598,6 +1601,7 @@ mod tests {
                 })
             })
             .collect();
+        crate::collector::zirk_rt_pop_frame();
         (length, items)
     }
 
