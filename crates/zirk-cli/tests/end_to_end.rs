@@ -10671,9 +10671,7 @@ fn bundled_std_net_tcp_stream_runs_an_approved_loopback_exchange() {
 #[test]
 fn bundled_std_net_udp_socket_runs_an_approved_loopback_exchange() {
     let server = std::net::UdpSocket::bind("127.0.0.1:0").unwrap();
-    server
-        .set_read_timeout(Some(std::time::Duration::from_secs(5)))
-        .unwrap();
+    server.set_read_timeout(Some(STARTUP_TIMEOUT)).unwrap();
     let address = server.local_addr().unwrap();
     let server_thread = std::thread::spawn(move || {
         let mut request = [0; 8];
