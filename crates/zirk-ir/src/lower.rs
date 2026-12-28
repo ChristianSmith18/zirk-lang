@@ -23119,7 +23119,7 @@ impl<'a> FunctionLowering<'a> {
             name,
             params: Vec::new(),
             return_type: IrType::Void,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,
