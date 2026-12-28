@@ -602,6 +602,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::DecimalToFloat(..)
         | InstKind::FloatToDecimal(..)
         | InstKind::Concat { .. }
+        | InstKind::ConcatParts(_)
         | InstKind::Repeat { .. }
         | InstKind::CallContract { .. }
         | InstKind::CallVirtual { .. }

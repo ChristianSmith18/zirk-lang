@@ -1182,6 +1182,10 @@ pub struct Slot {
     pub span: Span,
 }
 
+/// The name of the slot that only keeps a managed value alive: it is written
+/// once, where the value is produced, and never read.
+pub const ROOT_SLOT: &str = "<gc_root>";
+
 /// A basic block: a straight-line sequence ending in exactly one terminator.
 #[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub struct Block {
@@ -1223,7 +1227,10 @@ impl Instruction {
     pub fn allocates(&self) -> bool {
         matches!(
             self.kind,
-            InstKind::Alloc(_) | InstKind::Concat { .. } | InstKind::Repeat { .. }
+            InstKind::Alloc(_)
+                | InstKind::Concat { .. }
+                | InstKind::ConcatParts(_)
+                | InstKind::Repeat { .. }
         ) || (matches!(self.kind, InstKind::ConstString(_) | InstKind::ToString(_))
             && self.ty.needs_allocation())
     }
@@ -1638,6 +1645,9 @@ pub enum InstKind {
         left: Operand,
         right: Operand,
     },
+    /// Three or more `String`s concatenated at once, in order: interpolation
+    /// and chains of `+`.
+    ConcatParts(Vec<Operand>),
     /// `String * Integer`, in either operand order.
     Repeat {
         string: Operand,
@@ -3574,6 +3584,7 @@ impl InstKind {
                 len,
             } => vec![string, offset, len],
             InstKind::Concat { left, right } => vec![left, right],
+            InstKind::ConcatParts(parts) => parts.iter_mut().collect(),
             InstKind::Repeat { string, count } => vec![string, count],
             InstKind::CallContract { object, args, .. } => {
                 let mut operands = vec![object];

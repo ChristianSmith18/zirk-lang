@@ -661,6 +661,7 @@ fn emit_inner<'ctx>(
             runtime: &runtime,
             functions: &functions,
             strings: &strings,
+            read_only_literals: Default::default(),
             project_global_handles: &project_global_handles,
             descriptors: &descriptors,
             closure_descriptors: &closure_descriptors,
@@ -2067,6 +2068,50 @@ fn emit_c_entrypoint<'ctx>(
         .expect("exit code");
 }
 
+/// The descriptor of `String` objects, defined by the runtime.
+const STRING_DESCRIPTOR: &str = "zirk_rt_string_descriptor";
+
+/// The results of `ConstString` in `block` that only concatenations read.
+/// Values do not cross blocks, so no other use exists. Keeping one alive in a
+/// root slot is not a use: the collector ignores a literal's global.
+fn read_only_literals(
+    block: &ir::Block,
+    slots: &[ir::Slot],
+) -> std::collections::HashSet<ir::ValueId> {
+    let mut literals: std::collections::HashSet<ir::ValueId> = block
+        .instructions
+        .iter()
+        .filter(|instruction| matches!(instruction.kind, ir::InstKind::ConstString(_)))
+        .filter_map(|instruction| instruction.result)
+        .collect();
+    if literals.is_empty() {
+        return literals;
+    }
+    for instruction in &block.instructions {
+        let reads_only = match instruction.kind {
+            ir::InstKind::Concat { .. } | ir::InstKind::ConcatParts(_) => true,
+            ir::InstKind::Store(slot, _) => slots[slot.0 as usize].name == ir::ROOT_SLOT,
+            _ => false,
+        };
+        if !reads_only {
+            for operand in instruction.kind.clone().operands_mut() {
+                literals.remove(&operand.0);
+            }
+        }
+    }
+    if let Some(
+        ir::Terminator::Return(Some(value))
+        | ir::Terminator::Branch {
+            condition: value, ..
+        }
+        | ir::Terminator::UnionDispatch { value, .. },
+    ) = &block.terminator
+    {
+        literals.remove(&value.0);
+    }
+    literals
+}
+
 struct FunctionEmitter<'ctx, 'a> {
     context: &'ctx Context,
     builder: &'a Builder<'ctx>,
@@ -2077,6 +2122,9 @@ struct FunctionEmitter<'ctx, 'a> {
     /// Whether the function being emitted pushed a shadow-stack frame.
     has_gc_frame: bool,
     strings: &'a [PointerValue<'ctx>],
+    /// The literals of the current block that are only concatenated, which
+    /// need no `String` of their own.
+    read_only_literals: std::collections::HashSet<ir::ValueId>,
     project_global_handles: &'a [PointerValue<'ctx>],
     /// The type descriptor of each class, by layout id.
     descriptors: &'a [PointerValue<'ctx>],
@@ -2490,6 +2538,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let mut instruction_id = 0usize;
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
+            self.read_only_literals = read_only_literals(block, &function.slots);
 
             for instruction in &block.instructions {
                 self.current_instruction = instruction_id;
@@ -2582,6 +2631,49 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .set_alignment(16)
             .expect("16 is a valid alignment");
         slot
+    }
+
+    /// The `String` object of a literal as a global, for operands that nothing
+    /// else can observe: a literal that has an identity or can be modified is
+    /// a new object each time it is evaluated. The collector ignores pointers
+    /// outside its heap.
+    fn static_string(&self, id: ir::StringId) -> PointerValue<'ctx> {
+        let name = format!("zk.lit.{}", id.0);
+        if let Some(global) = self.llvm.get_global(&name) {
+            return global.as_pointer_value();
+        }
+        let text = &self.module.strings[id.0 as usize];
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let word = self.context.i64_type();
+        let byte = self.context.i8_type();
+        let descriptor = self.llvm.get_global(STRING_DESCRIPTOR).unwrap_or_else(|| {
+            let global = self
+                .llvm
+                .add_global(word.array_type(5), None, STRING_DESCRIPTOR);
+            global.set_linkage(Linkage::External);
+            global
+        });
+        // The object header, then the runtime's `ZirkString`, whose offsets it
+        // asserts at compile time.
+        let fields: [BasicValueEnum<'ctx>; 10] = [
+            descriptor.as_pointer_value().into(),
+            pointer.const_null().into(),
+            word.const_zero().into(),
+            self.strings[id.0 as usize].into(),
+            word.const_int(text.len() as u64, false).into(),
+            byte.const_int(u64::from(text.is_ascii()), false).into(),
+            byte.const_zero().into(),
+            byte.const_zero().into(),
+            byte.const_zero().into(),
+            pointer.const_null().into(),
+        ];
+        let object = self.context.const_struct(&fields, false);
+        let global = self.llvm.add_global(object.get_type(), None, &name);
+        global.set_initializer(&object);
+        // Not constant: the runtime records what it learns about the text.
+        global.set_linkage(Linkage::Private);
+        global.set_alignment(16);
+        global.as_pointer_value()
     }
 
     fn operand(&self, operand: ir::Operand) -> BasicValueEnum<'ctx> {
@@ -6503,6 +6595,32 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 call.try_as_basic_value().basic()
             }
 
+            ir::InstKind::ConcatParts(parts) => {
+                let pointer = self.context.ptr_type(AddressSpace::default());
+                let count = self.context.i64_type().const_int(parts.len() as u64, false);
+                let array = self.entry_alloca(pointer.array_type(parts.len() as u32), "parts");
+                for (index, part) in parts.iter().enumerate() {
+                    let index = self.context.i64_type().const_int(index as u64, false);
+                    let slot = unsafe {
+                        self.builder
+                            .build_in_bounds_gep(pointer, array, &[index], "part")
+                    }
+                    .expect("part address");
+                    self.builder
+                        .build_store(slot, self.operand(*part))
+                        .expect("store a part");
+                }
+                let call = self
+                    .builder
+                    .build_call(
+                        self.runtime.str_concat_many,
+                        &[array.into(), count.into()],
+                        "concat",
+                    )
+                    .expect("concatenate");
+                call.try_as_basic_value().basic()
+            }
+
             ir::InstKind::Repeat { string, count } => {
                 let call = self
                     .builder
@@ -9055,6 +9173,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .build_store(pointer, self.operand(*value))
                     .expect("store a field");
                 None
+            }
+
+            ir::InstKind::ConstString(id)
+                if instruction
+                    .result
+                    .is_some_and(|value| self.read_only_literals.contains(&value)) =>
+            {
+                Some(self.static_string(*id).into())
             }
 
             ir::InstKind::ConstString(id) => {

@@ -112,8 +112,8 @@ unsafe fn text_of<'a>(bytes: &[u8]) -> Option<Cow<'a, str>> {
     if handle.is_null() {
         return None;
     }
-    let text: &'a str = unsafe { (*crate::string::payload_ptr(handle)).as_str() };
-    Some(zirk_runtime_core::text::nfc(text))
+    let string: &'a crate::string::ZirkString = unsafe { &*crate::string::payload_ptr(handle) };
+    Some(unsafe { string.as_nfc() })
 }
 
 pub(crate) struct Table {

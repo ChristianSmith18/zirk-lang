@@ -1,0 +1,71 @@
+import { Map } from std.collections;
+import { stdout } from std.io;
+
+fn overwrite(text: String): String {
+    text[0] = "z";
+    return "!";
+}
+
+fn main(): Void {
+    // Appending in a loop never changes a string already handed out.
+    mut text: String = "";
+    mut half: String = "";
+    for mut i: Int64 = 0; i < 200; i ++ {
+        text = text + String(i % 10);
+        if i == 99 {
+            half = text;
+        }
+    }
+    mut branch: String = half + "!";
+    stdout.println(text.length, half.length, branch.length);
+    stdout.println(text[95:105], half[95:], branch[95:]);
+    stdout.println(text is half, half == text[0:100]);
+
+    // Modifying one of them leaves the others as they were.
+    mut alias: String = text;
+    text[0] = "é";
+    stdout.println(text[0:4], alias[0:4], half[0:4], branch[0:4]);
+    mut after: String = text + "?";
+    stdout.println(after.length, after[0:4], after[-1]);
+
+    // A literal is a new string each time it is evaluated.
+    for mut i: Int64 = 0; i < 3; i ++ {
+        mut word: String = "abc";
+        stdout.println(word);
+        word[0] = "z";
+        stdout.println(word);
+    }
+
+    // Composed and decomposed spellings are equal, also after appending.
+    mut composed: String = "h" + "é";
+    mut decomposed: String = "h" + "e\u{301}";
+    mut apart: String = "he" + "\u{301}";
+    stdout.println(composed == decomposed, composed == apart, composed == "he");
+    inmut counts: Map<String, Int64> = Map();
+    counts.set(composed, 1);
+    counts.set(apart,(counts.get(apart) ?? 0) + 1);
+    stdout.println(counts.length, counts.get(decomposed) ?? 0);
+    apart[1] = "o";
+    stdout.println(apart, counts.get(apart) ?? 0, apart == "ho");
+
+    stdout.println("{composed}-{text.length}-{half[0:3]}");
+    inmut small: Int8 =(-128) as Int8;
+    inmut large: UInt64 = 18446744073709551615;
+    inmut negative: Int64 = -9223372036854775807;
+    stdout.println(String(small), String(large), String(negative), String(0));
+
+    // A chain reads each left part before evaluating what follows it.
+    mut head: String = "a";
+    stdout.println(head + "-" + overwrite(head), head);
+    mut tail: String = "b";
+    stdout.println(tail + overwrite(tail), tail + "-" + tail + "-" + tail);
+    mut chain: String = "";
+    for mut i: Int64 = 0; i < 40; i ++ {
+        chain = chain + "<" + tail + ">";
+    }
+    stdout.println(chain.length, chain[0:6]);
+    inmut absent: Int64? = null;
+    stdout.println("{head}{absent ?? 7}{tail}{chain[0]}{absent ?? 8}");
+}
+
+main();

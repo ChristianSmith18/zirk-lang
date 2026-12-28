@@ -191,6 +191,11 @@ fn verify(root: &Path, case: &Case, build: &[&str]) -> Result<(), String> {
         directory = component.join("app");
         zirk(root, &directory, &["install"])?;
         target = ".".to_owned();
+    } else if root.join(&case.path).is_dir() {
+        // A project builds into `build/` of the current directory, under the
+        // name of its manifest, so projects running at once each need their own.
+        directory = root.join(&case.path);
+        target = ".".to_owned();
     }
 
     let command = match case.action {
