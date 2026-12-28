@@ -4,7 +4,7 @@
 //! allocation, and mutation publication remain responsibilities of a runtime
 //! host such as `zirk-runtime` or the IR interpreter.
 
-use unicode_normalization::UnicodeNormalization;
+use unicode_normalization::{IsNormalized, UnicodeNormalization, is_nfc_quick};
 use unicode_segmentation::UnicodeSegmentation;
 
 /// Normalization forms accepted by Zirk's text APIs.
@@ -15,6 +15,15 @@ pub fn normalize(text: &str, form: &str) -> String {
         "NFKC" => text.nfkc().collect(),
         "NFKD" => text.nfkd().collect(),
         _ => text.to_owned(),
+    }
+}
+
+/// The NFC form of `text`, borrowed when it already is in that form.
+pub fn nfc(text: &str) -> std::borrow::Cow<'_, str> {
+    if text.is_ascii() || is_nfc_quick(text.chars()) == IsNormalized::Yes {
+        std::borrow::Cow::Borrowed(text)
+    } else {
+        std::borrow::Cow::Owned(text.nfc().collect())
     }
 }
 

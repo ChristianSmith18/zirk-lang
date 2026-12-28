@@ -130,6 +130,7 @@ mod sync_mutex;
 mod sync_primitives;
 #[allow(dead_code)] // Internal foundation until the language ABI is lowered.
 mod sync_rwlock;
+mod table;
 // `task` and `timer` back `crate::executor`; a few of their items (cancel
 // flags, `TimedOut`, `WaitReason::Timer` inspection) are only read once the
 // language surface lands in `fase-5-structured-tasks`.

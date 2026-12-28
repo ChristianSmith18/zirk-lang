@@ -11656,6 +11656,12 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_expr_unprojected(expr);
         };
 
+        if let ast::Expr::Call(call) = expr
+            && let Some(value) = self.lower_map_get_or_null(call)
+        {
+            return value;
+        }
+
         let result = self.lower_expr_unprojected(expr);
         let result_ir = self.ir_type(result_ty);
         let IrType::Enum(enum_id) = result_ir else {
@@ -15932,7 +15938,11 @@ impl<'a> FunctionLowering<'a> {
                 };
                 let instance =
                     &self.checked.enum_instances[(enum_id - self.enum_instance_base) as usize];
-                Nullable::of(self.ir_type(instance.args[0])).map(IrType::Nullable)
+                // A payload that may itself be null projects to its own type.
+                match self.ir_type(instance.args[0]) {
+                    payload @ IrType::Nullable(_) => Some(payload),
+                    payload => Nullable::of(payload).map(IrType::Nullable),
+                }
             })
             .unwrap_or_else(|| self.type_of(&expr.left, expr.left.span()));
         // A literal `null` fallback (`nullable ?? null`) has no type of its
@@ -34123,6 +34133,75 @@ impl<'a> FunctionLowering<'a> {
 
         self.current = continue_block;
         self.emit(InstKind::Load(result), result_ty, span)
+    }
+
+    /// `map.get(key)` where only the value or null is wanted: the same two
+    /// steps as its `Result`, without building the error that nothing reads.
+    fn lower_map_get_or_null(&mut self, call: &ast::CallExpr) -> Option<Operand> {
+        let ast::Expr::Field(field) = &*call.callee else {
+            return None;
+        };
+        if field.name.name != "get" || call.args.len() != 1 {
+            return None;
+        }
+        if let ast::Expr::Path(ident) = &*field.object
+            && self.try_lookup_slot(&ident.name).is_none()
+        {
+            return None;
+        }
+        let receiver_ty = self.type_of(&field.object, field.object.span());
+        let IrType::Map(id) = receiver_ty else {
+            return None;
+        };
+        let (key_ty, value_ty) = *self.module.map_types.get(id as usize)?;
+        let (base, result_ty) = match value_ty {
+            IrType::Nullable(base) => (base, value_ty),
+            _ => {
+                let base = Nullable::of(value_ty)?;
+                (base, IrType::Nullable(base))
+            }
+        };
+        let span = call.span;
+        let receiver = self.lower_expr(&field.object);
+        let receiver_slot = self.spill(receiver, receiver_ty, span);
+        let key = self.lower_expr_as(&call.args[0].value, key_ty);
+        let key_slot = self.spill(key, key_ty, span);
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        let present = self.emit(
+            InstKind::MapContainsKey { receiver, key },
+            IrType::Boolean,
+            span,
+        );
+
+        let result = self.declare_slot("<map_get>", result_ty, span);
+        let present_block = self.new_block();
+        let absent_block = self.new_block();
+        let continue_block = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: present,
+            then_block: present_block,
+            else_block: absent_block,
+        });
+
+        self.current = present_block;
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
+        let value = self.emit(InstKind::MapGet { receiver, key }, value_ty, span);
+        let value = match value_ty {
+            IrType::Nullable(_) => value,
+            _ => self.emit(InstKind::Wrap { base, value }, result_ty, span),
+        };
+        self.emit_effect(InstKind::Store(result, value), span);
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = absent_block;
+        let absent = self.emit(InstKind::NullValue(base), result_ty, span);
+        self.emit_effect(InstKind::Store(result, absent), span);
+        self.terminate(Terminator::Jump(continue_block));
+
+        self.current = continue_block;
+        Some(self.emit(InstKind::Load(result), result_ty, span))
     }
 
     /// Evaluates one complete expression with its ordinary semantics, then
