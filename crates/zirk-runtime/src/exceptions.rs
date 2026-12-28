@@ -19,7 +19,7 @@ use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock, PoisonError};
 
 static STACK_TRACES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
@@ -79,9 +79,10 @@ pub(crate) fn drop_dead_owners(is_dead: impl Fn(usize) -> bool) {
 
 /// How many threads have an exception pending. Generated code reads it before
 /// asking about its own thread: a thread always sees its own update, so zero
-/// means that this thread has none.
+/// means that this thread has none. 32 bits, which every target reads
+/// atomically without a library call.
 #[unsafe(no_mangle)]
-pub static ZIRK_RT_PENDING_THREADS: AtomicU64 = AtomicU64::new(0);
+pub static ZIRK_RT_PENDING_THREADS: AtomicU32 = AtomicU32::new(0);
 
 /// Every pending exception, keyed by the address of its thread's slot. No
 /// shadow-stack slot holds an exception while it unwinds, so this is what
@@ -111,7 +112,7 @@ fn set_pending(exception: *const c_void) -> *const c_void {
     } else {
         roots.insert(thread, exception as usize);
     }
-    ZIRK_RT_PENDING_THREADS.store(roots.len() as u64, Ordering::Relaxed);
+    ZIRK_RT_PENDING_THREADS.store(roots.len() as u32, Ordering::Relaxed);
     previous
 }
 

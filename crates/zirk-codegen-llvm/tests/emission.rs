@@ -3196,3 +3196,30 @@ fn native_debug_information_describes_no_object_members() {
         assert!(!text.contains(tag), "debug information gained `{tag}`");
     }
 }
+
+/// Below its natural alignment, an atomic load becomes a call to
+/// `__atomic_load`, a library function that Linux and Windows do not link.
+#[test]
+fn atomic_loads_are_naturally_aligned() {
+    let text = llvm_ir(
+        "fn risky(n: Int64): Int64 { return n * n; }\n\
+         fn main(): Void { mut total: Int64 = 0;\n\
+         for mut i: Int64 = 0; i < 9; i++ { total = total + risky(i); } }",
+    );
+    let loads = text
+        .lines()
+        .filter(|line| line.contains("load atomic"))
+        .collect::<Vec<_>>();
+    assert!(
+        loads.iter().any(|line| line.contains("atomic i32")),
+        "{text}"
+    );
+    for load in loads {
+        let natural = if load.contains("atomic i32") {
+            "align 4"
+        } else {
+            "align 1"
+        };
+        assert!(load.contains(natural), "{load}");
+    }
+}
