@@ -239,7 +239,7 @@ impl FunctionLowering<'_> {
             name,
             params: vec![left, right],
             return_type: IrType::Boolean,
-            gc_roots: gc_roots_of(self.module, &self.slots),
+            gc_roots: gc_roots(self.module, &self.slots),
             slots: self.slots,
             blocks: self.blocks,
             entry,

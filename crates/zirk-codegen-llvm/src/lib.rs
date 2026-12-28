@@ -890,6 +890,209 @@ mod tests {
     }
 
     #[test]
+    fn a_dynamic_value_of_another_type_is_never_read() {
+        let context = inkwell::context::Context::create();
+        let span = zirk_diagnostics::Span::new(0, 1);
+        let ir = zirk_ir::Module {
+            functions: vec![zirk_ir::Function {
+                name: "unbox".into(),
+                params: vec![],
+                return_type: zirk_ir::IrType::Void,
+                slots: vec![],
+                blocks: vec![zirk_ir::Block {
+                    id: zirk_ir::BlockId(0),
+                    instructions: vec![
+                        zirk_ir::Instruction {
+                            result: Some(zirk_ir::ValueId(0)),
+                            kind: zirk_ir::InstKind::ConstInt(1),
+                            ty: zirk_ir::IrType::Int(zirk_ir::IntWidth::I64),
+                            span,
+                        },
+                        zirk_ir::Instruction {
+                            result: Some(zirk_ir::ValueId(1)),
+                            kind: zirk_ir::InstKind::DynamicPack {
+                                value: zirk_ir::Operand(zirk_ir::ValueId(0)),
+                            },
+                            ty: zirk_ir::IrType::Dynamic,
+                            span,
+                        },
+                        zirk_ir::Instruction {
+                            result: Some(zirk_ir::ValueId(2)),
+                            kind: zirk_ir::InstKind::DynamicUnbox {
+                                value: zirk_ir::Operand(zirk_ir::ValueId(1)),
+                                tag: zirk_ir::IrType::String.dynamic_tag().unwrap(),
+                            },
+                            ty: zirk_ir::IrType::String,
+                            span,
+                        },
+                    ],
+                    terminator: Some(zirk_ir::Terminator::Return(None)),
+                }],
+                entry: zirk_ir::BlockId(0),
+                span,
+                gc_roots: vec![],
+            }],
+            ..zirk_ir::Module::default()
+        };
+        zirk_ir::verify(&ir).expect("valid IR");
+        let text = emit(&context, &ir, "dynamic_unbox").to_string();
+        assert!(
+            text.contains("br i1 %dynamic_unbox_ok") && text.contains("@zirk_rt_invalid_cast()"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_contract_call_on_a_retyped_object_looks_the_contract_up_at_run_time() {
+        let context = inkwell::context::Context::create();
+        let span = zirk_diagnostics::Span::new(0, 1);
+        let instruction = |result: Option<u32>, ty, kind| zirk_ir::Instruction {
+            result: result.map(zirk_ir::ValueId),
+            kind,
+            ty,
+            span,
+        };
+        let ir = zirk_ir::Module {
+            functions: vec![zirk_ir::Function {
+                name: "dispatch".into(),
+                params: vec![],
+                return_type: zirk_ir::IrType::Void,
+                slots: vec![],
+                blocks: vec![zirk_ir::Block {
+                    id: zirk_ir::BlockId(0),
+                    instructions: vec![
+                        instruction(
+                            Some(0),
+                            zirk_ir::IrType::Object(0),
+                            zirk_ir::InstKind::Alloc(0),
+                        ),
+                        instruction(
+                            Some(1),
+                            zirk_ir::IrType::Contract(0),
+                            zirk_ir::InstKind::Retype(zirk_ir::Operand(zirk_ir::ValueId(0))),
+                        ),
+                        instruction(
+                            None,
+                            zirk_ir::IrType::Void,
+                            zirk_ir::InstKind::CallContract {
+                                object: zirk_ir::Operand(zirk_ir::ValueId(1)),
+                                contract: 0,
+                                index: 0,
+                                specialization: None,
+                                args: vec![],
+                            },
+                        ),
+                    ],
+                    terminator: Some(zirk_ir::Terminator::Return(None)),
+                }],
+                entry: zirk_ir::BlockId(0),
+                span,
+                gc_roots: vec![],
+            }],
+            objects: vec![zirk_ir::ObjectLayout {
+                name: "Plain".into(),
+                fields: vec![],
+                contracts: vec![],
+                methods: vec![],
+                ancestors: vec![0],
+            }],
+            contracts: vec![zirk_ir::ContractLayout {
+                name: "Runs".into(),
+                methods: vec!["run".into()],
+            }],
+            ..zirk_ir::Module::default()
+        };
+        zirk_ir::verify(&ir).expect("valid IR");
+        let text = emit(&context, &ir, "retyped_dispatch").to_string();
+        // The runtime stops when the class does not carry the contract.
+        assert!(text.contains("call ptr @zirk_rt_contract_table("), "{text}");
+    }
+
+    #[test]
+    fn a_union_payload_is_read_only_under_its_own_tag() {
+        let context = inkwell::context::Context::create();
+        let span = zirk_diagnostics::Span::new(0, 1);
+        let mut union = zirk_ir::UnionTypeLayout::new(vec![
+            zirk_ir::IrType::Boolean,
+            zirk_ir::IrType::Int(zirk_ir::IntWidth::I32),
+        ])
+        .expect("canonical union");
+        union.representation_layout = Some(0);
+        let bridge = zirk_ir::EnumLayout {
+            name: "$Union0".into(),
+            fields: union
+                .alternatives
+                .iter()
+                .enumerate()
+                .map(|(index, &ty)| zirk_ir::ObjectField {
+                    name: format!("payload{index}"),
+                    ty,
+                })
+                .collect(),
+            variants: vec![vec![0], vec![1]],
+            union_layout: None,
+        };
+        let instruction = |result, ty, kind| zirk_ir::Instruction {
+            result: Some(zirk_ir::ValueId(result)),
+            kind,
+            ty,
+            span,
+        };
+        // No dispatch: one alternative goes in and the other comes out.
+        let mut ir = zirk_ir::Module {
+            functions: vec![zirk_ir::Function {
+                name: "project".into(),
+                params: vec![],
+                return_type: zirk_ir::IrType::Void,
+                slots: vec![],
+                blocks: vec![zirk_ir::Block {
+                    id: zirk_ir::BlockId(0),
+                    instructions: vec![
+                        instruction(
+                            0,
+                            zirk_ir::IrType::Int(zirk_ir::IntWidth::I32),
+                            zirk_ir::InstKind::ConstInt(7),
+                        ),
+                        instruction(
+                            1,
+                            zirk_ir::IrType::Union(0),
+                            zirk_ir::InstKind::UnionInject {
+                                union_id: 0,
+                                alternative: 0,
+                                payload: zirk_ir::Operand(zirk_ir::ValueId(0)),
+                            },
+                        ),
+                        instruction(
+                            2,
+                            zirk_ir::IrType::Boolean,
+                            zirk_ir::InstKind::UnionProject {
+                                value: zirk_ir::Operand(zirk_ir::ValueId(1)),
+                                union_id: 0,
+                                alternative: 1,
+                            },
+                        ),
+                    ],
+                    terminator: Some(zirk_ir::Terminator::Return(None)),
+                }],
+                entry: zirk_ir::BlockId(0),
+                span,
+                gc_roots: vec![],
+            }],
+            enums: vec![bridge],
+            union_types: vec![union],
+            ..zirk_ir::Module::default()
+        };
+        ir.enums[0].union_layout = Some(ir.union_layout_descriptor(0).expect("union layout"));
+        zirk_ir::verify(&ir).expect("valid IR");
+        let text = emit(&context, &ir, "union_projection").to_string();
+        assert!(
+            text.contains("br i1 %union.project.valid")
+                && text.contains("@zirk_rt_invalid_union_tag()"),
+            "{text}"
+        );
+    }
+
+    #[test]
     fn atomic_cell_abi_emits_exact_external_symbols_and_opaque_pointer_signatures() {
         let context = inkwell::context::Context::create();
         let mut ir = zirk_ir::Module::default();

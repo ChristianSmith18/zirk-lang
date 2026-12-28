@@ -1490,6 +1490,7 @@ pub unsafe extern "C-unwind" fn zirk_http_server_websocket_serve_once(
             &path,
             policy,
             max_messages as usize,
+            crate::http_runtime::DEFAULT_HTTP_SERVER_TIMEOUTS,
             server_limits,
             move |socket| {
                 let owner = crate::executor::current_task();

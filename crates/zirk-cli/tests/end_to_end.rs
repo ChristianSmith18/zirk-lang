@@ -11,6 +11,8 @@
 
 #[path = "common/orphans.rs"]
 mod orphans;
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
 
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
@@ -241,7 +243,7 @@ fn seed_exact_test_consent_with_scopes(
         .expect("manifest-backed project runtime identity");
     let security = approval_security_directory(home);
     let approvals = security.join("approvals");
-    std::fs::create_dir_all(&approvals).expect("permission fixture approval directory");
+    private_storage::create_dir_all(&approvals).expect("permission fixture approval directory");
     let key = [0x5a; 32];
     let key_path = security.join("permissions.key");
     std::fs::write(&key_path, key).expect("write fixture approval key");
@@ -21873,6 +21875,284 @@ fn a_program_left_behind_by_an_interrupted_harness_is_ended() {
     }
     watcher.wait().expect("the watcher ends with its harness");
     assert!(!survived, "the program outlived its harness");
+}
+
+/// Each way of reaching a dependency's raw memory operations. A write that
+/// runs without consent changes what the function returns.
+fn native_memory_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"share type Raw = Pointer<Int32>;
+share fn peek(): Int32 {
+    mut x = 41;
+    mut seen = 0;
+    unsafe { mut p: Raw = Pointer.from(x); seen = p.offset(0).read(); }
+    return seen;
+}
+share fn poke(value: Int32): Int32 {
+    mut x = 1;
+    unsafe { mut p = Pointer.from(x); p.write(value); }
+    return x;
+}
+share fn recast(): Int32 {
+    mut x = 3;
+    mut seen = 0;
+    unsafe {
+        mut p = Pointer.from(x);
+        seen = 100 + (p as Pointer<UInt32>).read() as Int32;
+    }
+    return seen;
+}
+share fn in_closure(): Fn() => Int32 { return (): Int32 => { return peek(); }; }
+share fn in_generic<T>(value: T): T {
+    mut x = 1;
+    unsafe { mut p = Pointer.from(x); p.write(2); }
+    return value;
+}
+share trait Peeking {
+    from_trait(): Int32 {
+        mut x = 13;
+        mut seen = 0;
+        unsafe { seen = Pointer.from(x).read(); }
+        return seen;
+    }
+}
+share class Reader {
+    public inherited(): Int32 {
+        mut x = 5;
+        mut seen = 0;
+        unsafe { seen = Pointer.from(x).read(); }
+        return seen;
+    }
+}
+share fn dec Peeked() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => {
+                        mut x = 9;
+                        unsafe { mut p = Pointer.from(x); p.write(10); }
+                        return next();
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+"#;
+    let app = r#"import { peek, poke, recast, in_closure, in_generic, Reader, Peeked, Peeking } from acme.alpha;
+import { stdout } from std.io;
+class App extends Reader {}
+class Peeker implements Peeking {}
+@Peeked()
+fn decorated(): String { return "decorated ran"; }
+try { stdout.println(peek()); } catch PermissionDeniedError(_) { stdout.println("read denied"); }
+try { stdout.println(poke(7)); } catch PermissionDeniedError(_) { stdout.println("write denied"); }
+try { stdout.println(recast()); } catch PermissionDeniedError(_) { stdout.println("cast denied"); }
+mut closure = in_closure();
+try { stdout.println(closure()); } catch PermissionDeniedError(_) { stdout.println("closure denied"); }
+try { stdout.println(in_generic(6)); } catch PermissionDeniedError(_) { stdout.println("generic denied"); }
+try { stdout.println(App().inherited()); } catch PermissionDeniedError(_) { stdout.println("method denied"); }
+try { stdout.println(decorated()); } catch PermissionDeniedError(_) { stdout.println("decorator denied"); }
+inmut peeker: Peeker = Peeker();
+try { stdout.println(peeker.from_trait()); } catch PermissionDeniedError(_) { stdout.println("trait denied"); }
+fn own(): Void {
+    mut y = 12;
+    unsafe { stdout.println(Pointer.from(y).read()); }
+}
+own();
+"#;
+    let (project, home) = two_package_project(name, app, alpha, "");
+    let manifest = project.join("vendor/alpha/.zkinit");
+    let source = std::fs::read_to_string(&manifest).unwrap().replace(
+        "requires { environment.read; }",
+        "requires { native.call; }",
+    );
+    std::fs::write(&manifest, source).unwrap();
+    relock(&project, &home);
+    (project, home)
+}
+
+#[test]
+fn a_dependency_memory_operation_never_runs_without_consent() {
+    let (project, home) = native_memory_fixture("native_memory_denied");
+    // Consent given to the application is not the dependency's.
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("local").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{:?} {stderr}", output.status);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "read denied\n\
+         write denied\n\
+         cast denied\n\
+         closure denied\n\
+         generic denied\n\
+         method denied\n\
+         decorator denied\n\
+         trait denied\n\
+         12\n"
+    );
+    assert!(
+        stderr.contains("denied native.call for native functions (requested by acme.alpha"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn an_approved_dependency_memory_operation_runs() {
+    let (project, home) = native_memory_fixture("native_memory_approved");
+    let mut scopes = zirk_runtime_core::permission_grant::PermissionScopes::default();
+    scopes.of_mut("acme.alpha").native_call = true;
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+    let output = run_native_consent_fixture(&project, &home);
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "41\n7\n103\n41\n6\n5\ndecorated ran\n13\n12\n"
+    );
+}
+
+#[test]
+fn a_precompiled_package_cannot_bring_unsafe_memory_operations() {
+    let (root, home) = precompiled_package_fixture(
+        "precompiled_memory",
+        "requires { native.call; }\n",
+        "share fn probe(): String { mut x = 1; unsafe { mut p = Pointer.from(x); p.write(2); } return \"ran\"; }\n",
+        PRECOMPILED_READER_APP,
+    );
+    let refused = |expected: &str| {
+        let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(!output.status.success());
+        assert!(output.stdout.is_empty(), "{stderr}");
+        assert!(stderr.contains(expected), "{stderr}");
+    };
+    refused("cannot use unsafe memory operations from a precompiled package yet");
+
+    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+        *manifest = manifest.replace("native.call;", "");
+    });
+    refused("uses unsafe memory operations without requiring `native.call`");
+}
+
+/// Code a dependency wrote that ends up inside the application's functions and
+/// objects: the wrappers its decorators generate, a trait default, and
+/// a field initializer of a class the application extends.
+fn inherited_code_fixture(name: &str) -> (PathBuf, PathBuf) {
+    let alpha = r#"import { Env } from std.environment;
+fn answer_here(value: String?): String { return value ?? "denied"; }
+share trait Reporting {
+    from_trait(): String { return answer_here(Env.get("SHARED_VALUE")); }
+}
+share class Base {
+    public initial: String = answer_here(Env.get("SHARED_VALUE"));
+    construct() {}
+}
+share fn dec Traced() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    After(result, transform) => { transform(result + " " + (match Env.get("SHARED_VALUE") { Ok(value) => value, Error(_) => "denied" })); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+share fn dec Surrounded() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { mut seen = match Env.get("SHARED_VALUE") { Ok(value) => value, Error(_) => "denied" }; return seen + " " + next(); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+share fn dec Prefixed() {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Around(next) => { return (match Env.get("SHARED_VALUE") { Ok(value) => value, Error(_) => "denied" }) + " " + next(); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+"#;
+    let app = r#"import { Reporting, Base, Traced, Surrounded, Prefixed } from acme.alpha;
+import { Env } from std.environment;
+import { stdout } from std.io;
+fn answer(value: String?): String { return value ?? "denied"; }
+fn own(): String { return answer(Env.get("SHARED_VALUE")); }
+class App implements Reporting {}
+class Child extends Base {
+    construct() { super(); }
+}
+@Traced()
+fn traced(): String { return "traced " + own(); }
+@Surrounded()
+fn surrounded(): String { return "surrounded " + own(); }
+@Prefixed()
+fn prefixed(): String { return own(); }
+inmut app: App = App();
+stdout.println("trait " + app.from_trait());
+stdout.println("field " + Base().initial);
+stdout.println("inherited " + Child().initial);
+stdout.println(traced());
+stdout.println(surrounded());
+stdout.println("prefixed " + prefixed());
+stdout.println("app " + own());
+"#;
+    two_package_project(name, app, alpha, "")
+}
+
+#[test]
+fn inherited_and_generated_dependency_code_does_not_use_application_consent() {
+    let (project, home) = inherited_code_fixture("requester_inherited_code_app");
+    seed_shared_value_consent(&project, &home, "local");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "trait denied\n\
+         field denied\n\
+         inherited denied\n\
+         traced value denied\n\
+         denied surrounded value\n\
+         prefixed denied value\n\
+         app value\n"
+    );
+}
+
+#[test]
+fn inherited_and_generated_dependency_code_uses_its_package_consent() {
+    let (project, home) = inherited_code_fixture("requester_inherited_code_dependency");
+    seed_shared_value_consent(&project, &home, "acme.alpha");
+    assert_eq!(
+        run_with_shared_value(&project, &home),
+        "trait value\n\
+         field value\n\
+         inherited value\n\
+         traced denied value\n\
+         value surrounded denied\n\
+         prefixed value denied\n\
+         app denied\n"
+    );
 }
 
 // A stream upgrade and a listener take the same value, and a refused upgrade

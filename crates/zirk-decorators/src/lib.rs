@@ -8065,10 +8065,17 @@ fn wrapper_template_file(
     let source = sources.file(template_span.file);
     let source_name = source.name().to_owned();
     let source_text = source.text().to_owned();
+    let identity = source.identity().cloned();
     // Keep the original name and text so diagnostics retain the template's
     // source line and expansion-origin lookup can still find its declaration.
     // A distinct FileId gives semantic maps a per-application key.
-    let generated = sources.add(SourceFile::new(source_name, source_text));
+    let mut file = SourceFile::new(source_name, source_text);
+    // The template stays the code of the package that wrote it, so it runs
+    // with that package's authority in every target it is applied to.
+    if let Some(identity) = identity {
+        file.set_identity(identity);
+    }
+    let generated = sources.add(file);
     files.insert(application_span, generated);
     generated
 }

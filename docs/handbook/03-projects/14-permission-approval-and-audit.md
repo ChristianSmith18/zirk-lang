@@ -55,6 +55,11 @@ changes invalidate the affected approval. The signed history is append-only
 for audit purposes; failure to write a history event does not undo a grant
 that was already durably saved.
 
+Zirk uses that storage only while it is private: on Unix by its owner and mode,
+and on Windows by its owner and access list, which may name only you, SYSTEM and
+Administrators. On Windows, a key or record that fails the check is reported and
+never repaired: remove it and approve again.
+
 ---
 
 **Previous:** [← Reproducible builds](13-reproducible-builds.md) · **Next:** [Standard library](../04-standard-library/README.md)

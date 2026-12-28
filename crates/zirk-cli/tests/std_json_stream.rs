@@ -1,5 +1,8 @@
 //! `std.json::stream` over files, and cancellation of a transfer.
 
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
+
 use std::path::PathBuf;
 use std::process::Command;
 
@@ -37,7 +40,7 @@ fn run(name: &str, files: &[&str], source: &str) -> (PathBuf, String) {
     #[cfg(not(windows))]
     let security = home.join(".local/share/zirk/security");
     let approvals = security.join("approvals");
-    std::fs::create_dir_all(&approvals).unwrap();
+    private_storage::create_dir_all(&approvals).unwrap();
     let key = [0x5a; 32];
     let id = &runtime["ZIRK_RUNTIME_PROJECT_ID"];
     let scopes = PermissionScopes {

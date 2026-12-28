@@ -2,6 +2,9 @@
 //! host-independent ones are in `corpus/valid`; these need a project with
 //! consent, an environment, or standard input.
 
+// The link tests are for Unix, so Windows leaves some helpers unused.
+#![cfg_attr(windows, allow(dead_code, unused_imports))]
+
 use std::collections::BTreeSet;
 use std::io::Write;
 use std::path::PathBuf;

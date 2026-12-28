@@ -2996,3 +2996,57 @@ fn a_dependency_cannot_take_the_applications_requester_name() {
         );
     }
 }
+
+#[test]
+fn a_package_with_unsafe_memory_operations_must_require_native_call() {
+    let package = "share type Raw = Pointer<Byte>;\nshare fn magnitude(): Int32 { mut x = 7; unsafe { mut p: Raw = Pointer.from(x) as Raw; mut b = p.offset(0).read(); } return x; }\n";
+    let (success, stderr) = native_package_check("memory_undeclared", "", package);
+    assert!(!success);
+    for operation in ["`Pointer.from`", "`.cast<U>()`", "`.offset()`", "`.read()`"] {
+        let expected = format!(
+            "error[E0514]: package `acme.native` uses {operation} without requiring `native.call`"
+        );
+        assert!(stderr.contains(&expected), "{stderr}");
+    }
+
+    let (success, stderr) =
+        native_package_check("memory_declared", "requires { native.call; }\n", package);
+    assert!(success, "{stderr}");
+}
+
+#[test]
+fn an_extern_cannot_take_a_runtime_symbol_name() {
+    let (success, stderr) = native_package_check(
+        "native_runtime_name",
+        "requires { native.call; }\n",
+        "extern \"C\" fn zirk_str_trim(n: Int32): Int32;\nshare fn magnitude(): Int32 { return 7; }\n",
+    );
+    assert!(!success);
+    assert!(
+        stderr.contains("error[E0515]: `zirk_str_trim` is a symbol of the Zirk runtime"),
+        "{stderr}"
+    );
+}
+
+#[test]
+fn a_trait_default_body_is_checked() {
+    let (success, stderr) = native_package_check(
+        "native_trait_default",
+        "",
+        "share trait Magnitude { magnitude(): Int32 { return \"seven\"; } }\n",
+    );
+    assert!(!success);
+    assert!(stderr.contains("error[E0403]"), "{stderr}");
+}
+
+#[test]
+fn a_default_of_a_signature_without_body_is_checked() {
+    let (success, stderr) = native_package_check(
+        "native_signature_default",
+        "requires { native.call; }\n",
+        "share trait Sizing { size(n: Int32 = \"seven\"): Int32; }\n\
+         share abstract class Base { abstract size(n: Int32 = \"seven\"): Int32; }\n",
+    );
+    assert!(!success);
+    assert_eq!(stderr.matches("error[E0403]").count(), 2, "{stderr}");
+}

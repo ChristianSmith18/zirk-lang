@@ -3984,6 +3984,41 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("close project-global subscription");
     }
 
+    /// Stops the program unless the runtime copied the boxed value.
+    fn require_dynamic_unboxed(&mut self, status: IntValue<'ctx>) {
+        let function = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .expect("a Dynamic unbox belongs to a function");
+        let copied = self
+            .builder
+            .build_int_compare(
+                inkwell::IntPredicate::EQ,
+                status,
+                status.get_type().const_zero(),
+                "dynamic_unbox_ok",
+            )
+            .expect("compare the unbox status");
+        let valid = self
+            .context
+            .append_basic_block(function, "dynamic_unbox_valid");
+        let invalid = self
+            .context
+            .append_basic_block(function, "dynamic_unbox_invalid");
+        self.builder
+            .build_conditional_branch(copied, valid, invalid)
+            .expect("guard the unboxed value");
+        self.builder.position_at_end(invalid);
+        self.builder
+            .build_call(self.runtime.invalid_cast, &[], "dynamic_unbox_failure")
+            .expect("report a Dynamic value of another type");
+        self.builder
+            .build_unreachable()
+            .expect("invalid cast handler does not return");
+        self.builder.position_at_end(valid);
+    }
+
     /// The byte size `ty` occupies, as an LLVM `i64` constant expression
     /// (roadmap Phase 4e, `fase-4e-unsafe-journal`, design D3) — `zirk_rt_journal_record`'s
     /// own `len` argument, resolved from LLVM's own data layout the same way
@@ -8582,7 +8617,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("a checked Dynamic target has an LLVM layout");
                 let output = self.entry_alloca(result_type, "dynamic_unbox_out");
                 let size = self.byte_size_of(instruction.ty);
-                self.builder
+                let status = self
+                    .builder
                     .build_call(
                         self.runtime.dynamic_value_copy_to,
                         &[
@@ -8596,7 +8632,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         ],
                         "dynamic_unbox_status",
                     )
-                    .expect("the checked Dynamic payload copier is declared");
+                    .expect("the checked Dynamic payload copier is declared")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("the payload copier returns a status")
+                    .into_int_value();
+                // A box of another type leaves the output unwritten.
+                self.require_dynamic_unboxed(status);
                 Some(
                     self.builder
                         .build_load(result_type, output, "dynamic_unboxed")

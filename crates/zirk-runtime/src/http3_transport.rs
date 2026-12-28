@@ -38,6 +38,7 @@ const QUIC_CONNECTION_WINDOW_BYTES: u64 = (MAX_HTTP_BUFFERED_BODY_BYTES as u64) 
 const HTTP3_CLOSE_REASON: &[u8] = b"request complete";
 #[allow(dead_code)] // Wired to the public listener lifecycle in the next step.
 const HTTP3_SERVER_IO_TIMEOUT: Duration = Duration::from_secs(30);
+const RESPONSE_PIECE_BYTES: usize = 16 * 1024;
 
 /// Runs one response write, resetting the stream if the peer does not take it
 /// within `timeout`.
@@ -61,8 +62,11 @@ struct Http3ServerAdmission {
     response_queue_bytes: std::sync::Arc<tokio::sync::Semaphore>,
     max_queued_response_bytes: usize,
     active_handler_tasks: std::sync::Mutex<HashSet<crate::task::TaskId>>,
-    /// Total time for a request body, and for the peer to take a response.
+    /// Total time for a request body, and for the peer to take each piece of
+    /// a response.
     transfer_timeout: Duration,
+    /// How long a connection may have no request in flight.
+    idle_timeout: Duration,
     limits: ServerLimits,
 }
 
@@ -84,6 +88,7 @@ impl Http3ServerAdmission {
             max_queued_response_bytes,
             active_handler_tasks: std::sync::Mutex::new(HashSet::new()),
             transfer_timeout: crate::http_runtime::HTTP_SERVER_TRANSFER_TIMEOUT,
+            idle_timeout: HTTP3_SERVER_IO_TIMEOUT,
             limits: ServerLimits::default(),
         })
     }
@@ -954,8 +959,15 @@ async fn serve_connection_inner(
     let mut request_limit = admission.subscribe_to_limit();
 
     while accepted < max_requests && !admission.is_exhausted() {
+        // Each stream in flight has its own bounds, and a stalled one is reset
+        // alone, so only a connection with none waits for a request on a timer.
+        let idle_limit = if streams.is_empty() {
+            admission.idle_timeout
+        } else {
+            Duration::MAX
+        };
         tokio::select! {
-            accepted_stream = tokio::time::timeout(HTTP3_SERVER_IO_TIMEOUT, server.accept()),
+            accepted_stream = tokio::time::timeout(idle_limit, server.accept()),
                 if streams.len() < MAX_HTTP3_SERVER_CONCURRENT_REQUESTS && !admission.is_exhausted() => {
                 let resolver = accepted_stream
                     .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
@@ -1166,11 +1178,12 @@ async fn serve_h3_request_stream(
             if body.len() > MAX_HTTP_BUFFERED_BODY_BYTES {
                 return Err(super::http_runtime::HttpRuntimeError::BodyTooLarge);
             }
-            if !body.is_empty() {
-                write_h3!(
-                    stream.send_data(Bytes::from(body)),
-                    admission.transfer_timeout
-                )?;
+            // In pieces, so that the limit is for progress and not for the
+            // size of the body.
+            let mut body = Bytes::from(body);
+            while !body.is_empty() {
+                let piece = body.split_to(body.len().min(RESPONSE_PIECE_BYTES));
+                write_h3!(stream.send_data(piece), admission.transfer_timeout)?;
             }
         }
         Http3ResponseBody::Stream(mut receiver) => loop {
@@ -1900,6 +1913,112 @@ mod tests {
         .unwrap()
         .into_http3_quic_config()
         .unwrap()
+    }
+
+    /// Serves one QUIC connection under `bounds` and asks it for one response,
+    /// which the handler gives after `handling` and the client reads a part
+    /// every `pause`. Returns the bytes of the body that arrived.
+    fn downloaded(
+        idle: Duration,
+        transfer: Duration,
+        handling: Duration,
+        size: usize,
+        pause: Duration,
+    ) -> usize {
+        use bytes::Buf;
+
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let exchange = async move {
+            let server =
+                Endpoint::server(test_http3_server_config(), "127.0.0.1:0".parse().unwrap())
+                    .unwrap();
+            let address = server.local_addr().unwrap();
+            let mut admission = Http3ServerAdmission::new(2, 1, MAX_HTTP_BUFFERED_BODY_BYTES);
+            let bounds = Arc::get_mut(&mut admission).unwrap();
+            bounds.idle_timeout = idle;
+            bounds.transfer_timeout = transfer;
+            let (request_tx, mut request_rx) = tokio::sync::mpsc::channel::<Http3ServerRequest>(1);
+            let queue = Arc::clone(&admission.response_queue_bytes);
+            tokio::spawn(async move {
+                let (_, response_tx, ..) = request_rx.recv().await.unwrap();
+                tokio::time::sleep(handling).await;
+                let _queue_permit = queue.acquire_owned().await.unwrap();
+                let response = Response::new(Http3ResponseBody::Buffered(vec![b'x'; size]));
+                let _ = response_tx.send(QueuedHttp3ServerResponse {
+                    response,
+                    _queue_permit,
+                });
+            });
+            let endpoint = server.clone();
+            tokio::spawn(async move {
+                let connection = endpoint.accept().await.unwrap().await.unwrap();
+                serve_connection_inner(connection, 2, 0, request_tx, admission).await
+            });
+
+            let tls = prepare_http3_tls(Some(
+                crate::network_transport::loopback_test_client_tls_config(),
+            ))
+            .unwrap();
+            let mut config = ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from((*tls).clone()).unwrap(),
+            ));
+            let mut transport = TransportConfig::default();
+            transport.stream_receive_window(VarInt::from_u32(16 * 1024));
+            config.transport_config(Arc::new(transport));
+            let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client.set_default_client_config(config);
+            let connection = client.connect(address, "127.0.0.1").unwrap().await.unwrap();
+            let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
+                .await
+                .unwrap();
+            tokio::spawn(async move { driver.wait_idle().await });
+            let request = Request::get(format!("https://{address}/"))
+                .body(())
+                .unwrap();
+            let mut stream = sender.send_request(request).await.unwrap();
+            stream.finish().await.unwrap();
+            let mut received = 0;
+            if stream.recv_response().await.is_ok() {
+                while let Ok(Some(chunk)) = stream.recv_data().await {
+                    received += chunk.remaining();
+                    tokio::time::sleep(pause).await;
+                }
+            }
+            received
+        };
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), exchange)
+                .await
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn http3_waits_for_a_handler_longer_than_a_connection_may_be_idle() {
+        let received = downloaded(
+            Duration::from_millis(300),
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            5,
+            Duration::ZERO,
+        );
+        assert_eq!(received, 5);
+    }
+
+    #[test]
+    fn http3_delivers_a_large_body_read_slowly_but_steadily() {
+        let size = 256 * 1024;
+        let received = downloaded(
+            Duration::from_secs(5),
+            Duration::from_secs(1),
+            Duration::ZERO,
+            size,
+            Duration::from_millis(20),
+        );
+        assert_eq!(received, size);
     }
 
     #[test]

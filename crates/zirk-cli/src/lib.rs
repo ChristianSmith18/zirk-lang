@@ -22,6 +22,8 @@ mod manifest_edit;
 mod manifest_parser;
 pub mod modules;
 pub mod packages;
+#[path = "../../zirk-runtime/src/private_storage.rs"]
+mod private_storage;
 pub mod project;
 pub mod query;
 pub mod registry;
@@ -33,6 +35,8 @@ pub mod zpkg;
 pub mod bench_command;
 #[cfg(feature = "backend")]
 pub mod driver;
+#[cfg(feature = "backend")]
+mod precompiled;
 #[cfg(all(feature = "backend", unix))]
 mod test_child;
 #[cfg(all(feature = "backend", unix))]

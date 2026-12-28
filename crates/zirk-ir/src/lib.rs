@@ -45,7 +45,7 @@ pub use ir::{
     ValueLayout,
 };
 pub use layout::{RuntimeLayoutField, RuntimeLayoutKind, RuntimeTypeLayout};
-pub use lower::{constructor_symbol, contract_method_symbol, lower, method_symbol};
+pub use lower::{constructor_symbol, contract_method_symbol, gc_roots, lower, method_symbol};
 pub use unions::{
     MAX_INLINE_UNION_PAYLOAD_BYTES, PORTABLE_IR_SCHEMA_MAJOR,
     UNION_LAYOUT_DESCRIPTOR_SCHEMA_VERSION, UNION_METADATA_SCHEMA_VERSION,

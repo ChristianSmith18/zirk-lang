@@ -78,7 +78,7 @@ fn connect(address: SocketAddr) -> TcpStream {
 }
 
 /// Everything the server sends until it closes the connection.
-fn read_all(stream: &mut TcpStream) -> String {
+fn read_all(stream: &mut (impl Read + ?Sized)) -> String {
     let mut bytes = Vec::new();
     let mut chunk = [0; 4096];
     loop {
@@ -623,6 +623,7 @@ fn websocket_upgrades_are_held_to_the_header_limits() {
                         "/socket",
                         policy,
                         1,
+                        DEFAULT_HTTP_SERVER_TIMEOUTS,
                         lowered,
                         |_| panic!("a refused upgrade never reaches the handler"),
                     );
@@ -699,4 +700,233 @@ fn an_inner_coding_layer_over_the_limit_is_413_in_every_protocol() {
         body,
     );
     assert_eq!((code(&answer), handled), (Some(413), 0));
+}
+
+/// The deadlines the WebSocket servers under test run with.
+fn session_timeouts() -> HttpTimeouts {
+    HttpTimeouts {
+        response_headers: Duration::from_secs(2),
+        response_idle: Duration::from_secs(3),
+        ..DEFAULT_HTTP_SERVER_TIMEOUTS
+    }
+}
+
+trait Peer: Read + Write {}
+
+impl<T: Read + Write> Peer for T {}
+
+/// Connects to a server that may not be listening yet and, for HTTP/2,
+/// completes the TLS handshake that selects it.
+fn open_peer(address: SocketAddr, http2: bool) -> Box<dyn Peer> {
+    use tokio_rustls::rustls;
+    let started = Instant::now();
+    let mut socket = loop {
+        match TcpStream::connect(address) {
+            Ok(socket) => break socket,
+            Err(error) => assert!(started.elapsed() < BOUND, "{error}"),
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    socket.set_read_timeout(Some(BOUND)).unwrap();
+    socket.set_write_timeout(Some(BOUND)).unwrap();
+    if !http2 {
+        return Box::new(socket);
+    }
+    let mut roots = rustls::RootCertStore::empty();
+    roots
+        .add(rustls::pki_types::CertificateDer::from(
+            include_bytes!("../testdata/tls-loopback-root.der").to_vec(),
+        ))
+        .unwrap();
+    let mut config = rustls::ClientConfig::builder()
+        .with_root_certificates(roots)
+        .with_no_client_auth();
+    config.alpn_protocols = vec![b"h2".to_vec()];
+    let name = rustls::pki_types::ServerName::IpAddress(address.ip().into());
+    let mut connection = rustls::ClientConnection::new(Arc::new(config), name).unwrap();
+    while connection.is_handshaking() {
+        connection.complete_io(&mut socket).unwrap();
+    }
+    Box::new(rustls::StreamOwned::new(connection, socket))
+}
+
+/// Serves the one WebSocket session `peer` opens, reading messages until it
+/// ends, and returns the outcome, its duration and what the peer saw.
+fn websocket<T: Send + 'static>(
+    http2: bool,
+    peer: impl FnOnce(Box<dyn Peer>) -> T + Send + 'static,
+) -> (Result<(), HttpRuntimeError>, Duration, T) {
+    let _gc_guard = crate::collector::test_support::test_guard();
+    within(2 * BOUND, move || {
+        let reserved = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = reserved.local_addr().unwrap();
+        drop(reserved);
+        let grant = zirk_runtime_core::network_policy::EffectiveNetworkGrant::from_verified_scopes(
+            [format!("https://{address}")],
+            [address.to_string()],
+        )
+        .unwrap();
+        let config = crate::network_transport::TlsServerConfig::from_der(
+            vec![include_bytes!("../testdata/tls-loopback-cert.der").to_vec()],
+            include_bytes!("../testdata/tls-loopback-key.der").to_vec(),
+            false,
+        )
+        .unwrap()
+        .with_alpn_protocols(vec![b"h2".to_vec()]);
+        let peer = std::thread::spawn(move || peer(open_peer(address, http2)));
+        let result = Arc::new(Mutex::new(None));
+        let report = Arc::clone(&result);
+        Executor::new().run_with_root(move || {
+            let server = spawn(move || {
+                let stream: HttpServerIo = if http2 {
+                    crate::network_transport::TlsListener::bind(address, &grant, config)
+                        .unwrap()
+                        .accept()
+                        .unwrap()
+                        .0
+                        .into()
+                } else {
+                    block_on_current(async move {
+                        let listener = tokio::net::TcpListener::bind(address).await.unwrap();
+                        listener.accept().await.unwrap().0
+                    })
+                    .unwrap()
+                    .into()
+                };
+                let policy =
+                    zirk_runtime_core::http_websocket::WebSocketAcceptPolicy::new(&[], true, &[])
+                        .unwrap();
+                let serve = if http2 {
+                    serve_http2_websocket_with_limits
+                } else {
+                    serve_websocket_with_limits
+                };
+                let started = Instant::now();
+                let outcome = serve(
+                    stream,
+                    "/socket",
+                    policy,
+                    8,
+                    session_timeouts(),
+                    limits(),
+                    |mut socket: HttpWebSocket| {
+                        while socket.receive(session_timeouts().response_idle)?.is_some() {}
+                        Ok(())
+                    },
+                );
+                *report.lock().unwrap() = Some((outcome, started.elapsed()));
+                0
+            });
+            await_task(server);
+            0
+        });
+        let seen = peer.join().unwrap();
+        let (outcome, elapsed) = result.lock().unwrap().take().unwrap();
+        (outcome, elapsed, seen)
+    })
+}
+
+/// A masked client frame with an all-zero key.
+fn client_frame(opcode: u8, payload: &[u8]) -> Vec<u8> {
+    let mut frame = vec![0x80 | opcode, 0x80 | payload.len() as u8, 0, 0, 0, 0];
+    frame.extend_from_slice(payload);
+    frame
+}
+
+fn trickle(stream: &mut (impl Write + ?Sized), bytes: &[u8]) {
+    for part in bytes.chunks(bytes.len().div_ceil(5)) {
+        stream.write_all(part).unwrap();
+        stream.flush().unwrap();
+        std::thread::sleep(Duration::from_millis(150));
+    }
+}
+
+/// Sends `sent` and then nothing, without closing.
+fn silent_after(sent: Vec<u8>) -> impl FnOnce(Box<dyn Peer>) -> String {
+    move |mut stream| {
+        stream.write_all(&sent).unwrap();
+        stream.flush().unwrap();
+        read_all(&mut stream)
+    }
+}
+
+#[test]
+fn a_websocket_peer_that_stops_before_or_after_the_upgrade_is_disconnected() {
+    let whole = upgrade("");
+    for sent in [Vec::new(), whole[..40].to_vec(), whole] {
+        let (outcome, elapsed, _) = websocket(false, silent_after(sent.clone()));
+        assert!(outcome.is_err(), "{sent:?}");
+        assert!(elapsed < Duration::from_secs(12), "{elapsed:?}");
+    }
+}
+
+#[test]
+fn a_slow_websocket_peer_completes_its_session() {
+    let (outcome, _, response) = websocket(false, |mut stream| {
+        trickle(&mut *stream, &upgrade(""));
+        trickle(&mut *stream, &client_frame(1, b"slow but here"));
+        trickle(&mut *stream, &client_frame(8, &1000u16.to_be_bytes()));
+        read_all(&mut stream)
+    });
+    assert_eq!(outcome, Ok(()));
+    assert_eq!(status(&response), "101", "{response}");
+}
+
+/// The preface, SETTINGS and an extended CONNECT for `path`.
+fn connect_request(path: &str) -> Vec<u8> {
+    fn literal(block: &mut Vec<u8>, name: &str, value: &str) {
+        block.push(0);
+        for text in [name, value] {
+            block.push(text.len() as u8);
+            block.extend(text.bytes());
+        }
+    }
+    let mut block = Vec::new();
+    literal(&mut block, ":method", "CONNECT");
+    literal(&mut block, ":protocol", "websocket");
+    literal(&mut block, ":scheme", "http");
+    literal(&mut block, ":path", path);
+    literal(&mut block, ":authority", "localhost");
+    literal(&mut block, "sec-websocket-version", "13");
+    let mut bytes = b"PRI * HTTP/2.0\r\n\r\nSM\r\n\r\n".to_vec();
+    bytes.extend([0, 0, 0, 4, 0, 0, 0, 0, 0]);
+    bytes.extend(&(block.len() as u32).to_be_bytes()[1..]);
+    // HEADERS with END_HEADERS on stream 1.
+    bytes.extend([1, 4, 0, 0, 0, 1]);
+    bytes.extend(block);
+    bytes
+}
+
+#[test]
+fn an_http2_websocket_peer_that_stops_at_any_step_is_disconnected() {
+    let preface = connect_request("/socket")[..33].to_vec();
+    for sent in [
+        Vec::new(),
+        preface,
+        connect_request("/elsewhere"),
+        connect_request("/socket"),
+    ] {
+        let (outcome, elapsed, _) = websocket(true, silent_after(sent.clone()));
+        assert_ne!(outcome, Err(HttpRuntimeError::InvalidRequest), "{sent:?}");
+        assert!(elapsed < Duration::from_secs(15), "{elapsed:?} {outcome:?}");
+    }
+}
+
+#[test]
+fn a_slow_http2_websocket_peer_completes_its_session() {
+    let (outcome, _, received) = websocket(true, |mut stream| {
+        trickle(&mut *stream, &connect_request("/socket"));
+        for frame in [
+            client_frame(1, b"slow but here"),
+            client_frame(8, &1000u16.to_be_bytes()),
+        ] {
+            let mut data = (frame.len() as u32).to_be_bytes()[1..].to_vec();
+            // DATA on stream 1; the close frame ends it.
+            data.extend([0, u8::from(frame[0] == 0x88), 0, 0, 0, 1]);
+            data.extend(frame);
+            trickle(&mut *stream, &data);
+        }
+        read_all(&mut *stream)
+    });
+    assert_eq!(outcome, Ok(()), "{received:?}");
 }
