@@ -492,6 +492,43 @@ fn valid_verified_registry_cache_survives_registry_unavailability() {
 }
 
 #[test]
+fn a_changed_materialized_module_is_refused_at_build() {
+    let fixture = Fixture::new("changed-module");
+    let published = fixture.publish();
+    assert!(
+        published.status.success(),
+        "{}",
+        String::from_utf8_lossy(&published.stderr)
+    );
+    let install = fixture.run(&fixture.app, &["install"]);
+    assert!(
+        install.status.success(),
+        "{}",
+        String::from_utf8_lossy(&install.stderr)
+    );
+    let lock = zirk_cli::project::read_lockfile(&fixture.app.join("zirk.lock")).unwrap();
+    let digest = lock.packages["acme.widget"]
+        .hash
+        .strip_prefix("sha256:")
+        .unwrap();
+    let module = fixture
+        .app
+        .join(".zirk/packages/acme.widget/1.0.0")
+        .join(digest)
+        .join(".zirk/portable.ir.json");
+    let mut changed = fs::read(&module).unwrap();
+    changed.push(b' ');
+    fs::write(&module, changed).unwrap();
+    let run = fixture.run(&fixture.app, &["run", "src/main.zrk"]);
+    let stderr = String::from_utf8_lossy(&run.stderr);
+    assert!(!run.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("differs from the verified artifact"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn corrupted_registry_cache_is_never_accepted_offline() {
     let fixture = Fixture::new("corrupt-offline-cache");
     let published = fixture.publish();

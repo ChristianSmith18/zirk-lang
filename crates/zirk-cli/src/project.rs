@@ -4,7 +4,9 @@
 //! intentionally not the source parser: executable declarations and imports
 //! are rejected before module loading begins.
 
+use crate::build_record::{PackageContent, check_built_against, content_of};
 use sha2::{Digest, Sha256};
+use std::collections::HashMap;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use zirk_ast::Program;
@@ -1821,18 +1823,39 @@ pub fn resolve_package_roots_with_dev(
     lock: &Lockfile,
     include_root_dev_dependencies: bool,
 ) -> Result<BTreeMap<String, PathBuf>, ProjectError> {
+    resolve_packages_with_dev(root, manifest, lock, include_root_dev_dependencies)
+        .map(|resolved| resolved.entries)
+}
+
+/// The dependency graph of a project, checked against its lock.
+#[derive(Debug, Default)]
+pub struct ResolvedPackages {
+    /// Package name to its entry module.
+    pub entries: BTreeMap<String, PathBuf>,
+    /// Package name to the root materialized from its verified `.zpkg`, for
+    /// the packages that have one.
+    pub artifacts: BTreeMap<String, PathBuf>,
+    /// Package name to the content that was resolved for it.
+    pub contents: HashMap<String, PackageContent>,
+}
+
+pub fn resolve_packages_with_dev(
+    root: &Path,
+    manifest: &ProjectManifest,
+    lock: &Lockfile,
+    include_root_dev_dependencies: bool,
+) -> Result<ResolvedPackages, ProjectError> {
+    #[allow(clippy::too_many_arguments)]
     fn visit(
         root: &Path,
         consumer_root: &Path,
+        consumer: &ProjectManifest,
         manifest: &ProjectManifest,
         lock: &Lockfile,
-        roots: &mut BTreeMap<String, PathBuf>,
+        resolved: &mut ResolvedPackages,
         visited: &mut BTreeSet<PathBuf>,
         include_root_dev_dependencies: bool,
     ) -> Result<(), ProjectError> {
-        if root == consumer_root {
-            validate_lockfile_with_dev(root, manifest, Some(lock), include_root_dev_dependencies)?;
-        }
         let mut dependencies: Vec<_> = manifest.dependencies.values().collect();
         if include_root_dev_dependencies {
             dependencies.extend(manifest.dev_dependencies.values());
@@ -1852,15 +1875,24 @@ pub fn resolve_package_roots_with_dev(
                     dependency.name
                 ))
             })?;
-            let resolution_root = match dependency.source {
-                DependencySource::Local(ref path) | DependencySource::Vendored(ref path)
-                    if path
-                        .extension()
-                        .is_some_and(|extension| extension == "zpkg") =>
-                {
-                    consumer_root
-                }
-                _ => root,
+            // An artifact names its own `.zpkg` dependencies relative to where
+            // it was built. The consumer declares them, and they are checked
+            // under that declaration.
+            let declared_by_consumer = resolved.artifacts.values().any(|path| path == root)
+                && is_local_artifact(&dependency.source)
+                && consumer
+                    .dependencies
+                    .get(&dependency.name)
+                    .is_some_and(|declared| is_local_artifact(&declared.source));
+            if !declared_by_consumer {
+                validate_locked_dependency(root, consumer_root, dependency, entry)?;
+            }
+            let resolution_root = if is_artifact_dependency(&dependency.source)
+                || matches!(dependency.source, DependencySource::Git(_))
+            {
+                consumer_root
+            } else {
+                root
             };
             let package_root = resolved_dependency_root(resolution_root, dependency, entry)
                 .ok_or_else(|| {
@@ -1900,17 +1932,29 @@ pub fn resolve_package_roots_with_dev(
                 }
             };
             let package_manifest = read_manifest(&canonical_root.join(".zkinit"))?;
-            roots.insert(
+            resolved.entries.insert(
                 dependency.name.clone(),
                 canonical_root.join(&entry.package_root),
             );
+            if is_artifact_dependency(&dependency.source) {
+                resolved
+                    .artifacts
+                    .insert(dependency.name.clone(), canonical_root.clone());
+            }
+            if !resolved.contents.contains_key(&dependency.name) {
+                let digest =
+                    is_artifact_dependency(&dependency.source).then_some(entry.hash.as_str());
+                let content = content_of(&canonical_root, &package_manifest, digest)?;
+                resolved.contents.insert(dependency.name.clone(), content);
+            }
             if visited.insert(canonical_root.clone()) {
                 visit(
                     &canonical_root,
                     consumer_root,
+                    consumer,
                     &package_manifest,
                     lock,
-                    roots,
+                    resolved,
                     visited,
                     false,
                 )?;
@@ -1919,17 +1963,21 @@ pub fn resolve_package_roots_with_dev(
         Ok(())
     }
 
-    let mut roots = BTreeMap::new();
+    let mut resolved = ResolvedPackages::default();
     visit(
         root,
         root,
         manifest,
+        manifest,
         lock,
-        &mut roots,
+        &mut resolved,
         &mut BTreeSet::new(),
         include_root_dev_dependencies,
     )?;
-    Ok(roots)
+    for (name, artifact) in &resolved.artifacts {
+        check_built_against(name, artifact, &resolved.contents)?;
+    }
+    Ok(resolved)
 }
 
 /// Validates the immutable facts that can be checked before source parsing.
@@ -2012,231 +2060,261 @@ pub fn validate_lockfile_with_dev(
                 dependency.name
             ))
         })?;
-        if entry.version.is_empty() || entry.source.is_empty() || entry.hash.is_empty() {
-            return Err(ProjectError(format!(
-                "lock entry `{}` is incomplete",
-                dependency.name
-            )));
-        }
-        let expected_source = match &dependency.source {
-            DependencySource::Local(_) => "local",
-            DependencySource::Registry(_) => "registry",
-            DependencySource::Git(_) => "git",
-            DependencySource::Vendored(_) => "vendored",
-        };
-        if entry.source != expected_source {
-            return Err(ProjectError(format!(
-                "lock entry `{}` uses `{}` but the manifest declares `{expected_source}`",
-                dependency.name, entry.source
-            )));
-        }
-        let expected_locator = dependency_locator(&dependency.source);
-        if entry.locator.is_empty() {
-            return Err(ProjectError(format!(
-                "lock entry `{}` lacks its source locator; run `zirk install` to refresh `zirk.lock`",
-                dependency.name
-            )));
-        }
-        if entry.locator != expected_locator {
-            return Err(ProjectError(format!(
-                "lock entry `{}` uses locator `{}` but the manifest declares `{expected_locator}`",
-                dependency.name, entry.locator
-            )));
-        }
-        match &dependency.source {
-            DependencySource::Git(_) => {
-                let revision = entry.revision.as_deref().ok_or_else(|| {
-                    ProjectError(format!(
-                        "Git lock entry `{}` is missing its immutable revision",
-                        dependency.name
-                    ))
-                })?;
-                if !matches!(revision.len(), 40 | 64)
-                    || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
-                {
-                    return Err(ProjectError(format!(
-                        "Git lock entry `{}` has a non-immutable revision `{revision}`",
-                        dependency.name
-                    )));
-                }
-            }
-            _ if entry.revision.is_some() => {
-                return Err(ProjectError(format!(
-                    "non-Git lock entry `{}` must not contain a Git revision",
-                    dependency.name
-                )));
-            }
-            _ => {}
-        }
-        if entry.package_root.is_empty() || Path::new(&entry.package_root).is_absolute() {
-            return Err(ProjectError(format!(
-                "lock entry `{}` has an invalid package root",
-                dependency.name
-            )));
-        }
+        validate_locked_dependency(root, root, dependency, entry)?;
+    }
+    Ok(())
+}
 
-        if let Some(package_root) = resolved_dependency_root(root, dependency, entry) {
-            if let DependencySource::Local(path) | DependencySource::Vendored(path) =
-                &dependency.source
-                && path
-                    .extension()
-                    .is_some_and(|extension| extension == "zpkg")
-            {
-                let artifact_path = canonical_child_without_symlinks(
-                    root,
-                    path,
-                    &format!("dependency `{}` artifact", dependency.name),
-                )?;
-                let artifact = crate::zpkg::read(&artifact_path)?;
-                crate::zpkg::verify_payload(&artifact)?;
-                if artifact.index.package != dependency.name {
-                    return Err(ProjectError(format!(
-                        "dependency `{}` resolves to artifact package `{}`",
-                        dependency.name, artifact.index.package
-                    )));
-                }
-                if artifact.index.version != entry.version
-                    || !version_matches(&dependency.constraint, &entry.version)?
-                {
-                    return Err(ProjectError(format!(
-                        "artifact version `{}` for dependency `{}` does not match lock version `{}` or constraint `{}`",
-                        artifact.index.version,
-                        dependency.name,
-                        entry.version,
-                        dependency.constraint
-                    )));
-                }
-                if entry.hash != artifact.integrity {
-                    return Err(ProjectError(format!(
-                        "artifact for dependency `{}` does not match the integrity hash in `zirk.lock`",
-                        dependency.name
-                    )));
-                }
-                let manifest_bytes = artifact
-                    .entries
-                    .get("manifest.zkinit")
-                    .ok_or_else(|| ProjectError("`.zpkg` is missing its manifest".into()))?;
-                let manifest_text = std::str::from_utf8(manifest_bytes).map_err(|error| {
-                    ProjectError(format!("`.zpkg` manifest is not UTF-8: {error}"))
-                })?;
-                let package_manifest = parse_manifest(manifest_text)?;
-                if entry.package_root != package_manifest.entry.to_string_lossy() {
-                    return Err(ProjectError(format!(
-                        "lock entry `{}` points at `{}` but the artifact entry is `{}`",
-                        dependency.name,
-                        entry.package_root,
-                        package_manifest.entry.display()
-                    )));
-                }
-                if let Some(expected_integrity) = &dependency.integrity
-                    && expected_integrity != &artifact.integrity
-                {
-                    return Err(ProjectError(format!(
-                        "artifact for dependency `{}` differs from the manifest integrity value",
-                        dependency.name
-                    )));
-                }
-                let materialized_root = package_root.canonicalize().map_err(|error| {
-                    ProjectError(format!(
-                        "could not resolve materialized artifact `{}`: {error}; run `zirk install`",
-                        package_root.display()
-                    ))
-                })?;
-                crate::zpkg::verify_materialized_api_package(&artifact, &materialized_root)?;
-                continue;
-            }
-            let canonical_root = match &dependency.source {
-                DependencySource::Local(path) | DependencySource::Vendored(path) => {
-                    canonical_child_without_symlinks(
-                        root,
-                        path,
-                        &format!("dependency `{}` package root", dependency.name),
-                    )?
-                }
-                DependencySource::Registry(_) | DependencySource::Git(_) => {
-                    package_root.canonicalize().map_err(|error| {
-                        ProjectError(format!(
-                            "could not resolve package root `{}`: {error}",
-                            package_root.display()
-                        ))
-                    })?
-                }
-            };
-            let package_manifest = read_manifest(&canonical_root.join(".zkinit"))?;
-            if package_manifest.name != dependency.name {
-                return Err(ProjectError(format!(
-                    "dependency `{}` resolves to package `{}`",
-                    dependency.name, package_manifest.name
-                )));
-            }
-            if package_manifest.version != entry.version {
-                return Err(ProjectError(format!(
-                    "dependency `{}` declares version `{}` but the lock selects `{}`",
-                    dependency.name, package_manifest.version, entry.version
-                )));
-            }
-            if !version_matches(&dependency.constraint, &entry.version)? {
-                return Err(ProjectError(format!(
-                    "locked version `{}` for dependency `{}` does not satisfy `{}`",
-                    entry.version, dependency.name, dependency.constraint
-                )));
-            }
-            let expected_entry = package_manifest.entry.display().to_string();
-            if entry.package_root != expected_entry {
-                return Err(ProjectError(format!(
-                    "lock entry `{}` points at `{}` but the package entry is `{expected_entry}`",
-                    dependency.name, entry.package_root
-                )));
-            }
-            let canonical_entry = canonical_child_without_symlinks(
-                &canonical_root,
-                Path::new(&entry.package_root),
-                &format!("dependency `{}` entry", dependency.name),
-            )?;
-            if !canonical_entry.starts_with(&canonical_root) || !canonical_entry.is_file() {
-                return Err(ProjectError(format!(
-                    "package `{}` entry escapes its canonical package root",
-                    dependency.name
-                )));
-            }
-            let expected_hash = entry.hash.strip_prefix("sha256:").ok_or_else(|| {
+/// Whether the package manager materializes this dependency from a `.zpkg` it
+/// verifies. Only such a package is built from precompiled files; every other
+/// one is compiled from its sources.
+pub fn is_artifact_dependency(source: &DependencySource) -> bool {
+    matches!(source, DependencySource::Registry(_)) || is_local_artifact(source)
+}
+
+fn is_local_artifact(source: &DependencySource) -> bool {
+    match source {
+        DependencySource::Local(path) | DependencySource::Vendored(path) => path
+            .extension()
+            .is_some_and(|extension| extension == "zpkg"),
+        DependencySource::Registry(_) | DependencySource::Git(_) => false,
+    }
+}
+
+/// Checks one declared dependency against its lock entry and its files on disk.
+/// `root` is the package declaring it, `consumer_root` the project whose cache
+/// the package manager fills.
+fn validate_locked_dependency(
+    root: &Path,
+    consumer_root: &Path,
+    dependency: &Dependency,
+    entry: &LockedPackage,
+) -> Result<(), ProjectError> {
+    if entry.version.is_empty() || entry.source.is_empty() || entry.hash.is_empty() {
+        return Err(ProjectError(format!(
+            "lock entry `{}` is incomplete",
+            dependency.name
+        )));
+    }
+    let expected_source = match &dependency.source {
+        DependencySource::Local(_) => "local",
+        DependencySource::Registry(_) => "registry",
+        DependencySource::Git(_) => "git",
+        DependencySource::Vendored(_) => "vendored",
+    };
+    if entry.source != expected_source {
+        return Err(ProjectError(format!(
+            "lock entry `{}` uses `{}` but the manifest declares `{expected_source}`",
+            dependency.name, entry.source
+        )));
+    }
+    let expected_locator = dependency_locator(&dependency.source);
+    if entry.locator.is_empty() {
+        return Err(ProjectError(format!(
+            "lock entry `{}` lacks its source locator; run `zirk install` to refresh `zirk.lock`",
+            dependency.name
+        )));
+    }
+    if entry.locator != expected_locator {
+        return Err(ProjectError(format!(
+            "lock entry `{}` uses locator `{}` but the manifest declares `{expected_locator}`",
+            dependency.name, entry.locator
+        )));
+    }
+    match &dependency.source {
+        DependencySource::Git(_) => {
+            let revision = entry.revision.as_deref().ok_or_else(|| {
                 ProjectError(format!(
-                    "lock entry `{}` must use a `sha256:` integrity hash",
+                    "Git lock entry `{}` is missing its immutable revision",
                     dependency.name
                 ))
             })?;
-            if expected_hash.len() != 64
-                || !expected_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            if !matches!(revision.len(), 40 | 64)
+                || !revision.bytes().all(|byte| byte.is_ascii_hexdigit())
             {
                 return Err(ProjectError(format!(
-                    "lock entry `{}` has an invalid SHA-256 hash",
+                    "Git lock entry `{}` has a non-immutable revision `{revision}`",
                     dependency.name
+                )));
+            }
+        }
+        _ if entry.revision.is_some() => {
+            return Err(ProjectError(format!(
+                "non-Git lock entry `{}` must not contain a Git revision",
+                dependency.name
+            )));
+        }
+        _ => {}
+    }
+    if entry.package_root.is_empty() || Path::new(&entry.package_root).is_absolute() {
+        return Err(ProjectError(format!(
+            "lock entry `{}` has an invalid package root",
+            dependency.name
+        )));
+    }
+
+    let cache_root = if is_artifact_dependency(&dependency.source)
+        || matches!(dependency.source, DependencySource::Git(_))
+    {
+        consumer_root
+    } else {
+        root
+    };
+    if let Some(package_root) = resolved_dependency_root(cache_root, dependency, entry) {
+        if let DependencySource::Local(path) | DependencySource::Vendored(path) = &dependency.source
+            && path
+                .extension()
+                .is_some_and(|extension| extension == "zpkg")
+        {
+            let artifact_path = canonical_child_without_symlinks(
+                root,
+                path,
+                &format!("dependency `{}` artifact", dependency.name),
+            )?;
+            let artifact = crate::zpkg::read(&artifact_path)?;
+            crate::zpkg::verify_payload(&artifact)?;
+            if artifact.index.package != dependency.name {
+                return Err(ProjectError(format!(
+                    "dependency `{}` resolves to artifact package `{}`",
+                    dependency.name, artifact.index.package
+                )));
+            }
+            if artifact.index.version != entry.version
+                || !version_matches(&dependency.constraint, &entry.version)?
+            {
+                return Err(ProjectError(format!(
+                    "artifact version `{}` for dependency `{}` does not match lock version `{}` or constraint `{}`",
+                    artifact.index.version, dependency.name, entry.version, dependency.constraint
+                )));
+            }
+            if entry.hash != artifact.integrity {
+                return Err(ProjectError(format!(
+                    "artifact for dependency `{}` does not match the integrity hash in `zirk.lock`",
+                    dependency.name
+                )));
+            }
+            let manifest_bytes = artifact
+                .entries
+                .get("manifest.zkinit")
+                .ok_or_else(|| ProjectError("`.zpkg` is missing its manifest".into()))?;
+            let manifest_text = std::str::from_utf8(manifest_bytes)
+                .map_err(|error| ProjectError(format!("`.zpkg` manifest is not UTF-8: {error}")))?;
+            let package_manifest = parse_manifest(manifest_text)?;
+            if entry.package_root != package_manifest.entry.to_string_lossy() {
+                return Err(ProjectError(format!(
+                    "lock entry `{}` points at `{}` but the artifact entry is `{}`",
+                    dependency.name,
+                    entry.package_root,
+                    package_manifest.entry.display()
                 )));
             }
             if let Some(expected_integrity) = &dependency.integrity
-                && expected_integrity != &entry.hash
+                && expected_integrity != &artifact.integrity
             {
                 return Err(ProjectError(format!(
-                    "lock entry `{}` integrity differs from the manifest locator",
+                    "artifact for dependency `{}` differs from the manifest integrity value",
                     dependency.name
                 )));
             }
-            if matches!(&dependency.source, DependencySource::Registry(_)) {
-                crate::packages::verify_locked_registry_package(
+            let materialized_root = package_root.canonicalize().map_err(|error| {
+                ProjectError(format!(
+                    "could not resolve materialized artifact `{}`: {error}; run `zirk install`",
+                    package_root.display()
+                ))
+            })?;
+            crate::zpkg::verify_materialized_api_package(&artifact, &materialized_root)?;
+            return Ok(());
+        }
+        let canonical_root = match &dependency.source {
+            DependencySource::Local(path) | DependencySource::Vendored(path) => {
+                canonical_child_without_symlinks(
                     root,
-                    dependency,
-                    entry,
-                    &canonical_root,
-                )?;
-                continue;
+                    path,
+                    &format!("dependency `{}` package root", dependency.name),
+                )?
             }
-            let actual_hash = package_integrity_hash(&canonical_root, &package_manifest)?;
-            if expected_hash != actual_hash {
-                return Err(ProjectError(format!(
-                    "package `{}` does not match the integrity hash in `zirk.lock`",
-                    dependency.name
-                )));
+            DependencySource::Registry(_) | DependencySource::Git(_) => {
+                package_root.canonicalize().map_err(|error| {
+                    ProjectError(format!(
+                        "could not resolve package root `{}`: {error}",
+                        package_root.display()
+                    ))
+                })?
             }
+        };
+        let package_manifest = read_manifest(&canonical_root.join(".zkinit"))?;
+        if package_manifest.name != dependency.name {
+            return Err(ProjectError(format!(
+                "dependency `{}` resolves to package `{}`",
+                dependency.name, package_manifest.name
+            )));
+        }
+        if package_manifest.version != entry.version {
+            return Err(ProjectError(format!(
+                "dependency `{}` declares version `{}` but the lock selects `{}`",
+                dependency.name, package_manifest.version, entry.version
+            )));
+        }
+        if !version_matches(&dependency.constraint, &entry.version)? {
+            return Err(ProjectError(format!(
+                "locked version `{}` for dependency `{}` does not satisfy `{}`",
+                entry.version, dependency.name, dependency.constraint
+            )));
+        }
+        let expected_entry = package_manifest.entry.display().to_string();
+        if entry.package_root != expected_entry {
+            return Err(ProjectError(format!(
+                "lock entry `{}` points at `{}` but the package entry is `{expected_entry}`",
+                dependency.name, entry.package_root
+            )));
+        }
+        let canonical_entry = canonical_child_without_symlinks(
+            &canonical_root,
+            Path::new(&entry.package_root),
+            &format!("dependency `{}` entry", dependency.name),
+        )?;
+        if !canonical_entry.starts_with(&canonical_root) || !canonical_entry.is_file() {
+            return Err(ProjectError(format!(
+                "package `{}` entry escapes its canonical package root",
+                dependency.name
+            )));
+        }
+        let expected_hash = entry.hash.strip_prefix("sha256:").ok_or_else(|| {
+            ProjectError(format!(
+                "lock entry `{}` must use a `sha256:` integrity hash",
+                dependency.name
+            ))
+        })?;
+        if expected_hash.len() != 64 || !expected_hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+        {
+            return Err(ProjectError(format!(
+                "lock entry `{}` has an invalid SHA-256 hash",
+                dependency.name
+            )));
+        }
+        if let Some(expected_integrity) = &dependency.integrity
+            && expected_integrity != &entry.hash
+        {
+            return Err(ProjectError(format!(
+                "lock entry `{}` integrity differs from the manifest locator",
+                dependency.name
+            )));
+        }
+        if matches!(&dependency.source, DependencySource::Registry(_)) {
+            crate::packages::verify_locked_registry_package(
+                consumer_root,
+                dependency,
+                entry,
+                &canonical_root,
+            )?;
+            return Ok(());
+        }
+        let actual_hash = package_integrity_hash(&canonical_root, &package_manifest)?;
+        if expected_hash != actual_hash {
+            return Err(ProjectError(format!(
+                "package `{}` does not match the integrity hash in `zirk.lock`",
+                dependency.name
+            )));
         }
     }
     Ok(())

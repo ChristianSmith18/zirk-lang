@@ -20,6 +20,13 @@ Conflict diagnostics show each path and constraint. The solver never resolves
 failure by selecting an unrequested prerelease, weakening integrity, dropping a
 dependency requirement, or silently granting authority.
 
+Every request for a package in one graph must name the same thing. Two
+importers that ask for different Git revisions conflict, and the error names
+both of them and both revisions; a branch, a tag and a commit that name one
+commit are the same request. Path and vendored requests must name the same
+directory or file, registry requests must use the same registry and accept the
+selected version, and an `integrity` value any importer declares must match.
+
 ---
 
 **Previous:** [← Add, Remove, and Install](04-add-remove-install.md) · **Next:** [ Lockfile Verification](06-lockfile-verification.md)

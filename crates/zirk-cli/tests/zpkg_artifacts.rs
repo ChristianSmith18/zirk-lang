@@ -36,6 +36,36 @@ fn install_project(root: &std::path::Path) {
     );
 }
 
+/// Rewrites an artifact as one that predates the record of its dependencies.
+fn forget_built_against(path: &std::path::Path) {
+    let artifact = zirk_cli::zpkg::read(path).expect("read artifact");
+    let entries = artifact
+        .index
+        .entries
+        .iter()
+        .map(|entry| {
+            let mut bytes = artifact.entries[&entry.path].clone();
+            if entry.path == "portable.ir.json" {
+                let mut module: serde_json::Value =
+                    serde_json::from_slice(&bytes).expect("portable IR");
+                module
+                    .as_object_mut()
+                    .expect("portable IR object")
+                    .remove("built_against");
+                bytes = serde_json::to_vec(&module).expect("portable IR");
+            }
+            (entry.path.clone(), (entry.kind.clone(), bytes))
+        })
+        .collect();
+    let bytes = zirk_cli::zpkg::encode(
+        &artifact.index.package,
+        artifact.index.version.clone(),
+        entries,
+    )
+    .expect("encode artifact");
+    std::fs::write(path, bytes).expect("write artifact");
+}
+
 #[test]
 fn component_template_provenance_is_verified_in_package_artifacts() {
     let root = workspace().join("component-template-provenance");
@@ -1221,6 +1251,19 @@ main();"#;
         "import { wrap_label } from acme.wrapper::api; _ = wrap_label(\"mismatch\");",
     )
     .expect("write mismatched dependency client");
+    let mismatch_install = Command::new(compiler())
+        .arg("install")
+        .current_dir(&mismatch_app)
+        .output()
+        .expect("install mismatched dependency client");
+    let mismatch_stderr = String::from_utf8_lossy(&mismatch_install.stderr);
+    assert!(
+        !mismatch_install.status.success()
+            && mismatch_stderr.contains("`acme.wrapper` was built against `acme.tags`"),
+        "other content than the wrapper was built against is refused:\n{mismatch_stderr}"
+    );
+    // A package without the record is still checked against what it links.
+    forget_built_against(&root.join("wrapper.zpkg"));
     let mismatch_install = Command::new(compiler())
         .arg("install")
         .current_dir(&mismatch_app)
