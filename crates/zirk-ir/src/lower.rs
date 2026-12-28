@@ -39330,6 +39330,9 @@ impl<'a> FunctionLowering<'a> {
             ast::Expr::Call(e) if self.is_native_static_call(e) => {
                 let _ = self.lower_expr(expr);
             }
+            ast::Expr::Call(e) if Self::is_parallel_each_call(e) => {
+                let _ = self.lower_parallel_each_call(e, expr.span());
+            }
             ast::Expr::Call(e) if self.is_testing_call(e) => {
                 let _ = self.lower_testing_call(e);
             }
