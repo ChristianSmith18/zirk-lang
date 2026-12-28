@@ -181,6 +181,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("handbook_path", "native filesystem access"),
     ("handbook_time_duration", "timers"),
     ("handbook_time_zones", "zirk_rt_date_today"),
+    ("task_stack_large_frames", "file-body entrypoints"),
     ("union_storage_under_collection", "file-body entrypoints"),
 ];
 

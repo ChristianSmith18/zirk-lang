@@ -879,7 +879,7 @@ impl Executor {
     ///
     /// The root gets a large stack ([`ROOT_TASK_STACK_BYTES`]): it runs the
     /// whole program's `main`, which historically ran on the operating-system
-    /// main-thread stack, so it must not be squeezed onto the 128 KiB a
+    /// main-thread stack, so it must not be squeezed onto the small stack a
     /// spawned task gets. One allocation for the life of the program.
     pub fn run_with_root<F>(self, body: F) -> TaskOutcome
     where
