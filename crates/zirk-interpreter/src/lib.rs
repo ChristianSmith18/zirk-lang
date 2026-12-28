@@ -9549,8 +9549,15 @@ impl<'module> Interpreter<'module> {
                     ));
                 };
                 let (shallow, fields) = match entry {
-                    HeapEntry::String(_)
-                    | HeapEntry::Char(_)
+                    // A String can be modified through an indexed write, so it
+                    // is copied; it holds no reference to patch later.
+                    HeapEntry::String(text) => {
+                        let text = text.clone();
+                        let copy = self.allocate_string(text)?;
+                        cloned.insert(source, copy);
+                        return Ok(Value::Heap(copy));
+                    }
+                    HeapEntry::Char(_)
                     | HeapEntry::Regex(_)
                     | HeapEntry::Range(_)
                     | HeapEntry::RuntimeError { .. } => return Ok(Value::Heap(source)),

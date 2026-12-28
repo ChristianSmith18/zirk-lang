@@ -38774,6 +38774,16 @@ impl<'a> FunctionLowering<'a> {
                 self.emit(InstKind::Load(result), ty, span)
             }
             IrType::Object(_) | IrType::Callable(_) => self.emit(InstKind::Clone(value), ty, span),
+            // A String can be modified through an indexed write, so a clone
+            // needs a handle of its own.
+            IrType::String => self.emit(
+                InstKind::Call {
+                    callee: "zirk_str_clone".to_string(),
+                    args: vec![value],
+                },
+                ty,
+                span,
+            ),
             IrType::Value(id) => {
                 let field_tys: Vec<IrType> = self.module.values[id as usize]
                     .fields

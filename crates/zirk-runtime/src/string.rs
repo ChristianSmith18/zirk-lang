@@ -101,12 +101,13 @@ const _: () = {
 impl ZirkString {
     pub(crate) const BACKING_OFFSET: usize = std::mem::offset_of!(ZirkString, backing);
 
-    /// The object whose inline bytes currently represent this String.
+    /// The object whose own text currently represents this String.
     ///
-    /// A replacement is created only by indexed mutation and is always a
-    /// fresh leaf String, so one redirection is sufficient. Keeping the
-    /// indirection bounded also prevents a sequence of writes from turning
-    /// ordinary reads into an ever-growing traversal.
+    /// The redirection is one level deep: an indexed write installs a new
+    /// String, and a clone points at the object that held the text when it was
+    /// made. The own text of an object never changes, so the target's backing
+    /// is not followed, even if a later write gave it one, and reads never turn
+    /// into a growing traversal.
     unsafe fn active(&self) -> &ZirkString {
         let backing = self.backing.load(Ordering::Acquire);
         if backing.is_null() || unsafe { *(backing as *const *mut c_void) } != string_descriptor() {
@@ -498,8 +499,8 @@ impl Part {
             return Self::EMPTY;
         };
         // One load says both which object holds the text and whether it is a
-        // buffer: a second one could find a replacement just installed. A
-        // replacement has no backing of its own.
+        // buffer: a second one could find a replacement just installed. The
+        // backing of the target String is not followed.
         let backing = string.backing.load(Ordering::Acquire);
         let (active, buffer) = if backing.is_null() {
             (string, std::ptr::null_mut())
@@ -1315,17 +1316,49 @@ pub unsafe extern "C" fn zirk_str_normalize(
     alloc_owned(&normalize_text(text, form_str))
 }
 
-/// `s.clone()` — a new string with the same contents.
+/// `s.clone()` — a new, independently modifiable string with the same
+/// contents.
+///
+/// The bytes are not copied. An indexed write never changes the text of an
+/// object, it points the written handle at another one, so the clone reads the
+/// bytes where they are now and keeps their owner alive: the [`Buffer`] for a
+/// view into one, and otherwise the String that holds them inline, or names
+/// them as a literal.
 ///
 /// # Safety
 ///
-/// `handle` must come from this runtime.
+/// `handle` must be null or a live handle of this runtime, kept rooted by the
+/// caller.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_clone(handle: *const c_void) -> *mut c_void {
-    let text = unsafe { borrow(handle) }
-        .map(|string| unsafe { string.as_str() })
-        .unwrap_or("");
-    alloc_owned(text)
+    if handle.is_null() {
+        return alloc_owned("");
+    }
+    let clone = unsafe { alloc_string(0) };
+    unsafe {
+        // Read after allocating, and once: what the clone points at and what
+        // it describes must be the same object.
+        let source = payload_ptr(handle.cast_mut());
+        let backing = (*source).backing.load(Ordering::Acquire);
+        // What holds the bytes, and the String whose fields describe them.
+        let (owner, described) = if backing.is_null() {
+            (handle.cast_mut(), handle.cast_mut())
+        } else if *(backing as *const *mut c_void) == string_descriptor() {
+            (backing, backing)
+        } else {
+            // The source may be written later and drop its own reference to
+            // the buffer, so the clone holds the buffer itself.
+            (backing, handle.cast_mut())
+        };
+        let text = payload_ptr(described);
+        let payload = payload_ptr(clone);
+        (*payload).len = (*text).len;
+        (*payload).bytes = (*text).bytes;
+        (*payload).is_ascii = (*text).is_ascii;
+        (*payload).concatenated = (*text).concatenated;
+        (*payload).backing = AtomicPtr::new(owner);
+    }
+    clone
 }
 
 /// Builds a `List` of opaque handles (`String`, `Char` — same

@@ -1,0 +1,7 @@
+// A String is modified through an indexed write, so a binding the enclosing
+// scope can still write through cannot produce an `inmut::strict` alias of it.
+fn main(): Void {
+    mut a: String = "aaaa";
+    inmut::strict s: String = a;
+    a[0] = "z";
+}

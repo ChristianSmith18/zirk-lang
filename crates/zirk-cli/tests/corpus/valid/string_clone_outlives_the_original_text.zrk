@@ -1,0 +1,46 @@
+// A clone keeps the text it shares alive, wherever the original held it,
+// after the original is modified and its memory could have been reused.
+import { stdout } from std.io;
+
+fn churn(): Int32 {
+    mut total: Int32 = 0;
+    for mut n: Int32 = 0; n < 2000; n++ {
+        inmut piece: String = "zzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz" + "!";
+        total = total + piece.length;
+    }
+    return total;
+}
+
+fn buffered(): String {
+    mut text: String = "0123456789abcdef" + "0123456789abcdef";
+    text = text + "-tail";
+    return text;
+}
+
+fn main(): Void {
+    mut appended: String = buffered();
+    mut appended_copy: String = appended.clone();
+    mut copy_of_copy: String = appended_copy.clone();
+    appended[0] = "A";
+    mut modified: String = "plain " + "text";
+    modified[0] = "P";
+    mut modified_copy: String = modified.clone();
+    modified[0] = "Q";
+    mut inline: String = "inline " + "text";
+    mut inline_copy: String = inline.clone();
+    inline[0] = "I";
+    churn();
+    stdout.println(appended);
+    stdout.println(appended_copy);
+    stdout.println(copy_of_copy);
+    stdout.println(modified);
+    stdout.println(modified_copy);
+    stdout.println(inline);
+    stdout.println(inline_copy);
+    appended_copy[1] = "B";
+    stdout.println(appended_copy);
+    stdout.println(copy_of_copy);
+    stdout.println(copy_of_copy + "+more");
+    stdout.println(copy_of_copy);
+}
+main();

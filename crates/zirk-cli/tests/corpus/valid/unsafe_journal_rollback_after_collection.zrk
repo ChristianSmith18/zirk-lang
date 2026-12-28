@@ -1,0 +1,75 @@
+// A rollback restores earlier values even when collections ran after they
+// were overwritten.
+import { stdout } from std.io;
+
+class ValidationError implements Throwable {
+    inmut reason: String;
+
+    construct(reason: String) {
+        this.reason = reason;
+    }
+
+    #override message(): String {
+        return this.reason;
+    }
+
+    #override code(): String {
+        return "VALIDATION";
+    }
+
+    #override cause(): Error? {
+        return null;
+    }
+
+    #override stack_trace(): StackTrace {
+        return StackTrace();
+    }
+}
+
+class Holder {
+    mut name: String;
+    mut other: Holder?;
+    construct(name: String) {
+        this.name = name;
+        this.other = null;
+    }
+}
+
+fn churn(): Int32 {
+    mut total: Int32 = 0;
+    for mut n: Int32 = 0; n < 2000; n++ {
+        inmut piece: String = "0123456789012345678901234567890123456789" + "!";
+        total = total + piece.length;
+    }
+    return total;
+}
+
+fn main(): Void {
+    mut text: String = "0123456789abcdef" + "0123456789abcdef";
+    text = text + "tail";
+    mut holder: Holder = Holder("first " + "name");
+    holder.other = Holder("second " + "name");
+    mut local: String = "local " + "value";
+    try {
+        unsafe {
+            text[0] = "a";
+            text[0] = "b";
+            holder.name = "changed " + "name";
+            holder.other = null;
+            local = "changed " + "value";
+            churn();
+            throw ValidationError("late failure");
+        }
+    } catch ValidationError(e) {
+        stdout.println(e.message());
+    }
+    churn();
+    stdout.println(text);
+    stdout.println(holder.name);
+    mut other: Holder? = holder.other;
+    if other != null {
+        stdout.println(other.name);
+    }
+    stdout.println(local);
+}
+main();
