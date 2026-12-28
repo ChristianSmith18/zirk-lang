@@ -663,6 +663,59 @@ unsafe fn map_set_bytes(map: *mut c_void, key: &[u8], value: &[u8]) -> i32 {
     0
 }
 
+// The word entry points. Generated code uses them when the key and the value
+// are each one scalar or reference of at most eight bytes, passed widened with
+// zeros. Anything a word table cannot answer at once takes the general path.
+
+/// Where the value of `key` is, or null. Valid until the map next changes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_map_find_word(map: *mut c_void, key: u64) -> *const u64 {
+    if map.is_null() {
+        return std::ptr::null();
+    }
+    let body = unsafe { &*body(map) };
+    let found = if body.entries.fast() {
+        body.entries.find_word(key)
+    } else {
+        unsafe { find_word_general(body, key) }
+    };
+    found.unwrap_or(std::ptr::null())
+}
+
+#[inline(never)]
+unsafe fn find_word_general(body: &MapBody, key: u64) -> Option<*const u64> {
+    let key = &key.to_le_bytes()[..body.key_size];
+    let probe = unsafe { Probe::new(body.entries.kind(), key, &body.key_text_fields) }.ok()?;
+    let value = body.entries.get(probe.key())?;
+    Some(value.as_ptr().cast())
+}
+
+/// `zirk_rt_map_set_typed` with the key and the value in registers.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_map_set_word(map: *mut c_void, key: u64, value: u64) -> i32 {
+    if map.is_null() {
+        return 0;
+    }
+    let body = unsafe { &mut *body(map) };
+    if !body.entries.fast() {
+        return unsafe { set_word_general(map, key, value) };
+    }
+    match body.entries.set_word(key, value) {
+        Ok(inserted) => {
+            body.structural_version = body.structural_version.wrapping_add(inserted as u64);
+            0
+        }
+        Err(()) => 2,
+    }
+}
+
+#[inline(never)]
+unsafe fn set_word_general(map: *mut c_void, key: u64, value: u64) -> i32 {
+    let (key_size, value_size) = unsafe { ((*body(map)).key_size, (*body(map)).value_size) };
+    let (key, value) = (key.to_le_bytes(), value.to_le_bytes());
+    unsafe { map_set_bytes(map, &key[..key_size], &value[..value_size]) }
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_map_contains_key(map: *mut c_void, key: i64) -> i32 {
     let bytes = unsafe { std::slice::from_raw_parts((&key as *const i64).cast::<u8>(), WORD) };
@@ -1242,5 +1295,26 @@ mod tests {
         crate::zirk_rt_pop_frame();
         crate::collector::reset_state_for_tests();
         drop(guard);
+    }
+
+    #[test]
+    fn word_entry_points_answer_with_and_without_removed_entries() {
+        let map = zirk_rt_map_new();
+        unsafe {
+            assert!(zirk_rt_map_find_word(map, 1).is_null());
+            assert_eq!(zirk_rt_map_set_word(map, 1, 10), 0);
+            assert_eq!(zirk_rt_map_set_word(map, 2, 20), 0);
+            assert_eq!(*zirk_rt_map_find_word(map, 2), 20);
+            assert_eq!(zirk_rt_map_remove(map, 1), 1);
+            // With a removed entry both take the general path.
+            assert!(zirk_rt_map_find_word(map, 1).is_null());
+            assert_eq!(*zirk_rt_map_find_word(map, 2), 20);
+            assert_eq!(zirk_rt_map_set_word(map, 2, 21), 0);
+            assert_eq!(zirk_rt_map_set_word(map, 3, 30), 0);
+            assert_eq!(*zirk_rt_map_find_word(map, 2), 21);
+            assert_eq!(*zirk_rt_map_find_word(map, 3), 30);
+            assert!(zirk_rt_map_find_word(std::ptr::null_mut(), 1).is_null());
+        }
+        assert_eq!(zirk_rt_map_length(map), 2);
     }
 }

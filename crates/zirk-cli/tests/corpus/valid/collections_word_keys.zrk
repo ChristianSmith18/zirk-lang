@@ -1,0 +1,167 @@
+// Maps and sets whose keys are one scalar each: every width, absent and null
+// values, removal followed by growth, and change during iteration.
+import { stdout } from std.io;
+import { Map, Set } from std.collections;
+
+enum Color {
+    Red,
+    Green,
+    Blue,
+}
+
+fn check(label: String, ok: Boolean): Void {
+    if ! ok { stdout.println("FAIL " + label); }
+}
+
+fn narrow(): Void {
+    inmut bytes: Map<Int8, Int64> = Map();
+    inmut unsigned: Map<UInt8, UInt8> = Map();
+    for mut i: Int32 = 0; i < 256; i ++ {
+        bytes.set((i - 128) as Int8, Int64(i));
+        unsigned.set(i as UInt8,(255 - i) as UInt8);
+    }
+    stdout.println(bytes.length, bytes[(-128) as Int8], bytes[(-1) as Int8], bytes[127 as Int8]);
+    stdout.println(unsigned.length, unsigned[0 as UInt8], unsigned[200 as UInt8]);
+
+    inmut shorts: Map<Int16, Int16> = Map();
+    shorts.set((-32768) as Int16,(-1) as Int16);
+    shorts.set(32767 as Int16, 1 as Int16);
+    stdout.println(
+        shorts[(-32768) as Int16],
+        shorts[32767 as Int16],
+        shorts.contains_key(0 as Int16),
+    );
+
+    inmut words: Set<UInt16> = Set();
+    stdout.println(words.add(65535 as UInt16), words.add(65535 as UInt16), words.add(0 as UInt16));
+    stdout.println(words.contains(65535 as UInt16), words.contains(1 as UInt16), words.length);
+}
+
+fn wide(): Void {
+    inmut ints: Map<Int32, Int32> = Map();
+    ints.set(-1, -2);
+    ints.set(2147483647, 3);
+    stdout.println(ints[-1], ints[2147483647], ints.get(5) ?? -7);
+
+    inmut longs: Map<Int64, Boolean> = Map();
+    inmut lowest: Int64 = -9223372036854775807 - 1;
+    longs.set(lowest, true);
+    longs.set(0, false);
+    stdout.println(longs[lowest], longs[0], longs.contains_key(1));
+
+    inmut flags: Map<Boolean, String> = Map();
+    flags.set(true, "yes");
+    flags.set(false, "no");
+    flags.set(true, "still yes");
+    stdout.println(flags.length, flags[true], flags[false]);
+
+    inmut colors: Set<Color> = Set();
+    colors.add(Color.Blue);
+    colors.add(Color.Red);
+    colors.add(Color.Blue);
+    stdout.println(colors.length, colors.contains(Color.Red), colors.contains(Color.Green));
+
+    inmut letters: Map<Char, Int32> = Map();
+    letters.set('a', 1);
+    letters.set('ñ', 2);
+    stdout.println(letters['a'], letters['ñ'], letters.contains_key('n'));
+
+    inmut reals: Map<Float64, Int32> = Map();
+    inmut zero: Float64 = 0.0;
+    inmut half: Float64 = 1.5;
+    reals.set(zero, 1);
+    reals.set(-zero, 2);
+    reals.set(half, 3);
+    stdout.println(reals.length, reals[zero], reals[half]);
+}
+
+fn nullable(): Void {
+    inmut maybe: Map<Int32, Int32?> = Map();
+    maybe.set(1, null);
+    maybe.set(2, 5);
+    stdout.println(maybe.contains_key(1), maybe.contains_key(3), maybe.length);
+    stdout.println(maybe.get(1) ?? -1, maybe.get(2) ?? -1, maybe.get(3) ?? -1);
+
+    inmut names: Map<Int32, String> = Map();
+    names.set(1, "one");
+    stdout.println(names.get(1) ?? "none", names.get(2) ?? "none");
+}
+
+// Removal leaves gaps until the table grows again; both states must answer
+// alike.
+fn removal_and_growth(): Void {
+    inmut map: Map<Int32, Int32> = Map();
+    inmut set: Set<Int32> = Set();
+    for mut i: Int32 = 0; i < 100; i ++ {
+        map.set(i, i);
+        set.add(i);
+    }
+    for mut i: Int32 = 0; i < 100; i = i + 3 {
+        map.remove(i);
+        set.remove(i);
+    }
+    check("removed", ! map.contains_key(0) && ! set.contains(99) && set.contains(98));
+    check("kept", map[1] == 1 &&(map.get(3) ?? -1) == -1);
+    map.set(3, 30);
+    set.add(3);
+    check("again", map[3] == 30 && set.contains(3));
+    for mut i: Int32 = 100; i < 5000; i ++ {
+        map.set(i, i);
+        set.add(i);
+    }
+    mut total: Int64 = 0;
+    for mut i: Int32 = 0; i < 5000; i ++ {
+        total = total + Int64(map.get(i) ?? 0);
+        check("same members", map.contains_key(i) == set.contains(i));
+    }
+    stdout.println(map.length, set.length, total);
+
+    mut first: String = "";
+    for key in map.keys() {
+        if key < 8 || key == 3 { first = first + " " + key.to_string(); }
+    }
+    stdout.println("order" + first);
+}
+
+// A value that is a reference stays alive while only the map holds it.
+fn references(): Void {
+    inmut texts: Map<Int32, String> = Map();
+    for mut i: Int32 = 0; i < 2000; i ++ {
+        texts.set(i % 500, "value " + i.to_string());
+    }
+    stdout.println(texts.length, texts[0], texts.get(499) ?? "none");
+}
+
+fn mutation(): Void {
+    inmut map: Map<Int32, Int32> = Map((1, 1),(2, 2));
+    for entry in map {
+        map.set(entry[0], entry[1] + 10);
+    }
+    stdout.println(map.to_string());
+    try {
+        for entry in map {
+            map.set(entry[0] + 100, 0);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("map changed during iteration");
+    }
+
+    inmut set: Set<Int32> = Set(1, 2);
+    try {
+        for value in set {
+            set.add(value + 100);
+        }
+    } catch IteratorInvalidatedError(error) {
+        stdout.println("set changed during iteration");
+    }
+}
+
+fn main(): Void {
+    narrow();
+    wide();
+    nullable();
+    removal_and_growth();
+    references();
+    mutation();
+}
+main();

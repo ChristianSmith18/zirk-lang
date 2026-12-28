@@ -2696,6 +2696,186 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         (slot, self.byte_size_of(ty))
     }
 
+    /// Whether a collection key or element of this operand's type travels as
+    /// one register: a single scalar or reference of at most eight bytes.
+    /// `String` compares by content and keeps the general path.
+    fn is_word_key(&self, operand: ir::Operand) -> bool {
+        let ty = self.value_types[&operand.0];
+        ty != ir::IrType::String && self.is_word(ty)
+    }
+
+    fn is_word(&self, ty: ir::IrType) -> bool {
+        let f32_type = self.context.f32_type();
+        let f64_type = self.context.f64_type();
+        match self.llvm_type(ty) {
+            Some(BasicTypeEnum::IntType(int)) => int.get_bit_width() <= 64,
+            Some(BasicTypeEnum::PointerType(_)) => true,
+            Some(BasicTypeEnum::FloatType(float)) => float == f32_type || float == f64_type,
+            _ => false,
+        }
+    }
+
+    /// Whether `kind`, of result type `result`, has a word entry point.
+    fn takes_word_path(&self, kind: &ir::InstKind, result: ir::IrType) -> bool {
+        match *kind {
+            ir::InstKind::MapSet { key, value, .. } => {
+                self.is_word_key(key) && self.is_word(self.value_types[&value.0])
+            }
+            ir::InstKind::MapContainsKey { key, .. } => self.is_word_key(key),
+            ir::InstKind::MapGet { key, .. } => self.is_word_key(key) && self.is_word(result),
+            ir::InstKind::SetAdd { value, .. } | ir::InstKind::SetContains { value, .. } => {
+                self.is_word_key(value)
+            }
+            _ => false,
+        }
+    }
+
+    /// The stored bytes of a word key, widened with zeros.
+    fn collection_key_word(&self, operand: ir::Operand) -> IntValue<'ctx> {
+        let ty = self.value_types[&operand.0];
+        let llvm_ty = self.llvm_type(ty).expect("a word key has a representation");
+        let slot = self.entry_alloca(llvm_ty, "collection.key.word.slot");
+        self.store_canonical_collection_value(slot, ty, self.operand(operand));
+        let stored = self
+            .builder
+            .build_load(llvm_ty, slot, "collection.key.stored")
+            .expect("load canonical collection key");
+        self.widen_to_word(stored)
+    }
+
+    /// `value`, of a type [`Self::is_word`] accepts, widened with zeros.
+    fn widen_to_word(&self, value: BasicValueEnum<'ctx>) -> IntValue<'ctx> {
+        let word = self.context.i64_type();
+        let bits = match value {
+            BasicValueEnum::IntValue(int) => int,
+            BasicValueEnum::PointerValue(pointer) => self
+                .builder
+                .build_ptr_to_int(pointer, word, "word.pointer")
+                .expect("pointer to word"),
+            BasicValueEnum::FloatValue(float) => {
+                let int = if float.get_type() == self.context.f32_type() {
+                    self.context.i32_type()
+                } else {
+                    word
+                };
+                self.builder
+                    .build_bit_cast(float, int, "word.float")
+                    .expect("float to word")
+                    .into_int_value()
+            }
+            _ => unreachable!("not a one-word type"),
+        };
+        if bits.get_type().get_bit_width() == 64 {
+            bits
+        } else {
+            self.builder
+                .build_int_z_extend(bits, word, "word")
+                .expect("widen to word")
+        }
+    }
+
+    /// Where `map` holds the value of the word key `key`, or null.
+    fn find_word_call(&self, map: PointerValue<'ctx>, key: IntValue<'ctx>) -> PointerValue<'ctx> {
+        self.builder
+            .build_call(
+                self.runtime.map_find_word,
+                &[map.into(), key.into()],
+                "map_find_word",
+            )
+            .expect("map find")
+            .try_as_basic_value()
+            .basic()
+            .expect("map value pointer")
+            .into_pointer_value()
+    }
+
+    /// Where to read the value [`Self::find_word_call`] found. An absent key
+    /// reads a zeroed slot instead.
+    fn value_or_zeroed(
+        &self,
+        found: PointerValue<'ctx>,
+        value_type: ir::IrType,
+    ) -> PointerValue<'ctx> {
+        let present = self
+            .builder
+            .build_is_not_null(found, "present")
+            .expect("presence");
+        let inner = self.llvm_type(value_type).expect("map value type");
+        let absent = self.entry_alloca(inner, "map.value.absent");
+        self.zero_storage(absent, value_type);
+        self.builder
+            .build_select(present, found, absent, "map.value.from")
+            .expect("select value address")
+            .into_pointer_value()
+    }
+
+    /// The instructions [`Self::takes_word_path`] accepts.
+    fn emit_word_collection(
+        &self,
+        kind: &ir::InstKind,
+        result: ir::IrType,
+    ) -> Option<BasicValueEnum<'ctx>> {
+        match *kind {
+            ir::InstKind::MapSet {
+                receiver,
+                key,
+                value,
+            } => {
+                let receiver = self.operand(receiver).into_pointer_value();
+                let key = self.collection_key_word(key);
+                let value = self.widen_to_word(self.operand(value));
+                self.builder
+                    .build_call(
+                        self.runtime.map_set_word,
+                        &[receiver.into(), key.into(), value.into()],
+                        "map_set",
+                    )
+                    .expect("map set")
+                    .try_as_basic_value()
+                    .basic()
+            }
+            ir::InstKind::MapContainsKey { receiver, key } => {
+                let receiver = self.operand(receiver).into_pointer_value();
+                let found = self.find_word_call(receiver, self.collection_key_word(key));
+                Some(
+                    self.builder
+                        .build_is_not_null(found, "map_contains")
+                        .expect("presence")
+                        .into(),
+                )
+            }
+            // The caller's branch proved presence. A key gone since reads as
+            // zero, as on the general path.
+            ir::InstKind::MapGet { receiver, key } => {
+                let receiver = self.operand(receiver).into_pointer_value();
+                let found = self.find_word_call(receiver, self.collection_key_word(key));
+                let from = self.value_or_zeroed(found, result);
+                let ty = self.llvm_type(result).expect("map get value type");
+                Some(
+                    self.builder
+                        .build_load(ty, from, "map.value")
+                        .expect("load Map value"),
+                )
+            }
+            ir::InstKind::SetAdd { receiver, value }
+            | ir::InstKind::SetContains { receiver, value } => {
+                let function = if matches!(kind, ir::InstKind::SetAdd { .. }) {
+                    self.runtime.set_add_word
+                } else {
+                    self.runtime.set_contains_word
+                };
+                let receiver = self.operand(receiver).into_pointer_value();
+                let value = self.collection_key_word(value);
+                self.builder
+                    .build_call(function, &[receiver.into(), value.into()], "set_word")
+                    .expect("set operation")
+                    .try_as_basic_value()
+                    .basic()
+            }
+            _ => unreachable!("no word path for this instruction"),
+        }
+    }
+
     fn collection_text_metadata(
         &self,
         ty: ir::IrType,
@@ -6017,6 +6197,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .filter(|&package| package != APPLICATION_REQUESTER && Some(package) != self.requester)
             .map(|package| self.swap_requester_to(package));
         let value: Option<BasicValueEnum> = match &instruction.kind {
+            kind if self.takes_word_path(kind, instruction.ty) => {
+                self.emit_word_collection(kind, instruction.ty)
+            }
             ir::InstKind::BorrowViewLoad { view } => {
                 let ty = self.llvm_type(instruction.ty).expect("borrow payload type");
                 Some(
