@@ -23247,7 +23247,7 @@ stdout.println("{i8s[0]} {i16s[0]} {~u8s[0]} {~u16s[0]} {!flags[1]} {~i8s[1]}");
 "#;
     let expected = "-5\n-500\n250\n65530\nfalse\n-5 -500 250 65530 true -121\n";
     let dir = workspace("narrow_values");
-    write_entry(&dir.join("narrow.zrk"), source).expect("write the program");
+    write_entry(dir.join("narrow.zrk"), source).expect("write the program");
     for mode in [
         &["run", "narrow.zrk"][..],
         &["run", "narrow.zrk", "--release"],
