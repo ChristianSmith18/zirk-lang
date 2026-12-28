@@ -30,14 +30,14 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 4.3 Fit the JSON depth limit to the smallest task stack in debug and release runtimes; verify at the limit and one level beyond it.
 - [x] 4.4 Exercise HTTP/2 and HTTP/3 serving with reset floods, oversized headers, and slow peers; verify that limits hold and record the results.
 - [x] 4.5 Bound the remaining waits of served connections: one-shot WebSocket upgrades and their data pumps, the first request after a multiplexed TLS handshake, and an idle event-stream producer whose peer does not read; verify each with a hostile peer.
-- [ ] 4.6 Reduce the cost of the stack check by raising the error in one runtime call instead of in every function; verify `fib(38)` and the collector root count of a function without managed values.
+- [x] 4.6 Reduce the cost of the stack check by raising the error in one runtime call instead of in every function; verify `fib(38)` and the collector root count of a function without managed values.
 
 ## 5. Collector and generated code
 
 - [x] 5.1 Recompute the collection threshold from live memory; verify with a collection-count test and the 40,000-object program.
 - [x] 5.2 Move temporary allocas to the entry block and initialize key and aggregate slots fully; verify one million `Map` operations in the root task and in a concurrent task.
 - [x] 5.3 Add `--release` with the O2 pipeline; verify that the whole corpus matches in both modes, including `union_collection_keys` and `map_aggregate_values`.
-- [ ] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
+- [x] 5.4 Register roots only for live managed values and read cancellation and pending exceptions directly; verify with the collector stress suites, cancellation tests, and a before-and-after `fib(38)` measurement.
 - [x] 5.5 Establish why some compiled programs grow without bound when every allocation collects, correct it, and end programs left behind by an interrupted test harness; verify that the regular-expression and JSON corpus programs stay within a fixed memory limit in that mode.
 - [x] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
 - [ ] 5.7 Measure what function calls, array reads, integer and text maps, and object allocation spend in the runtime, and generate direct code for the paths that dominate; verify each with a before-and-after measurement in release mode and with the whole corpus in both modes.
@@ -132,7 +132,8 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
 - [ ] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
 - [ ] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
-- [ ] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
+- [x] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
+- [ ] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
 
 ## 9. Testing tools
 

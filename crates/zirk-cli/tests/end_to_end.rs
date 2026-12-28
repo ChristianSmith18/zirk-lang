@@ -19166,6 +19166,54 @@ fn edit_precompiled_dependency(
     expect_success(&run_zirk(&root.join("app"), home, &["install"]));
 }
 
+/// The functions raising native failures are named per module, so two
+/// precompiled packages and the application may each have their own.
+#[test]
+fn precompiled_packages_raise_their_own_native_failures() {
+    let root = workspace("precompiled_raisers");
+    let home = workspace("precompiled_raisers_home");
+    for package in ["left", "right"] {
+        let source = format!(
+            "package acme.{package};\nshare fn {package}_half(by: Int32): Int32 {{ return 10 % by; }}\n"
+        );
+        std::fs::create_dir_all(root.join(package).join("src")).unwrap();
+        std::fs::write(
+            root.join(package).join(".zkinit"),
+            format!("project {{ name: \"acme.{package}\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }}\n"),
+        )
+        .unwrap();
+        std::fs::write(root.join(package).join("src/package.zrk"), source).unwrap();
+        expect_success(&run_zirk(&root.join(package), &home, &["install"]));
+        let artifact = format!("{package}.zpkg");
+        expect_success(&run_zirk(
+            &root,
+            &home,
+            &["package", "create", package, "--output", &artifact],
+        ));
+    }
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("app/.zkinit"),
+        "project { name: \"raisers.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.left: { from: \"path:../left.zpkg\"; version: \"^1.0\"; } acme.right: { from: \"path:../right.zpkg\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/src/main.zrk"),
+        "import { left_half } from acme.left;\nimport { right_half } from acme.right;\nimport { stdout } from std.io;\n\
+         try { stdout.println(left_half(0)); } catch RuntimeError(e) { stdout.println(e.code()); }\n\
+         try { stdout.println(right_half(0)); } catch RuntimeError(e) { stdout.println(e.code()); }\n\
+         try { stdout.println(10 % left_half(5)); } catch RuntimeError(e) { stdout.println(e.code()); }\n",
+    )
+    .unwrap();
+    expect_success(&run_zirk(&root.join("app"), &home, &["install"]));
+    let output = run_zirk(&root.join("app"), &home, &["run", "."]);
+    expect_success(&output);
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "E_DIVISION_BY_ZERO\nE_DIVISION_BY_ZERO\nE_DIVISION_BY_ZERO\n"
+    );
+}
+
 const PRECOMPILED_READER: &str = "import { Env } from std.environment;\nshare fn probe(): String { return match Env.get(\"SHARED_VALUE\") { Ok(_) => \"allowed\", Error(_) => \"denied\" }; }\n";
 const PRECOMPILED_READER_APP: &str =
     "import { probe } from acme.pre;\nimport { stdout } from std.io;\nstdout.println(probe());\n";
@@ -19271,6 +19319,39 @@ fn collections_structural_positions_are_checked() {
         let output = zirk_with_env(&source, name, &[]);
         assert_ne!(output.status, 0, "{name}: {}", output.stdout);
         assert!(!output.stdout.contains("changed"), "{name}");
+        assert!(
+            output.stderr.contains("index out of bounds"),
+            "{name}: {}",
+            output.stderr
+        );
+    }
+}
+
+/// Array accesses are checked by the generated code itself: an index past
+/// either end stops the program, at any element size, before it is used.
+#[test]
+fn array_positions_are_checked_at_both_ends() {
+    for (name, element, access) in [
+        ("read_past", "Int32", "stdout.println(a[2]);"),
+        ("read_before", "Int32", "stdout.println(a[-3]);"),
+        (
+            "write_past",
+            "UInt8",
+            "a[2] = a[0]; stdout.println(\"changed\");",
+        ),
+        (
+            "write_before",
+            "Int64",
+            "a[-3] = a[0]; stdout.println(\"changed\");",
+        ),
+    ] {
+        let source = format!(
+            "import {{ stdout }} from std.io;\n\
+             fn main(): Void {{ inmut a: Array<{element}> = [1, 2]; {access} }}\nmain();\n"
+        );
+        let output = zirk_with_env(&source, name, &[]);
+        assert_ne!(output.status, 0, "{name}: {}", output.stdout);
+        assert!(output.stdout.is_empty(), "{name}: {}", output.stdout);
         assert!(
             output.stderr.contains("index out of bounds"),
             "{name}: {}",

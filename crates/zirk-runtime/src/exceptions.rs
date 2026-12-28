@@ -16,9 +16,11 @@
 //! picture, design decision D1 of `fase-4b-excepciones`).
 
 use std::cell::Cell;
+use std::collections::BTreeMap;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::{Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock, PoisonError};
 
 static STACK_TRACES: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
 static SUPPRESSED: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
@@ -69,6 +71,44 @@ pub(crate) fn owner_swept(owner: *mut c_void) {
     suppressed_entries().lock().unwrap().remove(&owner);
 }
 
+/// How many threads have an exception pending. Generated code reads it before
+/// asking about its own thread: a thread always sees its own update, so zero
+/// means that this thread has none.
+#[unsafe(no_mangle)]
+pub static ZIRK_RT_PENDING_THREADS: AtomicU64 = AtomicU64::new(0);
+
+/// Every pending exception, keyed by the address of its thread's slot. No
+/// shadow-stack slot holds an exception while it unwinds, so this is what
+/// keeps it alive; the lock is never held across an allocation.
+fn pending_roots() -> std::sync::MutexGuard<'static, BTreeMap<usize, usize>> {
+    static ROOTS: Mutex<BTreeMap<usize, usize>> = Mutex::new(BTreeMap::new());
+    ROOTS.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Visits the exceptions in flight on any thread.
+pub(crate) fn visit_pending(visit: &mut dyn FnMut(*mut c_void)) {
+    for &exception in pending_roots().values() {
+        visit(exception as *mut c_void);
+    }
+}
+
+/// Replaces this thread's pending exception.
+fn set_pending(exception: *const c_void) -> *const c_void {
+    let (previous, thread) =
+        PENDING.with(|cell| (cell.replace(exception), std::ptr::from_ref(cell) as usize));
+    if previous == exception {
+        return previous;
+    }
+    let mut roots = pending_roots();
+    if exception.is_null() {
+        roots.remove(&thread);
+    } else {
+        roots.insert(thread, exception as usize);
+    }
+    ZIRK_RT_PENDING_THREADS.store(roots.len() as u64, Ordering::Relaxed);
+    previous
+}
+
 /// Records `exception` as the pending one (roadmap Phase 4b) — `throw`'s own
 /// lowering calls this and then returns from the current function
 /// immediately, the same way a diverging `fatalError` does, except this
@@ -84,7 +124,7 @@ pub unsafe extern "C" fn zirk_rt_throw(exception: *const c_void) {
     // cleanup (cancel requested + cancellation shield active).
     crate::executor::capture_cancel_cleanup_throw(exception);
     crate::stack_limit::note_throw(exception);
-    PENDING.with(|cell| cell.set(exception));
+    set_pending(exception);
 }
 
 /// Whether an exception is pending (roadmap Phase 4b) — every call site to a
@@ -100,7 +140,7 @@ pub extern "C" fn zirk_rt_has_pending_exception() -> bool {
 /// once a handler has it.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_take_pending_exception() -> *const c_void {
-    PENDING.with(|cell| cell.replace(std::ptr::null()))
+    set_pending(std::ptr::null())
 }
 
 /// Returns a cached `String` describing the stack trace of `exception`,

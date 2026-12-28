@@ -294,6 +294,7 @@ pub fn emit_object_for_triple_with_optimization(
         .boxed());
     }
 
+    verify(module, &machine)?;
     if let Some(pipeline) = optimization.pipeline() {
         optimize(module, &machine, pipeline)?;
     }
@@ -312,25 +313,35 @@ pub fn emit_object_for_triple_with_optimization(
         })
 }
 
+fn compiler_bug(message: &str, cause: String) -> Box<Diagnostic> {
+    Diagnostic::error(codes::EMISSION_FAILED, message)
+        .with_cause(cause)
+        .with_help("this is a compiler bug: please report it with the source that triggered it")
+        .boxed()
+}
+
+/// Rejects malformed IR in every build: without optimization it would become a
+/// program that runs and computes the wrong thing.
+///
+/// The passes and sizes depend on the target's data layout, which is set here
+/// because LLVM's default differs from it.
+fn verify(module: &Module<'_>, machine: &TargetMachine) -> DiagnosticResult<()> {
+    module.set_triple(&machine.get_triple());
+    module.set_data_layout(&machine.get_target_data().get_data_layout());
+    module
+        .verify()
+        .map_err(|error| compiler_bug("the compiler produced invalid code", error.to_string()))
+}
+
 /// Runs an LLVM pass pipeline over the module.
 ///
 /// The passes fold sizes, offsets and alignments, so the module must carry the
 /// target's data layout first; LLVM's default layout differs from it.
 fn optimize(module: &Module<'_>, machine: &TargetMachine, pipeline: &str) -> DiagnosticResult<()> {
-    let failed = |cause: String| {
-        Diagnostic::error(codes::EMISSION_FAILED, "could not optimize the program")
-            .with_cause(cause)
-            .with_help("this is a compiler bug: please report it with the source that triggered it")
-            .boxed()
-    };
-    module.set_triple(&machine.get_triple());
-    module.set_data_layout(&machine.get_target_data().get_data_layout());
-    // The passes may assume well-formed IR and abort the process otherwise.
-    module.verify().map_err(|error| failed(error.to_string()))?;
     trace("running the optimization pipeline");
     module
         .run_passes(pipeline, machine, PassBuilderOptions::create())
-        .map_err(|error| failed(error.to_string()))?;
+        .map_err(|error| compiler_bug("could not optimize the program", error.to_string()))?;
     freeze_select_conditions(module);
     Ok(())
 }
@@ -623,6 +634,7 @@ mod tests {
 
         let machine = target_machine(&host_triple(), CodegenOptimizationLevel::Default)
             .expect("host target machine");
+        verify(&module, &machine).expect("valid module");
         optimize(&module, &machine, "default<O2>").expect("optimize");
 
         module.verify().expect("valid module after freezing");

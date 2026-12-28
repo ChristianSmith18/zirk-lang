@@ -85,15 +85,33 @@ struct Case {
 
 #[test]
 fn demos_and_examples_behave_as_recorded() {
+    check_demos(&[]);
+}
+
+/// Optimization must not change what a program prints.
+#[test]
+fn demos_and_examples_behave_as_recorded_in_release_builds() {
+    check_demos(&["--release"]);
+}
+
+fn check_demos(build: &[&str]) {
     let repository = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
     // Programs write lock files and packages, so they run on a copy.
-    let root = std::env::temp_dir().join(format!("zirk-demos-{}", std::process::id()));
+    let root = std::env::temp_dir().join(format!(
+        "zirk-demos{}-{}",
+        build.concat(),
+        std::process::id()
+    ));
     let _ = fs::remove_dir_all(&root);
     for folder in ["demo", "examples"] {
         copy_tree(&repository.join(folder), &root.join(folder));
     }
 
-    let cases = cases(&root);
+    let mut cases = cases(&root);
+    if !build.is_empty() {
+        // Checking does not build anything.
+        cases.retain(|case| matches!(case.action, Action::Run));
+    }
     let next = AtomicUsize::new(0);
     let failures = Mutex::new(Vec::new());
     let workers = std::thread::available_parallelism().map_or(2, usize::from);
@@ -101,7 +119,7 @@ fn demos_and_examples_behave_as_recorded() {
         for _ in 0..workers {
             scope.spawn(|| {
                 while let Some(case) = cases.get(next.fetch_add(1, Ordering::Relaxed)) {
-                    if let Err(failure) = verify(&root, case) {
+                    if let Err(failure) = verify(&root, case, build) {
                         failures
                             .lock()
                             .unwrap()
@@ -158,7 +176,7 @@ fn cases(root: &Path) -> Vec<Case> {
     cases
 }
 
-fn verify(root: &Path, case: &Case) -> Result<(), String> {
+fn verify(root: &Path, case: &Case, build: &[&str]) -> Result<(), String> {
     let mut directory = root.to_path_buf();
     let mut target = case.path.clone();
     if case.path == "demo/61-angular-component" {
@@ -179,7 +197,9 @@ fn verify(root: &Path, case: &Case) -> Result<(), String> {
         Action::Run => "run",
         Action::Check => "check",
     };
-    let stdout = zirk(root, &directory, &[command, &target])?;
+    let mut arguments = vec![command, target.as_str()];
+    arguments.extend(build);
+    let stdout = zirk(root, &directory, &arguments)?;
     if matches!(case.action, Action::Check) {
         return Ok(());
     }

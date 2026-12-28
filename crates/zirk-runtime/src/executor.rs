@@ -23,7 +23,7 @@
 use std::cell::Cell;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::panic::AssertUnwindSafe;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -698,6 +698,7 @@ impl Executor {
                         return;
                     }
                     tcb.cancel_requested = true;
+                    tcb.pending_cancel = Some(PendingCancel::new());
                     (
                         tcb.state == TaskState::Suspended,
                         tcb.wait == WaitReason::AwaitingAny,
@@ -1023,6 +1024,7 @@ impl Executor {
             // The terminal outcome now owns and traces any promoted cleanup
             // Throwable, so its temporary TCB root can be released.
             tcb.cancel_cleanup_failure = None;
+            tcb.pending_cancel = None;
             tcb.completion_sequence = Some(completion_sequence);
             tcb.state = state;
             let release_timer_reservation = std::mem::replace(&mut tcb.timer_reservation, false);
@@ -2466,6 +2468,28 @@ pub fn try_sleep(delay_nanos: i64) -> Result<(), crate::timer::TimerError> {
 /// language frames, since that would skip `finally` and resource cleanup.
 pub fn check_cancelled() {
     let _ = current_task_is_cancelled();
+}
+
+/// How many tasks of the process have a cancellation request and have not
+/// ended. Generated code asks about its own task only while this is not zero.
+#[unsafe(no_mangle)]
+pub static ZIRK_RT_CANCEL_REQUESTED: AtomicU64 = AtomicU64::new(0);
+
+/// One task counted by [`ZIRK_RT_CANCEL_REQUESTED`].
+#[derive(Debug)]
+pub(crate) struct PendingCancel(());
+
+impl PendingCancel {
+    fn new() -> Self {
+        ZIRK_RT_CANCEL_REQUESTED.fetch_add(1, Ordering::Release);
+        Self(())
+    }
+}
+
+impl Drop for PendingCancel {
+    fn drop(&mut self) {
+        ZIRK_RT_CANCEL_REQUESTED.fetch_sub(1, Ordering::Release);
+    }
 }
 
 /// Whether the currently running task has a deliverable cancellation request.

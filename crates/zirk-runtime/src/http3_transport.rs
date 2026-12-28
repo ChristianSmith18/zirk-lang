@@ -1361,6 +1361,22 @@ async fn connect_quic_endpoint(
     .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
 }
 
+/// A request being sent. QUIC ends a stream that is dropped as if it were
+/// complete, so one given up halfway is reset instead.
+struct OutgoingRequest {
+    stream: h3::client::RequestStream<h3_quinn::BidiStream<Bytes>, Bytes>,
+    sent: bool,
+}
+
+impl Drop for OutgoingRequest {
+    fn drop(&mut self) {
+        if !self.sent {
+            self.stream
+                .stop_stream(h3::error::Code::H3_REQUEST_CANCELLED);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn perform_request(
     session: Arc<Http3ClientSession>,
@@ -1386,23 +1402,33 @@ async fn perform_request(
         .map_err(|_| super::http_runtime::HttpRuntimeError::InvalidRequest)?;
     *outgoing.headers_mut() = headers;
     authorize_remote_path(connection, &origin, &grant)?;
-    let mut stream = sender.send_request(outgoing).await.map_err(|_error| {
+    let stream = sender.send_request(outgoing).await.map_err(|_error| {
         #[cfg(test)]
         eprintln!("HTTP/3 test request send failed: {_error:?}");
         super::http_runtime::HttpRuntimeError::Protocol
     })?;
+    let mut request = OutgoingRequest {
+        stream,
+        sent: false,
+    };
     authorize_remote_path(connection, &origin, &grant)?;
     if let Some(upload_body) = upload_body.as_mut() {
-        while let Some(chunk) = upload_body.next_chunk().await {
+        while let Some(chunk) = upload_body
+            .next_chunk()
+            .await
+            .map_err(|_| super::http_runtime::HttpRuntimeError::Cancelled)?
+        {
             authorize_remote_path(connection, &origin, &grant)?;
-            stream
+            request
+                .stream
                 .send_data(chunk)
                 .await
                 .map_err(|_| super::http_runtime::HttpRuntimeError::Protocol)?;
         }
     } else if !body.is_empty() {
         authorize_remote_path(connection, &origin, &grant)?;
-        stream
+        request
+            .stream
             .send_data(Bytes::from(body))
             .await
             .map_err(|_error| {
@@ -1412,14 +1438,15 @@ async fn perform_request(
             })?;
         authorize_remote_path(connection, &origin, &grant)?;
     }
-    stream.finish().await.map_err(|_error| {
+    request.stream.finish().await.map_err(|_error| {
         #[cfg(test)]
         eprintln!("HTTP/3 test request finish failed: {_error:?}");
         super::http_runtime::HttpRuntimeError::Protocol
     })?;
+    request.sent = true;
     authorize_remote_path(connection, &origin, &grant)?;
 
-    let response = tokio::time::timeout(response_headers_timeout, stream.recv_response())
+    let response = tokio::time::timeout(response_headers_timeout, request.stream.recv_response())
         .await
         .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
         .map_err(|_error| {
@@ -1431,7 +1458,7 @@ async fn perform_request(
     let (parts, ()) = response.into_parts();
     let mut body = Vec::new();
     loop {
-        let next = tokio::time::timeout(response_idle_timeout, stream.recv_data())
+        let next = tokio::time::timeout(response_idle_timeout, request.stream.recv_data())
             .await
             .map_err(|_| super::http_runtime::HttpRuntimeError::Timeout)?
             .map_err(|_error| {
@@ -1994,6 +2021,82 @@ mod tests {
                 .await
                 .unwrap()
         })
+    }
+
+    /// Sends part of a request body and then either ends it or gives it up.
+    /// Returns whether the server saw the end of a complete body.
+    fn upload_seen_as_complete(finish: bool) -> bool {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let exchange = async move {
+            let server =
+                Endpoint::server(test_http3_server_config(), "127.0.0.1:0".parse().unwrap())
+                    .unwrap();
+            let address = server.local_addr().unwrap();
+            let served = tokio::spawn(async move {
+                let connection = server.accept().await.unwrap().await.unwrap();
+                let mut connection: h3::server::Connection<_, Bytes> =
+                    h3::server::Connection::new(h3_quinn::Connection::new(connection))
+                        .await
+                        .unwrap();
+                let resolver = connection.accept().await.unwrap().unwrap();
+                let (_, mut stream) = resolver.resolve_request().await.unwrap();
+                loop {
+                    match stream.recv_data().await {
+                        Ok(Some(_)) => {}
+                        Ok(None) => return true,
+                        Err(_) => return false,
+                    }
+                }
+            });
+            let tls = prepare_http3_tls(Some(
+                crate::network_transport::loopback_test_client_tls_config(),
+            ))
+            .unwrap();
+            let config = ClientConfig::new(Arc::new(
+                QuicClientConfig::try_from((*tls).clone()).unwrap(),
+            ));
+            let mut client = Endpoint::client("127.0.0.1:0".parse().unwrap()).unwrap();
+            client.set_default_client_config(config);
+            let connection = client.connect(address, "127.0.0.1").unwrap().await.unwrap();
+            let (mut driver, mut sender) = h3::client::new(h3_quinn::Connection::new(connection))
+                .await
+                .unwrap();
+            tokio::spawn(async move { driver.wait_idle().await });
+            let request = Request::post(format!("https://{address}/"))
+                .body(())
+                .unwrap();
+            let mut request = OutgoingRequest {
+                stream: sender.send_request(request).await.unwrap(),
+                sent: false,
+            };
+            request
+                .stream
+                .send_data(Bytes::from_static(b"part"))
+                .await
+                .unwrap();
+            // The part arrives before the stream is reset.
+            tokio::time::sleep(Duration::from_millis(100)).await;
+            if finish {
+                request.stream.finish().await.unwrap();
+                request.sent = true;
+            }
+            drop(request);
+            served.await.unwrap()
+        };
+        runtime.block_on(async {
+            tokio::time::timeout(Duration::from_secs(30), exchange)
+                .await
+                .unwrap()
+        })
+    }
+
+    #[test]
+    fn http3_ends_only_a_complete_request_body() {
+        assert!(upload_seen_as_complete(true));
+        assert!(!upload_seen_as_complete(false));
     }
 
     #[test]
