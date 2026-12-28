@@ -1348,6 +1348,9 @@ pub struct CheckedProgram {
     /// chain type") — this records only that lowering should run the chain
     /// rooted here across the worker pool instead of sequentially.
     pub parallel_adapter_accesses: std::collections::HashSet<Span>,
+    /// Calls of the built-in `Parallel.each`, by the call's span. A program
+    /// can declare its own `Parallel`, so the name alone does not tell.
+    pub parallel_each_calls: std::collections::HashSet<Span>,
     /// Declared generic type parameters, indexed by the id their
     /// [`Base::Param`] carries.
     pub type_params: Vec<TypeParamInfo>,
@@ -2720,6 +2723,8 @@ struct Checker<'a> {
     host_clock_reads: HashMap<Span, &'static str>,
     /// See [`CheckedProgram::parallel_adapter_accesses`].
     parallel_adapter_accesses: std::collections::HashSet<Span>,
+    /// See [`CheckedProgram::parallel_each_calls`].
+    parallel_each_calls: std::collections::HashSet<Span>,
     /// Per file, the names it imported: bound name to original name.
     imported: HashMap<zirk_diagnostics::FileId, HashMap<String, String>>,
     /// Opened `print` and `println` names whose full provenance is the
@@ -3946,6 +3951,7 @@ impl<'a> Checker<'a> {
             clock_reads: HashMap::new(),
             host_clock_reads: HashMap::new(),
             parallel_adapter_accesses: std::collections::HashSet::new(),
+            parallel_each_calls: std::collections::HashSet::new(),
             imported: HashMap::new(),
             standard_output_imports: HashMap::new(),
             standard_stream_imports: HashMap::new(),
@@ -5154,6 +5160,7 @@ impl<'a> Checker<'a> {
             clock_reads: self.clock_reads,
             host_clock_reads: self.host_clock_reads,
             parallel_adapter_accesses: self.parallel_adapter_accesses,
+            parallel_each_calls: self.parallel_each_calls,
             aliases: self.aliases,
             standard_stream_calls: self.standard_stream_calls,
             testing_calls: self.testing_calls,
@@ -33598,6 +33605,18 @@ impl<'a> Checker<'a> {
             self.check_expr(&expr.args[1].value);
             return Type::UNKNOWN;
         };
+        if !matches!(
+            coll.base,
+            Base::Array(_) | Base::List(_) | Base::Range(_) | Base::Unknown
+        ) {
+            self.error(
+                codes::TYPE_MISMATCH,
+                expr.args[0].value.span(),
+                "`Parallel.each` runs over an `Array`, a `List` or a range",
+                format!("found `{}`", self.name(coll)),
+                Some("collect the elements into a `List` first".into()),
+            );
+        }
         if !self.boundary_expression_is_safe(&expr.args[0].value, coll) {
             self.error(
                 codes::UNSAFE_CONCURRENT_BOUNDARY,
@@ -33672,13 +33691,6 @@ impl<'a> Checker<'a> {
         // `Parallel.each` is pure CPU work: legal even nested inside a
         // `parallel` region (design D5's "Nested `parallel` regions" —
         // the inner call shares the outer's pool), unlike I/O/suspension.
-        //
-        // Its own lowering is `NOT_LOWERED` (`Self::not_lowered`'s own doc):
-        // the grammar and this typing exist, but `zirk-ir` only lowers the
-        // auto-parallel-`for` shape a bare `parallel { for x in coll { } }`
-        // takes (task 6.1) — a call-site dispatch is a different shape, not
-        // yet wired. Reported here, at the type that already exists, rather
-        // than left to reach `zirk-ir` and panic on an undeclared callee.
         self.intern_array_type(shape.returns);
         Type::of(Base::List(self.intern_list_type(shape.returns)))
     }
@@ -36673,6 +36685,7 @@ impl<'a> Checker<'a> {
             && self.is_builtin_namespace_unshadowed(&base.name)
             && field.name.name == "each"
         {
+            self.parallel_each_calls.insert(expr.span);
             return self.check_parallel_each_call(expr);
         }
 

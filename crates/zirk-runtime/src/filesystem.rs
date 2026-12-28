@@ -2002,18 +2002,23 @@ fn copy_directory(
         "directory.copy.destination",
         FilesystemScopeExtent::Descendants,
     )?;
-    match destination.parent.symlink_metadata(&destination.name) {
-        Ok(_) if !replace => return Err(FsError::AlreadyExists),
-        Ok(_) => replace_destination_entry(
-            &destination.parent,
-            &destination.name,
+    // Replacing a directory that holds the source would remove the source.
+    if host_path(&source_scope)?.starts_with(&destination.canonical) {
+        return Err(FsError::InvalidPath);
+    }
+    let approve_replace = || {
+        authorize_operation(
+            "filesystem.write",
             &destination_scope,
             "directory.copy.replace",
-            max_depth,
-            max_entries,
-        )?,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(map_io(error)),
+            FilesystemScopeExtent::Descendants,
+        )
+    };
+    if entry_exists(&destination)? {
+        if !replace {
+            return Err(FsError::AlreadyExists);
+        }
+        approve_replace()?;
     }
     authorize_operation(
         "filesystem.write",
@@ -2021,16 +2026,18 @@ fn copy_directory(
         "directory.copy.destination",
         FilesystemScopeExtent::Descendants,
     )?;
-    create_private_directory(&destination.parent, &destination.name)?;
-    let destination_root = destination
+
+    // The copy is complete under another name before the destination changes.
+    let staged = StagedDirectory::create(&destination.parent)?;
+    let staged_root = destination
         .parent
-        .open_dir_nofollow(&destination.name)
+        .open_dir_nofollow(&staged.name)
         .map_err(map_io)?;
     let mut visited = 0;
     let mut copied_bytes = 0;
     copy_directory_tree(
         &source,
-        &destination_root,
+        &staged_root,
         &source_scope,
         &destination_scope,
         0,
@@ -2038,7 +2045,160 @@ fn copy_directory(
         &mut visited,
         max_entries,
         &mut copied_bytes,
+    )?;
+    drop(staged_root);
+    authorize_operation(
+        "filesystem.write",
+        &destination_scope,
+        "directory.copy.destination",
+        FilesystemScopeExtent::Descendants,
+    )?;
+    if !entry_exists(&destination)? {
+        return staged.publish(&destination.name);
+    }
+    if !replace {
+        return Err(FsError::AlreadyExists);
+    }
+    approve_replace()?;
+    check_tree_limits(
+        &destination.parent,
+        &destination.name,
+        0,
+        max_depth,
+        &mut 0,
+        max_entries,
+    )?;
+    let previous = unused_name()?;
+    rename_directory_entry(&destination.parent, &destination.name, &previous)?;
+    if let Err(error) = staged.publish(&destination.name) {
+        let _ = rename_directory_entry(&destination.parent, &previous, &destination.name);
+        return Err(error);
+    }
+    replace_destination_entry(
+        &destination.parent,
+        &previous,
+        &destination_scope,
+        "directory.copy.replace",
+        max_depth,
+        max_entries,
     )
+}
+
+fn entry_exists(entry: &ResolvedPath) -> Result<bool, FsError> {
+    match entry.parent.symlink_metadata(&entry.name) {
+        Ok(_) => Ok(true),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+        Err(error) => Err(map_io(error)),
+    }
+}
+
+/// A name nobody can predict, for an entry that is not published yet.
+fn unused_name() -> Result<std::ffi::OsString, FsError> {
+    let mut entropy = [0u8; 16];
+    getrandom::getrandom(&mut entropy).map_err(|_| FsError::Io)?;
+    let suffix: String = entropy.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!(".zirk-tmp-{suffix}").into())
+}
+
+/// Renames within one directory, to a name that is free.
+fn rename_directory_entry(
+    parent: &Dir,
+    from: &std::ffi::OsStr,
+    to: &std::ffi::OsStr,
+) -> Result<(), FsError> {
+    match rename_without_replacement(parent, from, parent, to) {
+        // Not every file system has the exclusive form. A plain rename does
+        // not replace a file or a directory with entries by a directory.
+        Err(FsError::Unsupported) => parent.rename(from, parent, to).map_err(map_io),
+        other => other,
+    }
+}
+
+/// A directory being filled next to its destination. It is removed unless it
+/// is published.
+struct StagedDirectory<'a> {
+    parent: &'a Dir,
+    name: std::ffi::OsString,
+    published: bool,
+}
+
+impl<'a> StagedDirectory<'a> {
+    fn create(parent: &'a Dir) -> Result<Self, FsError> {
+        let name = unused_name()?;
+        create_private_directory(parent, &name)?;
+        Ok(Self {
+            parent,
+            name,
+            published: false,
+        })
+    }
+
+    fn publish(mut self, name: &std::ffi::OsStr) -> Result<(), FsError> {
+        rename_directory_entry(self.parent, &self.name, name)?;
+        self.published = true;
+        Ok(())
+    }
+}
+
+impl Drop for StagedDirectory<'_> {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = discard_copied_tree(self.parent, &self.name);
+        }
+    }
+}
+
+/// Removes a directory this process made. Copied directories can have a mode
+/// that does not allow removing their entries.
+fn discard_copied_tree(parent: &Dir, name: &std::ffi::OsStr) -> io::Result<()> {
+    let directory = parent.open_dir_nofollow(name)?;
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        // SAFETY: the descriptor is owned by `directory` for this call.
+        unsafe { libc::fchmod(directory.as_raw_fd(), 0o700) };
+    }
+    for entry in directory.entries()? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            discard_copied_tree(&directory, &entry.file_name())?;
+        } else {
+            directory.remove_file(entry.file_name())?;
+        }
+    }
+    drop(directory);
+    parent.remove_dir(name)
+}
+
+/// Fails when removing the entry would pass the limits of the operation, so
+/// that the removal does not stop halfway.
+fn check_tree_limits(
+    parent: &Dir,
+    name: &std::ffi::OsStr,
+    depth: u32,
+    max_depth: u32,
+    visited: &mut u64,
+    max_entries: u64,
+) -> Result<(), FsError> {
+    *visited = visited.checked_add(1).ok_or(FsError::Limit)?;
+    if *visited > max_entries || depth > max_depth {
+        return Err(FsError::Limit);
+    }
+    if !parent.symlink_metadata(name).map_err(map_io)?.is_dir() {
+        return Ok(());
+    }
+    let directory = parent.open_dir_nofollow(name).map_err(map_io)?;
+    for entry in directory.entries().map_err(map_io)? {
+        check_tree_limits(
+            &directory,
+            &entry.map_err(map_io)?.file_name(),
+            depth.saturating_add(1),
+            max_depth,
+            visited,
+            max_entries,
+        )?;
+    }
+    Ok(())
 }
 
 fn rename_without_replacement(
@@ -5261,3 +5421,7 @@ mod tests {
         assert_eq!(fs::read(path).unwrap(), b"new contents");
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "filesystem/copy_directory_tests.rs"]
+mod copy_directory_tests;

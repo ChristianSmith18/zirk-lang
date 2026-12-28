@@ -45,6 +45,8 @@ struct Resolver {
     requires: BTreeMap<String, BTreeSet<project::Capability>>,
     /// The package whose dependencies are being resolved.
     importer: Importer,
+    /// The origin of the next manifest to resolve.
+    origin: Origin,
     /// Who first asked for each package.
     requests: BTreeMap<String, Request>,
     /// The content resolved for each package, and where each artifact is.
@@ -57,6 +59,17 @@ struct Importer {
     name: String,
     /// The relative paths an artifact declares are those of its build.
     is_artifact: bool,
+    origin: Origin,
+}
+
+/// Where the manifest being resolved came from, which limits what it can name.
+#[derive(Default, Clone)]
+struct Origin {
+    /// The root of the acquired package its paths must stay in. `None` for
+    /// the project and the packages it names by path.
+    boundary: Option<PathBuf>,
+    /// It came over the network, so it cannot name a repository on this host.
+    network: bool,
 }
 
 struct Request {
@@ -136,6 +149,7 @@ pub(crate) fn resolve_project(
         warnings: Vec::new(),
         requires: BTreeMap::new(),
         importer: Importer::default(),
+        origin: Origin::default(),
         requests: BTreeMap::new(),
         contents: HashMap::new(),
         artifacts: BTreeMap::new(),
@@ -1091,6 +1105,7 @@ impl Resolver {
         let importer = Importer {
             name: manifest.name.clone(),
             is_artifact: importer_is_artifact,
+            origin: self.origin.clone(),
         };
         let dev_dependencies = include_root_dev_dependencies
             .then(|| manifest.dev_dependencies.values())
@@ -1118,6 +1133,7 @@ impl Resolver {
             return self.check_same_request(importer_root, dependency, &locator, &existing);
         }
 
+        self.check_source(importer_root, dependency)?;
         let (package_root, revision) = self.materialize(importer_root, dependency)?;
         let package_manifest = project::read_manifest(&package_root.join(".zkinit"))?;
         if package_manifest.kind != ProjectKind::Package {
@@ -1205,7 +1221,66 @@ impl Resolver {
             .insert(dependency.name.clone(), package_manifest.requires.clone());
 
         if self.visited.insert(dependency.name.clone()) {
+            self.origin = self.origin_of(dependency, &package_root, artifact);
             self.resolve_dependencies(&package_root, &package_manifest, false, artifact)?;
+        }
+        Ok(())
+    }
+
+    /// The origin of a package the current importer names.
+    fn origin_of(&self, dependency: &Dependency, root: &Path, artifact: bool) -> Origin {
+        let importer = &self.importer.origin;
+        let (acquired, network) = match &dependency.source {
+            DependencySource::Local(_) | DependencySource::Vendored(_) => (artifact, false),
+            DependencySource::Git(repository) => (true, !is_local_repository(repository)),
+            DependencySource::Registry(registry) => (
+                true,
+                self.registries
+                    .get(registry)
+                    .is_none_or(|endpoint| local_registry_path(endpoint).is_none()),
+            ),
+        };
+        Origin {
+            boundary: if acquired {
+                Some(root.to_path_buf())
+            } else {
+                importer.boundary.clone()
+            },
+            network: importer.network || network,
+        }
+    }
+
+    /// Refuses a source an acquired package may not name: a path outside its
+    /// own files, or a repository on this host.
+    fn check_source(
+        &self,
+        importer_root: &Path,
+        dependency: &Dependency,
+    ) -> Result<(), ProjectError> {
+        let origin = &self.importer.origin;
+        let refused = match &dependency.source {
+            DependencySource::Local(path) | DependencySource::Vendored(path) => {
+                match &origin.boundary {
+                    None => false,
+                    Some(boundary) => {
+                        let boundary = boundary.canonicalize().map_err(|error| {
+                            ProjectError(format!("could not resolve package root: {error}"))
+                        })?;
+                        !resolve_local_path(importer_root, path, &dependency.name)?
+                            .starts_with(boundary)
+                    }
+                }
+            }
+            DependencySource::Git(repository) => origin.network && is_local_repository(repository),
+            DependencySource::Registry(_) => false,
+        };
+        if refused {
+            return Err(ProjectError(format!(
+                "package `{}` names dependency `{}` at `{}`, which is outside the package; a package that was not written in this project can only name its own files or a remote source",
+                self.importer.name,
+                dependency.name,
+                project::dependency_locator(&dependency.source)
+            )));
         }
         Ok(())
     }
@@ -2262,6 +2337,10 @@ pub(crate) fn verify_locked_registry_package(
     )
 }
 
+fn is_local_repository(repository: &str) -> bool {
+    repository.starts_with("file:")
+}
+
 fn local_artifact_path(source: &DependencySource) -> Option<&Path> {
     match source {
         DependencySource::Local(path) | DependencySource::Vendored(path)
@@ -2615,6 +2694,29 @@ fn atomic_write(path: &Path, contents: &[u8]) -> Result<(), ProjectError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_package_from_the_network_cannot_name_a_repository_on_this_host() {
+        let dependency = |source| Dependency {
+            name: "acme.other".into(),
+            source,
+            constraint: String::new(),
+            revision: Some("v1".into()),
+            integrity: None,
+        };
+        let local = dependency(DependencySource::Git("file:///srv/other".into()));
+        let mut resolver = Resolver::default();
+        assert!(resolver.check_source(Path::new("."), &local).is_ok());
+
+        let remote = dependency(DependencySource::Git("https://code.example/a".into()));
+        resolver.importer.origin = resolver.origin_of(&remote, Path::new("."), false);
+        assert!(resolver.check_source(Path::new("."), &local).is_err());
+        assert!(resolver.check_source(Path::new("."), &remote).is_ok());
+        // What it names by path inherits that.
+        let nested = dependency(DependencySource::Local("nested".into()));
+        resolver.importer.origin = resolver.origin_of(&nested, Path::new("."), false);
+        assert!(resolver.check_source(Path::new("."), &local).is_err());
+    }
     use ring::signature::KeyPair as _;
 
     fn package(root: &Path, name: &str, version: &str) {
