@@ -826,6 +826,8 @@ mod stw {
     use std::sync::{Condvar, Mutex};
 
     /// A stop-the-world collection has been requested and not yet completed.
+    /// Generated code reads it to skip the poll call.
+    #[unsafe(export_name = "ZIRK_RT_STW_REQUESTED")]
     pub(super) static REQUESTED: AtomicBool = AtomicBool::new(false);
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
     #[allow(dead_code)] // `InNative` is wired when the compiler enables managed FFI calls.
@@ -1495,6 +1497,8 @@ fn collect_with(walk_mutator_chains: bool) {
 fn mark(walk_mutator_chains: bool, allocations: &AllocationSet) {
     let pending = std::cell::RefCell::new(Vec::new());
     let mut enqueue = |object| enqueue_candidate(&pending, allocations, object);
+
+    crate::exceptions::visit_pending(&mut enqueue);
 
     // The bootstrap chain (roots held before task 0, or with no task running).
     BOOTSTRAP_FRAMES.with(|frames| {

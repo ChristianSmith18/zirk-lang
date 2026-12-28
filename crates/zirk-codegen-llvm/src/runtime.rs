@@ -10,7 +10,7 @@
 use inkwell::AddressSpace;
 use inkwell::context::Context;
 use inkwell::module::{Linkage, Module};
-use inkwell::values::FunctionValue;
+use inkwell::values::{FunctionValue, GlobalValue};
 
 /// Names of the runtime symbols, in one place so codegen and tests agree.
 pub mod symbols {
@@ -507,8 +507,14 @@ pub mod symbols {
     /// Whether an active cancellation token is set (roadmap Phase 4c,
     /// `phase-4c-resources`, design D5) — consulted before resource close.
     pub const IS_CANCELLED: &str = "zirk_rt_is_cancelled";
+    /// Zero while no thread has an exception pending.
+    pub const PENDING_THREADS: &str = "ZIRK_RT_PENDING_THREADS";
+    /// Zero until a task is asked to cancel.
+    pub const CANCEL_REQUESTED: &str = "ZIRK_RT_CANCEL_REQUESTED";
+    /// Set while a stop-the-world collection waits for every mutator.
+    pub const STW_REQUESTED: &str = "ZIRK_RT_STW_REQUESTED";
     /// Consulted on entry to every function lowered from source.
-    pub const STACK_EXHAUSTED: &str = "zirk_rt_stack_exhausted";
+    pub const STACK_CHECK: &str = "zirk_rt_stack_check";
     pub const CANCEL_SHIELD_ENTER: &str = "zirk_rt_cancel_shield_enter";
     pub const CANCEL_SHIELD_EXIT: &str = "zirk_rt_cancel_shield_exit";
     /// Closes a group of acquired resources right-to-left (roadmap Phase 4c,
@@ -1061,8 +1067,15 @@ pub struct Runtime<'ctx> {
     /// `zirk_rt_is_cancelled` (roadmap Phase 4c, `phase-4c-resources`,
     /// design D5) — checked before resource close.
     pub is_cancelled: FunctionValue<'ctx>,
-    /// `zirk_rt_stack_exhausted`: the function-entry stack check.
-    pub stack_exhausted: FunctionValue<'ctx>,
+    /// Read before calling [`Self::has_pending_exception`].
+    pub pending_threads: GlobalValue<'ctx>,
+    /// Read before calling [`Self::is_cancelled`].
+    pub cancel_requested: GlobalValue<'ctx>,
+    pub stw_requested: GlobalValue<'ctx>,
+    /// `zirk_rt_stack_check`: the slow path of the function-entry stack check.
+    pub stack_check: FunctionValue<'ctx>,
+    /// This thread's copy of the stack limit, compared on function entry.
+    pub stack_limit: GlobalValue<'ctx>,
     pub cancel_shield_enter: FunctionValue<'ctx>,
     pub cancel_shield_exit: FunctionValue<'ctx>,
     /// `zirk_rt_resource_close_group` (roadmap Phase 4c,
@@ -2905,11 +2918,19 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         context.bool_type().fn_type(&[], false),
         external,
     );
-    let stack_exhausted = module.add_function(
-        symbols::STACK_EXHAUSTED,
-        context.bool_type().fn_type(&[], false),
+    let pending_threads = module.add_global(context.i64_type(), None, symbols::PENDING_THREADS);
+    let cancel_requested = module.add_global(context.i64_type(), None, symbols::CANCEL_REQUESTED);
+    let stw_requested = module.add_global(context.i8_type(), None, symbols::STW_REQUESTED);
+    let stack_check = module.add_function(
+        symbols::STACK_CHECK,
+        context.bool_type().fn_type(&[ptr.into()], false),
         external,
     );
+    // Above every address until the runtime writes the real limit.
+    let stack_limit = module.add_global(context.i64_type(), None, "zirk.stack.limit");
+    stack_limit.set_linkage(Linkage::Internal);
+    stack_limit.set_thread_local(true);
+    stack_limit.set_initializer(&context.i64_type().const_all_ones());
     let cancel_shield_enter = module.add_function(
         symbols::CANCEL_SHIELD_ENTER,
         void.fn_type(&[], false),
@@ -4391,7 +4412,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         journal_rollback,
         native_slice_validate,
         is_cancelled,
-        stack_exhausted,
+        pending_threads,
+        cancel_requested,
+        stw_requested,
+        stack_check,
+        stack_limit,
         cancel_shield_enter,
         cancel_shield_exit,
         resource_close_group,

@@ -36,7 +36,7 @@ const NATIVE_CALL_CHECK: &str = "zirk_rt_native_call_check";
 /// The symbol every `abstract class`'s own method-table slot names (roadmap
 /// Phase 4b) — see `lower`'s own doc comment on the dummy function it
 /// points to.
-const UNREACHABLE_ABSTRACT_METHOD: &str = "zk.unreachable_abstract_method";
+pub(crate) const UNREACHABLE_ABSTRACT_METHOD: &str = "zk.unreachable_abstract_method";
 const PROJECT_GLOBAL_WATCH_CAPACITY: i128 = 64;
 
 #[derive(Clone, Copy)]
@@ -92,8 +92,10 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         &checked,
         &contract_method_specialization_keys,
     );
-    let generic_contract_default_specializations =
+    let mut generic_contract_default_specializations =
         specialize_generic_contract_defaults(program, &checked);
+    generic_contract_default_specializations
+        .extend(specialize_generic_trait_default_methods(program, &checked));
     // Generic bodies can mention compound types such as `Result<T, E>` in a
     // match even when no call-site signature mentions that exact
     // instantiation. Materialize those layouts under each monomorphization
@@ -392,15 +394,19 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                                     .method(&required.name)
                                     .filter(|supplied| {
                                         supplied.type_params.len() == arguments.len()
-                                            && supplied.from_contract.is_none()
                                     })
-                                    .map(|supplied| {
-                                        generic_method_symbol(
+                                    .map(|supplied| match supplied.from_contract {
+                                        Some(contract) => generic_trait_default_symbol(
+                                            &checked.contracts[contract as usize].name,
+                                            &supplied.name,
+                                            arguments,
+                                        ),
+                                        None => generic_method_symbol(
                                             &checked.classes[supplied.owner as usize].name,
                                             &supplied.name,
                                             arguments,
                                             false,
-                                        )
+                                        ),
                                     })
                                     .unwrap_or_else(|| UNREACHABLE_ABSTRACT_METHOD.to_string())
                             })
@@ -2905,6 +2911,10 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         }
         for method in &contract.methods {
             let Some(body) = &method.body else { continue };
+            // A generic one is compiled per instantiation.
+            if !method.type_params.is_empty() {
+                continue;
+            }
             let lowering = FunctionLowering::new(
                 &mut module,
                 checked,
@@ -2983,6 +2993,18 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         let (function, lifted) = lowering.run_equality(pending);
         module.functions.push(function);
         module.functions.extend(lifted);
+    }
+
+    for ((class_id, message), name) in std::mem::take(&mut module.native_raisers) {
+        let lowering = FunctionLowering::new(
+            &mut module,
+            checked,
+            &declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let function = lowering.run_native_raiser(name, class_id, &message, Span::empty(0));
+        module.functions.push(function);
     }
 
     // Types interned mid-lowering (an inferred sequence result's `List<T>`,
@@ -3563,6 +3585,84 @@ type GenericContractDefaultSpecialization = (
     String,
     HashMap<u32, Type>,
 );
+
+/// The body of one instantiation of a trait's generic default method, shared
+/// by every class that adopts it.
+fn generic_trait_default_symbol(contract: &str, method: &str, arguments: &[Type]) -> String {
+    let mut hasher = DefaultHasher::new();
+    arguments.hash(&mut hasher);
+    format!(
+        "{}$generic${:016x}",
+        contract_method_symbol(contract, method),
+        hasher.finish()
+    )
+}
+
+/// The instantiations of generic default methods that some call asks for,
+/// through the trait itself or through a class adopting it.
+fn specialize_generic_trait_default_methods(
+    program: &ast::Program,
+    checked: &CheckedProgram,
+) -> Vec<GenericContractDefaultSpecialization> {
+    let mut calls: Vec<_> = checked.generic_call_substitutions.iter().collect();
+    calls.sort_by_key(|(span, _)| (span.file, span.start, span.end));
+    let mut result = Vec::new();
+    let mut emitted = HashSet::new();
+    for (_, call) in calls {
+        let Some(contract_id) = call.owner_contract.or_else(|| {
+            checked.classes[call.owner_class? as usize]
+                .method(&call.callable)?
+                .from_contract
+        }) else {
+            continue;
+        };
+        let contract_info = &checked.contracts[contract_id as usize];
+        if !contract_info.type_params.is_empty() {
+            continue;
+        }
+        let Some(method) = contract_info.method(&call.callable) else {
+            continue;
+        };
+        let Some(arguments) = method
+            .type_params
+            .iter()
+            .map(|parameter| call.substitutions.get(parameter).copied())
+            .collect::<Option<Vec<_>>>()
+        else {
+            continue;
+        };
+        if arguments.is_empty()
+            || arguments
+                .iter()
+                .any(|argument| type_contains_param(checked, *argument, &mut HashSet::new()))
+        {
+            continue;
+        }
+        let Some(declaration) = program
+            .contracts
+            .iter()
+            .find(|declaration| declaration.name.name == contract_info.name)
+        else {
+            continue;
+        };
+        let Some(body) = declaration
+            .methods
+            .iter()
+            .find(|candidate| candidate.name.name == method.name && candidate.body.is_some())
+        else {
+            continue;
+        };
+        let symbol = generic_trait_default_symbol(&contract_info.name, &method.name, &arguments);
+        if !emitted.insert(symbol.clone()) {
+            continue;
+        }
+        let substitution = method.type_params.iter().copied().zip(arguments).collect();
+        let mut body = body.clone();
+        body.type_params.clear();
+        result.push((contract_id, declaration.clone(), body, symbol, substitution));
+    }
+    result
+}
 
 fn generic_contract_default_symbol(class: &str, contract: &str, method: &str) -> String {
     format!("{class}$contract${contract}$default${method}")
@@ -22969,10 +23069,62 @@ impl<'a> FunctionLowering<'a> {
     /// [`Self::lower_throw`] takes for an explicit `throw expr;`, just with
     /// the exception built by [`Self::build_native_failure`] instead of
     /// lowered from a source expression.
+    /// The failure is built and thrown by a function of its own, so the caller
+    /// holds no reference for it and registers no root for a path it may never
+    /// take.
     fn throw_native_failure(&mut self, class_id: u32, message: &str, span: Span) {
+        // Named after what it raises, not after who asked first: the order
+        // bodies are lowered in does not reach the module.
+        let callee = self
+            .module
+            .native_raisers
+            .entry((class_id, message.to_string()))
+            .or_insert_with(|| {
+                let mut hasher = std::collections::hash_map::DefaultHasher::new();
+                message.hash(&mut hasher);
+                format!(
+                    "{}{class_id}${:016x}",
+                    crate::NATIVE_RAISER,
+                    hasher.finish()
+                )
+            })
+            .clone();
+        self.emit_effect(
+            InstKind::Call {
+                callee,
+                args: Vec::new(),
+            },
+            span,
+        );
+        self.lower_pending_exception_dispatch(span);
+    }
+
+    /// The body of a function [`Self::throw_native_failure`] calls.
+    fn run_native_raiser(
+        mut self,
+        name: String,
+        class_id: u32,
+        message: &str,
+        span: Span,
+    ) -> Function {
+        self.return_type = IrType::Void;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
-        self.lower_pending_exception_dispatch(span);
+        self.terminate(Terminator::Return(None));
+        self.scopes.pop();
+        Function {
+            name,
+            params: Vec::new(),
+            return_type: IrType::Void,
+            gc_roots: gc_roots_of(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        }
     }
 
     /// Raises `StackOverflowError` when the running stack cannot take this
@@ -23970,8 +24122,7 @@ impl<'a> FunctionLowering<'a> {
 
         self.emit_effect(InstKind::Throw(exception), span);
         if self.cancellation_cleanup_depth > 0 {
-            let throwable_ty = IrType::Object(self.throwable_object_id());
-            let _ = self.emit(InstKind::TakePendingException, throwable_ty, span);
+            self.emit_effect(InstKind::TakePendingException, span);
             return;
         }
         // Dispatches to a local `catch` that covers it, or — finding
@@ -24133,8 +24284,7 @@ impl<'a> FunctionLowering<'a> {
                 else_block: continue_block,
             });
             self.current = discard_block;
-            let throwable_ty = IrType::Object(self.throwable_object_id());
-            let _ = self.emit(InstKind::TakePendingException, throwable_ty, span);
+            self.emit_effect(InstKind::TakePendingException, span);
             self.terminate(Terminator::Jump(continue_block));
             self.current = continue_block;
             return match holder {
@@ -24169,8 +24319,7 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = discard_block;
-        let throwable_ty = IrType::Object(self.throwable_object_id());
-        let _ = self.emit(InstKind::TakePendingException, throwable_ty, span);
+        self.emit_effect(InstKind::TakePendingException, span);
         self.terminate(Terminator::Jump(cleanup_block));
 
         self.current = cleanup_block;
@@ -24219,6 +24368,16 @@ impl<'a> FunctionLowering<'a> {
     /// running each frame's own `finally` on the way past it, the same as a
     /// normal exit from that `try` would (design D2).
     fn lower_pending_exception_dispatch(&mut self, span: Span) {
+        // With nothing to run on the way out, the exception stays pending and
+        // the function returns: taking it would need a root. A watch scope to
+        // close counts, because the pending slot itself is not one.
+        if self.try_stack.is_empty()
+            && self.unsafe_stack.is_empty()
+            && self.watch_scopes.iter().all(|scope| scope.is_empty())
+        {
+            self.return_after_throw(span);
+            return;
+        }
         let throwable_id = self.throwable_object_id();
         let throwable_ty = IrType::Object(throwable_id);
         let taken = self.emit(InstKind::TakePendingException, throwable_ty, span);
@@ -24339,6 +24498,11 @@ impl<'a> FunctionLowering<'a> {
         self.close_watch_scopes_from(0, span);
         let exception = self.emit(InstKind::Load(holder), throwable_ty, span);
         self.emit_effect(InstKind::Throw(exception), span);
+        self.return_after_throw(span);
+    }
+
+    /// Returns a placeholder to a caller that will find the exception pending.
+    fn return_after_throw(&mut self, span: Span) {
         let placeholder = self
             .default_value(self.return_type, span)
             .unwrap_or_else(|| self.emit(InstKind::Undefined, self.return_type, span));
@@ -25851,13 +26015,18 @@ impl<'a> FunctionLowering<'a> {
         let name = type_arguments
             .as_deref()
             .filter(|_| !method.overridden)
-            .map(|types| {
-                generic_method_symbol(
+            .map(|types| match method.from_contract {
+                Some(contract) => generic_trait_default_symbol(
+                    &self.checked.contracts[contract as usize].name,
+                    &method.name,
+                    types,
+                ),
+                None => generic_method_symbol(
                     &self.checked.classes[method.owner as usize].name,
                     &method.name,
                     types,
                     false,
-                )
+                ),
             })
             .unwrap_or_else(|| class_body_symbol(self.checked, id, method));
         let returns = self

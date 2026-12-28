@@ -9,6 +9,9 @@ const WORD: usize = std::mem::size_of::<usize>();
 const HEADER_BYTES: usize = crate::collector::HEADER_BYTES;
 const LENGTH_OFFSET: usize = HEADER_BYTES;
 const DATA_OFFSET: usize = HEADER_BYTES + WORD;
+// Generated code reads arrays at these offsets itself.
+#[cfg(target_pointer_width = "64")]
+const _: () = assert!(LENGTH_OFFSET == 24 && DATA_OFFSET == 32);
 
 static ARRAY_UNION_LAYOUTS: OnceLock<Mutex<HashMap<usize, Box<[usize]>>>> = OnceLock::new();
 

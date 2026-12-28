@@ -21,9 +21,9 @@ use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType};
 use inkwell::values::{
     AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue,
-    InstructionOpcode, IntValue, PointerValue,
+    GlobalValue, InstructionOpcode, IntValue, PointerValue,
 };
-use inkwell::{AddressSpace, FloatPredicate, IntPredicate};
+use inkwell::{AddressSpace, AtomicOrdering, FloatPredicate, IntPredicate};
 use llvm_sys::core::LLVMSetIsNewDbgInfoFormat;
 use llvm_sys::debuginfo::LLVMDIBuilderInsertDeclareRecordBefore;
 use std::collections::HashMap;
@@ -314,6 +314,11 @@ fn emit_inner<'ctx>(
             &module.values,
             &module.enums,
         );
+        if zirk_ir::is_native_raiser(&function.name) {
+            keep_out_of_line(context, declared);
+            // Its name holds ids of this module only.
+            declared.as_global_value().set_linkage(Linkage::Internal);
+        }
         functions.insert(function.name.clone(), declared);
     }
 
@@ -671,6 +676,7 @@ fn emit_inner<'ctx>(
             current_instruction: 0,
             requester: None,
             caller_requester: None,
+            has_gc_frame: false,
             blocks: HashMap::new(),
         }
         .emit(function, functions[&function.name]);
@@ -1182,6 +1188,11 @@ fn callable_struct<'ctx>(context: &'ctx Context) -> inkwell::types::StructType<'
 const CALLABLE_FUNCTION_FIELD: u32 = 0;
 const CALLABLE_CAPTURE_FIELD: u32 = 1;
 const CALLABLE_DISPATCH_FIELD: u32 = 2;
+
+/// Where `zirk-runtime` keeps an array's length and its first element, past
+/// the object header. The runtime asserts the same two numbers.
+const ARRAY_LENGTH_OFFSET: u64 = 24;
+const ARRAY_DATA_OFFSET: u64 = 32;
 
 /// The capture block returned by `zirk_rt_alloc_callable` starts with the
 /// same three-word GC header as every object (`crate::collector` design D1);
@@ -1788,6 +1799,18 @@ fn weak_cell_struct_type<'ctx>(context: &'ctx Context) -> inkwell::types::Struct
     )
 }
 
+/// Keeps the body of a failure path out of the functions that can take it:
+/// inlined, its temporaries would be roots of every caller again.
+fn keep_out_of_line<'ctx>(context: &'ctx Context, function: FunctionValue<'ctx>) {
+    for name in ["noinline", "cold"] {
+        let kind = inkwell::attributes::Attribute::get_named_enum_kind_id(name);
+        function.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            context.create_enum_attribute(kind, 0),
+        );
+    }
+}
+
 /// Marks a generated function as needing an unwind table.
 ///
 /// The runtime propagates a cancelled branch (`CancelledError`) and a branch's
@@ -2051,6 +2074,8 @@ struct FunctionEmitter<'ctx, 'a> {
     module: &'a ir::Module,
     runtime: &'a runtime::Runtime<'ctx>,
     functions: &'a HashMap<String, FunctionValue<'ctx>>,
+    /// Whether the function being emitted pushed a shadow-stack frame.
+    has_gc_frame: bool,
     strings: &'a [PointerValue<'ctx>],
     project_global_handles: &'a [PointerValue<'ctx>],
     /// The type descriptor of each class, by layout id.
@@ -2339,7 +2364,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         }
         let ptr_type = self.context.ptr_type(AddressSpace::default());
         let i64_type = self.context.i64_type();
-        if root_addrs.is_empty() {
+        // A function that roots nothing has no frame for the collector to read.
+        self.has_gc_frame = !root_addrs.is_empty() || !union_roots.is_empty();
+        if root_addrs.is_empty() && self.has_gc_frame {
             self.builder
                 .build_call(
                     self.runtime.push_frame,
@@ -2350,7 +2377,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     "",
                 )
                 .expect("push an empty gc frame");
-        } else {
+        } else if !root_addrs.is_empty() {
             let array_ty = ptr_type.array_type(root_addrs.len() as u32);
             let array = self.entry_alloca(array_ty, "gc_roots");
             for (index, addr) in root_addrs.iter().enumerate() {
@@ -5811,6 +5838,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         &self,
         contract: u32,
         index: u32,
+        specialization: Option<u32>,
         result: ir::IrType,
         args: &[ir::IrType],
     ) -> inkwell::types::FunctionType<'ctx> {
@@ -5829,10 +5857,16 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             let Some(table) = layout.contracts.iter().find(|t| t.contract == contract) else {
                 continue;
             };
-            let Some(symbol) = table.methods.get(index as usize) else {
-                continue;
+            // A generic method is implemented per instantiation; its plain
+            // entry only stands for the ones never called.
+            let symbol = match specialization {
+                Some(at) => table.specializations.get(at as usize),
+                None => table.methods.get(index as usize),
             };
-            let Some(function) = self.functions.get(symbol) else {
+            let Some(function) = symbol
+                .filter(|symbol| !ir::is_unreachable_method(symbol))
+                .and_then(|symbol| self.functions.get(symbol))
+            else {
                 continue;
             };
             let ft = function.get_type();
@@ -6529,8 +6563,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let result_ty = instruction.ty;
                 let arg_tys: Vec<ir::IrType> =
                     args.iter().map(|a| self.value_types[&a.0]).collect();
-                let call_signature =
-                    self.contract_signature(*contract, *index, result_ty, &arg_tys);
+                let call_signature = self.contract_signature(
+                    *contract,
+                    *index,
+                    *specialization,
+                    result_ty,
+                    &arg_tys,
+                );
 
                 self.builder.position_at_end(class_block);
                 let descriptor = self
@@ -9223,29 +9262,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
             }
 
-            ir::InstKind::HasPendingException => {
-                let call = self
-                    .builder
-                    .build_call(self.runtime.has_pending_exception, &[], "has_pending")
-                    .expect("query the pending exception");
-                call.try_as_basic_value().basic()
-            }
+            ir::InstKind::HasPendingException => Some(
+                self.flag_guarded_query(
+                    self.runtime.pending_threads,
+                    self.runtime.has_pending_exception,
+                )
+                .into(),
+            ),
 
-            ir::InstKind::StackExhausted => {
-                let call = self
-                    .builder
-                    .build_call(self.runtime.stack_exhausted, &[], "stack_exhausted")
-                    .expect("query the remaining stack");
-                call.try_as_basic_value().basic()
-            }
+            ir::InstKind::StackExhausted => Some(self.stack_exhausted().into()),
 
-            ir::InstKind::IsCancelled => {
-                let call = self
-                    .builder
-                    .build_call(self.runtime.is_cancelled, &[], "is_cancelled")
-                    .expect("query the cancellation token");
-                call.try_as_basic_value().basic()
-            }
+            ir::InstKind::IsCancelled => Some(
+                self.flag_guarded_query(self.runtime.cancel_requested, self.runtime.is_cancelled)
+                    .into(),
+            ),
             ir::InstKind::CancelShieldEnter => {
                 self.builder
                     .build_call(self.runtime.cancel_shield_enter, &[], "")
@@ -14579,6 +14609,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
 
             // `array.length` / `list.length`.
+            ir::InstKind::ArrayLength(receiver)
+                if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) =>
+            {
+                let receiver = self.operand(*receiver).into_pointer_value();
+                Some(self.load_array_length(self.builder, receiver).into())
+            }
             ir::InstKind::ArrayLength(receiver) => {
                 let receiver = self.operand(*receiver).into_pointer_value();
                 let call = self
@@ -14700,28 +14736,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::ArrayListLoad { receiver, index } => {
                 let element = instruction.ty;
                 let receiver_value = self.operand(*receiver);
-                let function = if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) {
-                    self.runtime.array_element
-                } else {
-                    self.runtime.list_element
-                };
-                let elem_size = self.byte_size_of(element);
-                let ptr = self
-                    .builder
-                    .build_call(
-                        function,
-                        &[
-                            receiver_value.into_pointer_value().into(),
-                            self.operand(*index).into_int_value().into(),
-                            elem_size.into(),
-                        ],
-                        "array_list_elem_ptr",
-                    )
-                    .expect("array/list element pointer")
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("element pointer")
-                    .into_pointer_value();
+                let ptr = self.element_address(
+                    self.value_types[&receiver.0],
+                    receiver_value.into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(element),
+                );
                 let llvm_element = self.llvm_type(element).expect("an element is never Void");
                 Some(
                     self.builder
@@ -14739,28 +14759,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value_operand = self.operand(*value);
                 let element_ty = self.value_types[&value.0];
                 let receiver_value = self.operand(*receiver);
-                let function = if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) {
-                    self.runtime.array_element
-                } else {
-                    self.runtime.list_element
-                };
-                let elem_size = self.byte_size_of(element_ty);
-                let ptr = self
-                    .builder
-                    .build_call(
-                        function,
-                        &[
-                            receiver_value.into_pointer_value().into(),
-                            self.operand(*index).into_int_value().into(),
-                            elem_size.into(),
-                        ],
-                        "array_list_elem_ptr",
-                    )
-                    .expect("array/list element pointer")
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("element pointer")
-                    .into_pointer_value();
+                let ptr = self.element_address(
+                    self.value_types[&receiver.0],
+                    receiver_value.into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(element_ty),
+                );
                 self.builder
                     .build_store(ptr, value_operand)
                     .expect("array/list store");
@@ -16274,9 +16278,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 None
             }
             ir::InstKind::SafepointPoll => {
-                self.builder
-                    .build_call(self.runtime.safepoint_poll, &[], "")
-                    .expect("zirk_rt_safepoint_poll");
+                self.safepoint_poll();
                 None
             }
             ir::InstKind::JobWait { job, result } => {
@@ -19366,13 +19368,275 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("forget the journal handle");
     }
 
+    /// Whether this frame is below the thread's stack limit, asking the
+    /// runtime only when it is.
+    fn stack_exhausted(&self) -> IntValue<'ctx> {
+        let probe = self.entry_alloca(self.context.i8_type(), "stack_probe");
+        let word = self.context.i64_type();
+        let cell = self.runtime.stack_limit.as_pointer_value();
+        let limit = self
+            .builder
+            .build_load(word, cell, "stack_limit")
+            .expect("read the stack limit")
+            .into_int_value();
+        let address = self
+            .builder
+            .build_ptr_to_int(probe, word, "frame_address")
+            .expect("address of this frame");
+        let below = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, address, limit, "below_limit")
+            .expect("compare with the stack limit");
+        self.query_when(below, self.runtime.stack_check, &[cell.into()])
+    }
+
+    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
+    /// which the generated code reads itself.
+    /// Parks for a collection only while one is being requested.
+    fn safepoint_poll(&self) {
+        let function = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .expect("a poll is inside a function");
+        let park = self.context.append_basic_block(function, "safepoint.park");
+        let done = self.context.append_basic_block(function, "safepoint.done");
+        let byte = self.context.i8_type();
+        let value = self
+            .builder
+            .build_load(
+                byte,
+                self.runtime.stw_requested.as_pointer_value(),
+                "stw_requested",
+            )
+            .expect("read the runtime flag")
+            .into_int_value();
+        value
+            .as_instruction()
+            .expect("a load is an instruction")
+            .set_atomic_ordering(AtomicOrdering::Monotonic)
+            .expect("an atomic load");
+        let requested = self
+            .builder
+            .build_int_compare(IntPredicate::NE, value, byte.const_zero(), "requested")
+            .expect("compare the runtime flag");
+        self.builder
+            .build_conditional_branch(requested, park, done)
+            .expect("branch on the runtime flag");
+        self.builder.position_at_end(park);
+        self.builder
+            .build_call(self.runtime.safepoint_poll, &[], "")
+            .expect("zirk_rt_safepoint_poll");
+        self.builder
+            .build_unconditional_branch(done)
+            .expect("rejoin after the poll");
+        self.builder.position_at_end(done);
+    }
+
+    fn flag_guarded_query(
+        &self,
+        flag: GlobalValue<'ctx>,
+        query: FunctionValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let word = self.context.i64_type();
+        let value = self
+            .builder
+            .build_load(word, flag.as_pointer_value(), "flag")
+            .expect("read the runtime flag")
+            .into_int_value();
+        value
+            .as_instruction()
+            .expect("a load is an instruction")
+            .set_atomic_ordering(AtomicOrdering::Monotonic)
+            .expect("an atomic load");
+        let set = self
+            .builder
+            .build_int_compare(IntPredicate::NE, value, word.const_zero(), "flag.set")
+            .expect("compare the runtime flag");
+        self.query_when(set, query, &[])
+    }
+
+    /// `query(arguments)` when `condition` holds, and "no" otherwise.
+    fn query_when(
+        &self,
+        condition: IntValue<'ctx>,
+        query: FunctionValue<'ctx>,
+        arguments: &[BasicMetadataValueEnum<'ctx>],
+    ) -> IntValue<'ctx> {
+        let before = self
+            .builder
+            .get_insert_block()
+            .expect("a query is emitted inside a block");
+        let function = before.get_parent().expect("a block has a function");
+        let ask = self.context.append_basic_block(function, "flag.ask");
+        let done = self.context.append_basic_block(function, "flag.done");
+        self.builder
+            .build_conditional_branch(condition, ask, done)
+            .expect("branch on the condition");
+
+        self.builder.position_at_end(ask);
+        let answer = self
+            .builder
+            .build_call(query, arguments, "flag.answer")
+            .expect("ask the runtime")
+            .try_as_basic_value()
+            .basic()
+            .expect("the query returns a boolean")
+            .into_int_value();
+        self.builder
+            .build_unconditional_branch(done)
+            .expect("rejoin after the query");
+
+        self.builder.position_at_end(done);
+        let result = self
+            .builder
+            .build_phi(self.context.bool_type(), "flag.result")
+            .expect("merge the answer");
+        result.add_incoming(&[
+            (&self.context.bool_type().const_zero(), before),
+            (&answer, ask),
+        ]);
+        result.as_basic_value().into_int_value()
+    }
+
+    /// The address of `receiver[index]`; a negative index counts from the
+    /// end, and one outside the collection ends the program.
+    ///
+    /// An array never changes length or moves its elements, so its check is
+    /// generated code. A list can do both, and asks the runtime.
+    fn element_address(
+        &self,
+        receiver_ty: ir::IrType,
+        receiver: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+        element_size: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let function = if matches!(receiver_ty, ir::IrType::Array(_)) {
+            self.array_element_function()
+        } else {
+            self.runtime.list_element
+        };
+        self.builder
+            .build_call(
+                function,
+                &[receiver.into(), index.into(), element_size.into()],
+                "array_list_elem_ptr",
+            )
+            .expect("array/list element pointer")
+            .try_as_basic_value()
+            .basic()
+            .expect("element pointer")
+            .into_pointer_value()
+    }
+
+    /// The module's own `zirk_rt_array_element`, built on first use.
+    ///
+    /// It is a function so that only an optimized build inlines it: without
+    /// optimization every value of an inlined copy takes a stack slot, and a
+    /// task's stack has no room to spare for them.
+    fn array_element_function(&self) -> FunctionValue<'ctx> {
+        const NAME: &str = "zirk.array.element";
+        if let Some(existing) = self.llvm.get_function(NAME) {
+            return existing;
+        }
+        let word = self.context.i64_type();
+        let byte = self.context.i8_type();
+        let pointer = self.context.ptr_type(AddressSpace::default());
+        let function = self.llvm.add_function(
+            NAME,
+            pointer.fn_type(&[pointer.into(), word.into(), word.into()], false),
+            Some(Linkage::Internal),
+        );
+        set_uwtable(self.context, function);
+        let inline = inkwell::attributes::Attribute::get_named_enum_kind_id("alwaysinline");
+        function.add_attribute(
+            inkwell::attributes::AttributeLoc::Function,
+            self.context.create_enum_attribute(inline, 0),
+        );
+        let builder = self.context.create_builder();
+        let entry = self.context.append_basic_block(function, "entry");
+        let fail = self.context.append_basic_block(function, "index.outside");
+        let inside = self.context.append_basic_block(function, "index.inside");
+        builder.position_at_end(entry);
+        let parameter = |at| function.get_nth_param(at).expect("declared parameter");
+        let array = parameter(0).into_pointer_value();
+        let index = parameter(1).into_int_value();
+        let element_size = parameter(2).into_int_value();
+        let length = self.load_array_length(&builder, array);
+        let negative = builder
+            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
+            .expect("test the index sign");
+        let from_end = builder
+            .build_int_add(length, index, "from_end")
+            .expect("index from the end");
+        let index = builder
+            .build_select(negative, from_end, index, "element_index")
+            .expect("choose the index")
+            .into_int_value();
+        // Unsigned, so an index still below zero is out of bounds too.
+        let outside = builder
+            .build_int_compare(IntPredicate::UGE, index, length, "outside")
+            .expect("test the bounds");
+        builder
+            .build_conditional_branch(outside, fail, inside)
+            .expect("branch on the bounds");
+        builder.position_at_end(fail);
+        builder
+            .build_call(self.runtime.index_out_of_bounds, &[], "")
+            .expect("report the index");
+        builder.build_unreachable().expect("never returns");
+        builder.position_at_end(inside);
+        let offset = builder
+            .build_int_mul(index, element_size, "element_bytes")
+            .expect("element offset");
+        let offset = builder
+            .build_int_add(
+                word.const_int(ARRAY_DATA_OFFSET, false),
+                offset,
+                "element_offset",
+            )
+            .expect("offset from the array");
+        // SAFETY: the index was just checked against the length.
+        let element = unsafe { builder.build_gep(byte, array, &[offset], "element") }
+            .expect("element address");
+        builder
+            .build_return(Some(&element))
+            .expect("return the address");
+        function
+    }
+
+    /// Reads the length every array object holds after its header.
+    fn load_array_length(
+        &self,
+        builder: &Builder<'ctx>,
+        array: PointerValue<'ctx>,
+    ) -> IntValue<'ctx> {
+        let word = self.context.i64_type();
+        // SAFETY: every array object holds its length at this offset.
+        let address = unsafe {
+            builder.build_gep(
+                self.context.i8_type(),
+                array,
+                &[word.const_int(ARRAY_LENGTH_OFFSET, false)],
+                "array_length_address",
+            )
+        }
+        .expect("length address");
+        builder
+            .build_load(word, address, "array_length")
+            .expect("read the length")
+            .into_int_value()
+    }
+
     fn pop_gc_frame(&self) {
         if let Some(caller) = self.caller_requester {
             self.swap_requester(caller);
         }
-        self.builder
-            .build_call(self.runtime.pop_frame, &[], "")
-            .expect("pop the gc frame");
+        if self.has_gc_frame {
+            self.builder
+                .build_call(self.runtime.pop_frame, &[], "")
+                .expect("pop the gc frame");
+        }
     }
 
     fn emit_terminator(&mut self, terminator: &ir::Terminator) {
