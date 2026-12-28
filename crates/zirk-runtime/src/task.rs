@@ -77,6 +77,11 @@ pub struct ScopeControlBlock {
     pub cancel_requested: bool,
     pub primary_failure: Option<TaskId>,
     pub suppressed: Vec<TaskId>,
+    /// Branches that have not ended.
+    pub unfinished: usize,
+    /// The task parked in the close of the scope. It resumes when no branch is
+    /// unfinished, and when a branch of a fail-fast scope fails.
+    pub closing: Option<TaskId>,
 }
 
 /// A generational slab of scope control blocks, parallel to [`TaskRegistry`].
@@ -217,6 +222,8 @@ pub enum WaitReason {
     AwaitingTask(TaskId),
     /// Blocked until any task in the executor's wait set becomes terminal.
     AwaitingAny,
+    /// Closing a scope whose branches have not all ended.
+    ScopeExit,
     /// Blocked on a timer; wakes when it fires. The `u64` is the timer id
     /// (`crate::timer::TimerId`), stored untyped to keep this module leaf.
     Timer(u64),
