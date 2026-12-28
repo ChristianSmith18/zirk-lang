@@ -58,6 +58,9 @@ pub struct ModuleRoots {
     pub local_root: PathBuf,
     /// Package name to the directory containing its entry module.
     pub packages: HashMap<String, PathBuf>,
+    /// Package name to its root, for the packages materialized from a
+    /// verified `.zpkg`. Precompiled files are read from these alone.
+    pub precompiled: HashMap<String, PathBuf>,
 }
 
 pub struct Unit {
@@ -259,6 +262,7 @@ fn load_standalone(
         module_roots: ModuleRoots {
             local_root,
             packages: package_directories(&package_roots),
+            precompiled: HashMap::new(),
         },
         project: None,
     })
@@ -282,21 +286,9 @@ fn load_with_project(
     isolated: &IsolatedNames,
     sink: &mut DiagnosticSink,
 ) -> Option<Crate> {
-    let resolved_package_roots: HashMap<String, PathBuf> =
-        match project::resolve_package_roots_with_dev(
-            root,
-            manifest,
-            lock,
-            include_dev_dependencies,
-        ) {
-            Ok(roots) => roots
-                .into_iter()
-                .map(|(name, entry)| {
-                    let entry = absolute_normalize(&entry);
-                    let entry = std::fs::canonicalize(&entry).unwrap_or(entry);
-                    (name, entry)
-                })
-                .collect(),
+    let resolved =
+        match project::resolve_packages_with_dev(root, manifest, lock, include_dev_dependencies) {
+            Ok(resolved) => resolved,
             Err(error) => {
                 sink.emit(Diagnostic::error(
                     codes::PACKAGE_RESOLUTION,
@@ -305,6 +297,15 @@ fn load_with_project(
                 return None;
             }
         };
+    let resolved_package_roots: HashMap<String, PathBuf> = resolved
+        .entries
+        .into_iter()
+        .map(|(name, entry)| {
+            let entry = absolute_normalize(&entry);
+            let entry = std::fs::canonicalize(&entry).unwrap_or(entry);
+            (name, entry)
+        })
+        .collect();
     let mut sources = SourceMap::new();
     sources.packages_without_native_call = resolved_package_roots
         .iter()
@@ -401,6 +402,7 @@ fn load_with_project(
         module_roots: ModuleRoots {
             local_root,
             packages: package_directories(&package_roots),
+            precompiled: resolved.artifacts.into_iter().collect(),
         },
         project: Some(ProjectContext {
             manifest: manifest.clone(),

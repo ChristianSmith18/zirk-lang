@@ -19128,27 +19128,40 @@ fn precompiled_package_fixture(
     (root, home)
 }
 
-/// Replaces the artifact dependency with an unpacked copy whose compiled
-/// sidecar and manifest the caller may edit, as a hand-made package could.
-fn unpack_precompiled_dependency(
+/// Replaces the artifact dependency with one whose compiled module and manifest
+/// the caller has edited, as a hand-made artifact could.
+fn edit_precompiled_dependency(
     root: &Path,
     home: &Path,
     edit: impl FnOnce(&mut serde_json::Value, &mut String),
 ) {
     let artifact = zirk_cli::zpkg::decode(&std::fs::read(root.join("pre.zpkg")).unwrap()).unwrap();
-    let unpacked = root.join("unpacked");
-    zirk_cli::zpkg::materialize_api_package(&artifact, &unpacked).unwrap();
-    let sidecar = unpacked.join(".zirk/portable.ir.json");
     let mut envelope: serde_json::Value =
-        serde_json::from_slice(&std::fs::read(&sidecar).unwrap()).unwrap();
-    let mut manifest = std::fs::read_to_string(unpacked.join(".zkinit")).unwrap();
+        serde_json::from_slice(&artifact.entries["portable.ir.json"]).unwrap();
+    let mut manifest = String::from_utf8(artifact.entries["manifest.zkinit"].clone()).unwrap();
     edit(&mut envelope, &mut manifest);
-    std::fs::write(&sidecar, serde_json::to_vec(&envelope).unwrap()).unwrap();
-    std::fs::write(unpacked.join(".zkinit"), manifest).unwrap();
+    let mut entries = artifact
+        .index
+        .entries
+        .iter()
+        .map(|entry| {
+            let bytes = artifact.entries[&entry.path].clone();
+            (entry.path.clone(), (entry.kind.clone(), bytes))
+        })
+        .collect::<std::collections::BTreeMap<_, _>>();
+    entries.get_mut("portable.ir.json").unwrap().1 = serde_json::to_vec(&envelope).unwrap();
+    entries.get_mut("manifest.zkinit").unwrap().1 = manifest.into_bytes();
+    let bytes = zirk_cli::zpkg::encode(
+        artifact.index.package.clone(),
+        artifact.index.version.clone(),
+        entries,
+    )
+    .unwrap();
+    std::fs::write(root.join("edited.zpkg"), bytes).unwrap();
     let app = root.join("app/.zkinit");
     let source = std::fs::read_to_string(&app)
         .unwrap()
-        .replace("path:../pre.zpkg", "path:../unpacked");
+        .replace("path:../pre.zpkg", "path:../edited.zpkg");
     std::fs::write(&app, source).unwrap();
     expect_success(&run_zirk(&root.join("app"), home, &["install"]));
 }
@@ -19184,7 +19197,7 @@ fn a_precompiled_package_reads_only_with_its_own_consent() {
     );
 
     // Whatever the sidecar says about its own files, the consumer decides.
-    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+    edit_precompiled_dependency(&root, &home, |envelope, _| {
         envelope["module"]["source_packages"] =
             serde_json::json!({ "0": "local", "1": "local", "2": "local" });
         envelope["module"]["requester"] = serde_json::json!("local");
@@ -19212,7 +19225,7 @@ fn a_precompiled_package_cannot_bring_native_code() {
     };
     refused("cannot call native functions from a precompiled package yet");
 
-    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+    edit_precompiled_dependency(&root, &home, |_, manifest| {
         *manifest = manifest.replace("native.call;", "");
     });
     refused("uses native functions without requiring `native.call`");
@@ -19226,7 +19239,7 @@ fn a_precompiled_package_cannot_declare_the_permission_entry_points() {
         PRECOMPILED_READER,
         PRECOMPILED_READER_APP,
     );
-    unpack_precompiled_dependency(&root, &home, |envelope, _| {
+    edit_precompiled_dependency(&root, &home, |envelope, _| {
         envelope["module"]["externs"]
             .as_array_mut()
             .unwrap()
@@ -21956,7 +21969,7 @@ fn a_precompiled_package_cannot_bring_unsafe_memory_operations() {
     };
     refused("cannot use unsafe memory operations from a precompiled package yet");
 
-    unpack_precompiled_dependency(&root, &home, |_, manifest| {
+    edit_precompiled_dependency(&root, &home, |_, manifest| {
         *manifest = manifest.replace("native.call;", "");
     });
     refused("uses unsafe memory operations without requiring `native.call`");

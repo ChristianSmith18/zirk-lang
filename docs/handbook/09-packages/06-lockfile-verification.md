@@ -12,6 +12,12 @@ IR, or decorator provenance. Canonical serialization keeps diffs deterministic.
 A project move does not rewrite dependency identity, but it invalidates the
 separate location-bound permission approval.
 
+A source dependency (Git, path, or workspace) is compiled from its sources,
+including a generator it provides. Precompiled files in its tree are ignored.
+Only a package the package manager materialized from a `.zpkg` is built from
+precompiled files, and every build checks those files, for direct and
+transitive dependencies alike, against the artifact the lock entry names.
+
 Offline builds may use already verified cached bytes. A registry cache hit
 revalidates the artifact signature and current trust binding as well as the
 lock integrity and package structure. `zirk update` is the only ordinary

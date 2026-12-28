@@ -114,7 +114,7 @@ pub(crate) fn resolve_project(
         requires: BTreeMap::new(),
     };
 
-    resolver.resolve_dependencies(root, manifest, true)?;
+    resolver.resolve_dependencies(root, manifest, true, false)?;
     Ok(Resolution {
         lock: Lockfile {
             packages: resolver.new_lock,
@@ -1042,8 +1042,9 @@ impl Resolver {
         importer_root: &Path,
         manifest: &ProjectManifest,
         include_root_dev_dependencies: bool,
+        importer_is_artifact: bool,
     ) -> Result<(), ProjectError> {
-        let build_only_generators = if include_root_dev_dependencies {
+        let build_only_generators = if !importer_is_artifact {
             BTreeSet::new()
         } else {
             portable_runtime_dependencies(importer_root)
@@ -1151,7 +1152,8 @@ impl Resolver {
             .insert(dependency.name.clone(), package_manifest.requires.clone());
 
         if self.visited.insert(dependency.name.clone()) {
-            self.resolve_dependencies(&package_root, &package_manifest, false)?;
+            let artifact = project::is_artifact_dependency(&dependency.source);
+            self.resolve_dependencies(&package_root, &package_manifest, false, artifact)?;
         }
         Ok(())
     }
@@ -1875,11 +1877,10 @@ impl Resolver {
     }
 }
 
-/// A verified package's portable IR lists the packages needed at runtime.
+/// A verified artifact's portable IR lists the packages needed at runtime.
 /// Locked generator packages absent from that list were build-only inputs and
 /// must not be resolved again when a consumer installs the produced artifact.
-/// If there is no portable IR (for a source package), keep the conservative
-/// behavior and resolve every declared dependency.
+/// A source package resolves every declared dependency.
 fn portable_runtime_dependencies(importer_root: &Path) -> Option<BTreeSet<String>> {
     let bytes = fs::read(importer_root.join(".zirk/portable.ir.json")).ok()?;
     let value: serde_json::Value = serde_json::from_slice(&bytes).ok()?;
@@ -4155,7 +4156,7 @@ mod tests {
             ..Resolver::default()
         };
         resolver
-            .resolve_dependencies(&project_root, &manifest, true)
+            .resolve_dependencies(&project_root, &manifest, true, false)
             .unwrap();
         assert_eq!(resolver.new_lock["acme.alpha"].locator, "registry:default");
         assert_eq!(resolver.new_lock["acme.beta"].locator, "registry:company");

@@ -1,0 +1,17 @@
+## ADDED Requirements
+
+### Requirement: A source dependency is compiled from its sources
+
+The compiler SHALL compile a Git, path, vendored-directory, or workspace dependency from its sources, including a generator it provides, and SHALL ignore precompiled files in its tree. Precompiled files SHALL be read only from a package the package manager materialized from a `.zpkg` named by the resolved lock entry. Every build SHALL check those files against that artifact, for direct and transitive dependencies.
+
+#### Scenario: Source dependency with precompiled files in its tree
+- **WHEN** a path or Git dependency also carries precompiled files
+- **THEN** the program is built from the dependency's sources
+
+#### Scenario: Materialized file differs from the locked artifact
+- **WHEN** a materialized file of a direct or transitive artifact dependency differs from the artifact
+- **THEN** the build stops and names the difference
+
+#### Scenario: Transitive dependency installed from a registry or artifact
+- **WHEN** a source dependency depends on a registry, Git, or `.zpkg` package
+- **THEN** the build takes it from the cache of the project being built

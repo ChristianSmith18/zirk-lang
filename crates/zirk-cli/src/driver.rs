@@ -713,14 +713,11 @@ impl PortablePackageLink {
 pub(crate) fn load_portable_package_links(
     module_roots: &crate::modules::ModuleRoots,
 ) -> Result<Vec<PortablePackageLink>, String> {
-    let mut packages = module_roots.packages.iter().collect::<Vec<_>>();
+    let mut packages = module_roots.precompiled.iter().collect::<Vec<_>>();
     packages.sort_by(|left, right| left.0.cmp(right.0));
     let mut links = Vec::new();
     let mut native_call_required = Vec::new();
-    for (package_name, package_source_root) in packages {
-        let Some(package_root) = package_manifest_root(package_source_root) else {
-            continue;
-        };
+    for (package_name, package_root) in packages {
         let sidecar = package_root.join(".zirk/portable.ir.json");
         let ir_bytes = match std::fs::read(&sidecar) {
             Ok(bytes) => bytes,
