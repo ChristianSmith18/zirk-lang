@@ -12316,7 +12316,7 @@ impl<'a> FunctionLowering<'a> {
             }
 
             ast::Expr::Call(e)
-                if !Self::is_parallel_each_call(e)
+                if !self.is_parallel_each_call(e)
                     && !self.is_atomic_call(e)
                     && !self.checked.mutex_with_calls.contains_key(&e.span)
                     && !self.is_concurrent_detach_call(e)
@@ -29872,7 +29872,7 @@ impl<'a> FunctionLowering<'a> {
     /// Lowers `Parallel.each(collection, callback)` through the same ordered
     /// indexed result buffer as `.parallel.map(callback)`.
     fn lower_parallel_each_call(&mut self, call: &ast::CallExpr, span: Span) -> Option<Operand> {
-        if !Self::is_parallel_each_call(call) {
+        if !self.is_parallel_each_call(call) {
             return None;
         }
         let written_ty = self.type_of(&call.args[0].value, call.args[0].value.span());
@@ -29907,13 +29907,8 @@ impl<'a> FunctionLowering<'a> {
         ))
     }
 
-    fn is_parallel_each_call(call: &ast::CallExpr) -> bool {
-        matches!(
-            &*call.callee,
-            ast::Expr::Field(field)
-                if matches!(&*field.object, ast::Expr::Path(base) if base.name == "Parallel")
-                    && field.name.name == "each"
-        )
+    fn is_parallel_each_call(&self, call: &ast::CallExpr) -> bool {
+        self.checked.parallel_each_calls.contains(&call.span)
     }
 
     /// `list.add(v)`, `list.insert(i, v)` and `list.remove(i)` are lowered to
@@ -39330,8 +39325,9 @@ impl<'a> FunctionLowering<'a> {
             ast::Expr::Call(e) if self.is_native_static_call(e) => {
                 let _ = self.lower_expr(expr);
             }
-            ast::Expr::Call(e) if Self::is_parallel_each_call(e) => {
-                let _ = self.lower_parallel_each_call(e, expr.span());
+            ast::Expr::Call(e) if self.is_parallel_each_call(e) => {
+                self.lower_parallel_each_call(e, expr.span())
+                    .expect("the checker accepts only the collections this lowers");
             }
             ast::Expr::Call(e) if self.is_testing_call(e) => {
                 let _ = self.lower_testing_call(e);
@@ -42484,7 +42480,7 @@ impl<'a> FunctionLowering<'a> {
                         .unwrap_or(IrType::Void)
                 }
             }
-            ast::Expr::Call(e) if Self::is_parallel_each_call(e) => self
+            ast::Expr::Call(e) if self.is_parallel_each_call(e) => self
                 .checked
                 .expr_types
                 .get(&e.span)

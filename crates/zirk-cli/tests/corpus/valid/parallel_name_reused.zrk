@@ -1,0 +1,14 @@
+import { stdout } from std.io;
+
+// A program's own `Parallel` is an ordinary class.
+
+class Parallel {
+    construct() { }
+
+    public static each(value: Int32, times: Int32): Int32 { return value * times; }
+}
+
+fn main(): Void {
+    stdout.println(Parallel.each(6, 7));
+    Parallel.each(1, 2);
+}

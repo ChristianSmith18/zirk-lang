@@ -11592,6 +11592,15 @@ fn invalid_parallel_each_non_iterable_first_argument_is_rejected() {
 }
 
 #[test]
+fn invalid_parallel_each_over_a_string_is_rejected() {
+    let output = rejected_body("Parallel.each(\"ab\", (item: Char): Int32 => 1);");
+    assert!(
+        output.contains("collect the elements into a `List` first"),
+        "{output}"
+    );
+}
+
+#[test]
 fn invalid_parallel_each_callback_arity_is_rejected() {
     let output = rejected_body(
         "mut rows: List<Int32> = [1]; Parallel.each(rows, (a: Int32, b: Int32): Int32 => a);",
