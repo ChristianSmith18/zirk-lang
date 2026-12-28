@@ -9216,13 +9216,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .into(),
             ),
 
-            ir::InstKind::StackExhausted => {
-                let call = self
-                    .builder
-                    .build_call(self.runtime.stack_exhausted, &[], "stack_exhausted")
-                    .expect("query the remaining stack");
-                call.try_as_basic_value().basic()
-            }
+            ir::InstKind::StackExhausted => Some(self.stack_exhausted().into()),
 
             ir::InstKind::IsCancelled => Some(
                 self.flag_guarded_query(self.runtime.cancel_requested, self.runtime.is_cancelled)
@@ -19320,6 +19314,28 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .expect("forget the journal handle");
     }
 
+    /// Whether this frame is below the thread's stack limit, asking the
+    /// runtime only when it is.
+    fn stack_exhausted(&self) -> IntValue<'ctx> {
+        let probe = self.entry_alloca(self.context.i8_type(), "stack_probe");
+        let word = self.context.i64_type();
+        let cell = self.runtime.stack_limit.as_pointer_value();
+        let limit = self
+            .builder
+            .build_load(word, cell, "stack_limit")
+            .expect("read the stack limit")
+            .into_int_value();
+        let address = self
+            .builder
+            .build_ptr_to_int(probe, word, "frame_address")
+            .expect("address of this frame");
+        let below = self
+            .builder
+            .build_int_compare(IntPredicate::ULT, address, limit, "below_limit")
+            .expect("compare with the stack limit");
+        self.query_when(below, self.runtime.stack_check, &[cell.into()])
+    }
+
     /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
     /// which the generated code reads itself.
     /// Parks for a collection only while one is being requested.
@@ -19368,13 +19384,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         flag: GlobalValue<'ctx>,
         query: FunctionValue<'ctx>,
     ) -> IntValue<'ctx> {
-        let before = self
-            .builder
-            .get_insert_block()
-            .expect("a query is emitted inside a block");
-        let function = before.get_parent().expect("a block has a function");
-        let ask = self.context.append_basic_block(function, "flag.ask");
-        let done = self.context.append_basic_block(function, "flag.done");
         let word = self.context.i64_type();
         let value = self
             .builder
@@ -19390,14 +19399,31 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_int_compare(IntPredicate::NE, value, word.const_zero(), "flag.set")
             .expect("compare the runtime flag");
+        self.query_when(set, query, &[])
+    }
+
+    /// `query(arguments)` when `condition` holds, and "no" otherwise.
+    fn query_when(
+        &self,
+        condition: IntValue<'ctx>,
+        query: FunctionValue<'ctx>,
+        arguments: &[BasicMetadataValueEnum<'ctx>],
+    ) -> IntValue<'ctx> {
+        let before = self
+            .builder
+            .get_insert_block()
+            .expect("a query is emitted inside a block");
+        let function = before.get_parent().expect("a block has a function");
+        let ask = self.context.append_basic_block(function, "flag.ask");
+        let done = self.context.append_basic_block(function, "flag.done");
         self.builder
-            .build_conditional_branch(set, ask, done)
-            .expect("branch on the runtime flag");
+            .build_conditional_branch(condition, ask, done)
+            .expect("branch on the condition");
 
         self.builder.position_at_end(ask);
         let answer = self
             .builder
-            .build_call(query, &[], "flag.answer")
+            .build_call(query, arguments, "flag.answer")
             .expect("ask the runtime")
             .try_as_basic_value()
             .basic()

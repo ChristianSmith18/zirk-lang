@@ -11,7 +11,7 @@
 //! thread (parallel workers, `Thread.run`) asks the operating system the first
 //! time a check reaches it.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 
 use corosensei::stack::DefaultStack;
@@ -25,6 +25,9 @@ const MAX_HEADROOM: usize = 256 * 1024;
 
 thread_local! {
     static LIMIT: Cell<usize> = const { Cell::new(UNKNOWN) };
+    /// The copies of `LIMIT` this thread's generated code compares against,
+    /// one for each compiled module that has run on it.
+    static CELLS: RefCell<Vec<*mut usize>> = const { RefCell::new(Vec::new()) };
     /// Set by a failed check until the error it leads to is thrown.
     static RAISING: Cell<bool> = const { Cell::new(false) };
     /// The last `StackOverflowError` thrown on this thread.
@@ -39,20 +42,52 @@ pub(crate) fn floor(low: usize, size: usize) -> usize {
 
 /// Installs `limit` until the returned guard is dropped.
 pub(crate) fn enter(limit: usize) -> Restore {
-    Restore(LIMIT.replace(limit))
+    Restore(install(limit))
+}
+
+fn install(limit: usize) -> usize {
+    CELLS.with_borrow(|cells| {
+        for &cell in cells {
+            // SAFETY: a registered cell is thread-local storage of this
+            // thread's generated code, which lives as long as the thread.
+            unsafe { cell.write(limit) };
+        }
+    });
+    LIMIT.replace(limit)
 }
 
 pub(crate) struct Restore(usize);
 
 impl Drop for Restore {
     fn drop(&mut self) {
-        LIMIT.set(self.0);
+        install(self.0);
     }
 }
 
-/// Whether the running stack is too deep for another Zirk frame.
+/// The slow path of the check generated code makes on entry to a function:
+/// it compares the address of its own frame with `cell`, this thread's copy of
+/// the limit, and asks only when the frame is below it. A cell starts above
+/// every address, so its first use registers it here.
+///
+/// # Safety
+///
+/// `cell` must be writable thread-local storage of the calling thread.
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_stack_exhausted() -> bool {
+pub unsafe extern "C" fn zirk_rt_stack_check(cell: *mut usize) -> bool {
+    let exhausted = exhausted();
+    CELLS.with_borrow_mut(|cells| {
+        if !cells.contains(&cell) {
+            cells.push(cell);
+        }
+    });
+    // SAFETY: the caller's contract.
+    unsafe { cell.write(LIMIT.get()) };
+    exhausted
+}
+
+/// Whether the running stack is too deep for another Zirk frame.
+#[inline(never)]
+fn exhausted() -> bool {
     let probe = 0u8;
     let address = std::hint::black_box(&probe) as *const u8 as usize;
     address < LIMIT.get() && exhausted_slow(address)
@@ -170,7 +205,7 @@ mod tests {
     #[inline(never)]
     fn descend(depth: usize) -> usize {
         let frame = std::hint::black_box([0u8; 1024]);
-        if zirk_rt_stack_exhausted() {
+        if exhausted() {
             return depth;
         }
         descend(depth + 1) + usize::from(std::hint::black_box(frame)[0])
@@ -202,6 +237,23 @@ mod tests {
             .join()
             .unwrap();
         assert!(depth > 100, "only {depth} frames fitted");
+    }
+
+    #[test]
+    fn a_registered_cell_follows_the_stack_that_is_running() {
+        std::thread::spawn(|| {
+            let mut cell = UNKNOWN;
+            // SAFETY: the cell outlives this thread's last use of it.
+            assert!(!unsafe { zirk_rt_stack_check(&mut cell) });
+            let own = cell;
+            assert_ne!(own, UNKNOWN);
+            let inside = enter(own + 1);
+            assert_eq!(unsafe { std::ptr::read_volatile(&cell) }, own + 1);
+            drop(inside);
+            assert_eq!(unsafe { std::ptr::read_volatile(&cell) }, own);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]
