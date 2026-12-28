@@ -29,11 +29,11 @@ infra/scripts/platform-tests.sh run HEAD
 
 It shows the commit, the project, and the maximum cost, and asks before it copies anything. Uncommitted changes are not included. `--only linux` or `--only windows` tests one system, `--filter 'test(gc)'` runs the tests that match a [nextest filter](https://nexte.st/docs/filtersets/), and `--dry-run` changes nothing.
 
-Results arrive in `infra/results/<run>/<system>/`: one log per step, `junit.xml`, `summary.tsv`, `flaky.txt`, and the optimized compiler with its runtime in `build/`. The command fails when a step failed or did not run. A machine stops early, before the long steps, when its tools or two small compiled programs fail.
+Results arrive in `infra/results/<run>/<system>/`: one log per step, `junit.xml`, `summary.tsv`, `flaky.txt`, and the optimized compiler with its runtime in `build/`. The command fails when a step failed or did not run. A machine stops early, before the long steps, when its tools or a small compiled program fail.
 
 If the command is interrupted, the machines go on. `infra/scripts/platform-tests.sh follow <run>` picks the run up again.
 
-A full run took 78 minutes on 28 December 2026: 75 on Linux and 78 on Windows, of which the tests took 62 and 59. That is about USD 1.50 at list price for both machines.
+A full run took 69 minutes on 28 December 2026: 42 on Linux and 69 on Windows, of which the tests took 29 and 45. That is about USD 1.15 at list price for both machines. When many tests fail it takes longer, because each failure runs twice.
 
 ## Check that nothing is left
 

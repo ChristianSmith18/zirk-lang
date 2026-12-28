@@ -71,7 +71,8 @@ else
 fi
 export PATH="$TOOLS:$HOME/.cargo/bin:$PATH:$LLVM_BIN"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=line-tables-only CARGO_TERM_COLOR=never
-export RUST_BACKTRACE=1 ZIRK_TRACE=1
+# Not ZIRK_TRACE: it writes to standard error, and some tests compare that output exactly.
+export RUST_BACKTRACE=1
 
 download() { # URL SHA256 FILE
     curl -sSfL --retry 4 --retry-all-errors -o "$3" "$1" && echo "$2  $3" | sha256sum --check --strict

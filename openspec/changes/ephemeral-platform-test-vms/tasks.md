@@ -8,9 +8,9 @@
 
 ## 2. Work inside the machines
 
-- [ ] 2.1 Add `guest/suite.sh` and `guest/nextest.toml` with the steps, the tests that run alone, the retry, and the summary; verify with ShellCheck and in the first run
+- [x] 2.1 Add `guest/suite.sh` and `guest/nextest.toml` with the steps, the tests that run alone, the retry, and the summary; verify with ShellCheck and in the first run
 - [x] 2.2 Add `guest/linux.sh`: pinned tools, ordinary user, time limit, upload, self-deletion, and power-off fallback; verify with ShellCheck and in the first run
-- [ ] 2.3 Add `guest/windows.ps1` with the same duties, the MSVC environment, and the scheduled task; verify that it parses in PowerShell, and leave execution to task 4.4
+- [x] 2.3 Add `guest/windows.ps1` with the same duties, the MSVC environment, and the scheduled task; verify that it parses in PowerShell, and leave execution to task 4.4
 
 ## 3. Local command
 
