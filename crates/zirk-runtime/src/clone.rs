@@ -93,7 +93,11 @@ pub unsafe extern "C" fn zirk_rt_clone(source: *mut c_void) -> *mut c_void {
             }
             let child_destination = unsafe { shallow_clone(child_source, &mut memo) };
             unsafe { *destination_field = child_destination };
-            if child_destination != child_source {
+            // A string copy is complete: its one reference is to the text it
+            // shares, which must not be cloned in turn.
+            let is_leaf = unsafe { crate::collector::object_descriptor(child_destination) }
+                == crate::collector::string_descriptor();
+            if child_destination != child_source && !is_leaf {
                 if pending.try_reserve(1).is_err() {
                     crate::failure::zirk_rt_allocation_failed();
                 }
@@ -137,13 +141,14 @@ unsafe fn shallow_clone(
     let size = unsafe { crate::collector::object_size(source) };
     let descriptor = unsafe { crate::collector::object_descriptor(source) };
 
-    // `String`/`Char` objects are immutable, have no reference fields, and
-    // their `bytes` pointer points to either the inline region after the
-    // payload or a global constant. Copying the whole object byte-for-byte
-    // would leave the clone's `bytes` pointer pointing at the source's inline
-    // bytes, so sharing the handle is the correct and sound behaviour.
+    // A `String` can be modified through an indexed write, so a clone needs a
+    // handle of its own. It is not copied byte for byte: its `bytes` pointer
+    // may point into the source object. `Char` shares the representation and
+    // gets the same treatment.
     if descriptor == crate::collector::string_descriptor() {
-        return source;
+        let copy = unsafe { crate::string::zirk_str_clone(source) };
+        memo.insert(source as usize, copy);
+        return copy;
     }
 
     // `align` is never read back from a live object (design D1 of
@@ -345,23 +350,82 @@ mod tests {
         }
     }
 
+    unsafe fn text(handle: *mut c_void) -> String {
+        unsafe { crate::string::borrow(handle) }
+            .map(|string| unsafe { string.as_str() })
+            .unwrap_or("")
+            .to_string()
+    }
+
     #[test]
-    fn cloning_a_class_with_a_string_field_shares_the_string_handle() {
+    fn a_cloned_string_field_has_its_own_modifiable_content() {
         let _guard = reset_state();
-        let string = crate::string::alloc_owned("adjunto");
-        let class_descriptor = collector::descriptor_with_fields_for_tests(&[24]);
+        let class_descriptor = collector::descriptor_with_fields_for_tests(&[24, 32]);
         unsafe {
-            let object = synthetic_clonable_object(class_descriptor.as_ptr() as *const c_void, 1);
-            let field = (object as usize + 24) as *mut *mut c_void;
-            *field = string;
+            let mut object =
+                synthetic_clonable_object(class_descriptor.as_ptr() as *const c_void, 2);
+            let mut roots = [(&raw mut object).cast::<c_void>()];
+            zirk_rt_push_frame(roots.as_mut_ptr(), 1);
+            let left = (object as usize + 24) as *mut *mut c_void;
+            let right = (object as usize + 32) as *mut *mut c_void;
+            *left = crate::string::alloc_owned("adjunto");
+            *right = *left;
 
-            let cloned = zirk_rt_clone(object);
-            let cloned_field = *((cloned as usize + 24) as *mut *mut c_void);
+            let mut cloned = zirk_rt_clone(object);
+            let mut cloned_roots = [(&raw mut cloned).cast::<c_void>()];
+            zirk_rt_push_frame(cloned_roots.as_mut_ptr(), 1);
+            let cloned_left = *((cloned as usize + 24) as *mut *mut c_void);
+            let cloned_right = *((cloned as usize + 32) as *mut *mut c_void);
+            assert_ne!(cloned_left, *left, "the clone has its own handle");
+            assert_eq!(cloned_left, cloned_right, "aliases stay aliases");
 
-            assert_eq!(
-                cloned_field, string,
-                "the clone must share the original string handle"
-            );
+            let mut piece = crate::string::alloc_owned("X");
+            let mut piece_roots = [(&raw mut piece).cast::<c_void>()];
+            zirk_rt_push_frame(piece_roots.as_mut_ptr(), 1);
+            crate::string::zirk_str_set(*left, 0, 1, piece);
+            assert_eq!(text(*left), "Xdjunto");
+            assert_eq!(text(cloned_left), "adjunto");
+            crate::string::zirk_str_set(cloned_left, 1, 1, piece);
+            assert_eq!(text(cloned_left), "aXjunto");
+            assert_eq!(text(*left), "Xdjunto");
+
+            zirk_rt_pop_frame();
+            zirk_rt_pop_frame();
+            zirk_rt_pop_frame();
+        }
+    }
+
+    #[test]
+    fn a_string_clone_keeps_the_text_it_shares_alive() {
+        let _guard = reset_state();
+        collector::set_threshold_for_tests(1);
+        unsafe {
+            let mut original = crate::string::alloc_owned("first");
+            let mut clone = std::ptr::null_mut::<c_void>();
+            let mut second = std::ptr::null_mut::<c_void>();
+            let mut roots = [
+                (&raw mut original).cast::<c_void>(),
+                (&raw mut clone).cast::<c_void>(),
+                (&raw mut second).cast::<c_void>(),
+            ];
+            zirk_rt_push_frame(roots.as_mut_ptr(), 3);
+            // Once of an unmodified string, once of a replacement.
+            clone = crate::string::zirk_str_clone(original);
+            let mut piece = crate::string::alloc_owned("F");
+            let mut piece_roots = [(&raw mut piece).cast::<c_void>()];
+            zirk_rt_push_frame(piece_roots.as_mut_ptr(), 1);
+            crate::string::zirk_str_set(original, 0, 1, piece);
+            second = crate::string::zirk_str_clone(original);
+            original = std::ptr::null_mut();
+            // Every allocation collects at this threshold.
+            for _ in 0..4 {
+                crate::string::alloc_owned("garbage");
+            }
+            assert!(original.is_null());
+            assert_eq!(text(clone), "first");
+            assert_eq!(text(second), "First");
+            zirk_rt_pop_frame();
+            zirk_rt_pop_frame();
         }
     }
 }
