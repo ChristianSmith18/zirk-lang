@@ -932,6 +932,7 @@ pub(crate) fn absolute_normalize(path: &Path) -> PathBuf {
             std::path::Component::ParentDir => {
                 result.pop();
             }
+            std::path::Component::Prefix(prefix) => result.push(plain_prefix(prefix)),
             other => result.push(other),
         }
     }
@@ -939,10 +940,41 @@ pub(crate) fn absolute_normalize(path: &Path) -> PathBuf {
     result
 }
 
+/// The usual spelling of a Windows prefix. `canonicalize` answers with
+/// `\\?\C:`, which does not compare equal to the `C:` of the same place.
+fn plain_prefix(prefix: std::path::PrefixComponent<'_>) -> std::ffi::OsString {
+    use std::path::Prefix;
+    match prefix.kind() {
+        Prefix::VerbatimDisk(drive) => format!("{}:", char::from(drive)).into(),
+        Prefix::VerbatimUNC(server, share) => {
+            let mut plain = std::ffi::OsString::from(r"\\");
+            plain.push(server);
+            plain.push(r"\");
+            plain.push(share);
+            plain
+        }
+        _ => prefix.as_os_str().to_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use std::fs;
+
+    #[cfg(windows)]
+    #[test]
+    fn a_canonical_path_normalizes_like_the_plain_one() {
+        for (canonical, plain) in [
+            (r"\\?\C:\project\src", r"C:\project\src"),
+            (r"\\?\UNC\server\share\src", r"\\server\share\src"),
+        ] {
+            assert_eq!(
+                absolute_normalize(Path::new(canonical)),
+                absolute_normalize(Path::new(plain))
+            );
+        }
+    }
 
     /// Writes `text` to a fresh file under `dir` and returns its path.
     fn write(dir: &Path, name: &str, text: &str) -> PathBuf {
