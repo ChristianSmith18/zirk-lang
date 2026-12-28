@@ -26,6 +26,8 @@ const TEXT_WORDS: usize = 4;
 const NULL_TEXT: u64 = u64::MAX;
 /// With at most half of the index used, chance does not come near this.
 const LONG_PROBE: usize = 128;
+/// Multiplier of the last step of the cheap hash.
+const MIX: u64 = 0x9E37_79B9_7F4A_7C15;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum KeyKind {
@@ -134,6 +136,11 @@ pub(crate) struct Table {
     secret: RandomState,
     seeds: [u64; 2],
     keyed: bool,
+    /// Keys are raw and values at most one word each, so both fit registers.
+    word: bool,
+    /// A word table with the cheap hash and no removed entry: the word paths
+    /// apply.
+    fast: bool,
     /// The entry the last lookup found, plus one. A `get` is often followed by
     /// a `set` of the same key, which then needs no second search. It is a
     /// hint, checked against the key; atomic because readers may share a table.
@@ -151,7 +158,15 @@ impl Table {
         let secret = RandomState::new();
         let seeds = [secret.hash_one(0_u8), secret.hash_one(1_u8) | 1];
         let keyed = !matches!(kind, KeyKind::Raw { size } if size <= 16);
+        let word = matches!(
+            kind,
+            KeyKind::Raw {
+                size: 1 | 2 | 4 | 8
+            }
+        ) && value_size <= 8;
         Self {
+            word,
+            fast: word,
             kind,
             key_words,
             value_size,
@@ -186,14 +201,14 @@ impl Table {
             // The common integer key, kept free of the loop below.
             Key::Raw(bytes) if !self.keyed && bytes.len() == 8 => {
                 let hash = fold(self.seeds[0] ^ word_of(bytes), self.seeds[1]);
-                fold(hash ^ self.seeds[0], 0x9E37_79B9_7F4A_7C15)
+                fold(hash ^ self.seeds[0], MIX)
             }
             Key::Raw(bytes) if !self.keyed => {
                 let mut hash = self.seeds[0];
                 for chunk in bytes.chunks(8) {
                     hash = fold(hash ^ word_of(chunk), self.seeds[1]);
                 }
-                fold(hash ^ self.seeds[0], 0x9E37_79B9_7F4A_7C15)
+                fold(hash ^ self.seeds[0], MIX)
             }
             Key::Raw(bytes) => self.secret.hash_one(bytes),
             Key::Text(text) => self.secret.hash_one(text),
@@ -305,6 +320,12 @@ impl Table {
             }
             Err(hash) => hash,
         };
+        self.append(key, value, hash)?;
+        Ok(true)
+    }
+
+    /// Stores a key that the table does not hold, whose hash is `hash`.
+    fn append(&mut self, key: Key<'_>, value: &[u8], hash: u64) -> Result<(), ()> {
         #[cfg(test)]
         if crate::ordered::insert_reservation_fails_for_tests() {
             return Err(());
@@ -326,14 +347,116 @@ impl Table {
         self.live += 1;
         self.last.store(self.used as u32, Ordering::Relaxed);
         self.set_value(entry, value);
-        if self.place(entry, hash) > LONG_PROBE && !self.keyed {
-            self.keyed = true;
-            if self.rebuild().is_err() {
-                // The old index is still in place, and still of use.
-                self.keyed = false;
-            }
+        let probes = self.place(entry, hash);
+        self.watch(probes);
+        Ok(())
+    }
+
+    /// Gives up the cheap hash on meeting a probe sequence chance does not make.
+    #[inline]
+    fn watch(&mut self, probes: usize) {
+        if probes > LONG_PROBE && !self.keyed {
+            self.switch_to_keyed_hash();
         }
-        Ok(true)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn switch_to_keyed_hash(&mut self) {
+        self.keyed = true;
+        if self.rebuild().is_err() {
+            // The old index is still in place, and still of use.
+            self.keyed = false;
+        }
+        self.settle();
+    }
+
+    fn settle(&mut self) {
+        self.fast = self.word && !self.keyed && self.removed.is_empty();
+    }
+
+    /// Whether [`Self::find_word`] and [`Self::set_word`] apply.
+    #[inline(always)]
+    pub(crate) fn fast(&self) -> bool {
+        self.fast
+    }
+
+    /// The entry of the raw key whose bytes, widened with zeros, are `key`, or
+    /// its hash. Only while [`Self::fast`]: nothing is removed, so every entry
+    /// the index names is live, and the hash is the cheap one.
+    #[inline(always)]
+    fn search_word(&self, key: u64) -> Result<usize, u64> {
+        debug_assert!(self.fast);
+        let last = (self.last.load(Ordering::Relaxed) as usize).wrapping_sub(1);
+        if last < self.used && self.word_at(last) == key {
+            return Ok(last);
+        }
+        let hash = fold(
+            fold(self.seeds[0] ^ key, self.seeds[1]) ^ self.seeds[0],
+            MIX,
+        );
+        if self.index.is_empty() {
+            return Err(hash);
+        }
+        let mask = self.index.len() - 1;
+        let tag = (hash >> 32) as u32 & !(mask as u32);
+        let mut position = hash as usize & mask;
+        loop {
+            // SAFETY: `position` is masked to the length, a power of two.
+            let slot = unsafe { *self.index.get_unchecked(position) };
+            if slot == 0 {
+                return Err(hash);
+            }
+            if slot & !(mask as u32) == tag {
+                let entry = (slot as usize & mask) - 1;
+                if self.word_at(entry) == key {
+                    self.last.store(entry as u32 + 1, Ordering::Relaxed);
+                    return Ok(entry);
+                }
+            }
+            position = (position + 1) & mask;
+        }
+    }
+
+    /// The key word of `entry`, which is below `used`.
+    #[inline(always)]
+    fn word_at(&self, entry: usize) -> u64 {
+        debug_assert!(entry < self.used);
+        // SAFETY: `entries` holds `used` entries of `stride` words.
+        unsafe { *self.entries.get_unchecked(entry * self.stride) }
+    }
+
+    /// Where the value of the raw key `key` is, until the table next changes.
+    #[inline(always)]
+    pub(crate) fn find_word(&self, key: u64) -> Option<*const u64> {
+        let entry = self.search_word(key).ok()?;
+        // SAFETY: the value follows the one key word of a live entry; a table
+        // without values only compares this with null.
+        Some(unsafe { self.entries.as_ptr().add(entry * self.stride + 1) })
+    }
+
+    /// [`Self::insert`] for a word table that is [`Self::fast`]: `value` is the
+    /// value's bytes widened with zeros.
+    #[inline(always)]
+    pub(crate) fn set_word(&mut self, key: u64, value: u64) -> Result<bool, ()> {
+        match self.search_word(key) {
+            Ok(entry) => {
+                if self.stride == 2 {
+                    self.entries[entry * 2 + 1] = value;
+                }
+                Ok(false)
+            }
+            Err(hash) => self.append_word(key, value, hash).map(|()| true),
+        }
+    }
+
+    #[inline(never)]
+    fn append_word(&mut self, key: u64, value: u64, hash: u64) -> Result<(), ()> {
+        let KeyKind::Raw { size } = self.kind else {
+            unreachable!("a word table has raw keys")
+        };
+        let (key, value) = (key.to_le_bytes(), value.to_le_bytes());
+        self.append(Key::Raw(&key[..size]), &value[..self.value_size], hash)
     }
 
     /// Appends the key words of a new entry.
@@ -425,6 +548,7 @@ impl Table {
             self.removed.clear();
             self.used = kept;
         }
+        self.settle();
         self.index = index;
         for entry in 0..self.used {
             let hash = match self.kind {
@@ -450,6 +574,7 @@ impl Table {
         }
         self.removed[entry] = true;
         self.live -= 1;
+        self.fast = false;
         true
     }
 
@@ -469,6 +594,7 @@ impl Table {
         self.removed.clear();
         self.used = 0;
         self.live = 0;
+        self.settle();
     }
 
     /// Keys and values in insertion order.
@@ -623,11 +749,75 @@ mod tests {
             assert_eq!(table.insert(Key::Raw(&word(key)), &[]), Ok(true));
         }
         assert!(table.keyed);
+        assert!(!table.fast(), "the word paths use the cheap hash only");
         assert_eq!(keys(&table), colliding);
         assert!(
             colliding
                 .iter()
                 .all(|&key| table.contains(Key::Raw(&word(key))))
         );
+    }
+
+    #[test]
+    fn word_paths_agree_with_the_general_ones_for_every_key_width() {
+        for size in [1_usize, 2, 4, 8] {
+            let mut table = Table::new(KeyKind::Raw { size }, size);
+            // Distinct keys of this width, high bit set in some.
+            let limit = if size == 1 { 256 } else { 3000 };
+            let key = |number: u64| number.wrapping_mul(0x0101_0101_0101_0101) >> (64 - size * 8);
+            let number = |number: u64| if size == 1 { key(number) } else { number * 21 };
+            assert!(table.fast());
+            assert!(table.find_word(1).is_none());
+            for index in 0..limit {
+                let (key, value) = (number(index), index & 0x7F);
+                if index % 2 == 0 {
+                    assert_eq!(table.set_word(key, value), Ok(true));
+                } else {
+                    let (key, value) = (key.to_le_bytes(), value.to_le_bytes());
+                    assert_eq!(
+                        table.insert(Key::Raw(&key[..size]), &value[..size]),
+                        Ok(true)
+                    );
+                }
+            }
+            for index in 0..limit {
+                let key = number(index);
+                let bytes = key.to_le_bytes();
+                let value = table.get(Key::Raw(&bytes[..size])).unwrap();
+                assert_eq!(value[0], (index & 0x7F) as u8);
+                // SAFETY: the table has not changed since the search.
+                assert_eq!(unsafe { *table.find_word(key).unwrap() }, index & 0x7F);
+                assert_eq!(table.set_word(key, 5), Ok(false));
+                assert_eq!(table.get(Key::Raw(&bytes[..size])).unwrap()[0], 5);
+            }
+            assert_eq!(table.iter().count() as u64, limit);
+        }
+    }
+
+    #[test]
+    fn a_removal_turns_the_word_paths_off_until_the_table_is_rebuilt() {
+        let mut table = Table::new(KeyKind::Raw { size: 4 }, 0);
+        for key in 0..10 {
+            table.set_word(key, 0).unwrap();
+        }
+        assert!(table.remove(Key::Raw(&3_u32.to_le_bytes())));
+        assert!(!table.fast());
+        for key in 10..100_u32 {
+            table.insert(Key::Raw(&key.to_le_bytes()), &[]).unwrap();
+        }
+        assert!(table.fast(), "growth closed the gap");
+        assert!(table.find_word(3).is_none());
+        assert!(table.find_word(99).is_some());
+        table.remove(Key::Raw(&4_u32.to_le_bytes()));
+        table.clear();
+        assert!(table.fast() && table.find_word(5).is_none());
+    }
+
+    #[test]
+    fn only_raw_keys_with_small_values_have_word_paths() {
+        assert!(!Table::new(KeyKind::Text, 8).fast());
+        assert!(!Table::new(KeyKind::Composite, 0).fast());
+        assert!(!Table::new(KeyKind::Raw { size: 16 }, 0).fast());
+        assert!(!Table::new(KeyKind::Raw { size: 8 }, 16).fast());
     }
 }

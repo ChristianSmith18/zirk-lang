@@ -632,6 +632,14 @@ pub mod symbols {
     pub const MAP_IS_EMPTY: &str = "zirk_rt_map_is_empty";
     /// `zirk_rt_map_set_typed(map, key, key_size, value, value_size) -> status`.
     pub const MAP_SET: &str = "zirk_rt_map_set_typed";
+    /// `zirk_rt_map_set_word(map, key, value) -> status`.
+    pub const MAP_SET_WORD: &str = "zirk_rt_map_set_word";
+    /// `zirk_rt_map_find_word(map, key) -> pointer to the value, or null`.
+    pub const MAP_FIND_WORD: &str = "zirk_rt_map_find_word";
+    /// `zirk_rt_set_add_word(set, value) -> status`.
+    pub const SET_ADD_WORD: &str = "zirk_rt_set_add_word";
+    /// `zirk_rt_set_contains_word(set, value) -> i32`.
+    pub const SET_CONTAINS_WORD: &str = "zirk_rt_set_contains_word";
     /// `zirk_rt_map_contains_key(map, key) -> i32`.
     pub const MAP_CONTAINS_KEY: &str = "zirk_rt_map_contains_key_typed";
     /// `zirk_rt_map_get(map, key) -> i64`.
@@ -1147,6 +1155,10 @@ pub struct Runtime<'ctx> {
     pub map_set: FunctionValue<'ctx>,
     pub map_contains_key: FunctionValue<'ctx>,
     pub map_get: FunctionValue<'ctx>,
+    pub map_set_word: FunctionValue<'ctx>,
+    pub map_find_word: FunctionValue<'ctx>,
+    pub set_add_word: FunctionValue<'ctx>,
+    pub set_contains_word: FunctionValue<'ctx>,
     pub map_remove: FunctionValue<'ctx>,
     pub map_clear: FunctionValue<'ctx>,
     pub object_new: FunctionValue<'ctx>,
@@ -3394,6 +3406,30 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ),
         external,
     );
+    let map_set_word = module.add_function(
+        symbols::MAP_SET_WORD,
+        context
+            .i32_type()
+            .fn_type(&[ptr.into(), i64.into(), i64.into()], false),
+        external,
+    );
+    let map_find_word = module.add_function(
+        symbols::MAP_FIND_WORD,
+        ptr.fn_type(&[ptr.into(), i64.into()], false),
+        external,
+    );
+    let set_add_word = module.add_function(
+        symbols::SET_ADD_WORD,
+        context.i32_type().fn_type(&[ptr.into(), i64.into()], false),
+        external,
+    );
+    let set_contains_word = module.add_function(
+        symbols::SET_CONTAINS_WORD,
+        context
+            .bool_type()
+            .fn_type(&[ptr.into(), i64.into()], false),
+        external,
+    );
     let map_contains_key = module.add_function(
         symbols::MAP_CONTAINS_KEY,
         context
@@ -4467,6 +4503,10 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         map_set,
         map_contains_key,
         map_get,
+        map_set_word,
+        map_find_word,
+        set_add_word,
+        set_contains_word,
         map_remove,
         map_clear,
         object_new,

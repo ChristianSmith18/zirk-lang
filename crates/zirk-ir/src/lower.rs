@@ -34190,8 +34190,8 @@ impl<'a> FunctionLowering<'a> {
         self.emit(InstKind::Load(result), result_ty, span)
     }
 
-    /// `map.get(key)` where only the value or null is wanted: the same two
-    /// steps as its `Result`, without building the error that nothing reads.
+    /// `map.get(key)` where only the value or null is wanted: one search, and
+    /// no error that nothing would read.
     fn lower_map_get_or_null(&mut self, call: &ast::CallExpr) -> Option<Operand> {
         let ast::Expr::Field(field) = &*call.callee else {
             return None;
@@ -34209,12 +34209,9 @@ impl<'a> FunctionLowering<'a> {
             return None;
         };
         let (key_ty, value_ty) = *self.module.map_types.get(id as usize)?;
-        let (base, result_ty) = match value_ty {
-            IrType::Nullable(base) => (base, value_ty),
-            _ => {
-                let base = Nullable::of(value_ty)?;
-                (base, IrType::Nullable(base))
-            }
+        let result_ty = match value_ty {
+            IrType::Nullable(_) => value_ty,
+            _ => IrType::Nullable(Nullable::of(value_ty)?),
         };
         let span = call.span;
         let receiver = self.lower_expr(&field.object);
@@ -34223,40 +34220,7 @@ impl<'a> FunctionLowering<'a> {
         let key_slot = self.spill(key, key_ty, span);
         let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
         let key = self.emit(InstKind::Load(key_slot), key_ty, span);
-        let present = self.emit(
-            InstKind::MapContainsKey { receiver, key },
-            IrType::Boolean,
-            span,
-        );
-
-        let result = self.declare_slot("<map_get>", result_ty, span);
-        let present_block = self.new_block();
-        let absent_block = self.new_block();
-        let continue_block = self.new_block();
-        self.terminate(Terminator::Branch {
-            condition: present,
-            then_block: present_block,
-            else_block: absent_block,
-        });
-
-        self.current = present_block;
-        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
-        let key = self.emit(InstKind::Load(key_slot), key_ty, span);
-        let value = self.emit(InstKind::MapGet { receiver, key }, value_ty, span);
-        let value = match value_ty {
-            IrType::Nullable(_) => value,
-            _ => self.emit(InstKind::Wrap { base, value }, result_ty, span),
-        };
-        self.emit_effect(InstKind::Store(result, value), span);
-        self.terminate(Terminator::Jump(continue_block));
-
-        self.current = absent_block;
-        let absent = self.emit(InstKind::NullValue(base), result_ty, span);
-        self.emit_effect(InstKind::Store(result, absent), span);
-        self.terminate(Terminator::Jump(continue_block));
-
-        self.current = continue_block;
-        Some(self.emit(InstKind::Load(result), result_ty, span))
+        Some(self.emit(InstKind::MapFind { receiver, key }, result_ty, span))
     }
 
     /// Evaluates one complete expression with its ordinary semantics, then

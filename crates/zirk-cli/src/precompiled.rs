@@ -860,6 +860,7 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::MapSet { .. }
         | InstKind::MapContainsKey { .. }
         | InstKind::MapGet { .. }
+        | InstKind::MapFind { .. }
         | InstKind::MapRemove { .. }
         | InstKind::MapClear(..)
         | InstKind::SetLength(..)
