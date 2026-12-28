@@ -105,8 +105,9 @@ impl ZirkString {
     ///
     /// The redirection is one level deep: an indexed write installs a new
     /// String, and a clone points at the object that held the text when it was
-    /// made. Neither follows the backing of its target, whose own text never
-    /// changes, so reads never turn into a growing traversal.
+    /// made. The own text of an object never changes, so the target's backing
+    /// is not followed, even if a later write gave it one, and reads never turn
+    /// into a growing traversal.
     unsafe fn active(&self) -> &ZirkString {
         let backing = self.backing.load(Ordering::Acquire);
         if backing.is_null() || unsafe { *(backing as *const *mut c_void) } != string_descriptor() {
@@ -499,7 +500,7 @@ impl Part {
         };
         // One load says both which object holds the text and whether it is a
         // buffer: a second one could find a replacement just installed. The
-        // backing of a replacement is not followed.
+        // backing of the target String is not followed.
         let backing = string.backing.load(Ordering::Acquire);
         let (active, buffer) = if backing.is_null() {
             (string, std::ptr::null_mut())
@@ -1319,8 +1320,10 @@ pub unsafe extern "C" fn zirk_str_normalize(
 /// contents.
 ///
 /// The bytes are not copied. An indexed write never changes the text of an
-/// object, it points the written handle at another one, so the clone points at
-/// the object that holds the text now and keeps it alive.
+/// object, it points the written handle at another one, so the clone reads the
+/// bytes where they are now and keeps their owner alive: the [`Buffer`] for a
+/// view into one, and otherwise the String that holds them inline, or names
+/// them as a literal.
 ///
 /// # Safety
 ///
@@ -1337,19 +1340,23 @@ pub unsafe extern "C" fn zirk_str_clone(handle: *const c_void) -> *mut c_void {
         // it describes must be the same object.
         let source = payload_ptr(handle.cast_mut());
         let backing = (*source).backing.load(Ordering::Acquire);
-        let target =
-            if !backing.is_null() && *(backing as *const *mut c_void) == string_descriptor() {
-                backing
-            } else {
-                handle.cast_mut()
-            };
-        let text = payload_ptr(target);
+        // What holds the bytes, and the String whose fields describe them.
+        let (owner, described) = if backing.is_null() {
+            (handle.cast_mut(), handle.cast_mut())
+        } else if *(backing as *const *mut c_void) == string_descriptor() {
+            (backing, backing)
+        } else {
+            // The source may be written later and drop its own reference to
+            // the buffer, so the clone holds the buffer itself.
+            (backing, handle.cast_mut())
+        };
+        let text = payload_ptr(described);
         let payload = payload_ptr(clone);
         (*payload).len = (*text).len;
         (*payload).bytes = (*text).bytes;
         (*payload).is_ascii = (*text).is_ascii;
         (*payload).concatenated = (*text).concatenated;
-        (*payload).backing = AtomicPtr::new(target);
+        (*payload).backing = AtomicPtr::new(owner);
     }
     clone
 }

@@ -396,6 +396,43 @@ mod tests {
     }
 
     #[test]
+    fn a_clone_of_a_buffered_string_keeps_the_buffer_alive() {
+        let _guard = reset_state();
+        unsafe {
+            let mut slots = [std::ptr::null_mut::<c_void>(); 4];
+            let base = slots.as_mut_ptr();
+            let mut roots: Vec<*mut c_void> = (0..4).map(|index| base.add(index).cast()).collect();
+            zirk_rt_push_frame(roots.as_mut_ptr(), 4);
+            let original = 0;
+            let clone = 1;
+            let again = 2;
+            let piece = 3;
+            *base.add(piece) = crate::string::alloc_owned("0123456789abcdef");
+            // A result of a result, long enough to live in an append buffer.
+            *base.add(original) =
+                crate::string::zirk_str_concat(*base.add(piece), *base.add(piece));
+            *base.add(original) =
+                crate::string::zirk_str_concat(*base.add(original), *base.add(piece));
+            let expected = text(*base.add(original));
+            *base.add(clone) = crate::string::zirk_str_clone(*base.add(original));
+            *base.add(again) = crate::string::zirk_str_clone(*base.add(clone));
+
+            *base.add(piece) = crate::string::alloc_owned("X");
+            crate::string::zirk_str_set(*base.add(original), 0, 1, *base.add(piece));
+            collector::set_threshold_for_tests(1);
+            for _ in 0..8 {
+                crate::string::alloc_owned(&"z".repeat(160));
+            }
+
+            assert_eq!(text(*base.add(clone)), expected);
+            assert_eq!(text(*base.add(again)), expected);
+            crate::string::zirk_str_set(*base.add(clone), 1, 1, *base.add(piece));
+            assert_eq!(text(*base.add(again)), expected);
+            zirk_rt_pop_frame();
+        }
+    }
+
+    #[test]
     fn a_string_clone_keeps_the_text_it_shares_alive() {
         let _guard = reset_state();
         collector::set_threshold_for_tests(1);
