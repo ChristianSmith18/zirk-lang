@@ -42,6 +42,11 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 5.6 Make the roots of an unfinished deep clone, and the elements returned by draining a channel, visible to a collection started by another thread; verify with concurrent clones and drains while every allocation collects.
 - [ ] 5.7 Measure what function calls, array reads, integer and text maps, and object allocation spend in the runtime, and generate direct code for the paths that dominate; verify each with a before-and-after measurement in release mode and with the whole corpus in both modes.
 - [ ] 5.8 Find the wait of about 14 ms in a program that only prints one line, and remove it; verify wall time against CPU time.
+- [ ] 5.9 Poll for collections by reading a flag in generated code, keep array base and length in registers across a loop, and remove bounds checks that the loop condition proves; verify that a collection still stops every loop and that overflow, index, and NaN errors are unchanged.
+- [ ] 5.10 Store integer and text keys of maps and sets once and inline, with one probe and no allocation for each lookup; verify insertion order, key equality, and peak memory.
+- [ ] 5.11 Share text literals until they are modified, and concatenate with one copy; verify that changing a text by index never changes a literal.
+- [ ] 5.12 Allocate and sweep by blocks of one size, without a global table entry or lock for each object; verify the collector stress suites, finalizers, weak references, and allocation from several threads.
+- [ ] 5.13 Compare release builds with C++, Rust, Java, Bun, Node, and Python on the eight benchmark programs after each of these tasks, and record time and peak memory; for each program that is not faster than the fastest of them, record where the remaining time goes and what would remove it.
 
 ## 6. Compiler scalability
 

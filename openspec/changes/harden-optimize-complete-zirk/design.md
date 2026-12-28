@@ -12,6 +12,21 @@ See `proposal.md` for motivation. Constraints that shape the approach:
 
 **Goals:** close each backlog item with a regression test that fails without the fix; keep every wave integrable by itself; leave no build residue.
 
+**Speed target:** a release build is faster than the fastest of C++, Rust, Java, Bun, Node, and Python on each of the eight benchmark programs, and keeps overflow, index, and NaN errors. The mark to beat, in seconds, on an Apple M5 Pro on 27 December 2026:
+
+| Program | Zirk before | Fastest | Language |
+|---|---|---|---|
+| Recursive calls | 3.76 | 0.14 | C++, Rust |
+| Decimal simulation | 0.76 | 0.10 | C++, Rust |
+| Matrix product | 0.47 | 0.08 | C++, Rust |
+| Prime sieve | 0.68 | 0.14 | Rust |
+| Quicksort | 0.74 | 0.28 | C++ |
+| Integer map | 1.91 | 0.12 | Rust |
+| Text and text map | 2.52 | 0.13 | C++ |
+| Short-lived trees | 3.15 | 0.08 | Java |
+
+This is a target, not a result: prototypes reached about 1.6 times the time of C++ and Rust on average. Only results of the real compiler are published.
+
 **Non-Goals:** incremental compilation caches, a sandbox for native code, cross-linking for non-host targets, FIPS certification, and self-hosting.
 
 ## Decisions
