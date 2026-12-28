@@ -14,7 +14,7 @@
 //! starting after the standard three-word GC header.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicU8, AtomicUsize, Ordering};
 
 use crate::collector::{HEADER_BYTES, string_descriptor};
 use zirk_runtime_core::text as core_text;
@@ -59,7 +59,10 @@ pub struct ZirkString {
     /// - a replacement String, installed by indexed mutation so that the
     ///   handle keeps its observable identity when the byte length changes; or
     /// - the [`Buffer`] that holds `bytes`, which has no descriptor.
-    backing: *mut c_void,
+    ///
+    /// A replacement may be installed while another thread reads this String,
+    /// so a reader loads it once and works with what it loaded.
+    backing: AtomicPtr<c_void>,
 }
 
 /// The payload of an append buffer, followed by its bytes.
@@ -105,12 +108,11 @@ impl ZirkString {
     /// indirection bounded also prevents a sequence of writes from turning
     /// ordinary reads into an ever-growing traversal.
     unsafe fn active(&self) -> &ZirkString {
-        if self.backing.is_null()
-            || unsafe { *(self.backing as *const *mut c_void) } != string_descriptor()
-        {
+        let backing = self.backing.load(Ordering::Acquire);
+        if backing.is_null() || unsafe { *(backing as *const *mut c_void) } != string_descriptor() {
             self
         } else {
-            unsafe { &*payload_ptr(self.backing) }
+            unsafe { &*payload_ptr(backing) }
         }
     }
 
@@ -218,7 +220,7 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
         } else {
             data_ptr(object) as *const u8
         };
-        (*payload).backing = std::ptr::null_mut();
+        (*payload).backing = AtomicPtr::new(std::ptr::null_mut());
         (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
         (*payload).nfc = AtomicU8::new(UNKNOWN);
         (*payload).concatenated = false;
@@ -270,7 +272,7 @@ unsafe fn alloc_literal(bytes: *const u8, len: usize) -> *mut c_void {
         (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
         (*payload).nfc = AtomicU8::new(UNKNOWN);
         (*payload).concatenated = false;
-        (*payload).backing = std::ptr::null_mut();
+        (*payload).backing = AtomicPtr::new(std::ptr::null_mut());
         object
     }
 }
@@ -458,55 +460,124 @@ unsafe fn alloc_view(buffer: *mut c_void, len: usize, is_ascii: bool) -> *mut c_
         (*payload).bytes = bytes;
         (*payload).is_ascii = is_ascii;
         (*payload).concatenated = true;
-        (*payload).backing = buffer;
+        (*payload).backing = AtomicPtr::new(buffer);
         object
     }
 }
 
-/// The text of a handle that concatenation reads, empty for a null one.
+/// What concatenation reads of one operand, taken at a single moment.
 ///
-/// # Safety
-///
-/// `handle` must be null or a live handle of this runtime that stays rooted
-/// while the result is used.
-unsafe fn part<'a>(handle: *mut c_void) -> (Option<&'a ZirkString>, &'a str) {
-    let string = unsafe { borrow(handle) }.map(|s| unsafe { s.active() });
-    (string, string.map_or("", ZirkString::own_str))
+/// Another thread may modify a String between two looks at it, so the length
+/// that room is made for and the bytes that are copied come from one snapshot.
+/// Its pointers stay valid until the next safepoint.
+#[derive(Clone, Copy)]
+struct Part {
+    bytes: *const u8,
+    len: usize,
+    is_ascii: bool,
+    concatenated: bool,
+    /// The [`Buffer`] that holds `bytes`, or null.
+    buffer: *mut c_void,
 }
 
-/// Copies the text of `handles` one after another from `destination`.
-///
-/// # Safety
-///
-/// As [`part`], and `destination` must have room for all of them.
-unsafe fn copy_parts(handles: &[*mut c_void], mut destination: *mut u8) {
-    for &handle in handles {
-        let text = unsafe { part(handle) }.1;
-        unsafe {
-            std::ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
-            destination = destination.add(text.len());
+impl Part {
+    const EMPTY: Self = Self {
+        bytes: std::ptr::NonNull::<u8>::dangling().as_ptr(),
+        len: 0,
+        is_ascii: true,
+        concatenated: false,
+        buffer: std::ptr::null_mut(),
+    };
+
+    /// # Safety
+    ///
+    /// `handle` must be null or a live handle of this runtime.
+    #[inline]
+    unsafe fn of(handle: *mut c_void) -> Self {
+        let Some(string) = (unsafe { borrow(handle) }) else {
+            return Self::EMPTY;
+        };
+        // One load says both which object holds the text and whether it is a
+        // buffer: a second one could find a replacement just installed. A
+        // replacement has no backing of its own.
+        let backing = string.backing.load(Ordering::Acquire);
+        let (active, buffer) = if backing.is_null() {
+            (string, std::ptr::null_mut())
+        } else if unsafe { *(backing as *const *mut c_void) } == string_descriptor() {
+            let replacement: &ZirkString = unsafe { &*payload_ptr(backing) };
+            (replacement, std::ptr::null_mut())
+        } else {
+            (string, backing)
+        };
+        let text = active.own_str();
+        Self {
+            bytes: text.as_ptr(),
+            len: text.len(),
+            is_ascii: active.is_ascii,
+            concatenated: active.concatenated,
+            buffer,
         }
     }
 }
 
-/// Appends `rest` to the buffer that `first` ends, when nobody has appended to
-/// it yet and it has the room, and returns that buffer.
+/// The length of the text of `handles` now.
 ///
 /// # Safety
 ///
-/// `first` must be an active String of this runtime, and `rest` as in [`part`].
-unsafe fn append_in_place(
-    first: &ZirkString,
-    rest: &[*mut c_void],
-    total: usize,
-) -> Option<*mut c_void> {
-    if first.backing.is_null()
-        || unsafe { *(first.backing as *const *mut c_void) } == string_descriptor()
-    {
+/// As [`Part::of`] for every handle.
+unsafe fn length_of(handles: &[*mut c_void]) -> usize {
+    handles.iter().fold(0_usize, |len, &handle| {
+        len.checked_add(unsafe { Part::of(handle) }.len)
+            .unwrap_or_else(|| crate::failure::zirk_rt_allocation_failed())
+    })
+}
+
+/// Snapshots `handles` into `parts` and returns the length of their text.
+///
+/// # Safety
+///
+/// As [`Part::of`] for every handle.
+unsafe fn snapshot(handles: &[*mut c_void], parts: &mut [Part]) -> usize {
+    let mut len = 0_usize;
+    for (part, &handle) in parts.iter_mut().zip(handles) {
+        *part = unsafe { Part::of(handle) };
+        let Some(total) = len.checked_add(part.len) else {
+            crate::failure::zirk_rt_allocation_failed()
+        };
+        len = total;
+    }
+    len
+}
+
+/// Copies the snapshotted text of `parts` one after another to `destination`.
+///
+/// # Safety
+///
+/// `parts` must have been taken since the last safepoint, and `destination`
+/// must have room for the length [`snapshot`] returned.
+unsafe fn copy_parts(parts: &[Part], mut destination: *mut u8) {
+    for part in parts {
+        unsafe {
+            std::ptr::copy_nonoverlapping(part.bytes, destination, part.len);
+            destination = destination.add(part.len);
+        }
+    }
+}
+
+/// Appends the rest of `parts` to the buffer that the first ends, when nobody
+/// has appended to it yet and it has the room, and returns that buffer.
+///
+/// # Safety
+///
+/// `parts` must have been taken since the last safepoint, and `total` be their
+/// length.
+unsafe fn append_in_place(parts: &[Part], total: usize) -> Option<*mut c_void> {
+    let (first, rest) = parts.split_first()?;
+    if first.buffer.is_null() {
         return None;
     }
     unsafe {
-        let (buffer, bytes) = buffer_payload(first.backing);
+        let (buffer, bytes) = buffer_payload(first.buffer);
         if total > (*buffer).capacity {
             return None;
         }
@@ -517,8 +588,8 @@ unsafe fn append_in_place(
             .compare_exchange(first.len, total, Ordering::AcqRel, Ordering::Relaxed)
             .ok()?;
         copy_parts(rest, bytes.add(first.len));
-        Some(first.backing)
     }
+    Some(first.buffer)
 }
 
 /// Builds the String that holds the text of `handles` in order.
@@ -526,52 +597,80 @@ unsafe fn append_in_place(
 /// Appending repeatedly to a result, as `s = s + x` does, grows a [`Buffer`]
 /// instead of copying the left operand every time.
 ///
+/// An operand can change while this allocates. Room is made for what the
+/// operands hold before the allocation, what they hold after it is what gets
+/// copied, and when that no longer fits this starts over.
+///
 /// # Safety
 ///
-/// As [`part`] for every handle, which the caller keeps rooted.
+/// As [`Part::of`] for every handle, which the caller keeps rooted.
 unsafe fn concat_all(handles: &[*mut c_void]) -> *mut c_void {
-    let mut len = 0_usize;
-    let mut is_ascii = true;
-    for &handle in handles {
-        let (string, text) = unsafe { part(handle) };
-        is_ascii &= string.is_none_or(|s| s.is_ascii);
-        let Some(total) = len.checked_add(text.len()) else {
-            crate::failure::zirk_rt_allocation_failed()
-        };
-        len = total;
-    }
+    let mut few = [Part::EMPTY; 8];
+    let mut many = Vec::new();
+    let parts: &mut [Part] = if handles.len() <= few.len() {
+        &mut few[..handles.len()]
+    } else {
+        many.resize(handles.len(), Part::EMPTY);
+        &mut many
+    };
 
-    if let Some((&head, rest)) = handles.split_first()
-        && let Some(first) = unsafe { part(head) }.0
-    {
-        let mut buffer = unsafe { append_in_place(first, rest, len) };
-        if buffer.is_none() && first.concatenated && len >= BUFFERED_LENGTH {
+    let first = handles.first().copied().unwrap_or(std::ptr::null_mut());
+    loop {
+        let start = unsafe { Part::of(first) };
+        // Appending in place allocates nothing before it copies, so what it
+        // measures is what it copies.
+        let len = if start.buffer.is_null() {
+            unsafe { length_of(handles) }
+        } else {
+            let len = unsafe { snapshot(handles, parts) };
+            if let Some(mut buffer) = unsafe { append_in_place(parts, len) } {
+                let is_ascii = parts.iter().all(|part| part.is_ascii);
+                let mut slots = [std::ptr::from_mut(&mut buffer).cast::<c_void>()];
+                let _rooted = unsafe { Rooted::new(&mut slots) };
+                return unsafe { alloc_view(buffer, len, is_ascii) };
+            }
+            len
+        };
+
+        if start.concatenated && len >= BUFFERED_LENGTH {
             let capacity = len.saturating_mul(2);
             let size = HEADER_BYTES + std::mem::size_of::<Buffer>() + capacity;
-            let object = unsafe { crate::zirk_rt_alloc(size, std::mem::align_of::<Buffer>()) };
+            let mut buffer = unsafe { crate::zirk_rt_alloc(size, std::mem::align_of::<Buffer>()) };
+            #[cfg(test)]
+            tests::after_allocating();
+            let len = unsafe { snapshot(handles, parts) };
+            if len > capacity {
+                continue;
+            }
             unsafe {
-                let (header, bytes) = buffer_payload(object);
+                let (header, bytes) = buffer_payload(buffer);
                 (*header).used = AtomicUsize::new(len);
                 (*header).capacity = capacity;
-                copy_parts(handles, bytes);
+                copy_parts(parts, bytes);
             }
-            buffer = Some(object);
-        }
-        if let Some(mut buffer) = buffer {
+            let is_ascii = parts.iter().all(|part| part.is_ascii);
             let mut slots = [std::ptr::from_mut(&mut buffer).cast::<c_void>()];
             let _rooted = unsafe { Rooted::new(&mut slots) };
             return unsafe { alloc_view(buffer, len, is_ascii) };
         }
-    }
 
-    let object = unsafe { alloc_string(len) };
-    unsafe {
-        copy_parts(handles, data_ptr(object));
-        let payload = payload_ptr(object);
-        (*payload).is_ascii = is_ascii;
-        (*payload).concatenated = true;
+        let object = unsafe { alloc_string(len) };
+        #[cfg(test)]
+        tests::after_allocating();
+        let room = len;
+        let len = unsafe { snapshot(handles, parts) };
+        if len > room {
+            continue;
+        }
+        unsafe {
+            copy_parts(parts, data_ptr(object));
+            let payload = payload_ptr(object);
+            (*payload).len = len;
+            (*payload).is_ascii = parts.iter().all(|part| part.is_ascii);
+            (*payload).concatenated = true;
+        }
+        return object;
     }
-    object
 }
 
 /// Concatenates two strings.
@@ -638,7 +737,8 @@ pub unsafe extern "C" fn zirk_str_repeat(handle: *const c_void, count: i32) -> *
     let Some(string) = (unsafe { borrow(handle) }) else {
         return alloc_owned("");
     };
-    let text = unsafe { string.as_str() };
+    let active = unsafe { string.active() };
+    let text = active.own_str();
 
     if text.is_empty() || count <= 0 {
         return alloc_owned("");
@@ -659,7 +759,7 @@ pub unsafe extern "C" fn zirk_str_repeat(handle: *const c_void, count: i32) -> *
     unsafe {
         let data = data_ptr(object);
         std::ptr::copy_nonoverlapping(content.as_ptr(), data, size);
-        (*payload).is_ascii = string.is_ascii();
+        (*payload).is_ascii = content.is_ascii();
     }
     object
 }
@@ -966,7 +1066,7 @@ pub unsafe extern "C" fn zirk_str_set(
     };
     let replacement = alloc_owned(&out);
     let payload = unsafe { payload_ptr(handle.cast_mut()) };
-    unsafe { (*payload).backing = replacement };
+    unsafe { (*payload).backing.store(replacement, Ordering::Release) };
 }
 
 /// `s[start:end:step]` over graphemes (roadmap Phase 7, `String` slicing).
@@ -1401,6 +1501,51 @@ mod tests {
             unsafe { (*payload_ptr(grown)).bytes },
             "the append reused the buffer"
         );
+    }
+
+    thread_local! {
+        static AFTER_ALLOCATING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
+            const { std::cell::RefCell::new(None) };
+    }
+
+    /// Runs, once, what a test put between an allocation of `concat_all` and
+    /// its copy.
+    pub(super) fn after_allocating() {
+        if let Some(run) = AFTER_ALLOCATING.with_borrow_mut(Option::take) {
+            run();
+        }
+    }
+
+    #[test]
+    fn an_operand_changed_while_concatenating_is_copied_as_one_snapshot() {
+        for (first, replacement) in [
+            // Grown past the room made for it, inline and in a buffer.
+            ("ab", "a much longer replacement than before"),
+            ("0123456789abcdef0123456789abcdef", &"é".repeat(200)),
+            // Shrunk, leaving room unused.
+            ("0123456789abcdef0123456789abcdef", "z"),
+        ] {
+            for appended_to_a_result in [false, true] {
+                let mut operand = build(first);
+                if appended_to_a_result {
+                    operand = unsafe { zirk_str_concat(operand, build("")) };
+                }
+                let other = build(replacement);
+                let right = build("!");
+                // What an index write does: it installs another object.
+                AFTER_ALLOCATING.set(Some(Box::new(move || unsafe {
+                    (*payload_ptr(operand))
+                        .backing
+                        .store(other, Ordering::Release);
+                })));
+
+                let joined = unsafe { zirk_str_concat(operand, right) };
+
+                assert_eq!(read(joined), format!("{replacement}!"));
+                let joined = unsafe { &*payload_ptr(joined) };
+                assert_eq!(joined.is_ascii, replacement.is_ascii());
+            }
+        }
     }
 
     fn read(handle: *const c_void) -> String {
