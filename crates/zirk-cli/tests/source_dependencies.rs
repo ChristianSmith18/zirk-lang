@@ -537,3 +537,54 @@ fn an_artifact_without_the_record_has_to_be_rebuilt() {
         &["does not record", "`acme.open`", "rebuild `acme.closed`"],
     );
 }
+
+#[test]
+fn a_fetched_package_cannot_name_a_path_outside_itself() {
+    let root = workspace("fetched-path");
+    write(
+        &root.join("private/.zkinit"),
+        "project { name: \"acme.outside\"; version: \"1.0.0\"; type: package; }\n",
+    );
+    write(
+        &root.join("private/src/package.zrk"),
+        "package acme.outside;\n",
+    );
+    // From `app/.zirk/packages/<name>/<version>/<commit>` up to the workspace.
+    write(
+        &root.join("fetched/.zkinit"),
+        "project { name: \"acme.fetched\"; version: \"1.0.0\"; type: package; }\ndependencies { acme.outside: { from: \"path:../../../../../../private\"; version: \"^1.0\"; } }\n",
+    );
+    write(
+        &root.join("fetched/src/package.zrk"),
+        "package acme.fetched;\n",
+    );
+    for args in [
+        &["init", "--quiet"][..],
+        &["add", "."],
+        &["commit", "--quiet", "-m", "fetched"],
+        &["tag", "v1"],
+    ] {
+        succeed(
+            Command::new("git")
+                .arg("-C")
+                .arg(root.join("fetched"))
+                .args(["-c", "user.name=Zirk Test", "-c", "user.email=test@invalid"])
+                .args(args)
+                .output()
+                .unwrap(),
+        );
+    }
+    let path = root.join("fetched").to_string_lossy().replace('\\', "/");
+    let slash = if path.starts_with('/') { "" } else { "/" };
+    write(
+        &root.join("app/.zkinit"),
+        &format!(
+            "project {{ name: \"demo.app\"; version: \"1.0.0\"; type: application; }}\ndependencies {{ acme.fetched: {{ from: \"git+file://{slash}{path}\"; rev: \"v1\"; }} }}\n"
+        ),
+    );
+    write(&root.join("app/src/main.zrk"), "\n");
+    refused(
+        zirk(&root, "app", &["install"]),
+        &["acme.outside", "outside the package"],
+    );
+}

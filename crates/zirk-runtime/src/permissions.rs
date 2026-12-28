@@ -210,6 +210,48 @@ pub unsafe extern "C" fn zirk_rt_native_call_check(package: *const std::ffi::c_v
     i32::from(approved || request_resource_for(package, "native.call", NATIVE_RESOURCE))
 }
 
+/// Whether an operation could read or change the signed approvals. No approval
+/// allows that: with the key, a program could approve anything for itself.
+fn reaches_approval_store(capability: &str, resource: &str, operation: Option<&str>) -> bool {
+    static STORE: OnceLock<PathBuf> = OnceLock::new();
+    if !capability.starts_with("filesystem.") {
+        return false;
+    }
+    if let Some(store) = STORE.get() {
+        return reaches_directory(store, resource, operation);
+    }
+    let Some(store) = std::env::var_os("ZIRK_RUNTIME_SECURITY_DIR").map(PathBuf::from) else {
+        return false;
+    };
+    match store.canonicalize() {
+        Ok(canonical) => reaches_directory(STORE.get_or_init(|| canonical), resource, operation),
+        Err(_) => reaches_directory(&store, resource, operation),
+    }
+}
+
+/// Whether `resource` is in `directory`, or `operation` takes the whole tree
+/// at `resource` with `directory` in it.
+fn reaches_directory(directory: &Path, resource: &str, operation: Option<&str>) -> bool {
+    let Ok(resource) = paths::host_path(resource) else {
+        return true;
+    };
+    // The last name of a resource can be spelled in another case than the
+    // entry has, on the hosts that ignore it.
+    let names = |path: &Path| {
+        path.components()
+            .map(|name| name.as_os_str().to_string_lossy().to_lowercase())
+            .collect::<Vec<_>>()
+    };
+    let (directory, resource) = (names(directory), names(&resource));
+    resource.starts_with(&directory)
+        || directory.starts_with(&resource)
+            && operation.is_some_and(|operation| {
+                operation.starts_with("directory.copy.")
+                    || operation == "directory.remove_all"
+                    || operation.contains(".move.")
+            })
+}
+
 /// Whether the user can see the question and type the answer. A prompt that
 /// goes to a file or a pipe would take an answer to something never shown.
 fn can_ask(input_is_terminal: bool, errors_are_terminal: bool) -> bool {
@@ -217,7 +259,9 @@ fn can_ask(input_is_terminal: bool, errors_are_terminal: bool) -> bool {
 }
 
 fn request_resource_for(identity: &str, capability: &str, resource: &str) -> bool {
-    if !is_canonical_resource(capability, resource) {
+    if !is_canonical_resource(capability, resource)
+        || reaches_approval_store(capability, resource, None)
+    {
         let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
@@ -320,6 +364,7 @@ pub fn request_filesystem_operation(
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'.' | b'_' | b'-'))
         || !is_canonical_resource(capability, resource)
+        || reaches_approval_store(capability, resource, Some(operation))
     {
         let requester = requester_text(&active_requester());
         warn_scoped_denial(capability, resource, operation, extent, &requester);
@@ -1323,6 +1368,33 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn no_operation_reaches_the_approval_store() {
+        let store = Path::new("/home/ana/.local/share/zirk/security");
+        let reaches = |resource, operation| reaches_directory(store, resource, operation);
+        for inside in [
+            "/home/ana/.local/share/zirk/security",
+            "/home/ana/.local/share/zirk/security/permissions.key",
+            "/home/ana/.local/share/zirk/SECURITY",
+        ] {
+            assert!(reaches(inside, None), "{inside}");
+            assert!(reaches(inside, Some("directory.entries")), "{inside}");
+        }
+        for whole_tree in [
+            "directory.copy.source",
+            "directory.copy.replace",
+            "directory.move.source",
+            "directory.remove_all",
+            "file.move.source",
+        ] {
+            assert!(reaches("/home/ana", Some(whole_tree)), "{whole_tree}");
+            assert!(!reaches("/home/ana/project", Some(whole_tree)));
+        }
+        assert!(!reaches("/home/ana", Some("directory.entries")));
+        assert!(!reaches("/home/ana/.local/share/zirk/security-notes", None));
     }
 
     #[test]
