@@ -2723,6 +2723,9 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
             ir::InstKind::MapContainsKey { key, .. } => self.is_word_key(key),
             ir::InstKind::MapGet { key, .. } => self.is_word_key(key) && self.is_word(result),
+            ir::InstKind::MapFind { receiver, key } => {
+                self.is_word_key(key) && self.is_word(self.map_value_type(receiver))
+            }
             ir::InstKind::SetAdd { value, .. } | ir::InstKind::SetContains { value, .. } => {
                 self.is_word_key(value)
             }
@@ -2789,13 +2792,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into_pointer_value()
     }
 
-    /// Where to read the value [`Self::find_word_call`] found. An absent key
-    /// reads a zeroed slot instead.
+    fn map_value_type(&self, map: ir::Operand) -> ir::IrType {
+        let ir::IrType::Map(id) = self.value_types[&map.0] else {
+            unreachable!("a verified map instruction has a map receiver")
+        };
+        self.module.map_types[id as usize].1
+    }
+
+    /// Where to read the value [`Self::find_word_call`] found, and whether it
+    /// found one. An absent key reads a zeroed slot instead.
     fn value_or_zeroed(
         &self,
         found: PointerValue<'ctx>,
         value_type: ir::IrType,
-    ) -> PointerValue<'ctx> {
+    ) -> (PointerValue<'ctx>, IntValue<'ctx>) {
         let present = self
             .builder
             .build_is_not_null(found, "present")
@@ -2803,10 +2813,45 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let inner = self.llvm_type(value_type).expect("map value type");
         let absent = self.entry_alloca(inner, "map.value.absent");
         self.zero_storage(absent, value_type);
-        self.builder
+        let from = self
+            .builder
             .build_select(present, found, absent, "map.value.from")
             .expect("select value address")
-            .into_pointer_value()
+            .into_pointer_value();
+        (from, present)
+    }
+
+    /// `MapFind`'s result: the value loaded from `from` when `present`, else
+    /// null. A value that is itself nullable is returned as loaded.
+    fn found_or_null(
+        &self,
+        value_type: ir::IrType,
+        result: ir::IrType,
+        from: PointerValue<'ctx>,
+        present: IntValue<'ctx>,
+    ) -> BasicValueEnum<'ctx> {
+        let inner = self.llvm_type(value_type).expect("map value type");
+        let payload = self
+            .builder
+            .build_load(inner, from, "map.value")
+            .expect("load Map value");
+        if matches!(value_type, ir::IrType::Nullable(_)) {
+            return payload;
+        }
+        let ty = self
+            .llvm_type(result)
+            .expect("a nullable type has a representation")
+            .into_struct_type();
+        let flagged = self
+            .builder
+            .build_insert_value(ty.const_zero(), present, 0, "flagged")
+            .expect("present flag")
+            .into_struct_value();
+        self.builder
+            .build_insert_value(flagged, payload, 1, "found")
+            .expect("found value")
+            .into_struct_value()
+            .into()
     }
 
     /// The instructions [`Self::takes_word_path`] accepts.
@@ -2844,12 +2889,19 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         .into(),
                 )
             }
+            ir::InstKind::MapFind { receiver, key } => {
+                let value_type = self.map_value_type(receiver);
+                let receiver = self.operand(receiver).into_pointer_value();
+                let found = self.find_word_call(receiver, self.collection_key_word(key));
+                let (from, present) = self.value_or_zeroed(found, value_type);
+                Some(self.found_or_null(value_type, result, from, present))
+            }
             // The caller's branch proved presence. A key gone since reads as
             // zero, as on the general path.
             ir::InstKind::MapGet { receiver, key } => {
                 let receiver = self.operand(receiver).into_pointer_value();
                 let found = self.find_word_call(receiver, self.collection_key_word(key));
-                let from = self.value_or_zeroed(found, result);
+                let (from, _) = self.value_or_zeroed(found, result);
                 let ty = self.llvm_type(result).expect("map get value type");
                 Some(
                     self.builder
@@ -15658,6 +15710,44 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("load Map value");
                 let _ = found; // The caller's Result branch already proved presence.
                 Some(payload)
+            }
+            // `map.get(key)` as a value or null, with one search.
+            ir::InstKind::MapFind { receiver, key } => {
+                let value_type = self.map_value_type(*receiver);
+                let receiver = self.operand(*receiver).into_pointer_value();
+                let (key_slot, key_size) = self.collection_value_slot(*key, "map.key.slot");
+                let inner = self.llvm_type(value_type).expect("map value type");
+                let output = self.entry_alloca(inner, "map.value.output");
+                // An absent key leaves it zeroed.
+                self.zero_storage(output, value_type);
+                let found = self
+                    .builder
+                    .build_call(
+                        self.runtime.map_get,
+                        &[
+                            receiver.into(),
+                            key_slot.into(),
+                            key_size.into(),
+                            output.into(),
+                            self.byte_size_of(value_type).into(),
+                        ],
+                        "map_find",
+                    )
+                    .expect("map find")
+                    .try_as_basic_value()
+                    .basic()
+                    .expect("map find presence result")
+                    .into_int_value();
+                let present = self
+                    .builder
+                    .build_int_compare(
+                        IntPredicate::NE,
+                        found,
+                        found.get_type().const_zero(),
+                        "present",
+                    )
+                    .expect("present flag");
+                Some(self.found_or_null(value_type, instruction.ty, output, present))
             }
             // `map.remove(key)`.
             ir::InstKind::MapRemove { receiver, key } => {

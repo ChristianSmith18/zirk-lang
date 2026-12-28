@@ -4647,6 +4647,27 @@ impl<'module> Interpreter<'module> {
                         )
                     })
             }
+            InstKind::MapFind { receiver, key } => {
+                let capability = self.collection_key_capability(frame_index, *receiver)?;
+                let id = self.heap_operand(frame_index, *receiver)?;
+                let key = self.value(frame_index, *key)?;
+                let Some(HeapEntry::Map(entries)) = self.heap.get(id) else {
+                    return Err(ExecutionFault::Internal(
+                        "MapFind receiver is not a map".into(),
+                    ));
+                };
+                let found = entries
+                    .iter()
+                    .find(|(candidate, _)| {
+                        self.collection_value_equals_with_capability(&capability, candidate, &key)
+                    })
+                    .map(|(_, value)| value.clone());
+                // A value that is itself nullable is already wrapped.
+                Ok(Some(match found {
+                    Some(value @ Value::Nullable(_)) => value,
+                    found => Value::Nullable(found.map(Box::new)),
+                }))
+            }
             InstKind::MapRemove { receiver, key } => {
                 let capability = self.collection_key_capability(frame_index, *receiver)?;
                 let id = self.heap_operand(frame_index, *receiver)?;
@@ -11616,6 +11637,7 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::MapSet { .. }
         | InstKind::MapContainsKey { .. }
         | InstKind::MapGet { .. }
+        | InstKind::MapFind { .. }
         | InstKind::MapRemove { .. }
         | InstKind::SetLength(_)
         | InstKind::SetValues(_)

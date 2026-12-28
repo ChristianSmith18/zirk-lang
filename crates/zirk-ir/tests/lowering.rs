@@ -4236,6 +4236,7 @@ fn map_and_set_methods_lower_to_dedicated_instructions() {
          m.set(\"k\", 1);\n\
          mut b = m.contains_key(\"k\");\n\
          mut v: Int32? = m.get(\"k\");\n\
+         mut i: Int32 = m[\"k\"];\n\
          mut s: Set<String> = Set();\n\
          s.add(\"x\");\n\
          mut c = s.contains(\"x\");\n\
@@ -4254,6 +4255,11 @@ fn map_and_set_methods_lower_to_dedicated_instructions() {
     );
     assert!(
         kinds.iter().any(|k| matches!(k, InstKind::MapGet { .. })),
+        "{kinds:?}"
+    );
+    // `get` into a nullable value searches once.
+    assert!(
+        kinds.iter().any(|k| matches!(k, InstKind::MapFind { .. })),
         "{kinds:?}"
     );
     assert!(
