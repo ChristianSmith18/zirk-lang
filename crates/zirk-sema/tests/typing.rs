@@ -13396,3 +13396,48 @@ fn a_strict_value_can_be_read_copied_and_passed_to_code_that_does_not_modify_it(
          }",
     );
 }
+
+/// The guarantee also covers code that runs without being called by name.
+#[test]
+fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() {
+    let programs = [
+        "fn poke(s: String): Void { s[0] = \"X\"; }
+         fn main(): Void { inmut::strict names: List<String> = [\"abc\"]; names.for_each(poke); }",
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             inmut change = (s: String): Void => { s[0] = \"X\"; };
+             names.for_each(change); }",
+        "fn run(f: Fn() => String): Void { inmut s = f(); s[0] = \"X\"; }
+         fn main(): Void { inmut::strict name = \"abc\"; run((): String => name); }",
+        "class Money { label: String; construct(label: String) { this.label = label; }
+             _add(other: Money): Money { this.label[0] = \"X\"; return other; } }
+         fn main(): Void { inmut::strict a = Money(\"a\"); inmut b = Money(\"b\"); inmut c = a + b; }",
+        "class Name { text: String; construct(text: String) { this.text = text; }
+             #override
+             to_string(): String { this.text[0] = \"X\"; return \"n\"; } }
+         fn main(): Void { inmut::strict n = Name(\"abc\"); stdout.println(\"{n}\"); }",
+        "class Key { text: String; construct(text: String) { this.text = text; }
+             _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
+         fn main(): Void { inmut::strict a = Key(\"abc\"); inmut b = Key(\"b\"); inmut same = b == a; }",
+        "class Walker implements Iterator<String> { word: String;
+             construct(word: String) { this.word = word; }
+             next(): Iteration<String> { return Iteration.Item(this.word); } }
+         fn main(): Void { inmut::strict w = Walker(\"abc\");
+             for letter in Walker(w.word) { letter[0] = \"X\"; break; } }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Poker { construct() { } poke(s: String): Void { s[0] = \"X\"; } }
+             Poker().poke(name); }",
+        "class Holder { text: String = \"abc\"; }
+         fn main(): Void { inmut::strict h = Holder(); inmut other = Holder();
+             inmut t = h.text; t[0] = \"X\"; }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Holder { text: String = name; }
+             inmut t = Holder().text; t[0] = \"X\"; }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
