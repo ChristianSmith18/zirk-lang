@@ -3931,10 +3931,10 @@ impl<'module> Interpreter<'module> {
                             "ArrayNew references missing element type {element_id}"
                         ))
                     })?;
-                // A tuple or other aggregate has no default: every slot is
-                // written by the initializer that follows.
+                // A tuple, an object or another aggregate has no default: every
+                // slot is written by the initializer or the `map` that follows.
                 let default = match element {
-                    IrType::Value(_) => Value::Undefined,
+                    IrType::Value(_) | IrType::Object(_) => Value::Undefined,
                     _ => self.default_value(element)?,
                 };
                 let bytes = std::mem::size_of::<HeapEntry>()

@@ -133,6 +133,16 @@ fn watch_current_test() {
     });
 }
 
+/// Ends a `zirk` command that is still running, and what it runs. On Windows
+/// the program outlives `zirk` and keeps its output open.
+fn end_program(child: &mut std::process::Child) {
+    #[cfg(windows)]
+    let _ = Command::new("taskkill")
+        .args(["/T", "/F", "/PID", &child.id().to_string()])
+        .output();
+    let _ = child.kill();
+}
+
 /// Waits for a spawned server fixture, failing instead of hanging when its peer
 /// gave up first and the server keeps waiting for a connection.
 fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::process::Output> {
@@ -157,7 +167,7 @@ fn wait_within_limit(mut child: std::process::Child) -> std::io::Result<std::pro
             break status;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            end_program(&mut child);
             panic!("the Zirk fixture did not finish within {limit:?}");
         }
         std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2064,7 +2074,7 @@ fn crate_of(name: &str, files: &[(&str, &str)]) -> Output {
 
     Output {
         status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stdout: normalize(&String::from_utf8_lossy(&output.stdout)),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
@@ -2090,7 +2100,7 @@ fn crate_of_with_input(name: &str, source: &str, input: &[u8]) -> Output {
     let output = child.wait_with_output().expect("wait for the compiler");
     Output {
         status: output.status.code().unwrap_or(-1),
-        stdout: String::from_utf8_lossy(&output.stdout).into_owned(),
+        stdout: normalize(&String::from_utf8_lossy(&output.stdout)),
         stderr: String::from_utf8_lossy(&output.stderr).into_owned(),
     }
 }
@@ -3846,7 +3856,7 @@ fn main(): Void {{
     });
     let result = client.join().expect("TLS WebSocket peer should not panic");
     if let Err(error) = result {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "{error}; stdout: {}; stderr: {}",
@@ -7745,7 +7755,7 @@ fn main(): Void {{
 
     let client_result = client.join().expect("TLS client thread should not panic");
     if let Err(error) = client_result {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "public TLS client failed: {error}; stdout: {}; stderr: {}",
@@ -7963,7 +7973,7 @@ fn main(): Void {{
     });
     let client_result = client.join().expect("mTLS client thread should not panic");
     if let Err(error) = client_result {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "mTLS client failed: {error}; stdout: {}; stderr: {}",
@@ -8339,7 +8349,7 @@ fn main(): Void {{
     })();
 
     if let Err(error) = client_result {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "scoped route client failed: {error}; stdout: {}; stderr: {}",
@@ -8467,7 +8477,7 @@ fn fastapi_like_demo_serves_its_typed_route_over_loopback() {
     let responses = match client_result {
         Ok(responses) => responses,
         Err(error) => {
-            let _ = child.kill();
+            end_program(&mut child);
             let output = child.wait_with_output().unwrap();
             panic!(
                 "FastAPI-like demo loopback request failed: {error}; stdout: {}; stderr: {}",
@@ -8588,7 +8598,7 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     let responses = match client_result {
         Ok(responses) => responses,
         Err(error) => {
-            let _ = child.kill();
+            end_program(&mut child);
             let output = child.wait_with_output().unwrap();
             panic!(
                 "NestJS-like demo loopback request failed: {error}; stdout: {}; stderr: {}",
@@ -9074,7 +9084,7 @@ fn main(): Void {{
 
     let response = client.join().expect("HTTPS client thread should not panic");
     if let Err(error) = response {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "public HTTPS request failed: {error}; stdout: {}; stderr: {}",
@@ -9835,7 +9845,7 @@ fn main(): Void {{
     });
 
     if let Err(error) = client.join().expect("HTTP/2 client must not panic") {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "HTTP/2 disconnect client failed: {error}; stdout: {}; stderr: {}",
@@ -9853,7 +9863,7 @@ fn main(): Void {{
             break;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            end_program(&mut child);
             let output = child.wait_with_output().unwrap();
             panic!(
                 "HTTP/2 server did not finish after peer disconnect; stdout: {}; stderr: {}",
@@ -10203,7 +10213,7 @@ fn main(): Void {{
         .join()
         .expect("HTTP/2 client thread should not panic");
     if let Err(error) = result {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "public HTTP/2 request failed: {error}; stdout: {}; stderr: {}",
@@ -10219,7 +10229,7 @@ fn main(): Void {{
             break;
         }
         if std::time::Instant::now() >= deadline {
-            let _ = child.kill();
+            end_program(&mut child);
             let output = child.wait_with_output().unwrap();
             panic!(
                 "HTTP/2 server did not finish after sibling completion; stdout: {}; stderr: {}",
@@ -10482,7 +10492,7 @@ fn main(): Void {{
         .join()
         .expect("HTTP/2 WebSocket peer should not panic");
     if let Err(error) = result {
-        let _ = child.kill();
+        end_program(&mut child);
         let output = child.wait_with_output().unwrap();
         panic!(
             "HTTP/2 WebSocket exchange failed: {error}; stdout: {}; stderr: {}",
@@ -16873,8 +16883,9 @@ fn main(): Void {
         String::from_utf8_lossy(&run.stderr)
     );
     assert_eq!(std::fs::read(&target).unwrap(), vec![b'x'; 256]);
-    assert!(project.join("src/copied").is_dir());
-    assert!(!project.join("src/copied/external-link").exists());
+    // A copy that fails leaves nothing behind.
+    assert!(!project.join("src/copied").exists());
+    assert_eq!(std::fs::read_dir(project.join("src")).unwrap().count(), 2);
 }
 
 #[cfg(unix)]
@@ -18734,7 +18745,7 @@ fn run_with_shared_value(project: &Path, home: &Path) -> String {
         String::from_utf8_lossy(&output.stdout),
         String::from_utf8_lossy(&output.stderr)
     );
-    String::from_utf8(output.stdout).unwrap()
+    normalize(&String::from_utf8(output.stdout).unwrap())
 }
 
 fn seed_shared_value_consent(project: &Path, home: &Path, requester: &str) {
@@ -18916,7 +18927,7 @@ fn a_dependency_native_call_never_runs_without_consent() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{:?} {stderr}", output.status);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "direct denied\n\
          closure denied\n\
          generic denied\n\
@@ -19209,7 +19220,7 @@ fn precompiled_packages_raise_their_own_native_failures() {
     let output = run_zirk(&root.join("app"), &home, &["run", "."]);
     expect_success(&output);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "E_DIVISION_BY_ZERO\nE_DIVISION_BY_ZERO\nE_DIVISION_BY_ZERO\n"
     );
 }
@@ -19224,7 +19235,7 @@ fn precompiled_read_with_consent_for(root: &Path, home: &Path, requester: &str) 
     seed_exact_test_consent_with_scopes(&root.join("app"), home, scopes);
     let output = run_zirk(&root.join("app"), home, &["run", "."]);
     expect_success(&output);
-    String::from_utf8_lossy(&output.stdout).into_owned()
+    normalize(&String::from_utf8_lossy(&output.stdout))
 }
 
 #[test]
@@ -21183,7 +21194,10 @@ fn a_void_static_method_of_an_imported_class_is_a_statement() {
         "{}",
         String::from_utf8_lossy(&output.stderr)
     );
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "imported\nopen\n");
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "imported\nopen\n"
+    );
 }
 
 /// The browser interpreter has no job handles, so this case is native only.
@@ -21231,7 +21245,7 @@ fn a_precompiled_package_keeps_its_names_apart_from_the_programs() {
 
     expect_success(&output);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "library\nprogram\nprogram label\n"
     );
 }
@@ -21254,7 +21268,10 @@ fn a_precompiled_package_and_the_program_compare_their_own_records() {
     let output = run_zirk(&root.join("app"), &home, &["run", "."]);
 
     expect_success(&output);
-    assert_eq!(String::from_utf8_lossy(&output.stdout), "true\ntrue\n");
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "true\ntrue\n"
+    );
 }
 
 #[test]
@@ -21330,7 +21347,7 @@ fn a_library_contract_is_recognized_beside_a_program_contract_of_its_name() {
 
     expect_success(&output);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "{\"x\":4}\na tag\n"
     );
 }
@@ -21815,7 +21832,7 @@ fn main(): Void {
         nix::unistd::Pid::from_raw(child.id() as i32),
         nix::sys::signal::Signal::SIGKILL,
     );
-    let _ = child.kill();
+    end_program(&mut child);
     let output = child.wait_with_output().unwrap();
     let stdout = normalize(&String::from_utf8_lossy(&output.stdout));
     let stderr = String::from_utf8_lossy(&output.stderr);
@@ -21998,7 +22015,7 @@ fn a_dependency_memory_operation_never_runs_without_consent() {
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(output.status.success(), "{:?} {stderr}", output.status);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "read denied\n\
          write denied\n\
          cast denied\n\
@@ -22028,7 +22045,7 @@ fn an_approved_dependency_memory_operation_runs() {
         String::from_utf8_lossy(&output.stderr)
     );
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "41\n7\n103\n41\n6\n5\ndecorated ran\n13\n12\n"
     );
 }
@@ -23258,7 +23275,7 @@ stdout.println("{i8s[0]} {i16s[0]} {~u8s[0]} {~u16s[0]} {!flags[1]} {~i8s[1]}");
             .output()
             .expect("run the compiler");
         assert_eq!(
-            String::from_utf8_lossy(&output.stdout),
+            normalize(&String::from_utf8_lossy(&output.stdout)),
             expected,
             "{}",
             String::from_utf8_lossy(&output.stderr)
@@ -23306,7 +23323,7 @@ both("after");
         .output()
         .expect("run the compiler");
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&String::from_utf8_lossy(&output.stdout)),
         "root self\nroot mutual\ntask self\ntask mutual\nafter self\nafter mutual\n",
         "{}",
         String::from_utf8_lossy(&output.stderr)

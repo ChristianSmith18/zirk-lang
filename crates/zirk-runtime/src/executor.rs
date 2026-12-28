@@ -422,14 +422,23 @@ fn drain_external_cancel_requests() {
     }
 }
 
+/// How long an idle executor can take to notice an OS signal, whose handler
+/// may only publish an atomic flag.
+const SIGNAL_POLL: Duration = Duration::from_millis(50);
+
 /// The executor thread waits here when it has nothing ready to run but a
-/// `parallel` region is still outstanding. `timeout` is a backstop; a
-/// [`notify_pool_event`] wakes it immediately.
+/// `parallel` region or an event from another thread is outstanding. `timeout`
+/// is a backstop; a [`notify_pool_event`] wakes it immediately.
 fn wait_pool_event(timeout: Duration) {
+    let deadline = Instant::now() + timeout;
     let (flag, cv) = &POOL_EVENT;
     let mut set = flag.lock().unwrap();
-    if !*set {
-        set = cv.wait_timeout(set, timeout).unwrap().0;
+    while !*set && !crate::host_signal::is_pending() {
+        let left = deadline.saturating_duration_since(Instant::now());
+        if left.is_zero() {
+            break;
+        }
+        set = cv.wait_timeout(set, left.min(SIGNAL_POLL)).unwrap().0;
     }
     *set = false;
 }
@@ -664,11 +673,10 @@ impl Executor {
         let tcb = self.registry.get_mut(task).expect("unknown branch");
         assert!(tcb.parent.is_none(), "branch already belongs to a scope");
         tcb.parent = Some(scope);
-        self.scopes
-            .get_mut(scope)
-            .expect("scope was checked above")
-            .branches
-            .push(task);
+        let unfinished = !tcb.state.is_terminal();
+        let scope = self.scopes.get_mut(scope).expect("scope was checked above");
+        scope.branches.push(task);
+        scope.unfinished += usize::from(unfinished);
     }
 
     /// Makes a timer job owned by `scope`. Ambient timers receive parent
@@ -678,11 +686,12 @@ impl Executor {
         let tcb = self.registry.get_mut(task).expect("unknown timer job");
         assert!(tcb.parent.is_none(), "timer job already belongs to a scope");
         tcb.parent = Some(scope);
-        self.scopes
-            .get_mut(scope)
-            .expect("scope was checked above")
-            .ambient_timers
-            .push(task);
+        let scope = self.scopes.get_mut(scope).expect("scope was checked above");
+        scope.ambient_timers.push(task);
+        // Closing a scope cancels its timers, also one that starts later.
+        if let Some(owner) = scope.closing.take() {
+            self.make_ready(owner);
+        }
     }
 
     /// Requests cooperative cancellation. Ordinary suspended branches are
@@ -974,6 +983,27 @@ impl Executor {
 
     /// A task reached a terminal state: record its outcome, wake its waiter,
     /// try to reclaim.
+    /// Resumes the owner of the scope of `task` when the scope is closing and
+    /// this end changes what the close has to do.
+    fn scope_branch_ended(&mut self, task: TaskId, state: TaskState) {
+        let Some(id) = self.registry.get(task).and_then(|tcb| tcb.parent) else {
+            return;
+        };
+        let Some(scope) = self.scopes.get_mut(id) else {
+            return;
+        };
+        if scope.ambient_timers.contains(&task) {
+            return;
+        }
+        scope.unfinished = scope.unfinished.saturating_sub(1);
+        let failed = scope.mode == ScopeMode::FailFast && state == TaskState::Failed;
+        if (failed || scope.unfinished == 0)
+            && let Some(owner) = scope.closing.take()
+        {
+            self.make_ready(owner);
+        }
+    }
+
     fn complete(&mut self, task: TaskId, outcome: TaskOutcome, state: TaskState) {
         debug_assert!(state.is_terminal());
         // Native network resources are scoped to their creating task. Close
@@ -1041,6 +1071,9 @@ impl Executor {
         }
         if let Some(waiter) = waiter {
             self.make_ready(waiter);
+        }
+        if was_nonterminal {
+            self.scope_branch_ended(task, state);
         }
         if let Some(job) = background_job
             && let Some(message) = background_failure
@@ -1534,6 +1567,20 @@ impl Executor {
         }
     }
 
+    /// How long to wait for an event of another thread: until the first timer
+    /// fires or the shutdown grace ends, and at most a minute.
+    fn idle_limit(&mut self) -> Duration {
+        let now = Instant::now();
+        let grace = self
+            .background_shutdown_deadline
+            .filter(|deadline| *deadline > now);
+        let next = self.timers.peek_deadline().into_iter().chain(grace).min();
+        let limit = Duration::from_secs(60);
+        next.map_or(limit, |deadline| {
+            deadline.saturating_duration_since(now).min(limit)
+        })
+    }
+
     fn wake_expired_timers(&mut self) {
         for (_timer, payload) in self.timers.poll_expired(Instant::now()) {
             let waiter = TaskId::from_bits(payload);
@@ -1727,35 +1774,14 @@ fn drive(terminate_on_deadline: bool) {
                 None if exec.all_tasks_terminal() && !regions_outstanding => {
                     NextStep::WaitPool(Duration::from_millis(1))
                 }
-                None if pool_shutdown_started => NextStep::WaitPool(Duration::from_secs(60)),
-                None if regions_outstanding => NextStep::WaitPool(Duration::from_secs(60)),
-                None if exec.has_external_pool_waiters() => NextStep::WaitPool(
-                    exec.timers
-                        .peek_deadline()
-                        .map_or(Duration::from_secs(60), |deadline| {
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .min(Duration::from_secs(60))
-                        }),
-                ),
-                None if exec.has_network_waiters() => NextStep::WaitNetwork(
-                    exec.timers
-                        .peek_deadline()
-                        .map_or(Duration::from_secs(60), |deadline| {
-                            deadline
-                                .saturating_duration_since(Instant::now())
-                                .min(Duration::from_secs(60))
-                        }),
-                ),
+                None if pool_shutdown_started => NextStep::WaitPool(exec.idle_limit()),
+                None if regions_outstanding => NextStep::WaitPool(exec.idle_limit()),
+                None if exec.has_external_pool_waiters() => NextStep::WaitPool(exec.idle_limit()),
+                None if exec.has_network_waiters() => NextStep::WaitNetwork(exec.idle_limit()),
                 None => {
-                    let timer_deadline = exec.timers.peek_deadline();
-                    let deadline = match (timer_deadline, exec.background_shutdown_deadline) {
-                        (Some(timer), Some(drain)) => Some(timer.min(drain)),
-                        (Some(timer), None) => Some(timer),
-                        (None, Some(drain)) => Some(drain),
-                        (None, None) => None,
-                    };
-                    match deadline {
+                    let timer = exec.timers.peek_deadline();
+                    let grace = exec.background_shutdown_deadline;
+                    match timer.into_iter().chain(grace).min() {
                         Some(deadline) => NextStep::SleepUntil(deadline),
                         None => NextStep::Unresolvable,
                     }
@@ -2384,6 +2410,20 @@ pub fn background_diagnostics_current() -> Vec<BackgroundDiagnostic> {
 /// executor runs everyone else first.
 pub fn yield_now() {
     suspend_current(WaitReason::Yielded);
+}
+
+/// Suspends the owner of `scope` until its close can advance: every branch
+/// ended, one failed in a fail-fast scope, or the owner was cancelled. Call it
+/// only after the close reported that it is pending.
+pub(crate) fn park_in_scope_exit(scope: ScopeId) {
+    let me = current_task();
+    with_exec(|exec| {
+        exec.scopes
+            .get_mut(scope)
+            .unwrap_or_else(|| fatal("unknown scope"))
+            .closing = Some(me);
+    });
+    suspend_current(WaitReason::ScopeExit);
 }
 
 /// Suspends the current branch inside a `parallel` region: it has submitted the
@@ -3661,6 +3701,77 @@ mod tests {
         let sibling_tcb = exec.registry.get(sibling).unwrap();
         assert!(sibling_tcb.cancel_requested);
         assert_eq!(sibling_tcb.state, TaskState::Ready);
+    }
+
+    /// Closes a scope as `zirk_rt_scope_exit` does, and counts how often the
+    /// owner looks at its branches.
+    fn close_scope_for_test(scope: ScopeId) -> (Option<usize>, usize) {
+        let mut turns = 0;
+        loop {
+            turns += 1;
+            match scope_exit_poll(scope) {
+                None => park_in_scope_exit(scope),
+                Some(failure) => return (failure, turns),
+            }
+        }
+    }
+
+    #[test]
+    fn a_closing_scope_does_not_run_while_its_branches_wait() {
+        run(|| {
+            let scope = scope_enter_current();
+            for millis in [30, 10, 20] {
+                let branch = spawn(move || {
+                    sleep(millis * 1_000_000);
+                    0
+                });
+                branch_register_current(scope, branch);
+            }
+            assert_eq!(close_scope_for_test(scope), (None, 2));
+            0
+        });
+    }
+
+    #[test]
+    fn a_failed_branch_ends_the_close_without_waiting_for_its_siblings() {
+        run(|| {
+            let scope = scope_enter_current();
+            let start = Instant::now();
+            let sibling = spawn(|| {
+                sleep(60_000_000_000);
+                0
+            });
+            branch_register_current(scope, sibling);
+            let failing = spawn(|| {
+                sleep(1_000_000);
+                std::panic::panic_any(BranchFailure(8));
+            });
+            branch_register_current(scope, failing);
+            assert_eq!(close_scope_for_test(scope).0, Some(8));
+            assert!(start.elapsed() < Duration::from_secs(30));
+            0
+        });
+    }
+
+    #[test]
+    fn a_timer_started_while_its_scope_closes_is_cancelled() {
+        run(|| {
+            let scope = scope_enter_current();
+            let branch = spawn(move || {
+                sleep(1_000_000);
+                let timer = spawn(|| {
+                    sleep(60_000_000_000);
+                    0
+                });
+                ambient_timer_register_current(scope, timer);
+                sleep(1_000_000);
+                assert!(task_cancel_requested(timer) || task_is_terminal(timer));
+                0
+            });
+            branch_register_current(scope, branch);
+            assert_eq!(close_scope_for_test(scope).0, None);
+            0
+        });
     }
 
     #[test]
