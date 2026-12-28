@@ -9,6 +9,7 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use zirk_runtime_core::display::{CONCEALED_FIELD_TAG, REDACTED};
 
@@ -34,6 +35,9 @@ struct ObjectBody {
 // this preserves class layout and reference identity while allowing an
 // `Object` view to carry additional properties safely.
 static CLASS_PROPERTIES: OnceLock<Mutex<HashMap<usize, ObjectBody>>> = OnceLock::new();
+/// Entries in [`CLASS_PROPERTIES`], so that marking takes its lock only when
+/// there is something to find. Written under that lock.
+static CLASS_PROPERTIES_LEN: AtomicUsize = AtomicUsize::new(0);
 
 fn class_properties() -> &'static Mutex<HashMap<usize, ObjectBody>> {
     CLASS_PROPERTIES.get_or_init(|| Mutex::new(HashMap::new()))
@@ -63,13 +67,14 @@ fn with_body<R>(
     }
     let mut sidecars = lock_class_properties();
     if create {
-        let body = sidecars
+        sidecars
             .entry(object as usize)
             .or_insert_with(|| ObjectBody {
                 properties: Vec::new(),
                 sealed: false,
             });
-        Some(f(body))
+        CLASS_PROPERTIES_LEN.store(sidecars.len(), Ordering::Relaxed);
+        sidecars.get_mut(&(object as usize)).map(f)
     } else {
         sidecars.get_mut(&(object as usize)).map(f)
     }
@@ -1998,6 +2003,8 @@ pub(crate) unsafe fn mark_properties(
     let descriptor = unsafe { crate::collector::object_descriptor(object) };
     let properties = if descriptor == object_descriptor() {
         unsafe { &*object_body(object) }.properties.clone()
+    } else if CLASS_PROPERTIES_LEN.load(Ordering::Relaxed) == 0 {
+        return;
     } else {
         lock_class_properties()
             .get(&(object as usize))
@@ -2012,14 +2019,21 @@ pub(crate) unsafe fn mark_properties(
     }
 }
 
-/// Release the sidecar associated with any swept class instance.
-pub(crate) fn owner_swept(object: *mut c_void) {
-    lock_class_properties().remove(&(object as usize));
+/// Releases the sidecar of every class instance the collector is about to
+/// reclaim. Called once per sweep, before any of them is freed.
+pub(crate) fn drop_dead_owners(is_dead: impl Fn(usize) -> bool) {
+    if CLASS_PROPERTIES_LEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut sidecars = lock_class_properties();
+    sidecars.retain(|&owner, _| !is_dead(owner));
+    CLASS_PROPERTIES_LEN.store(sidecars.len(), Ordering::Relaxed);
 }
 
 #[cfg(test)]
 pub(crate) fn reset_class_properties_for_tests() {
     lock_class_properties().clear();
+    CLASS_PROPERTIES_LEN.store(0, Ordering::Relaxed);
 }
 
 /// Called by the collector after validating a dynamic-value allocation.
@@ -2246,8 +2260,34 @@ mod tests {
             mark_properties(instance, &allocations, &mut |value| marked.push(value));
         }
         assert_eq!(marked, [property]);
-        owner_swept(instance);
+        drop_dead_owners(|owner| owner == instance as usize);
         assert_eq!(zirk_rt_object_length(instance), 0);
+    }
+
+    #[test]
+    fn a_collection_drops_the_sidecars_of_dead_instances_only() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::test_support::reset_state_for_tests();
+        crate::collector::test_support::set_threshold_for_tests(usize::MAX / 2);
+        let descriptor = crate::collector::descriptor_with_fields_for_tests(&[]);
+        let instance = || unsafe {
+            let owner = crate::memory::zirk_rt_alloc(crate::collector::HEADER_BYTES, WORD);
+            (owner as *mut *mut c_void).write(descriptor.as_ptr() as *mut c_void);
+            owner
+        };
+        let mut kept = instance();
+        let dropped = instance();
+        for owner in [kept, dropped] {
+            let value = crate::string::alloc_owned("value");
+            assert_eq!(zirk_rt_object_set(owner, key("name"), value), 0);
+        }
+        let mut roots = [(&raw mut kept).cast::<c_void>()];
+        unsafe { crate::collector::zirk_rt_push_frame(roots.as_mut_ptr(), 1) };
+        crate::collector::test_support::collect_for_tests();
+        crate::collector::zirk_rt_pop_frame();
+        assert_eq!(CLASS_PROPERTIES_LEN.load(Ordering::Relaxed), 1);
+        assert_eq!(zirk_rt_object_length(kept), 1);
+        crate::collector::test_support::reset_state_for_tests();
     }
 
     #[test]

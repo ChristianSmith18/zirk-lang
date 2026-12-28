@@ -51,7 +51,7 @@ use std::alloc::{Layout, dealloc};
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 #[path = "gc_mutex.rs"]
@@ -131,29 +131,49 @@ const SIZE_MASK: usize = !MARK_BIT;
 /// Raw descriptors used by dynamic array/list backing buffers. They are
 /// metadata rather than collector objects, so sweep must release them with
 /// the exact layout used at allocation time.
-static DYNAMIC_DESCRIPTORS: OnceLock<Mutex<HashMap<usize, Layout>>> = OnceLock::new();
+type DynamicDescriptors = HashMap<usize, Layout, std::hash::BuildHasherDefault<AddressHasher>>;
+static DYNAMIC_DESCRIPTORS: OnceLock<Mutex<DynamicDescriptors>> = OnceLock::new();
+
+/// Entries in [`DYNAMIC_DESCRIPTORS`], so that a sweep takes its lock only
+/// when there is something to find. Written under that lock.
+static DYNAMIC_DESCRIPTORS_LEN: AtomicUsize = AtomicUsize::new(0);
 
 pub(crate) fn register_dynamic_descriptor(pointer: *mut c_void, layout: Layout) {
-    DYNAMIC_DESCRIPTORS
-        .get_or_init(|| Mutex::new(HashMap::new()))
+    let mut descriptors = DYNAMIC_DESCRIPTORS
+        .get_or_init(Mutex::default)
         .lock()
-        .expect("dynamic descriptor registry poisoned")
-        .insert(pointer as usize, layout);
+        .expect("dynamic descriptor registry poisoned");
+    descriptors.insert(pointer as usize, layout);
+    DYNAMIC_DESCRIPTORS_LEN.store(descriptors.len(), Ordering::Relaxed);
 }
 
 pub(crate) unsafe fn release_dynamic_descriptor(pointer: *mut c_void) {
-    if pointer.is_null() {
+    // Every dead object comes through here, and most programs build no
+    // descriptor at all.
+    if pointer.is_null()
+        || pointer == string_descriptor()
+        || DYNAMIC_DESCRIPTORS_LEN.load(Ordering::Relaxed) == 0
+    {
         return;
     }
-    crate::array::release_union_layout(pointer);
-    let layout = DYNAMIC_DESCRIPTORS
-        .get_or_init(|| Mutex::new(HashMap::new()))
-        .lock()
-        .expect("dynamic descriptor registry poisoned")
-        .remove(&(pointer as usize));
+    let layout = {
+        let mut descriptors = DYNAMIC_DESCRIPTORS
+            .get_or_init(Mutex::default)
+            .lock()
+            .expect("dynamic descriptor registry poisoned");
+        let layout = descriptors.remove(&(pointer as usize));
+        DYNAMIC_DESCRIPTORS_LEN.store(descriptors.len(), Ordering::Relaxed);
+        layout
+    };
     if let Some(layout) = layout {
+        crate::array::release_union_layout(pointer);
         unsafe { dealloc(pointer as *mut u8, layout) };
     }
+}
+
+#[cfg(test)]
+pub(crate) fn dynamic_descriptor_count_for_tests() -> usize {
+    DYNAMIC_DESCRIPTORS_LEN.load(Ordering::Relaxed)
 }
 
 /// Word offset of a WeakCell's own single field — the target's address
@@ -1791,6 +1811,12 @@ fn sweep(list_head: *mut c_void, allocations: &mut AllocationSet) -> (*mut c_voi
     let mut survivors: *mut c_void = std::ptr::null_mut();
     let mut live_bytes = 0usize;
 
+    // Before anything is freed, so that no address is reused while a side
+    // table still speaks of the object that had it.
+    let is_dead = |owner: usize| allocations.contains(&owner) && !is_marked(owner as *mut c_void);
+    crate::exceptions::drop_dead_owners(is_dead);
+    crate::object::drop_dead_owners(is_dead);
+
     while !current.is_null() {
         let next_object = next_ptr(current);
 
@@ -1806,8 +1832,6 @@ fn sweep(list_head: *mut c_void, allocations: &mut AllocationSet) -> (*mut c_voi
             let size = unsafe { get_size(current) };
             let descriptor = unsafe { object_descriptor(current) };
             unsafe { release_dynamic_descriptor(descriptor) };
-            crate::exceptions::owner_swept(current);
-            crate::object::owner_swept(current);
             // A channel owns Rust collections after its three-word GC header.
             // Run their destructor before freeing the raw collector block.
             if std::ptr::eq(descriptor, crate::channel::channel_descriptor()) {

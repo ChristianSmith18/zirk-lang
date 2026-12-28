@@ -3,6 +3,7 @@
 use std::alloc::{Layout, alloc};
 use std::collections::HashMap;
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 
 const WORD: usize = std::mem::size_of::<usize>();
@@ -15,6 +16,10 @@ const _: () = assert!(LENGTH_OFFSET == 24 && DATA_OFFSET == 32);
 
 static ARRAY_UNION_LAYOUTS: OnceLock<Mutex<HashMap<usize, Box<[usize]>>>> = OnceLock::new();
 
+/// Entries in [`ARRAY_UNION_LAYOUTS`], so that marking and sweeping take its
+/// lock only when there is something to find. Written under that lock.
+static ARRAY_UNION_LAYOUTS_LEN: AtomicUsize = AtomicUsize::new(0);
+
 fn array_union_layouts() -> &'static Mutex<HashMap<usize, Box<[usize]>>> {
     ARRAY_UNION_LAYOUTS.get_or_init(|| Mutex::new(HashMap::new()))
 }
@@ -23,10 +28,14 @@ pub(crate) fn release_union_layout(descriptor: *mut c_void) {
     if descriptor.is_null() {
         return;
     }
-    array_union_layouts()
+    if ARRAY_UNION_LAYOUTS_LEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let mut layouts = array_union_layouts()
         .lock()
-        .expect("array union-layout registry poisoned")
-        .remove(&(descriptor as usize));
+        .expect("array union-layout registry poisoned");
+    layouts.remove(&(descriptor as usize));
+    ARRAY_UNION_LAYOUTS_LEN.store(layouts.len(), Ordering::Relaxed);
 }
 
 /// Descriptor for non-reference arrays: no GC fields to trace.
@@ -204,10 +213,11 @@ unsafe fn array_new_with_offsets_and_unions(
         let mut metadata = Vec::with_capacity(union_words.len() + 1);
         metadata.push(elem_size);
         metadata.extend_from_slice(union_words);
-        array_union_layouts()
+        let mut layouts = array_union_layouts()
             .lock()
-            .expect("array union-layout registry poisoned")
-            .insert(descriptor as usize, metadata.into_boxed_slice());
+            .expect("array union-layout registry poisoned");
+        layouts.insert(descriptor as usize, metadata.into_boxed_slice());
+        ARRAY_UNION_LAYOUTS_LEN.store(layouts.len(), Ordering::Relaxed);
     }
     unsafe { write_usize(object, LENGTH_OFFSET, capacity) };
     object
@@ -219,6 +229,9 @@ pub(crate) unsafe fn mark_union_entries(
     descriptor: *mut c_void,
     mark: &mut dyn FnMut(*mut c_void),
 ) {
+    if ARRAY_UNION_LAYOUTS_LEN.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let layouts = array_union_layouts()
         .lock()
         .expect("array union-layout registry poisoned");
@@ -705,6 +718,25 @@ mod tests {
             );
         }
         crate::zirk_rt_pop_frame();
+        crate::collector::reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_collection_releases_the_descriptor_of_a_dead_array() {
+        let _guard = crate::collector::test_support::test_guard();
+        crate::collector::reset_state_for_tests();
+        let before = crate::collector::dynamic_descriptor_count_for_tests();
+        let offsets = [0];
+        unsafe { zirk_rt_array_new_with_layout(2, WORD, WORD, offsets.as_ptr(), offsets.len()) };
+        assert_eq!(
+            crate::collector::dynamic_descriptor_count_for_tests(),
+            before + 1
+        );
+        crate::collector::collect_for_tests();
+        assert_eq!(
+            crate::collector::dynamic_descriptor_count_for_tests(),
+            before
+        );
         crate::collector::reset_state_for_tests();
     }
 }
