@@ -19606,7 +19606,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         function
     }
 
-    /// Reads the length every array object holds after its header.
+    /// Reads the length every array object holds after its header. The runtime
+    /// writes it when it creates the array and never again.
     fn load_array_length(
         &self,
         builder: &Builder<'ctx>,
@@ -19623,10 +19624,21 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             )
         }
         .expect("length address");
-        builder
+        let length = builder
             .build_load(word, address, "array_length")
             .expect("read the length")
-            .into_int_value()
+            .into_int_value();
+        // No operation changes the length of an array, so one read serves every
+        // access that follows, whatever is written in between.
+        length
+            .as_instruction()
+            .expect("a load")
+            .set_metadata(
+                self.context.metadata_node(&[]),
+                self.context.get_kind_id("invariant.load"),
+            )
+            .expect("metadata on a load");
+        length
     }
 
     fn pop_gc_frame(&self) {
