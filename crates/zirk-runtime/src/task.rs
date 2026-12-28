@@ -323,6 +323,8 @@ pub struct TaskControlBlock {
     /// Cooperative-cancellation flag; read at safe points by the
     /// structured-tasks change.
     pub cancel_requested: bool,
+    /// Held from the request until the task ends.
+    pub(crate) pending_cancel: Option<crate::executor::PendingCancel>,
     /// This timer-backed task owns a TimerService capacity reservation until
     /// terminal completion, including periodic callback gaps.
     pub timer_reservation: bool,
@@ -355,6 +357,7 @@ impl TaskControlBlock {
             waiter: None,
             wait: WaitReason::None,
             cancel_requested: false,
+            pending_cancel: None,
             timer_reservation: false,
             promote_cancel_cleanup_failure: false,
             cancel_cleanup_failure: None,
