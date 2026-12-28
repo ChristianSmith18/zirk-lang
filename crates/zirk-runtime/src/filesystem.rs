@@ -1690,7 +1690,8 @@ fn open_new_file_nofollow(
     #[cfg(unix)]
     {
         use cap_std::fs::OpenOptionsExt;
-        options.custom_flags(libc::O_NOFOLLOW);
+        // Private until `copy_mode` gives it the mode of its source.
+        options.custom_flags(libc::O_NOFOLLOW).mode(0o600);
     }
     #[cfg(windows)]
     {
@@ -1699,6 +1700,36 @@ fn open_new_file_nofollow(
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
     }
     directory.open_with(name, &options).map_err(map_io)
+}
+
+/// Creates a directory that stays private until `copy_mode` gives it the mode
+/// of its source.
+fn create_private_directory(parent: &Dir, name: &std::ffi::OsStr) -> Result<(), FsError> {
+    #[cfg(unix)]
+    {
+        use cap_std::fs::DirBuilderExt;
+        let mut builder = cap_std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        parent.create_dir_with(name, &builder).map_err(map_io)
+    }
+    #[cfg(not(unix))]
+    parent.create_dir(name).map_err(map_io)
+}
+
+/// Gives an open file or directory the access mode of `source`. Set-id and
+/// sticky bits are not carried to a new entry.
+#[cfg(unix)]
+fn copy_mode(
+    source: &cap_std::fs::Metadata,
+    destination: &impl std::os::fd::AsRawFd,
+) -> Result<(), FsError> {
+    use cap_std::fs::PermissionsExt;
+    let mode = source.permissions().mode() & 0o777;
+    // SAFETY: the descriptor is owned by `destination` for this call.
+    if unsafe { libc::fchmod(destination.as_raw_fd(), mode as libc::mode_t) } != 0 {
+        return Err(map_io(io::Error::last_os_error()));
+    }
+    Ok(())
 }
 
 // Keep per-tree budgets, scopes, and accounting visible at each recursive
@@ -1761,7 +1792,7 @@ fn copy_directory_tree(
                 "directory.copy.destination",
                 FilesystemScopeExtent::Descendants,
             )?;
-            destination.create_dir(&name).map_err(map_io)?;
+            create_private_directory(destination, &name)?;
             let destination_child = destination.open_dir_nofollow(&name).map_err(map_io)?;
             copy_directory_tree(
                 &source_child,
@@ -1841,7 +1872,12 @@ fn copy_directory_tree(
             return Err(FsError::Limit);
         }
         *copied_bytes = copied_bytes.checked_add(copied).ok_or(FsError::Limit)?;
+        #[cfg(unix)]
+        copy_mode(&expected, &output)?;
     }
+    // Last, because the source may not allow writing in its directory.
+    #[cfg(unix)]
+    copy_mode(&source.dir_metadata().map_err(map_io)?, destination)?;
     Ok(())
 }
 
@@ -1985,10 +2021,7 @@ fn copy_directory(
         "directory.copy.destination",
         FilesystemScopeExtent::Descendants,
     )?;
-    destination
-        .parent
-        .create_dir(&destination.name)
-        .map_err(map_io)?;
+    create_private_directory(&destination.parent, &destination.name)?;
     let destination_root = destination
         .parent
         .open_dir_nofollow(&destination.name)
@@ -3920,6 +3953,13 @@ fn append_to_path(path: &str, bytes: &[u8]) -> Result<(), FsError> {
 fn atomic_write(path: &str, bytes: &[u8]) -> Result<(), FsError> {
     let resolved = resolve_authorized(path, "filesystem.write", true)?;
     let scope = path_scope(&resolved.canonical)?;
+    // The new content is as private as the file it replaces, from the start.
+    #[cfg(unix)]
+    let replaced = resolved
+        .parent
+        .symlink_metadata(&resolved.name)
+        .ok()
+        .filter(cap_std::fs::Metadata::is_file);
     let temporary_name = loop {
         let sequence = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
         let candidate = format!(".zirk-tmp-{}-{sequence}", std::process::id());
@@ -3929,12 +3969,21 @@ fn atomic_write(path: &str, bytes: &[u8]) -> Result<(), FsError> {
         {
             use cap_std::fs::OpenOptionsExt;
             options.custom_flags(libc::O_NOFOLLOW);
+            if replaced.is_some() {
+                options.mode(0o600);
+            }
         }
         authorize("filesystem.write", &scope)?;
         match resolved.parent.open_with(&candidate, &options) {
             Ok(mut file) => {
                 let write = authorize("filesystem.write", &scope)
-                    .and_then(|()| file.write_all(bytes).map_err(map_io))
+                    .and_then(|()| file.write_all(bytes).map_err(map_io));
+                #[cfg(unix)]
+                let write = write.and_then(|()| match &replaced {
+                    Some(replaced) => copy_mode(replaced, &file),
+                    None => Ok(()),
+                });
+                let write = write
                     .and_then(|()| authorize("filesystem.write", &scope))
                     .and_then(|()| file.sync_all().map_err(map_io));
                 if let Err(error) = write {
@@ -4029,6 +4078,19 @@ fn set_readonly(path: &str, readonly: bool) -> Result<(), FsError> {
     resolved.metadata = Some(std::fs::symlink_metadata(&resolved.canonical).map_err(map_io)?);
     let file = open_resolved(&resolved, true, false, false, false)?;
     let mut permissions = file.metadata().map_err(map_io)?.permissions();
+    #[cfg(unix)]
+    {
+        use cap_std::fs::PermissionsExt;
+        // Only the owner gets write access back; `set_readonly(false)` would
+        // give it to everyone.
+        let mode = permissions.mode();
+        permissions.set_mode(if readonly {
+            mode & !0o222
+        } else {
+            mode | 0o200
+        });
+    }
+    #[cfg(not(unix))]
     permissions.set_readonly(readonly);
     authorize_operation(
         "filesystem.write",

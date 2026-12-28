@@ -134,16 +134,7 @@ impl<'a> Staged<'a> {
 
     fn set_permissions_of(&self, source: &cap_std::fs::Metadata) -> Result<(), FsError> {
         #[cfg(unix)]
-        {
-            use cap_std::fs::PermissionsExt;
-            use std::os::fd::AsRawFd;
-            // Set-id and sticky bits are not carried to a new file.
-            let mode = source.permissions().mode() & 0o777;
-            // SAFETY: the descriptor is owned by `self.file` for this call.
-            if unsafe { libc::fchmod(self.file.as_raw_fd(), mode as libc::mode_t) } != 0 {
-                return Err(map_io(io::Error::last_os_error()));
-            }
-        }
+        super::copy_mode(source, &self.file)?;
         #[cfg(not(unix))]
         self.file
             .set_permissions(source.permissions())
