@@ -1483,6 +1483,26 @@ fn a_reference_typed_local_is_pushed_as_a_gc_root() {
     );
 }
 
+#[test]
+fn an_array_access_and_a_loop_poll_call_nothing_while_all_is_well() {
+    let ir = llvm_ir(
+        "fn total(values: Array<Int64>): Int64 {
+             mut sum: Int64 = 0;
+             for mut i: Int64 = 0; i < values.length; i++ { sum = sum + values[i]; }
+             return sum;
+         }
+         fn main(): Void { }",
+    );
+    let body = function_body(&ir, "zk_total");
+    for symbol in ["zirk_rt_array_element", "zirk_rt_array_length"] {
+        assert!(!body.contains(symbol), "`{symbol}` is inline:\n{body}");
+    }
+    assert!(
+        body.contains("call void @zirk_rt_index_out_of_bounds"),
+        "{body}"
+    );
+}
+
 // --- Exact base-ten `Decimal` ---------------------------------------------
 
 #[test]

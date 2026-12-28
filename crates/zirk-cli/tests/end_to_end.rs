@@ -19264,6 +19264,39 @@ fn collections_structural_positions_are_checked() {
     }
 }
 
+/// Array accesses are checked by the generated code itself: an index past
+/// either end stops the program, at any element size, before it is used.
+#[test]
+fn array_positions_are_checked_at_both_ends() {
+    for (name, element, access) in [
+        ("read_past", "Int32", "stdout.println(a[2]);"),
+        ("read_before", "Int32", "stdout.println(a[-3]);"),
+        (
+            "write_past",
+            "UInt8",
+            "a[2] = a[0]; stdout.println(\"changed\");",
+        ),
+        (
+            "write_before",
+            "Int64",
+            "a[-3] = a[0]; stdout.println(\"changed\");",
+        ),
+    ] {
+        let source = format!(
+            "import {{ stdout }} from std.io;\n\
+             fn main(): Void {{ inmut a: Array<{element}> = [1, 2]; {access} }}\nmain();\n"
+        );
+        let output = zirk_with_env(&source, name, &[]);
+        assert_ne!(output.status, 0, "{name}: {}", output.stdout);
+        assert!(output.stdout.is_empty(), "{name}: {}", output.stdout);
+        assert!(
+            output.stderr.contains("index out of bounds"),
+            "{name}: {}",
+            output.stderr
+        );
+    }
+}
+
 /// Runs a project that holds the given network permissions.
 fn run_network_fixture(name: &str, permissions: &str, source: String) -> (PathBuf, PathBuf) {
     let project = workspace(name);

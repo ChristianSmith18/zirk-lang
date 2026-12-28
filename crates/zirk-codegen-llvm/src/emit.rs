@@ -1187,6 +1187,11 @@ const CALLABLE_FUNCTION_FIELD: u32 = 0;
 const CALLABLE_CAPTURE_FIELD: u32 = 1;
 const CALLABLE_DISPATCH_FIELD: u32 = 2;
 
+/// Where `zirk-runtime` keeps an array's length and its first element, past
+/// the object header. The runtime asserts the same two numbers.
+const ARRAY_LENGTH_OFFSET: u64 = 24;
+const ARRAY_DATA_OFFSET: u64 = 32;
+
 /// The capture block returned by `zirk_rt_alloc_callable` starts with the
 /// same three-word GC header as every object (`crate::collector` design D1);
 /// the actual captured values follow.
@@ -14554,6 +14559,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
 
             // `array.length` / `list.length`.
+            ir::InstKind::ArrayLength(receiver)
+                if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) =>
+            {
+                let receiver = self.operand(*receiver).into_pointer_value();
+                Some(self.array_length(receiver).into())
+            }
             ir::InstKind::ArrayLength(receiver) => {
                 let receiver = self.operand(*receiver).into_pointer_value();
                 let call = self
@@ -14675,28 +14686,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::ArrayListLoad { receiver, index } => {
                 let element = instruction.ty;
                 let receiver_value = self.operand(*receiver);
-                let function = if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) {
-                    self.runtime.array_element
-                } else {
-                    self.runtime.list_element
-                };
-                let elem_size = self.byte_size_of(element);
-                let ptr = self
-                    .builder
-                    .build_call(
-                        function,
-                        &[
-                            receiver_value.into_pointer_value().into(),
-                            self.operand(*index).into_int_value().into(),
-                            elem_size.into(),
-                        ],
-                        "array_list_elem_ptr",
-                    )
-                    .expect("array/list element pointer")
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("element pointer")
-                    .into_pointer_value();
+                let ptr = self.element_address(
+                    self.value_types[&receiver.0],
+                    receiver_value.into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(element),
+                );
                 let llvm_element = self.llvm_type(element).expect("an element is never Void");
                 Some(
                     self.builder
@@ -14714,28 +14709,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value_operand = self.operand(*value);
                 let element_ty = self.value_types[&value.0];
                 let receiver_value = self.operand(*receiver);
-                let function = if matches!(self.value_types[&receiver.0], ir::IrType::Array(_)) {
-                    self.runtime.array_element
-                } else {
-                    self.runtime.list_element
-                };
-                let elem_size = self.byte_size_of(element_ty);
-                let ptr = self
-                    .builder
-                    .build_call(
-                        function,
-                        &[
-                            receiver_value.into_pointer_value().into(),
-                            self.operand(*index).into_int_value().into(),
-                            elem_size.into(),
-                        ],
-                        "array_list_elem_ptr",
-                    )
-                    .expect("array/list element pointer")
-                    .try_as_basic_value()
-                    .basic()
-                    .expect("element pointer")
-                    .into_pointer_value();
+                let ptr = self.element_address(
+                    self.value_types[&receiver.0],
+                    receiver_value.into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(element_ty),
+                );
                 self.builder
                     .build_store(ptr, value_operand)
                     .expect("array/list store");
@@ -19397,6 +19376,108 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             (&answer, ask),
         ]);
         result.as_basic_value().into_int_value()
+    }
+
+    /// The address of `receiver[index]`; a negative index counts from the
+    /// end, and one outside the collection ends the program.
+    ///
+    /// An array never changes length or moves its elements, so its check is
+    /// made here. A list can do both, and asks the runtime.
+    fn element_address(
+        &self,
+        receiver_ty: ir::IrType,
+        receiver: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+        element_size: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        if !matches!(receiver_ty, ir::IrType::Array(_)) {
+            return self
+                .builder
+                .build_call(
+                    self.runtime.list_element,
+                    &[receiver.into(), index.into(), element_size.into()],
+                    "list_elem_ptr",
+                )
+                .expect("list element pointer")
+                .try_as_basic_value()
+                .basic()
+                .expect("element pointer")
+                .into_pointer_value();
+        }
+        let word = self.context.i64_type();
+        let byte = self.context.i8_type();
+        let at = |offset: IntValue<'ctx>, name: &str| {
+            // SAFETY: callers only pass offsets inside the array object.
+            unsafe {
+                self.builder
+                    .build_gep(byte, receiver, &[offset], name)
+                    .expect("offset into an array")
+            }
+        };
+        let length = self.array_length(receiver);
+        let negative = self
+            .builder
+            .build_int_compare(IntPredicate::SLT, index, word.const_zero(), "negative")
+            .expect("test the index sign");
+        let from_end = self
+            .builder
+            .build_int_add(length, index, "from_end")
+            .expect("index from the end");
+        let index = self
+            .builder
+            .build_select(negative, from_end, index, "element_index")
+            .expect("choose the index")
+            .into_int_value();
+        // Unsigned, so an index still below zero is out of bounds too.
+        let outside = self
+            .builder
+            .build_int_compare(IntPredicate::UGE, index, length, "outside")
+            .expect("test the bounds");
+        let function = self
+            .builder
+            .get_insert_block()
+            .and_then(|block| block.get_parent())
+            .expect("an element access is inside a function");
+        let fail = self.context.append_basic_block(function, "index.outside");
+        let inside = self.context.append_basic_block(function, "index.inside");
+        self.builder
+            .build_conditional_branch(outside, fail, inside)
+            .expect("branch on the bounds");
+        self.builder.position_at_end(fail);
+        self.builder
+            .build_call(self.runtime.index_out_of_bounds, &[], "")
+            .expect("report the index");
+        self.builder.build_unreachable().expect("never returns");
+        self.builder.position_at_end(inside);
+        let offset = self
+            .builder
+            .build_int_mul(index, element_size, "element_bytes")
+            .expect("element offset");
+        let data = at(word.const_int(ARRAY_DATA_OFFSET, false), "array_data");
+        // SAFETY: the index was just checked against the length.
+        unsafe {
+            self.builder
+                .build_gep(byte, data, &[offset], "element")
+                .expect("element address")
+        }
+    }
+
+    fn array_length(&self, array: PointerValue<'ctx>) -> IntValue<'ctx> {
+        let word = self.context.i64_type();
+        // SAFETY: every array object holds its length at this offset.
+        let address = unsafe {
+            self.builder.build_gep(
+                self.context.i8_type(),
+                array,
+                &[word.const_int(ARRAY_LENGTH_OFFSET, false)],
+                "array_length_address",
+            )
+        }
+        .expect("length address");
+        self.builder
+            .build_load(word, address, "array_length")
+            .expect("read the length")
+            .into_int_value()
     }
 
     fn pop_gc_frame(&self) {
