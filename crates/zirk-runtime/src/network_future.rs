@@ -33,7 +33,7 @@ fn runtime() -> &'static tokio::runtime::Runtime {
 }
 
 /// A native protocol operation polled by the bounded Tokio reactor instead
-/// of on a 128 KiB Zirk task stack. Dropping the owner future aborts the Tokio
+/// of on a Zirk task stack. Dropping the owner future aborts the Tokio
 /// operation, so cancellation cannot leave a detached handshake running.
 pub(crate) struct ReactorTask<T>(JoinHandle<T>);
 

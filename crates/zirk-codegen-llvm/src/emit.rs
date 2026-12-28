@@ -19390,8 +19390,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.query_when(below, self.runtime.stack_check, &[cell.into()])
     }
 
-    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
-    /// which the generated code reads itself.
     /// Parks for a collection only while one is being requested.
     fn safepoint_poll(&self) {
         let function = self
@@ -19433,6 +19431,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         self.builder.position_at_end(done);
     }
 
+    /// A yes-or-no question to the runtime that is "no" while `flag` is zero,
+    /// which the generated code reads itself.
     fn flag_guarded_query(
         &self,
         flag: GlobalValue<'ctx>,

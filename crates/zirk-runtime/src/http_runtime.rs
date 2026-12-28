@@ -944,7 +944,7 @@ fn begin_decoding(
     let (sender, receiver) = tokio::sync::mpsc::channel(2);
     // Codec constructors can allocate substantial state (notably miniz's
     // inflater). Construct them on the native reactor stack, never on a Zirk
-    // task's fixed 128 KiB stack.
+    // task's fixed stack.
     let worker = crate::network_future::spawn_on_reactor(async move {
         let (input, compressed_bytes) = HttpBodyReader::new(body);
         let mut decoder = decoder_stack(

@@ -37,10 +37,13 @@
 //! task only ever resumes from inside its own last suspend call, whenever any
 //! task is running that pointer refers to *its* handle.
 
-/// Default scheduler-task stack size, in bytes. Fixed at 128 KiB and not
-/// user-configurable in this phase (design decision 1.4). A per-task size and
-/// a hardware guard-page scheme are tracked as follow-up.
-pub const DEFAULT_TASK_STACK_BYTES: usize = 128 * 1024;
+/// Default scheduler-task stack size, in bytes. Not user-configurable in this
+/// phase (design decision 1.4).
+///
+/// This is address space: a page takes memory once a task reaches it. The room
+/// kept below the stack limit is a quarter of it, which has to hold the frame
+/// that fails the check, and unoptimized frames are large.
+pub const DEFAULT_TASK_STACK_BYTES: usize = 1024 * 1024;
 
 /// Result of resuming a [`TaskContext`].
 #[derive(Debug, PartialEq, Eq)]
