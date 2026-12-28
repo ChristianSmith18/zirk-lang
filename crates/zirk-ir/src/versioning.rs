@@ -79,6 +79,9 @@ struct Range {
     blocks: BTreeSet<BlockId>,
     /// The comparison of the header for a walk upwards.
     within: ValueId,
+    /// The end of the range, and whether it is one of its values.
+    end: SlotId,
+    inclusive: bool,
     /// The blocks that end by choosing the direction and by testing that the
     /// type has a next value, and where each goes when walking upwards.
     direction: (BlockId, BlockId),
@@ -143,11 +146,13 @@ fn range_at(function: &Function, header: BlockId) -> Option<Range> {
         return None;
     };
     let forward = loaded(header, forward)?;
-    let (BinaryOp::Lt | BinaryOp::LtEq, counter, bound) = binary(header, within)? else {
+    let (comparison @ (BinaryOp::Lt | BinaryOp::LtEq), counter, bound) = binary(header, within)?
+    else {
         return None;
     };
+    let end = loaded(header, bound)?;
     let induction = loaded(header, counter)?;
-    if !named(forward, "<range forward>") || !named(loaded(header, bound)?, "<range end>") {
+    if !named(forward, "<range forward>") || !named(end, "<range end>") {
         return None;
     }
 
@@ -202,6 +207,8 @@ fn range_at(function: &Function, header: BlockId) -> Option<Range> {
     Some(Range {
         header,
         within: within.0,
+        end,
+        inclusive: comparison == BinaryOp::LtEq,
         direction: (direction, ascending),
         room: (ascending, go_on),
         amount: (go_on, amount),
@@ -358,6 +365,43 @@ fn specialize(function: &mut Function, range: &Range) -> BlockId {
         },
         IrType::Boolean,
     );
+    // The copy does not test that the type has a next value. A turn below an
+    // end it stops short of always has one; so has a turn up to an end it
+    // includes, unless that end is the last value.
+    let common = match ty {
+        IrType::Int(width) if range.inclusive => {
+            let ignored = if width.signed() { 1 } else { 0 };
+            let last = push(
+                InstKind::ConstInt((u128::MAX >> (128 - width.bits() + ignored)) as i128),
+                ty,
+            );
+            let end = push(InstKind::Load(range.end), ty);
+            let is_last = push(
+                InstKind::Binary {
+                    op: BinaryOp::Eq,
+                    left: end,
+                    right: last,
+                },
+                IrType::Boolean,
+            );
+            let before_last = push(
+                InstKind::Unary {
+                    op: UnaryOp::Not,
+                    operand: is_last,
+                },
+                IrType::Boolean,
+            );
+            push(
+                InstKind::Binary {
+                    op: BinaryOp::And,
+                    left: common,
+                    right: before_last,
+                },
+                IrType::Boolean,
+            )
+        }
+        _ => common,
+    };
     function.blocks.push(Block {
         id: entry,
         instructions,

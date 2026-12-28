@@ -23673,7 +23673,7 @@ fn spread(a: Array<Float64>, first: Int64, last: Int64, step: Int64): Void {
     mut s: Float64 = 0.0f;
     mut at: Int64 = -1;
     try {
-        for i in {first}..={last}..{step} {
+        for i in {first}..={last}:{step} {
             at = i;
             s = s + a[i];
         }
@@ -23894,4 +23894,138 @@ main();
         assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
         assert_eq!(run(&["--release"]), checked, "{call}");
     }
+}
+
+#[test]
+fn range_loops_at_the_edges_of_their_type_walk_the_same_in_release() {
+    let types: [(&str, i128, i128); 6] = [
+        ("Int8", i8::MIN.into(), i8::MAX.into()),
+        ("UInt8", 0, u8::MAX.into()),
+        ("Int16", i16::MIN.into(), i16::MAX.into()),
+        ("Int32", i32::MIN.into(), i32::MAX.into()),
+        ("Int64", i64::MIN.into(), i64::MAX.into()),
+        ("UInt64", 0, u64::MAX.into()),
+    ];
+    let mut functions = String::new();
+    let mut calls = String::new();
+    for (ty, _, _) in types {
+        // The place of this turn above `base`, read in an array.
+        let at = if ty == "UInt64" {
+            "Int64(i - base)"
+        } else {
+            "Int64(i) - Int64(base)"
+        };
+        for (name, range) in [
+            ("closed", "{lo}..={hi}"),
+            ("open", "{lo}..{hi}"),
+            ("strided", "{lo}..={hi}:{stride}"),
+        ] {
+            functions.push_str(&format!(
+                "fn {name}_{ty}(a: Array<Int64>, lo: {ty}, hi: {ty}, base: {ty}, stride: {ty}): Void {{\n    \
+                     mut s: Int64 = 0;\n    \
+                     mut turns: Int64 = 0;\n    \
+                     for i in {range} {{\n        \
+                         s = s + a[3] + a[{at}];\n        \
+                         turns = turns + 1;\n    \
+                     }}\n    \
+                     stdout.println(\"{name} {ty} {{lo}} {{hi}} {{turns}} {{s}}\");\n\
+                 }}\n"
+            ));
+        }
+    }
+    for (ty, lowest, highest) in types {
+        let signed = lowest < 0;
+        // `MIN` has no literal of its own in every type.
+        let value = |v: i128| {
+            if v == lowest && signed {
+                format!("{ty}.MIN")
+            } else if v == highest {
+                format!("{ty}.MAX")
+            } else {
+                v.to_string()
+            }
+        };
+        let mut case = 0;
+        let mut call = |name: &str, lo: i128, hi: i128, stride: i128| {
+            // The longest walks do not fit in the narrowest types.
+            if lo.min(hi) < lowest || lo.max(hi) > highest {
+                return;
+            }
+            case += 1;
+            let base = lo.min(hi);
+            calls.push_str(&format!(
+                "if true {{\n    \
+                     inmut lo{case}: {ty} = {};\n    \
+                     inmut hi{case}: {ty} = {};\n    \
+                     inmut base{case}: {ty} = {};\n    \
+                     inmut stride{case}: {ty} = {stride};\n    \
+                     {name}_{ty}(a, lo{case}, hi{case}, base{case}, stride{case});\n\
+                 }}\n",
+                value(lo),
+                value(hi),
+                value(base),
+            ));
+        };
+        let two = if signed { -2 } else { 2 };
+        for turns in [1, 5, 11, 12, 13, 30, 64, 65, 200] {
+            for end in [highest, highest - 1] {
+                call("closed", end - (turns - 1), end, 1);
+                call("open", end - turns, end, 1);
+            }
+        }
+        for turns in [1, 13, 65, 200] {
+            // Downwards from the top and to the bottom, and upwards from it.
+            call(
+                "closed",
+                highest,
+                highest - (turns - 1),
+                if signed { -1 } else { 1 },
+            );
+            call(
+                "closed",
+                lowest + (turns - 1),
+                lowest,
+                if signed { -1 } else { 1 },
+            );
+            call("closed", lowest, lowest + (turns - 1), 1);
+            call("strided", highest - 2 * turns, highest, 2);
+            call("strided", highest - (2 * turns - 1), highest, 2);
+            // An unsigned stride cannot say "two, downwards".
+            if signed {
+                call("strided", highest, highest - 2 * turns, two);
+                call("strided", lowest + 2 * turns, lowest, two);
+                call("strided", lowest + (2 * turns - 1), lowest, two);
+            }
+            call("strided", lowest, lowest + 2 * turns, 2);
+        }
+        call("open", highest, highest, 1);
+        call("closed", highest, highest, 1);
+        call("open", lowest, lowest, 1);
+        call("closed", lowest, lowest, 1);
+    }
+    let source = format!(
+        "import {{ stdout }} from std.io;\n{functions}fn main(): Void {{\n    \
+             inmut a: Array<Int64> = Array(512);\n    \
+             for mut i: Int64 = 0; i < 512; i++ {{\n        a[i] = i;\n    }}\n\
+             {calls}}}\nmain();\n"
+    );
+
+    let dir = workspace("range_edges");
+    write_entry(dir.join("edges.zrk"), source).expect("write the program");
+    let run = |extra: &[&str]| {
+        let output = TestCommand::new(compiler())
+            .args(["run", "edges.zrk"])
+            .args(extra)
+            .current_dir(&dir)
+            .output()
+            .expect("run the compiler");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let checked = run(&[]);
+    assert_eq!(checked.0, Some(0), "{checked:?}");
+    assert_eq!(run(&["--release"]), checked);
 }
