@@ -17,6 +17,7 @@
 
 mod c_abi;
 mod emit;
+mod recursion;
 mod roots;
 mod runtime;
 
@@ -507,7 +508,7 @@ pub fn compile_to_object_with_optimization(
         .boxed());
     }
     let context = inkwell::context::Context::create();
-    let llvm = emit(&context, module, name);
+    let llvm = emit::emit_for_optimization(&context, module, name);
     emit_object_for_host_with_optimization(&llvm, output, optimization)
 }
 

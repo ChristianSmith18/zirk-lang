@@ -23265,3 +23265,50 @@ stdout.println("{i8s[0]} {i16s[0]} {~u8s[0]} {~u16s[0]} {!flags[1]} {~i8s[1]}");
         );
     }
 }
+
+/// An optimized build hands the stack limit from one recursive activation to
+/// the next; exhaustion is still an error that can be caught, on the root stack
+/// and on a task's, for a function that calls itself and for two that call each
+/// other.
+#[test]
+fn optimized_recursion_still_reports_stack_exhaustion() {
+    let source = r#"
+import { stdout } from std.io;
+
+fn down(n: Int64): Int64 { return down(n + 1) + 1; }
+fn ping(n: Int64): Int64 { return pong(n + 1) + 1; }
+fn pong(n: Int64): Int64 { return ping(n + 1) + 1; }
+
+fn both(label: String): Void {
+    try {
+        stdout.println(down(0));
+    } catch StackOverflowError(e) {
+        stdout.println("{label} self");
+    }
+    try {
+        stdout.println(ping(0));
+    } catch StackOverflowError(e) {
+        stdout.println("{label} mutual");
+    }
+}
+
+both("root");
+concurrent {
+    spawn both("task");
+}
+both("after");
+"#;
+    let dir = workspace("optimized_stack_exhaustion");
+    write_entry(dir.join("stack.zrk"), source).expect("write the program");
+    let output = TestCommand::new(compiler())
+        .args(["run", "stack.zrk", "--release"])
+        .current_dir(&dir)
+        .output()
+        .expect("run the compiler");
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "root self\nroot mutual\ntask self\ntask mutual\nafter self\nafter mutual\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}

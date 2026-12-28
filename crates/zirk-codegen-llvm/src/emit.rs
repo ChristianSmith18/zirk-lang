@@ -266,7 +266,7 @@ fn callable_dispatch_signature<'ctx>(
 
 /// Translates an IR module into an LLVM module.
 pub fn emit<'ctx>(context: &'ctx Context, module: &ir::Module, name: &str) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None)
+    emit_inner(context, module, name, None, false)
 }
 
 /// Translates an IR module into LLVM IR and attaches source-level DWARF data.
@@ -280,7 +280,17 @@ pub fn emit_with_sources<'ctx>(
     name: &str,
     sources: &SourceMap,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, Some(sources))
+    emit_inner(context, module, name, Some(sources), false)
+}
+
+/// [`emit`], for a module the optimizer will run over: functions that recurse
+/// also get a variant that receives the stack limit from its caller.
+pub(crate) fn emit_for_optimization<'ctx>(
+    context: &'ctx Context,
+    module: &ir::Module,
+    name: &str,
+) -> LlvmModule<'ctx> {
+    emit_inner(context, module, name, None, true)
 }
 
 fn emit_inner<'ctx>(
@@ -288,6 +298,7 @@ fn emit_inner<'ctx>(
     module: &ir::Module,
     name: &str,
     sources: Option<&SourceMap>,
+    pass_stack_limits: bool,
 ) -> LlvmModule<'ctx> {
     let llvm = context.create_module(name);
     if sources.is_some() {
@@ -320,6 +331,16 @@ fn emit_inner<'ctx>(
             declared.as_global_value().set_linkage(Linkage::Internal);
         }
         functions.insert(function.name.clone(), declared);
+    }
+
+    let mut passing = HashMap::new();
+    if pass_stack_limits {
+        for (name, cycle) in crate::recursion::cycles(module) {
+            passing.insert(
+                name,
+                (cycle, takes_stack_limit(context, &llvm, functions[name])),
+            );
+        }
     }
 
     // `extern "C" fn` declarations (roadmap Phase 4e, design D7) — declared
@@ -653,8 +674,11 @@ fn emit_inner<'ctx>(
             .as_ref()
             .filter(|_| !function.span.is_empty())
             .map(|debug| debug.function(function, functions[&function.name]));
-        FunctionEmitter {
+        let emitter = |stack_limit| FunctionEmitter {
             context,
+            passing: &passing,
+            cycle: passing.get(function.name.as_str()).map(|&(cycle, _)| cycle),
+            stack_limit,
             builder: &builder,
             llvm: &llvm,
             module,
@@ -679,8 +703,12 @@ fn emit_inner<'ctx>(
             caller_requester: None,
             has_gc_frame: false,
             blocks: HashMap::new(),
+        };
+        emitter(None).emit(function, functions[&function.name]);
+        if let Some(&(_, variant)) = passing.get(function.name.as_str()) {
+            let limit = variant.get_last_param().expect("the stack limit");
+            emitter(Some(limit.into_int_value())).emit(function, variant);
         }
-        .emit(function, functions[&function.name]);
     }
 
     builder.unset_current_debug_location();
@@ -1870,6 +1898,26 @@ fn declare_function<'ctx>(
     declared
 }
 
+/// The variant of `function` whose last parameter is the limit of the stack it
+/// runs on.
+fn takes_stack_limit<'ctx>(
+    context: &'ctx Context,
+    llvm: &LlvmModule<'ctx>,
+    function: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let signature = function.get_type();
+    let mut params = signature.get_param_types().into_iter().collect::<Vec<_>>();
+    params.push(context.i64_type().into());
+    let signature = match signature.get_return_type() {
+        Some(ty) => ty.fn_type(&params, false),
+        None => context.void_type().fn_type(&params, false),
+    };
+    let name = format!("{}$passed_limit", function.get_name().to_string_lossy());
+    let variant = llvm.add_function(&name, signature, Some(Linkage::Internal));
+    set_uwtable(context, variant);
+    variant
+}
+
 /// `extern "C" fn` (roadmap Phase 4e, design D7, `ADR-015`): an ordinary
 /// LLVM external function declaration, with no body and the real (unprefixed)
 /// native symbol name — unlike an ordinary Zirk function, which gets
@@ -2146,6 +2194,13 @@ struct FunctionEmitter<'ctx, 'a> {
     functions: &'a HashMap<String, FunctionValue<'ctx>>,
     /// Whether the function being emitted pushed a shadow-stack frame.
     has_gc_frame: bool,
+    /// The variants that take the stack limit, by function, with the cycle
+    /// each belongs to.
+    passing: &'a HashMap<&'a str, (usize, FunctionValue<'ctx>)>,
+    /// The cycle of the function being emitted, if it recurses.
+    cycle: Option<usize>,
+    /// The limit this variant was handed.
+    stack_limit: Option<IntValue<'ctx>>,
     strings: &'a [PointerValue<'ctx>],
     /// The literals of the current block that are only concatenated, which
     /// need no `String` of their own.
@@ -9831,10 +9886,20 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                             .expect("load zirk_regex_find's result"),
                     )
                 } else {
-                    let arguments: Vec<_> = args.iter().map(|a| self.operand(*a).into()).collect();
+                    let mut arguments: Vec<_> =
+                        args.iter().map(|a| self.operand(*a).into()).collect();
+                    let mut target = self.functions[callee];
+                    // Within a cycle the next activation runs on this stack,
+                    // and this one's check has already met the runtime.
+                    if let Some(&(cycle, variant)) = self.passing.get(callee.as_str())
+                        && self.cycle == Some(cycle)
+                    {
+                        target = variant;
+                        arguments.push(self.current_stack_limit().into());
+                    }
                     let call = self
                         .builder
-                        .build_call(self.functions[callee], &arguments, "call")
+                        .build_call(target, &arguments, "call")
                         .expect("function call");
                     call.try_as_basic_value().basic()
                 }
@@ -19798,11 +19863,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let probe = self.entry_alloca(self.context.i8_type(), "stack_probe");
         let word = self.context.i64_type();
         let cell = self.runtime.stack_limit.as_pointer_value();
-        let limit = self
-            .builder
-            .build_load(word, cell, "stack_limit")
-            .expect("read the stack limit")
-            .into_int_value();
+        let limit = self.current_stack_limit();
         let address = self
             .builder
             .build_ptr_to_int(probe, word, "frame_address")
@@ -19812,6 +19873,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .build_int_compare(IntPredicate::ULT, address, limit, "below_limit")
             .expect("compare with the stack limit");
         self.query_when(below, self.runtime.stack_check, &[cell.into()])
+    }
+
+    /// The limit of the running stack: handed down by the caller, or read from
+    /// this thread's copy.
+    fn current_stack_limit(&self) -> IntValue<'ctx> {
+        self.stack_limit.unwrap_or_else(|| {
+            let cell = self.runtime.stack_limit.as_pointer_value();
+            self.builder
+                .build_load(self.context.i64_type(), cell, "stack_limit")
+                .expect("read the stack limit")
+                .into_int_value()
+        })
     }
 
     /// Parks for a collection only while one is being requested.
