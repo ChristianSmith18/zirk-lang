@@ -1413,34 +1413,71 @@ pub enum Json5Error {
     Limit,
 }
 
-#[derive(Deserialize)]
-#[serde(untagged)]
-enum Json5ParsedValue {
-    Null(()),
-    Boolean(bool),
-    Number(f64),
-    String(String),
-    Array(Vec<Json5ParsedValue>),
-    Object(BTreeMap<String, Json5ParsedValue>),
-}
+// An untagged derive would buffer every nested container again at each level,
+// so the value is built directly while the document is read.
+impl<'de> Deserialize<'de> for Json5Value {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct ValueVisitor;
 
-impl From<Json5ParsedValue> for Json5Value {
-    fn from(value: Json5ParsedValue) -> Self {
-        match value {
-            Json5ParsedValue::Null(()) => Self::Null,
-            Json5ParsedValue::Boolean(value) => Self::Boolean(value),
-            Json5ParsedValue::Number(value) => Self::Number(value),
-            Json5ParsedValue::String(value) => Self::String(value),
-            Json5ParsedValue::Array(values) => {
-                Self::Array(values.into_iter().map(Self::from).collect())
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = Json5Value;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON5 value")
             }
-            Json5ParsedValue::Object(properties) => Self::Object(
-                properties
-                    .into_iter()
-                    .map(|(key, value)| (key, Self::from(value)))
-                    .collect(),
-            ),
+
+            fn visit_unit<E>(self) -> Result<Self::Value, E> {
+                Ok(Json5Value::Null)
+            }
+
+            fn visit_bool<E>(self, value: bool) -> Result<Self::Value, E> {
+                Ok(Json5Value::Boolean(value))
+            }
+
+            fn visit_i64<E>(self, value: i64) -> Result<Self::Value, E> {
+                Ok(Json5Value::Number(value as f64))
+            }
+
+            fn visit_u64<E>(self, value: u64) -> Result<Self::Value, E> {
+                Ok(Json5Value::Number(value as f64))
+            }
+
+            fn visit_f64<E>(self, value: f64) -> Result<Self::Value, E> {
+                Ok(Json5Value::Number(value))
+            }
+
+            fn visit_str<E>(self, value: &str) -> Result<Self::Value, E> {
+                Ok(Json5Value::String(value.to_owned()))
+            }
+
+            fn visit_string<E>(self, value: String) -> Result<Self::Value, E> {
+                Ok(Json5Value::String(value))
+            }
+
+            fn visit_seq<A: serde::de::SeqAccess<'de>>(
+                self,
+                mut elements: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut values = Vec::new();
+                while let Some(value) = elements.next_element()? {
+                    values.push(value);
+                }
+                Ok(Json5Value::Array(values))
+            }
+
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                mut entries: A,
+            ) -> Result<Self::Value, A::Error> {
+                let mut properties = BTreeMap::new();
+                while let Some((key, value)) = entries.next_entry::<String, _>()? {
+                    properties.insert(key, value);
+                }
+                Ok(Json5Value::Object(properties))
+            }
         }
+
+        deserializer.deserialize_any(ValueVisitor)
     }
 }
 
@@ -1456,8 +1493,7 @@ pub fn parse_json5_with_limits(
         return Err(Json5Error::Limit);
     }
     validate_json5_lexical_limits(document, limits)?;
-    let parsed = json5::from_str::<Json5ParsedValue>(document).map_err(|_| Json5Error::Syntax)?;
-    let value = Json5Value::from(parsed);
+    let value = json5::from_str::<Json5Value>(document).map_err(|_| Json5Error::Syntax)?;
     validate_json5_value(&value, limits, 0).map_err(|_| Json5Error::Limit)?;
     Ok(value)
 }
