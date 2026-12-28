@@ -140,6 +140,7 @@ fn the_environment_chapter_holds() {
         .env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
         .env("HOME", &fixture.home)
+        .env("LOCALAPPDATA", fixture.home.join("AppData/Local"))
         .env("APP_MODE", "production")
         .env("WORKER_COUNT", "8")
         .env("TIMEOUT_SECONDS", "2.5")
