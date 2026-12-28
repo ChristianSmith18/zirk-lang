@@ -14,12 +14,14 @@
 //! starting after the standard three-word GC header.
 
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicUsize, Ordering};
 
 use crate::collector::{HEADER_BYTES, string_descriptor};
 use zirk_runtime_core::text as core_text;
 
-/// The states of `ZirkString::one_byte_graphemes`.
+use std::borrow::Cow;
+
+/// The states of `ZirkString::one_byte_graphemes` and `ZirkString::nfc`.
 const UNKNOWN: u8 = 0;
 const YES: u8 = 1;
 const NO: u8 = 2;
@@ -38,39 +40,108 @@ pub struct ZirkString {
     len: usize,
     /// ASCII text has no canonically equivalent alternative spelling, so byte
     /// comparison decides equality outright.
-    ///
-    /// A field recording *whether* the contents are canonical would be
-    /// constant — every string in this phase is — and a field nobody can set
-    /// to its other value documents an intention rather than a state. It
-    /// arrives with the phase that can read text the compiler did not
-    /// normalize.
     is_ascii: bool,
+    /// Whether the contents are known to be in NFC, so that comparing and
+    /// looking them up need not normalize. ASCII always is; otherwise it is
+    /// found on first use. A modification installs another object, which
+    /// starts unknown.
+    nfc: AtomicU8,
+    /// Set on the result of a concatenation. Appending to one puts the next
+    /// result in a buffer with spare room.
+    concatenated: bool,
     /// Whether every byte of ASCII text is a grapheme of its own, which holds
     /// unless it contains `\r\n`. Found on the first indexed access, so that
     /// creating a String costs nothing more.
     one_byte_graphemes: AtomicU8,
-    /// A replacement backing object for a stable String handle. The outer
-    /// handle keeps its observable identity when indexed mutation needs a
-    /// different byte length; the collector traces this strong edge through
-    /// `zirk_rt_string_descriptor`.
+    /// The one object this String keeps alive, traced through
+    /// `zirk_rt_string_descriptor`, or null. It is either:
+    ///
+    /// - a replacement String, installed by indexed mutation so that the
+    ///   handle keeps its observable identity when the byte length changes; or
+    /// - the [`Buffer`] that holds `bytes`, which has no descriptor.
     backing: *mut c_void,
 }
+
+/// The payload of an append buffer, followed by its bytes.
+///
+/// Several strings may view one buffer, each a prefix of what has been
+/// written. Bytes are never rewritten: an append claims the unused tail by
+/// advancing `used`, which only the string that ends there can do.
+#[repr(C)]
+struct Buffer {
+    used: AtomicUsize,
+    capacity: usize,
+}
+
+/// The smallest concatenation result worth keeping in a [`Buffer`].
+const BUFFERED_LENGTH: usize = 32;
+
+unsafe fn buffer_payload(buffer: *mut c_void) -> (*mut Buffer, *mut u8) {
+    unsafe {
+        let payload = (buffer as *mut u8).add(HEADER_BYTES);
+        (payload.cast(), payload.add(std::mem::size_of::<Buffer>()))
+    }
+}
+
+/// Generated code lays out the objects of read-only literals itself.
+const _: () = {
+    assert!(std::mem::offset_of!(ZirkString, bytes) == 0);
+    assert!(std::mem::offset_of!(ZirkString, len) == 8);
+    assert!(std::mem::offset_of!(ZirkString, is_ascii) == 16);
+    assert!(std::mem::offset_of!(ZirkString, nfc) == 17);
+    assert!(std::mem::offset_of!(ZirkString, concatenated) == 18);
+    assert!(std::mem::offset_of!(ZirkString, one_byte_graphemes) == 19);
+    assert!(std::mem::offset_of!(ZirkString, backing) == 24);
+    assert!(HEADER_BYTES == 24);
+};
 
 impl ZirkString {
     pub(crate) const BACKING_OFFSET: usize = std::mem::offset_of!(ZirkString, backing);
 
     /// The object whose inline bytes currently represent this String.
     ///
-    /// A backing object is created only by indexed mutation and is always a
+    /// A replacement is created only by indexed mutation and is always a
     /// fresh leaf String, so one redirection is sufficient. Keeping the
     /// indirection bounded also prevents a sequence of writes from turning
     /// ordinary reads into an ever-growing traversal.
     unsafe fn active(&self) -> &ZirkString {
-        if self.backing.is_null() {
+        if self.backing.is_null()
+            || unsafe { *(self.backing as *const *mut c_void) } != string_descriptor()
+        {
             self
         } else {
             unsafe { &*payload_ptr(self.backing) }
         }
+    }
+
+    /// The contents of an object that [`ZirkString::active`] returned.
+    fn own_str(&self) -> &str {
+        if self.bytes.is_null() || self.len == 0 {
+            return "";
+        }
+        // Every constructor writes UTF-8, and `alloc_literal` checks the
+        // bytes it does not write.
+        unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(self.bytes, self.len)) }
+    }
+
+    /// The contents in NFC, borrowed when they already are.
+    ///
+    /// # Safety
+    ///
+    /// As [`ZirkString::as_str`].
+    pub(crate) unsafe fn as_nfc(&self) -> Cow<'_, str> {
+        let active = unsafe { self.active() };
+        let text = active.own_str();
+        if active.is_ascii || active.nfc.load(Ordering::Relaxed) == YES {
+            return Cow::Borrowed(text);
+        }
+        let normalized = core_text::nfc(text);
+        let state = match normalized {
+            Cow::Borrowed(_) => YES,
+            Cow::Owned(_) => NO,
+        };
+        active.nfc.store(state, Ordering::Relaxed);
+        normalized
     }
 
     /// The contents as a string slice.
@@ -80,15 +151,7 @@ impl ZirkString {
     /// The caller guarantees the handle came from this runtime and that its
     /// bytes are still alive.
     pub(crate) unsafe fn as_str(&self) -> &str {
-        let active = unsafe { self.active() };
-        if active.bytes.is_null() || active.len == 0 {
-            return "";
-        }
-        let slice = unsafe { std::slice::from_raw_parts(active.bytes, active.len) };
-        // The compiler only produces literals that were valid UTF-8 in the
-        // source, so the lossy path is unreachable in practice; it is there so
-        // a corrupt handle cannot cause undefined behaviour.
-        std::str::from_utf8(slice).unwrap_or("")
+        unsafe { self.active() }.own_str()
     }
 
     unsafe fn is_ascii(&self) -> bool {
@@ -157,6 +220,8 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
         };
         (*payload).backing = std::ptr::null_mut();
         (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
+        (*payload).nfc = AtomicU8::new(UNKNOWN);
+        (*payload).concatenated = false;
         // `is_ascii` is left for the caller to set after writing the bytes.
         object
     }
@@ -186,16 +251,25 @@ unsafe fn alloc_literal(bytes: *const u8, len: usize) -> *mut c_void {
         let size = HEADER_BYTES + std::mem::size_of::<ZirkString>();
         let object = crate::zirk_rt_alloc(size, std::mem::align_of::<ZirkString>());
         let payload = payload_ptr(object);
-        let is_ascii = if bytes.is_null() || len == 0 {
-            true
+        let text = if bytes.is_null() || len == 0 {
+            &[]
         } else {
-            std::slice::from_raw_parts(bytes, len).is_ascii()
+            std::slice::from_raw_parts(bytes, len)
+        };
+        let is_ascii = text.is_ascii();
+        // Bytes that are not text read as the empty string.
+        let len = if is_ascii || std::str::from_utf8(text).is_ok() {
+            len
+        } else {
+            0
         };
         *(object as *mut *mut c_void) = string_descriptor();
         (*payload).len = len;
         (*payload).bytes = if len == 0 { std::ptr::null() } else { bytes };
         (*payload).is_ascii = is_ascii;
         (*payload).one_byte_graphemes = AtomicU8::new(UNKNOWN);
+        (*payload).nfc = AtomicU8::new(UNKNOWN);
+        (*payload).concatenated = false;
         (*payload).backing = std::ptr::null_mut();
         object
     }
@@ -215,18 +289,45 @@ pub unsafe extern "C" fn zirk_str_from_utf8(bytes: *const u8, len: usize) -> *mu
     unsafe { alloc_literal(bytes, len) }
 }
 
+/// Room for the longest integer: a sign and the 39 digits of `Int128`.
+struct Digits {
+    bytes: [u8; 40],
+    len: usize,
+}
+
+impl std::fmt::Write for Digits {
+    fn write_str(&mut self, text: &str) -> std::fmt::Result {
+        let end = self.len + text.len();
+        let room = self.bytes.get_mut(self.len..end).ok_or(std::fmt::Error)?;
+        room.copy_from_slice(text.as_bytes());
+        self.len = end;
+        Ok(())
+    }
+}
+
+/// Renders an integer straight into its String, without a temporary one.
+fn alloc_integer(value: impl std::fmt::Display) -> *mut c_void {
+    use std::fmt::Write;
+
+    let mut digits = Digits {
+        bytes: [0; 40],
+        len: 0,
+    };
+    write!(digits, "{value}").expect("an integer fits in its digits");
+    let text = std::str::from_utf8(&digits.bytes[..digits.len]).expect("digits are ASCII");
+    alloc_owned(text)
+}
+
 /// Converts an `Int8` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i8(value: i8) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts an `Int16` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i16(value: i16) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts an `Int32` into a `String`.
@@ -238,15 +339,13 @@ pub extern "C" fn zirk_str_from_i16(value: i16) -> *mut c_void {
 /// through — codegen picks the right one from the value's own recorded width.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i32(value: i32) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts an `Int64` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_i64(value: i64) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts an `Int128` into a `String`.
@@ -261,36 +360,31 @@ pub extern "C" fn zirk_str_from_i64(value: i64) -> *mut c_void {
 /// `value` must point at a readable, initialized `i128`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_from_i128(value: *const i128) -> *mut c_void {
-    let text = unsafe { value.read_unaligned() }.to_string();
-    alloc_owned(&text)
+    alloc_integer(unsafe { value.read_unaligned() })
 }
 
 /// Converts a `UInt8` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u8(value: u8) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts a `UInt16` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u16(value: u16) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts a `UInt32` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u32(value: u32) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts a `UInt64` into a `String`.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_str_from_u64(value: u64) -> *mut c_void {
-    let text = value.to_string();
-    alloc_owned(&text)
+    alloc_integer(value)
 }
 
 /// Converts a `UInt128` into a `String`. See [`zirk_str_from_i128`] for why
@@ -301,8 +395,7 @@ pub extern "C" fn zirk_str_from_u64(value: u64) -> *mut c_void {
 /// `value` must point at a readable, initialized `u128`.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_from_u128(value: *const u128) -> *mut c_void {
-    let text = unsafe { value.read_unaligned() }.to_string();
-    alloc_owned(&text)
+    alloc_integer(unsafe { value.read_unaligned() })
 }
 
 /// Converts a `Float32` (surface name) into a `String`.
@@ -334,6 +427,153 @@ pub extern "C" fn zirk_str_from_bool(value: bool) -> *mut c_void {
     alloc_owned(if value { "true" } else { "false" })
 }
 
+/// Roots handles held by a runtime frame across an allocation, until dropped.
+struct Rooted;
+
+impl Rooted {
+    /// # Safety
+    ///
+    /// Each of `slots` holds the address of a handle, and both the slots and
+    /// the handles outlive the guard.
+    unsafe fn new(slots: &mut [*mut c_void]) -> Self {
+        unsafe { crate::zirk_rt_push_frame(slots.as_mut_ptr(), slots.len() as i64) };
+        Self
+    }
+}
+
+impl Drop for Rooted {
+    fn drop(&mut self) {
+        crate::zirk_rt_pop_frame();
+    }
+}
+
+/// A String whose bytes are the first `len` of `buffer`, which the caller keeps
+/// alive until this returns.
+unsafe fn alloc_view(buffer: *mut c_void, len: usize, is_ascii: bool) -> *mut c_void {
+    unsafe {
+        let bytes = buffer_payload(buffer).1;
+        let object = alloc_string(0);
+        let payload = payload_ptr(object);
+        (*payload).len = len;
+        (*payload).bytes = bytes;
+        (*payload).is_ascii = is_ascii;
+        (*payload).concatenated = true;
+        (*payload).backing = buffer;
+        object
+    }
+}
+
+/// The text of a handle that concatenation reads, empty for a null one.
+///
+/// # Safety
+///
+/// `handle` must be null or a live handle of this runtime that stays rooted
+/// while the result is used.
+unsafe fn part<'a>(handle: *mut c_void) -> (Option<&'a ZirkString>, &'a str) {
+    let string = unsafe { borrow(handle) }.map(|s| unsafe { s.active() });
+    (string, string.map_or("", ZirkString::own_str))
+}
+
+/// Copies the text of `handles` one after another from `destination`.
+///
+/// # Safety
+///
+/// As [`part`], and `destination` must have room for all of them.
+unsafe fn copy_parts(handles: &[*mut c_void], mut destination: *mut u8) {
+    for &handle in handles {
+        let text = unsafe { part(handle) }.1;
+        unsafe {
+            std::ptr::copy_nonoverlapping(text.as_ptr(), destination, text.len());
+            destination = destination.add(text.len());
+        }
+    }
+}
+
+/// Appends `rest` to the buffer that `first` ends, when nobody has appended to
+/// it yet and it has the room, and returns that buffer.
+///
+/// # Safety
+///
+/// `first` must be an active String of this runtime, and `rest` as in [`part`].
+unsafe fn append_in_place(
+    first: &ZirkString,
+    rest: &[*mut c_void],
+    total: usize,
+) -> Option<*mut c_void> {
+    if first.backing.is_null()
+        || unsafe { *(first.backing as *const *mut c_void) } == string_descriptor()
+    {
+        return None;
+    }
+    unsafe {
+        let (buffer, bytes) = buffer_payload(first.backing);
+        if total > (*buffer).capacity {
+            return None;
+        }
+        // Claiming the tail is what allows writing it: every other view of this
+        // buffer ends at or before `first.len`.
+        (*buffer)
+            .used
+            .compare_exchange(first.len, total, Ordering::AcqRel, Ordering::Relaxed)
+            .ok()?;
+        copy_parts(rest, bytes.add(first.len));
+        Some(first.backing)
+    }
+}
+
+/// Builds the String that holds the text of `handles` in order.
+///
+/// Appending repeatedly to a result, as `s = s + x` does, grows a [`Buffer`]
+/// instead of copying the left operand every time.
+///
+/// # Safety
+///
+/// As [`part`] for every handle, which the caller keeps rooted.
+unsafe fn concat_all(handles: &[*mut c_void]) -> *mut c_void {
+    let mut len = 0_usize;
+    let mut is_ascii = true;
+    for &handle in handles {
+        let (string, text) = unsafe { part(handle) };
+        is_ascii &= string.is_none_or(|s| s.is_ascii);
+        let Some(total) = len.checked_add(text.len()) else {
+            crate::failure::zirk_rt_allocation_failed()
+        };
+        len = total;
+    }
+
+    if let Some((&head, rest)) = handles.split_first()
+        && let Some(first) = unsafe { part(head) }.0
+    {
+        let mut buffer = unsafe { append_in_place(first, rest, len) };
+        if buffer.is_none() && first.concatenated && len >= BUFFERED_LENGTH {
+            let capacity = len.saturating_mul(2);
+            let size = HEADER_BYTES + std::mem::size_of::<Buffer>() + capacity;
+            let object = unsafe { crate::zirk_rt_alloc(size, std::mem::align_of::<Buffer>()) };
+            unsafe {
+                let (header, bytes) = buffer_payload(object);
+                (*header).used = AtomicUsize::new(len);
+                (*header).capacity = capacity;
+                copy_parts(handles, bytes);
+            }
+            buffer = Some(object);
+        }
+        if let Some(mut buffer) = buffer {
+            let mut slots = [std::ptr::from_mut(&mut buffer).cast::<c_void>()];
+            let _rooted = unsafe { Rooted::new(&mut slots) };
+            return unsafe { alloc_view(buffer, len, is_ascii) };
+        }
+    }
+
+    let object = unsafe { alloc_string(len) };
+    unsafe {
+        copy_parts(handles, data_ptr(object));
+        let payload = payload_ptr(object);
+        (*payload).is_ascii = is_ascii;
+        (*payload).concatenated = true;
+    }
+    object
+}
+
 /// Concatenates two strings.
 ///
 /// `ZIRK_LANGUAGE_SPEC.md` section 4: `String + String` concatenates. The
@@ -345,25 +585,39 @@ pub extern "C" fn zirk_str_from_bool(value: bool) -> *mut c_void {
 /// Both handles must come from this runtime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_concat(left: *const c_void, right: *const c_void) -> *mut c_void {
-    let left = unsafe { borrow(left) }.map(|s| unsafe { s.as_str() });
-    let right = unsafe { borrow(right) }.map(|s| unsafe { s.as_str() });
-    let left_text = left.unwrap_or("");
-    let right_text = right.unwrap_or("");
+    let mut handles = [left.cast_mut(), right.cast_mut()];
+    // The operands are read after allocating, so they stay rooted.
+    let mut slots = handles
+        .each_mut()
+        .map(|handle| std::ptr::from_mut(handle).cast::<c_void>());
+    let _rooted = unsafe { Rooted::new(&mut slots) };
+    unsafe { concat_all(&handles) }
+}
 
-    let content = core_text::concat(left_text, right_text);
-    let len = content.len();
-    let object = unsafe { alloc_string(len) };
-    let payload = unsafe { payload_ptr(object) };
-    unsafe {
-        if len > 0 {
-            let data = data_ptr(object);
-            std::ptr::copy_nonoverlapping(content.as_ptr(), data, len);
-            (*payload).is_ascii = std::slice::from_raw_parts((*payload).bytes, len).is_ascii();
-        } else {
-            (*payload).is_ascii = true;
-        }
+/// Concatenates `count` strings, copying each once into one of the final size:
+/// `a + b + c` and interpolation.
+///
+/// # Safety
+///
+/// `parts` must point at `count` handles of this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_concat_many(
+    parts: *mut *mut c_void,
+    count: usize,
+) -> *mut c_void {
+    let mut few = [std::ptr::null_mut(); 8];
+    let mut many = Vec::new();
+    let slots: &mut [*mut c_void] = if count <= few.len() {
+        &mut few[..count]
+    } else {
+        many.resize(count, std::ptr::null_mut());
+        &mut many
+    };
+    for (index, slot) in slots.iter_mut().enumerate() {
+        *slot = unsafe { parts.add(index) }.cast();
     }
-    object
+    let _rooted = unsafe { Rooted::new(slots) };
+    unsafe { concat_all(std::slice::from_raw_parts(parts, count)) }
 }
 
 /// Repeats a string a non-negative number of times.
@@ -448,7 +702,7 @@ pub unsafe extern "C" fn zirk_str_eq(left: *const c_void, right: *const c_void) 
     let right = unsafe { borrow(right) };
 
     match (left, right) {
-        (Some(a), Some(b)) => unsafe { core_text::equal(a.as_str(), b.as_str()) },
+        (Some(a), Some(b)) => unsafe { a.as_str() == b.as_str() || a.as_nfc() == b.as_nfc() },
         // Two absent strings are equal to each other and to nothing else.
         (None, None) => true,
         _ => false,
@@ -1123,6 +1377,30 @@ mod tests {
 
     fn build(text: &str) -> *mut c_void {
         unsafe { zirk_str_from_utf8(text.as_ptr(), text.len()) }
+    }
+
+    #[test]
+    fn appending_to_a_result_never_changes_another_string() {
+        let text = build("0123456789abcdef0123456789abcdef");
+        let dash = build("-");
+        let joined = unsafe { zirk_str_concat(text, dash) };
+        // The second append moves into a buffer, the third reuses it.
+        let longer = unsafe { zirk_str_concat(joined, dash) };
+        let grown = unsafe { zirk_str_concat(longer, dash) };
+        let branched = unsafe { zirk_str_concat(longer, text) };
+        let twice = unsafe { zirk_str_concat(grown, grown) };
+        let base = read(text);
+
+        assert_eq!(read(joined), format!("{base}-"));
+        assert_eq!(read(longer), format!("{base}--"));
+        assert_eq!(read(grown), format!("{base}---"));
+        assert_eq!(read(branched), format!("{base}--{base}"));
+        assert_eq!(read(twice), format!("{base}---{base}---"));
+        assert_eq!(
+            unsafe { (*payload_ptr(longer)).bytes },
+            unsafe { (*payload_ptr(grown)).bytes },
+            "the append reused the buffer"
+        );
     }
 
     fn read(handle: *const c_void) -> String {
