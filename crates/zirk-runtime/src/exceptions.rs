@@ -64,11 +64,17 @@ pub(crate) fn visit_owned_edges(mut visit: impl FnMut(*mut c_void, *mut c_void))
     }
 }
 
-/// Removes side-table metadata when its owner is reclaimed.
-pub(crate) fn owner_swept(owner: *mut c_void) {
-    let owner = owner as usize;
-    stack_traces().lock().unwrap().remove(&owner);
-    suppressed_entries().lock().unwrap().remove(&owner);
+/// Drops the side-table metadata of every owner the collector is about to
+/// reclaim. Called once per sweep, before any of them is freed.
+pub(crate) fn drop_dead_owners(is_dead: impl Fn(usize) -> bool) {
+    stack_traces()
+        .lock()
+        .unwrap()
+        .retain(|&owner, _| !is_dead(owner));
+    suppressed_entries()
+        .lock()
+        .unwrap()
+        .retain(|&owner, _| !is_dead(owner));
 }
 
 /// How many threads have an exception pending. Generated code reads it before
