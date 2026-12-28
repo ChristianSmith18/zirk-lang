@@ -576,7 +576,9 @@ impl<'a> Shape<'a> {
     }
 
     /// Whether `block` ends by testing for an overflow or for a `NaN`, and
-    /// leaves by its first edge to raise the error.
+    /// leaves by its first edge to raise the error. The test for a `NaN` that
+    /// the lowering adds compares one value with itself; `x == x` in a program
+    /// reads `x` twice.
     fn is_check(&self, block: BlockId) -> bool {
         let Some(Terminator::Branch { condition, .. }) = &self.block(block).terminator else {
             return false;
@@ -590,7 +592,7 @@ impl<'a> Shape<'a> {
             }) => matches!(
                 kind(*operand),
                 Some(InstKind::Binary { op: BinaryOp::Eq, left, right })
-                    if kind(*left) == kind(*right)
+                    if left == right
             ),
             _ => false,
         }
