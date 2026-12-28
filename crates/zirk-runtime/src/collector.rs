@@ -124,7 +124,8 @@ const GC_ALIGN: usize = 16;
 /// always emits the header as its first three fields), but
 /// [`crate::memory::zirk_rt_alloc`] clamps up to this floor regardless, since
 /// the size word is always written.
-pub(crate) const HEADER_BYTES: usize = 3 * std::mem::size_of::<usize>();
+pub(crate) const HEADER_BYTES: usize = zirk_runtime_core::heap_abi::HEADER_BYTES as usize;
+const _: () = assert!(HEADER_BYTES == 3 * std::mem::size_of::<usize>());
 /// Raw descriptors used by dynamic array/list backing buffers. They are
 /// metadata rather than collector objects, so sweep must release them with
 /// the exact layout used at allocation time.
