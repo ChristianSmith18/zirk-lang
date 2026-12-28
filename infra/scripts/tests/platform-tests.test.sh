@@ -115,6 +115,12 @@ reset; : >"$WORK/objects"
 try run HEAD --only linux --yes && fail "a run without results passed"
 grep -q 'gone without a complete result' "$WORK/output" || fail "did not notice the machines were gone"
 
+reset
+printf 'results/old-run/linux/%s\n' "done" ../../../escaped >"$WORK/objects"
+try follow old-run && fail "accepted a name outside the results folder"
+grep -q 'unexpected name' "$WORK/output" || fail "did not name the unexpected object"
+[[ ! -e "$WORK/escaped" && ! -e "$WORK/results/old-run/linux/done" ]] || fail "downloaded beside an unexpected name"
+
 reset; touch "$WORK/apply-fails"
 try run HEAD --only linux --yes && fail "a failed creation passed"
 [[ "$(grep -c '^terraform apply' "$WORK/calls")" == 2 ]] || fail "a failed creation was not cleaned up"

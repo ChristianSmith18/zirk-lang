@@ -95,6 +95,11 @@ fetch() { # RUN
     local names name file
     names="$(objects "results/$1/")" || die "could not list the results"
     [[ -n "$names" ]] || die "there are no results for $1"
+    # The names come from the machines, so they must not lead outside the results folder.
+    while IFS= read -r name; do
+        [[ "$name" =~ ^results/$1/(linux|windows)(/[A-Za-z0-9_-][A-Za-z0-9._-]*)+$ ]] ||
+            die "unexpected name in the bucket: $(printf '%q' "$name"); nothing was downloaded"
+    done <<<"$names"
     while IFS= read -r name; do
         file="$RESULTS/${name#results/}"
         mkdir -p "$(dirname "$file")"
