@@ -1,0 +1,332 @@
+//! Allocates small objects in the generated code.
+//!
+//! The collector gives each thread a run of free, zeroed slots of each size
+//! class, and taking the next one is a few instructions: see
+//! [`zirk_runtime_core::heap_abi`]. The runtime is called only when the run is
+//! used up, and for large objects. A runtime whose runs hold a single slot, as
+//! under a collection threshold of one byte, is so called for every object.
+//!
+//! Every call to the allocator is pointed at a function with the same signature
+//! that does this and that LLVM inlines, where a constant size leaves only the
+//! fast path of its class.
+
+use inkwell::IntPredicate;
+use inkwell::attributes::{Attribute, AttributeLoc};
+use inkwell::builder::{Builder, BuilderError};
+use inkwell::context::ContextRef;
+use inkwell::module::{Linkage, Module};
+use inkwell::values::{BasicValue, FunctionValue, IntValue, PointerValue};
+use zirk_runtime_core::heap_abi as heap;
+
+use crate::runtime::symbols;
+
+pub(crate) fn inline_allocation(module: &Module<'_>) {
+    let used = |name| {
+        module
+            .get_function(name)
+            .filter(|function| function.as_global_value().get_first_use().is_some())
+    };
+    let allocate = used(symbols::ALLOC);
+    let allocate_callable = used(symbols::ALLOC_CALLABLE);
+    if allocate.is_none() && allocate_callable.is_none() {
+        return;
+    }
+    let runtime_alloc = module
+        .get_function(symbols::ALLOC)
+        .expect("the allocator is declared with the other runtime functions");
+
+    let inline = internal(module, "zirk.alloc", runtime_alloc);
+    // Before the body below, which calls the runtime itself.
+    runtime_alloc.replace_all_uses_with(inline);
+    small_object(module, inline, runtime_alloc).expect("build the inline allocator");
+
+    if let Some(runtime_callable) = allocate_callable {
+        let callable = internal(module, "zirk.alloc.callable", runtime_callable);
+        runtime_callable.replace_all_uses_with(callable);
+        capture_block(module, callable, inline).expect("build the inline capture allocator");
+    }
+}
+
+/// An always-inlined function of the signature of `like`.
+fn internal<'ctx>(
+    module: &Module<'ctx>,
+    name: &str,
+    like: FunctionValue<'ctx>,
+) -> FunctionValue<'ctx> {
+    let function = module.add_function(name, like.get_type(), Some(Linkage::Internal));
+    add_attribute(&module.get_context(), function, "alwaysinline");
+    function
+}
+
+fn add_attribute<'ctx>(context: &ContextRef<'ctx>, function: FunctionValue<'ctx>, name: &str) {
+    let kind = Attribute::get_named_enum_kind_id(name);
+    function.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(kind, 0),
+    );
+}
+
+/// `zirk_rt_thread_heap`. A function activation stays on its OS thread: a task
+/// is only resumed by the executor of the thread that started it. So the
+/// address is the same all through one, and LLVM may ask for it once.
+fn thread_heap<'ctx>(module: &Module<'ctx>) -> FunctionValue<'ctx> {
+    const NAME: &str = "zirk_rt_thread_heap";
+    if let Some(function) = module.get_function(NAME) {
+        return function;
+    }
+    let context = module.get_context();
+    let pointer = context.ptr_type(Default::default());
+    let function = module.add_function(NAME, pointer.fn_type(&[], false), None);
+    // `memory(none)` is the `memory` attribute with no bit set.
+    for attribute in ["memory", "nounwind", "willreturn", "speculatable"] {
+        add_attribute(&context, function, attribute);
+    }
+    function
+}
+
+/// The body of the replacement of `zirk_rt_alloc(size, align)`.
+fn small_object<'ctx>(
+    module: &Module<'ctx>,
+    function: FunctionValue<'ctx>,
+    runtime_alloc: FunctionValue<'ctx>,
+) -> Result<(), BuilderError> {
+    let context = module.get_context();
+    let builder = context.create_builder();
+    let byte = context.i8_type();
+    let word = context.i64_type();
+    let pointer = context.ptr_type(Default::default());
+    let constant = |value: u64| word.const_int(value, false);
+
+    let classes = heap::CLASS_OF.map(|class| byte.const_int(u64::from(class), false));
+    let class_of = table(module, "zirk.alloc.class_of", byte, &classes);
+    let slots = heap::CLASS_SIZES.map(|size| word.const_int(size as u64, false));
+    let class_sizes = table(module, "zirk.alloc.class_sizes", word, &slots);
+
+    let entry = context.append_basic_block(function, "entry");
+    let classify = context.append_basic_block(function, "small");
+    let take = context.append_basic_block(function, "take");
+    let refill = context.append_basic_block(function, "refill");
+
+    let requested = function
+        .get_nth_param(0)
+        .expect("the allocator takes a size")
+        .into_int_value();
+    let align = function
+        .get_nth_param(1)
+        .expect("the allocator takes an alignment");
+
+    builder.position_at_end(entry);
+    let floor = constant(heap::HEADER_BYTES);
+    let below = builder.build_int_compare(IntPredicate::ULT, requested, floor, "below")?;
+    let size = builder
+        .build_select(below, floor, requested, "size")?
+        .into_int_value();
+    let small = builder.build_int_compare(
+        IntPredicate::ULE,
+        size,
+        constant(heap::LARGEST_SLOT as u64),
+        "small",
+    )?;
+    builder.build_conditional_branch(small, classify, refill)?;
+
+    builder.position_at_end(classify);
+    let granule = constant(heap::CLASS_GRANULE as u64);
+    let rounded = builder.build_int_add(size, constant(heap::CLASS_GRANULE as u64 - 1), "up")?;
+    let units = builder.build_int_unsigned_div(rounded, granule, "units")?;
+    let class = builder
+        .build_load(byte, element(&builder, byte, class_of, units)?, "class")?
+        .into_int_value();
+    let class = builder.build_int_z_extend(class, word, "class.word")?;
+    let slot = builder
+        .build_load(word, element(&builder, word, class_sizes, class)?, "slot")?
+        .into_int_value();
+    let runs = builder
+        .build_call(thread_heap(module), &[], "thread.heap")?
+        .try_as_basic_value()
+        .basic()
+        .expect("the thread's runs have an address")
+        .into_pointer_value();
+    let run = builder.build_int_mul(class, constant(heap::RUN_STRIDE), "run")?;
+    let run = element(&builder, byte, runs, run)?;
+    let cursor_at = element(&builder, byte, run, constant(heap::RUN_CURSOR))?;
+    let limit_at = element(&builder, byte, run, constant(heap::RUN_LIMIT))?;
+    let cursor = builder
+        .build_load(pointer, cursor_at, "cursor")?
+        .into_pointer_value();
+    let limit = builder
+        .build_load(pointer, limit_at, "limit")?
+        .into_pointer_value();
+    let used_up = builder.build_int_compare(IntPredicate::EQ, cursor, limit, "used.up")?;
+    builder.build_conditional_branch(used_up, refill, take)?;
+
+    builder.position_at_end(take);
+    let next = element(&builder, byte, cursor, slot)?;
+    builder.build_store(cursor_at, next)?;
+    let size_at = element(&builder, byte, cursor, constant(heap::OBJECT_SIZE_WORD))?;
+    builder.build_store(size_at, size)?;
+    builder.build_return(Some(&cursor))?;
+
+    builder.position_at_end(refill);
+    let call = builder.build_call(runtime_alloc, &[size.into(), align.into()], "object")?;
+    call.add_attribute(
+        AttributeLoc::Function,
+        context.create_enum_attribute(Attribute::get_named_enum_kind_id("cold"), 0),
+    );
+    let object = call
+        .try_as_basic_value()
+        .basic()
+        .expect("the allocator returns a pointer");
+    builder.build_return(Some(&object))?;
+    Ok(())
+}
+
+/// The body of the replacement of `zirk_rt_alloc_callable(descriptor, size)`:
+/// the runtime's header before `size` bytes of captures, or null for none.
+fn capture_block<'ctx>(
+    module: &Module<'ctx>,
+    function: FunctionValue<'ctx>,
+    allocate: FunctionValue<'ctx>,
+) -> Result<(), BuilderError> {
+    let context = module.get_context();
+    let builder = context.create_builder();
+    let word = context.i64_type();
+    let pointer = context.ptr_type(Default::default());
+
+    let entry = context.append_basic_block(function, "entry");
+    let empty = context.append_basic_block(function, "empty");
+    let filled = context.append_basic_block(function, "filled");
+    let descriptor = function
+        .get_nth_param(0)
+        .expect("a capture block takes a descriptor");
+    let size = function
+        .get_nth_param(1)
+        .expect("a capture block takes a size")
+        .into_int_value();
+
+    builder.position_at_end(entry);
+    let none =
+        builder.build_int_compare(IntPredicate::EQ, size, word.const_zero(), "no.captures")?;
+    builder.build_conditional_branch(none, empty, filled)?;
+
+    builder.position_at_end(empty);
+    builder.build_return(Some(&pointer.const_null()))?;
+
+    builder.position_at_end(filled);
+    let total = builder.build_int_add(size, word.const_int(heap::HEADER_BYTES, false), "total")?;
+    let object = builder
+        .build_call(
+            allocate,
+            &[total.into(), word.const_int(8, false).into()],
+            "capture_block",
+        )?
+        .try_as_basic_value()
+        .basic()
+        .expect("the allocator returns a pointer")
+        .into_pointer_value();
+    builder.build_store(object, descriptor)?;
+    builder.build_return(Some(&object))?;
+    Ok(())
+}
+
+/// A private constant array of `values`.
+fn table<'ctx>(
+    module: &Module<'ctx>,
+    name: &str,
+    element: inkwell::types::IntType<'ctx>,
+    values: &[IntValue<'ctx>],
+) -> PointerValue<'ctx> {
+    let array = element.const_array(values);
+    let global = module.add_global(array.get_type(), None, name);
+    global.set_linkage(Linkage::Private);
+    global.set_constant(true);
+    global.set_initializer(&array);
+    global.as_pointer_value()
+}
+
+/// The address `index` elements of `element` after `base`.
+fn element<'ctx>(
+    builder: &Builder<'ctx>,
+    element: inkwell::types::IntType<'ctx>,
+    base: PointerValue<'ctx>,
+    index: IntValue<'ctx>,
+) -> Result<PointerValue<'ctx>, BuilderError> {
+    // SAFETY: the tables are indexed within their bounds, and the runs and
+    // slots are memory the runtime laid out for these offsets.
+    unsafe { builder.build_in_bounds_gep(element, base, &[index], "at") }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use inkwell::OptimizationLevel;
+    use inkwell::context::Context;
+    use inkwell::passes::PassBuilderOptions;
+    use inkwell::targets::{CodeModel, InitializationConfig, RelocMode, Target, TargetMachine};
+
+    /// An object of 40 bytes is of the class of 48-byte slots, the second, whose
+    /// run is the second 16 bytes of the thread's runs.
+    #[test]
+    fn a_constant_size_allocates_from_the_run_of_its_class() {
+        Target::initialize_native(&InitializationConfig::default()).expect("a native target");
+        let context = Context::create();
+        let module = context.create_module("allocation");
+        let pointer = context.ptr_type(Default::default());
+        let word = context.i64_type();
+        let allocate = module.add_function(
+            symbols::ALLOC,
+            pointer.fn_type(&[word.into(), word.into()], false),
+            None,
+        );
+        let program = module.add_function("program", pointer.fn_type(&[], false), None);
+        let builder = context.create_builder();
+        builder.position_at_end(context.append_basic_block(program, "entry"));
+        let object = builder
+            .build_call(
+                allocate,
+                &[
+                    word.const_int(40, false).into(),
+                    word.const_int(8, false).into(),
+                ],
+                "object",
+            )
+            .expect("call the allocator")
+            .try_as_basic_value()
+            .basic()
+            .expect("an object");
+        builder
+            .build_return(Some(&object))
+            .expect("return the object");
+
+        inline_allocation(&module);
+        let triple = TargetMachine::get_default_triple();
+        let machine = Target::from_triple(&triple)
+            .expect("the host target")
+            .create_target_machine(
+                &triple,
+                "generic",
+                "",
+                OptimizationLevel::Default,
+                RelocMode::Default,
+                CodeModel::Default,
+            )
+            .expect("a host machine");
+        module.set_data_layout(&machine.get_target_data().get_data_layout());
+        module.verify().expect("valid code");
+        module
+            .run_passes("default<O2>", &machine, PassBuilderOptions::create())
+            .expect("optimize");
+
+        let text = module.print_to_string().to_string();
+        let body = &text[text.find("@program()").expect("the caller")..];
+        let body = &body[..body.find("\n}").expect("its end")];
+        assert!(body.contains("call ptr @zirk_rt_thread_heap()"), "{text}");
+        assert!(body.contains("i64 16"), "the run of the class: {text}");
+        assert!(body.contains("i64 48"), "the slot of the class: {text}");
+        assert!(
+            body.contains("store i64 40"),
+            "the size of the object: {text}"
+        );
+        assert!(body.contains("@zirk_rt_alloc(i64 40"), "the refill: {text}");
+        assert!(!text.contains("zirk.alloc.class_of"), "{text}");
+    }
+}

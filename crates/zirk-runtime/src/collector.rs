@@ -124,7 +124,8 @@ const GC_ALIGN: usize = 16;
 /// always emits the header as its first three fields), but
 /// [`crate::memory::zirk_rt_alloc`] clamps up to this floor regardless, since
 /// the size word is always written.
-pub(crate) const HEADER_BYTES: usize = 3 * std::mem::size_of::<usize>();
+pub(crate) const HEADER_BYTES: usize = zirk_runtime_core::heap_abi::HEADER_BYTES as usize;
+const _: () = assert!(HEADER_BYTES == 3 * std::mem::size_of::<usize>());
 /// Raw descriptors used by dynamic array/list backing buffers. They are
 /// metadata rather than collector objects, so sweep must release them with
 /// the exact layout used at allocation time.
@@ -3369,6 +3370,23 @@ mod tests {
         let again = unsafe { synthetic_object(descriptor.as_ptr().cast(), size - HEADER_BYTES) };
         assert_eq!(again, first);
         with_heap(|heap| assert!(!heap.space.owes_teardown(again as usize)));
+        reset_state_for_tests();
+    }
+
+    /// Generated code allocates from a run without calling the runtime, so
+    /// under the lowest threshold none may be left with a free slot, or
+    /// collections would not happen where stress runs expect them.
+    #[test]
+    fn under_the_lowest_threshold_no_run_keeps_a_free_slot() {
+        let _guard = reset_state();
+        set_threshold_bytes(1);
+        for size in [24, 40, 640, 8192] {
+            let class = blocks::class_of(size).expect("a small size");
+            for _ in 0..3 {
+                allocate(size);
+                assert_eq!(blocks::bump(class), None, "a run of size {size}");
+            }
+        }
         reset_state_for_tests();
     }
 

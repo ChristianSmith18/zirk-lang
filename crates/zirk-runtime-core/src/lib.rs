@@ -16,6 +16,7 @@ pub mod decimal;
 pub mod display;
 pub mod duration;
 pub mod environment;
+pub mod heap_abi;
 #[cfg(feature = "native-http")]
 pub mod http_binding;
 #[cfg(feature = "native-http")]
