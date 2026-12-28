@@ -22,7 +22,7 @@ position; removing and reinserting it places it at the end. Iterating a map
 directly yields `Tuple<K, V>` entries in that order. `keys()`, `values()` and
 `entries()` return typed insertion-order snapshots.
 
-`K` must meet the map's coherent equality/hash contract. `V` has no blanket capability requirement. Assignment aliases the map; `clone()` creates an independent map according to key/value clone contracts. Insert, update, and removal are referent mutations and are unavailable through strict aliases.
+`K` must meet the map's coherent equality/hash contract. `V` has no blanket capability requirement. Assignment aliases the map; `clone()` creates a new map that holds the same values. Insert, update, and removal are referent mutations and are unavailable through strict aliases.
 
 ## API
 
@@ -69,7 +69,7 @@ Unique key/value associations; insertion-order iteration; `K` requires coherent
 | `m.to_list()` | `List<Tuple(K, V)>` | Materializes all entries | implemented |
 | `m.to_array()` | `Array<Tuple(K, V)>` | Materializes all entries | implemented |
 | `m.clear()` | `Void` | Logical emptying | implemented |
-| `m.clone()` | `Map<K,V>` | Independent map per key/value clone contracts | implemented |
+| `m.clone()` | `Map<K,V>` | New map with the same values | implemented |
 | `m.to_string()` | `String` | Rendering, with entries sorted by key | implemented |
 
 ### Examples

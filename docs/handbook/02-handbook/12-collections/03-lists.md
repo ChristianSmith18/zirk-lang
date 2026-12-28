@@ -5,7 +5,7 @@ elements in insertion order, grows on demand, and supports indexed access,
 insertion, removal, and iteration.
 
 Because a list is a managed reference, assigning one name to another shares the
-same list. Clone it when you need an independent copy.
+same list. Clone it when you need a separate list.
 
 ## Construction
 
@@ -74,8 +74,8 @@ second.add(4);
 // first and second both contain [1, 2, 3, 4]
 ```
 
-The assignment makes `second` another name for the same list. To get an
-independent list, call `clone()`:
+The assignment makes `second` another name for the same list. To get a
+separate list, call `clone()`. The new list holds the same elements:
 
 ```zirk
 inmut independent = first.clone();
@@ -212,13 +212,13 @@ Dynamically sized ordered sequence; keeps insertion order and supports eager cha
 | `l.first()` / `l.last()` / `l.pop()` | `T?` | Read endpoints or remove the last item | implemented |
 | `l.to_array()` | `Array<T>` | Materializes as a fixed array | implemented |
 | `l.to_set()` | `Set<T>` | Materializes as a set (`T` must satisfy `Hash` + `Equal`) | implemented |
-| `l.to_list()` | `List<T>` | Independent copy | implemented |
+| `l.to_list()` | `List<T>` | New list with the same elements | implemented |
 | `l.to_map()` | `Map<K, V>` | From two-element tuples; a later key replaces the value | implemented |
 | `l.sort()` / `l.sort_by(cmp)` | `Void` | Stable natural or comparator sort in place | implemented |
 | `l.sort_with(comparator)` | `Void` | Stable sort by a negative, zero or positive result | implemented |
 | `l.collect()` | `List<T>` | Materialize a sequence pipeline as a list | implemented |
 | `l.iterator()` | `Iterator<T>` | Lazy single-pass iterator | implemented |
-| `l.clone()` | `List<T>` | Independent logical copy | implemented |
+| `l.clone()` | `List<T>` | New list with the same elements | implemented |
 | `l.to_string()` | `String` | Rendering | implemented |
 
 Mutation through `inmut::strict` and mutation during iteration are controlled

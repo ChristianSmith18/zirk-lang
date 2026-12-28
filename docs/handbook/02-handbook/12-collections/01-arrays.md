@@ -50,8 +50,8 @@ second[0] = "X";
 // first and second both contain ["X", "b", "c"]
 ```
 
-Arrays are managed references. Assignment aliases the same array. To get an
-independent copy, use `clone()`:
+Arrays are managed references. Assignment aliases the same array. To get
+another array with the same elements, use `clone()`:
 
 ```zirk
 inmut independent = first.clone();
@@ -63,8 +63,9 @@ independent[0] = "Y";
 
 ## Slicing
 
-A slice creates a view or a copy depending on the contract. In safe code, slices
-copy their elements so that `inmut::strict` sources remain protected:
+A slice is a new array that holds the same elements. Replacing an element of the
+slice does not change the source. An element that is a reference is the same
+object in both:
 
 ```zirk
 inmut numbers: Int32[5] = [1, 2, 3, 4, 5];
@@ -74,8 +75,8 @@ middle[0] = 99;
 // numbers is still [1, 2, 3, 4, 5]
 ```
 
-Only an explicit read-only view shares a subregion. No mutable view may weaken
-an `inmut::strict` source.
+Only an explicit read-only view shares the storage of a subregion. No mutable
+view may weaken an `inmut::strict` source.
 
 ## Fixed size in the type
 
@@ -200,10 +201,10 @@ removed. A managed reference: assignment aliases, `clone()` separates.
 | `a.collect()` | `List<T>` | Materialize a sequence pipeline as a list | implemented |
 | `a.to_list()` | `List<T>` | Materializes as a list | implemented |
 | `a.to_set()` | `Set<T>` | Materializes as a set | implemented |
-| `a.to_array()` | `Array<T>` | Independent copy | implemented |
+| `a.to_array()` | `Array<T>` | New array with the same elements | implemented |
 | `a.to_map()` | `Map<K, V>` | From two-element tuples; a later key replaces the value | implemented |
 | `a.iterator()` | `Iterator<T>` | Lazy single-pass iterator | implemented |
-| `a.clone()` | `Array<T>` | Independent logical copy | implemented |
+| `a.clone()` | `Array<T>` | New array with the same elements | implemented |
 | `a.to_string()` | `String` | Rendering | implemented |
 
 `fill`, `copy_from`, and slice replacement preserve exact length. Structural
@@ -215,7 +216,7 @@ mutation during iteration is a controlled error (`IteratorInvalidatedError`).
 mut values: Int32[4] = [10, 20, 30, 40];
 values[1] = 25;
 values[-1]; // 40
-mut middle = values[1:4]; // copy: [25, 30, 40]
+mut middle = values[1:4]; // new array: [25, 30, 40]
 
 // Eager chain on the array itself.
 mut doubled = values.map((x: Int32): Int32 => x * 2); // Array<Int32>

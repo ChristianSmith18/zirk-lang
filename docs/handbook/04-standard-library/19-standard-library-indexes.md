@@ -228,7 +228,7 @@ API choice.
 | --- | --- |
 | Path lexical transforms | proportional to path text/components; no system I/O unless explicitly named |
 | `StringBuilder` append/finalize | amortized construction intended to avoid repeated whole-string copies |
-| List indexing | constant-time for native list representation; projection reads follow clone/value rules |
+| List indexing | constant-time for native list representation; a read yields the stored value without copying a referenced object |
 | Map/set lookup | expected constant time for hash families; ordered/tree families document their own logarithmic behavior |
 | Queue/deque end operations | amortized constant time at supported ends |
 | Iterator pipelines | lazy unless a terminal operation or concrete collection is requested |

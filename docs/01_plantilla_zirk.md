@@ -28,11 +28,12 @@
 > **Checkpoint semántico del núcleo — 16 de agosto de 2026.** La fuente
 > normativa consolidada es `docs/CORE_LANGUAGE_SEMANTICS.md`. Se aceptan
 > `Function(P...) => R` y el alias preferido `Fn(P...) => R`, closures
-> escapables, alias solo al mover una referencia completa y copia profunda al
-> proyectar atributos/índices/slices/patrones, atributos sin construcción
+> escapables, alias al leer o mover cualquier referencia (corrección del 28 de
+> diciembre de 2026: leer atributos, índices o patrones comparte el objeto; la
+> copia es explícita con `clone()`), atributos sin construcción
 > `property`, abstract classes adoptadas con `implements`, traits sin estado,
 > constraints múltiples, variance explícita, `Box<T>`, tuples por `result[n]`,
-> enums sin métodos, match exhaustivo sin guards, slices independientes con
+> enums sin métodos, match exhaustivo sin guards, slices como colecciones nuevas con
 > defaults tipo Python pero bounds explícitos estrictos, e iteración por
 > `Iteration<T>`. Las preguntas y respuestas históricas que contradigan este
 > checkpoint se conservan únicamente como procedencia, no como diseño vigente.

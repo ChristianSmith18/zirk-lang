@@ -28,7 +28,7 @@ When absent, the region requests every detected core, also capped at 64.
 
 A `parallel` region performs no I/O and no suspension: `Timer.*`, `spawn`,
 `concurrent { }`, and printing are all rejected inside one — pool threads have
-no safe points for them. A value or projection copies into the region; a
+no safe points for them. A value copies into the region; a
 `inmut::strict` reference may be shared; a `mut` reference the enclosing scope
 still holds may not be captured (see
 [Transfer, Sharing, and Captures](17-transfer-sharing-and-captures.md)).

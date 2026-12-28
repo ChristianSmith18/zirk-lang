@@ -59,10 +59,11 @@ flow analysis prevents reading a variable that is not yet available.
 Reference boundaries are syntactic and observable. Assigning, passing,
 returning or capturing a variable that contains a complete reference shares
 that reference. Reading a projection such as `user.name`, `users[index]`, a
-slice, destructured component or pattern binding produces an independent
-logical value; a reference-valued projection therefore performs a deep clone
-and requires `Clone`. A projection used as a place, as in
-`users[index].name = "Grace"`, retains direct access to original storage.
+destructured component or pattern binding yields the stored value: a value
+copies and a reference shares the same object. No `Clone` is needed. A slice is
+a new collection that holds the same elements. A projection used as a place, as
+in `users[index].name = "Grace"`, writes original storage. `clone()` is how a
+program asks for an independent copy.
 
 Comma-grouped binding syntax supports declarations and simultaneous assignment.
 A declaration such as `mut first, second: String;` creates two independent
@@ -367,7 +368,7 @@ Patterns admit compatible values, types, enum variants, unions, complete-match
 regex literals, comma-grouped alternatives, wildcards and nested object/payload
 forms. Pattern guards are not part of Zirk: conditional logic belongs in the
 branch body. A demonstrably unreachable branch is an error. Pattern bindings
-are projection reads and therefore independent values. Tuples may be
+hold the matched values, so a reference binding shares the object. Tuples may be
 destructured directly when irrefutable; object property patterns are partial,
 and an algebraic enum is unpacked only inside `match`. Rest destructuring
 `[first, ...rest]`, `{ field, ...rest }`, and explicit `...value` spread in
@@ -444,8 +445,9 @@ A contextually typed lambda may omit parameter/result annotations; without a
 complete context its parameters and block result must be explicit. Closures may
 escape through parameters, returns, attributes and collections. Immutable
 value captures are snapshots, a whole reference capture shares its referent,
-a projected capture snapshots the independent projected value, and a mutable
-binding written by closures is lifted into one shared compiler-managed cell.
+a member or element read through a capture is read when the closure runs, and a
+mutable binding written by closures is lifted into one shared compiler-managed
+cell.
 Escape analysis selects inline/stack or managed storage without changing
 behavior. Assignment shares a closure environment; `clone()` deep-clones it
 when all captures are cloneable. Callables have identity through `is` and no
@@ -632,10 +634,11 @@ capability and may be derived when every reachable value is cloneable.
 
 `Iterable<out T>` and `Iterator<T>` define iteration. `Iterator.next()` returns
 the native data-only enum `Iteration<T>` with `Item(value)` and `Done`, avoiding
-nullable ambiguity. Ordinary iteration binds independent projected copies.
+nullable ambiguity. Ordinary iteration binds the stored elements.
 Structural container mutation invalidates an existing iterator and its next
 operation raises a controlled invalidation error. Explicit `view(slice)` is a
-read-only bounded-lifetime shared view; ordinary access and slicing copy.
+read-only bounded-lifetime shared view; a slice is a new collection that holds
+the same elements.
 
 Generators use `fn gen`,
 produce values in a suspendable way, preserve locals between `yield` points,
@@ -655,8 +658,8 @@ collections and `String`, and excludes its end. With positive/omitted step,
 omitted `(start,end,step)` default to `(0,length,1)`; with negative step they
 default to `(last,before-first,step)`. Thus `[::]` copies all and `[::-1]`
 copies in reverse. A zero step or explicitly out-of-range bound is a controlled
-error. A slice is a deep independent collection; slice assignment requires the
-same number of elements and never resizes.
+error. A slice is a new collection that holds the same elements; slice
+assignment requires the same number of elements and never resizes.
 
 ## 8.1 Temporal values
 

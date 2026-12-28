@@ -105,8 +105,8 @@ validates parameters, return and Result/error contracts, generic constraints,
 effects, and variance.
 
 Closure capture mode is selected automatically under the established value/
-reference semantics. Capturing a projection obtains its new value; capturing a
-whole reference can share identity. Mutation, strict immutability, escaping
+reference semantics. Capturing a whole reference shares its identity; a member
+read through it is read when the closure runs. Mutation, strict immutability, escaping
 lifetime, task/thread transfer, and data-race rules are checked at the capture
 and use sites.
 

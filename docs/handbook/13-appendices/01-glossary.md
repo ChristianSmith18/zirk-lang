@@ -42,10 +42,10 @@
   explicitly callable objects.
 - **Place:** an expression that denotes writable original storage, such as an
   attribute or index path on the left of assignment.
-- **Projection:** a read inside a composite value. Reference-backed projections
-  are deep independent copies and require `Clone`.
-- **Whole-reference alias:** another binding to the same referent, created only
-  by assigning, passing, returning, or capturing the complete variable.
+- **Projection:** a read inside a composite value. It yields the stored value: a
+  value is copied and a reference shares the same object.
+- **Whole-reference alias:** another binding to the same referent, created by
+  assigning, passing, returning, or capturing the complete variable.
 - **Requirement class:** a state-free `abstract class` adopted through
   `implements`; unlike a concrete base, it contributes no layout or body.
 - **Iteration step:** `Iteration<T>.Item(T)` or `Iteration<T>.Done`, which keeps
