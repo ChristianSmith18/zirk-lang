@@ -10,7 +10,7 @@ use std::fmt;
 use std::future::Future;
 use std::io;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
 #[cfg(feature = "http3")]
@@ -43,14 +43,16 @@ use crate::network_transport::{
 use crate::http_limits::{ServerLimits, handler_expired, rejection};
 use crate::http_waits::{Activity, BodyWatch, Expired, TrackedBody, within_limit};
 
-type HttpClientRequestBody = UnsyncBoxBody<Bytes, std::convert::Infallible>;
+type HttpClientRequestBody = UnsyncBoxBody<Bytes, UnfinishedUpload>;
 
 const DEFAULT_HTTP_USER_AGENT: &str = concat!("Zirk-http-client/", env!("CARGO_PKG_VERSION"));
 #[cfg(feature = "http3")]
 const AUTO_HTTP3_UNAVAILABLE_TTL: Duration = Duration::from_secs(60);
 
 fn buffered_client_request_body(bytes: Vec<u8>) -> HttpClientRequestBody {
-    Full::new(Bytes::from(bytes)).boxed_unsync()
+    Full::new(Bytes::from(bytes))
+        .map_err(|never| match never {})
+        .boxed_unsync()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1382,30 +1384,52 @@ pub(crate) const HTTP_UPLOAD_CHUNK_LIMIT: usize = 64 * 1024;
 /// on their owner stack while the reactor only sees copied native bytes.
 pub(crate) struct HttpUploadBody {
     receiver: tokio::sync::mpsc::Receiver<Bytes>,
+    complete: Arc<AtomicBool>,
 }
+
+/// The producer gave up before the end of its body, which a peer must not
+/// take for a complete one.
+#[derive(Debug)]
+pub(crate) struct UnfinishedUpload;
+
+impl std::fmt::Display for UnfinishedUpload {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("the request body ended before it was complete")
+    }
+}
+
+impl std::error::Error for UnfinishedUpload {}
 
 pub(crate) struct HttpUploadWriter {
     owner: crate::task::TaskId,
     sender: Option<tokio::sync::mpsc::Sender<Bytes>>,
+    /// Set by [`Self::finish`] before the channel closes.
+    complete: Arc<AtomicBool>,
     total: usize,
 }
 
 impl HttpUploadBody {
     pub(crate) fn channel(owner: crate::task::TaskId) -> (HttpUploadWriter, Self) {
         let (sender, receiver) = tokio::sync::mpsc::channel(HTTP_UPLOAD_QUEUE_CAPACITY);
+        let complete = Arc::new(AtomicBool::new(false));
         (
             HttpUploadWriter {
                 owner,
                 sender: Some(sender),
+                complete: Arc::clone(&complete),
                 total: 0,
             },
-            Self { receiver },
+            Self { receiver, complete },
         )
     }
 
     #[cfg(feature = "http3")]
-    pub(crate) async fn next_chunk(&mut self) -> Option<Bytes> {
-        self.receiver.recv().await
+    pub(crate) async fn next_chunk(&mut self) -> Result<Option<Bytes>, UnfinishedUpload> {
+        let chunk = self.receiver.recv().await;
+        if chunk.is_none() && !self.complete.load(Ordering::Acquire) {
+            return Err(UnfinishedUpload);
+        }
+        Ok(chunk)
     }
 }
 
@@ -1463,6 +1487,7 @@ impl HttpUploadWriter {
         if crate::executor::current_task() != self.owner || self.sender.is_none() {
             return Err(HttpRuntimeError::InvalidRequest);
         }
+        self.complete.store(true, Ordering::Release);
         self.sender = None;
         Ok(())
     }
@@ -1470,7 +1495,7 @@ impl HttpUploadWriter {
 
 impl hyper::body::Body for HttpUploadBody {
     type Data = Bytes;
-    type Error = std::convert::Infallible;
+    type Error = UnfinishedUpload;
 
     fn poll_frame(
         mut self: Pin<&mut Self>,
@@ -1478,13 +1503,16 @@ impl hyper::body::Body for HttpUploadBody {
     ) -> Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
         match self.receiver.poll_recv(context) {
             Poll::Ready(Some(bytes)) => Poll::Ready(Some(Ok(hyper::body::Frame::data(bytes)))),
-            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(None) if self.complete.load(Ordering::Acquire) => Poll::Ready(None),
+            Poll::Ready(None) => Poll::Ready(Some(Err(UnfinishedUpload))),
             Poll::Pending => Poll::Pending,
         }
     }
 
     fn is_end_stream(&self) -> bool {
-        self.receiver.is_closed() && self.receiver.is_empty()
+        self.receiver.is_closed()
+            && self.receiver.is_empty()
+            && self.complete.load(Ordering::Acquire)
     }
 
     fn size_hint(&self) -> hyper::body::SizeHint {
@@ -8880,6 +8908,33 @@ mod tests {
                 server.join().unwrap(),
                 "HTTP connection remained open after task cancellation"
             );
+            0
+        });
+        assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
+    }
+
+    #[test]
+    fn an_upload_ends_only_when_its_producer_finishes() {
+        use hyper::body::Body;
+
+        let outcome = Executor::new().run_with_root(|| {
+            let owner = crate::executor::current_task();
+            let mut context = Context::from_waker(std::task::Waker::noop());
+            let (mut writer, mut body) = HttpUploadBody::channel(owner);
+            writer.finish().unwrap();
+            assert!(body.is_end_stream());
+            assert!(matches!(
+                Pin::new(&mut body).poll_frame(&mut context),
+                Poll::Ready(None)
+            ));
+
+            let (writer, mut body) = HttpUploadBody::channel(owner);
+            drop(writer);
+            assert!(!body.is_end_stream());
+            assert!(matches!(
+                Pin::new(&mut body).poll_frame(&mut context),
+                Poll::Ready(Some(Err(UnfinishedUpload)))
+            ));
             0
         });
         assert!(matches!(outcome, crate::task::TaskOutcome::Value(0)));
