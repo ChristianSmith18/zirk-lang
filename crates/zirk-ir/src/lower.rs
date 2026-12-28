@@ -12093,6 +12093,8 @@ impl<'a> FunctionLowering<'a> {
                 let left = self.lower_expr(&e.left);
                 self.nan_covered = checks_nan && self.is_float_arithmetic(&e.right);
                 let right = self.lower_expr(&e.right);
+                // An operand that leaves early must not leave this set.
+                self.nan_covered = false;
 
                 if e.op == ast::BinaryOp::Sub
                     && [&e.left, &e.right].iter().all(|side| {

@@ -242,6 +242,11 @@ impl Cells {
 
 /// For each safepoint, the slots whose value is still going to be used there or
 /// afterwards: read again from the slot, or already in a value that is.
+///
+/// The two are kept apart because they end differently. A store to the slot
+/// ends the first. It does not end the second: what was read from the slot
+/// before the store, or put there, is still the old object, and only the
+/// definition of that value ends it.
 unsafe fn live_at_safepoints(
     code: &[Vec<LLVMValueRef>],
     successors: &[Vec<usize>],
@@ -249,16 +254,27 @@ unsafe fn live_at_safepoints(
     index: &HashMap<LLVMValueRef, usize>,
 ) -> HashMap<LLVMValueRef, Set> {
     unsafe {
-        let mut uses: HashMap<LLVMValueRef, Set> = HashMap::new();
+        // The values that are or were in a slot, or come from one that was:
+        // which slots each stands for, and which instructions use it.
+        let mut values: HashMap<LLVMValueRef, usize> = HashMap::new();
+        let mut owners: Vec<Vec<usize>> = Vec::new();
+        let mut uses: HashMap<LLVMValueRef, Vec<usize>> = HashMap::new();
+        // The loads of a slot itself.
+        let mut reads: HashMap<LLVMValueRef, usize> = HashMap::new();
         for (slot, root) in slots.iter().enumerate() {
             // The value is used wherever it is read back from the slot, and
             // wherever what was stored there is used without reading it.
-            let mut pending = vec![root.address];
+            let mut pending = Vec::new();
             let mut next = LLVMGetFirstUse(root.address);
             while !next.is_null() {
                 let user = LLVMGetUser(next);
                 next = LLVMGetNextUse(next);
-                if !LLVMIsAStoreInst(user).is_null() && LLVMGetOperand(user, 1) == root.address {
+                if !LLVMIsALoadInst(user).is_null() {
+                    reads.insert(user, slot);
+                    pending.push(user);
+                } else if !LLVMIsAStoreInst(user).is_null()
+                    && LLVMGetOperand(user, 1) == root.address
+                {
                     let stored = LLVMGetOperand(user, 0);
                     if LLVMIsAConstant(stored).is_null() {
                         pending.push(stored);
@@ -267,19 +283,23 @@ unsafe fn live_at_safepoints(
             }
             let mut seen = HashSet::new();
             while let Some(value) = pending.pop() {
+                if !seen.insert(value) {
+                    continue;
+                }
+                let id = *values.entry(value).or_insert(owners.len());
+                if id == owners.len() {
+                    owners.push(Vec::new());
+                    let mut next = LLVMGetFirstUse(value);
+                    while !next.is_null() {
+                        uses.entry(LLVMGetUser(next)).or_default().push(id);
+                        next = LLVMGetNextUse(next);
+                    }
+                }
+                owners[id].push(slot);
                 let mut next = LLVMGetFirstUse(value);
                 while !next.is_null() {
                     let user = LLVMGetUser(next);
                     next = LLVMGetNextUse(next);
-                    if value == root.address && LLVMIsALoadInst(user).is_null() {
-                        continue;
-                    }
-                    uses.entry(user)
-                        .or_insert_with(|| Set::empty(slots.len()))
-                        .insert(slot);
-                    if !seen.insert(user) {
-                        continue;
-                    }
                     if !LLVMIsAStoreInst(user).is_null() {
                         // Kept in memory of the function that is not a root of
                         // its own, the value comes back from whatever reads it.
@@ -299,28 +319,44 @@ unsafe fn live_at_safepoints(
             }
         }
 
-        let mut entering = vec![Set::empty(slots.len()); code.len()];
+        // Going backwards: the slots that will be read, and the values that
+        // will be used.
+        let start = (Set::empty(slots.len()), Set::empty(owners.len()));
+        let mut entering = vec![start.clone(); code.len()];
         let mut live = HashMap::new();
         loop {
             let mut changed = false;
             for (at, instructions) in code.iter().enumerate().rev() {
-                let mut now = Set::empty(slots.len());
+                let (mut read, mut held) = start.clone();
                 for &to in &successors[at] {
-                    now.add(&entering[to]);
+                    read.add(&entering[to].0);
+                    held.add(&entering[to].1);
                 }
                 for &instruction in instructions.iter().rev() {
                     if let Some(slot) = stored_slot(instruction, index) {
-                        now.remove(slot);
+                        read.remove(slot);
                     }
-                    if let Some(used) = uses.get(&instruction) {
-                        now.add(used);
+                    if let Some(&slot) = reads.get(&instruction) {
+                        read.insert(slot);
+                    }
+                    if let Some(&value) = values.get(&instruction) {
+                        held.remove(value);
+                    }
+                    for &value in uses.get(&instruction).into_iter().flatten() {
+                        held.insert(value);
                     }
                     if is_safepoint(instruction) {
-                        live.insert(instruction, now.clone());
+                        let mut now = read.clone();
+                        for value in held.members() {
+                            for &slot in &owners[value] {
+                                now.insert(slot);
+                            }
+                        }
+                        live.insert(instruction, now);
                     }
                 }
-                if now != entering[at] {
-                    entering[at] = now;
+                if (&read, &held) != (&entering[at].0, &entering[at].1) {
+                    entering[at] = (read, held);
                     changed = true;
                 }
             }
@@ -405,6 +441,15 @@ impl Set {
     }
     fn full(length: usize) -> Self {
         Self(vec![u64::MAX; length.div_ceil(64)])
+    }
+    fn members(&self) -> impl Iterator<Item = usize> + '_ {
+        self.0.iter().enumerate().flat_map(|(word, &bits)| {
+            std::iter::successors((bits != 0).then_some(bits), |&left| {
+                let left = left & (left - 1);
+                (left != 0).then_some(left)
+            })
+            .map(move |left| word * 64 + left.trailing_zeros() as usize)
+        })
     }
     fn has(&self, at: usize) -> bool {
         self.0[at / 64] & (1 << (at % 64)) != 0
@@ -666,6 +711,55 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// What was read from a slot is still the object it was after the slot has
+    /// been given another, so the slot's root has to hold it at a call in
+    /// between.
+    #[test]
+    fn a_value_read_before_a_store_keeps_its_root_until_it_is_used() {
+        let ir = rewritten(
+            "%\"<held>\" = alloca ptr\n\
+             %entry1 = getelementptr [3 x ptr], ptr %gc_roots, i64 0, i64 1\n\
+             store ptr %\"<held>\", ptr %entry1\n\
+             %made = call ptr @make()\n\
+             store ptr %made, ptr %\"<held>\"\n\
+             %read = load ptr, ptr %\"<held>\"\n\
+             %other = call ptr @make()\n\
+             store ptr null, ptr %\"<held>\"\n\
+             store ptr %read, ptr %root",
+        );
+        assert!(kept_at(&ir, "%other"), "{ir}");
+    }
+
+    #[test]
+    fn a_value_read_before_a_store_keeps_its_root_around_a_loop() {
+        let ir = rewritten(
+            "%\"<held>\" = alloca ptr\n\
+             %entry1 = getelementptr [3 x ptr], ptr %gc_roots, i64 0, i64 1\n\
+             store ptr %\"<held>\", ptr %entry1\n\
+             %made = call ptr @make()\n\
+             store ptr %made, ptr %\"<held>\"\n\
+             %read = load ptr, ptr %\"<held>\"\n\
+             br label %loop\n\
+             loop:\n\
+             %other = call ptr @make()\n\
+             store ptr null, ptr %\"<held>\"\n\
+             br i1 %again, label %loop, label %done\n\
+             done:\n\
+             store ptr %read, ptr %root",
+        );
+        assert!(kept_at(&ir, "%other"), "{ir}");
+    }
+
+    /// Whether the root of the temporary is written with its slot's value
+    /// before the call that defines `call`.
+    fn kept_at(ir: &str, call: &str) -> bool {
+        let before = &ir[..ir.find(&format!("{call} = call")).expect("the call")];
+        let last = before.lines().rev().find(|line| {
+            line.trim_start().starts_with("store ptr") && line.contains("%root_cell1")
+        });
+        last.is_some_and(|line| !line.contains("store ptr null"))
     }
 
     #[test]
