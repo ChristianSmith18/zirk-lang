@@ -5458,9 +5458,28 @@ fn loops_that_can_do_more_than_compute_keep_their_checks() {
         "for mut i: Int64 = 0; i < n; i++ { if n > 3 { a[i] = b[i]; } }",
         "mut k: Int64 = n; unsafe { inmut p: Pointer<Int64> = Pointer.from(k); } \
          for mut i: Int64 = 0; i < k; i++ { a[i] = b[i]; }",
+        // A step some turns skip.
+        "mut i: Int64 = 0; while i < n { if a[i] > 0 { i++; } }",
+        "mut i: Int64 = 0; while i < n { a[i] = a[i] - 1; if a[i] == 0 { i++; } }",
+        // A length that a narrower type changes.
+        "for mut i: Int64 = 0; i < n; i++ { a[i - ((b.length as Int8) as Int64) + 200] = 0; }",
         "mut k: Int64 = n; for mut i: Int64 = 0; i < k; i++ { a[i] = b[i]; k = k - 1; }",
         "for mut i: Int64 = 0; i < n; i++ { inmut c: Array<Int64> = Array(1); c[0] = a[i]; }",
     ] {
         assert_eq!(of_body(body), 0, "{body}");
     }
+}
+
+/// Each variable uses the one before twice, so its value as a tree doubles.
+#[test]
+fn versioning_a_loop_with_doubling_values_takes_no_time() {
+    let mut body = String::from("for mut i: Int64 = 0; i < n; i++ { inmut v0: Int64 = n; ");
+    for step in 1..=40 {
+        body.push_str(&format!(
+            "inmut v{step}: Int64 = v{last} + v{last}; ",
+            last = step - 1
+        ));
+    }
+    body.push_str("a[i] = b[i]; a[v40] = 0; }");
+    assert_eq!(of_body(&body), 2);
 }

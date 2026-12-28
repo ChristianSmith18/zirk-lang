@@ -28,6 +28,9 @@ const BLOCK: i128 = 64;
 /// Fewer turns than this are left to the original loop, which the proof and
 /// the blocks would only slow down.
 const SHORT: i128 = 12;
+/// The most nodes a term may have. Terms are copied and written out as trees,
+/// so one that used another twice would double with every step.
+const TERM_NODES: usize = 16;
 
 /// `module` with every loop that admits it versioned, or `None` when no loop
 /// does.
@@ -93,6 +96,15 @@ enum Term {
 }
 
 impl Term {
+    fn nodes(&self) -> usize {
+        match self {
+            Term::Add(left, right) | Term::Sub(left, right) | Term::Mul(left, right) => {
+                1 + left.nodes() + right.nodes()
+            }
+            _ => 1,
+        }
+    }
+
     /// How many times the induction variable is added in: none or once. A
     /// term that moves any other way has no answer, so its ends would not be
     /// enough to bound it.
@@ -390,6 +402,10 @@ fn plan(
     let &[(step_block, step_at)] = writes.get(&induction)?.as_slice() else {
         return None;
     };
+    // The step runs in every turn, or the copy could turn without advancing.
+    if !dominators.dominates(step_block, latch) {
+        return None;
+    }
     // The step ends the turn: from it control only goes on to the header, and
     // nothing reads the variable on the way.
     let reads_after = |block: BlockId, from: usize| {
@@ -492,6 +508,10 @@ fn plan(
 }
 
 fn combine(op: BinaryOp, left: Term, right: Term) -> Option<Term> {
+    // Both are within the limit, so counting them is cheap.
+    if 1 + left.nodes() + right.nodes() > TERM_NODES {
+        return None;
+    }
     let (left, right) = (Box::new(left), Box::new(right));
     match op {
         BinaryOp::Add => Some(Term::Add(left, right)),
@@ -527,8 +547,10 @@ impl Terms<'_> {
                 _ => None,
             },
             // Lengths are unsigned and indexes signed; neither direction
-            // changes a length.
-            InstKind::IntCast(operand) => {
+            // changes a length. A narrower type would.
+            InstKind::IntCast(operand)
+                if matches!(instruction.ty, IrType::Int(IntWidth::I64 | IntWidth::U64)) =>
+            {
                 let term = self.of(block, operand)?;
                 matches!(term, Term::Length(_)).then_some(term)
             }

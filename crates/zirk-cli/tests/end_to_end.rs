@@ -23381,6 +23381,13 @@ fn run_at_the_edge(start: Int64, limit: Int64, base: Int64): Void {
     }
 }
 
+/// The bound of the index holds only for the length as `Int8` keeps it.
+fn wrapped(to: Array<Int64>, source: Array<Int64>, count: Int64): Void {
+    for mut i: Int64 = 0; i < count; i++ {
+        to[i - ((source.length as Int8) as Int64) + 200] = 1;
+    }
+}
+
 fn negate(to: Array<Boolean>, source: Array<Boolean>, count: Int64): Void {
     for mut i: Int64 = 0; i < count; i++ {
         to[i] = !source[i];
@@ -23486,6 +23493,7 @@ main();
         "run_through(fresh(64), 0, 135);",
         "run_through(fresh(100), big - 2, big);",
         "run_at_the_edge(-5, big, -5);",
+        "wrapped(fresh(100), fresh(200), 50);",
     ];
     let dir = workspace("versioned_loops");
     for (number, call) in failing.iter().enumerate() {
