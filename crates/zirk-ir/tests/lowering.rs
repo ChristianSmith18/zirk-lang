@@ -5506,6 +5506,11 @@ fn only_a_loop_that_writes_no_array_tests_its_checks_by_the_block() {
         "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i] * a[i]; }",
         "mut s: Float64 = 1.0f; for mut i: Int64 = 0; i < n; i++ { s = s * a[i]; }",
         "mut s: Int64 = 0; for mut i: Int64 = 0; i < n; i++ { s = s + b[i] * 3; }",
+        // A range leaves the loop it was copied from behind.
+        "mut s: Float64 = 0.0f; inmut z: Int64 = 0; for i in {z}..{n} { s = s + a[i]; }",
+        // Values passed between blocks are not carried on to another turn.
+        "mut s: Float64 = 0.0f; inmut z: Int64 = 0; \
+         for i in {z}..{n} { s = s + a[i] * a[i]; }",
     ] {
         assert!(tests_by_the_block(body), "{body}");
     }

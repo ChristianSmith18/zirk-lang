@@ -484,22 +484,17 @@ struct Shape<'a> {
     function: &'a Function,
     at: HashMap<BlockId, usize>,
     produced: HashMap<ValueId, (BlockId, usize)>,
-    loads: HashMap<SlotId, Vec<(BlockId, usize)>>,
 }
 
 impl<'a> Shape<'a> {
     fn new(function: &'a Function) -> Self {
         let mut at = HashMap::new();
         let mut produced = HashMap::new();
-        let mut loads: HashMap<SlotId, Vec<(BlockId, usize)>> = HashMap::new();
         for (index, block) in function.blocks.iter().enumerate() {
             at.insert(block.id, index);
             for (position, instruction) in block.instructions.iter().enumerate() {
                 if let Some(value) = instruction.result {
                     produced.insert(value, (block.id, position));
-                }
-                if let InstKind::Load(slot) = instruction.kind {
-                    loads.entry(slot).or_default().push((block.id, position));
                 }
             }
         }
@@ -507,7 +502,6 @@ impl<'a> Shape<'a> {
             function,
             at,
             produced,
-            loads,
         }
     }
 
@@ -845,6 +839,7 @@ fn plan(
         shape,
         dominators,
         writes: &writes,
+        header,
         latch,
         users: HashMap::new(),
         carried: HashMap::new(),
@@ -984,6 +979,7 @@ struct Flow<'a> {
     shape: &'a Shape<'a>,
     dominators: &'a Dominators,
     writes: &'a HashMap<SlotId, Vec<Place>>,
+    header: BlockId,
     latch: BlockId,
     users: HashMap<Place, Vec<User>>,
     /// Whether a `NaN` in the value of each instruction reaches an accumulator.
@@ -1021,14 +1017,31 @@ impl Flow<'_> {
     }
 
     /// Whether `slot` carries a value from one turn to the next or out of the
-    /// loop.
-    fn is_read_again(&self, slot: SlotId, blocks: &BTreeSet<BlockId>) -> bool {
-        self.shape.loads.get(&slot).is_some_and(|loads| {
-            loads.iter().any(|&(block, at)| {
-                !blocks.contains(&block)
-                    || reads_the_turn(self.dominators, &self.writes[&slot], block, at).is_none()
-            })
-        })
+    /// loop: whether it can be read, from the header on, before it is written.
+    fn is_read_again(&self, slot: SlotId) -> bool {
+        let mut pending = vec![self.header];
+        let mut seen = HashSet::new();
+        while let Some(block) = pending.pop() {
+            if !seen.insert(block) {
+                continue;
+            }
+            let first = self
+                .shape
+                .block(block)
+                .instructions
+                .iter()
+                .find_map(|i| match i.kind {
+                    InstKind::Load(from) if from == slot => Some(true),
+                    InstKind::Store(to, _) if to == slot => Some(false),
+                    _ => None,
+                });
+            match first {
+                Some(true) => return true,
+                Some(false) => {}
+                None => pending.extend(self.shape.successors(block)),
+            }
+        }
+        false
     }
 
     fn deferred(
@@ -1054,7 +1067,7 @@ impl Flow<'_> {
             .writes
             .keys()
             .copied()
-            .filter(|&slot| self.is_read_again(slot, blocks))
+            .filter(|&slot| self.is_read_again(slot))
             .collect::<Vec<_>>();
         saved.sort_unstable();
         // A saved variable may not have been assigned yet, which only a value
