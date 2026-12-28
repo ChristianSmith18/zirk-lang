@@ -13441,3 +13441,64 @@ fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() 
         );
     }
 }
+
+/// What a `parallel` region or a thread captures is immutable inside it.
+#[test]
+fn captured_values_are_immutable_inside_parallel_code() {
+    let programs = [
+        "fn main(): Void { mut name = \"abc\"; parallel { name[0] = \"X\"; } }",
+        "fn main(): Void { mut names: List<String> = [\"abc\"];
+             names.parallel.for_each((n: String): Void => { n[0] = \"X\"; }); }",
+        "fn main(): Void { mut seen: List<Int32> = [];
+             mut all: List<Int32> = [1, 2];
+             all.parallel.for_each((n: Int32): Void => { seen.add(n); }); }",
+        "fn note(log: Map<String, Int32>): Void { log.set(\"a\", 1); }
+         fn main(): Void { mut log: Map<String, Int32> = Map(); parallel { note(log); } }",
+        "fn poke(s: String): Void { s[0] = \"X\"; }
+         fn main(): Void { mut name = \"abc\"; parallel { poke(name); } }",
+        "fn main(): Void { mut name = \"abc\";
+             inmut size = Thread.run((): Int32 => name.length);
+             name[0] = \"X\"; }",
+        "fn count(table: Map<String, Int32>): Int32 { if table.length > 0 { return 1; } return 0; }
+         fn main(): Void { mut table: Map<String, Int32> = Map();
+             inmut n = Thread.run((): Int32 => count(table)); table.set(\"a\", 1); }",
+        "fn total(items: Set<Int32>): Void { parallel { inmut size = items.length; } }
+         fn grow(items: Set<Int32>): Void { items.add(2); }
+         fn main(): Void { mut items: Set<Int32> = Set();
+             concurrent { spawn total(items); spawn grow(items); } }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
+
+#[test]
+fn captured_values_stay_writable_around_parallel_code() {
+    accepted(
+        "fn main(): Void {
+             mut name = \"abc\";
+             mut table: Map<String, Int32> = Map();
+             table.set(name, 1);
+             inmut size = parallel { name.length };
+             name[0] = \"X\";
+             table.set(\"b\", size);
+             mut all: List<Int32> = [1, 2];
+             all.parallel.for_each((n: Int32): Void => {
+                 mut own: List<Int32> = [];
+                 own.add(n);
+                 mut copy = name.clone();
+                 copy[0] = \"Y\";
+             });
+             all.add(3);
+             inmut::strict total = Atomic(0);
+             parallel { total.fetch_add(size); }
+             mut free = \"free\";
+             inmut length = Thread.run((): Int32 => 4);
+             free[0] = \"F\";
+         }",
+    );
+}

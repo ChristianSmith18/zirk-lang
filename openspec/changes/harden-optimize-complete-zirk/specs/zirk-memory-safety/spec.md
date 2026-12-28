@@ -13,6 +13,8 @@ as an independent graph. A mutable alias that would stay usable by a parent whil
 a child can mutate it SHALL be rejected, with a diagnostic naming transfer,
 strict immutable sharing, cloning, or a channel.
 
+Everything captured by a `parallel` block, a `.parallel` adapter, or a `Thread.run` or `Parallel.each` callback SHALL be immutable inside it, as if held by `inmut::strict`, for every type that holds a reference and with no declaration. A write reached from a capture, directly or through a call, element, field or alias, SHALL be a compile error that names the captured value, the region and the write. `Mutex`, `Atomic` and `Channel` values SHALL change through their own operations. A value that another task can reach while a region runs, or that a thread callback captures, SHALL be immutable outside it too.
+
 #### Scenario: Overlapping mutable alias across a task boundary
 
 - **WHEN** a task captures a mutable reference that the parent keeps mutating

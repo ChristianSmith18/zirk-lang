@@ -133,6 +133,48 @@ enum Key {
     Implicit(Span, u8),
 }
 
+/// Why a value cannot be written.
+#[derive(Clone)]
+enum Holder {
+    /// An `inmut::strict` binding or field holds it.
+    Strict(Arc<str>),
+    /// Code that runs beside the rest of the program captures it.
+    Captured(Arc<str>, &'static str),
+}
+
+/// A body: the file's own statements, a function, a method, a lambda, a
+/// `parallel` region or a task. `None` is any function value.
+type Body = Option<Span>;
+
+/// Code whose captured values are immutable.
+#[derive(Clone, Copy)]
+enum Root {
+    /// `parallel` and `.parallel`: immutable inside.
+    Region(&'static str),
+    /// `Thread.run` and `Parallel.each`: immutable while the program runs.
+    Thread(&'static str),
+    /// A branch that the scheduler interleaves with the others.
+    Task,
+}
+
+/// Values and the names the source gives them.
+type Captured = Vec<(usize, Arc<str>)>;
+
+#[derive(Default)]
+struct Flow {
+    /// Names each body reads from outside itself.
+    uses: HashMap<Body, Vec<(usize, Arc<str>)>>,
+    writes: HashMap<Body, Vec<(usize, Written)>>,
+    calls: HashMap<Body, Vec<Body>>,
+    /// What each root runs, the body that starts it, and what it is given.
+    roots: Vec<(Root, Body, Body, Captured)>,
+    /// Parameters and receivers: values a caller may still hold.
+    params: HashSet<usize>,
+    /// Locks and channels, whose contents are reached through them.
+    synchronizers: Vec<usize>,
+    transferred: Vec<usize>,
+}
+
 #[derive(Clone)]
 struct Written {
     at: Span,
@@ -145,7 +187,7 @@ struct Node {
     inner: Option<usize>,
     written: Option<Written>,
     /// The `inmut::strict` holder of the value, by name.
-    frozen: Option<Arc<str>>,
+    frozen: Option<Holder>,
 }
 
 #[derive(Default)]
@@ -231,7 +273,7 @@ impl Graph {
     }
 
     /// Freezing reaches everything inside the value.
-    fn freeze(&mut self, id: usize, holder: &Arc<str>) {
+    fn freeze(&mut self, id: usize, holder: &Holder) {
         for id in [self.find(id), self.inner(id)] {
             if self.nodes[id].frozen.is_none() {
                 self.nodes[id].frozen = Some(holder.clone());
@@ -240,7 +282,7 @@ impl Graph {
         }
     }
 
-    fn frozen(&mut self, id: usize) -> Option<Arc<str>> {
+    fn frozen(&mut self, id: usize) -> Option<Holder> {
         let id = self.find(id);
         self.nodes[id].frozen.clone()
     }
@@ -306,6 +348,14 @@ struct Walk<'a, 'p> {
     /// Classes declared inside a body, by declaration and by name.
     local_classes: HashMap<Span, Rc<ClassDecl>>,
     local_names: HashMap<String, Span>,
+    /// The body being walked.
+    body: Body,
+    /// Where each enclosing body starts in `scopes`.
+    boundaries: Vec<(usize, Span)>,
+    /// Inside `unsafe`, the program proves its own sharing.
+    unsafe_depth: usize,
+    /// What this round of the walk saw, for the rule on captures.
+    flow: Flow,
 }
 
 /// One value a call gives to a body.
@@ -345,6 +395,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let answered = self.graph.node(Key::Result(body));
         let escaped = self.graph.node(Key::Escaped);
         self.graph.unify(answered, escaped);
+        self.flow.calls.entry(None).or_default().push(Some(body));
     }
 
     /// The class declared under `name`, as written in the source.
@@ -373,11 +424,55 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
-    fn lookup(&self, name: &str) -> Option<Local> {
-        self.scopes
+    fn lookup(&mut self, name: &str) -> Option<Local> {
+        let (depth, local) = self
+            .scopes
             .iter()
+            .enumerate()
             .rev()
-            .find_map(|scope| scope.get(name).copied())
+            .find_map(|(depth, scope)| scope.get(name).map(|local| (depth, *local)))?;
+        if let Some(node) = local.node {
+            let name: Arc<str> = Arc::from(name);
+            for &(start, body) in &self.boundaries {
+                if depth < start {
+                    self.flow
+                        .uses
+                        .entry(Some(body))
+                        .or_default()
+                        .push((node, name.clone()));
+                }
+            }
+        }
+        Some(local)
+    }
+
+    /// Records a write, both on the value and in the body that makes it.
+    fn write(&mut self, id: usize, at: Span, how: impl FnOnce() -> String) {
+        let how = how();
+        self.flow.writes.entry(self.body).or_default().push((
+            id,
+            Written {
+                at,
+                how: how.clone(),
+            },
+        ));
+        self.graph.write(id, at, || how);
+    }
+
+    /// The running body may run `callee`.
+    fn runs(&mut self, callee: Body) {
+        self.flow.calls.entry(self.body).or_default().push(callee);
+    }
+
+    /// Walks `inside` as a body of its own: what it reads from outside is
+    /// what it captures.
+    fn enter<T>(&mut self, body: Span, inside: impl FnOnce(&mut Self) -> T) -> T {
+        let outer = self.body.replace(body);
+        self.boundaries.push((self.scopes.len(), body));
+        let answer = inside(self);
+        self.boundaries.pop();
+        self.body = outer;
+        answer
     }
 
     fn declare(&mut self, name: &Ident) -> usize {
@@ -396,7 +491,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     fn hold_strict(&mut self, name: &str, node: usize) {
         self.strict = true;
-        self.graph.freeze(node, &Arc::from(name));
+        self.graph.freeze(node, &Holder::Strict(Arc::from(name)));
     }
 
     fn bind(&mut self, mutability: Mutability, name: &Ident, init: Option<&Expr>) {
@@ -505,7 +600,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             AssignTarget::Field(field) => {
                 let object = self.expr(&field.object);
                 if let Some(object) = object {
-                    self.graph.write(object, field.span, || {
+                    self.write(object, field.span, || {
                         format!("field `{}` is written here", field.name.name)
                     });
                     self.keep(object, value);
@@ -521,7 +616,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 let receiver = self.expr(&index.receiver);
                 self.expr(&index.index);
                 if let Some(receiver) = receiver {
-                    self.graph.write(receiver, index.span, || {
+                    self.write(receiver, index.span, || {
                         "an element is written here".to_owned()
                     });
                     self.keep(receiver, value);
@@ -536,7 +631,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.expr(bound);
                 }
                 if let Some(receiver) = receiver {
-                    self.graph.write(receiver, slice.span, || {
+                    self.write(receiver, slice.span, || {
                         "a slice is replaced here".to_owned()
                     });
                     let elements = value.map(|v| self.graph.inner(v));
@@ -649,9 +744,17 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Stmt::Block(b) => self.block(b),
             // Its direct bindings stay visible after the closing brace.
-            Stmt::Concurrent(s) => self.statements(&s.body.statements),
-            Stmt::Parallel(s) => self.block(&s.body),
-            Stmt::Unsafe(s) => self.block(&s.body),
+            Stmt::Concurrent(s) => {
+                for statement in &s.body.statements {
+                    self.task(statement.span(), |walk| walk.statement(statement));
+                }
+            }
+            Stmt::Parallel(s) => self.region(s.span, |walk| walk.block(&s.body)),
+            Stmt::Unsafe(s) => {
+                self.unsafe_depth += 1;
+                self.block(&s.body);
+                self.unsafe_depth -= 1;
+            }
             Stmt::Commit(s) => self.block(&s.body),
             Stmt::Try(s) => {
                 self.block(&s.body);
@@ -684,6 +787,26 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    fn region(&mut self, at: Span, inside: impl FnOnce(&mut Self)) {
+        if self.unsafe_depth == 0 {
+            self.strict = true;
+            let root = Root::Region("`parallel`");
+            self.flow
+                .roots
+                .push((root, Some(at), self.body, Vec::new()));
+        }
+        self.runs(Some(at));
+        self.enter(at, inside);
+    }
+
+    fn task(&mut self, at: Span, inside: impl FnOnce(&mut Self)) {
+        self.flow
+            .roots
+            .push((Root::Task, Some(at), self.body, Vec::new()));
+        self.runs(Some(at));
+        self.enter(at, inside);
+    }
+
     fn if_statement(&mut self, s: &IfStmt, result: Option<usize>) {
         self.expr(&s.condition);
         let branch = |walk: &mut Self, block: &Block| match result {
@@ -701,19 +824,22 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn lambda(&mut self, lambda: &LambdaExpr) {
         self.lambdas.insert(lambda.span, lambda.params.clone());
         let outer_result = std::mem::replace(&mut self.result, lambda.span);
-        self.scopes.push(HashMap::new());
-        for param in &lambda.params {
-            self.declare(&param.name);
-        }
-        match &*lambda.body {
-            LambdaBody::Expr(body) => {
-                let value = self.value(body);
-                let result = self.graph.node(Key::Result(lambda.span));
-                self.link(result, value);
+        self.enter(lambda.span, |walk| {
+            walk.scopes.push(HashMap::new());
+            for param in &lambda.params {
+                let node = walk.declare(&param.name);
+                walk.flow.params.insert(node);
             }
-            LambdaBody::Block(body) => self.block(body),
-        }
-        self.scopes.pop();
+            match &*lambda.body {
+                LambdaBody::Expr(body) => {
+                    let value = walk.value(body);
+                    let result = walk.graph.node(Key::Result(lambda.span));
+                    walk.link(result, value);
+                }
+                LambdaBody::Block(body) => walk.block(body),
+            }
+            walk.scopes.pop();
+        });
         self.result = outer_result;
     }
 
@@ -757,6 +883,10 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Str(s) => Some(self.temp(s.span)),
             Expr::Field(field) => {
                 let object = self.expr(&field.object)?;
+                if field.name.name == "parallel" && self.checker.sequence_receiver_is_parallel(expr)
+                {
+                    return Some(object);
+                }
                 // A method read as a value can be called from anywhere.
                 if self
                     .ty(expr)
@@ -799,7 +929,11 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Call(call) => self.call(call),
             Expr::Cast(e) => self.value(&e.expr),
             Expr::Satisfies(e) => self.value(&e.expr),
-            Expr::Transfer(e) => self.value(&e.expr),
+            Expr::Transfer(e) => {
+                let value = self.value(&e.expr);
+                self.flow.transferred.extend(value);
+                value
+            }
             Expr::Increment(e) => {
                 self.place(&e.target, None);
                 None
@@ -933,7 +1067,9 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Expr::Unsafe(u) => {
                 let node = self.temp(u.span);
+                self.unsafe_depth += 1;
                 self.block_value(&u.body, node);
+                self.unsafe_depth -= 1;
                 Some(node)
             }
             Expr::Commit(c) => {
@@ -943,17 +1079,17 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Expr::Parallel(p) => {
                 let node = self.temp(p.span);
-                self.block_value(&p.body, node);
+                self.region(p.span, |walk| walk.block_value(&p.body, node));
                 Some(node)
             }
             Expr::Spawn(s) => {
                 let node = self.temp(s.span);
                 match &s.body {
-                    SpawnBody::Expr(body) => {
-                        let value = self.value(body);
-                        self.keep(node, value);
-                    }
-                    SpawnBody::Block(body) => self.block(body),
+                    SpawnBody::Expr(body) => self.task(s.span, |walk| {
+                        let value = walk.value(body);
+                        walk.keep(node, value);
+                    }),
+                    SpawnBody::Block(body) => self.task(s.span, |walk| walk.block(body)),
                 }
                 Some(node)
             }
@@ -1057,6 +1193,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         result: usize,
         constructing: bool,
     ) {
+        self.runs(Some(callee.span));
         if !callee.has_body {
             let values: Vec<_> = arguments.iter().map(|a| a.value).collect();
             self.unknown(at, receiver, &values, result, &format!("`{}`", callee.name));
@@ -1138,7 +1275,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         for (position, &(formal, actual, slot)) in sides.iter().enumerate() {
             if !initializing.contains(&Some(slot)) && self.graph.written(formal).is_some() {
                 let what = slots[slot].2.clone();
-                self.graph.write(actual, at, || {
+                self.write(actual, at, || {
                     format!("`{name}` modifies {what} in this call")
                 });
             }
@@ -1286,12 +1423,13 @@ impl<'a, 'p> Walk<'a, 'p> {
         result: usize,
         name: &str,
     ) {
+        self.runs(None);
         for value in receiver
             .into_iter()
             .chain(arguments.iter().flatten().copied())
         {
             for value in [value, self.graph.inner(value)] {
-                self.graph.write(value, at, || {
+                self.write(value, at, || {
                     format!("{name} may modify what it receives in this call")
                 });
             }
@@ -1299,6 +1437,64 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         let escaped = self.graph.node(Key::Escaped);
         self.graph.unify(result, escaped);
+    }
+
+    /// The code a callable argument runs.
+    fn body_of(&mut self, argument: &Expr) -> Body {
+        match argument {
+            Expr::Lambda(lambda) => Some(lambda.span),
+            Expr::Path(path) => match self.lookup(&path.name) {
+                Some(local) => local.lambda,
+                None => self
+                    .index
+                    .functions
+                    .get(path.name.as_str())
+                    .map(|function| function.span),
+            },
+            _ => None,
+        }
+    }
+
+    /// Records the callbacks of this call that run beside other code.
+    fn roots_of(&mut self, call: &CallExpr, receiver: Option<usize>) {
+        let (root, inputs) = if self.checker.thread_run_calls.contains(&call.span) {
+            (Root::Thread("`Thread.run`"), Vec::new())
+        } else if self.checker.parallel_each_calls.contains(&call.span) {
+            (Root::Thread("`Parallel.each`"), Vec::new())
+        } else if let Expr::Field(field) = &*call.callee {
+            let spawns = matches!(&*field.object, Expr::Path(path) if path.name == "Concurrent")
+                || field.name.name == "spawn_service";
+            if spawns {
+                (Root::Task, Vec::new())
+            } else if self.checker.sequence_receiver_is_parallel(&field.object) {
+                let name: Arc<str> = Arc::from(source_name(&field.object));
+                let inputs = receiver.map(|r| (r, name)).into_iter().collect();
+                (Root::Region("`.parallel`"), inputs)
+            } else {
+                return;
+            }
+        } else {
+            return;
+        };
+        if matches!(root, Root::Region(_) | Root::Thread(_)) {
+            if self.unsafe_depth > 0 {
+                return;
+            }
+            self.strict = true;
+        }
+        let callables = call.args.iter().filter(|argument| {
+            matches!(argument.value, Expr::Lambda(_))
+                || self
+                    .ty(&argument.value)
+                    .is_some_and(|ty| matches!(ty.base, Base::Function(_)))
+        });
+        for argument in callables.collect::<Vec<_>>() {
+            let body = self.body_of(&argument.value);
+            self.flow
+                .roots
+                .push((root, body, self.body, inputs.clone()));
+            self.runs(body);
+        }
     }
 
     /// A function given to a built-in receives values reached through `source`.
@@ -1313,6 +1509,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         let element = self.graph.inner(source);
         let body = match argument {
             Expr::Lambda(lambda) => {
+                self.runs(Some(lambda.span));
                 for param in &lambda.params {
                     let node = self.graph.node(Key::Binding(param.name.span));
                     self.graph.unify(node, element);
@@ -1340,6 +1537,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             // A named function: what it does with its parameters, it does with
             // the elements.
             Some((body, params)) => {
+                self.runs(Some(body));
                 let slots: Vec<(usize, usize, String)> = params
                     .iter()
                     .map(|param| {
@@ -1520,6 +1718,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             self.keep(result, value);
         }
 
+        self.roots_of(call, receiver);
         if constructs && matches!(&*call.callee, Expr::Path(_)) {
             receiver = Some(result);
         }
@@ -1557,13 +1756,16 @@ impl<'a, 'p> Walk<'a, 'p> {
         if let Some((ty, name)) = builtin_method
             && let Some(receiver) = receiver
         {
+            if is_synchronizer(ty.base) {
+                self.flow.synchronizers.push(receiver);
+            }
             let string = ty.base == Base::String;
             if !string && !is_synchronizer(ty.base) && WRITING.contains(&name) {
                 let shown = match receiver_expr {
                     Some(Expr::Path(path)) => format!("`{}`", path.name),
                     _ => "its receiver".to_owned(),
                 };
-                self.graph.write(receiver, call.span, || {
+                self.write(receiver, call.span, || {
                     format!("`{name}` modifies {shown} here")
                 });
             }
@@ -1615,9 +1817,14 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.result = span;
         self.class = class.map(str::to_owned);
         self.this = receiver.then(|| self.graph.node(Key::This(span)));
+        self.flow.params.extend(self.this);
+        let outer_body = self.body.replace(span);
+        // Everything below the parameters' scope is outside this body.
+        let boundaries = std::mem::replace(&mut self.boundaries, vec![(self.scopes.len(), span)]);
         self.scopes.push(HashMap::new());
         for param in params {
             let node = self.declare(&param.name);
+            self.flow.params.insert(node);
             if let Some(promoted) = &param.promoted
                 && let Some(this) = self.this
             {
@@ -1629,6 +1836,133 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         self.block(body);
         self.scopes.pop();
+        self.boundaries = boundaries;
+        self.body = outer_body;
+    }
+
+    /// `body` and every body it may run.
+    fn reachable(&self, body: Body) -> Vec<Body> {
+        let mut found = vec![body];
+        let mut seen: HashSet<Body> = found.iter().copied().collect();
+        let mut next = 0;
+        while next < found.len() {
+            for &callee in self.flow.calls.get(&found[next]).into_iter().flatten() {
+                if seen.insert(callee) {
+                    found.push(callee);
+                }
+            }
+            next += 1;
+        }
+        found
+    }
+
+    /// The values `body` reads from outside, its callees' included.
+    fn captures(&self, body: &[Body]) -> Vec<(usize, Arc<str>)> {
+        body.iter()
+            .filter_map(|body| self.flow.uses.get(body))
+            .flatten()
+            .cloned()
+            .collect()
+    }
+
+    /// Freezes what stays immutable beyond the region that captures it: the
+    /// values of a thread, and those of a region that another task can reach
+    /// while the region runs.
+    fn freeze_captures(&mut self) {
+        let mut shared = HashSet::new();
+        let mut in_tasks = HashSet::new();
+        let mut tasks: Vec<Body> = self
+            .flow
+            .roots
+            .iter()
+            .filter(|root| matches!(root.0, Root::Task))
+            .map(|root| root.1)
+            .collect();
+        if !tasks.is_empty() {
+            tasks.push(None);
+        }
+        for task in tasks {
+            let bodies = self.reachable(task);
+            for (node, _) in self.captures(&bodies) {
+                shared.insert(self.graph.find(node));
+            }
+            in_tasks.extend(bodies);
+        }
+        let params: HashSet<usize> = {
+            let nodes: Vec<usize> = self.flow.params.iter().copied().collect();
+            nodes.into_iter().map(|n| self.graph.find(n)).collect()
+        };
+        let skipped: HashSet<usize> = {
+            let nodes = self.flow.transferred.clone();
+            nodes.into_iter().map(|n| self.graph.find(n)).collect()
+        };
+        for (root, body, context, inputs) in self.flow.roots.clone() {
+            let (region, always) = match root {
+                Root::Task => continue,
+                Root::Region(region) => (region, false),
+                Root::Thread(region) => (region, true),
+            };
+            let bodies = self.reachable(body);
+            let spawned = in_tasks.contains(&context);
+            for (node, name) in self.captures(&bodies).into_iter().chain(inputs) {
+                let class = self.graph.find(node);
+                if !skipped.contains(&class)
+                    && (always || shared.contains(&class) || (spawned && params.contains(&class)))
+                {
+                    self.graph.freeze(node, &Holder::Captured(name, region));
+                }
+            }
+        }
+    }
+
+    /// Writes made inside a region to what it captures.
+    fn writes_in_regions(&mut self) -> Vec<(Written, Holder)> {
+        let synced: HashSet<usize> = {
+            let nodes = self.flow.synchronizers.clone();
+            nodes
+                .into_iter()
+                .map(|node| {
+                    let inner = self.graph.inner(node);
+                    self.graph.find(inner)
+                })
+                .collect()
+        };
+        let mut found = Vec::new();
+        for (root, body, _, inputs) in self.flow.roots.clone() {
+            let Root::Region(region) = root else {
+                continue;
+            };
+            let bodies = self.reachable(body);
+            let mut reach = HashMap::new();
+            for (node, name) in self.captures(&bodies).into_iter().chain(inputs) {
+                let inner = self.graph.inner(node);
+                for class in [self.graph.find(node), self.graph.find(inner)] {
+                    reach.entry(class).or_insert_with(|| name.clone());
+                }
+            }
+            for body in bodies {
+                for (node, written) in self.flow.writes.get(&body).cloned().unwrap_or_default() {
+                    let class = self.graph.find(node);
+                    if !synced.contains(&class)
+                        && let Some(name) = reach.get(&class)
+                    {
+                        found.push((written, Holder::Captured(name.clone(), region)));
+                    }
+                }
+            }
+        }
+        found
+    }
+}
+
+/// The name a diagnostic gives the collection a pipeline starts from.
+fn source_name(expr: &Expr) -> String {
+    match expr {
+        Expr::Path(path) => path.name.clone(),
+        Expr::Field(field) if field.name.name == "parallel" => source_name(&field.object),
+        Expr::Field(field) => field.name.name.clone(),
+        Expr::Call(call) => source_name(&call.callee),
+        _ => "this collection".to_owned(),
     }
 }
 
@@ -1689,6 +2023,10 @@ impl Checker<'_> {
             class: None,
             local_classes: HashMap::new(),
             local_names: HashMap::new(),
+            body: None,
+            boundaries: Vec::new(),
+            unsafe_depth: 0,
+            flow: Flow::default(),
         };
         loop {
             walk.graph.changed = false;
@@ -1696,6 +2034,9 @@ impl Checker<'_> {
             walk.this = None;
             walk.class = None;
             walk.result = program.span;
+            walk.body = Some(program.span);
+            walk.boundaries.clear();
+            walk.flow = Flow::default();
             walk.statements(&program.body);
             for function in &program.functions {
                 walk.body(function.span, None, false, &function.params, &function.body);
@@ -1713,14 +2054,15 @@ impl Checker<'_> {
             for class in classes {
                 walk.class_bodies(class);
             }
+            walk.freeze_captures();
             // Without a strict holder there is nothing to protect.
             if !walk.graph.changed || !walk.strict {
                 break;
             }
         }
 
+        let mut found = walk.writes_in_regions();
         let mut graph = std::mem::take(&mut walk.graph);
-        let mut found: Vec<(Written, Arc<str>)> = Vec::new();
         for node in 0..graph.nodes.len() {
             let Some(name) = graph.frozen(node) else {
                 continue;
@@ -1729,22 +2071,36 @@ impl Checker<'_> {
             let Some(written) = graph.written(node).or_else(|| graph.written(inner)) else {
                 continue;
             };
-            if !found.iter().any(|(other, _)| other.at == written.at) {
-                found.push((written, name));
-            }
+            found.push((written, name));
         }
-        for (written, name) in found {
+        let mut reported = HashSet::new();
+        for (written, holder) in found {
+            if !reported.insert(written.at) {
+                continue;
+            }
+            let how = &written.how;
+            let (message, cause, help) = match holder {
+                Holder::Strict(name) => (
+                    format!("this would modify what `inmut::strict` `{name}` protects: {how}"),
+                    format!(
+                        "everything reached from `{name}` is immutable, through parameters, elements, fields and aliases too"
+                    ),
+                    "give the modifying code its own `clone()`, or declare the value without `::strict`",
+                ),
+                Holder::Captured(name, region) => (
+                    format!("this would modify `{name}`, which {region} captures: {how}"),
+                    format!(
+                        "values captured by {region} are immutable inside, and stay immutable wherever other code can run at the same time"
+                    ),
+                    "guard the value with a `Mutex` or an atomic, return the new value instead, or work on a `clone()` made outside",
+                ),
+            };
             self.error(
                 codes::STRICT_ALIAS_VIOLATION,
                 written.at,
-                format!(
-                    "this would modify what `inmut::strict` `{name}` protects: {}",
-                    written.how
-                ),
-                format!(
-                    "everything reached from `{name}` is immutable, through parameters, elements, fields and aliases too"
-                ),
-                Some("give the modifying code its own `clone()`, or declare the value without `::strict`".into()),
+                message,
+                cause,
+                Some(help.into()),
             );
         }
     }

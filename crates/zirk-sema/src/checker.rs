@@ -20621,6 +20621,8 @@ impl<'a> Checker<'a> {
     /// the enclosing scope still holds is exactly the shape of alias the
     /// `mut`/`inmut::strict` matrix (`Self::check_strict_alias`) already
     /// polices elsewhere, so it is rejected here with the same diagnostic.
+    /// Whatever crosses is immutable inside the region, for every type that
+    /// holds a reference: `Checker::validate_strict_flow` enforces that.
     fn check_parallel_boundary(&mut self, span: Span, captures: &[Capture]) {
         self.check_capture_boundary(span, "`parallel`", captures);
     }
