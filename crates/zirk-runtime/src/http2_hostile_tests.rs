@@ -15,6 +15,7 @@ const RST_STREAM: u8 = 3;
 const SETTINGS: u8 = 4;
 const GOAWAY: u8 = 7;
 const WINDOW_UPDATE: u8 = 8;
+const PING: u8 = 6;
 const CONTINUATION: u8 = 9;
 const END_STREAM: u8 = 1;
 const END_HEADERS: u8 = 4;
@@ -103,6 +104,17 @@ fn serve<T: Send + 'static>(
     body_bytes: usize,
     peer: impl FnOnce(TcpStream) -> T + Send + 'static,
 ) -> (Served, T) {
+    serve_with_idle(max_requests, header_timeout, TRANSFER, body_bytes, peer)
+}
+
+/// As [`serve`], with the time a multiplexed connection may have no stream.
+fn serve_with_idle<T: Send + 'static>(
+    max_requests: u64,
+    header_timeout: Duration,
+    idle_timeout: Duration,
+    body_bytes: usize,
+    peer: impl FnOnce(TcpStream) -> T + Send + 'static,
+) -> (Served, T) {
     let _gc_guard = crate::collector::test_support::test_guard();
     crate::http_serve::within(2 * BOUND, move || {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
@@ -146,9 +158,10 @@ fn serve<T: Send + 'static>(
                         max_requests,
                         HttpTimeouts {
                             response_headers: header_timeout,
-                            response_idle: TRANSFER,
+                            response_idle: idle_timeout,
                             ..DEFAULT_HTTP_SERVER_TIMEOUTS
                         },
+                        TRANSFER,
                         Default::default(),
                         handler,
                     )
@@ -653,4 +666,110 @@ fn a_slow_multiplexed_peer_is_served_every_request() {
     });
     assert_eq!(served.outcome, Ok(()));
     assert_eq!((served.handled, answered), (2, 2));
+}
+
+/// Keeps sending PING until the server closes the connection.
+fn ping_until_closed(stream: &mut TcpStream) -> bool {
+    let started = Instant::now();
+    while started.elapsed() < BOUND {
+        let sent = stream.write_all(&frame(PING, 0, 0, &[0; 8]));
+        if sent.is_err() || read_frames(stream, Duration::from_secs(1)).1 {
+            return true;
+        }
+    }
+    false
+}
+
+#[test]
+fn control_frames_do_not_keep_a_multiplexed_connection_open() {
+    let (served, closed) = serve(3, BOUND, 2, |mut stream| {
+        open_connection(&mut stream, &[]);
+        let request = frame(HEADERS, END_STREAM | END_HEADERS, 1, &request_block(false));
+        stream.write_all(&request).unwrap();
+        ping_until_closed(&mut stream)
+    });
+    assert!(closed);
+    assert_eq!(served.handled, 1);
+    assert!(
+        served.elapsed < Duration::from_secs(12),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_multiplexed_response_that_is_never_taken_closes_the_connection() {
+    // SETTINGS_INITIAL_WINDOW_SIZE of zero.
+    let (served, closed) = serve(3, BOUND, 2, |mut stream| {
+        open_connection(&mut stream, &[0, 4, 0, 0, 0, 0]);
+        let request = frame(HEADERS, END_STREAM | END_HEADERS, 1, &request_block(false));
+        stream.write_all(&request).unwrap();
+        ping_until_closed(&mut stream)
+    });
+    assert!(closed);
+    assert_eq!(served.outcome, Err(HttpRuntimeError::Timeout));
+    assert!(
+        served.elapsed < Duration::from_secs(10),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_multiplexed_request_body_that_stops_halfway_is_given_up() {
+    let (served, closed) = serve(3, BOUND, 2, |mut stream| {
+        open_connection(&mut stream, &[]);
+        let mut sent = frame(HEADERS, END_HEADERS, 1, &request_block(true));
+        sent.extend(frame(DATA, 0, 1, b"half"));
+        stream.write_all(&sent).unwrap();
+        ping_until_closed(&mut stream)
+    });
+    assert!(closed);
+    assert_eq!(served.handled, 0);
+    assert!(
+        served.elapsed < Duration::from_secs(16),
+        "{:?}",
+        served.elapsed
+    );
+}
+
+#[test]
+fn a_slow_download_that_keeps_being_read_is_delivered_whole() {
+    const BODY: usize = 512 * 1024;
+    // The download takes longer than the connection may be idle.
+    let idle = Duration::from_millis(500);
+    let (served, (received, elapsed)) = serve_with_idle(2, BOUND, idle, BODY, |mut stream| {
+        open_connection(&mut stream, &[]);
+        // Unencoded, so that the body is as long on the wire.
+        let mut block = request_block(false);
+        for text in [&b""[..], b"accept-encoding", b"identity"] {
+            block.push(text.len() as u8);
+            block.extend(text);
+        }
+        let request = frame(HEADERS, END_STREAM | END_HEADERS, 1, &block);
+        stream.write_all(&request).unwrap();
+        let started = Instant::now();
+        let mut received = 0;
+        while received < BODY && started.elapsed() < BOUND {
+            let (frames, closed) = read_frames(&mut stream, Duration::from_millis(200));
+            let taken: usize = frames
+                .iter()
+                .filter(|(kind, ..)| *kind == DATA)
+                .map(|(.., payload)| payload.len())
+                .sum();
+            received += taken;
+            if closed {
+                break;
+            }
+            if taken > 0 {
+                let increment = (taken as u32).to_be_bytes();
+                for id in [0, 1] {
+                    let _ = stream.write_all(&frame(WINDOW_UPDATE, 0, id, &increment));
+                }
+            }
+        }
+        (received, started.elapsed())
+    });
+    assert_eq!(received, BODY, "after {elapsed:?}: {:?}", served.outcome);
+    assert!(elapsed > idle * 2, "{elapsed:?}");
 }

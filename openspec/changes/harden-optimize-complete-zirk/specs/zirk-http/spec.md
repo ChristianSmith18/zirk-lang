@@ -20,6 +20,16 @@
 
 A server SHALL NOT wait without a deadline for a step that only the peer can complete, using the server's existing header, idle, transfer and drain limits. This covers WebSocket upgrades and sessions over HTTP/1.1 and HTTP/2, a multiplexed connection before and between requests, and a streamed body whose producer is idle. A slow peer that stays within those limits SHALL be served.
 
+A multiplexed connection SHALL be held open only by requests in flight and their responses, not by protocol control traffic.
+
+#### Scenario: Control frames only
+- **WHEN** a peer sends periodic control frames and no further request
+- **THEN** the connection is closed at the idle limit
+
+#### Scenario: Response never taken
+- **WHEN** a peer requests a response and never grants the window to receive it
+- **THEN** the connection is closed at the transfer limit
+
 #### Scenario: Silent peer after a multiplexed handshake
 - **WHEN** a peer of a server that serves several HTTP/2 requests on one connection sends no request
 - **THEN** the connection is closed at the header deadline

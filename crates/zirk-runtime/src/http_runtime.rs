@@ -41,7 +41,7 @@ use crate::network_transport::{
 };
 
 use crate::http_limits::{ServerLimits, handler_expired, rejection};
-use crate::http_waits::{Activity, BodyWatch, ObservedIo, within_limit};
+use crate::http_waits::{Activity, BodyWatch, Expired, TrackedBody, within_limit};
 
 type HttpClientRequestBody = UnsyncBoxBody<Bytes, std::convert::Infallible>;
 
@@ -6352,6 +6352,7 @@ pub(crate) fn serve_http2_requests_with_limits(
         secure,
         max_requests,
         DEFAULT_HTTP_SERVER_TIMEOUTS,
+        HTTP_SERVER_TRANSFER_TIMEOUT,
         limits,
         handler,
     )
@@ -6396,6 +6397,7 @@ fn serve_http2_many_offloaded(
     secure: bool,
     max_requests: u64,
     timeouts: HttpTimeouts,
+    transfer_timeout: Duration,
     limits: ServerLimits,
     handler: impl Fn(HttpRequestValues) -> HttpResponseValues + Clone + Send + 'static,
 ) -> Result<(), HttpRuntimeError> {
@@ -6410,88 +6412,99 @@ fn serve_http2_many_offloaded(
     let (headers_tx, headers_rx) = tokio::sync::oneshot::channel();
     let headers_tx: Http2ShutdownSignal = Arc::new(std::sync::Mutex::new(Some(headers_tx)));
     let activity = Activity::new();
-    let observed = Arc::clone(&activity);
+    let admissions = Arc::clone(&activity);
     let server = crate::network_future::spawn_on_reactor(async move {
         let service = hyper::service::service_fn(move |request: Request<hyper::body::Incoming>| {
             let request_tx = request_tx.clone();
             let shutdown_tx = Arc::clone(&shutdown_tx);
             let admitted = Arc::clone(&admitted);
             let headers_tx = Arc::clone(&headers_tx);
+            let stream = admissions.admit();
+            let tracked = |response: Response<_>| {
+                response.map(|body| TrackedBody::new(body, stream).boxed_unsync())
+            };
             async move {
-                signal_http2_shutdown_after_final_request(&headers_tx, 0, 1);
-                let sequence = admitted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
-                if sequence >= max_requests {
-                    return Ok::<_, std::convert::Infallible>(to_hyper_response(simple_response(
-                        503,
-                        b"HTTP/2 request limit reached",
-                    )));
-                }
-                let request = match parse_incoming_request(
-                    request,
-                    secure,
-                    timeouts.response_idle,
-                    HTTP_SERVER_TRANSFER_TIMEOUT,
-                    &limits,
-                )
-                .await
-                {
-                    Ok(request) => request,
-                    Err(error) => {
-                        signal_http2_shutdown_after_final_request(
-                            &shutdown_tx,
-                            sequence,
-                            max_requests,
-                        );
-                        return Ok(to_hyper_response(rejection(error)));
+                let response = async {
+                    signal_http2_shutdown_after_final_request(&headers_tx, 0, 1);
+                    let sequence = admitted.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+                    if sequence >= max_requests {
+                        return to_hyper_response(simple_response(
+                            503,
+                            b"HTTP/2 request limit reached",
+                        ));
                     }
-                };
-                let accepted = match AcceptEncoding::parse(&request.headers) {
-                    Ok(accepted) => accepted,
-                    Err(_) => {
-                        signal_http2_shutdown_after_final_request(
-                            &shutdown_tx,
-                            sequence,
-                            max_requests,
-                        );
-                        return Ok(to_hyper_response(simple_response(
-                            400,
-                            b"invalid Accept-Encoding",
-                        )));
-                    }
-                };
-                let (response_tx, response_rx) = tokio::sync::oneshot::channel();
-                let request_cancellation = Arc::new(RequestTaskCancellation::default());
-                let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
-                if request_tx
-                    .send((
+                    let request = match parse_incoming_request(
                         request,
-                        response_tx,
-                        Arc::clone(&request_cancellation),
-                        Arc::clone(&expired),
-                    ))
+                        secure,
+                        timeouts.response_idle,
+                        transfer_timeout,
+                        &limits,
+                    )
                     .await
-                    .is_err()
-                {
-                    signal_http2_shutdown_after_final_request(&shutdown_tx, sequence, max_requests);
-                    return Ok(to_hyper_response(simple_response(
-                        503,
-                        b"request handler unavailable",
-                    )));
-                }
-                let response = await_handler_response(
-                    response_rx,
-                    RequestCancellationGuard::for_request(owner_executor, request_cancellation),
-                    &expired,
-                    limits.handler_timeout,
-                )
-                .await
-                .unwrap_or_else(|| simple_response(500, b"request handler cancelled"));
-                signal_http2_shutdown_after_final_request(&shutdown_tx, sequence, max_requests);
-                Ok(to_hyper_response(
-                    prepare_server_response(response, &accepted)
+                    {
+                        Ok(request) => request,
+                        Err(error) => {
+                            signal_http2_shutdown_after_final_request(
+                                &shutdown_tx,
+                                sequence,
+                                max_requests,
+                            );
+                            return to_hyper_response(rejection(error));
+                        }
+                    };
+                    let accepted = match AcceptEncoding::parse(&request.headers) {
+                        Ok(accepted) => accepted,
+                        Err(_) => {
+                            signal_http2_shutdown_after_final_request(
+                                &shutdown_tx,
+                                sequence,
+                                max_requests,
+                            );
+                            return to_hyper_response(simple_response(
+                                400,
+                                b"invalid Accept-Encoding",
+                            ));
+                        }
+                    };
+                    let (response_tx, response_rx) = tokio::sync::oneshot::channel();
+                    let request_cancellation = Arc::new(RequestTaskCancellation::default());
+                    let expired = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    if request_tx
+                        .send((
+                            request,
+                            response_tx,
+                            Arc::clone(&request_cancellation),
+                            Arc::clone(&expired),
+                        ))
                         .await
-                        .unwrap_or_else(|_| simple_response(500, b"response encoding failed")),
-                ))
+                        .is_err()
+                    {
+                        signal_http2_shutdown_after_final_request(
+                            &shutdown_tx,
+                            sequence,
+                            max_requests,
+                        );
+                        return to_hyper_response(simple_response(
+                            503,
+                            b"request handler unavailable",
+                        ));
+                    }
+                    let response = await_handler_response(
+                        response_rx,
+                        RequestCancellationGuard::for_request(owner_executor, request_cancellation),
+                        &expired,
+                        limits.handler_timeout,
+                    )
+                    .await
+                    .unwrap_or_else(|| simple_response(500, b"request handler cancelled"));
+                    signal_http2_shutdown_after_final_request(&shutdown_tx, sequence, max_requests);
+                    to_hyper_response(
+                        prepare_server_response(response, &accepted)
+                            .await
+                            .unwrap_or_else(|_| simple_response(500, b"response encoding failed")),
+                    )
+                };
+                Ok::<_, std::convert::Infallible>(tracked(response.await))
             }
         });
         let mut builder =
@@ -6502,10 +6515,7 @@ fn serve_http2_many_offloaded(
         let mut connection = Box::pin(
             builder
                 .max_concurrent_streams(Some(MAX_CONCURRENT_SERVER_STREAMS))
-                .serve_connection(
-                    TokioIo::new(ObservedIo::new(stream, Arc::clone(&observed))),
-                    service,
-                ),
+                .serve_connection(TokioIo::new(stream), service),
         );
         tokio::select! {
             result = &mut connection => result.map_err(|_| HttpRuntimeError::Protocol),
@@ -6515,11 +6525,16 @@ fn serve_http2_many_offloaded(
                 }
                 await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
             }
-            // A connection with nothing left to do is closed like an idle
-            // keep-alive one.
-            _ = observed.quiet(timeouts.response_idle) => {
-                connection.as_mut().graceful_shutdown();
-                await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
+            // Requests and responses alone keep the connection open, not
+            // control frames.
+            expired = activity.expired(timeouts.response_idle, transfer_timeout) => match expired {
+                // Like an idle keep-alive connection.
+                Expired::Quiet => {
+                    connection.as_mut().graceful_shutdown();
+                    await_http2_graceful_drain(connection, DEFAULT_HTTP_SERVER_DRAIN_TIMEOUT).await
+                }
+                // Dropping the connection gives up what was not taken.
+                Expired::Stalled => Err(HttpRuntimeError::Timeout),
             }
         }
     });
@@ -6553,9 +6568,7 @@ fn serve_http2_many_offloaded(
             accepted: None,
             transfer_timeout: HTTP_SERVER_TRANSFER_TIMEOUT,
         };
-        let running = activity.handler();
         let task = crate::executor::spawn(move || {
-            let _running = running;
             let outcome = dispatch.respond(request, handler);
             let error = if expired.load(std::sync::atomic::Ordering::Acquire) {
                 Some(HttpRuntimeError::Timeout)
@@ -7697,6 +7710,7 @@ mod tests {
                         true,
                         2,
                         DEFAULT_HTTP_SERVER_TIMEOUTS,
+                        HTTP_SERVER_TRANSFER_TIMEOUT,
                         Default::default(),
                         move |_| {
                             handler_entered.store(true, Ordering::Release);
