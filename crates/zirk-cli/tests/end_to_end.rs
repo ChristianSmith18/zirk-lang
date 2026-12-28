@@ -23445,6 +23445,235 @@ fn run_ranged(a: Array<Int64>, scale: Int64, count: Int64): Void {
     }
 }
 
+fn sum64(a: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("sum64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("sum64 {s}");
+}
+fn less64(a: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s - a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("less64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("less64 {s}");
+}
+fn dot64(a: Array<Float64>, b: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("dot64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("dot64 {s}");
+}
+fn product64(a: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("product64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("product64 {s}");
+}
+fn sum32(a: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("sum32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("sum32 {s}");
+}
+fn less32(a: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s - a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("less32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("less32 {s}");
+}
+fn dot32(a: Array<Float32>, b: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("dot32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("dot32 {s}");
+}
+fn product32(a: Array<Float32>, n: Int64, start: Float32): Void {
+    mut s: Float32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("product32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("product32 {s}");
+}
+fn total64(a: Array<Int64>, n: Int64, start: Int64): Void {
+    mut s: Int64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("total64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("total64 {s}");
+}
+fn times64(a: Array<Int64>, n: Int64, start: Int64): Void {
+    mut s: Int64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("times64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("times64 {s}");
+}
+fn inner64(a: Array<Int64>, b: Array<Int64>, n: Int64, start: Int64): Void {
+    mut s: Int64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("inner64 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("inner64 {s}");
+}
+fn total32(a: Array<Int32>, n: Int64, start: Int32): Void {
+    mut s: Int32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("total32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("total32 {s}");
+}
+fn times32(a: Array<Int32>, n: Int64, start: Int32): Void {
+    mut s: Int32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s * a[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("times32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("times32 {s}");
+}
+fn inner32(a: Array<Int32>, b: Array<Int32>, n: Int64, start: Int32): Void {
+    mut s: Int32 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            s = s + a[i] * b[i];
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("inner32 {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("inner32 {s}");
+}
+
+fn rewound(a: Array<Float64>, b: Array<Float64>, n: Int64, start: Float64): Void {
+    mut s: Float64 = start;
+    mut i: Int64 = 0;
+    try {
+        while i < n {
+            inmut old: Float64 = s;
+            s = s + a[i] * b[i];
+            s = old + 1.0f;
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("rewound {e.code()} at {i} {s}");
+        return;
+    }
+    stdout.println("rewound {s}");
+}
+
+fn spread(a: Array<Float64>, first: Int64, last: Int64, step: Int64): Void {
+    mut s: Float64 = 0.0f;
+    mut at: Int64 = -1;
+    try {
+        for i in {first}..={last}:{step} {
+            at = i;
+            s = s + a[i];
+        }
+    } catch FloatNanError(e) {
+        stdout.println("spread {e.code()} at {at} {s}");
+        return;
+    }
+    stdout.println("spread {s} {at}");
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23479,6 +23708,139 @@ fn main(): Void {
     report("reads ahead", ahead, ahead, 1, 199, 2);
     inmut behind: Array<Int64> = fresh(200);
     report("reads behind", behind, behind, -1, 150, 1);
+    inmut inf: Float64 = Float64.POSITIVE_INFINITY;
+    inmut minus: Float64 = Float64.NEGATIVE_INFINITY;
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = Array(136);
+        inmut b: Array<Float64> = Array(136);
+        inmut c: Array<Float64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 0.5f;
+            b[i] = 1.0f;
+            c[i] = 1.0f;
+        }
+        sum64(a, 136, 0.0f);
+        less64(a, 136, 0.0f);
+        dot64(a, b, 136, 0.0f);
+        product64(b, 136, 1.0f);
+        // Zero times infinity, in the turn `at`.
+        c[at] = 0.0f;
+        b[at] = inf;
+        dot64(c, b, 136, 0.0f);
+        b[at] = 1.0f;
+        // Infinity less infinity.
+        a[0] = inf;
+        a[at] = minus;
+        if at == 0 {
+            sum64(a, 136, inf);
+            less64(a, 136, minus);
+        } else {
+            sum64(a, 136, 0.0f);
+            a[at] = inf;
+            less64(a, 136, 0.0f);
+        }
+        // Zero times infinity, against the product so far.
+        c[0] = 0.0f;
+        c[at] = inf;
+        if at == 0 {
+            product64(c, 136, 0.0f);
+        } else {
+            product64(c, 136, 1.0f);
+        }
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float32> = Array(136);
+        inmut b: Array<Float32> = Array(136);
+        inmut c: Array<Float32> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 0.5f as Float32;
+            b[i] = 1.0f as Float32;
+            c[i] = 1.0f as Float32;
+        }
+        sum32(a, 136, 0.0f as Float32);
+        less32(a, 136, 0.0f as Float32);
+        dot32(a, b, 136, 0.0f as Float32);
+        product32(b, 136, 1.0f as Float32);
+        // Zero times infinity, in the turn `at`.
+        c[at] = 0.0f as Float32;
+        b[at] = inf as Float32;
+        dot32(c, b, 136, 0.0f as Float32);
+        b[at] = 1.0f as Float32;
+        // Infinity less infinity.
+        a[0] = inf as Float32;
+        a[at] = minus as Float32;
+        if at == 0 {
+            sum32(a, 136, inf as Float32);
+            less32(a, 136, minus as Float32);
+        } else {
+            sum32(a, 136, 0.0f as Float32);
+            a[at] = inf as Float32;
+            less32(a, 136, 0.0f as Float32);
+        }
+        // Zero times infinity, against the product so far.
+        c[0] = 0.0f as Float32;
+        c[at] = inf as Float32;
+        if at == 0 {
+            product32(c, 136, 0.0f as Float32);
+        } else {
+            product32(c, 136, 1.0f as Float32);
+        }
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Int64> = Array(136);
+        inmut ones: Array<Int64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 1;
+            ones[i] = 1;
+        }
+        total64(a, 136, 1);
+        times64(a, 136, 2);
+        inner64(a, ones, 136, 1);
+        inmut top: Int64 = 9223372036854775807;
+        a[at] = top;
+        total64(a, 136, 1);
+        times64(a, 136, 2);
+        inner64(a, ones, 136, 1);
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Int32> = Array(136);
+        inmut ones: Array<Int32> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 1;
+            ones[i] = 1;
+        }
+        total32(a, 136, 1);
+        times32(a, 136, 2);
+        inner32(a, ones, 136, 1);
+        inmut top: Int32 = 2147483647;
+        a[at] = top;
+        total32(a, 136, 1);
+        times32(a, 136, 2);
+        inner32(a, ones, 136, 1);
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = Array(136);
+        inmut b: Array<Float64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            b[i] = 1.0f;
+        }
+        // Infinity less infinity, in a value the turn then writes over.
+        a[at] = Float64.NEGATIVE_INFINITY;
+        rewound(a, b, 136, Float64.POSITIVE_INFINITY);
+    }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Float64> = Array(136);
+        for mut i: Int64 = 0; i < 136; i++ {
+            a[i] = 0.5f;
+        }
+        a[0] = Float64.POSITIVE_INFINITY;
+        a[at] = Float64.NEGATIVE_INFINITY;
+        spread(a, 0, 135, 1);
+        spread(a, 135, 0, -1);
+        spread(a, 0, 135, 3);
+        spread(a, 1, 135, 1);
+        spread(a, 5, 5, 1);
+    }
     stdout.println("failing");
     // An index outside its array ends the program: one per run.
     FAILING
@@ -23522,4 +23884,138 @@ main();
         assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
         assert_eq!(run(&["--release"]), checked, "{call}");
     }
+}
+
+#[test]
+fn range_loops_at_the_edges_of_their_type_walk_the_same_in_release() {
+    let types: [(&str, i128, i128); 6] = [
+        ("Int8", i8::MIN.into(), i8::MAX.into()),
+        ("UInt8", 0, u8::MAX.into()),
+        ("Int16", i16::MIN.into(), i16::MAX.into()),
+        ("Int32", i32::MIN.into(), i32::MAX.into()),
+        ("Int64", i64::MIN.into(), i64::MAX.into()),
+        ("UInt64", 0, u64::MAX.into()),
+    ];
+    let mut functions = String::new();
+    let mut calls = String::new();
+    for (ty, _, _) in types {
+        // The place of this turn above `base`, read in an array.
+        let at = if ty == "UInt64" {
+            "Int64(i - base)"
+        } else {
+            "Int64(i) - Int64(base)"
+        };
+        for (name, range) in [
+            ("closed", "{lo}..={hi}"),
+            ("open", "{lo}..{hi}"),
+            ("strided", "{lo}..={hi}:{stride}"),
+        ] {
+            functions.push_str(&format!(
+                "fn {name}_{ty}(a: Array<Int64>, lo: {ty}, hi: {ty}, base: {ty}, stride: {ty}): Void {{\n    \
+                     mut s: Int64 = 0;\n    \
+                     mut turns: Int64 = 0;\n    \
+                     for i in {range} {{\n        \
+                         s = s + a[3] + a[{at}];\n        \
+                         turns = turns + 1;\n    \
+                     }}\n    \
+                     stdout.println(\"{name} {ty} {{lo}} {{hi}} {{turns}} {{s}}\");\n\
+                 }}\n"
+            ));
+        }
+    }
+    for (ty, lowest, highest) in types {
+        let signed = lowest < 0;
+        // `MIN` has no literal of its own in every type.
+        let value = |v: i128| {
+            if v == lowest && signed {
+                format!("{ty}.MIN")
+            } else if v == highest {
+                format!("{ty}.MAX")
+            } else {
+                v.to_string()
+            }
+        };
+        let mut case = 0;
+        let mut call = |name: &str, lo: i128, hi: i128, stride: i128| {
+            // The longest walks do not fit in the narrowest types.
+            if lo.min(hi) < lowest || lo.max(hi) > highest {
+                return;
+            }
+            case += 1;
+            let base = lo.min(hi);
+            calls.push_str(&format!(
+                "if true {{\n    \
+                     inmut lo{case}: {ty} = {};\n    \
+                     inmut hi{case}: {ty} = {};\n    \
+                     inmut base{case}: {ty} = {};\n    \
+                     inmut stride{case}: {ty} = {stride};\n    \
+                     {name}_{ty}(a, lo{case}, hi{case}, base{case}, stride{case});\n\
+                 }}\n",
+                value(lo),
+                value(hi),
+                value(base),
+            ));
+        };
+        let two = if signed { -2 } else { 2 };
+        for turns in [1, 5, 11, 12, 13, 30, 64, 65, 200] {
+            for end in [highest, highest - 1] {
+                call("closed", end - (turns - 1), end, 1);
+                call("open", end - turns, end, 1);
+            }
+        }
+        for turns in [1, 13, 65, 200] {
+            // Downwards from the top and to the bottom, and upwards from it.
+            call(
+                "closed",
+                highest,
+                highest - (turns - 1),
+                if signed { -1 } else { 1 },
+            );
+            call(
+                "closed",
+                lowest + (turns - 1),
+                lowest,
+                if signed { -1 } else { 1 },
+            );
+            call("closed", lowest, lowest + (turns - 1), 1);
+            call("strided", highest - 2 * turns, highest, 2);
+            call("strided", highest - (2 * turns - 1), highest, 2);
+            // An unsigned stride cannot say "two, downwards".
+            if signed {
+                call("strided", highest, highest - 2 * turns, two);
+                call("strided", lowest + 2 * turns, lowest, two);
+                call("strided", lowest + (2 * turns - 1), lowest, two);
+            }
+            call("strided", lowest, lowest + 2 * turns, 2);
+        }
+        call("open", highest, highest, 1);
+        call("closed", highest, highest, 1);
+        call("open", lowest, lowest, 1);
+        call("closed", lowest, lowest, 1);
+    }
+    let source = format!(
+        "import {{ stdout }} from std.io;\n{functions}fn main(): Void {{\n    \
+             inmut a: Array<Int64> = Array(512);\n    \
+             for mut i: Int64 = 0; i < 512; i++ {{\n        a[i] = i;\n    }}\n\
+             {calls}}}\nmain();\n"
+    );
+
+    let dir = workspace("range_edges");
+    write_entry(dir.join("edges.zrk"), source).expect("write the program");
+    let run = |extra: &[&str]| {
+        let output = TestCommand::new(compiler())
+            .args(["run", "edges.zrk"])
+            .args(extra)
+            .current_dir(&dir)
+            .output()
+            .expect("run the compiler");
+        (
+            output.status.code(),
+            String::from_utf8_lossy(&output.stdout).into_owned(),
+            String::from_utf8_lossy(&output.stderr).into_owned(),
+        )
+    };
+    let checked = run(&[]);
+    assert_eq!(checked.0, Some(0), "{checked:?}");
+    assert_eq!(run(&["--release"]), checked);
 }
