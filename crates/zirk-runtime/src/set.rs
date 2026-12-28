@@ -101,7 +101,7 @@ pub unsafe extern "C" fn zirk_rt_set_new_with_layout(
     };
     let reference_offsets = unsafe { reference_offsets(offsets, offset_count, element_size) };
     unsafe {
-        *(object as *mut *mut c_void) = set_descriptor();
+        crate::collector::set_descriptor(object, set_descriptor());
         body(object).write(SetBody {
             elements: Table::new(
                 if string_content {

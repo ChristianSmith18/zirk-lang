@@ -34,7 +34,7 @@ pub(crate) fn list_descriptor() -> *mut c_void {
 }
 
 unsafe fn set_descriptor(object: *mut c_void, descriptor: *mut c_void) {
-    unsafe { *(object as *mut *mut c_void) = descriptor };
+    unsafe { crate::collector::set_descriptor(object, descriptor) };
 }
 
 unsafe fn write_usize(object: *mut c_void, offset: usize, value: usize) {

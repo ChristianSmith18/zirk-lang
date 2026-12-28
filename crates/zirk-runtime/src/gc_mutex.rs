@@ -150,7 +150,7 @@ pub(crate) fn allocate<T>(mut payload: T, reference_offsets: &[usize]) -> *mut c
             payload_layout.align().max(body_layout.align()),
         )
     };
-    unsafe { *(object as *mut *mut c_void) = descriptor() };
+    unsafe { crate::collector::set_descriptor(object, descriptor()) };
     unsafe {
         body(object).write(GcMutexBody {
             lock: CooperativeMutex::new(()),
@@ -285,7 +285,7 @@ unsafe fn allocate_dynamic(
             payload_size,
         );
         // Publish the identifying descriptor only after body/payload are ready.
-        (object as *mut *mut c_void).write(descriptor());
+        crate::collector::set_descriptor(object, descriptor());
     }
     drop(_root_frame);
     Ok(object)
