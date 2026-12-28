@@ -23396,7 +23396,8 @@ fn through(to: Array<Int64>, start: Int64, last: Int64): Void {
 }
 
 fn ranged(to: Array<Int64>, scale: Int64, count: Int64): Void {
-    for i in 0..{count} {
+    inmut zero: Int64 = 0;
+    for i in {zero}..{count} {
         to[i] = i * scale;
     }
 }
@@ -23449,48 +23450,63 @@ fn main(): Void {
     }
     inmut big: Int64 = 9223372036854775807;
     for at in [0, 31, 63, 64, 96, 127, 128, 130, 135] {
-        report("short source", fresh(200), fresh(at), 0, 136, 3);
-        report("short target", fresh(at), fresh(200), 0, 136, 3);
         inmut bad: Array<Int64> = fresh(136);
         bad[at] = big;
         report("overflow", fresh(136), bad, 0, 136, 2);
-        run_through(fresh(at), 0, 135);
-        run_ranged(fresh(136), big / (at + 1) + 1, 136);
-        run_ranged(fresh(at), 2, 136);
     }
-    for limit in [big, big - 1] {
-        run_at_the_edge(big - 40, limit, big - 40);
-        run_at_the_edge(-5, limit, -5);
+    // Overflows at turns 2, 8, 64 and 128.
+    inmut scales: Array<Int64> = [big, 1152921504606846976, 144115188075855872, 72057594037927936];
+    for scale in scales {
+        run_ranged(fresh(136), scale, 136);
     }
+    run_at_the_edge(big - 40, big, big - 40);
+    run_at_the_edge(big - 40, big - 1, big - 40);
     report("negative start", fresh(100), fresh(100), -3, 50, 3);
-    report("before the array", fresh(100), fresh(100), -101, 50, 3);
-    report("huge start", fresh(100), fresh(100), big - 20, 50, 3);
     run_through(fresh(100), -2, 40);
-    run_through(fresh(100), big - 2, big);
     inmut ahead: Array<Int64> = fresh(200);
     report("reads ahead", ahead, ahead, 1, 199, 2);
     inmut behind: Array<Int64> = fresh(200);
     report("reads behind", behind, behind, -1, 150, 1);
+    stdout.println("failing");
+    // An index outside its array ends the program: one per run.
+    FAILING
 }
 main();
 "#;
+    let failing = [
+        "",
+        "report(\"a\", fresh(200), fresh(0), 0, 136, 3);",
+        "report(\"b\", fresh(200), fresh(64), 0, 136, 3);",
+        "report(\"c\", fresh(200), fresh(135), 0, 136, 3);",
+        "report(\"d\", fresh(0), fresh(200), 0, 136, 3);",
+        "report(\"e\", fresh(64), fresh(200), 0, 136, 3);",
+        "report(\"f\", fresh(135), fresh(200), 0, 136, 3);",
+        "report(\"g\", fresh(100), fresh(100), -101, 50, 3);",
+        "report(\"h\", fresh(100), fresh(100), big - 20, 50, 3);",
+        "run_through(fresh(64), 0, 135);",
+        "run_through(fresh(100), big - 2, big);",
+        "run_at_the_edge(-5, big, -5);",
+    ];
     let dir = workspace("versioned_loops");
-    write_entry(dir.join("loops.zrk"), source).expect("write the program");
-    let run = |extra: &[&str]| {
-        let output = TestCommand::new(compiler())
-            .args(["run", "loops.zrk"])
-            .args(extra)
-            .current_dir(&dir)
-            .output()
-            .expect("run the compiler");
-        assert!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        String::from_utf8_lossy(&output.stdout).into_owned()
-    };
-    let checked = run(&[]);
-    assert!(checked.contains("negative start"), "{checked}");
-    assert_eq!(run(&["--release"]), checked);
+    for (number, call) in failing.iter().enumerate() {
+        write_entry(dir.join("loops.zrk"), source.replace("FAILING", call))
+            .expect("write the program");
+        let run = |extra: &[&str]| {
+            let output = TestCommand::new(compiler())
+                .args(["run", "loops.zrk"])
+                .args(extra)
+                .current_dir(&dir)
+                .output()
+                .expect("run the compiler");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let checked = run(&[]);
+        assert!(checked.1.contains("failing"), "{checked:?}");
+        assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
+        assert_eq!(run(&["--release"]), checked, "{call}");
+    }
 }

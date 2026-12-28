@@ -2,9 +2,12 @@
 //! arrays before it starts runs without those checks, in blocks, with one
 //! safepoint poll after each block instead of one in every turn.
 //!
-//! The loop is recognised from the shape of its IR, so `while`, `for` with
-//! three clauses and ranges come out the same: a header that compares one
-//! variable with a limit that the loop does not change, and one step of one.
+//! The loop is recognised from the shape of its IR, so `while` and `for` with
+//! three clauses come out the same: a header that compares one variable with a
+//! limit that the loop does not change, and one step of one. A loop over a
+//! range does not have that shape, since its direction is decided when it
+//! runs, and keeps its checks.
+//!
 //! The original loop stays. A block before it tests the range of every index
 //! over the whole loop and enters the copy only when all of them hold, so an
 //! error, its moment and everything written before it are those of the
