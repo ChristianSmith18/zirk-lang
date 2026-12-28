@@ -23327,3 +23327,209 @@ both("after");
         String::from_utf8_lossy(&output.stderr)
     );
 }
+
+/// Loops whose checks an optimized build takes out ahead of them report the
+/// same failure, after the same writes, as the build that checks every turn.
+#[test]
+fn versioned_loops_fail_where_checked_loops_fail() {
+    let source = r#"
+import { stdout } from std.io;
+
+fn fresh(length: Int64): Array<Int64> {
+    inmut a: Array<Int64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = i % 7 + 1; }
+    return a;
+}
+
+fn digest(a: Array<Int64>): Int64 {
+    mut d: Int64 = 0;
+    for mut i: Int64 = 0; i < a.length; i++ { d = (d % 1000003) * 31 + a[i]; }
+    return d;
+}
+
+fn shift(to: Array<Int64>, source: Array<Int64>, start: Int64, count: Int64, factor: Int64): Void {
+    for mut i: Int64 = 0; i < count; i++ {
+        to[i] = source[start + i] * factor + to[i];
+    }
+}
+
+fn carried(to: Array<Int64>, count: Int64): Void {
+    for mut i: Int64 = 1; i < count; i++ {
+        to[i] = to[i - 1] + to[i];
+    }
+}
+
+fn below(to: Array<Int64>, start: Int64, limit: Int64, base: Int64): Void {
+    mut i: Int64 = start;
+    while i < limit {
+        to[i - base] = to[i - base] + 1;
+        i++;
+    }
+}
+
+fn up_to(to: Array<Int64>, start: Int64, limit: Int64, base: Int64): Void {
+    mut i: Int64 = start;
+    while i <= limit {
+        to[i - base] = to[i - base] + 1;
+        i++;
+    }
+}
+
+fn run_at_the_edge(start: Int64, limit: Int64, base: Int64): Void {
+    inmut a: Array<Int64> = fresh(50);
+    try {
+        below(a, start, limit, base);
+        stdout.println("below {digest(a)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("below {e.code()} {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("below {e.code()} {digest(a)}");
+    }
+    inmut b: Array<Int64> = fresh(50);
+    try {
+        up_to(b, start, limit, base);
+        stdout.println("up to {digest(b)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("up to {e.code()} {digest(b)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("up to {e.code()} {digest(b)}");
+    }
+}
+
+/// The bound of the index holds only for the length as `Int8` keeps it.
+fn wrapped(to: Array<Int64>, source: Array<Int64>, count: Int64): Void {
+    for mut i: Int64 = 0; i < count; i++ {
+        to[i - ((source.length as Int8) as Int64) + 200] = 1;
+    }
+}
+
+fn negate(to: Array<Boolean>, source: Array<Boolean>, count: Int64): Void {
+    for mut i: Int64 = 0; i < count; i++ {
+        to[i] = !source[i];
+    }
+}
+
+fn through(to: Array<Int64>, start: Int64, last: Int64): Void {
+    mut i: Int64 = start;
+    while i <= last {
+        to[i] = to[i] + 1;
+        i++;
+    }
+}
+
+fn ranged(to: Array<Int64>, scale: Int64, count: Int64): Void {
+    inmut zero: Int64 = 0;
+    for i in {zero}..{count} {
+        to[i] = i * scale;
+    }
+}
+
+fn report(label: String, a: Array<Int64>, b: Array<Int64>, start: Int64, count: Int64, factor: Int64): Void {
+    try {
+        shift(a, b, start, count, factor);
+        stdout.println("{label} {digest(a)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("{label} {e.code()} {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("{label} {e.code()} {digest(a)}");
+    }
+}
+
+fn run_through(a: Array<Int64>, start: Int64, last: Int64): Void {
+    try {
+        through(a, start, last);
+        stdout.println("through {digest(a)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("through {e.code()} {digest(a)}");
+    }
+}
+
+fn run_ranged(a: Array<Int64>, scale: Int64, count: Int64): Void {
+    try {
+        ranged(a, scale, count);
+        stdout.println("ranged {digest(a)}");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("ranged {e.code()} {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("ranged {e.code()} {digest(a)}");
+    }
+}
+
+fn main(): Void {
+    for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
+        report("whole", fresh(length), fresh(length), 0, length, 3);
+        run_through(fresh(length), 0, length - 1);
+        run_ranged(fresh(length), 5, length);
+        inmut sums: Array<Int64> = fresh(length);
+        carried(sums, length);
+        stdout.println("carried {digest(sums)}");
+        inmut flags: Array<Boolean> = Array(length);
+        for mut i: Int64 = 0; i < length; i++ { flags[i] = i % 3 == 0; }
+        negate(flags, flags, length);
+        mut lit: Int64 = 0;
+        for mut i: Int64 = 0; i < length; i++ { if flags[i] { lit++; } }
+        stdout.println("flags {lit}");
+    }
+    inmut big: Int64 = 9223372036854775807;
+    for at in [0, 31, 63, 64, 96, 127, 128, 130, 135] {
+        inmut bad: Array<Int64> = fresh(136);
+        bad[at] = big;
+        report("overflow", fresh(136), bad, 0, 136, 2);
+    }
+    // Overflows at turns 2, 8, 64 and 128.
+    inmut scales: Array<Int64> = [big, 1152921504606846976, 144115188075855872, 72057594037927936];
+    for scale in scales {
+        run_ranged(fresh(136), scale, 136);
+    }
+    run_at_the_edge(big - 40, big, big - 40);
+    run_at_the_edge(big - 40, big - 1, big - 40);
+    report("negative start", fresh(100), fresh(100), -3, 50, 3);
+    run_through(fresh(100), -2, 40);
+    inmut ahead: Array<Int64> = fresh(200);
+    report("reads ahead", ahead, ahead, 1, 199, 2);
+    inmut behind: Array<Int64> = fresh(200);
+    report("reads behind", behind, behind, -1, 150, 1);
+    stdout.println("failing");
+    // An index outside its array ends the program: one per run.
+    FAILING
+}
+main();
+"#;
+    let failing = [
+        "",
+        "report(\"a\", fresh(200), fresh(0), 0, 136, 3);",
+        "report(\"b\", fresh(200), fresh(64), 0, 136, 3);",
+        "report(\"c\", fresh(200), fresh(135), 0, 136, 3);",
+        "report(\"d\", fresh(0), fresh(200), 0, 136, 3);",
+        "report(\"e\", fresh(64), fresh(200), 0, 136, 3);",
+        "report(\"f\", fresh(135), fresh(200), 0, 136, 3);",
+        "report(\"g\", fresh(100), fresh(100), -101, 50, 3);",
+        "report(\"h\", fresh(100), fresh(100), big - 20, 50, 3);",
+        "run_through(fresh(64), 0, 135);",
+        "run_through(fresh(100), big - 2, big);",
+        "run_at_the_edge(-5, big, -5);",
+        "wrapped(fresh(100), fresh(200), 50);",
+    ];
+    let dir = workspace("versioned_loops");
+    for (number, call) in failing.iter().enumerate() {
+        write_entry(dir.join("loops.zrk"), source.replace("FAILING", call))
+            .expect("write the program");
+        let run = |extra: &[&str]| {
+            let output = TestCommand::new(compiler())
+                .args(["run", "loops.zrk"])
+                .args(extra)
+                .current_dir(&dir)
+                .output()
+                .expect("run the compiler");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let checked = run(&[]);
+        assert!(checked.1.contains("failing"), "{checked:?}");
+        assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
+        assert_eq!(run(&["--release"]), checked, "{call}");
+    }
+}

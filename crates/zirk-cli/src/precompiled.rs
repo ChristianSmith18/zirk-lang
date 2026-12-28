@@ -532,7 +532,10 @@ fn is_native_memory_operation(kind: &InstKind) -> bool {
         | InstKind::NativeSliceValue { .. }
         | InstKind::NativeSliceLength(..)
         | InstKind::NativeSliceLoad { .. }
-        | InstKind::NativeSliceStore { .. } => true,
+        | InstKind::NativeSliceStore { .. }
+        // Unchecked: only the compiler's own proof may write them.
+        | InstKind::ArrayLoadInBounds { .. }
+        | InstKind::ArrayStoreInBounds { .. } => true,
         InstKind::NetworkOperation { .. }
         | InstKind::HttpServerApplyLimits { .. }
         | InstKind::ProjectGlobalInit { .. }
@@ -955,6 +958,25 @@ mod tests {
                 receiver: slice,
                 index: slice,
                 value: slice,
+            },
+        ] {
+            let module = module(&[], vec![value(1, IrType::Void, kind)]);
+            assert!(refusal(&module).contains("unsafe memory operations"));
+        }
+    }
+
+    #[test]
+    fn an_unchecked_array_access_is_refused() {
+        let array = Operand(ValueId(0));
+        for kind in [
+            InstKind::ArrayLoadInBounds {
+                receiver: array,
+                index: array,
+            },
+            InstKind::ArrayStoreInBounds {
+                receiver: array,
+                index: array,
+                value: array,
             },
         ] {
             let module = module(&[], vec![value(1, IrType::Void, kind)]);

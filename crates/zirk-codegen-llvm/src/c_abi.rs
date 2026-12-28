@@ -429,11 +429,7 @@ mod tests {
                     .iter()
                     .any(|&kind| function.get_enum_attribute(location, kind).is_some());
                 let narrow = ty.get_bit_width() < 32;
-                // The runtime may answer a narrow declaration with a wider
-                // result, which needs no extension. A narrow result it really
-                // returns is in the table, as the test above sees to.
-                let may_be_bare = matches!(location, AttributeLoc::Return);
-                if marked && !narrow || narrow && !marked && !may_be_bare {
+                if marked != narrow {
                     wrong.push(format!("{:?} {location:?}", function.get_name()));
                 }
             }

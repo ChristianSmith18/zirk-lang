@@ -1,0 +1,984 @@
+//! Loop versioning: a counted loop whose indexes can be proved inside their
+//! arrays before it starts runs without those checks, in blocks, with one
+//! safepoint poll after each block instead of one in every turn.
+//!
+//! The loop is recognised from the shape of its IR, so `while` and `for` with
+//! three clauses come out the same: a header that compares one variable with a
+//! limit that the loop does not change, and one step of one. A loop over a
+//! range does not have that shape, since its direction is decided when it
+//! runs, and keeps its checks.
+//!
+//! The original loop stays. A block before it tests the range of every index
+//! over the whole loop and enters the copy only when all of them hold, so an
+//! error, its moment and everything written before it are those of the
+//! original loop.
+//!
+//! Only an optimized native build runs this: the interpreter and debug builds
+//! keep the program as lowered.
+
+use std::collections::{BTreeSet, HashMap, HashSet};
+
+use zirk_diagnostics::Span;
+
+use crate::dominators::Dominators;
+use crate::ir::*;
+
+/// Turns of the copy between two polls.
+const BLOCK: i128 = 64;
+/// Fewer turns than this are left to the original loop, which the proof and
+/// the blocks would only slow down.
+const SHORT: i128 = 12;
+/// The most nodes a term may have. Terms are copied and written out as trees,
+/// so one that used another twice would double with every step.
+const TERM_NODES: usize = 16;
+
+/// `module` with every loop that admits it versioned, or `None` when no loop
+/// does.
+pub fn version_loops(module: &Module) -> Option<Module> {
+    let found = module.functions.iter().map(plans).collect::<Vec<_>>();
+    if found.iter().all(Vec::is_empty) {
+        return None;
+    }
+    let mut module = module.clone();
+    for (function, plans) in module.functions.iter_mut().zip(found) {
+        if plans.is_empty() {
+            continue;
+        }
+        let mut next = Next::after(function);
+        for plan in plans {
+            apply(function, &plan, &mut next);
+        }
+    }
+    Some(module)
+}
+
+/// The first value and block identifiers a function does not use yet.
+struct Next {
+    value: u32,
+    block: u32,
+}
+
+impl Next {
+    fn after(function: &Function) -> Self {
+        Self {
+            value: function
+                .blocks
+                .iter()
+                .flat_map(|block| &block.instructions)
+                .filter_map(|instruction| instruction.result)
+                .map(|value| value.0 + 1)
+                .max()
+                .unwrap_or(0),
+            block: function
+                .blocks
+                .iter()
+                .map(|block| block.id.0 + 1)
+                .max()
+                .unwrap_or(0),
+        }
+    }
+}
+
+/// What an integer computed in the loop is, in terms of what is known before
+/// it starts.
+#[derive(Clone, Debug)]
+enum Term {
+    /// The induction variable.
+    Index,
+    Constant(i128),
+    /// A variable the loop does not write.
+    Variable(SlotId),
+    /// The length of the array held by a variable the loop does not write.
+    Length(SlotId),
+    Add(Box<Term>, Box<Term>),
+    Sub(Box<Term>, Box<Term>),
+    Mul(Box<Term>, Box<Term>),
+}
+
+impl Term {
+    fn nodes(&self) -> usize {
+        match self {
+            Term::Add(left, right) | Term::Sub(left, right) | Term::Mul(left, right) => {
+                1 + left.nodes() + right.nodes()
+            }
+            _ => 1,
+        }
+    }
+
+    /// How many times the induction variable is added in: none or once. A
+    /// term that moves any other way has no answer, so its ends would not be
+    /// enough to bound it.
+    fn step(&self) -> Option<u8> {
+        match self {
+            Term::Index => Some(1),
+            Term::Constant(_) | Term::Variable(_) | Term::Length(_) => Some(0),
+            Term::Add(left, right) => Some(left.step()? + right.step()?).filter(|&s| s <= 1),
+            Term::Sub(left, right) => (right.step()? == 0).then(|| left.step()).flatten(),
+            Term::Mul(left, right) => (left.step()? == 0 && right.step()? == 0).then_some(0),
+        }
+    }
+}
+
+struct Plan {
+    header: BlockId,
+    blocks: BTreeSet<BlockId>,
+    induction: SlotId,
+    /// `true` for `<=`, `false` for `<`.
+    through: bool,
+    limit: Term,
+    /// The array and the index of each access to prove.
+    accesses: Vec<(SlotId, Term)>,
+    /// Checked operations of the body that the proof covers: their block,
+    /// the value of its flag and the term to evaluate before the loop.
+    proven: Vec<(BlockId, ValueId, Term)>,
+    /// Accesses of the body to lower without their check, as block and
+    /// position in it.
+    unchecked: HashSet<(BlockId, usize)>,
+    span: Span,
+}
+
+/// The blocks of a function, and where each value is produced.
+struct Shape<'a> {
+    function: &'a Function,
+    at: HashMap<BlockId, usize>,
+    produced: HashMap<ValueId, (BlockId, usize)>,
+}
+
+impl<'a> Shape<'a> {
+    fn new(function: &'a Function) -> Self {
+        let mut at = HashMap::new();
+        let mut produced = HashMap::new();
+        for (index, block) in function.blocks.iter().enumerate() {
+            at.insert(block.id, index);
+            for (position, instruction) in block.instructions.iter().enumerate() {
+                if let Some(value) = instruction.result {
+                    produced.insert(value, (block.id, position));
+                }
+            }
+        }
+        Self {
+            function,
+            at,
+            produced,
+        }
+    }
+
+    fn block(&self, id: BlockId) -> &'a Block {
+        &self.function.blocks[self.at[&id]]
+    }
+
+    fn successors(&self, id: BlockId) -> Vec<BlockId> {
+        self.block(id)
+            .terminator
+            .as_ref()
+            .map(|t| t.successors())
+            .unwrap_or_default()
+    }
+
+    /// Where in `block` the instruction producing `value` is.
+    fn position(&self, block: BlockId, value: Operand) -> Option<usize> {
+        self.produced
+            .get(&value.0)
+            .filter(|(at, _)| *at == block)
+            .map(|&(_, position)| position)
+    }
+
+    /// The instruction of `block` that produces `value`.
+    fn producer(&self, block: BlockId, value: Operand) -> Option<&'a Instruction> {
+        self.position(block, value)
+            .map(|position| &self.block(block).instructions[position])
+    }
+
+    /// Whether `block` ends by testing for an overflow or for a `NaN`, and
+    /// leaves by its first edge to raise the error.
+    fn is_check(&self, block: BlockId) -> bool {
+        let Some(Terminator::Branch { condition, .. }) = &self.block(block).terminator else {
+            return false;
+        };
+        let kind = |value| self.producer(block, value).map(|i| &i.kind);
+        match kind(*condition) {
+            Some(InstKind::CheckedArithmetic { .. }) => true,
+            Some(InstKind::Unary {
+                op: UnaryOp::Not,
+                operand,
+            }) => matches!(
+                kind(*operand),
+                Some(InstKind::Binary { op: BinaryOp::Eq, left, right })
+                    if kind(*left) == kind(*right)
+            ),
+            _ => false,
+        }
+    }
+
+    /// Whether every operand of `block` is a value the block itself produces,
+    /// which the copy of the block relies on.
+    fn is_closed(&self, block: BlockId) -> bool {
+        let contents = self.block(block);
+        let own = |operand: Operand| self.position(block, operand).is_some();
+        contents.instructions.iter().all(|instruction| {
+            instruction
+                .kind
+                .clone()
+                .operands_mut()
+                .iter()
+                .all(|operand| own(**operand))
+        }) && match contents.terminator {
+            Some(Terminator::Branch { condition, .. }) => own(condition),
+            Some(Terminator::Jump(_)) => true,
+            _ => false,
+        }
+    }
+}
+
+/// Whether the copy of a loop may hold `kind`: nothing that calls, allocates,
+/// suspends or can be seen from outside the function but a write to an array.
+fn is_plain(kind: &InstKind) -> bool {
+    matches!(
+        kind,
+        InstKind::Load(_)
+            | InstKind::Store(..)
+            | InstKind::ConstInt(_)
+            | InstKind::ConstBool(_)
+            | InstKind::ConstFloat(..)
+            | InstKind::ConstChar(_)
+            | InstKind::Binary { .. }
+            | InstKind::Unary { .. }
+            | InstKind::CheckedArithmetic { .. }
+            | InstKind::IntCast(_)
+            | InstKind::FloatCast(_)
+            | InstKind::WordCast(_)
+            | InstKind::ArrayLength(_)
+            | InstKind::ArrayListLoad { .. }
+            | InstKind::ArrayListStore { .. }
+            | InstKind::SafepointPoll
+    )
+}
+
+/// The loops of `function` that can be versioned.
+fn plans(function: &Function) -> Vec<Plan> {
+    if !function
+        .blocks
+        .iter()
+        .any(|block| block.id == function.entry)
+    {
+        return Vec::new();
+    }
+    // A pointer to a variable could write it behind the proof's back. A
+    // closure cannot: it holds copies.
+    if function
+        .blocks
+        .iter()
+        .flat_map(|block| &block.instructions)
+        .any(|instruction| matches!(instruction.kind, InstKind::PointerFromSlot(_)))
+    {
+        return Vec::new();
+    }
+    let shape = Shape::new(function);
+    let dominators = Dominators::new(function);
+    let mut predecessors: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    let mut latches: HashMap<BlockId, Vec<BlockId>> = HashMap::new();
+    for block in &function.blocks {
+        if !dominators.is_reachable(block.id) {
+            continue;
+        }
+        for to in shape.successors(block.id) {
+            predecessors.entry(to).or_default().push(block.id);
+            if dominators.dominates(to, block.id) {
+                latches.entry(to).or_default().push(block.id);
+            }
+        }
+    }
+
+    let mut loops = latches
+        .iter()
+        .filter_map(|(&header, latches)| {
+            let &[latch] = latches.as_slice() else {
+                return None;
+            };
+            let mut blocks = BTreeSet::from([header]);
+            let mut pending = vec![latch];
+            while let Some(block) = pending.pop() {
+                if blocks.insert(block) {
+                    pending.extend(predecessors.get(&block).into_iter().flatten().copied());
+                }
+            }
+            Some((header, latch, blocks))
+        })
+        .collect::<Vec<_>>();
+    // In the order of the function, so that the result does not depend on the
+    // order of a hash table.
+    loops.sort_by_key(|(header, ..)| header.0);
+
+    loops
+        .iter()
+        .filter(|(header, _, blocks)| {
+            // Only a loop with no loop inside.
+            blocks
+                .iter()
+                .all(|block| block == header || !latches.contains_key(block))
+        })
+        .filter_map(|(header, latch, blocks)| plan(&shape, &dominators, *header, *latch, blocks))
+        .collect()
+}
+
+fn plan(
+    shape: &Shape,
+    dominators: &Dominators,
+    header: BlockId,
+    latch: BlockId,
+    blocks: &BTreeSet<BlockId>,
+) -> Option<Plan> {
+    let function = shape.function;
+    // What each variable is written by in the loop.
+    let mut writes: HashMap<SlotId, Vec<(BlockId, usize)>> = HashMap::new();
+    for &id in blocks {
+        if !shape.is_closed(id) {
+            return None;
+        }
+        for (at, instruction) in shape.block(id).instructions.iter().enumerate() {
+            if !is_plain(&instruction.kind) {
+                return None;
+            }
+            if let InstKind::Store(slot, _) = instruction.kind {
+                writes.entry(slot).or_default().push((id, at));
+            }
+        }
+    }
+
+    // Leaves only by the header, or to raise a failed check.
+    let head = shape.block(header);
+    let Some(Terminator::Branch {
+        condition,
+        then_block,
+        else_block,
+    }) = head.terminator
+    else {
+        return None;
+    };
+    if !blocks.contains(&then_block) || blocks.contains(&else_block) {
+        return None;
+    }
+    for &id in blocks.iter().filter(|&&id| id != header) {
+        for to in shape.successors(id) {
+            let raises = shape.is_check(id)
+                && matches!(
+                    shape.block(id).terminator,
+                    Some(Terminator::Branch { then_block, .. }) if then_block == to
+                );
+            if !blocks.contains(&to) && !raises {
+                return None;
+            }
+        }
+    }
+    // The header only compares.
+    if head.instructions.iter().any(|i| {
+        !matches!(
+            i.kind,
+            InstKind::Load(_)
+                | InstKind::ConstInt(_)
+                | InstKind::ArrayLength(_)
+                | InstKind::IntCast(_)
+                | InstKind::Binary { .. }
+        )
+    }) {
+        return None;
+    }
+    let InstKind::Binary { op, left, right } = shape.producer(header, condition)?.kind else {
+        return None;
+    };
+    let through = match op {
+        BinaryOp::Lt => false,
+        BinaryOp::LtEq => true,
+        _ => return None,
+    };
+    let InstKind::Load(induction) = shape.producer(header, left)?.kind else {
+        return None;
+    };
+    let wide = IrType::Int(IntWidth::I64);
+    if function.slots[induction.0 as usize].ty != wide || shape.producer(header, right)?.ty != wide
+    {
+        return None;
+    }
+    let &[(step_block, step_at)] = writes.get(&induction)?.as_slice() else {
+        return None;
+    };
+    // The step runs in every turn, or the copy could turn without advancing.
+    if !dominators.dominates(step_block, latch) {
+        return None;
+    }
+    // The step ends the turn: from it control only goes on to the header, and
+    // nothing reads the variable on the way.
+    let reads_after = |block: BlockId, from: usize| {
+        shape.block(block).instructions[from..]
+            .iter()
+            .any(|i| i.kind == InstKind::Load(induction))
+    };
+    if reads_after(step_block, step_at + 1) {
+        return None;
+    }
+    let mut last = step_block;
+    while last != latch {
+        let Some(Terminator::Jump(next)) = shape.block(last).terminator else {
+            return None;
+        };
+        if next == header || !blocks.contains(&next) || reads_after(next, 0) {
+            return None;
+        }
+        last = next;
+    }
+
+    let mut terms = Terms {
+        shape,
+        dominators,
+        writes: &writes,
+        induction,
+        slots: HashMap::new(),
+    };
+    let limit = terms.of(header, right).filter(|t| t.step() == Some(0))?;
+    let InstKind::Store(_, next) = shape.block(step_block).instructions[step_at].kind else {
+        return None;
+    };
+    match terms.of(step_block, next)? {
+        Term::Add(left, right)
+            if matches!(*left, Term::Index) && matches!(*right, Term::Constant(1)) => {}
+        _ => return None,
+    }
+
+    let mut accesses = Vec::new();
+    let mut unchecked = HashSet::new();
+    let mut proven = Vec::new();
+    // Only what runs in every turn: a proof for an access under a condition
+    // would read variables the loop might never have touched.
+    for &id in blocks.iter().filter(|&&id| dominators.dominates(id, latch)) {
+        let block = shape.block(id);
+        for (at, instruction) in block.instructions.iter().enumerate() {
+            match instruction.kind {
+                InstKind::ArrayListLoad { receiver, index }
+                | InstKind::ArrayListStore {
+                    receiver, index, ..
+                } => {
+                    if !matches!(shape.producer(id, receiver)?.ty, IrType::Array(_))
+                        || shape.producer(id, index)?.ty != wide
+                    {
+                        continue;
+                    }
+                    let array = terms.of(id, receiver);
+                    let index = terms.of(id, index).filter(|t| t.step().is_some());
+                    if let (Some(Term::Variable(array)), Some(index)) = (array, index) {
+                        accesses.push((array, index));
+                        unchecked.insert((id, at));
+                    }
+                }
+                InstKind::CheckedArithmetic {
+                    op,
+                    left,
+                    right,
+                    signed: true,
+                } => {
+                    if shape.producer(id, left)?.ty != wide {
+                        continue;
+                    }
+                    let (Some(left), Some(right)) = (terms.of(id, left), terms.of(id, right))
+                    else {
+                        continue;
+                    };
+                    if let Some(term) = combine(op, left, right).filter(|t| t.step().is_some()) {
+                        proven.push((id, instruction.result?, term));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    if accesses.is_empty() {
+        return None;
+    }
+    let span = head.instructions.first()?.span;
+    Some(Plan {
+        header,
+        blocks: blocks.clone(),
+        induction,
+        through,
+        limit,
+        accesses,
+        proven,
+        unchecked,
+        span,
+    })
+}
+
+fn combine(op: BinaryOp, left: Term, right: Term) -> Option<Term> {
+    // Both are within the limit, so counting them is cheap.
+    if 1 + left.nodes() + right.nodes() > TERM_NODES {
+        return None;
+    }
+    let (left, right) = (Box::new(left), Box::new(right));
+    match op {
+        BinaryOp::Add => Some(Term::Add(left, right)),
+        BinaryOp::Sub => Some(Term::Sub(left, right)),
+        BinaryOp::Mul => Some(Term::Mul(left, right)),
+        _ => None,
+    }
+}
+
+/// Reads the term each value of a loop stands for.
+struct Terms<'a> {
+    shape: &'a Shape<'a>,
+    dominators: &'a Dominators,
+    writes: &'a HashMap<SlotId, Vec<(BlockId, usize)>>,
+    induction: SlotId,
+    /// The term of each variable the loop writes once, once known. `None`
+    /// while it is being worked out, which also ends a variable defined by
+    /// itself.
+    slots: HashMap<SlotId, Option<Term>>,
+}
+
+impl Terms<'_> {
+    /// The term of `value`, produced in `block`.
+    fn of(&mut self, block: BlockId, value: Operand) -> Option<Term> {
+        let contents = self.shape.block(block);
+        let at = self.shape.position(block, value)?;
+        let instruction = &contents.instructions[at];
+        match instruction.kind {
+            InstKind::ConstInt(value) => Some(Term::Constant(value)),
+            InstKind::Load(slot) => self.load(slot, block, at),
+            InstKind::ArrayLength(array) => match self.of(block, array)? {
+                Term::Variable(slot) => Some(Term::Length(slot)),
+                _ => None,
+            },
+            // Lengths are unsigned and indexes signed; neither direction
+            // changes a length. A narrower type would.
+            InstKind::IntCast(operand)
+                if matches!(instruction.ty, IrType::Int(IntWidth::I64 | IntWidth::U64)) =>
+            {
+                let term = self.of(block, operand)?;
+                matches!(term, Term::Length(_)).then_some(term)
+            }
+            InstKind::Binary { op, left, right } => {
+                if instruction.ty != IrType::Int(IntWidth::I64) {
+                    return None;
+                }
+                let left = self.of(block, left)?;
+                let right = self.of(block, right)?;
+                combine(op, left, right)
+            }
+            _ => None,
+        }
+    }
+
+    fn load(&mut self, slot: SlotId, block: BlockId, at: usize) -> Option<Term> {
+        if slot == self.induction {
+            return Some(Term::Index);
+        }
+        let Some(writes) = self.writes.get(&slot) else {
+            return Some(Term::Variable(slot));
+        };
+        let &[(written_in, written_at)] = writes.as_slice() else {
+            return None;
+        };
+        // The read must see this turn's write.
+        let after = if written_in == block {
+            written_at < at
+        } else {
+            self.dominators.dominates(written_in, block)
+        };
+        if !after {
+            return None;
+        }
+        if let Some(known) = self.slots.get(&slot) {
+            return known.clone();
+        }
+        self.slots.insert(slot, None);
+        let InstKind::Store(_, value) = self.shape.block(written_in).instructions[written_at].kind
+        else {
+            return None;
+        };
+        let term = self.of(written_in, value);
+        self.slots.insert(slot, term.clone());
+        term
+    }
+}
+
+/// Appends the blocks that run before the copy of a loop.
+struct Writer<'a> {
+    function: &'a mut Function,
+    next_value: u32,
+    next_block: u32,
+    current: BlockId,
+    instructions: Vec<Instruction>,
+    span: Span,
+}
+
+impl Writer<'_> {
+    fn block_id(&mut self) -> BlockId {
+        self.next_block += 1;
+        BlockId(self.next_block - 1)
+    }
+
+    fn value_id(&mut self) -> ValueId {
+        self.next_value += 1;
+        ValueId(self.next_value - 1)
+    }
+
+    fn slot(&mut self, name: &str, ty: IrType) -> SlotId {
+        self.function.slots.push(Slot {
+            name: name.to_owned(),
+            ty,
+            span: self.span,
+        });
+        SlotId(self.function.slots.len() as u32 - 1)
+    }
+
+    fn value(&mut self, kind: InstKind, ty: IrType) -> Operand {
+        let result = self.value_id();
+        self.instructions.push(Instruction {
+            result: Some(result),
+            kind,
+            ty,
+            span: self.span,
+        });
+        Operand(result)
+    }
+
+    fn effect(&mut self, kind: InstKind) {
+        self.instructions.push(Instruction {
+            result: None,
+            kind,
+            ty: IrType::Void,
+            span: self.span,
+        });
+    }
+
+    fn finish(&mut self, terminator: Terminator, next: BlockId) {
+        self.function.blocks.push(Block {
+            id: self.current,
+            instructions: std::mem::take(&mut self.instructions),
+            terminator: Some(terminator),
+        });
+        self.current = next;
+    }
+
+    /// Goes on in a new block when `condition` is false, and to `other` when
+    /// it is true.
+    fn leave_if(&mut self, condition: Operand, other: BlockId) {
+        let next = self.block_id();
+        self.finish(
+            Terminator::Branch {
+                condition,
+                then_block: other,
+                else_block: next,
+            },
+            next,
+        );
+    }
+
+    fn load(&mut self, slot: SlotId) -> Operand {
+        let ty = self.function.slots[slot.0 as usize].ty;
+        self.value(InstKind::Load(slot), ty)
+    }
+
+    fn compare(&mut self, op: BinaryOp, left: SlotId, right: SlotId) -> Operand {
+        let left = self.load(left);
+        let right = self.load(right);
+        self.value(InstKind::Binary { op, left, right }, IrType::Boolean)
+    }
+
+    fn kept(&mut self, kind: InstKind) -> SlotId {
+        let wide = IrType::Int(IntWidth::I64);
+        let value = self.value(kind, wide);
+        let slot = self.slot("<proof>", wide);
+        self.effect(InstKind::Store(slot, value));
+        slot
+    }
+
+    /// Stores `left op right`, or goes to `slow` if that overflows.
+    fn checked(&mut self, op: BinaryOp, left: SlotId, right: SlotId, slow: BlockId) -> SlotId {
+        let l = self.load(left);
+        let r = self.load(right);
+        let overflowed = self.value(
+            InstKind::CheckedArithmetic {
+                op,
+                left: l,
+                right: r,
+                signed: true,
+            },
+            IrType::Boolean,
+        );
+        self.leave_if(overflowed, slow);
+        let left = self.load(left);
+        let right = self.load(right);
+        self.kept(InstKind::Binary { op, left, right })
+    }
+
+    /// Stores `left op right`, which the proof has shown to fit.
+    fn known(&mut self, op: BinaryOp, left: SlotId, right: SlotId) -> SlotId {
+        let left = self.load(left);
+        let right = self.load(right);
+        self.kept(InstKind::Binary { op, left, right })
+    }
+
+    /// The value `term` has when the induction variable holds what `index`
+    /// does.
+    fn evaluate(&mut self, term: &Term, index: SlotId, slow: BlockId) -> SlotId {
+        match term {
+            Term::Index => index,
+            Term::Constant(value) => self.kept(InstKind::ConstInt(*value)),
+            Term::Variable(slot) => *slot,
+            Term::Length(array) => {
+                let array = self.load(*array);
+                let unsigned = IrType::Int(IntWidth::U64);
+                let length = self.value(InstKind::ArrayLength(array), unsigned);
+                self.kept(InstKind::IntCast(length))
+            }
+            Term::Add(left, right) | Term::Sub(left, right) | Term::Mul(left, right) => {
+                let op = match term {
+                    Term::Add(..) => BinaryOp::Add,
+                    Term::Sub(..) => BinaryOp::Sub,
+                    _ => BinaryOp::Mul,
+                };
+                let left = self.evaluate(left, index, slow);
+                let right = self.evaluate(right, index, slow);
+                self.checked(op, left, right, slow)
+            }
+        }
+    }
+}
+
+fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
+    let original = function
+        .blocks
+        .iter()
+        .filter(|block| plan.blocks.contains(&block.id))
+        .cloned()
+        .collect::<Vec<_>>();
+    let exit = match original
+        .iter()
+        .find(|block| block.id == plan.header)
+        .and_then(|block| block.terminator.as_ref())
+    {
+        Some(Terminator::Branch { else_block, .. }) => *else_block,
+        _ => unreachable!("a planned loop has a header that branches"),
+    };
+    let through = if plan.through {
+        BinaryOp::LtEq
+    } else {
+        BinaryOp::Lt
+    };
+
+    let mut writer = Writer {
+        next_value: next.value,
+        next_block: next.block,
+        current: BlockId(0),
+        instructions: Vec::new(),
+        span: plan.span,
+        function,
+    };
+    let entrance = writer.block_id();
+    writer.current = entrance;
+    let slow = plan.header;
+    let wide = IrType::Int(IntWidth::I64);
+
+    // Every edge that came into the loop from outside now comes here.
+    for block in &mut writer.function.blocks {
+        if plan.blocks.contains(&block.id) {
+            continue;
+        }
+        if let Some(terminator) = &mut block.terminator {
+            for target in terminator.successors_mut() {
+                if *target == plan.header {
+                    *target = entrance;
+                }
+            }
+        }
+    }
+    if writer.function.entry == plan.header {
+        writer.function.entry = entrance;
+    }
+
+    // Long enough to be worth it, which also means at least one turn.
+    let first = plan.induction;
+    let zero = writer.kept(InstKind::ConstInt(0));
+    let limit = writer.evaluate(&plan.limit, first, slow);
+    let count = writer.checked(BinaryOp::Sub, limit, first, slow);
+    let short = writer.kept(InstKind::ConstInt(SHORT - i128::from(plan.through)));
+    let too_short = writer.compare(BinaryOp::Lt, count, short);
+    writer.leave_if(too_short, slow);
+    let one = writer.kept(InstKind::ConstInt(1));
+    let last = if plan.through {
+        limit
+    } else {
+        writer.checked(BinaryOp::Sub, limit, one, slow)
+    };
+
+    // The step fits at the last turn, so the variable never wraps, whether or
+    // not the program checks it.
+    writer.checked(BinaryOp::Add, last, one, slow);
+
+    // The checks the copy drops hold at both ends, and so everywhere between.
+    for (_, _, term) in &plan.proven {
+        writer.evaluate(term, first, slow);
+        if term.step() == Some(1) {
+            writer.evaluate(term, last, slow);
+        }
+    }
+    for (array, index) in &plan.accesses {
+        let low = writer.evaluate(index, first, slow);
+        let below = writer.compare(BinaryOp::Lt, low, zero);
+        writer.leave_if(below, slow);
+        let high = if index.step() == Some(1) {
+            writer.evaluate(index, last, slow)
+        } else {
+            low
+        };
+        let length = writer.evaluate(&Term::Length(*array), first, slow);
+        let outside = writer.compare(BinaryOp::GtEq, high, length);
+        writer.leave_if(outside, slow);
+    }
+
+    // One block of turns: up to the limit, or a whole block of them.
+    let reach = writer.kept(InstKind::ConstInt(BLOCK - i128::from(plan.through)));
+    let bound = writer.slot("<block>", wide);
+    let strip = writer.block_id();
+    let whole = writer.block_id();
+    let rest = writer.block_id();
+    let after = writer.block_id();
+    writer.finish(Terminator::Jump(strip), strip);
+
+    let left = writer.known(BinaryOp::Sub, limit, first);
+    let more = writer.compare(BinaryOp::Gt, left, reach);
+    writer.finish(
+        Terminator::Branch {
+            condition: more,
+            then_block: whole,
+            else_block: rest,
+        },
+        whole,
+    );
+
+    let copies = original
+        .iter()
+        .map(|block| (block.id, writer.block_id()))
+        .collect::<HashMap<_, _>>();
+    let head = copies[&plan.header];
+
+    let end = writer.known(BinaryOp::Add, first, reach);
+    let end = writer.load(end);
+    writer.effect(InstKind::Store(bound, end));
+    writer.finish(Terminator::Jump(head), rest);
+    let end = writer.load(limit);
+    writer.effect(InstKind::Store(bound, end));
+    writer.finish(Terminator::Jump(head), after);
+
+    writer.effect(InstKind::SafepointPoll);
+    let again = writer.compare(through, first, limit);
+    writer.finish(
+        Terminator::Branch {
+            condition: again,
+            then_block: strip,
+            else_block: exit,
+        },
+        after,
+    );
+
+    for block in &original {
+        let mut values = HashMap::new();
+        let mut instructions = Vec::new();
+        for (at, instruction) in block.instructions.iter().enumerate() {
+            if instruction.kind == InstKind::SafepointPoll {
+                continue;
+            }
+            let mut copy = instruction.clone();
+            if plan.unchecked.contains(&(block.id, at)) {
+                copy.kind = match copy.kind {
+                    InstKind::ArrayListLoad { receiver, index } => {
+                        InstKind::ArrayLoadInBounds { receiver, index }
+                    }
+                    InstKind::ArrayListStore {
+                        receiver,
+                        index,
+                        value,
+                    } => InstKind::ArrayStoreInBounds {
+                        receiver,
+                        index,
+                        value,
+                    },
+                    other => other,
+                };
+            }
+            for operand in copy.kind.operands_mut() {
+                operand.0 = values[&operand.0];
+            }
+            if let Some(result) = copy.result {
+                let new = writer.value_id();
+                values.insert(result, new);
+                copy.result = Some(new);
+            }
+            instructions.push(copy);
+        }
+        let mut terminator = block.terminator.clone().expect("a finished block");
+        let proven = matches!(
+            terminator,
+            Terminator::Branch { condition, .. }
+                if plan.proven.iter().any(|(_, value, _)| *value == condition.0)
+        );
+        if let Terminator::Branch { condition, .. } = &mut terminator {
+            condition.0 = values[&condition.0];
+        }
+        if block.id == plan.header {
+            // The turns of one block end at its bound, and go on to the poll.
+            let Terminator::Branch {
+                condition,
+                else_block,
+                ..
+            } = &mut terminator
+            else {
+                unreachable!("a planned loop has a header that branches");
+            };
+            *else_block = after;
+            let index = writer.value_id();
+            let end = writer.value_id();
+            let compare = instructions
+                .iter_mut()
+                .find(|i| i.result == Some(condition.0))
+                .expect("the header compares");
+            compare.kind = InstKind::Binary {
+                op: through,
+                left: Operand(index),
+                right: Operand(end),
+            };
+            let at = instructions
+                .iter()
+                .position(|i| i.result == Some(condition.0))
+                .expect("the header compares");
+            for (result, slot) in [(end, bound), (index, first)] {
+                instructions.insert(
+                    at,
+                    Instruction {
+                        result: Some(result),
+                        kind: InstKind::Load(slot),
+                        ty: wide,
+                        span: plan.span,
+                    },
+                );
+            }
+        } else if proven {
+            let Terminator::Branch { else_block, .. } = terminator else {
+                unreachable!("a checked operation ends its block with a branch");
+            };
+            terminator = Terminator::Jump(else_block);
+        }
+        for target in terminator.successors_mut() {
+            if let Some(&copy) = copies.get(target) {
+                *target = copy;
+            }
+        }
+        writer.function.blocks.push(Block {
+            id: copies[&block.id],
+            instructions,
+            terminator: Some(terminator),
+        });
+    }
+
+    next.value = writer.next_value;
+    next.block = writer.next_block;
+}

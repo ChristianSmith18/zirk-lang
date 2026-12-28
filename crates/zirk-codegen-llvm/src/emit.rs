@@ -20,8 +20,8 @@ use inkwell::debug_info::{
 use inkwell::module::{FlagBehavior, Linkage, Module as LlvmModule};
 use inkwell::types::{BasicMetadataTypeEnum, BasicType, BasicTypeEnum, FloatType, IntType};
 use inkwell::values::{
-    AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, FloatValue, FunctionValue,
-    GlobalValue, InstructionOpcode, IntValue, PointerValue,
+    AsValueRef, BasicMetadataValueEnum, BasicValue, BasicValueEnum, CallSiteValue, FloatValue,
+    FunctionValue, GlobalValue, InstructionOpcode, IntValue, PointerValue,
 };
 use inkwell::{AddressSpace, AtomicOrdering, FloatPredicate, IntPredicate};
 use llvm_sys::core::LLVMSetIsNewDbgInfoFormat;
@@ -2998,14 +2998,37 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 };
                 let receiver = self.operand(receiver).into_pointer_value();
                 let value = self.collection_key_word(value);
-                self.builder
+                let call = self
+                    .builder
                     .build_call(function, &[receiver.into(), value.into()], "set_word")
-                    .expect("set operation")
-                    .try_as_basic_value()
-                    .basic()
+                    .expect("set operation");
+                if matches!(kind, ir::InstKind::SetContains { .. }) {
+                    self.answered(call)
+                } else {
+                    call.try_as_basic_value().basic()
+                }
             }
             _ => unreachable!("no word path for this instruction"),
         }
+    }
+
+    /// The yes or no in a runtime call that answers with a C `int`.
+    fn answered(&self, call: CallSiteValue<'ctx>) -> Option<BasicValueEnum<'ctx>> {
+        let answer = call
+            .try_as_basic_value()
+            .basic()
+            .expect("the runtime answers")
+            .into_int_value();
+        let yes = self
+            .builder
+            .build_int_compare(
+                IntPredicate::NE,
+                answer,
+                answer.get_type().const_zero(),
+                "answered",
+            )
+            .expect("compare the answer");
+        Some(yes.into())
     }
 
     fn collection_text_metadata(
@@ -15208,6 +15231,35 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("array/list store");
                 None
             }
+            ir::InstKind::ArrayLoadInBounds { receiver, index } => {
+                let element = instruction.ty;
+                let ptr = self.element_in_bounds(
+                    self.operand(*receiver).into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(element),
+                );
+                let llvm_element = self.llvm_type(element).expect("an element is never Void");
+                Some(
+                    self.builder
+                        .build_load(llvm_element, ptr, "array_load")
+                        .expect("array load"),
+                )
+            }
+            ir::InstKind::ArrayStoreInBounds {
+                receiver,
+                index,
+                value,
+            } => {
+                let ptr = self.element_in_bounds(
+                    self.operand(*receiver).into_pointer_value(),
+                    self.operand(*index).into_int_value(),
+                    self.byte_size_of(self.value_types[&value.0]),
+                );
+                self.builder
+                    .build_store(ptr, self.operand(*value))
+                    .expect("array store");
+                None
+            }
             ir::InstKind::DequePushFront { receiver, value }
             | ir::InstKind::DequePushBack { receiver, value } => {
                 let receiver = self.operand(*receiver).into_pointer_value();
@@ -15594,7 +15646,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "map_is_empty",
                     )
                     .expect("map is empty");
-                call.try_as_basic_value().basic()
+                self.answered(call)
             }
             ir::InstKind::SetIsEmpty(operand) => {
                 let receiver = self.operand(*operand).into_pointer_value();
@@ -15606,7 +15658,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "set_is_empty",
                     )
                     .expect("set is empty");
-                call.try_as_basic_value().basic()
+                self.answered(call)
             }
             ir::InstKind::MapClear(operand) | ir::InstKind::SetClear(operand) => {
                 let receiver = self.operand(*operand).into_pointer_value();
@@ -15720,7 +15772,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "map_contains",
                     )
                     .expect("map contains key");
-                call.try_as_basic_value().basic()
+                self.answered(call)
             }
             // `set.add(value)`.
             ir::InstKind::SetAdd { receiver, value } => {
@@ -15754,7 +15806,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "set_contains",
                     )
                     .expect("set contains");
-                call.try_as_basic_value().basic()
+                self.answered(call)
             }
             // Internal map value load; public lookup lowering guards presence.
             ir::InstKind::MapGet { receiver, key } => {
@@ -15838,7 +15890,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "map_remove",
                     )
                     .expect("map remove");
-                call.try_as_basic_value().basic()
+                self.answered(call)
             }
             // `set.remove(value)`.
             ir::InstKind::SetRemove { receiver, value } => {
@@ -15853,7 +15905,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "set_remove",
                     )
                     .expect("set remove");
-                call.try_as_basic_value().basic()
+                self.answered(call)
             }
 
             // `array.clone()` / `list.clone()` — a shallow copy of the
@@ -20009,6 +20061,34 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .basic()
             .expect("element pointer")
             .into_pointer_value()
+    }
+
+    /// The address of an element of an array, for an index already known to be
+    /// inside it.
+    fn element_in_bounds(
+        &self,
+        array: PointerValue<'ctx>,
+        index: IntValue<'ctx>,
+        element_size: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let offset = self
+            .builder
+            .build_int_mul(index, element_size, "element_bytes")
+            .expect("element offset");
+        let offset = self
+            .builder
+            .build_int_add(
+                self.context.i64_type().const_int(ARRAY_DATA_OFFSET, false),
+                offset,
+                "element_offset",
+            )
+            .expect("offset from the array");
+        // SAFETY: the loop's proof admits only indexes inside the array.
+        unsafe {
+            self.builder
+                .build_gep(self.context.i8_type(), array, &[offset], "element")
+        }
+        .expect("element address")
     }
 
     /// The module's own `zirk_rt_array_element`, built on first use.

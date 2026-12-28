@@ -4126,7 +4126,8 @@ impl<'module> Interpreter<'module> {
                 self.collection_length_value(length, instruction.ty)
                     .map(Some)
             }
-            InstKind::ArrayListLoad { receiver, index } => {
+            InstKind::ArrayListLoad { receiver, index }
+            | InstKind::ArrayLoadInBounds { receiver, index } => {
                 let id = self.heap_operand(frame_index, *receiver)?;
                 let index = self.integer_operand(frame_index, *index)?;
                 let values = match self.heap.get(id) {
@@ -4142,6 +4143,11 @@ impl<'module> Interpreter<'module> {
                 Ok(Some(values[index].clone()))
             }
             InstKind::ArrayListStore {
+                receiver,
+                index,
+                value,
+            }
+            | InstKind::ArrayStoreInBounds {
                 receiver,
                 index,
                 value,
@@ -11620,6 +11626,8 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::SetNew { .. }
         | InstKind::ArrayListLoad { .. }
         | InstKind::ArrayListStore { .. }
+        | InstKind::ArrayLoadInBounds { .. }
+        | InstKind::ArrayStoreInBounds { .. }
         | InstKind::ListAdd { .. }
         | InstKind::ListInsert { .. }
         | InstKind::ListRemove { .. }

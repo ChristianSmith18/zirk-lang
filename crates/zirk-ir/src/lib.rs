@@ -32,6 +32,7 @@ mod lower;
 pub mod runtime_externs;
 mod unions;
 mod verify;
+mod versioning;
 
 pub use atomic::{
     AtomicKind, AtomicOrder, ManagedAtomicOperation, declare_abi as declare_atomic_cell_abi,
@@ -55,6 +56,7 @@ pub use unions::{
 };
 pub use verify::verify_functions;
 pub use verify::{IrError, verify};
+pub use versioning::version_loops;
 
 /// Starts the name of each function raising a native failure. No source name
 /// begins with `$`.
