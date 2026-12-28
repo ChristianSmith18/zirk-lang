@@ -210,6 +210,12 @@ pub unsafe extern "C" fn zirk_rt_native_call_check(package: *const std::ffi::c_v
     i32::from(approved || request_resource_for(package, "native.call", NATIVE_RESOURCE))
 }
 
+/// Whether the user can see the question and type the answer. A prompt that
+/// goes to a file or a pipe would take an answer to something never shown.
+fn can_ask(input_is_terminal: bool, errors_are_terminal: bool) -> bool {
+    input_is_terminal && errors_are_terminal
+}
+
 fn request_resource_for(identity: &str, capability: &str, resource: &str) -> bool {
     if !is_canonical_resource(capability, resource) {
         let requester = requester_text(identity);
@@ -228,7 +234,7 @@ fn request_resource_for(identity: &str, capability: &str, resource: &str) -> boo
     if scope_contains(&current.of(identity), capability, resource) {
         return true;
     }
-    if !io::stdin().is_terminal() {
+    if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         let requester = requester_text(identity);
         warn_denied(capability, resource, &requester);
         return false;
@@ -337,7 +343,7 @@ pub fn request_filesystem_operation(
         return true;
     }
     let requester = requester_text(&active_requester());
-    if !io::stdin().is_terminal() {
+    if !can_ask(io::stdin().is_terminal(), io::stderr().is_terminal()) {
         warn_scoped_denial(capability, resource, operation, extent, &requester);
         return false;
     }
@@ -1271,6 +1277,13 @@ mod tests {
                 "{text:?}"
             );
         }
+    }
+
+    #[test]
+    fn a_question_nobody_can_see_is_not_asked() {
+        assert!(can_ask(true, true));
+        assert!(!can_ask(true, false));
+        assert!(!can_ask(false, true));
     }
 
     #[test]
