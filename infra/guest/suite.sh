@@ -119,6 +119,12 @@ http3_runtime() {
         | test(network_interfaces::tests) | test(network_transport::tests::tls_) | test(http3_transport)'
 }
 
+# Two programs compiled, linked, and run. When these fail, most of the suite would fail as well.
+link_check() {
+    nextest -p zirk-cli --test end_to_end -E 'test(=the_executable_stays_on_disk_after_run)
+        | test(=an_approved_dependency_native_call_runs)'
+}
+
 optimized_build() {
     set -e
     cargo build --release -p zirk-cli -p zirk-runtime
@@ -148,7 +154,7 @@ step() { # NAME COMMAND...
     [[ "$result" == pass ]]
 }
 
-steps=(tools build clippy tests)
+steps=(tools build link-check clippy tests)
 [[ -n "${ZIRK_FILTER:-}" ]] || steps+=(doctests http3-runtime http3-peer)
 steps+=(optimized-build)
 printf '%s\n' "${steps[@]}" >"$OUT/planned.txt"
@@ -161,6 +167,9 @@ step tools tools
 cd "$ZIRK_WORK/src" || exit 1
 # The parity tests start the interpreter harness as a separate program.
 step build bash -c 'cargo build --workspace && cargo build -p zirk-browser --example interp_repro'
+step link-check link_check
+# shellcheck disable=SC2181
+[[ $? -eq 0 ]] || exit 1
 step clippy cargo clippy --workspace --all-targets -- -D warnings
 step tests tests
 if [[ -z "${ZIRK_FILTER:-}" ]]; then

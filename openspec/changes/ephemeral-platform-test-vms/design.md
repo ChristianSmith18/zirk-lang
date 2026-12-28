@@ -51,7 +51,7 @@ The guest stops the suite 10 minutes before the limit so partial logs still get 
 
 A failed test is retried once and reported as flaky, never as a plain pass. Loopback tests reserve a port, release it, and use it later, so another process can take it. Documentation tests run separately, because nextest does not cover them.
 
-Order: build, interpreter harness, Clippy, workspace tests, documentation tests, HTTP/3 runtime tests, HTTP/3 peer script, optimized build. A failed step does not stop the later ones. Formatting and licences are skipped because they do not depend on the platform.
+Order: build, interpreter harness, link check, Clippy, workspace tests, documentation tests, HTTP/3 runtime tests, HTTP/3 peer script, optimized build. A failed step does not stop the later ones, except the tools and the link check: without them the long steps would only cost money. Formatting and licences are skipped because they do not depend on the platform.
 
 ### Private transfer
 The local command exports the commit with `git archive`, without history and without `releases/`, and uploads one copy for each machine. A machine deletes its copy as soon as it has read it, before it installs anything, so the code stays in the bucket for a few minutes whatever happens later. The local command deletes the results once it has downloaded them. Expiry, one day for code and three for results, only covers a failure of both.
