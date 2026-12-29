@@ -97,6 +97,10 @@ const _: () = {
     assert!(std::mem::offset_of!(ZirkString, one_byte_graphemes) == 19);
     assert!(std::mem::offset_of!(ZirkString, backing) == 24);
     assert!(HEADER_BYTES == 24);
+    assert!(
+        (HEADER_BYTES + std::mem::size_of::<ZirkString>()) as u64
+            == zirk_runtime_core::heap_abi::STRING_OBJECT_BYTES
+    );
 };
 
 impl ZirkString {
@@ -243,6 +247,113 @@ unsafe fn init_string(object: *mut c_void, len: usize) {
     }
 }
 
+/// Writes a String of `len` ASCII bytes over `buffer`, which generated code
+/// keeps in its frame for a String that never leaves the function. Returns the
+/// handle; the caller writes the bytes.
+///
+/// The collector looks a root up by address and ignores one outside the heap,
+/// and nothing that receives such a String keeps it.
+///
+/// # Safety
+///
+/// `buffer` must be aligned to 8 and hold `HEADER_BYTES`, a `ZirkString` and
+/// `len` more bytes.
+#[inline]
+unsafe fn init_in_frame(buffer: *mut c_void, len: usize) -> *mut c_void {
+    unsafe {
+        buffer.cast::<u8>().write_bytes(0, HEADER_BYTES);
+        let size = HEADER_BYTES + std::mem::size_of::<ZirkString>() + len;
+        *buffer
+            .cast::<u8>()
+            .add(zirk_runtime_core::heap_abi::OBJECT_SIZE_WORD as usize)
+            .cast::<usize>() = size;
+        init_string(buffer, len);
+        (*payload_ptr(buffer)).is_ascii = true;
+    }
+    buffer
+}
+
+/// # Safety
+///
+/// As [`init_in_frame`].
+unsafe fn decimal_in_frame(buffer: *mut c_void, negative: bool, magnitude: u64) -> *mut c_void {
+    let mut bytes = [0u8; DECIMAL_BYTES];
+    let at = write_decimal(negative, magnitude, &mut bytes);
+    unsafe {
+        let object = init_in_frame(buffer, DECIMAL_BYTES - at);
+        copy_bytes(bytes.as_ptr().add(at), data_ptr(object), DECIMAL_BYTES - at);
+        object
+    }
+}
+
+/// [`zirk_str_from_i64`] into a buffer of the caller's frame, for every signed
+/// width up to 64 bits.
+///
+/// # Safety
+///
+/// `buffer` must be aligned to 8 and hold a String object of the number's text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_from_i64(buffer: *mut c_void, value: i64) -> *mut c_void {
+    unsafe { decimal_in_frame(buffer, value < 0, value.unsigned_abs()) }
+}
+
+/// [`zirk_str_frame_from_i64`] for the unsigned widths.
+///
+/// # Safety
+///
+/// As [`zirk_str_frame_from_i64`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_from_u64(buffer: *mut c_void, value: u64) -> *mut c_void {
+    unsafe { decimal_in_frame(buffer, false, value) }
+}
+
+/// [`zirk_str_concat`] into a buffer of the caller's frame.
+///
+/// # Safety
+///
+/// Both operands must be handles of this runtime holding ASCII text, and
+/// `buffer` must be aligned to 8, distinct from both, and hold a String object
+/// of their joined text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_concat(
+    buffer: *mut c_void,
+    left: *const c_void,
+    right: *const c_void,
+) -> *mut c_void {
+    unsafe {
+        let parts = [Part::of(left.cast_mut()), Part::of(right.cast_mut())];
+        let object = init_in_frame(buffer, parts[0].len + parts[1].len);
+        copy_parts(&parts, data_ptr(object));
+        object
+    }
+}
+
+/// [`zirk_str_concat_many`] into a buffer of the caller's frame.
+///
+/// # Safety
+///
+/// `parts` must point at `count` handles, each as [`zirk_str_frame_concat`]
+/// requires of its operands.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_frame_concat_many(
+    buffer: *mut c_void,
+    parts: *const *mut c_void,
+    count: usize,
+) -> *mut c_void {
+    unsafe {
+        let parts = std::slice::from_raw_parts(parts, count);
+        let len = parts.iter().map(|&part| Part::of(part).len).sum();
+        let object = init_in_frame(buffer, len);
+        let mut destination = data_ptr(object);
+        for &part in parts {
+            let part = Part::of(part);
+            copy_bytes(part.bytes, destination, part.len);
+            destination = destination.add(part.len);
+        }
+        object
+    }
+}
+
 /// Builds an owned string from `text`.
 pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
     let len = text.len();
@@ -332,9 +443,18 @@ const DIGIT_PAIRS: &[u8; 200] = b"\
 ///
 /// This is the conversion of every width up to 64 bits, so it writes the
 /// digits itself instead of going through the formatting machinery.
-fn alloc_decimal(negative: bool, mut magnitude: u64) -> *mut c_void {
-    // A sign and the 20 digits of `UInt64`.
-    let mut bytes = [0u8; 21];
+fn alloc_decimal(negative: bool, magnitude: u64) -> *mut c_void {
+    let mut bytes = [0u8; DECIMAL_BYTES];
+    let at = write_decimal(negative, magnitude, &mut bytes);
+    alloc_ascii(&bytes[at..])
+}
+
+/// A sign and the 20 digits of `UInt64`.
+const DECIMAL_BYTES: usize = 21;
+
+/// Writes the number at the end of `bytes` and returns where it starts.
+#[inline]
+fn write_decimal(negative: bool, mut magnitude: u64, bytes: &mut [u8; DECIMAL_BYTES]) -> usize {
     let mut at = bytes.len();
     while magnitude >= 10 {
         let pair = (magnitude % 100) as usize * 2;
@@ -351,7 +471,7 @@ fn alloc_decimal(negative: bool, mut magnitude: u64) -> *mut c_void {
         at -= 1;
         bytes[at] = b'-';
     }
-    alloc_ascii(&bytes[at..])
+    at
 }
 
 /// Builds a string from bytes that are all ASCII.

@@ -43,3 +43,8 @@ pub const RUN_STRIDE: u64 = 16;
 pub const RUN_CURSOR: u64 = 0;
 /// Offset in a run of the address the cursor stops at.
 pub const RUN_LIMIT: u64 = 8;
+
+/// The bytes a `String` object takes before its text: the header and the
+/// runtime's own fields. Generated code sizes the frame buffers of the Strings
+/// it keeps out of the heap with it; the runtime asserts that it is right.
+pub const STRING_OBJECT_BYTES: u64 = 56;
