@@ -43,5 +43,18 @@
 - Do not run the global clean while another agent has pending work it will
   resume. Never interrupt another task to clean.
 - Never delete source files, uncommitted work, Git metadata, toolchains, release
-  packages, or a whole worktree as cleanup, and never use `git clean -fdx`.
+  packages, or a whole worktree as build cleanup, and never use
+  `git clean -fdx`. Retiring an integrated branch follows the next section.
 - Report what was cleaned and any cache you left, with the reason.
+
+## Branches and worktrees
+
+- Whoever integrates a branch removes its worktree and the branch right then.
+- First check that every commit is in the target branch
+  (`git log <target>..<branch>` prints nothing), that the worktree has no
+  uncommitted or untracked files, and that no process is using it.
+- Use `git worktree remove` and `git branch -d`, never `--force` or `-D`. If
+  either refuses, stop and report it. Report the last commit of each branch
+  you remove.
+- Keep a branch whose work is paused, and write down why it is paused and what
+  it waits for, in its OpenSpec change or in the project notes.
