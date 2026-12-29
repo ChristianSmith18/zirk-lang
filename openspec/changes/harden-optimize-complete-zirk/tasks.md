@@ -85,7 +85,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
 - [x] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
 - [x] 8.25 Compile a multiple assignment whose targets include an index into a list, map, or field; verify evaluation order natively and interpreted.
-- [ ] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
+- [x] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
 - [ ] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
 - [x] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
@@ -127,7 +127,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.65 Print a class that refers to itself without exhausting the compiler's stack; end the text at a value already being printed.
 - [ ] 8.66 Accept a `Set<T>` or `Map<K, V>` field in a generic class, with the requirement checked where the class is used.
 - [x] 8.67 Trace the member a union holds wherever a value is stored, including channels, and copy it in a deep clone; verify while every allocation collects.
-- [ ] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
+- [x] 8.68 Report printing a list or tuple that holds a record typed by a contract, as printing the record directly already does, instead of failing during code generation.
 - [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
 - [x] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
 - [x] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
