@@ -26,6 +26,7 @@ pub mod decorators;
 mod flow;
 mod ide;
 pub mod isolation;
+mod reflect;
 mod scope;
 pub mod stdlib;
 mod synth;
@@ -59,6 +60,7 @@ pub use ide::{
     ReferenceRole, SemanticIndex, SemanticReference, SemanticSymbol, SemanticSymbolKind,
     SemanticVisibility, SymbolId,
 };
+pub use reflect::{Reflect, ReflectQuery};
 pub use scope::{Binding, ParamInfo, Scopes, Signature};
 pub use types::{
     AssociatedFieldInfo, Base, ClassType, ContractMethod, ContractType, EnumType, EnumVariantInfo,

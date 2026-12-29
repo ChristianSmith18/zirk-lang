@@ -99,7 +99,7 @@ boundary](../../development/STDLIB_SOURCE_AND_HOST_BOUNDARY.md).
 | `std.json` | Strict JSON and JSON5 parsing, bounded parse/stringify, manual `JSONCodec<T>`, JSON Pointer/JSONPath, pretty and canonical output, Draft 2020-12 validation, incremental text reader, and pull writer backed by bounded output streaming; generated codecs pass native/interpreter cases on all five hosts and emit for all nine target triples in [run 41114248962](https://github.com/ChristianSmith18/zirk-lang/actions/runs/41114248962); `std.json::stream` adds source and sink contracts with file adapters | none by itself |
 | `std.crypto` | **Specified, not implemented:** CSPRNG, hashes, passwords/KDF, MAC, AEAD, signatures and KEM | providers/storage/network only |
 | `std.testing` | **Implemented:** assertions, suites, hooks, fixtures, cases, snapshots and benchmarks (Unix hosts) | only effects used by test |
-| `std.reflect` | **Specified, not implemented:** safe `Type` identity and `TypeKind` | none |
+| `std.reflect` | **Delivered:** safe `Type` identity and `TypeKind` | none |
 | `std.system` | **Delivered for native programs:** `System`, `Platform`, immediate exit and shutdown signals | Windows console signals not verified |
 | `std.environment` | `Environment` / preferred `Env`; typed reads, redacted secrets, and permission-filtered names in lexicographic order | environment and secrets |
 

@@ -1,0 +1,67 @@
+import { stdout } from std.io;
+import { Type, TypeKind } from std.reflect;
+
+contract Named {
+    name(): String;
+}
+
+class Animal implements Named {
+    name(): String {
+        return "animal";
+    }
+}
+
+class Dog extends Animal { }
+
+class Cat extends Animal { }
+
+class Box<T> {
+    item: T;
+    construct(item: T) {
+        this.item = item;
+    }
+}
+
+fn yes(value: Boolean): String {
+    if value {
+        return "yes";
+    }
+    return "no";
+}
+
+fn of<T>(value: T): Type {
+    return value.type();
+}
+
+fn main(): Void {
+    inmut list: List<Int32> = List();
+    inmut t = list.type();
+    stdout.println(t.name);
+    stdout.println(yes(t.kind == TypeKind.Collection));
+    stdout.println(yes(t.is_generic));
+    stdout.println(t.generic_arguments.length);
+    stdout.println(t.generic_arguments[0].name);
+    stdout.println(yes(t.generic_arguments[0] == Int32.type()));
+
+    inmut animal: Animal = Dog();
+    stdout.println(animal.type().name);
+    stdout.println(yes(animal.type() == Dog.type()));
+    stdout.println(yes(animal.type() == Cat.type()));
+    stdout.println(yes(animal.type().is(Animal)));
+    stdout.println(yes(animal.type().extends(Animal)));
+    stdout.println(yes(animal.type().implements(Named)));
+    stdout.println(yes(Dog.type().extends(Cat)));
+
+    inmut named: Named = Cat();
+    stdout.println(named.type().name);
+    stdout.println(yes(Named.type().kind == TypeKind.Contract));
+    stdout.println(named.type().qualified_name);
+
+    stdout.println(of(7).name);
+    stdout.println(of("x").name);
+    stdout.println(yes(Box<Int32>.type() == Box<String>.type()));
+    stdout.println(yes(Box<Int32>(1).type() == Box<Int32>.type()));
+    stdout.println(Box<List<String>>.type().generic_arguments[0].generic_arguments[0].name);
+}
+
+main();

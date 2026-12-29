@@ -6786,6 +6786,339 @@ impl<'a> FunctionLowering<'a> {
         IrType::List(list_id)
     }
 
+    /// The `std.reflect` value for `value.type()`, `T.type()` or a type named
+    /// where a `Type` is expected.
+    fn lower_type_query(&mut self, expr: &ast::Expr, query: zirk_sema::ReflectQuery) -> Operand {
+        let span = expr.span();
+        let subject =
+            substitute_specialized_type(self.checked, query.subject, &self.type_substitution);
+        if !query.from_value {
+            return self.build_type_identity(subject, span);
+        }
+        let ast::Expr::Call(call) = expr else {
+            unreachable!("a value is asked for its type by calling `type()`")
+        };
+        let ast::Expr::Field(field) = &*call.callee else {
+            unreachable!("`type()` is a member call")
+        };
+        let value = self.lower_expr(&field.object);
+        let candidates = self.runtime_classes(subject);
+        if candidates.is_empty() {
+            return self.build_type_identity(subject, span);
+        }
+        let value_ty = self.type_of_operand(value);
+        let value_slot = self.spill(value, value_ty, span);
+        let result_ty = self.type_identity_ir();
+        let result = self.declare_slot("<type identity>", result_ty, span);
+        let done = self.new_block();
+        // Most derived first: an instance also answers to its bases.
+        for (ty, class) in candidates {
+            let object = self.emit(InstKind::Load(value_slot), value_ty, span);
+            let test = InstKind::IsInstance {
+                object,
+                target_class: class,
+            };
+            let matches = self.emit(test, IrType::Boolean, span);
+            let found = self.new_block();
+            let next = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: matches,
+                then_block: found,
+                else_block: next,
+            });
+            self.current = found;
+            let identity = self.build_type_identity(ty, span);
+            self.emit_effect(InstKind::Store(result, identity), span);
+            self.terminate(Terminator::Jump(done));
+            self.current = next;
+        }
+        let identity = self.build_type_identity(subject, span);
+        self.emit_effect(InstKind::Store(result, identity), span);
+        self.terminate(Terminator::Jump(done));
+        self.current = done;
+        self.emit(InstKind::Load(result), result_ty, span)
+    }
+
+    fn type_identity_ir(&self) -> IrType {
+        IrType::Object(
+            self.checked
+                .reflect
+                .type_class
+                .expect("a type query loads std.reflect"),
+        )
+    }
+
+    /// The classes, other than `subject` itself, that a value of type
+    /// `subject` may be an instance of, deepest first.
+    fn runtime_classes(&self, subject: Type) -> Vec<(Type, u32)> {
+        let checked = self.checked;
+        let classes = &checked.classes;
+        let depth = |mut id: u32| {
+            let mut depth = 0;
+            while let Some(base) = classes[id as usize].base {
+                id = base;
+                depth += 1;
+            }
+            depth
+        };
+        let descends = |mut id: u32, ancestor: u32| loop {
+            match classes[id as usize].base {
+                Some(base) if base == ancestor => break true,
+                Some(base) => id = base,
+                None => break false,
+            }
+        };
+        let mut found: Vec<(u32, u32)> = (0..classes.len() as u32)
+            .filter(|&id| {
+                let class = &classes[id as usize];
+                class.kind == ast::ClassKind::Class && class.type_params.is_empty()
+            })
+            .filter(|&id| match subject.base {
+                Base::Class(base) => descends(id, base),
+                Base::Object => true,
+                Base::Contract(contract) => classes[id as usize].contracts.contains(&contract),
+                _ => false,
+            })
+            .map(|id| (depth(id), id))
+            .collect();
+        found.sort_by(|a, b| b.0.cmp(&a.0).then(a.1.cmp(&b.1)));
+        found
+            .into_iter()
+            .map(|(_, id)| (Type::of(Base::Class(id)), id))
+            .collect()
+    }
+
+    /// `package::module::Name<Arguments>`, which is what tells types apart.
+    fn qualified_type_name(&self, ty: Type) -> String {
+        let checked = self.checked;
+        let mut name = self.short_type_name(ty);
+        let declared = match ty.base {
+            Base::Class(id) => Some(checked.classes[id as usize].span),
+            Base::Instance(id) => {
+                let class = checked.generic_instances[id as usize].class;
+                Some(checked.classes[class as usize].span)
+            }
+            Base::Contract(id) => Some(checked.contracts[id as usize].span),
+            Base::ContractInstance(id) => {
+                let contract = checked.contract_instances[id as usize].contract;
+                Some(checked.contracts[contract as usize].span)
+            }
+            _ => None,
+        };
+        if let Some(module) = declared.and_then(|span| checked.reflect.modules.get(&span.file)) {
+            name = format!("{module}::{name}");
+        }
+        let arguments = self.type_arguments(ty);
+        if !arguments.is_empty() {
+            let arguments: Vec<String> = arguments
+                .into_iter()
+                .map(|argument| self.qualified_type_name(argument))
+                .collect();
+            name = format!("{name}<{}>", arguments.join(", "));
+        }
+        if ty.nullable {
+            name.push('?');
+        }
+        name
+    }
+
+    /// The declaration's own name, without arguments.
+    fn short_type_name(&self, ty: Type) -> String {
+        let written = self.type_name(Type::of(ty.base));
+        match written.find('<') {
+            Some(end) => written[..end].to_string(),
+            None => written,
+        }
+    }
+
+    fn type_arguments(&self, ty: Type) -> Vec<Type> {
+        let checked = self.checked;
+        match ty.base {
+            Base::Instance(id) => checked.generic_instances[id as usize].args.clone(),
+            Base::ContractInstance(id) => checked.contract_instances[id as usize].args.clone(),
+            Base::EnumInstance(id) => checked.enum_instances[id as usize].args.clone(),
+            Base::Array(id) => vec![checked.array_types[id as usize]],
+            Base::List(id) | Base::Deque(id) | Base::Queue(id) | Base::Stack(id) => {
+                vec![checked.list_types[id as usize]]
+            }
+            Base::Set(id) => vec![checked.set_types[id as usize]],
+            Base::Map(id) => {
+                let map = &checked.map_types[id as usize];
+                vec![map.key, map.value]
+            }
+            Base::Tuple(id) => checked.tuple_types[id as usize].elements.clone(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The position of a `TypeKind` case, in the order `std.reflect` declares.
+    fn type_kind(&self, ty: Type) -> i128 {
+        let checked = self.checked;
+        let class_kind = |id: u32| {
+            let class = &checked.classes[id as usize];
+            if class.kind == ast::ClassKind::Abstract {
+                2
+            } else {
+                1
+            }
+        };
+        match ty.base {
+            Base::Class(id) => class_kind(id),
+            Base::Instance(id) => class_kind(checked.generic_instances[id as usize].class),
+            Base::Object => 1,
+            Base::Contract(id) => {
+                if checked.contracts[id as usize].kind == ast::ContractKind::Trait {
+                    4
+                } else {
+                    3
+                }
+            }
+            Base::ContractInstance(id) => {
+                let contract = checked.contract_instances[id as usize].contract;
+                if checked.contracts[contract as usize].kind == ast::ContractKind::Trait {
+                    4
+                } else {
+                    3
+                }
+            }
+            Base::Enum(_) | Base::EnumInstance(_) => 5,
+            Base::Tuple(_) => 6,
+            Base::Union(_) | Base::Dynamic => 7,
+            Base::Function(_) => 8,
+            Base::Array(_)
+            | Base::List(_)
+            | Base::Deque(_)
+            | Base::Queue(_)
+            | Base::Stack(_)
+            | Base::Map(_)
+            | Base::Set(_) => 9,
+            Base::Pointer(_) => 10,
+            _ => 0,
+        }
+    }
+
+    /// Builds the `Type` object for `ty`.
+    fn build_type_identity(&mut self, ty: Type, span: Span) -> Operand {
+        let checked = self.checked;
+        let class = checked
+            .reflect
+            .type_class
+            .expect("a type query loads std.reflect");
+        let class_info = &checked.classes[class as usize];
+        let field = |name: &str| {
+            let position = class_info
+                .fields
+                .iter()
+                .position(|field| field.name == name);
+            let position = position.expect("std.reflect declares the field");
+            (position as u32, class_info.fields[position].ty)
+        };
+        let object_ty = IrType::Object(class);
+        let object = self.emit(InstKind::Alloc(class), object_ty, span);
+        let object = self.spill(object, object_ty, span);
+
+        let short = self.short_type_name(ty);
+        let qualified = self.qualified_type_name(ty);
+        for (name, text) in [("name", short), ("qualified_name", qualified)] {
+            let id = self.module.intern_string(&text);
+            let value = self.emit(InstKind::ConstString(id), IrType::String, span);
+            self.store_type_field(object, object_ty, field(name).0, value, span);
+        }
+
+        let kind = self.type_kind(ty);
+        let value = self.emit(InstKind::ConstInt(kind), IrType::Int(IntWidth::I32), span);
+        self.store_type_field(object, object_ty, field("kind").0, value, span);
+
+        let arguments = self.type_arguments(ty);
+        let generic = self.emit(
+            InstKind::ConstBool(!arguments.is_empty()),
+            IrType::Boolean,
+            span,
+        );
+        self.store_type_field(object, object_ty, field("is_generic").0, generic, span);
+
+        let (index, list) = field("generic_arguments");
+        let list_ty = self.ir_type(list);
+        let list = self.new_type_list(list_ty, span);
+        for argument in arguments {
+            let value = self.build_type_identity(argument, span);
+            let receiver = self.emit(InstKind::Load(list), list_ty, span);
+            self.emit_effect(InstKind::ListAdd { receiver, value }, span);
+        }
+        let value = self.emit(InstKind::Load(list), list_ty, span);
+        self.store_type_field(object, object_ty, index, value, span);
+
+        let (ancestors, contracts) = self.declared_relations(ty);
+        for (name, related) in [("ancestors", ancestors), ("contracts", contracts)] {
+            let (index, list) = field(name);
+            let list_ty = self.ir_type(list);
+            let list = self.new_type_list(list_ty, span);
+            for text in related {
+                let id = self.module.intern_string(&text);
+                let value = self.emit(InstKind::ConstString(id), IrType::String, span);
+                let receiver = self.emit(InstKind::Load(list), list_ty, span);
+                self.emit_effect(InstKind::ListAdd { receiver, value }, span);
+            }
+            let value = self.emit(InstKind::Load(list), list_ty, span);
+            self.store_type_field(object, object_ty, index, value, span);
+        }
+        self.emit(InstKind::Load(object), object_ty, span)
+    }
+
+    fn new_type_list(&mut self, ty: IrType, span: Span) -> SlotId {
+        let IrType::List(element_id) = ty else {
+            unreachable!("std.reflect declares a list here")
+        };
+        let list = self.emit(InstKind::ListNew { element_id }, ty, span);
+        self.spill(list, ty, span)
+    }
+
+    fn store_type_field(
+        &mut self,
+        object: SlotId,
+        ty: IrType,
+        index: u32,
+        value: Operand,
+        span: Span,
+    ) {
+        let object = self.emit(InstKind::Load(object), ty, span);
+        let store = InstKind::StoreField {
+            object,
+            index,
+            value,
+        };
+        self.emit_effect(store, span);
+    }
+
+    /// The qualified names of the bases and of the declared contracts of `ty`.
+    fn declared_relations(&self, ty: Type) -> (Vec<String>, Vec<String>) {
+        let checked = self.checked;
+        let id = match ty.base {
+            Base::Class(id) => id,
+            Base::Instance(id) => checked.generic_instances[id as usize].class,
+            _ => return (Vec::new(), Vec::new()),
+        };
+        let class = &checked.classes[id as usize];
+        let mut ancestors = Vec::new();
+        let mut base = class.base;
+        while let Some(id) = base {
+            ancestors.push(self.qualified_type_name(Type::of(Base::Class(id))));
+            base = checked.classes[id as usize].base;
+        }
+        let mut contracts: Vec<String> = class
+            .contracts
+            .iter()
+            .map(|&id| self.qualified_type_name(Type::of(Base::Contract(id))))
+            .collect();
+        for &id in &class.contract_instances {
+            contracts.push(self.qualified_type_name(Type::of(Base::ContractInstance(id))));
+        }
+        for &id in &class.abstract_bases {
+            contracts.push(self.qualified_type_name(Type::of(Base::Class(id))));
+        }
+        (ancestors, contracts)
+    }
+
     /// Human-readable name for a semantic `Type`, used for `value.type`.
     fn type_name(&self, ty: Type) -> String {
         describe(ty, &TypeNamesResolver(self.checked))
@@ -12046,6 +12379,9 @@ impl<'a> FunctionLowering<'a> {
         // every read of it sees the present value.
         if let Some(narrowed) = self.narrowed_place_type(expr) {
             return self.lower_narrowed_read(expr, narrowed);
+        }
+        if let Some(&query) = self.checked.reflect.queries.get(&expr.span()) {
+            return self.lower_type_query(expr, query);
         }
         if let ast::Expr::Call(call) = expr
             && self.is_ordered_sequence_method_call(call)
@@ -43253,6 +43589,11 @@ impl<'a> FunctionLowering<'a> {
     fn type_of(&self, expr: &ast::Expr, _span: Span) -> IrType {
         if let Some(&slot) = self.present_receivers.get(&expr.span()) {
             return self.slot_type(slot);
+        }
+        if self.checked.reflect.queries.contains_key(&expr.span())
+            && let Some(class) = self.checked.reflect.type_class
+        {
+            return IrType::Object(class);
         }
         // A pipeline method is no member of its receiver, so no rule below
         // may read it as one.

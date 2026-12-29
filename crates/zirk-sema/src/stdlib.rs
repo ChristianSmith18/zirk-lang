@@ -60,6 +60,16 @@ const PIPELINE_MEMBERS: &[&str] = &[
     "windows_view",
 ];
 
+/// Whether `source` may ask a type for its identity (`.type()`). As coarse as
+/// [`uses_collection_pipeline`].
+pub fn uses_reflect(source: &str) -> bool {
+    source.split('.').skip(1).any(|after| {
+        skip_trivia(after)
+            .strip_prefix("type")
+            .is_some_and(|rest| skip_trivia(rest).starts_with('('))
+    })
+}
+
 /// Whether `source` may use the collection pipeline. A coarse textual test: a
 /// false positive only costs the check of an unused file.
 pub fn uses_collection_pipeline(source: &str) -> bool {
@@ -130,6 +140,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
         "std.process" => Some(StandardModule {
             package: "std.process",
             module: "process",
+        }),
+        "std.reflect" => Some(StandardModule {
+            package: "std.reflect",
+            module: "reflect",
         }),
         "std.system" => Some(StandardModule {
             package: "std.system",

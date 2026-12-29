@@ -1943,10 +1943,8 @@ impl<'a> Parser<'a> {
 
         // A method is `ident (` or `ident <`; a field is `ident :`. `spawn` can
         // name a method: a declaration is never a `spawn` expression.
-        if matches!(
-            self.peek(),
-            TokenKind::Identifier(_) | TokenKind::Keyword(Keyword::Spawn)
-        ) && matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Lt)
+        if (matches!(self.peek(), TokenKind::Identifier(_)) || self.keyword_method_name().is_some())
+            && matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Lt)
         {
             if is_override && is_static {
                 self.error(
@@ -2094,6 +2092,17 @@ impl<'a> Parser<'a> {
         })
     }
 
+    /// A keyword that a method may still be called: a declaration is never
+    /// read as the construct the keyword introduces.
+    fn keyword_method_name(&self) -> Option<Keyword> {
+        match self.peek() {
+            TokenKind::Keyword(
+                keyword @ (Keyword::Spawn | Keyword::Is | Keyword::Extends | Keyword::Implements),
+            ) => Some(*keyword),
+            _ => None,
+        }
+    }
+
     fn parse_method(
         &mut self,
         visibility: Visibility,
@@ -2103,10 +2112,10 @@ impl<'a> Parser<'a> {
         is_static: bool,
         start: Span,
     ) -> Option<MethodDecl> {
-        let name = if self.check_keyword(Keyword::Spawn) {
+        let name = if let Some(keyword) = self.keyword_method_name() {
             let span = self.peek_span();
             self.pos += 1;
-            Ident::new(Keyword::Spawn.as_str().to_string(), span)
+            Ident::new(keyword.as_str().to_string(), span)
         } else {
             self.expect_identifier("as the name of a method")?
         };
@@ -6247,6 +6256,8 @@ impl<'a> Parser<'a> {
                         | Keyword::Parallel
                         | Keyword::Spawn
                         | Keyword::Throws
+                        | Keyword::Is
+                        | Keyword::Extends
                         | Keyword::With,
                     ) = self.peek()
                     {
@@ -6270,6 +6281,19 @@ impl<'a> Parser<'a> {
                 }
                 TokenKind::Lt if self.generic_call_ahead() => {
                     let type_args = self.parse_type_args()?;
+                    // `List<Int32>.type()`: the arguments belong to the type
+                    // the member is asked of.
+                    if self.eat(&TokenKind::Dot) {
+                        let span = self.peek_span();
+                        self.pos += 1;
+                        object = Expr::Field(FieldExpr {
+                            span: object.span().to(span),
+                            object: Box::new(object),
+                            name: Ident::new(Keyword::Type.as_str().to_string(), span),
+                            safe: false,
+                            access: FieldAccess::Dot,
+                        });
+                    }
                     let args = self.parse_args()?;
                     let end = self.peek_span();
                     self.expect(&TokenKind::RParen, "to close the argument list");
@@ -6417,7 +6441,11 @@ impl<'a> Parser<'a> {
             }
             offset += 1;
         }
-        depth == 0 && matches!(self.peek_at(offset), TokenKind::LParen)
+        depth == 0
+            && (matches!(self.peek_at(offset), TokenKind::LParen)
+                || (matches!(self.peek_at(offset), TokenKind::Dot)
+                    && matches!(self.peek_at(offset + 1), TokenKind::Keyword(Keyword::Type))
+                    && matches!(self.peek_at(offset + 2), TokenKind::LParen)))
     }
 
     /// The `end` and `step` of a slice after the first `:` was consumed:

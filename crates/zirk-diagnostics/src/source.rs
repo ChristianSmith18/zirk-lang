@@ -391,6 +391,9 @@ pub struct SourceMap {
     /// Packages whose manifest does not require `native.call`, so their code
     /// may neither declare nor call native functions.
     pub packages_without_native_call: std::collections::BTreeSet<String>,
+    /// The manifest name of the project being built, whose own files are
+    /// identified as `local`. Absent for a file outside any project.
+    pub project_name: Option<String>,
 }
 
 impl SourceMap {

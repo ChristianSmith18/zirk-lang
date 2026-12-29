@@ -11,11 +11,13 @@ factories, accessors, or registries during decorator expansion. Generated values
 obey the same typing, visibility, compatibility, permissions, and dead-code
 rules as handwritten code.
 
-> **Implementation status:** this chapter defines the target Zirk 1.x
-> reflection boundary. Basic `type()` identity is delivered as a type-name
-> string. The `Type` object, `TypeKind`, and importable `std.reflect` package
-> remain specified only; examples below describe that target API. Descriptor
-> shapes belong to the libraries that generate them.
+> **Implementation status:** delivered in the native compiler and in the
+> interpreter. Three limits remain. `type()` rejects a nullable, union or
+> `Dynamic` value: narrow it first. A type written with `<...>` cannot be the
+> argument of `is`, `extends` or `implements`. A program that calls `type()`
+> cannot also declare its own `Type` or `TypeKind`. The older member `.type`,
+> without parentheses, still answers the type's name as a `String`.
+> Descriptor shapes belong to the libraries that generate them.
 
 ## Import
 
