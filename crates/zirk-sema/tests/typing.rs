@@ -13265,3 +13265,310 @@ fn collections_can_be_compared_by_identity() {
          }",
     );
 }
+
+/// Each program modifies, somewhere else, what an `inmut::strict` binding holds.
+#[test]
+fn a_strict_value_is_not_modified_through_calls_elements_or_aliases() {
+    let programs = [
+        // A parameter written directly, through another call, or recursively.
+        "fn poke(s: String): Void { s[0] = \"X\"; }
+         fn main(): Void { inmut::strict name = \"abc\"; poke(name); }",
+        "fn poke(s: String): Void { s[0] = \"X\"; }
+         fn pass(s: String): Void { poke(s); }
+         fn main(): Void { inmut::strict name = \"abc\"; pass(name); }",
+        "fn walk(s: String, n: Int32): Void { if n > 0 { walk(s, n - 1); } else { s[0] = \"X\"; } }
+         fn main(): Void { inmut::strict name = \"abc\"; walk(name, 2); }",
+        "fn grow(l: List<Int32>): Void { l.add(2); }
+         fn main(): Void { inmut::strict values: List<Int32> = [1]; grow(values); }",
+        "fn front(names: List<String>): Void { mut first = names[0]; first[0] = \"X\"; }
+         fn main(): Void { inmut::strict names: List<String> = [\"abc\"]; front(names); }",
+        // A result that is the argument itself.
+        "fn same(s: String): String { return s; }
+         fn main(): Void { inmut::strict name = \"abc\"; mut other = same(name); other[0] = \"X\"; }",
+        // Kept by the callee and written later.
+        "fn add(all: List<String>, s: String): Void { all.add(s); }
+         fn main(): Void {
+             inmut::strict name = \"abc\";
+             inmut all: List<String> = [];
+             add(all, name);
+             inmut first = all[0];
+             first[0] = \"X\";
+         }",
+        // Methods, constructors and dynamic dispatch.
+        "class Box { name: String; construct(name: String) { this.name = name; }
+             touch(other: String): Void { other[0] = \"X\"; } }
+         fn main(): Void { inmut::strict s = \"abc\"; inmut b = Box(\"a\"); b.touch(s); }",
+        "class Box { name: String; construct(name: String) { this.name = name; } }
+         fn main(): Void { inmut::strict s = \"abc\"; inmut b = Box(s); inmut n = b.name; n[0] = \"X\"; }",
+        "contract Sink { take(s: String): Void; }
+         class Writer implements Sink { construct() { } take(s: String): Void { s[0] = \"X\"; } }
+         fn use_it(sink: Sink, s: String): Void { sink.take(s); }
+         fn main(): Void { inmut::strict s = \"abc\"; use_it(Writer(), s); }",
+        "fn apply(f: Fn(String) => Void, s: String): Void { f(s); }
+         fn main(): Void { inmut::strict s = \"abc\"; apply((v: String): Void => { }, s); }",
+        // Loop variables, elements, fields, patterns and destructuring.
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             for name in names { name[0] = \"X\"; } }",
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             inmut n = names[0]; n[0] = \"X\"; }",
+        "class Box { name: String; construct(name: String) { this.name = name; } }
+         fn main(): Void { inmut::strict b = Box(\"abc\"); inmut n = b.name; n[0] = \"X\"; }",
+        "fn main(): Void { inmut::strict pair = (\"abc\", 1); inmut (n, k) = pair; n[0] = \"X\"; }",
+        "enum Held { Some(value: String), None }
+         fn main(): Void { inmut::strict held: Held = Held.Some(\"abc\");
+             match held { Held.Some(v) => { v[0] = \"X\"; } Held.None => { } } }",
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             inmut change = (): Void => { inmut n = names[0]; n[0] = \"X\"; };
+             change(); }",
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             names.for_each((n: String): Void => { n[0] = \"X\"; }); }",
+        "fn main(): Void { inmut::strict rows: List<List<Int32>> = [[1]];
+             for row in rows { row.add(2); } }",
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             mut held = \"\"; held = names[0]; held[0] = \"X\"; }",
+        // An `inmut` binding that still writes is not a strict value.
+        "fn main(): Void { inmut a: List<Int32> = [1]; inmut::strict b: List<Int32> = a; a[0] = 9; }",
+        "fn main(): Void { inmut a = \"abc\"; a[0] = \"X\"; inmut::strict b = a; }",
+        "fn hold(s: String): Void { inmut::strict kept = s; }
+         fn main(): Void { inmut a = \"abc\"; hold(a); a[0] = \"X\"; }",
+        "fn main(): Void { inmut::strict values = [1, 2]; values[0], values[1] = values[1], values[0]; }",
+        "trait Stamp { stamp(s: String): Void { s[0] = \"X\"; } }
+         class Seal implements Stamp { construct() { } }
+         fn main(): Void { inmut::strict s = \"abc\"; inmut seal = Seal(); seal.stamp(s); }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
+
+#[test]
+fn a_strict_value_can_be_read_copied_and_passed_to_code_that_does_not_modify_it() {
+    accepted(
+        "abstract class Figure { abstract describe(label: String): Int32; }
+         class Square implements Figure { construct() { }
+             describe(label: String): Int32 { return label.length; } }
+         fn make(first: String): List<String> {
+             mut all: List<String> = [];
+             all.add(first);
+             return all;
+         }
+         class Pack { name: String; all: List<String>;
+             construct(name: String, all: List<String>) { this.name = name; this.all = all; } }
+         trait Shown { shown(label: String): Int32 { return label.length; } }
+         class Sign extends Square implements Shown { construct() { } }
+         class Box { name: String; construct(name: String) { this.name = name; }
+             length(): Int32 { return this.name.length; } }
+         fn size(s: String): Int32 { return s.length; }
+         fn total(values: List<Int32>): Int32 {
+             mut sum: Int32 = 0;
+             for value in values { sum = sum + value; }
+             return sum;
+         }
+         fn overwrite(s: String): Void { s[0] = \"X\"; }
+         fn main(): Void {
+             inmut::strict name = \"abc\";
+             inmut::strict values: List<Int32> = [1, 2];
+             inmut::strict b = Box(name);
+             inmut read = size(name) + total(values) + b.length();
+             mut copy = name.clone();
+             overwrite(copy);
+             mut grown = values.clone();
+             grown.add(3);
+             mut kept: List<String> = [];
+             kept.add(name);
+             kept.add(\"later\");
+             mut doubled = values.map((v: Int32): Int32 => v * 2);
+             doubled.add(total(doubled));
+             mut free = \"free\";
+             overwrite(free);
+             inmut shape: Figure = Square();
+             inmut drawn = shape.describe(name) + Sign().shown(name);
+             inmut::strict tally = Atomic(0);
+             tally.store(1);
+             inmut::strict made = make(name);
+             inmut pack = Pack(name, make(\"x\"));
+             inmut alias = \"b\";
+             inmut::strict frozen = alias;
+         }",
+    );
+}
+
+/// The guarantee also covers code that runs without being called by name.
+#[test]
+fn a_strict_value_is_not_modified_through_callbacks_results_or_implicit_calls() {
+    let programs = [
+        "fn poke(s: String): Void { s[0] = \"X\"; }
+         fn main(): Void { inmut::strict names: List<String> = [\"abc\"]; names.for_each(poke); }",
+        "fn main(): Void { inmut::strict names: List<String> = [\"abc\"];
+             inmut change = (s: String): Void => { s[0] = \"X\"; };
+             names.for_each(change); }",
+        "fn run(f: Fn() => String): Void { inmut s = f(); s[0] = \"X\"; }
+         fn main(): Void { inmut::strict name = \"abc\"; run((): String => name); }",
+        "class Money { label: String; construct(label: String) { this.label = label; }
+             _add(other: Money): Money { this.label[0] = \"X\"; return other; } }
+         fn main(): Void { inmut::strict a = Money(\"a\"); inmut b = Money(\"b\"); inmut c = a + b; }",
+        "class Name { text: String; construct(text: String) { this.text = text; }
+             #override
+             to_string(): String { this.text[0] = \"X\"; return \"n\"; } }
+         fn main(): Void { inmut::strict n = Name(\"abc\"); stdout.println(\"{n}\"); }",
+        "class Key { text: String; construct(text: String) { this.text = text; }
+             _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
+         fn main(): Void { inmut::strict a = Key(\"abc\"); inmut b = Key(\"b\"); inmut same = b == a; }",
+        "class Walker implements Iterator<String> { word: String;
+             construct(word: String) { this.word = word; }
+             next(): Iteration<String> { return Iteration.Item(this.word); } }
+         fn main(): Void { inmut::strict w = Walker(\"abc\");
+             for letter in Walker(w.word) { letter[0] = \"X\"; break; } }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Poker { construct() { } poke(s: String): Void { s[0] = \"X\"; } }
+             Poker().poke(name); }",
+        "class Holder { text: String = \"abc\"; }
+         fn main(): Void { inmut::strict h = Holder(); inmut other = Holder();
+             inmut t = h.text; t[0] = \"X\"; }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Holder { text: String = name; }
+             inmut t = Holder().text; t[0] = \"X\"; }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
+
+/// What a `parallel` region or a thread captures is immutable inside it.
+#[test]
+fn captured_values_are_immutable_inside_parallel_code() {
+    let programs = [
+        "fn main(): Void { mut name = \"abc\"; parallel { name[0] = \"X\"; } }",
+        "fn main(): Void { mut names: List<String> = [\"abc\"];
+             names.parallel.for_each((n: String): Void => { n[0] = \"X\"; }); }",
+        "fn main(): Void { mut seen: List<Int32> = [];
+             mut all: List<Int32> = [1, 2];
+             all.parallel.for_each((n: Int32): Void => { seen.add(n); }); }",
+        "fn note(log: Map<String, Int32>): Void { log.set(\"a\", 1); }
+         fn main(): Void { mut log: Map<String, Int32> = Map(); parallel { note(log); } }",
+        "fn poke(s: String): Void { s[0] = \"X\"; }
+         fn main(): Void { mut name = \"abc\"; parallel { poke(name); } }",
+        "fn main(): Void { mut name = \"abc\";
+             inmut size = Thread.run((): Int32 => name.length);
+             name[0] = \"X\"; }",
+        "fn count(table: Map<String, Int32>): Int32 { if table.length > 0 { return 1; } return 0; }
+         fn main(): Void { mut table: Map<String, Int32> = Map();
+             inmut n = Thread.run((): Int32 => count(table)); table.set(\"a\", 1); }",
+        "fn total(items: Set<Int32>): Void { parallel { inmut size = items.length; } }
+         fn grow(items: Set<Int32>): Void { items.add(2); }
+         fn main(): Void { mut items: Set<Int32> = Set();
+             concurrent { spawn total(items); spawn grow(items); } }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
+
+#[test]
+fn captured_values_stay_writable_around_parallel_code() {
+    accepted(
+        "fn main(): Void {
+             mut name = \"abc\";
+             mut table: Map<String, Int32> = Map();
+             table.set(name, 1);
+             inmut size = parallel { name.length };
+             name[0] = \"X\";
+             table.set(\"b\", size);
+             mut all: List<Int32> = [1, 2];
+             all.parallel.for_each((n: Int32): Void => {
+                 mut own: List<Int32> = [];
+                 own.add(n);
+                 mut copy = name.clone();
+                 copy[0] = \"Y\";
+             });
+             all.add(3);
+             inmut::strict total = Atomic(0);
+             parallel { total.fetch_add(size); }
+             mut free = \"free\";
+             inmut length = Thread.run((): Int32 => 4);
+             free[0] = \"F\";
+         }",
+    );
+}
+
+/// Calls are resolved to the body that runs, and what cannot be resolved is
+/// taken to modify what it receives.
+#[test]
+fn a_strict_value_is_followed_into_the_body_that_actually_runs() {
+    let programs = [
+        "class P { construct(s: String) { s[0] = \"X\"; } }
+         fn main(): Void { inmut::strict name = \"abc\";
+             { class P { construct(s: String) { } } inmut local = P(\"y\"); }
+             inmut outer = P(name); }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Base { construct() { } poke(s: String): Void { s[0] = \"X\"; } }
+             class Sub extends Base { construct() { super(); }
+                 run(s: String): Void { super.poke(s); } }
+             Sub().run(name); }",
+        "abstract class Poke { abstract poke(s: String): Void; }
+         fn main(): Void { inmut::strict name = \"abc\";
+             { class P implements Poke { construct() { } poke(s: String): Void { } }
+               inmut a: Poke = P(); a.poke(\"y\"); }
+             { class P implements Poke { construct() { } poke(s: String): Void { s[0] = \"X\"; } }
+               inmut b: Poke = P(); b.poke(name); } }",
+        "class Key { text: String; construct(text: String) { this.text = text; }
+             _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
+         fn main(): Void { inmut::strict a = Key(\"abc\"); inmut same = (Key(\"b\"), 1) == (a, 1); }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Base { text: String = name; }
+             class Sub extends Base { }
+             inmut t = Sub().text; t[0] = \"X\"; }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
+
+/// Only the guarded view may write what a lock or a channel holds, and
+/// `Parallel.each` treats its elements like `.parallel` does.
+#[test]
+fn a_captured_value_is_written_only_through_its_guard() {
+    let programs = [
+        "fn main(): Void { mut table: Map<String, Int32> = Map();
+             inmut queue: Channel<Map<String, Int32>> = Channel(4);
+             queue.send(table);
+             parallel { table.set(\"a\", 1); } }",
+        "fn main(): Void { mut row: List<Int32> = [1];
+             inmut sizes = Parallel.each([row, row], (r: List<Int32>): Int32 => {
+                 r.add(2);
+                 return 1;
+             }); }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+    accepted(
+        "fn main(): Void {
+             inmut queue: Channel<Int32> = Channel(1);
+             inmut::strict counter: Mutex<Int32> = Mutex(0);
+             inmut n = counter.with((view: Int32): Int32 => { view = view + 1; return view; });
+             inmut sent = queue.try_send(n);
+             inmut total = parallel { n + 1 };
+         }",
+    );
+}
