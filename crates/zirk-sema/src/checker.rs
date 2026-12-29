@@ -3004,8 +3004,8 @@ struct Checker<'a> {
     for_in_iteration: HashMap<Span, u32>,
     for_in_iterators: HashSet<Span>,
     for_in_shutdown_events: HashSet<Span>,
-    /// Classes of the bundled packages whose constructors are all private.
-    /// Their objects hold runtime handles, so only the package builds them.
+    /// Classes of the bundled packages that are built from a runtime handle
+    /// by constructors that are all private: only the package builds them.
     sealed_constructors: HashSet<u32>,
     /// See [`CheckedProgram::variant_constructions`].
     variant_constructions: HashMap<Span, u32>,
@@ -12253,6 +12253,11 @@ impl<'a> Checker<'a> {
                 .constructors
                 .iter()
                 .all(|it| it.visibility == zirk_ast::Visibility::Private)
+            && decl.constructors.iter().any(|it| {
+                it.params.iter().any(|param| {
+                    param.name.name.ends_with("handle") || param.name.name.ends_with("handles")
+                })
+            })
             && self
                 .sources
                 .file(decl.name.span.file)
@@ -13578,6 +13583,7 @@ impl<'a> Checker<'a> {
             return;
         };
         let class_type = Type::of(Base::Class(id as u32));
+        self.require_extensible(decl, id as u32);
         self.enter_type_params(&decl.type_params);
 
         // Field default initializers are evaluated with no instance available,
@@ -32014,6 +32020,38 @@ impl<'a> Checker<'a> {
             "its constructor is private to its package",
             Some("use the package's functions that return one".into()),
         );
+    }
+
+    /// A class cannot extend, directly or further up, one that it could not
+    /// construct: a subclass builds its base, with or without a constructor.
+    fn require_extensible(&mut self, decl: &ClassDecl, class: u32) {
+        let Some(extends) = &decl.extends else {
+            return;
+        };
+        let package = |file| {
+            self.sources
+                .file(file)
+                .identity()
+                .map(|identity| identity.package.clone())
+        };
+        let own = package(decl.name.span.file);
+        let mut seen = HashSet::from([class]);
+        let mut next = self.classes[class as usize].base;
+        while let Some(base) = next.filter(|base| seen.insert(*base)) {
+            let info = &self.classes[base as usize];
+            if self.sealed_constructors.contains(&base) && package(info.span.file) != own {
+                let name = info.name.clone();
+                self.error(
+                    codes::FINAL_VIOLATION,
+                    extends.span,
+                    format!("`{name}` cannot be extended here"),
+                    "its constructor is private to its package",
+                    Some("hold one as a field instead".into()),
+                );
+                return;
+            }
+            next = info.base;
+        }
     }
 
     /// `super(...)`, which runs the base's constructor on this instance.
