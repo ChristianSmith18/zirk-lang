@@ -534,3 +534,85 @@ fn browser_check_imports_verified_source_free_decorator_api() {
     );
     let _ = std::fs::remove_dir_all(root);
 }
+
+#[test]
+fn browser_uses_packaged_decorators_and_rejects_text_that_does_more() {
+    let root = temp_root().with_extension("decorators");
+    let package = root.join("package");
+    let _ = std::fs::remove_dir_all(&root);
+    std::fs::create_dir_all(package.join("src")).unwrap();
+    std::fs::write(
+        package.join(".zkinit"),
+        "project { name: \"acme.browser\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        package.join("src/package.zrk"),
+        "package acme.browser;\n\
+         fn increase(value: Int32): Int32 { return value + 1; }\n\
+         share fn dec Increased() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Around(next) => { return increase(next(...)); } _ => {} } } _ => {} } } }\n",
+    )
+    .unwrap();
+    let path = root.join("package.zpkg");
+    let artifact = zirk_cli::zpkg::create_from_project(&package, &path).expect("create package");
+
+    let private_key = [9_u8; 32];
+    let public_key = zirk_package_core::ed25519_public_key(&private_key).unwrap();
+    let registry = "https://packages.example.test/zirk";
+    let check = |bytes: &[u8]| {
+        zirk_browser::check(Request {
+            api_version: zirk_browser::API_VERSION,
+            source: "import { Increased } from acme.browser;\n@Increased fn one(): Int32 { return 1; }\nfn main(): Void { inmut value: Int32 = one(); }".into(),
+            virtual_name: "client.zrk".into(),
+            limits: None,
+            trace: None,
+            package_graph: Some(PackageGraph {
+                schema_version: 1,
+                packages: vec![signed_package_input(
+                    "acme.browser",
+                    "1.0.0",
+                    registry,
+                    "browser-fixture",
+                    &private_key,
+                    bytes,
+                )],
+                trust_roots: vec![PackageTrustRoot {
+                    registry_identity: registry.into(),
+                    verified_at_unix: 1,
+                    keys: vec![PackageTrustedKey {
+                        key_id: "browser-fixture".into(),
+                        public_key_base64: base64::engine::general_purpose::STANDARD
+                            .encode(&public_key),
+                        package_prefixes: vec!["acme.".into()],
+                        valid_from_unix: 0,
+                        expires_at_unix: None,
+                        revoked_at_unix: None,
+                    }],
+                }],
+            }),
+        })
+    };
+    let accepted = check(&std::fs::read(&path).unwrap());
+    assert!(accepted.failure.is_none(), "{:?}", accepted.failure);
+    assert!(accepted.completion.is_some(), "{:?}", accepted.diagnostics);
+
+    let mut section: serde_json::Value =
+        serde_json::from_slice(&artifact.entries["decorators.json"]).unwrap();
+    let text = section["modules"][0]["declarations"].as_str().unwrap();
+    let text = format!("{text}extern \"C\" fn _exit(status: Int32): Void;\n");
+    section["modules"][0]["declarations"] = text.into();
+    let altered = replace_zpkg_entry(
+        &artifact,
+        "decorators.json",
+        serde_json::to_vec(&section).unwrap(),
+    );
+    let rejected = check(&altered);
+    assert!(rejected.completion.is_none());
+    assert!(
+        format!("{:?}", rejected.diagnostics).contains("not a decorator or a private declaration"),
+        "{:?} {:?}",
+        rejected.failure,
+        rejected.diagnostics
+    );
+    let _ = std::fs::remove_dir_all(&root);
+}

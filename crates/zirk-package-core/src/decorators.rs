@@ -9,6 +9,7 @@ use crate::VerifiedArtifact;
 use crate::api::{PackageError, PortableSourceMap};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
+use zirk_diagnostics::{DiagnosticSink, SourceFile};
 
 pub const DECORATORS_ENTRY: &str = "decorators.json";
 pub const DECORATORS_KIND: &str = "decorators";
@@ -120,5 +121,54 @@ pub fn decode_decorators(
     {
         return Err(invalid("they name a file outside the package"));
     }
+    validate(&decorators)?;
     Ok(decorators)
+}
+
+/// Checks that the text of an artifact only declares exported
+/// decorators and private code.
+fn validate(decorators: &PortableDecorators) -> Result<(), PackageError> {
+    let parse = |text: &str| {
+        let source = SourceFile::new("<package decorators>", text);
+        let mut sink = DiagnosticSink::new();
+        let tokens = zirk_lexer::tokenize(&source, &mut sink);
+        let program = zirk_parser::parse(&source, &tokens, &mut sink);
+        (!sink.has_errors()).then_some(program)
+    };
+    let refused = |file: &str| {
+        PackageError(format!(
+            "the decorators of package `{}` have code in `{file}` that is not a decorator or a private declaration one uses",
+            decorators.package
+        ))
+    };
+    for module in &decorators.modules {
+        parse(&module.declarations)
+            .filter(|program| {
+                program.package.is_none()
+                    && program.imports.is_empty()
+                    && program.modules.is_empty()
+                    && program.module_reexports.is_empty()
+                    && program.uses.is_empty()
+                    && program.externs.is_empty()
+                    && program.body.is_empty()
+                    && !program.functions.iter().any(|item| item.shared)
+                    && !program.classes.iter().any(|item| item.shared)
+                    && !program.contracts.iter().any(|item| item.shared)
+                    && !program.enums.iter().any(|item| item.shared)
+                    && !program.type_aliases.iter().any(|item| item.shared)
+            })
+            .ok_or_else(|| refused(&module.source_file))?;
+    }
+    for function in &decorators.functions {
+        parse(&format!("fn body() {}", function.body))
+            .filter(|program| {
+                let mut only_function = program.clone();
+                only_function.functions.clear();
+                let empty = parse("").expect("an empty file is valid");
+                only_function.span = empty.span;
+                program.functions.len() == 1 && only_function == empty
+            })
+            .ok_or_else(|| refused(&function.source_file))?;
+    }
+    Ok(())
 }

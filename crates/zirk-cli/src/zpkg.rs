@@ -2492,12 +2492,12 @@ pub fn verify_payload(artifact: &VerifiedArtifact) -> Result<(), ProjectError> {
         .map(|file| file.path.as_str())
         .collect::<std::collections::BTreeSet<_>>();
     if let Some(bytes) = artifact.entries.get(DECORATORS_ENTRY) {
-        crate::portable_decorators::validate(&decode_decorators(
+        decode_decorators(
             bytes,
             &artifact.index.package,
             &artifact.index.version,
             &source_map,
-        )?)?;
+        )?;
     }
     if let Some(bytes) = artifact.entries.get("framework-metadata.json") {
         let metadata: PortableFrameworkMetadata =

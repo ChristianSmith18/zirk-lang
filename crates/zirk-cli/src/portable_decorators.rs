@@ -129,53 +129,6 @@ pub(crate) fn collect(
     }))
 }
 
-/// Checks that the text of an artifact only declares what [`collect`] writes.
-pub(crate) fn validate(decorators: &PortableDecorators) -> Result<(), ProjectError> {
-    let parse = |text: &str| {
-        let source = SourceFile::new("<package decorators>", text);
-        let mut sink = DiagnosticSink::new();
-        let tokens = zirk_lexer::tokenize(&source, &mut sink);
-        let program = zirk_parser::parse(&source, &tokens, &mut sink);
-        (!sink.has_errors()).then_some(program)
-    };
-    let refused = |file: &str| {
-        ProjectError(format!(
-            "the decorators of package `{}` have code in `{file}` that is not a decorator or a private declaration one uses",
-            decorators.package
-        ))
-    };
-    for module in &decorators.modules {
-        parse(&module.declarations)
-            .filter(|program| {
-                program.package.is_none()
-                    && program.imports.is_empty()
-                    && program.modules.is_empty()
-                    && program.module_reexports.is_empty()
-                    && program.uses.is_empty()
-                    && program.externs.is_empty()
-                    && program.body.is_empty()
-                    && !program.functions.iter().any(|item| item.shared)
-                    && !program.classes.iter().any(|item| item.shared)
-                    && !program.contracts.iter().any(|item| item.shared)
-                    && !program.enums.iter().any(|item| item.shared)
-                    && !program.type_aliases.iter().any(|item| item.shared)
-            })
-            .ok_or_else(|| refused(&module.source_file))?;
-    }
-    for function in &decorators.functions {
-        parse(&format!("fn body() {}", function.body))
-            .filter(|program| {
-                let mut only_function = program.clone();
-                only_function.functions.clear();
-                let empty = parse("").expect("an empty file is valid");
-                only_function.span = empty.span;
-                program.functions.len() == 1 && only_function == empty
-            })
-            .ok_or_else(|| refused(&function.source_file))?;
-    }
-    Ok(())
-}
-
 fn shared_decorator_in_a_module(program: &Program) -> Option<&str> {
     program.modules.iter().find_map(|module| {
         let shared = module.body.decorator_declarations.iter();

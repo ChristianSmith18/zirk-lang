@@ -12,4 +12,7 @@ serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 zirk-ast.workspace = true
+zirk-diagnostics.workspace = true
 zirk-ir.workspace = true
+zirk-lexer.workspace = true
+zirk-parser.workspace = true
