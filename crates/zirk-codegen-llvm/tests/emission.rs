@@ -2579,6 +2579,13 @@ fn array_and_list_constructors_emit_managed_class_references() {
     assert!(ir.contains(&format!("@{}", symbols::LIST_NEW_WITH_LAYOUT)));
     assert!(ir.contains("zk.array.offsets."));
     assert!(ir.contains("zk.list.offsets."));
+    // Each package is its own object file, and they number these tables alike.
+    for table in ir
+        .lines()
+        .filter(|line| line.starts_with("@zk.") && line.contains(".offsets."))
+    {
+        assert!(table.contains("= private "), "{table}");
+    }
     assert!(
         ir.contains("@zk.type.Outer"),
         "class elements use their managed object descriptor:\n{ir}"

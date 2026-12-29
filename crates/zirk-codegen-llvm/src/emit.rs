@@ -2467,6 +2467,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let global = self.llvm.add_global(values.get_type(), None, global_name);
         global.set_initializer(&values);
         global.set_constant(true);
+        global.set_linkage(Linkage::Private);
         (
             global.as_pointer_value(),
             self.context
@@ -3364,6 +3365,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let global = self.llvm.add_global(values.get_type(), None, name);
         global.set_initializer(&values);
         global.set_constant(true);
+        global.set_linkage(Linkage::Private);
         (
             global.as_pointer_value(),
             self.context.i64_type().const_int(words.len() as u64, false),
@@ -15493,6 +15495,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         );
                         global.set_initializer(&values);
                         global.set_constant(true);
+                        global.set_linkage(Linkage::Private);
                         (
                             global.as_pointer_value(),
                             self.context
@@ -15645,6 +15648,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     );
                     global.set_initializer(&values);
                     global.set_constant(true);
+                    global.set_linkage(Linkage::Private);
                     (
                         global.as_pointer_value(),
                         self.context.i64_type().const_int(paths.len() as u64, false),
