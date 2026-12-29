@@ -214,6 +214,19 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
     unsafe {
         let size = HEADER_BYTES + std::mem::size_of::<ZirkString>() + len;
         let object = crate::zirk_rt_alloc(size, std::mem::align_of::<ZirkString>());
+        init_string(object, len);
+        object
+    }
+}
+
+/// Writes all of an owned string object but its text and `is_ascii`.
+///
+/// # Safety
+///
+/// `object` must be a fresh allocation with room for `len` inline bytes.
+#[inline]
+unsafe fn init_string(object: *mut c_void, len: usize) {
+    unsafe {
         let payload = payload_ptr(object);
         *(object as *mut *mut c_void) = string_descriptor();
         (*payload).len = len;
@@ -227,7 +240,6 @@ unsafe fn alloc_string(len: usize) -> *mut c_void {
         (*payload).nfc = AtomicU8::new(UNKNOWN);
         (*payload).concatenated = false;
         // `is_ascii` is left for the caller to set after writing the bytes.
-        object
     }
 }
 
@@ -723,6 +735,38 @@ unsafe fn concat_all(handles: &[*mut c_void], parts: &mut [Part]) -> *mut c_void
     }
 }
 
+/// The usual concatenation of two: the result has room in this thread's run,
+/// so that nothing can collect or change between reading the operands and
+/// copying them, and nothing needs rooting or a second look.
+///
+/// Appending to a result that is, or is due to become, a [`Buffer`] is not for
+/// here.
+///
+/// # Safety
+///
+/// As [`Part::of`] for both handles.
+unsafe fn concat_in_run(left: *mut c_void, right: *mut c_void) -> Option<*mut c_void> {
+    #[cfg(test)]
+    if tests::a_test_waits_for_the_allocation() {
+        return None;
+    }
+    let parts = unsafe { [Part::of(left), Part::of(right)] };
+    let len = parts[0].len.checked_add(parts[1].len)?;
+    if !parts[0].buffer.is_null() || (parts[0].concatenated && len >= BUFFERED_LENGTH) {
+        return None;
+    }
+    let size = (HEADER_BYTES + std::mem::size_of::<ZirkString>()).checked_add(len)?;
+    let object = crate::collector::allocate_from_run(size)?;
+    unsafe {
+        init_string(object, len);
+        copy_parts(&parts, data_ptr(object));
+        let payload = payload_ptr(object);
+        (*payload).is_ascii = parts[0].is_ascii && parts[1].is_ascii;
+        (*payload).concatenated = true;
+    }
+    Some(object)
+}
+
 /// Concatenates two strings.
 ///
 /// `ZIRK_LANGUAGE_SPEC.md` section 4: `String + String` concatenates. The
@@ -734,6 +778,9 @@ unsafe fn concat_all(handles: &[*mut c_void], parts: &mut [Part]) -> *mut c_void
 /// Both handles must come from this runtime.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn zirk_str_concat(left: *const c_void, right: *const c_void) -> *mut c_void {
+    if let Some(joined) = unsafe { concat_in_run(left.cast_mut(), right.cast_mut()) } {
+        return joined;
+    }
     let mut handles = [left.cast_mut(), right.cast_mut()];
     // The operands are read after allocating, so they stay rooted.
     let mut slots = handles
@@ -1606,6 +1653,26 @@ mod tests {
         );
     }
 
+    /// Short operands, joined from the thread's run or, when it is used up, by
+    /// the general path: the same text either way, across many runs.
+    #[test]
+    fn short_concatenations_agree_across_the_runs_of_a_thread() {
+        let mut handles = [build(""), build("user-"), build("ñandú"), build("\r")];
+        let mut slots = handles
+            .each_mut()
+            .map(|handle| std::ptr::from_mut(handle).cast::<c_void>());
+        let _rooted = unsafe { Rooted::new(&mut slots) };
+        for turn in 0..2_000 {
+            let [left, right] = [handles[turn % 4], handles[turn / 4 % 4]];
+            let joined = unsafe { zirk_str_concat(left, right) };
+            let expected = read(left) + &read(right);
+            assert_eq!(read(joined), expected);
+            let joined = unsafe { &*payload_ptr(joined) };
+            assert_eq!(joined.is_ascii, expected.is_ascii());
+            assert!(joined.concatenated);
+        }
+    }
+
     #[test]
     fn appending_to_a_result_never_changes_another_string() {
         let text = build("0123456789abcdef0123456789abcdef");
@@ -1633,6 +1700,12 @@ mod tests {
     thread_local! {
         static AFTER_ALLOCATING: std::cell::RefCell<Option<Box<dyn FnOnce()>>> =
             const { std::cell::RefCell::new(None) };
+    }
+
+    /// Whether a test is to run something after an allocation, which only the
+    /// general concatenation does.
+    pub(super) fn a_test_waits_for_the_allocation() -> bool {
+        AFTER_ALLOCATING.with_borrow(Option::is_some)
     }
 
     /// Runs, once, what a test put between an allocation of `concat_all` and
