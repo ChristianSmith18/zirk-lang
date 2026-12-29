@@ -13727,3 +13727,34 @@ fn a_subclass_declared_later_still_decides_whether_a_clone_is_allowed() {
         }
     }
 }
+
+/// A tuple is cloned only when everything in it is `Clone`, like any other
+/// value.
+#[test]
+fn a_tuple_clone_requires_clone_elements() {
+    let classes = "class Target {} class Holder { mut link: Weak<Target>?; }
+         class Base { mut n: Int32; }";
+    let rejected_uses = [
+        "fn f(a: Tuple<Holder, Int32>): Void { mut b = a.clone(); }",
+        "fn f(a: Tuple<Tuple<Holder, Int32>, Int32>): Void { mut b = a.clone(); }",
+        "fn f(a: Tuple<Weak<Target>, Int32>): Void { mut b = a.clone(); }",
+        "fn f(a: Tuple<Int32 | Holder, Int32>): Void { mut b = a.clone(); }",
+        "fn f(a: Tuple<List<Int32>, Int32>): Void { mut b = a.clone(); }",
+        "fn f<T>(a: Tuple<T, Int32>): Void { mut b = a.clone(); }",
+        "fn f(a: Tuple<Base, Int32>): Void { mut b = a.clone(); }
+         fn later(): Void { class Sub extends Base { mut link: Weak<Target>?; } }",
+    ];
+    for function in rejected_uses {
+        let program = format!("{classes}\n{function}\nfn main(): Void {{}}");
+        assert!(
+            parse_and_check(&program).1.has_errors(),
+            "accepted:\n{program}"
+        );
+    }
+    accepted(&format!(
+        "{classes}
+         fn f(a: Tuple<Base, String>): Void {{ mut b = a.clone(); }}
+         fn g<T from Clone>(a: Tuple<T, Int32>): Void {{ mut b = a.clone(); }}
+         fn main(): Void {{ mut c = (1, (2, \"x\")); mut d = c.clone(); }}"
+    ));
+}

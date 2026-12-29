@@ -21540,6 +21540,8 @@ impl<'a> Checker<'a> {
                 self.cloneable_in_collection(answer.ty)
             } else if let Base::Function(id) = answer.ty.base {
                 self.callable_is_clone(id, &mut Vec::new())
+            } else if matches!(answer.ty.base, Base::Tuple(_)) {
+                self.tuple_part_is_clone(answer.ty)
             } else {
                 self.is_clone_type(answer.ty, &mut Vec::new())
             };
@@ -35406,10 +35408,47 @@ impl<'a> Checker<'a> {
                 if !expr.args.is_empty() {
                     self.sequence_wrong_arity(expr, "clone", 0);
                 }
+                if self.tuple_part_is_clone(object) {
+                    self.claim_clone(object, field.name.span);
+                } else {
+                    self.reject_clone_of(object, field.name.span);
+                }
                 Some(object)
             }
             _ => None,
         }
+    }
+
+    /// Whether a tuple, or an element of one, can be cloned. A type parameter
+    /// bounded by `Clone` can.
+    fn tuple_part_is_clone(&mut self, ty: Type) -> bool {
+        let ty = ty.without_null();
+        match ty.base {
+            Base::Unknown => true,
+            Base::Tuple(id) => self.tuple_types[id as usize]
+                .elements
+                .clone()
+                .into_iter()
+                .all(|element| self.tuple_part_is_clone(element)),
+            Base::Param(id) => self.native_clone.is_some_and(|clone| {
+                self.type_params[id as usize]
+                    .constraints
+                    .contains(&Type::of(Base::Contract(clone)))
+            }),
+            _ => self.is_clone_type(ty, &mut Vec::new()),
+        }
+    }
+
+    fn reject_clone_of(&mut self, ty: Type, at: Span) {
+        let name = self.name(ty);
+        let path = self.find_non_clone_path(ty);
+        self.error(
+            codes::NOT_CLONE,
+            at,
+            format!("`{name}` is not `Clone`"),
+            format!("its value reaches {path}, which is not `Clone`"),
+            Some("replace the member that is not `Clone`, or provide a clone operation".into()),
+        );
     }
 
     /// Built-in methods on `Map<K, V>` and `Set<T>`.
