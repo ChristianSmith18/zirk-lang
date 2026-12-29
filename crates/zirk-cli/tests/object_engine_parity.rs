@@ -3271,3 +3271,33 @@ main();
         "true\ntrue\ntrue\n",
     );
 }
+
+#[test]
+fn a_decorator_parameter_keeps_its_default_when_applied_bare() {
+    assert_parity(
+        "decorator_bare_default",
+        r#"
+import { stdout } from std.io;
+fn dec Say(label: String = "hi") {
+    function(target) {
+        match target.transform {
+            Wrap(wrapper) => {
+                match target.wrap {
+                    Before() => { stdout.println(label); }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+    }
+}
+@Say
+fn work(): Void {}
+@Say("yo")
+fn other(): Void {}
+fn main(): Void { work(); other(); }
+main();
+"#,
+        "hi\nyo\n",
+    );
+}
