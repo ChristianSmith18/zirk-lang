@@ -1,5 +1,8 @@
 //! Moves the writes of a shadow-stack frame to where they can be read.
 //!
+//! This is for programs that can observe how long a reference is held, those
+//! with `Weak<T>`; every other program is rooted by [`crate::live_roots`].
+//!
 //! The emitter registers the address of each reference slot, so the optimizer
 //! has to keep every slot in memory. The collector only reads a frame while
 //! its thread is inside a call, and never moves an object. So a slot that
@@ -428,13 +431,13 @@ unsafe fn leave_frame(blocks: &[LLVMBasicBlockRef], registrations: &[LLVMValueRe
 
 /// A set of slots.
 #[derive(Clone, PartialEq)]
-struct Set(Vec<u64>);
+pub(crate) struct Set(Vec<u64>);
 
 impl Set {
-    fn empty(length: usize) -> Self {
+    pub(crate) fn empty(length: usize) -> Self {
         Self(vec![0; length.div_ceil(64)])
     }
-    fn add(&mut self, other: &Set) {
+    pub(crate) fn add(&mut self, other: &Set) {
         for (all, one) in self.0.iter_mut().zip(&other.0) {
             *all |= one;
         }
@@ -442,7 +445,7 @@ impl Set {
     fn full(length: usize) -> Self {
         Self(vec![u64::MAX; length.div_ceil(64)])
     }
-    fn members(&self) -> impl Iterator<Item = usize> + '_ {
+    pub(crate) fn members(&self) -> impl Iterator<Item = usize> + '_ {
         self.0.iter().enumerate().flat_map(|(word, &bits)| {
             std::iter::successors((bits != 0).then_some(bits), |&left| {
                 let left = left & (left - 1);
@@ -454,10 +457,10 @@ impl Set {
     fn has(&self, at: usize) -> bool {
         self.0[at / 64] & (1 << (at % 64)) != 0
     }
-    fn insert(&mut self, at: usize) {
+    pub(crate) fn insert(&mut self, at: usize) {
         self.0[at / 64] |= 1 << (at % 64);
     }
-    fn remove(&mut self, at: usize) {
+    pub(crate) fn remove(&mut self, at: usize) {
         self.0[at / 64] &= !(1 << (at % 64));
     }
     fn keep(&mut self, other: &Set) {
@@ -467,7 +470,7 @@ impl Set {
     }
 }
 
-unsafe fn blocks_of(function: LLVMValueRef) -> Vec<LLVMBasicBlockRef> {
+pub(crate) unsafe fn blocks_of(function: LLVMValueRef) -> Vec<LLVMBasicBlockRef> {
     unsafe {
         let mut blocks = Vec::new();
         let mut next = LLVMGetFirstBasicBlock(function);
@@ -479,7 +482,7 @@ unsafe fn blocks_of(function: LLVMValueRef) -> Vec<LLVMBasicBlockRef> {
     }
 }
 
-unsafe fn instructions_of(block: LLVMBasicBlockRef) -> Vec<LLVMValueRef> {
+pub(crate) unsafe fn instructions_of(block: LLVMBasicBlockRef) -> Vec<LLVMValueRef> {
     unsafe {
         let mut instructions = Vec::new();
         let mut next = LLVMGetFirstInstruction(block);
@@ -491,7 +494,7 @@ unsafe fn instructions_of(block: LLVMBasicBlockRef) -> Vec<LLVMValueRef> {
     }
 }
 
-unsafe fn name_of<'a>(value: LLVMValueRef) -> &'a [u8] {
+pub(crate) unsafe fn name_of<'a>(value: LLVMValueRef) -> &'a [u8] {
     unsafe {
         let mut length = 0;
         let name: *const c_char = LLVMGetValueName2(value, &mut length);
@@ -500,7 +503,7 @@ unsafe fn name_of<'a>(value: LLVMValueRef) -> &'a [u8] {
 }
 
 /// The name of the function a call reaches directly.
-unsafe fn called_name<'a>(instruction: LLVMValueRef) -> Option<&'a [u8]> {
+pub(crate) unsafe fn called_name<'a>(instruction: LLVMValueRef) -> Option<&'a [u8]> {
     unsafe {
         if LLVMIsACallInst(instruction).is_null() {
             return None;
@@ -511,7 +514,7 @@ unsafe fn called_name<'a>(instruction: LLVMValueRef) -> Option<&'a [u8]> {
 }
 
 /// Whether the collector can run while this thread is at `instruction`.
-unsafe fn is_safepoint(instruction: LLVMValueRef) -> bool {
+pub(crate) unsafe fn is_safepoint(instruction: LLVMValueRef) -> bool {
     unsafe {
         if LLVMIsACallInst(instruction).is_null() && LLVMIsAInvokeInst(instruction).is_null() {
             return false;
@@ -587,7 +590,7 @@ unsafe fn stored_slot(
 }
 
 /// Removes the frame of a function in which nothing can collect.
-unsafe fn drop_frame(blocks: &[LLVMBasicBlockRef]) {
+pub(crate) unsafe fn drop_frame(blocks: &[LLVMBasicBlockRef]) {
     let frame_calls = [
         crate::runtime::symbols::PUSH_FRAME,
         crate::runtime::symbols::PUSH_UNION_ROOTS,
