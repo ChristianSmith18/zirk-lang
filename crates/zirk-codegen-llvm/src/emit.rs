@@ -34,6 +34,7 @@ use zirk_runtime_core::collections::CollectionHashEq;
 use zirk_runtime_core::permission_grant::APPLICATION_REQUESTER;
 
 mod levels;
+mod places;
 
 fn uses_direct_text_collection_snapshot(capability: &CollectionHashEq) -> bool {
     match capability {
@@ -291,9 +292,9 @@ pub(crate) fn emit_for_optimization<'ctx>(
     context: &'ctx Context,
     module: &ir::Module,
     name: &str,
-    frame_strings: bool,
+    optimized: bool,
 ) -> LlvmModule<'ctx> {
-    emit_inner(context, module, name, None, true, frame_strings)
+    emit_inner(context, module, name, None, true, optimized)
 }
 
 fn emit_inner<'ctx>(
@@ -302,7 +303,7 @@ fn emit_inner<'ctx>(
     name: &str,
     sources: Option<&SourceMap>,
     pass_stack_limits: bool,
-    frame_strings: bool,
+    optimized: bool,
 ) -> LlvmModule<'ctx> {
     let llvm = context.create_module(name);
     if sources.is_some() {
@@ -702,7 +703,9 @@ fn emit_inner<'ctx>(
             functions: &functions,
             strings: &strings,
             read_only_literals: Default::default(),
-            stack_strings: if frame_strings {
+            optimized,
+            places: Default::default(),
+            stack_strings: if optimized {
                 ir::stack_strings(module, function)
             } else {
                 HashMap::new()
@@ -766,6 +769,10 @@ fn emit_inner<'ctx>(
     }
 
     crate::c_abi::extend_narrow_values(context, &llvm);
+    if module.observes_liveness || module.observes_reference_lifetime() {
+        llvm.add_global_metadata(crate::OBSERVES_LIVENESS, &context.metadata_node(&[]))
+            .expect("name the module's metadata");
+    }
     llvm
 }
 
@@ -2255,6 +2262,10 @@ struct FunctionEmitter<'ctx, 'a> {
     /// The Strings of this function that live in its frame, each with the most
     /// bytes its text takes. Empty in a build that is not optimized.
     stack_strings: HashMap<ir::ValueId, u32>,
+    /// Whether the optimizer runs over this module.
+    optimized: bool,
+    /// The array elements already reached in the current block.
+    places: places::Places<'ctx>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
@@ -2672,10 +2683,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
             self.read_only_literals = read_only_literals(block, &function.slots);
+            self.places = Default::default();
 
             for instruction in &block.instructions {
                 self.current_instruction = instruction_id;
                 instruction_id += 1;
+                self.places.pass(instruction);
                 if let (Some(debug), Some(subprogram)) = (self.debug, self.subprogram) {
                     self.builder.set_current_debug_location(debug.location(
                         instruction.span,
@@ -15344,10 +15357,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             ir::InstKind::ArrayListLoad { receiver, index } => {
                 let element = instruction.ty;
                 let receiver_value = self.operand(*receiver);
-                let ptr = self.element_address(
-                    self.value_types[&receiver.0],
+                let ptr = self.indexed_element(
+                    *receiver,
                     receiver_value.into_pointer_value(),
-                    self.operand(*index).into_int_value(),
+                    *index,
                     self.byte_size_of(element),
                 );
                 let llvm_element = self.llvm_type(element).expect("an element is never Void");
@@ -15367,10 +15380,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 let value_operand = self.operand(*value);
                 let element_ty = self.value_types[&value.0];
                 let receiver_value = self.operand(*receiver);
-                let ptr = self.element_address(
-                    self.value_types[&receiver.0],
+                let ptr = self.indexed_element(
+                    *receiver,
                     receiver_value.into_pointer_value(),
-                    self.operand(*index).into_int_value(),
+                    *index,
                     self.byte_size_of(element_ty),
                 );
                 self.builder
@@ -16425,6 +16438,15 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                         "",
                     )
                     .expect("call zirk_rt_journal_record");
+                // The rollback writes into the object, which `address` alone
+                // does not keep alive.
+                self.builder
+                    .build_call(
+                        self.runtime.journal_keep,
+                        &[journal.into(), self.operand(*object).into()],
+                        "",
+                    )
+                    .expect("call zirk_rt_journal_keep");
                 None
             }
 
@@ -20337,6 +20359,32 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 .build_gep(self.context.i8_type(), array, &[offset], "element")
         }
         .expect("element address")
+    }
+
+    /// The address of `receiver[index]`, checked. An `Array` element that this
+    /// block has already reached through the same two values keeps the address
+    /// found then, so that a swap checks each index once.
+    fn indexed_element(
+        &mut self,
+        receiver: ir::Operand,
+        array: PointerValue<'ctx>,
+        index: ir::Operand,
+        element_size: IntValue<'ctx>,
+    ) -> PointerValue<'ctx> {
+        let ty = self.value_types[&receiver.0];
+        let position = self.operand(index).into_int_value();
+        if !matches!(ty, ir::IrType::Array(_)) {
+            return self.element_address(ty, array, position, element_size);
+        }
+        let key = (self.places.number(receiver), self.places.number(index));
+        if let Some(&address) = self.places.found.get(&key) {
+            return address;
+        }
+        let address = self.element_address(ty, array, position, element_size);
+        if self.optimized {
+            self.places.found.insert(key, address);
+        }
+        address
     }
 
     /// The module's own `zirk_rt_array_element`, built on first use.

@@ -2887,3 +2887,23 @@ fn collection_clones_copy_their_contents_in_both_engines() {
         include_str!("corpus/valid/collection_clone_copies_contents.out"),
     );
 }
+
+#[test]
+fn an_array_of_enums_has_native_interpreter_parity() {
+    let program = r#"import { stdout } from std.io;
+enum Held { Nothing, One(n: Int32) }
+fn main(): Void {
+    mut held: Array<Held> = [Held.Nothing, Held.One(7)];
+    mut copy = held.clone();
+    copy[0] = Held.One(2);
+    for item in [held[0], held[1], copy[0]] {
+        match item {
+            Held.Nothing => { stdout.println("nothing"); }
+            Held.One(n) => { stdout.println("one {n}"); }
+        }
+    }
+}
+main();
+"#;
+    assert_parity("array_of_enums", program, "nothing\none 7\none 2\n");
+}

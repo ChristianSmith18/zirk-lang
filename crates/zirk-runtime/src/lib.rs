@@ -182,7 +182,8 @@ pub use failure::{
 };
 pub use io::{zirk_io_print, zirk_io_println};
 pub use journal::{
-    zirk_rt_journal_begin, zirk_rt_journal_commit, zirk_rt_journal_record, zirk_rt_journal_rollback,
+    zirk_rt_journal_begin, zirk_rt_journal_commit, zirk_rt_journal_keep, zirk_rt_journal_record,
+    zirk_rt_journal_rollback,
 };
 pub use list::*;
 pub use managed_blocking::{

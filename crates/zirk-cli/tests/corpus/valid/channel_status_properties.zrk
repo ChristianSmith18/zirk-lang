@@ -1,0 +1,11 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut cell: Channel<Int32> = Channel(8);
+    cell.try_send(1);
+    cell.try_send(2);
+    mut waiting: Int32 = cell.length;
+    stdout.println("{cell.length} of {cell.capacity}, {waiting + 1}, {cell.is_closed}");
+}
+
+main();
