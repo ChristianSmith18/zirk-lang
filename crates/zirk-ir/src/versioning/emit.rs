@@ -291,6 +291,8 @@ struct Targets<'a> {
     strips: Vec<Option<Blocks>>,
     /// Where each loop that runs in groups is entered.
     groups: Vec<Option<BlockId>>,
+    /// Where each loop that takes two turns at a time starts to.
+    pairs: Vec<Option<BlockId>>,
 }
 
 impl Targets<'_> {
@@ -311,6 +313,16 @@ impl Targets<'_> {
                 && from.is_none_or(|from| !of.blocks.contains(&from))
             {
                 return blocks.strip;
+            }
+        }
+        for ((of, pair), blocks) in self.plan.loops.iter().zip(&self.pairs).zip(&self.strips) {
+            // A loop in blocks enters its pairs from where a block starts.
+            if of.header == to
+                && blocks.is_none()
+                && let Some(pair) = pair
+                && from.is_none_or(|from| !of.blocks.contains(&from))
+            {
+                return *pair;
             }
         }
         self.copies.get(&to).copied().unwrap_or(to)
@@ -516,20 +528,44 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
         .iter()
         .map(|of| of.jam.as_ref().map(|_| writer.block_id()))
         .collect::<Vec<_>>();
+    let pairs = plan
+        .loops
+        .iter()
+        .map(|of| of.pair.as_ref().map(|_| writer.block_id()))
+        .collect::<Vec<_>>();
     let targets = Targets {
         plan,
         copies,
         strips,
         groups,
+        pairs,
     };
     let first = targets.of(None, unit.header);
     writer.finish(Terminator::Jump(first), first);
 
-    for (of, blocks) in plan.loops.iter().zip(&targets.strips) {
+    for ((of, blocks), pair) in plan.loops.iter().zip(&targets.strips).zip(&targets.pairs) {
         let (Some(strip), Some(blocks)) = (&of.strip, blocks) else {
             continue;
         };
-        write_blocks(&mut writer, &targets, of, strip, blocks, &inductions);
+        let head = pair.unwrap_or(targets.copies[&of.header]);
+        write_blocks(&mut writer, &targets, of, strip, blocks, head, &inductions);
+    }
+    for (at, pair) in targets.pairs.iter().enumerate() {
+        if let Some(entry) = *pair {
+            let of = &plan.loops[at];
+            let bound = targets.strips[at].as_ref().map(|blocks| blocks.bound);
+            let rest = targets.copies[&of.header];
+            write_pair(
+                &mut writer,
+                plan,
+                at,
+                &original,
+                &inductions,
+                bound,
+                entry,
+                rest,
+            );
+        }
     }
     for block in &original {
         copy_block(&mut writer, &targets, block);
@@ -577,9 +613,9 @@ fn write_blocks(
     of: &Loop,
     strip: &Strip,
     blocks: &Blocks,
+    head: BlockId,
     inductions: &[SlotId],
 ) {
-    let head = targets.copies[&of.header];
     let original = writer
         .function
         .blocks
