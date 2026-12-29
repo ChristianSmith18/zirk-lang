@@ -210,7 +210,7 @@ mod host {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::path::{Path, PathBuf};
     use std::process::{Child, Command, ExitStatus, Stdio};
-    use std::sync::{Mutex, Once, PoisonError};
+    use std::sync::{Mutex, PoisonError};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -700,10 +700,13 @@ mod host {
         // What this program wrote comes before what the child writes.
         crate::terminal::prepare_for_direct_terminal();
 
-        static AT_EXIT: Once = Once::new();
-        AT_EXIT.call_once(|| {
+        HOOKS.get_or_init(|| {
             // SAFETY: the handler takes no arguments and lives for the process.
             unsafe { libc::atexit(kill_all_at_exit) };
+            Hooks {
+                task_ended,
+                kill_all: kill_all_at_exit,
+            }
         });
         let Ok(mut child) = command.spawn() else {
             return START_FAILED;
@@ -924,12 +927,26 @@ mod host {
     pub(super) extern "C" fn kill_all_at_exit() {}
 }
 
+/// What the rest of the runtime calls once a program has started a child. It
+/// is reached through here so that a program that starts none does not carry
+/// this module.
+struct Hooks {
+    task_ended: fn(crate::task::TaskId),
+    kill_all: extern "C" fn(),
+}
+
+static HOOKS: std::sync::OnceLock<Hooks> = std::sync::OnceLock::new();
+
 pub(crate) fn task_ended(task: crate::task::TaskId) {
-    host::task_ended(task);
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.task_ended)(task);
+    }
 }
 
 pub(crate) fn kill_all_at_exit() {
-    host::kill_all_at_exit();
+    if let Some(hooks) = HOOKS.get() {
+        (hooks.kill_all)();
+    }
 }
 
 /// # Safety
