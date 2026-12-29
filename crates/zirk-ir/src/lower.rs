@@ -7176,6 +7176,18 @@ impl<'a> FunctionLowering<'a> {
                 return Type::of(Base::Channel(id));
             }
 
+            if reference.name == "Atomic" {
+                let scalar = self.resolve_written_type_with_nullability(&reference.arguments[0]);
+                let id = self
+                    .checked
+                    .atomic_types
+                    .iter()
+                    .position(|&ty| ty == scalar)
+                    .expect("the checker interned every Atomic<T> it type-checked")
+                    as u32;
+                return Type::of(Base::Atomic(id));
+            }
+
             if reference.name == "Mutex" {
                 let payload = self.resolve_written_type_with_nullability(&reference.arguments[0]);
                 let id = self
