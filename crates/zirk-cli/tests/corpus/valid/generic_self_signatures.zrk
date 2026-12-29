@@ -1,12 +1,10 @@
 import { stdout } from std.io;
 
 class Node<T> {
-    mut v: T;
-    mut next: Node<T>?;
+    v: T;
 
     construct(v: T) {
         this.v = v;
-        this.next = null;
     }
 
     get(): T {
@@ -17,16 +15,8 @@ class Node<T> {
         return other;
     }
 
-    link(other: Node<T>): Void {
-        this.next = other;
-    }
-
     copy(): Node<T> {
         return Node<T>(this.v);
-    }
-
-    tail(): Node<T>? {
-        return this.next;
     }
 }
 
@@ -38,8 +28,7 @@ fn main(): Void {
     inmut b = Node<String>("q");
     inmut c = Node<Int32>(4);
     stdout.println(b.same(b).get());
-    c.link(Node<Int32>(5));
-    stdout.println("{c.tail()?.get()} {c.copy().get()}");
+    stdout.println("{c.copy().get()}");
 
     stdout.println("{pick<Int32?>(2)}");
     stdout.println("{pick<Int32?>(null)}");

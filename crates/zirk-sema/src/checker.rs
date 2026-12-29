@@ -10798,7 +10798,6 @@ impl<'a> Checker<'a> {
         };
         let direct_or_absent = |ty: Type| {
             matches!(ty.base, Base::Param(pid) if ids.contains(&pid))
-                || itself(ty)
                 || !self.type_references_any_param(ty, ids)
         };
 
@@ -10808,7 +10807,10 @@ impl<'a> Checker<'a> {
                 .iter()
                 .all(|params| params.iter().all(|p| direct_or_absent(p.ty)))
             && class.methods.iter().all(|m| {
-                m.params.iter().all(|p| direct_or_absent(p.ty)) && direct_or_absent(m.returns)
+                m.params
+                    .iter()
+                    .all(|p| itself(p.ty) || direct_or_absent(p.ty))
+                    && (itself(m.returns) || direct_or_absent(m.returns))
                 // A method with type parameters of its own is already gated
                 // independently: `enter_type_params` reports `NOT_LOWERED`
                 // for it the same way a generic function's would, regardless

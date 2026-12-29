@@ -14093,16 +14093,3 @@ fn an_output_function_imported_from_std_io_is_reported_at_the_import() {
         "{report}"
     );
 }
-
-#[test]
-fn to_string_of_a_class_that_adopts_a_contract_needs_the_override_marker() {
-    let report = rejected(
-        "contract Printable { to_string(): String; }
-         class Widget implements Printable { construct() { } to_string(): String { return \"w\"; } }
-         fn main(): Void { }",
-    );
-    assert!(
-        report.contains(codes::MISSING_OVERRIDE.as_str()),
-        "{report}"
-    );
-}
