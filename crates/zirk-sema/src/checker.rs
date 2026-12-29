@@ -17128,6 +17128,16 @@ impl<'a> Checker<'a> {
                 self.require_visible(declared, shared, &named, "enum");
                 Some(self.resolve_enum_reference(index as u32, reference))
             } else if let Some(index) = self.class_id(&resolved).map(|i| i as usize) {
+                // A local class is registered under its own name, which is
+                // what a later stage has to look up.
+                if self
+                    .local_class_names
+                    .iter()
+                    .any(|(_, id)| *id as usize == index)
+                {
+                    self.aliases
+                        .insert(reference.span, self.classes[index].name.clone());
+                }
                 let declared = self.classes[index].span;
                 let shared = self.classes[index].shared;
                 self.record_semantic_reference(reference.span, declared, ReferenceRole::TypeUse);
