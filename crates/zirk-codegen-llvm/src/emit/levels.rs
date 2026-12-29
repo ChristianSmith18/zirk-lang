@@ -257,7 +257,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_conditional_branch(maybe, ask, done)
             .expect("branch on the level flag");
-        super::weights::seldom_first(self.context, branch);
+        super::weights::seldom_asked(self.context, branch);
         self.builder.position_at_end(ask);
         let answer = query(self);
         let asked = self.builder.get_insert_block().expect("inside a block");

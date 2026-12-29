@@ -706,7 +706,6 @@ fn emit_inner<'ctx>(
             read_only_literals: Default::default(),
             optimized,
             places: Default::default(),
-            seldom: Default::default(),
             stack_strings: if optimized {
                 ir::stack_strings(module, function)
             } else {
@@ -2271,9 +2270,6 @@ struct FunctionEmitter<'ctx, 'a> {
     optimized: bool,
     /// The array elements already reached in the current block.
     places: places::Places<'ctx>,
-    /// The conditions that are seldom taken towards a failure, as
-    /// [`weights::seldom_sides`] finds them.
-    seldom: HashMap<ir::ValueId, bool>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
@@ -2687,7 +2683,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             }
         }
 
-        self.seldom = weights::seldom_sides(function);
         let mut instruction_id = 0usize;
         for block in &function.blocks {
             self.builder.position_at_end(self.blocks[&block.id]);
@@ -20316,7 +20311,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .builder
             .build_conditional_branch(condition, ask, done)
             .expect("branch on the condition");
-        weights::seldom_first(self.context, branch);
+        weights::seldom_asked(self.context, branch);
 
         self.builder.position_at_end(ask);
         let answer = self
@@ -20623,19 +20618,13 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 then_block,
                 else_block,
             } => {
-                let branch = self
-                    .builder
+                self.builder
                     .build_conditional_branch(
                         self.operand(*condition).into_int_value(),
                         self.blocks[then_block],
                         self.blocks[else_block],
                     )
                     .expect("conditional branch");
-                match self.seldom.get(&condition.0) {
-                    Some(true) => weights::seldom_first(self.context, branch),
-                    Some(false) => weights::seldom_second(self.context, branch),
-                    None => {}
-                }
             }
             ir::Terminator::UnionDispatch {
                 value,
