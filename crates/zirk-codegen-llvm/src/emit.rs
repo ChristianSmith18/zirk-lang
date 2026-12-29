@@ -2917,7 +2917,27 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 9
             }
             Op::Integer(_) => 10,
+            Op::WriteNew => 11,
+            Op::WriteOpen => 12,
+            Op::WriteClose => 13,
+            Op::WriteKey => 14,
+            Op::WriteNull => 15,
+            Op::WriteBoolean => 16,
+            Op::WriteSigned => 17,
+            Op::WriteUnsigned => 18,
+            Op::WriteFloat => 19,
+            Op::WriteText => 20,
+            Op::WriteValue => 21,
+            Op::WriteFinish => 22,
         };
+        if matches!(op, Op::WriteOpen | Op::WriteClose | Op::WriteBoolean) {
+            let flag = self.operand(operands[1]).into_int_value();
+            arguments[1] = self
+                .builder
+                .build_int_z_extend(flag, i32, "json_tape_boolean")
+                .expect("a Boolean is narrower than an i32")
+                .into();
+        }
         let result = self
             .builder
             .build_call(self.runtime.json_tape[index], &arguments, "json_tape")
@@ -2926,7 +2946,18 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .basic()
             .expect("every JSON tape operation returns a value");
         match op {
-            Op::Matches | Op::Fits(_) => self
+            Op::Matches
+            | Op::Fits(_)
+            | Op::WriteOpen
+            | Op::WriteClose
+            | Op::WriteKey
+            | Op::WriteNull
+            | Op::WriteBoolean
+            | Op::WriteSigned
+            | Op::WriteUnsigned
+            | Op::WriteFloat
+            | Op::WriteText
+            | Op::WriteValue => self
                 .builder
                 .build_int_compare(
                     IntPredicate::NE,
@@ -2947,14 +2978,14 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 )
                 .expect("a JSON tape integer was checked to fit")
                 .into(),
-            Op::Read | Op::Index => {
+            Op::Read | Op::Index | Op::WriteFinish => {
                 let present = self
                     .builder
                     .build_is_not_null(result.into_pointer_value(), "json_tape_present")
-                    .expect("a JSON tape document is a pointer");
+                    .expect("a JSON tape document or text is a pointer");
                 let nullable = self
                     .llvm_type(ty)
-                    .expect("a nullable Dynamic has a type")
+                    .expect("a nullable reference has a type")
                     .into_struct_type();
                 let flagged = self
                     .builder
@@ -2962,7 +2993,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("the JSON tape result stores its presence flag");
                 self.builder
                     .build_insert_value(flagged, result, 1, "json_tape_nullable")
-                    .expect("the JSON tape result stores its Dynamic")
+                    .expect("the JSON tape result stores its reference")
                     .as_basic_value_enum()
             }
             _ => result,

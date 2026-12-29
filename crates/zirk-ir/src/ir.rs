@@ -35,7 +35,8 @@ pub enum IntWidth {
     U128,
 }
 
-/// An operation on an indexed JSON document, which a `Dynamic` holds. A node is
+/// An operation of a generated JSON codec: on an indexed document it decodes,
+/// or on the writer it encodes with. A `Dynamic` holds either. A node is
 /// a `UInt64`: zero is the root, and also means "no such node" in a result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
 pub enum JsonTapeOp {
@@ -61,17 +62,49 @@ pub enum JsonTapeOp {
     Fits(IntWidth),
     /// `(document, node)`: that integer.
     Integer(IntWidth),
+    /// `()`: a writer for a new document. The operations below take it first,
+    /// and tell whether the document is still good.
+    WriteNew,
+    /// `(writer, Boolean)`: begins an object, or else an array.
+    WriteOpen,
+    /// `(writer, Boolean)`: ends it.
+    WriteClose,
+    /// `(writer, String)`: the key of the next value.
+    WriteKey,
+    /// `(writer)`: a null.
+    WriteNull,
+    WriteBoolean,
+    WriteSigned,
+    WriteUnsigned,
+    WriteFloat,
+    WriteText,
+    /// `(writer, Dynamic)`: a value of any other type.
+    WriteValue,
+    /// `(writer)`: the document, or absence when it is not good.
+    WriteFinish,
 }
 
 impl JsonTapeOp {
     pub const fn result(self) -> IrType {
         match self {
             Self::Read | Self::Index => IrType::Nullable(Nullable::Dynamic),
+            Self::WriteNew => IrType::Dynamic,
+            Self::WriteFinish => IrType::Nullable(Nullable::String),
             Self::Matches | Self::Fits(_) => IrType::Boolean,
             Self::Field | Self::Child | Self::Next | Self::Length => IrType::Int(IntWidth::U64),
             Self::Kind => IrType::Int(IntWidth::I32),
             Self::Text => IrType::String,
             Self::Integer(width) => IrType::Int(width),
+            Self::WriteOpen
+            | Self::WriteClose
+            | Self::WriteKey
+            | Self::WriteNull
+            | Self::WriteBoolean
+            | Self::WriteSigned
+            | Self::WriteUnsigned
+            | Self::WriteFloat
+            | Self::WriteText
+            | Self::WriteValue => IrType::Boolean,
         }
     }
 
@@ -81,6 +114,16 @@ impl JsonTapeOp {
             Self::Read => &[IrType::String],
             Self::Index => &[IrType::Dynamic],
             Self::Matches | Self::Field => &[IrType::Dynamic, NODE, IrType::String],
+            Self::WriteNew => &[],
+            Self::WriteNull | Self::WriteFinish => &[IrType::Dynamic],
+            Self::WriteOpen | Self::WriteClose | Self::WriteBoolean => {
+                &[IrType::Dynamic, IrType::Boolean]
+            }
+            Self::WriteKey | Self::WriteText => &[IrType::Dynamic, IrType::String],
+            Self::WriteSigned => &[IrType::Dynamic, IrType::Int(IntWidth::I64)],
+            Self::WriteUnsigned => &[IrType::Dynamic, IrType::Int(IntWidth::U64)],
+            Self::WriteFloat => &[IrType::Dynamic, IrType::Float(FloatWidth::F64)],
+            Self::WriteValue => &[IrType::Dynamic, IrType::Dynamic],
             _ => &[IrType::Dynamic, NODE],
         }
     }
@@ -2007,8 +2050,8 @@ pub enum InstKind {
         value: Operand,
         query: Operand,
     },
-    /// Makes or reads the indexed document that generated JSON codecs decode
-    /// from. See [`JsonTapeOp`] for the operands of each operation.
+    /// Makes or uses the indexed document that generated JSON codecs decode
+    /// from, or the writer they encode with. See [`JsonTapeOp`] for the operands of each operation.
     JsonTape {
         op: JsonTapeOp,
         operands: Vec<Operand>,

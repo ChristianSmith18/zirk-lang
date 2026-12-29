@@ -13948,6 +13948,7 @@ impl<'a> FunctionLowering<'a> {
                                 JsonTapeOp::Index => {
                                     "JSON Schema is invalid, unresolved, or exceeds conversion limits"
                                 }
+                                JsonTapeOp::WriteFinish => "value cannot be represented as JSON",
                                 _ => return made,
                             };
                             let absent = self.emit(InstKind::IsNull(made), IrType::Boolean, span);
@@ -44576,6 +44577,18 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
         "length" => JsonTapeOp::Length,
         "kind" => JsonTapeOp::Kind,
         "text" => JsonTapeOp::Text,
+        "write_new" => JsonTapeOp::WriteNew,
+        "write_open" => JsonTapeOp::WriteOpen,
+        "write_close" => JsonTapeOp::WriteClose,
+        "write_key" => JsonTapeOp::WriteKey,
+        "write_null" => JsonTapeOp::WriteNull,
+        "write_boolean" => JsonTapeOp::WriteBoolean,
+        "write_signed" => JsonTapeOp::WriteSigned,
+        "write_unsigned" => JsonTapeOp::WriteUnsigned,
+        "write_float" => JsonTapeOp::WriteFloat,
+        "write_text" => JsonTapeOp::WriteText,
+        "write_value" => JsonTapeOp::WriteValue,
+        "write_finish" => JsonTapeOp::WriteFinish,
         name => match name.strip_prefix("fits_") {
             Some(name) => JsonTapeOp::Fits(width(name)),
             None => JsonTapeOp::Integer(width(name)),
