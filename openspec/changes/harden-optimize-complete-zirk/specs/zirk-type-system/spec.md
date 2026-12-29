@@ -33,6 +33,8 @@ contracts permit.
 
 The checker SHALL apply the `Transfer` and `Share` rules at every concurrent-branch creation and capture, at a `concurrent { }` result, and at channel `send` and `receive`. A branch capture of a mutable reference that is neither an exclusive transfer nor statically non-overlapping with the parent's continued use SHALL be rejected with a diagnostic naming transfer, strict immutable sharing, `clone()`, or a channel. A projected capture (`users[0]`) SHALL follow the ordinary projection rule. A branch SHALL NOT mutate a variable captured from an enclosing scope.
 
+Everything captured by a `parallel` block, a `.parallel` adapter, or a `Thread.run` or `Parallel.each` callback SHALL be immutable inside it, as if held by `inmut::strict`, for every type that holds a reference and with no declaration. A write reached from a capture, directly or through a call, element, field or alias, SHALL be a compile error that names the captured value, the region and the write. `Mutex`, `Atomic` and `Channel` values SHALL change through their own operations. A value that another task can reach while a region runs, or that `Thread.run` captures, SHALL be immutable outside it too. The input of `Parallel.each` and its elements count as captured. A lock's guarded view and a value received from a channel are written through normally; the same value reached directly from a capture is not.
+
 #### Scenario: Ambiguous mutable capture is rejected
 
 - **WHEN** a branch body captures `users` mutably while the parent continues to mutate `users`

@@ -28,6 +28,7 @@ mod contract_defaults;
 mod equality;
 mod failure_text;
 mod native_memory;
+mod strict_flow;
 mod testing;
 mod testing_declarations;
 mod tuple_match;
@@ -5016,6 +5017,7 @@ impl<'a> Checker<'a> {
         self.validate_protected_cleanup_effects(&suspend_summaries);
         self.validate_thread_run_effects(&suspend_summaries);
         self.validate_mutex_callback_effects(&suspend_summaries);
+        self.validate_strict_flow(program);
         let pure_builtin_error_constructors =
             self.native_exceptions.map_or_else(HashSet::new, |native| {
                 [
@@ -20619,6 +20621,8 @@ impl<'a> Checker<'a> {
     /// the enclosing scope still holds is exactly the shape of alias the
     /// `mut`/`inmut::strict` matrix (`Self::check_strict_alias`) already
     /// polices elsewhere, so it is rejected here with the same diagnostic.
+    /// Whatever crosses is immutable inside the region, for every type that
+    /// holds a reference: `Checker::validate_strict_flow` enforces that.
     fn check_parallel_boundary(&mut self, span: Span, captures: &[Capture]) {
         self.check_capture_boundary(span, "`parallel`", captures);
     }
