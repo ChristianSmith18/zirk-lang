@@ -788,9 +788,9 @@ unsafe fn values_of(function: LLVMValueRef, builder: LLVMBuilderRef) -> Result<V
     }
 }
 
-/// The addresses of stack memory that still holds references after LLVM's
-/// passes and is not in the frame: what was stored there is read from memory
-/// the collector has to see.
+/// The words of stack memory, as a slot and an offset in it, that still hold
+/// references after LLVM's passes and are not in the frame: what was stored
+/// there is read from memory the collector has to see.
 unsafe fn unregistered_stores(
     function: LLVMValueRef,
     push: LLVMValueRef,
@@ -834,10 +834,10 @@ unsafe fn unregistered_stores(
         let mut written = HashSet::new();
         for &instruction in &before {
             if !LLVMIsAStoreInst(instruction).is_null()
-                && let Some(place) = place_of(LLVMGetOperand(instruction, 1), layout)
+                && let Some((slot, offset)) = place_of(LLVMGetOperand(instruction, 1), layout)
                 && !values.roots(LLVMGetOperand(instruction, 0)).is_empty()
             {
-                written.insert(place);
+                written.insert((slot, offset / 8 * 8));
             }
         }
         let mut found = Vec::new();
@@ -857,14 +857,12 @@ unsafe fn unregistered_stores(
                     return refused("stores a reference at a computed place in its stack");
                 };
                 let ty = LLVMTypeOf(value);
-                // Where in the stored value each word that may be a reference is.
-                let words = if is_pointer(value) {
-                    vec![0]
+                // The bytes of the stored value that may be a reference, or a
+                // piece of one: LLVM also copies a reference in parts.
+                let pieces = if is_pointer(value) {
+                    vec![(0, 8)]
                 } else if is_integer(value) {
-                    if LLVMGetIntTypeWidth(ty) < 64 {
-                        return refused("stores part of a reference in its stack");
-                    }
-                    (0..words_of(value) as u64).map(|word| word * 8).collect()
+                    vec![(0, u64::from(LLVMGetIntTypeWidth(ty).div_ceil(8)))]
                 } else {
                     pointer_fields(ty)
                         .into_iter()
@@ -872,27 +870,34 @@ unsafe fn unregistered_stores(
                             let indices = std::iter::once(0)
                                 .chain(path.into_iter().map(u64::from))
                                 .collect::<Vec<_>>();
-                            offset_of(ty, &indices, layout)
+                            (offset_of(ty, &indices, layout), 8)
                         })
                         .collect()
                 };
-                for into_it in words {
-                    let place = (slot, offset + into_it);
-                    if place.1 % 8 != 0 {
-                        return refused("stores a reference across words of its stack");
+                for (at, size) in pieces {
+                    // The collector reads whole words, so those are registered.
+                    let first = (offset + at) / 8;
+                    let last = (offset + at + size - 1) / 8;
+                    for word in first..=last {
+                        let place = (slot, word * 8);
+                        if !listed.insert(place) {
+                            continue;
+                        }
+                        if LLVMGetAlignment(slot) < 8
+                            || LLVMABISizeOfType(layout, LLVMGetAllocatedType(slot)) < word * 8 + 8
+                        {
+                            return refused("keeps part of a reference outside a whole word");
+                        }
+                        if written.contains(&place) {
+                            return refused("fills a slot before its frame clears it");
+                        }
+                        if LLVMGetInstructionParent(slot) != LLVMGetInstructionParent(push)
+                            || before_in_block(push, slot)
+                        {
+                            return refused("declares a slot after its frame");
+                        }
+                        found.push(place);
                     }
-                    if !listed.insert(place) {
-                        continue;
-                    }
-                    if written.contains(&place) {
-                        return refused("fills a slot before its frame clears it");
-                    }
-                    if LLVMGetInstructionParent(slot) != LLVMGetInstructionParent(push)
-                        || before_in_block(push, slot)
-                    {
-                        return refused("declares a slot after its frame");
-                    }
-                    found.push((into, into_it));
                 }
             }
         }
@@ -1222,10 +1227,9 @@ unsafe fn root_function(
         // The table is filled where the old one was registered.
         LLVMPositionBuilderBefore(builder, push);
         LLVMSetCurrentDebugLocation2(builder, LLVMInstructionGetDebugLoc(push));
-        for (address, into_it) in hidden {
-            let mut address = entry_address(builder, address);
-            if into_it > 0 {
-                let mut at = LLVMConstInt(LLVMInt64TypeInContext(context), into_it, 0);
+        for (mut address, offset) in hidden {
+            if offset > 0 {
+                let mut at = LLVMConstInt(LLVMInt64TypeInContext(context), offset, 0);
                 address = LLVMBuildInBoundsGEP2(
                     builder,
                     LLVMInt8TypeInContext(context),
@@ -1305,25 +1309,6 @@ unsafe fn root_function(
             LLVMSetOperand(push, 1, LLVMConstInt(word, roots.len() as u64, 0));
         }
         Ok(true)
-    }
-}
-
-/// `address`, or the same address computed where the frame is registered.
-unsafe fn entry_address(builder: LLVMBuilderRef, address: LLVMValueRef) -> LLVMValueRef {
-    unsafe {
-        if !LLVMIsAAllocaInst(address).is_null() {
-            return address;
-        }
-        assert!(
-            (1..LLVMGetNumOperands(address))
-                .all(|at| !LLVMIsAConstantInt(LLVMGetOperand(address, at as u32)).is_null()),
-            "a reference stored at a computed address of the stack"
-        );
-        let base = entry_address(builder, LLVMGetOperand(address, 0));
-        let again = LLVMInstructionClone(address);
-        LLVMSetOperand(again, 0, base);
-        LLVMInsertIntoBuilder(builder, again);
-        again
     }
 }
 
@@ -1584,6 +1569,32 @@ mod tests {
     }
 
     #[test]
+    fn a_piece_of_a_reference_in_the_stack_roots_the_whole_word() {
+        let ir = rooted(
+            "define void @f() {\n\
+             entry:\n\
+             %scratch = alloca [16 x i8], align 16\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %made = call ptr @make()\n\
+             %number = ptrtoint ptr %made to i64\n\
+             %high = lshr i64 %number, 32\n\
+             %half = trunc i64 %high to i32\n\
+             %into = getelementptr i8, ptr %scratch, i64 12\n\
+             store i32 %half, ptr %into\n\
+             %other = call ptr @make()\n\
+             call void @take(ptr %scratch)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(
+            ir.contains("getelementptr inbounds i8, ptr %scratch, i64 8"),
+            "{ir}"
+        );
+    }
+
+    #[test]
     fn a_piece_of_a_reference_written_into_a_union_is_left_to_the_union() {
         let ir = rooted(
             "define void @f() {\n\
@@ -1775,7 +1786,7 @@ mod tests {
              }\n",
         );
         // Its address is computed on entry, cleared and put in the table.
-        let cleared = "getelementptr [2 x ptr], ptr %arguments, i64 0, i64 1\n  store ptr null";
+        let cleared = "getelementptr inbounds i8, ptr %arguments, i64 8\n  store ptr null";
         assert!(ir.contains(cleared), "{ir}");
         assert!(
             ir.contains("call void @zirk_rt_push_frame(ptr %gc_roots, i64 1)"),
