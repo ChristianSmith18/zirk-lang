@@ -24294,6 +24294,18 @@ fn ints(length: Int64): Array<Int64> {
     return a;
 }
 
+// Infinities of both signs in the values a pair tests, none of them a failure.
+fn infinite(length: Int64): Array<Float64> {
+    mut huge: Float64 = 8.0f;
+    for mut i: Int64 = 0; i < 12; i++ { huge = huge * huge; }
+    inmut a: Array<Float64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ {
+        a[i] = huge;
+        if i % 2 == 1 { a[i] = 0.0f - huge; }
+    }
+    return a;
+}
+
 fn main(): Void {
     for turns in 0..11 {
         inmut n: Int64 = turns as Int64;
@@ -24302,6 +24314,10 @@ fn main(): Void {
         touching(filled(10, 3), n);
         sums(ints(10), ints(10), ints(10), n, 2);
     }
+    bodies(filled(10, 3), filled(10, 5), infinite(10), filled(10, 11), 10);
+    bodies(filled(10, 3), infinite(10), infinite(10), filled(10, 11), 9);
+    // Here infinities meet and the turn fails.
+    bodies(filled(10, 3), filled(10, 5), filled(10, 7), infinite(10), 8);
     // Every two parameters the same array, and all of them.
     inmut one: Array<Float64> = filled(8, 3);
     inmut two: Array<Float64> = filled(8, 5);
