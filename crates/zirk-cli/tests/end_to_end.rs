@@ -773,6 +773,7 @@ const ROOTED_PER_SLOT: [&str; 17] = [
     "corpus/std_terminal_plain.zrk",
     "corpus/union_composite_members.zrk",
     "corpus/union_equality.zrk",
+    "corpus/union_field_after_is.zrk",
     "corpus/union_nullable.zrk",
     "corpus/union_widening.zrk",
     "demo/36-uniones-y-narrowing.zrk",
