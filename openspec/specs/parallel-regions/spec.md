@@ -56,15 +56,21 @@ known to perform I/O. The compiler SHALL reject such a region.
 
 ### Requirement: Transfer and Share at the `parallel` boundary
 
-Values and projections SHALL copy into a `parallel` region; a strict immutable
-complete reference MAY be shared; a mutable reference the enclosing scope keeps
-using SHALL be rejected with the transfer / strict-share / clone / channel
-resolutions. A parallel reduction SHALL require an associative combiner; a
+Values SHALL copy into a `parallel` region and references SHALL be shared,
+whether the enclosing binding is `mut` or `inmut`: everything captured is
+immutable inside without any declaration. A write to a captured value inside the
+region, or outside it while other code can reach the value at the same time,
+SHALL be rejected and SHALL name the write. A type that cannot be shared between
+threads SHALL be rejected. A parallel reduction SHALL require an associative combiner; a
 `reduce_ordered` variant SHALL provide deterministic grouping.
 
-#### Scenario: shared mutable alias into a region is rejected
+#### Scenario: a plain reference is read without a declaration
+- **WHEN** a `parallel` region reads a list bound with `mut`, and nothing writes it meanwhile
+- **THEN** compilation succeeds and the list is shared, not copied
+
+#### Scenario: a write to a captured value is rejected
 - **WHEN** a `parallel` region mutates a list its enclosing scope also reads
-- **THEN** compilation fails and names the resolutions
+- **THEN** compilation fails and names the write
 
 #### Scenario: non-associative parallel reduce is rejected
 - **WHEN** `parallel { rows.reduce(0, (a, b) => a - b) }` is checked

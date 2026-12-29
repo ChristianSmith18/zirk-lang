@@ -795,7 +795,7 @@ fn thread_run_rejects_callable_values_without_a_known_summary() {
 fn thread_run_checks_capture_and_result_ownership() {
     let captured = rejected_body(
         "mut rows: List<Int32> = [1];
-         Thread.run((): Int32 => rows[0]);",
+         Thread.run((): Void => { rows.add(2); });",
     );
     assert!(
         captured.contains("E0430") || captured.contains("mutable alias"),
@@ -11301,7 +11301,7 @@ fn invalid_io_inside_a_parallel_region_is_rejected() {
 fn invalid_shared_mutable_alias_into_a_parallel_region_is_rejected() {
     let output = rejected_body(
         "mut rows: List<Int32> = [1, 2, 3];\n\
-         parallel { rows.push(4); }",
+         parallel { rows.add(4); }",
     );
     assert!(
         output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
@@ -11370,15 +11370,10 @@ fn invalid_parallel_each_rejects_transitively_suspending_callback() {
 #[test]
 fn invalid_parallel_each_rejects_an_unsafe_captured_reference() {
     let output = rejected(
-        "class Counter {\n\
-           mut value: Int32;\n\
-           construct() { this.value = 0; }\n\
-           increment(): Void { this.value += 1; }\n\
-         }\n\
-         fn main(): Void {\n\
-           inmut::strict rows: List<Int32> = [1];\n\
-           mut counter = Counter();\n\
-           _ = Parallel.each(rows, (item: Int32): Int32 => { counter.increment(); return item; });\n\
+        "fn main(): Void {\n\
+           inmut rows: List<Int32> = [1];\n\
+           mut seen: List<Int32> = [0];\n\
+           _ = Parallel.each(rows, (item: Int32): Int32 => { seen.add(item); return item; });\n\
          }",
     );
     assert!(
@@ -14261,4 +14256,82 @@ fn a_tuple_enum_or_union_clone_needs_each_declared_clone_to_answer_its_class() {
         "{classes} fn main(): Void {{ _ = copy((Odd(), 1)); }}"
     ));
     assert!(report.contains("does not satisfy"), "{report}");
+}
+
+#[test]
+fn threads_take_a_plain_reference_without_a_declaration() {
+    accepted_body(
+        "mut values: List<Int32> = [1, 2];
+         values.add(3);
+         inmut a = parallel { values.length };
+         inmut b = Parallel.each(values, (item: Int32): Int32 => item);
+         inmut held = values.clone();
+         inmut c = Thread.run((): Int32 => held.length as Int32);
+         values.add(4);",
+    );
+}
+
+#[test]
+fn a_write_that_another_thread_could_see_is_named() {
+    let region = [
+        // in the region itself
+        "mut values: List<Int32> = [1]; inmut n = parallel { values.add(2); values.length };",
+        // through an alias made before it
+        "mut values: List<Int32> = [1]; mut other = values;
+         inmut n = parallel { other.add(2); values.length };",
+        // an element of a captured value
+        "mut rows: List<List<Int32>> = [[1]]; inmut row = rows[0];
+         inmut n = parallel { row.add(2); rows.length };",
+        // by the adapter and by `Parallel.each`
+        "mut values: List<Int32> = [1];
+         inmut r = values.parallel.map((n: Int32): Int32 => { values.add(n); return n; }).to_list();",
+        "mut values: List<Int32> = [1];
+         Parallel.each(values, (n: Int32): Int32 => { values.add(n); return n; });",
+        // by a thread, and by the code around it
+        "mut values: List<Int32> = [1]; Thread.run((): Void => { values.add(2); });",
+        "mut values: List<Int32> = [1]; inmut n = Thread.run((): Int32 => values.length as Int32);
+         values.add(2);",
+    ];
+    for body in region {
+        let output = rejected_body(body);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str())
+                && output.contains("this would modify"),
+            "{body}\n{output}"
+        );
+    }
+
+    for program in [
+        // a field of a captured object, written by a method and by a function
+        "class Box { public value: Int32 = 0; }
+         fn main(): Void { mut box = Box(); inmut n = Thread.run((): Int32 => box.value); box.value = 2; }",
+        "fn grow(values: List<Int32>): Void { values.add(2); }
+         fn main(): Void { mut values: List<Int32> = [1];
+             inmut n = parallel { grow(values); values.length }; }",
+        // a static field
+        "class Store { public static items: List<Int32> = [1]; }
+         fn grow(): Void { Store.items.add(2); }
+         fn main(): Void { inmut items = Store.items; inmut n = parallel { grow(); items.length }; }",
+    ] {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+
+    // A concurrent branch or a timer cannot take the value in the first place.
+    for body in [
+        "mut values: List<Int32> = [1];
+         concurrent { spawn { values.add(2); }; inmut n = parallel { values.length }; }",
+        "mut values: List<Int32> = [1];
+         inmut timer = Timer.every(1ms, (): Void => { values.add(2); });
+         inmut n = Thread.run((): Int32 => values.length as Int32);",
+    ] {
+        let output = rejected_body(body);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
 }

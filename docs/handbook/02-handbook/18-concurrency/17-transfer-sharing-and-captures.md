@@ -13,8 +13,9 @@ users do not implement or place them in ordinary `Fn` types.
 At a concurrent boundary:
 
 - values copy;
-- complete `inmut::strict` references may share when the implemented rules
-  permit it;
+- complete references share when the implemented rules permit it: with
+  `parallel`, `.parallel`, `Parallel.each` and `Thread.run` nothing has to be
+  declared, while concurrent branches and channels require `inmut::strict`;
 - exclusive mutable references may transfer, disabling sender use until they
   return through a structured result or channel;
 - `clone()` creates an independent graph;
