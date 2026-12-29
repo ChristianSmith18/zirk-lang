@@ -681,7 +681,7 @@ fn dynamic_object_properties_read_write_and_raise_catchable_missing_errors() {
 /// Every valid program compiles, runs with its declared status, and prints its `.out` file.
 #[test]
 fn the_valid_corpus_compiles_and_produces_the_expected_output() {
-    check_valid_corpus(&[], "valid", 1);
+    check_valid_corpus(&[], "valid", 4);
 }
 
 /// The optimized build of every valid program must match the same status and
@@ -702,6 +702,10 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
         "the corpus shrank unexpectedly: {} programs",
         programs.len()
     );
+    let programs = match std::env::var("ZIRK_CORPUS_SAMPLE") {
+        Ok(always) => corpus_sample(programs, &always),
+        Err(_) => programs,
+    };
 
     let next = std::sync::atomic::AtomicUsize::new(0);
     std::thread::scope(|scope| {
@@ -715,6 +719,21 @@ fn check_valid_corpus(extra: &[&str], prefix: &str, workers: usize) {
             });
         }
     });
+}
+
+/// The programs `scripts/check-quick.py` runs: one of every six of each
+/// feature, which is the first word of the name, and those named in `always`.
+fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
+    programs.sort();
+    let mut seen = std::collections::HashMap::new();
+    programs.retain(|path| {
+        let name = path.file_stem().expect("stem").to_string_lossy();
+        let feature = name.split('_').next().unwrap_or(&name).to_owned();
+        let position = seen.entry(feature).or_insert(0);
+        *position += 1;
+        (*position - 1) % 6 == 0 || always.split(',').any(|other| other == name)
+    });
+    programs
 }
 
 fn check_valid_program(path: &Path, extra: &[&str], prefix: &str) {
@@ -23674,6 +23693,19 @@ fn spread(a: Array<Float64>, first: Int64, last: Int64, step: Int64): Void {
     stdout.println("spread {s} {at}");
 }
 
+fn stepped(a: Array<Int64>, i: Int64, touch: Boolean): Void {
+    mut j: Int64 = i;
+    try {
+        if touch {
+            a[j] = 1;
+        }
+        j = j + 1;
+        stdout.println("stepped {j}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("stepped {e.code()} {j}");
+    }
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23841,6 +23873,9 @@ fn main(): Void {
         spread(a, 1, 135, 1);
         spread(a, 5, 5, 1);
     }
+    stepped(fresh(4), 3, true);
+    stepped(fresh(4), -4, true);
+    stepped(fresh(4), 9223372036854775807, false);
     stdout.println("failing");
     // An index outside its array ends the program: one per run.
     FAILING

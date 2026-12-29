@@ -12,6 +12,10 @@
 
 - Tests: `./scripts/artifacts.py run -- cargo test -p <crate>` (zirk-lexer, zirk-parser, zirk-sema,
   zirk-ir, zirk-cli).
+- Test in two stages. For each change: `./scripts/artifacts.py run --
+  ./scripts/check-quick.py [BASE]`, which stops at the first failure. For each
+  group of changes, and always before calling it done: the full suite
+  (`./scripts/check-local.sh`). The quick stage never replaces it.
 - VS Code extension: after editing `editors/vscode/*`, copy to
   `~/.devin/extensions/christiansmith.zirk-lang-0.4.2/` and validate the
   JSON/JS.

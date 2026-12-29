@@ -5526,6 +5526,122 @@ fn only_a_loop_that_writes_no_array_tests_its_checks_by_the_block() {
     }
 }
 
+/// How many branches of `f` still test for an overflow after the pass.
+fn overflow_checks(body: &str) -> usize {
+    let lowered = compile(&format!(
+        "fn g(): Void {{}}\n\
+         fn f(a: Array<Int64>, l: List<Int64>, n: Int64): Void {{ {body} }}\n\
+         fn main(): Void {{}}"
+    ));
+    let module = version_loops(&lowered).unwrap_or(lowered);
+    verify(&module).expect("the IR stays well formed");
+    let f = module.function("f").expect("f lowered");
+    f.blocks
+        .iter()
+        .filter(|block| {
+            let Some(Terminator::Branch { condition, .. }) = block.terminator else {
+                return false;
+            };
+            block.instructions.iter().any(|i| {
+                i.result == Some(condition.0)
+                    && matches!(i.kind, InstKind::CheckedArithmetic { .. })
+            })
+        })
+        .count()
+}
+
+#[test]
+fn an_access_excludes_the_overflow_of_one_step_from_its_index() {
+    for body in [
+        "mut i: Int64 = n; while a[i] < 0 { i = i + 1; g(); }",
+        "mut i: Int64 = n; while a[i] > 0 { i = i - 1; g(); }",
+        "mut i: Int64 = n; a[i] = 0; g(); i = 1 + i;",
+        // Writing the same value back changes nothing.
+        "mut i: Int64 = n; a[i] = 0; i = n; i = i + 1;",
+    ] {
+        assert_eq!(overflow_checks(body), 0, "{body}");
+    }
+    for body in [
+        // Two steps.
+        "mut i: Int64 = n; a[i] = 0; i = i + 2;",
+        // The variable changed since the access.
+        "mut i: Int64 = n; a[i] = 0; i = a[0]; i = i + 1;",
+        // Only one way here goes through an access.
+        "mut i: Int64 = n; if n > 0 { a[i] = 0; } i = i + 1;",
+        // Another index.
+        "mut i: Int64 = n; a[a[0]] = 0; i = i + 1;",
+        // One below is not one above the other way around.
+        "mut i: Int64 = n; a[i] = 0; i = 1 - i;",
+    ] {
+        assert!(overflow_checks(body) > 0, "{body}");
+    }
+}
+
+#[test]
+fn an_instruction_that_names_a_variable_ends_what_an_access_proved() {
+    let lowered = compile(
+        "fn f(a: Array<Int64>, n: Int64): Void { mut i: Int64 = n; while a[i] < 0 { i = i + 1; } }\n\
+         fn main(): Void {}",
+    );
+    let checks = |module: &Module| {
+        module
+            .function("f")
+            .expect("f lowered")
+            .blocks
+            .iter()
+            .filter(|block| {
+                block.instructions.iter().any(|instruction| {
+                    matches!(instruction.kind, InstKind::CheckedArithmetic { .. })
+                        && matches!(block.terminator, Some(Terminator::Branch { .. }))
+                })
+            })
+            .count()
+    };
+    let versioned = |module: &Module| version_loops(module).unwrap_or_else(|| module.clone());
+    assert_eq!(checks(&versioned(&lowered)), 0);
+
+    // The loop body writes `i` through an output slot before adding to it.
+    let mut written = lowered.clone();
+    let f = written
+        .functions
+        .iter_mut()
+        .find(|function| function.name == "f")
+        .expect("f lowered");
+    let i = SlotId(
+        f.slots
+            .iter()
+            .position(|slot| slot.name == "i")
+            .expect("`i` has a slot") as u32,
+    );
+    let body =
+        f.blocks
+            .iter_mut()
+            .find(|block| {
+                block.instructions.iter().any(|instruction| {
+                    matches!(instruction.kind, InstKind::CheckedArithmetic { .. })
+                })
+            })
+            .expect("the body adds");
+    let mut output = body.instructions[0].clone();
+    output.result = None;
+    output.kind = InstKind::ProjectGlobalGet { global: 0, out: i };
+    body.instructions.insert(0, output);
+    assert_eq!(checks(&versioned(&written)), 1);
+}
+
+#[test]
+fn a_loop_computing_with_float_members_is_versioned() {
+    for body in [
+        "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i].abs().floor(); }",
+        "mut s: Float64 = 0.0f; for mut i: Int64 = 0; i < n; i++ { s = s + a[i].sqrt(); }",
+        "for mut i: Int64 = 0; i < n; i++ { a[i] = a[i].round(); }",
+    ] {
+        let source =
+            format!("fn f(a: Array<Float64>, n: Int64): Void {{ {body} }}\nfn main(): Void {{}}");
+        assert!(unchecked_accesses(&source) > 0, "{body}");
+    }
+}
+
 #[test]
 fn a_range_loop_gets_a_copy_for_an_upwards_walk_by_one() {
     for body in [

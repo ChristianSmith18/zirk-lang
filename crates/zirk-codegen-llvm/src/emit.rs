@@ -9875,6 +9875,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 Some(self.emit_overflowed(*op, l, r, *signed))
             }
 
+            ir::InstKind::Call { callee, args } if ir::is_float_intrinsic(callee) => {
+                Some(self.emit_float_intrinsic(callee, args))
+            }
+
             ir::InstKind::Call { callee, args } => {
                 // The exact-`Float` helpers, the `DateTime` civil-timestamp
                 // ones, and the `zirk_int_*` scalar-member ones cross the
@@ -19585,6 +19589,91 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     /// this helper just extracts the `overflowed` bit from the matching
     /// `llvm.*.with.overflow` intrinsic so `zirk-ir`'s `Lower` can branch on
     /// it and throw `ArithmeticOverflowError` itself.
+    /// A `Float` helper of `zirk-runtime` as the instructions its body
+    /// compiles to, so that both give the same bits.
+    fn emit_float_intrinsic(&mut self, callee: &str, args: &[ir::Operand]) -> BasicValueEnum<'ctx> {
+        let value = self.operand(args[0]).into_float_value();
+        let ty = value.get_type();
+        let zero = ty.const_zero();
+        let builder = &self.builder;
+        let apply = |name: &str, operand: inkwell::values::FloatValue<'ctx>| {
+            inkwell::intrinsics::Intrinsic::find(name)
+                .and_then(|intrinsic| intrinsic.get_declaration(self.llvm, &[ty.into()]))
+                .and_then(|function| {
+                    builder
+                        .build_call(function, &[operand.into()], "float_op")
+                        .expect("call a float intrinsic")
+                        .try_as_basic_value()
+                        .basic()
+                })
+                .expect("LLVM provides this intrinsic for doubles")
+                .into_float_value()
+        };
+        let compare = |predicate, left, right| {
+            builder
+                .build_float_compare(predicate, left, right, "float_test")
+                .expect("compare floats")
+        };
+        use inkwell::FloatPredicate::{OEQ, OGT, OLT};
+        match callee.trim_start_matches("zirk_float_") {
+            "abs" => apply("llvm.fabs", value).into(),
+            "floor" => apply("llvm.floor", value).into(),
+            "ceil" => apply("llvm.ceil", value).into(),
+            "round" => apply("llvm.round", value).into(),
+            "truncate" => apply("llvm.trunc", value).into(),
+            "sqrt" => apply("llvm.sqrt", value).into(),
+            "fraction" => builder
+                .build_float_sub(value, apply("llvm.trunc", value), "fraction")
+                .expect("subtract the whole part")
+                .into(),
+            "is_zero" => compare(OEQ, value, zero).into(),
+            "is_finite" => compare(
+                OLT,
+                apply("llvm.fabs", value),
+                ty.const_float(f64::INFINITY),
+            )
+            .into(),
+            "is_infinite" => compare(
+                OEQ,
+                apply("llvm.fabs", value),
+                ty.const_float(f64::INFINITY),
+            )
+            .into(),
+            // The sign bit, which `-0.0` has too.
+            "is_negative" => {
+                let integer = self.context.i64_type();
+                let bits = builder
+                    .build_bit_cast(value, integer, "bits")
+                    .expect("read the bits of a float")
+                    .into_int_value();
+                builder
+                    .build_int_compare(IntPredicate::SLT, bits, integer.const_zero(), "negative")
+                    .expect("test the sign bit")
+                    .into()
+            }
+            "sign" => {
+                let integer = self.context.i32_type();
+                let below = builder
+                    .build_select(
+                        compare(OLT, value, zero),
+                        integer.const_all_ones(),
+                        integer.const_zero(),
+                        "below",
+                    )
+                    .expect("pick the sign");
+                builder
+                    .build_select(
+                        compare(OGT, value, zero),
+                        integer.const_int(1, false),
+                        below.into_int_value(),
+                        "sign",
+                    )
+                    .expect("pick the sign")
+            }
+            other => unreachable!("`{other}` is not a float intrinsic"),
+        }
+    }
+
     fn emit_overflowed(
         &mut self,
         op: ir::BinaryOp,
