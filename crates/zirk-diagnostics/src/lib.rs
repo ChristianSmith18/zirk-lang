@@ -444,6 +444,14 @@ impl DiagnosticSink {
         self.diagnostics.len()
     }
 
+    /// Whether an error was added after the sink held `len` diagnostics.
+    pub fn has_errors_since(&self, len: usize) -> bool {
+        self.diagnostics
+            .iter()
+            .skip(len)
+            .any(|d| d.severity == Severity::Error)
+    }
+
     /// Renders every accumulated diagnostic, without colour.
     pub fn render(&self, style: RenderStyle) -> String {
         render::sink(&self.diagnostics, self.suppressed, style, Color::Never)

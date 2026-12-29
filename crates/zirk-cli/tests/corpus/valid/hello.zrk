@@ -3,3 +3,5 @@ import { stdout } from std.io;
 fn main(): Void {
     stdout.println("Hola desde Zirk");
 }
+
+main();

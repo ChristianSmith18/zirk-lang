@@ -303,7 +303,7 @@ fn project_global_snapshots_reject_types_without_deep_clone_semantics() {
     let mut sources = SourceMap::new();
     sources.add(SourceFile::new(
         "app/src/main.zrk",
-        "class Holder { pointer: Pointer<Int32>?; }\n\
+        "class Holder { pointers: Array<Pointer<Int32>>; construct() { this.pointers = []; } }\n\
          fn value(): Holder { return Global.get(\"holder\"); }",
     ));
     let source = sources.entry();
@@ -13646,7 +13646,7 @@ fn a_strict_atomic_is_captured_by_every_parallel_boundary() {
 #[test]
 fn a_clone_accounts_for_the_classes_and_shapes_a_value_may_have() {
     let weak = "class Target {} class Base { mut n: Int32; }
-         class Sub extends Base { mut link: Weak<Target>?; }";
+         class Sub extends Base { mut link: Weak<Target>; }";
     let rejected_programs = [
         format!("{weak}\nfn main(): Void {{ mut a = Base(); mut b = a.clone(); }}"),
         format!("{weak}\nfn main(): Void {{ mut a: Array<Base> = []; mut b = a.clone(); }}"),
@@ -13674,7 +13674,7 @@ fn a_clone_accounts_for_the_classes_and_shapes_a_value_may_have() {
         // A declared `clone()` is what a value of the class calls.
         "class Target {}
          class Base { clone(): Base { return Base(); } }
-         class Sub extends Base { mut link: Weak<Target>?; }
+         class Sub extends Base { mut link: Weak<Target>; }
          fn main(): Void { mut a: Array<Base> = []; mut b = a.clone(); mut c = Base(); mut d = c.clone(); }",
         "class Item { mut n: Int32; }
          enum Tree { Leaf(item: Item), Node(kids: List<Tree>) }
@@ -13708,7 +13708,7 @@ fn a_declared_clone_held_in_an_aggregate_is_followed() {
 #[test]
 fn a_subclass_declared_later_still_decides_whether_a_clone_is_allowed() {
     let base = "class Target {} class Base { mut n: Int32; }";
-    let sub = "class Handle extends Base { mut link: Weak<Target>?; }";
+    let sub = "class Handle extends Base { mut link: Weak<Target>; }";
     let uses = [
         "fn dup(b: Base): Base { return b.clone(); }",
         "fn dup(all: Array<Base>): Array<Base> { return all.clone(); }",
@@ -13741,7 +13741,7 @@ fn a_subclass_declared_later_still_decides_whether_a_clone_is_allowed() {
 /// value.
 #[test]
 fn a_tuple_clone_requires_clone_elements() {
-    let classes = "class Target {} class Holder { mut link: Weak<Target>?; }
+    let classes = "class Target {} class Holder { mut link: Weak<Target>; }
          class Base { mut n: Int32; }";
     let rejected_uses = [
         "fn f(a: Tuple<Holder, Int32>): Void { mut b = a.clone(); }",
@@ -13751,7 +13751,7 @@ fn a_tuple_clone_requires_clone_elements() {
         "fn f(a: Tuple<List<Int32>, Int32>): Void { mut b = a.clone(); }",
         "fn f<T>(a: Tuple<T, Int32>): Void { mut b = a.clone(); }",
         "fn f(a: Tuple<Base, Int32>): Void { mut b = a.clone(); }
-         fn later(): Void { class Sub extends Base { mut link: Weak<Target>?; } }",
+         fn later(): Void { class Sub extends Base { mut link: Weak<Target>; } }",
     ];
     for function in rejected_uses {
         let program = format!("{classes}\n{function}\nfn main(): Void {{}}");
@@ -13838,4 +13838,131 @@ fn a_tuple_pattern_of_the_wrong_size_is_reported_once() {
     ));
     let output = sink.render(RenderStyle::Human);
     assert_eq!(output.matches("error[").count(), 1, "{output}");
+}
+
+fn in_loop_narrowing(body: &str) -> String {
+    format!(
+        "class P {{ construct() {{}} hi(): Void {{}} }}
+         fn go(): Boolean {{ return true; }}
+         fn f(mut_x: P?, y: P): Void {{ mut x: P? = mut_x; if x != null {{ {body} }} }}
+         fn main(): Void {{}}"
+    )
+}
+
+#[test]
+fn a_narrowing_a_loop_turn_can_break_does_not_hold_at_the_top() {
+    for body in [
+        "while go() { x.hi(); x = null; }",
+        "loop { x.hi(); x = null; }",
+        "for mut i = 0; go(); i += 1 { x.hi(); x = null; }",
+        "for i in 0..3 { x.hi(); x = null; }",
+        "do { x.hi(); x = null; } while go();",
+        "while go() { x.hi(); if go() { x = null; continue; } x = y; }",
+        "while go() { while go() { x.hi(); x = null; } x = y; x.hi(); }",
+        "while go() { x.hi(); while go() { x = null; } }",
+        "while go() { while go() { x = null; break; } x.hi(); }",
+        "while go() { x.hi(); while go() { x = null; break; } }",
+        "while go() { x.hi(); try { x = null; continue; } finally { } }",
+        "while go() { x.hi(); try { continue; } finally { x = null; } }",
+        "while go() { x.hi(); match go() { true => { x = null; }, _ => { }, } }",
+        "while go() { x.hi(); x = mut_x; }",
+    ] {
+        let output = rejected(&in_loop_narrowing(body));
+        assert!(output.contains("may be absent"), "{body}: {output}");
+    }
+}
+
+#[test]
+fn a_narrowing_every_loop_turn_keeps_holds_at_the_top() {
+    for body in [
+        "while go() { x.hi(); x = y; }",
+        "while go() { x.hi(); x = null; break; }",
+        "loop { x.hi(); x = null; break; }",
+        "for i in 0..3 { x.hi(); x = y; }",
+        "while go() { x.hi(); if go() { x = null; break; } }",
+        "while go() { x.hi(); x = null; x = y; }",
+        "while go() { x.hi(); if go() { x = null; return; } }",
+        "while go() { x.hi(); match go() { true => { x = null; return; }, _ => { }, } }",
+        "while go() { x.hi(); while go() { x = y; } }",
+        "while go() { while go() { x.hi(); x = y; } }",
+        "while go() { x.hi(); }",
+    ] {
+        accepted(&in_loop_narrowing(body));
+    }
+}
+
+#[test]
+fn a_union_narrowed_by_is_is_checked_again_when_a_loop_replaces_it() {
+    let source = |write: &str| {
+        format!(
+            "fn go(): Boolean {{ return true; }}
+             fn f(start: Int32 | String): Void {{
+                 mut v: Int32 | String = start;
+                 if v is Int32 {{ while go() {{ mut n: Int32 = v; v = {write}; }} }}
+             }}
+             fn main(): Void {{}}"
+        )
+    };
+    accepted(&source("2"));
+    rejected(&source("\"a\""));
+}
+
+#[test]
+fn a_loop_checked_again_reports_nothing_twice() {
+    let (_sources, sink) = parse_and_check(&in_loop_narrowing(
+        "while go() { mut n: Int32 = \"a\"; x = null; }",
+    ));
+    let output = sink.render(RenderStyle::Human);
+    assert_eq!(output.matches("error[").count(), 1, "{output}");
+}
+
+#[test]
+fn a_nullable_handle_is_reported_and_never_read_as_present() {
+    for ty in [
+        "Channel<Int32>?",
+        "Mutex<Int32>?",
+        "Weak<Int32>?",
+        "Range<Int32>?",
+        "Job<Int32>?",
+        "Pointer<Int32>?",
+        "Handle?",
+    ] {
+        let output = rejected(&format!(
+            "type Handle = Channel<Int32>; fn f(x: {ty}): Void {{}} fn main(): Void {{}}"
+        ));
+        assert!(
+            output.contains(codes::NOT_LOWERED.as_str()),
+            "{ty}: {output}"
+        );
+    }
+}
+
+#[test]
+fn a_throwable_that_lacks_a_method_is_reported() {
+    for base in ["Throwable", "RuntimeError"] {
+        let output = rejected(&format!(
+            "class Mine implements {base} {{ construct() {{}} }}\nfn main(): Void {{}}"
+        ));
+        for method in ["message", "code", "cause", "stack_trace"] {
+            let expected = format!("does not implement `{method}`");
+            assert!(output.contains(&expected), "{output}");
+        }
+    }
+    accepted(
+        "class Mine implements Throwable { construct() {} message(): String { return \"m\"; } \
+         code(): String { return \"c\"; } cause(): Error? { return null; } \
+         stack_trace(): StackTrace { return StackTrace(); } }\n\
+         class Child extends Mine { construct() { super(); } }\nfn main(): Void {}",
+    );
+}
+
+#[test]
+fn an_unknown_member_of_a_spawn_binding_is_reported() {
+    for source in [
+        "fn main(): Void { concurrent { inmut job = spawn { 1 }; inmut other = job.nothing; } }",
+        "fn main(): Void { inmut job = spawn { 1 }; job.nothing; }",
+    ] {
+        let output = rejected(source);
+        assert!(output.contains(codes::UNKNOWN_MEMBER.as_str()), "{output}");
+    }
 }

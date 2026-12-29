@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod contract_defaults;
 mod equality;
 mod failure_text;
+mod loop_flow;
 mod native_memory;
 mod strict_flow;
 mod testing;
@@ -2832,6 +2833,7 @@ struct Checker<'a> {
     ///
     /// Zero means `break` and `continue` have nothing to jump out of.
     loop_depth: u32,
+    loops: Vec<loop_flow::LoopFrame>,
     /// Nested reusable closure bodies being checked. A capture cannot be
     /// transferred from a closure that may be invoked more than once.
     lambda_depth: u32,
@@ -3064,6 +3066,12 @@ struct Checker<'a> {
     /// Expression spans that must remain Results while their enclosing
     /// construct inspects variants or resolves members on the Result type.
     preserve_result_exprs: HashSet<Span>,
+    /// `throws` names seen before classes knew what they implement, and
+    /// whether that is known yet.
+    unchecked_throws: Vec<(Type, Span)>,
+    conformance_checked: bool,
+    /// The initializer of a binding that takes its type from it.
+    inferred_initializer: Option<Span>,
     /// The compiler-known `RegexMatch` record class id, minted at startup.
     regex_match_class: u32,
     /// `ClassDecl` → class id, for classes whose registered name is not the
@@ -4005,6 +4013,7 @@ impl<'a> Checker<'a> {
             current_class_body: None,
             in_constructor: false,
             loop_depth: 0,
+            loops: Vec::new(),
             lambda_depth: 0,
             concurrent_depth: 0,
             in_main_scope: false,
@@ -4081,6 +4090,9 @@ impl<'a> Checker<'a> {
             expr_types: HashMap::new(),
             result_projections: HashMap::new(),
             preserve_result_exprs: HashSet::new(),
+            unchecked_throws: Vec::new(),
+            conformance_checked: false,
+            inferred_initializer: None,
             regex_match_class: 0,
             class_decl_ids: HashMap::new(),
             local_class_names: Vec::new(),
@@ -4953,6 +4965,10 @@ impl<'a> Checker<'a> {
         // A signature comparison needing a still-uninferred return type is
         // deferred to `verify_pending_signatures`.
         self.check_conformance(program);
+        self.conformance_checked = true;
+        for (ty, span) in std::mem::take(&mut self.unchecked_throws) {
+            self.require_throwable(ty, span);
+        }
         self.require_pending_overrides(program);
         // Whether each method mutates its receiver is inferred — `mut` is no
         // longer written — before any body is checked, since `inmut::strict`
@@ -5039,6 +5055,7 @@ impl<'a> Checker<'a> {
         self.validate_thread_run_effects(&suspend_summaries);
         self.validate_mutex_callback_effects(&suspend_summaries);
         self.validate_strict_flow(program);
+        self.warn_uncalled_main(program);
         let pure_builtin_error_constructors =
             self.native_exceptions.map_or_else(HashSet::new, |native| {
                 [
@@ -6734,6 +6751,48 @@ impl<'a> Checker<'a> {
         entries.extend(expression_entries);
 
         entries
+    }
+
+    /// `main` has no special meaning: top-level statements run, so an entry
+    /// file that declares it and never names it does not run it.
+    fn warn_uncalled_main(&mut self, program: &Program) {
+        // Without the generated entry point the top-level statements are not
+        // part of what was checked, and a program with errors may hold calls
+        // that were never looked at.
+        let has_entry = program
+            .functions
+            .iter()
+            .any(|function| function.name.name == zirk_ast::GENERATED_ENTRYPOINT);
+        if !has_entry || self.sink.has_errors() {
+            return;
+        }
+        let Some(main) = program.functions.iter().find(|function| {
+            function.name.name == "main" && function.name.span.file == FileId::ENTRY
+        }) else {
+            return;
+        };
+        let Some(declared) = self.functions.get("main").map(|signature| signature.span) else {
+            return;
+        };
+        let inside = |span: Span| {
+            span.file == main.span.file
+                && span.start >= main.span.start
+                && span.end <= main.span.end
+        };
+        if self
+            .resolved_semantic_references
+            .iter()
+            .any(|reference| reference.target_span == declared && !inside(reference.span))
+        {
+            return;
+        }
+        self.warning(
+            codes::UNCALLED_MAIN,
+            main.name.span,
+            "`main` is declared and never called",
+            "only top-level statements run; a function named `main` is an ordinary function",
+            Some("call it with `main();` at the top level".into()),
+        );
     }
 
     fn record_semantic_reference(&mut self, span: Span, target_span: Span, role: ReferenceRole) {
@@ -9807,6 +9866,13 @@ impl<'a> Checker<'a> {
         (expected.into_iter().zip(args).collect(), Some(instance))
     }
 
+    /// `Error` and `Throwable` declare requirements only, so a method that
+    /// is still theirs has no body.
+    fn is_throwable_requirement(&self, owner: u32) -> bool {
+        self.native_exceptions
+            .is_some_and(|native| owner == native.error || owner == native.throwable)
+    }
+
     /// Checks that a class supplies every required attribute and
     /// `abstract fn` an `abstract class` declares.
     ///
@@ -9865,7 +9931,7 @@ impl<'a> Checker<'a> {
             // own declaration instead of the right `MISSING_IMPLEMENTATION`.
             let supplied = self.classes[class as usize]
                 .method(&method.name)
-                .filter(|m| m.owner != abstract_id)
+                .filter(|m| m.owner != abstract_id && !self.is_throwable_requirement(m.owner))
                 .cloned();
             let Some(supplied) = supplied else {
                 self.error(
@@ -9966,7 +10032,8 @@ impl<'a> Checker<'a> {
 
         let pending = std::mem::take(&mut self.override_pending);
         for (class, name, span) in pending {
-            let mut claimed = self.native_stringifiable.is_some() && name == "to_string";
+            // Every value renders through `to_string()`, imported or not.
+            let mut claimed = name == "to_string";
             // A trait default has a body, so replacing it is a genuine
             // override; a contract requirement or a bodyless trait method
             // is signature-only, and the marker is unnecessary there.
@@ -12020,8 +12087,7 @@ impl<'a> Checker<'a> {
                     // every class has registered its own methods
                     // (`Self::require_abstract_conformance`) — this pass runs
                     // too early to know, in either declaration order.
-                    let overrides_standard_to_string =
-                        self.native_stringifiable.is_some() && method.name.name == "to_string";
+                    let overrides_standard_to_string = method.name.name == "to_string";
                     if method.is_override
                         && decl.implements.is_empty()
                         && !overrides_standard_to_string
@@ -12425,6 +12491,21 @@ impl<'a> Checker<'a> {
         }
     }
 
+    fn require_throwable(&mut self, ty: Type, span: Span) -> bool {
+        if self.is_throwable_type(ty) {
+            return true;
+        }
+        let name = self.name(ty);
+        self.error(
+            codes::TYPE_MISMATCH,
+            span,
+            format!("`{name}` cannot be thrown"),
+            "`throws` names a class that implements `Throwable`",
+            Some("implement `Throwable`, or throw a type that already does".into()),
+        );
+        false
+    }
+
     /// Resolves a `throws Type (| Type)*` clause into its individual
     /// alternatives (roadmap Phase 4b), reporting each one that does not
     /// name a `Throwable`.
@@ -12447,15 +12528,9 @@ impl<'a> Checker<'a> {
             if ty.is_unknown() {
                 continue;
             }
-            if !self.is_throwable_type(ty) {
-                let name = self.name(ty);
-                self.error(
-                    codes::TYPE_MISMATCH,
-                    atom.span,
-                    format!("`{name}` cannot be thrown"),
-                    "`throws` names a class that implements `Throwable`",
-                    Some("implement `Throwable`, or throw a type that already does".into()),
-                );
+            if !self.conformance_checked {
+                self.unchecked_throws.push((ty, atom.span));
+            } else if !self.require_throwable(ty, atom.span) {
                 continue;
             }
             resolved.push(ty);
@@ -16998,23 +17073,8 @@ impl<'a> Checker<'a> {
             return self.resolve_fn_type_ref(function, reference.nullable);
         }
         if let Some(ty) = self.resolve_builtin_type_ref(reference) {
-            // The handles (`Channel`, `Job`, `Mutex`, ...) have no absent
-            // representation yet, so their `?` is still not recorded.
-            let can_be_absent = matches!(
-                ty.base,
-                Base::Array(_)
-                    | Base::List(_)
-                    | Base::Deque(_)
-                    | Base::Queue(_)
-                    | Base::Stack(_)
-                    | Base::PriorityQueue(_)
-                    | Base::Map(_)
-                    | Base::Set(_)
-                    | Base::Tuple(_)
-                    | Base::Atomic(_)
-            );
-            return if reference.nullable && can_be_absent {
-                ty.as_nullable()
+            return if reference.nullable {
+                self.written_nullable(ty, reference.span)
             } else {
                 ty
             };
@@ -17098,7 +17158,7 @@ impl<'a> Checker<'a> {
             }
 
             return if reference.nullable {
-                ty.as_nullable()
+                self.written_nullable(ty, reference.span)
             } else {
                 ty
             };
@@ -18358,7 +18418,7 @@ impl<'a> Checker<'a> {
             }
         }
         if reference.nullable {
-            ty = ty.as_nullable();
+            ty = self.written_nullable(ty, reference.span);
         }
         ty
     }
@@ -19278,6 +19338,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Break(s) => {
                 self.check_jump(s, "break");
+                self.record_jump(true);
                 // `break` leaves the loop, and the loop's own analysis accounts
                 // for it: from the enclosing block's point of view nothing is
                 // guaranteed to have returned.
@@ -19285,6 +19346,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Continue(s) => {
                 self.check_jump(s, "continue");
+                self.record_jump(false);
                 false
             }
             Stmt::Return(s) => {
@@ -20950,6 +21012,7 @@ impl<'a> Checker<'a> {
         let outer_recursive_binding = self.recursive_binding.take();
         self.recursive_binding = self_recursive.then(|| binding_name.unwrap().to_string());
         let initializer = stmt.init.as_ref().map(|e| {
+            self.inferred_initializer = annotated.is_none().then(|| e.span());
             self.expected_type = annotated;
             self.check_expr(e)
         });
@@ -22056,12 +22119,14 @@ impl<'a> Checker<'a> {
         match target {
             AssignTarget::Name(name) => {
                 if let Some(binding) = self.scopes.resolve(&name.name) {
-                    self.flow_state
-                        .invalidate(&FlowPath::local(binding.binding.span));
+                    let path = FlowPath::local(binding.binding.span);
+                    self.flow_state.invalidate(&path);
+                    self.record_loop_write(&path, Some(value));
                 }
             }
             AssignTarget::Field(field) => {
                 if let Some(path) = self.flow_path_for_expr(&field.object) {
+                    self.record_loop_write(&path.project(field.name.name.clone()), Some(value));
                     let object_type = self.flow_state.current(&path);
                     let stable = object_type
                         .and_then(|ty| self.structural_properties_for_relation(ty))
@@ -22076,6 +22141,7 @@ impl<'a> Checker<'a> {
             AssignTarget::Index(index) => {
                 if let Some(path) = self.flow_path_for_expr(&index.receiver) {
                     self.flow_state.invalidate(&path);
+                    self.record_loop_write(&path.project("[]"), None);
                 }
             }
             AssignTarget::Slice(slice) => {
@@ -22761,6 +22827,16 @@ impl<'a> Checker<'a> {
                 self.flow_state.refine(path, joined);
             }
         }
+        // Only what falls through to here carries its writes on.
+        let written: Vec<_> = alternatives
+            .iter()
+            .filter(|state| !state.is_dead())
+            .map(|state| state.written().clone())
+            .collect();
+        let dead = !alternatives.is_empty() && written.is_empty();
+        let written = self.join_written(&written, span);
+        self.flow_state.set_written(written);
+        self.flow_state.set_dead(dead);
     }
 
     fn condition_literal_type(&mut self, expression: &Expr) -> Option<Type> {
@@ -23049,23 +23125,31 @@ impl<'a> Checker<'a> {
         // Conditions are re-evaluated on every iteration, just like the body
         // and the step clause. They therefore share the loop transfer gate.
         self.loop_depth += 1;
-        if let Some(condition) = &stmt.condition {
-            let ty = self.check_expr(condition);
-            let context = format!("the condition of a `{}`", stmt.kind.as_str());
-            self.expect_boolean(ty, condition.span(), &context);
-            self.flow_state.restore(loop_entry_flow.clone());
-            if stmt.kind != LoopKind::DoWhile {
-                self.apply_condition_refinement(condition, true);
+        let (body_returns, body_flow) = self.check_turns(stmt.span, |checker| {
+            if let Some(condition) = &stmt.condition {
+                let entry = checker.flow_state.checkpoint();
+                let ty = checker.check_expr(condition);
+                let context = format!("the condition of a `{}`", stmt.kind.as_str());
+                checker.expect_boolean(ty, condition.span(), &context);
+                checker.flow_state.restore(entry);
+                if stmt.kind != LoopKind::DoWhile {
+                    checker.apply_condition_refinement(condition, true);
+                }
             }
-        }
 
-        let body_returns = self.check_block(&stmt.body);
+            let body_returns = checker.check_block(&stmt.body);
+            checker.end_loop_body(body_returns, stmt.span);
 
-        if let Some(step) = &stmt.step {
-            self.check_stmt(step);
-        }
-        let body_flow = self.flow_state.checkpoint();
+            if let Some(step) = &stmt.step {
+                checker.check_stmt(step);
+                checker.end_loop_step();
+            }
+            (body_returns, checker.flow_state.checkpoint())
+        });
         self.loop_depth -= 1;
+        // The joins below start from what held on entry and keep what the
+        // loop wrote for the loops around it.
+        let written = self.flow_state.written().clone();
 
         let has_break = self.contains_break(&stmt.body);
         if let Some(condition) = &stmt.condition {
@@ -23124,6 +23208,8 @@ impl<'a> Checker<'a> {
         } else {
             self.flow_state.restore(loop_entry_flow.clone());
         }
+        self.flow_state.set_written(written);
+        self.flow_state.set_dead(false);
 
         self.scopes.pop();
 
@@ -23188,7 +23274,10 @@ impl<'a> Checker<'a> {
         });
 
         self.loop_depth += 1;
-        self.check_block(&stmt.body);
+        self.check_turns(stmt.span, |checker| {
+            let body_returns = checker.check_block(&stmt.body);
+            checker.end_loop_body(body_returns, stmt.span);
+        });
         self.loop_depth -= 1;
 
         self.scopes.pop();
@@ -23479,10 +23568,14 @@ impl<'a> Checker<'a> {
         // for each catch, then join all normal and handled exits below.
         let incoming_moves = self.scopes.move_snapshot();
         let incoming_flow = self.flow_state.checkpoint();
+        let jumps = self.loop_jumps();
 
         let outer_pending = std::mem::take(&mut self.pending_throws);
         let body_always_returns = self.check_block(&stmt.body);
         let body_flow = self.flow_state.checkpoint();
+        // A `catch` can be reached from anywhere in the body.
+        let mut thrown_flow = body_flow.clone();
+        thrown_flow.set_dead(false);
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
         let mut exit_moves = vec![body_moves.clone()];
@@ -23539,7 +23632,7 @@ impl<'a> Checker<'a> {
                 .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
             self.join_flow_states(
                 &incoming_flow,
-                &[incoming_flow.clone(), body_flow.clone()],
+                &[incoming_flow.clone(), thrown_flow.clone()],
                 catch.span,
             );
             let previous_catch = self.catch_type.replace(ty);
@@ -23576,7 +23669,13 @@ impl<'a> Checker<'a> {
 
         if let Some(finally) = &stmt.finally {
             self.reject_outcome_in_finally(finally);
+            let before = self.flow_state.take_written();
             self.check_block(finally);
+            let added = self.flow_state.take_written();
+            self.apply_finally_writes(jumps, &added);
+            let mut written = before;
+            written.extend(added);
+            self.flow_state.set_written(written);
         }
 
         body_always_returns && !stmt.catches.is_empty() && catches_always_return
@@ -23755,7 +23854,14 @@ impl<'a> Checker<'a> {
             Expr::Collection(e) => self.check_collection_literal(e, expected),
             Expr::Tuple(tuple) => self.check_tuple_literal(tuple, expected),
             Expr::Object(e) => self.check_object_literal(e, expected),
-            Expr::If(e) => self.check_if_expr(e, expected),
+            Expr::If(e) => {
+                // The branches of a value are checked one after the other, so
+                // a `break` in one says nothing about what follows.
+                let dead = self.flow_state.is_dead();
+                let ty = self.check_if_expr(e, expected);
+                self.flow_state.set_dead(dead);
+                ty
+            }
             Expr::This(e) => match self.this_type {
                 Some(ty) => {
                     // `this` used inside a lambda is a capture exactly like
@@ -23902,6 +24008,8 @@ impl<'a> Checker<'a> {
         if !self.preserve_result_exprs.contains(&expr.span())
             && !explicitly_expects_result
             && let Some((value_ty, _)) = self.result_type_arguments(raw_ty)
+            // With no value to project to, a binding takes the `Result`.
+            && !(value_ty == Type::VOID && self.inferred_initializer == Some(expr.span()))
         {
             if !self.result_projection_supported(value_ty) {
                 self.error(
@@ -25214,8 +25322,10 @@ impl<'a> Checker<'a> {
         let type_test_target = if expr.op == BinaryOp::Is
             && let Expr::Path(type_name) = &*expr.right
             && self.scopes.lookup(&type_name.name).is_none()
-            && self.is_resolvable_type_name(&type_name.name)
-        {
+            && {
+                let declared = self.resolved_name(&type_name.name, type_name.span);
+                self.is_resolvable_type_name(&declared)
+            } {
             let reference = TypeRef::new(type_name.name.clone(), type_name.span);
             Some(self.resolve_type(&reference))
         } else {
@@ -27568,7 +27678,10 @@ impl<'a> Checker<'a> {
 
     fn check_match(&mut self, expr: &MatchExpr, as_value: bool, expected: Option<Type>) -> Type {
         if !expr.acquisitions.is_empty() {
-            return self.check_grouped_match(expr, as_value);
+            let dead = self.flow_state.is_dead();
+            let ty = self.check_grouped_match(expr, as_value);
+            self.flow_state.set_dead(dead);
+            return ty;
         }
 
         self.preserve_result_exprs.insert(expr.scrutinee.span());
@@ -28930,6 +29043,33 @@ impl<'a> Checker<'a> {
                 covered.push(key);
             }
         }
+    }
+
+    /// `T?` for a `T` that was written with a `?`, or a report where an absent
+    /// value of `T` cannot be represented.
+    fn written_nullable(&mut self, ty: Type, span: Span) -> Type {
+        if !matches!(
+            ty.base,
+            Base::Channel(_)
+                | Base::Job(_)
+                | Base::Mutex(_)
+                | Base::Weak(_)
+                | Base::Range(_)
+                | Base::Pointer(_)
+                | Base::NativeSlice(_)
+                | Base::NativeSliceMut(_)
+                | Base::Dependent(_)
+                | Base::Pin(_)
+        ) {
+            return ty.as_nullable();
+        }
+        let name = self.name(ty.without_null());
+        self.not_lowered(
+            span,
+            &format!("a nullable `{name}`"),
+            "declare it without `?`",
+        );
+        Type::UNKNOWN
     }
 
     /// Reports a construct this phase parses and checks but cannot yet compile.

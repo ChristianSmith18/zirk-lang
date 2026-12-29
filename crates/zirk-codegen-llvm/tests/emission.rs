@@ -3228,3 +3228,28 @@ fn atomic_loads_are_naturally_aligned() {
         assert!(load.contains(natural), "{load}");
     }
 }
+
+#[test]
+fn an_index_from_the_start_is_the_straight_path_of_a_checked_access() {
+    let ir = llvm_ir(
+        "fn pick(values: Array<Int64>, at: Int64): Int64 {\n\
+             return values[at];\n\
+         }\n\
+         fn main(): Void {\n\
+             inmut values: Array<Int64> = Array(3);\n\
+             pick(values, 1);\n\
+         }\n\
+         main();\n",
+    );
+    for condition in ["%outside", "%admitted"] {
+        let branches = ir
+            .lines()
+            .filter(|line| line.trim_start().starts_with("br i1") && line.contains(condition))
+            .collect::<Vec<_>>();
+        assert!(!branches.is_empty(), "a branch on {condition}: {ir}");
+        assert!(
+            branches.iter().all(|line| line.contains("!prof")),
+            "{branches:?}"
+        );
+    }
+}

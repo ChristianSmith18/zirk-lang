@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+
+class Mine implements Throwable {
+    construct() { }
+    message(): String { return "mine"; }
+    code(): String { return "M"; }
+    cause(): Error? { return null; }
+    stack_trace(): StackTrace { return StackTrace(); }
+}
+
+class Thrower {
+    construct() { }
+    run(): Void throws Mine { throw Mine(); }
+}
+
+fn main(): Void {
+    try { Thrower().run(); } catch Mine(e) { stdout.println(e.message()); }
+}
+
+main();

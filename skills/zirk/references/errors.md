@@ -159,34 +159,8 @@ closed
 
 These are bugs in the compiler, not rules of Zirk.
 
-A method cannot name one of your exceptions after `throws`; the compiler says
-that it "cannot be thrown", even though it can. Throw it from a function, as in
-the first example above, or declare the method with `throws Throwable` and catch
-`Throwable`.
-
-<!-- zirk:reject E0403 -->
-```zirk
-class Low implements Throwable {
-    message(): String { return "low"; }
-    code(): String { return "LOW"; }
-    cause(): Error? { return null; }
-    stack_trace(): StackTrace { return StackTrace(); }
-}
-
-class Account {
-    withdraw(): Int32 throws Low {
-        throw Low();
-    }
-}
-```
-
-An exception class that leaves out `message()`, `code()`, or `cause()` passes
-the check and then makes the compiler panic. Write all four methods.
-
 `a < b` followed later in the file by `> (` is read as type arguments and gives
 E0301. Store the parenthesized value in a variable first.
-
-`reverse()` on an empty list ends the program. Check `is_empty()` first.
 
 `zirk check` accepts `String(x)` of a fractional value, and using the result
 fails with `E0508`. Interpolate the value itself, `"{x}"`.

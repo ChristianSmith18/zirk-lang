@@ -67,6 +67,8 @@ share fn square(side: Int32): Int32 {
 fn main(): Void {
     inmut area: Int32 = square(3);
 }
+
+main();
 ```
 
 The paths in these answers are shortened to `/project`; real output has the full
