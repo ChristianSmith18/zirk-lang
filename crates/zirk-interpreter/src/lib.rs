@@ -1173,9 +1173,14 @@ fn is_browser_intrinsic(name: &str) -> bool {
     matches!(
         name,
         "zirk_rt_array_from_list"
-            | "zirk_rt_index_error_raised"
+            | "zirk_rt_slice_outside"
+            | "zirk_rt_insertion_outside"
             | "zirk_rt_map_sorted_keys"
             | "zirk_rt_set_sorted_elements"
+            | "zirk_rt_object_to_string"
+            | "zirk_rt_dynamic_to_string"
+            | "zirk_rt_render_path_contains"
+            | "zirk_rt_render_path_extend"
     )
 }
 
@@ -6946,6 +6951,28 @@ impl<'module> Interpreter<'module> {
         if name.starts_with("zirk_rt_decimal_") || name == "zirk_str_from_decimal" {
             return self.execute_decimal_intrinsic(name, arguments, ty);
         }
+        if let ("zirk_rt_object_to_string" | "zirk_rt_dynamic_to_string", [value]) =
+            (name, arguments)
+        {
+            let mut out = String::new();
+            self.dynamic_text(value, &mut Vec::new(), &mut 0, &mut out)?;
+            return self.allocate_string(out).map(Value::Heap);
+        }
+        if let ("zirk_rt_render_path_contains" | "zirk_rt_render_path_extend", [path, object]) =
+            (name, arguments)
+        {
+            let Value::Heap(object) = object else {
+                return Err(ExecutionFault::Internal(format!("{name} needs an object")));
+            };
+            let entry = format!("{object:?}");
+            let path = self.render_owned_value(path.clone())?;
+            return if name == "zirk_rt_render_path_contains" {
+                Ok(Value::Boolean(path.split(';').any(|open| open == entry)))
+            } else {
+                self.allocate_string(format!("{path}{entry};"))
+                    .map(Value::Heap)
+            };
+        }
         if name.starts_with("zirk_int_") {
             return self.execute_int_intrinsic(name, arguments, ty);
         }
@@ -6953,8 +6980,20 @@ impl<'module> Interpreter<'module> {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
         // The report of an uncaught exception names its class already.
-        if name == "zirk_rt_index_error_raised" {
-            return Ok(Value::Void);
+        if name == "zirk_rt_slice_outside" || name == "zirk_rt_insertion_outside" {
+            let number = |at| self.integer_from_value(arguments.get(at));
+            let length = number(0)?;
+            return Ok(Value::Boolean(if name == "zirk_rt_slice_outside" {
+                !zirk_runtime_core::collections::slice_bounds_inside(
+                    length,
+                    number(1)?,
+                    number(2)?,
+                    number(3)?,
+                )
+            } else {
+                zirk_runtime_core::collections::insertion_index(length as usize, number(1)?)
+                    .is_none()
+            }));
         }
         // No timer wait parks here, so there is nothing to count or wake.
         if is_timer_signal_extern(name) {
@@ -9965,6 +10004,90 @@ impl<'module> Interpreter<'module> {
         }
     }
 
+    /// The text of an `Object` or `Dynamic` value, as the native runtime
+    /// writes it.
+    fn dynamic_text(
+        &self,
+        value: &Value,
+        open: &mut Vec<HeapId>,
+        values: &mut usize,
+        out: &mut String,
+    ) -> Result<(), ExecutionFault> {
+        match value {
+            Value::Nullable(Some(value)) => return self.dynamic_text(value, open, values, out),
+            Value::Heap(id) => {
+                if let Some(HeapEntry::DynamicValue { value, .. }) = self.heap.get(*id) {
+                    return self.dynamic_text(value, open, values, out);
+                }
+            }
+            _ => {}
+        }
+        *values += 1;
+        if *values > 10_000 || open.len() > 64 {
+            out.push_str("...");
+            return Ok(());
+        }
+        match value {
+            Value::Nullable(None) => out.push_str("<Null>"),
+            Value::Int(_) | Value::Boolean(_) | Value::Decimal(_) => {
+                out.push_str(&self.render_owned_value(value.clone())?)
+            }
+            Value::Float { width, .. } if *width != FloatWidth::F128 => {
+                out.push_str(&self.render_owned_value(value.clone())?)
+            }
+            Value::Heap(id) => match self.heap.get(*id) {
+                Some(
+                    HeapEntry::String(text) | HeapEntry::Char(text) | HeapEntry::JsonNumber(text),
+                ) => out.push_str(text),
+                Some(HeapEntry::Object { layout, .. }) if self.is_secret_layout(*layout) => {
+                    out.push_str(REDACTED)
+                }
+                Some(HeapEntry::Object { .. }) => out.push_str("<object>"),
+                Some(HeapEntry::DynamicObject { properties, .. }) => {
+                    if open.contains(id) {
+                        out.push_str("<cycle>");
+                        return Ok(());
+                    }
+                    open.push(*id);
+                    out.push('{');
+                    for (index, (key, value)) in properties.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        out.push_str(key);
+                        out.push_str(": ");
+                        self.dynamic_text(value, open, values, out)?;
+                    }
+                    out.push('}');
+                    open.pop();
+                }
+                Some(HeapEntry::Array(items) | HeapEntry::List(items)) => {
+                    if open.contains(id) {
+                        out.push_str("<cycle>");
+                        return Ok(());
+                    }
+                    open.push(*id);
+                    out.push('[');
+                    for (index, value) in items.iter().enumerate() {
+                        if index > 0 {
+                            out.push_str(", ");
+                        }
+                        if *values > 10_000 {
+                            out.push_str("...");
+                            break;
+                        }
+                        self.dynamic_text(value, open, values, out)?;
+                    }
+                    out.push(']');
+                    open.pop();
+                }
+                _ => out.push_str("<unsupported>"),
+            },
+            _ => out.push_str("<unsupported>"),
+        }
+        Ok(())
+    }
+
     fn json_value(
         &self,
         value: &Value,
@@ -10056,8 +10179,9 @@ impl<'module> Interpreter<'module> {
                             .ok_or(())?
                             .fields
                             .iter()
-                            .map(|field| &field.name)
                             .zip(fields)
+                            .filter(|(field, _)| !field.unlisted)
+                            .map(|(field, value)| (&field.name, value))
                             .chain(properties.iter().map(|(key, value)| (key, value)))
                             .collect(),
                         HeapEntry::DynamicObject { properties, .. } => {
@@ -12154,6 +12278,7 @@ mod tests {
             fields: vec![ObjectField {
                 name: "__secret_payload".into(),
                 ty: IrType::String,
+                unlisted: false,
             }],
             contracts: Vec::new(),
             methods: Vec::new(),
@@ -12169,6 +12294,7 @@ mod tests {
                     fields: vec![ObjectField {
                         name: "value".into(),
                         ty: IrType::String,
+                        unlisted: false,
                     }],
                     ..layout("OrdinaryValue", vec![2])
                 },
@@ -13818,6 +13944,7 @@ mod tests {
                         .map(|(index, ty)| ObjectField {
                             name: format!("payload_{index}"),
                             ty: *ty,
+                            unlisted: false,
                         })
                         .collect(),
                     variants: (0..layout.alternatives.len())
@@ -14060,6 +14187,7 @@ mod tests {
                 .map(|(index, ty)| ObjectField {
                     name: format!("payload_{index}"),
                     ty: *ty,
+                    unlisted: false,
                 })
                 .collect(),
             variants: (0..layout.alternatives.len())
@@ -15257,6 +15385,7 @@ mod tests {
             fields: vec![ObjectField {
                 name: "value".into(),
                 ty,
+                unlisted: false,
             }],
             contracts: Vec::new(),
             methods: Vec::new(),
@@ -15330,6 +15459,7 @@ mod tests {
         let field = ObjectField {
             name: "payload".into(),
             ty,
+            unlisted: false,
         };
         let module = Module {
             functions: vec![main],
@@ -15424,6 +15554,7 @@ mod tests {
                 fields: vec![ObjectField {
                     name: "x".into(),
                     ty: int_type,
+                    unlisted: false,
                 }],
             }],
             ..Module::default()
@@ -16006,6 +16137,7 @@ mod tests {
                 fields: vec![ObjectField {
                     name: "name".into(),
                     ty: IrType::String,
+                    unlisted: false,
                 }],
                 contracts: Vec::new(),
                 methods: Vec::new(),

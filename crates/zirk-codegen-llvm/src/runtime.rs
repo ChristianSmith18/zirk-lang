@@ -772,6 +772,8 @@ pub mod symbols {
     pub const ARRAY_ELEMENT: &str = "zirk_rt_array_element";
     /// `zirk_rt_list_element(list, index, elem_size) -> *mut c_void`.
     pub const LIST_ELEMENT: &str = "zirk_rt_list_element";
+    /// The same, answering null for a bad index.
+    pub const LIST_ELEMENT_OR_NULL: &str = "zirk_rt_list_element_or_null";
     /// `zirk_rt_list_add(list, value_ptr, elem_size, elem_align, is_ref)`.
     pub const LIST_ADD: &str = "zirk_rt_list_add";
     /// `zirk_rt_list_insert(list, index, value_ptr, elem_size, elem_align, is_ref)`.
@@ -1268,6 +1270,7 @@ pub struct Runtime<'ctx> {
     pub list_length: FunctionValue<'ctx>,
     pub array_element: FunctionValue<'ctx>,
     pub list_element: FunctionValue<'ctx>,
+    pub list_element_or_null: FunctionValue<'ctx>,
     pub list_add: FunctionValue<'ctx>,
     pub list_insert: FunctionValue<'ctx>,
     pub list_remove: FunctionValue<'ctx>,
@@ -3967,6 +3970,11 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         ptr.fn_type(&[ptr.into(), i64.into(), i64.into()], false),
         external,
     );
+    let list_element_or_null = module.add_function(
+        symbols::LIST_ELEMENT_OR_NULL,
+        list_element.get_type(),
+        external,
+    );
     let list_add = module.add_function(
         symbols::LIST_ADD,
         void.fn_type(
@@ -4689,6 +4697,7 @@ pub fn declare<'ctx>(context: &'ctx Context, module: &Module<'ctx>) -> Runtime<'
         list_length,
         array_element,
         list_element,
+        list_element_or_null,
         list_add,
         list_insert,
         list_remove,

@@ -1018,6 +1018,7 @@ mod tests {
                 fields: vec![ObjectField {
                     name: "held".into(),
                     ty,
+                    unlisted: false,
                 }],
                 contracts: Vec::new(),
                 methods: Vec::new(),

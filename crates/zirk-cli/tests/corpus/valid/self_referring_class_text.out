@@ -1,0 +1,5 @@
+Node(next: Node(next: <Null>, id: 2), id: 1)
+Node(next: Node(next: <cycle>, id: 2), id: 1)
+Node(next: Node(next: <cycle>, id: 1), id: 2)
+Pair(left: Tree(children: []), right: Tree(children: []))
+Pair(left: Tree(children: [<cycle>]), right: Tree(children: [<cycle>]))

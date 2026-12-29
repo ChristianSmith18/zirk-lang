@@ -53,8 +53,33 @@ fn parse_and_check(source_text: &str) -> (SourceMap, DiagnosticSink) {
         }
         program.modules.extend(standard_modules);
     }
+    // The collection pipeline, loaded on the same condition as the loaders do.
+    if zirk_sema::stdlib::uses_collection_pipeline(sources.entry().text()) {
+        let pipeline = bundled_collection_pipeline(&mut sources, &mut sink);
+        program.classes.extend(pipeline.classes);
+        program.functions.extend(pipeline.functions);
+    }
     check(&mut sources, &program, &mut sink);
     (sources, sink)
+}
+
+fn bundled_collection_pipeline(
+    sources: &mut SourceMap,
+    sink: &mut DiagnosticSink,
+) -> zirk_ast::Program {
+    let mut file = SourceFile::new(
+        "std.collections/pipeline.zrk",
+        include_str!("../../../stdlib/std/collections/pipeline.zrk"),
+    );
+    file.set_identity(zirk_diagnostics::SourceIdentity {
+        package: "std.collections".into(),
+        canonical_module_path: "pipeline".into(),
+        written_path: "std.collections/pipeline.zrk".into(),
+        package_root: "std.collections".into(),
+    });
+    let file = sources.add(file);
+    let tokens = tokenize(sources.file(file), sink);
+    parse(sources.file(file), &tokens, sink)
 }
 
 #[test]
@@ -14151,4 +14176,89 @@ fn a_value_without_text_form_is_reported_inside_a_collection_too() {
         ));
         assert!(report.contains("cannot be printed"), "{value}: {report}");
     }
+}
+
+#[test]
+fn an_implementation_throws_only_what_its_declaration_allows() {
+    let program = |declaration: &str, implementation: &str| {
+        format!(
+            "class Failed implements Throwable {{
+                 construct() {{}}
+                 message(): String {{ return \"m\"; }}
+                 code(): String {{ return \"c\"; }}
+                 cause(): Error? {{ return null; }}
+                 stack_trace(): StackTrace {{ return StackTrace(); }}
+             }}
+             {declaration}
+             {implementation}
+             fn main(): Void {{}}"
+        )
+    };
+    for (declaration, implementation) in [
+        (
+            "contract Loads { load(): Void; }",
+            "class A implements Loads { load(): Void throws Failed { throw Failed(); } }",
+        ),
+        (
+            "class Base { load(): Void {} }",
+            "class A extends Base { #override load(): Void throws Failed { throw Failed(); } }",
+        ),
+        (
+            "abstract class Loads { abstract load(): Void; }",
+            "class A implements Loads { load(): Void throws Failed { throw Failed(); } }",
+        ),
+        (
+            "",
+            "class A implements Clone { clone(): A throws Failed { throw Failed(); } }",
+        ),
+        (
+            "fn copy<T from Clone>(value: T): T { return value.clone(); }",
+            "class A { clone(): A throws Failed { throw Failed(); } }
+             fn use_it(): Void { _ = copy(A()); }",
+        ),
+    ] {
+        let report = rejected(&program(declaration, implementation));
+        assert!(
+            report.contains(codes::UNDECLARED_IMPLEMENTATION_THROW.as_str()),
+            "{implementation}: {report}"
+        );
+    }
+    accepted(&program(
+        "contract Loads { load(): Void throws Throwable; }",
+        "class A implements Loads { load(): Void throws Failed { throw Failed(); } }",
+    ));
+    accepted(&program(
+        "contract Loads { load(): Void throws Failed; }",
+        "class A implements Loads { load(): Void throws Failed { throw Failed(); } }",
+    ));
+    accepted(&program(
+        "contract Loads { load(): Void; }",
+        "class A implements Loads {
+             load(): Void throws ArithmeticOverflowError | IndexOutOfBoundsError
+                 | StackOverflowError | CancelledError {}
+         }",
+    ));
+}
+
+#[test]
+fn a_tuple_enum_or_union_clone_needs_each_declared_clone_to_answer_its_class() {
+    let classes = "class Other {}
+         class Odd { clone(): Other { return Other(); } }
+         enum Holder { One(odd: Odd), }
+         fn copy<T from Clone>(value: T): T { return value.clone(); }";
+    for body in [
+        "_ = (Odd(), 1).clone();",
+        "_ = Holder.One(Odd()).clone();",
+        "mut either: Odd | Int32 = Odd(); _ = either.clone();",
+    ] {
+        let report = rejected(&format!("{classes} fn main(): Void {{ {body} }}"));
+        assert!(
+            report.contains(codes::NOT_CLONE.as_str()),
+            "{body}: {report}"
+        );
+    }
+    let report = rejected(&format!(
+        "{classes} fn main(): Void {{ _ = copy((Odd(), 1)); }}"
+    ));
+    assert!(report.contains("does not satisfy"), "{report}");
 }

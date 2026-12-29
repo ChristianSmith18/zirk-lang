@@ -110,6 +110,17 @@ This pass (`native-runtime-errors-catcheable`) makes the implicit-`RuntimeError`
 - **WHEN** an arithmetic operation overflows an integer width, or a cast targets a runtime type the value does not have
 - **THEN** the process aborts unconditionally — neither is a catchable exception yet
 
+### Requirement: An implementation throws only what its declaration allows
+The checked errors of a method that implements a contract, overrides a method of a base class or fills an abstract one SHALL be among those declared there, or subclasses of them. `Clone` declares none. Arithmetic, index, cast, allocation, stack and cancellation failures do not count. The diagnostic SHALL name the error, the declaring type and both remedies.
+
+#### Scenario: Undeclared error in an implementation
+- **WHEN** a class implements `load(): Void;` with a method that `throws StorageError`
+- **THEN** compilation fails naming `StorageError` and the contract
+
+#### Scenario: Throwing clone taken as Clone
+- **WHEN** a class whose `clone()` throws is passed where `T from Clone` is required
+- **THEN** compilation fails
+
 ### Requirement: Patterned exception handling preserves provenance
 The language SHALL support pattern-shaped `catch Type(binding)`, subtype/variant patterns without guards, exhaustive handling of declared exceptions, `finally` on every exit, exact `throw;` rethrow, causes, suppressed failures, and lazy structured stack traces. It SHALL reject a control transfer written directly inside `finally` when it could replace the active outcome.
 

@@ -53,7 +53,8 @@ Unicode directly when permitted by JSON, and rejects duplicate keys at parse
 time, cycles, callables, resources, and other values that JSON cannot
 represent. Failures throw a catchable `JsonConversionError`; serialization
 never returns partial output.
-Among the fields of a class instance, `Decimal`, `Array<T>`, `List<T>` and
+Of a class instance only the `public` fields are written, inherited ones
+included: an object with none is `{}`. Among those fields, `Decimal`, `Array<T>`, `List<T>` and
 `Dynamic` values are written like the values they hold; a union, `Map`, `Set`,
 tuple or payload enum field is an error.
 `JSON.stringify_pretty(value)` writes the same value model with deterministic

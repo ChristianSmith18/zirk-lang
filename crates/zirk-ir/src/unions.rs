@@ -1446,6 +1446,7 @@ mod tests {
                 .map(|index| crate::ObjectField {
                     name: format!("field_{index}"),
                     ty: IrType::Int(IntWidth::I32),
+                    unlisted: false,
                 })
                 .collect(),
         };
@@ -1498,6 +1499,7 @@ mod tests {
                 .map(|index| crate::ObjectField {
                     name: format!("field_{index}"),
                     ty: IrType::Int(IntWidth::I32),
+                    unlisted: false,
                 })
                 .collect(),
         };

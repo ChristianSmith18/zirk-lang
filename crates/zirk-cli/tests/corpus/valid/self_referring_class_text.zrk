@@ -1,0 +1,46 @@
+import { stdout } from std.io;
+
+class Node {
+    mut next: Node?;
+    mut id: Int32;
+
+    construct(id: Int32) {
+        this.id = id;
+        this.next = null;
+    }
+}
+
+class Pair {
+    left: Tree;
+    right: Tree;
+
+    construct(shared: Tree) {
+        this.left = shared;
+        this.right = shared;
+    }
+}
+
+class Tree {
+    mut children: List<Tree>;
+
+    construct() {
+        this.children = [];
+    }
+}
+
+fn main(): Void {
+    mut first = Node(1);
+    mut second = Node(2);
+    first.next = second;
+    stdout.println(first);
+    second.next = first;
+    stdout.println(first);
+    stdout.println("{second}");
+
+    mut leaf = Tree();
+    stdout.println(Pair(leaf));
+    leaf.children.add(leaf);
+    stdout.println(Pair(leaf));
+}
+
+main();

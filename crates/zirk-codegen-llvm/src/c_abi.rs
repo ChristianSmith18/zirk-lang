@@ -143,6 +143,7 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_rt_period_parse_ok", "z."),
     ("zirk_rt_period_scale_ok", "z.."),
     ("zirk_rt_pool_submit", ".z.."),
+    ("zirk_rt_render_path_contains", "z.."),
     ("zirk_rt_scope_exit", "z."),
     ("zirk_rt_scope_exit_collect_all", "z."),
     ("zirk_rt_set_new_with_layout", "....z"),
@@ -176,6 +177,8 @@ const RUNTIME: &[(&str, &str)] = &[
     ("zirk_str_from_u8", ".z"),
     ("zirk_str_is_ascii", "z."),
     ("zirk_str_is_empty", "z."),
+    ("zirk_rt_insertion_outside", "z.."),
+    ("zirk_rt_slice_outside", "z...."),
     ("zirk_str_slice_outside", "z...."),
     ("zirk_str_starts_with", "z.."),
 ];
