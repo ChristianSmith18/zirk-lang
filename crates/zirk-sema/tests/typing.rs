@@ -13936,3 +13936,12 @@ fn a_nullable_handle_is_reported_and_never_read_as_present() {
         );
     }
 }
+
+#[test]
+fn a_throwable_that_lacks_a_method_is_reported() {
+    let output = rejected("class Mine implements Throwable { construct() {} }\nfn main(): Void {}");
+    assert!(
+        output.contains("does not implement `stack_trace`"),
+        "{output}"
+    );
+}
