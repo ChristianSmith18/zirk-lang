@@ -536,7 +536,7 @@ impl Checker<'_> {
             let callback = matches!(
                 (expected.base, actual.base),
                 (Base::Function(_), Base::Function(_))
-                    if self.callable_assignable(expected, actual)
+                    if self.pipeline_callback_assignable(expected, actual)
             );
             let implements = self
                 .iterator_element(actual)
@@ -574,6 +574,23 @@ impl Checker<'_> {
         self.pipeline_calls
             .insert(expr.span, signature.name.clone());
         returns
+    }
+
+    /// Whether a pipeline operation takes this callback. What it throws does
+    /// not matter: the pipeline checks after every call, and the exception
+    /// reaches the caller as it does from the other collection callbacks.
+    fn pipeline_callback_assignable(&mut self, expected: Type, actual: Type) -> bool {
+        let (Base::Function(expected_id), Base::Function(actual_id)) = (expected.base, actual.base)
+        else {
+            return false;
+        };
+        let mut shape = self.fn_types[expected_id as usize].clone();
+        shape.throws = self.fn_types[actual_id as usize].throws.clone();
+        let expected = Type {
+            base: Base::Function(self.intern_fn_type(shape)),
+            ..expected
+        };
+        self.callable_assignable(expected, actual)
     }
 
     fn iterator_type(&mut self, element: Type) -> Type {
