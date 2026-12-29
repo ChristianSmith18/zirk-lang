@@ -154,7 +154,7 @@ Every implementation task includes a regression test that fails without the chan
 
 ## 11. Standard library
 
-- [ ] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
+- [x] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
 - [ ] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
 - [ ] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
 - [ ] 11.4 Deliver `std.crypto`; verify official vectors, tampering, redaction, and unavailable algorithms.
