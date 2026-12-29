@@ -27,11 +27,14 @@ pub(super) struct LoopFrame {
     back_edge: Option<HashMap<FlowPath, Option<Type>>>,
 }
 
-/// The narrowings a `try` body starts with. A throw can leave it after any
+/// The narrowings a part of a `try` starts with. It can be left after any
 /// write, on a path the states that fall through do not show.
 pub(super) struct TryFrame {
     facts: Vec<(FlowPath, Type)>,
+    /// The facts that stopped holding somewhere inside.
     broken: Vec<FlowPath>,
+    /// The facts whose place was written at all, whatever was written.
+    touched: HashSet<FlowPath>,
 }
 
 impl TryFrame {
@@ -39,12 +42,20 @@ impl TryFrame {
         Self {
             facts: state.narrowed(),
             broken: Vec::new(),
+            touched: HashSet::new(),
         }
     }
 
-    /// The narrowings that do not hold wherever the body may be left from.
-    pub(super) fn broken(self) -> Vec<FlowPath> {
-        self.broken
+    pub(super) fn broken(&self) -> &[FlowPath] {
+        &self.broken
+    }
+
+    pub(super) fn touched(&self, path: &FlowPath) -> bool {
+        self.touched.contains(path)
+    }
+
+    pub(super) fn narrowed(&self) -> &[(FlowPath, Type)] {
+        &self.facts
     }
 }
 
@@ -202,25 +213,52 @@ impl Checker<'_> {
     }
 
     fn record_try_write(&mut self, path: &FlowPath, value: Option<Type>) {
-        let mut broken = Vec::new();
+        let mut writes = Vec::new();
         for (frame, try_frame) in self.tries.iter().enumerate() {
-            for (fact, ty) in &try_frame.facts {
+            for (fact, narrowed) in &try_frame.facts {
                 if fact == path {
-                    broken.push((frame, fact.clone(), Some((*ty, value))));
+                    writes.push((frame, fact.clone(), value.map(|ty| (*narrowed, ty))));
                 } else if FlowState::replaces(path, fact) {
-                    broken.push((frame, fact.clone(), None));
+                    writes.push((frame, fact.clone(), None));
                 }
             }
         }
-        for (frame, fact, types) in broken {
-            let keeps = match types {
-                Some((narrowed, Some(written))) => {
-                    self.assignable_relation(narrowed, written).unwrap_or(false)
-                }
-                _ => false,
-            };
+        for (frame, fact, types) in writes {
+            let keeps = types.is_some_and(|(narrowed, written)| {
+                self.assignable_relation(narrowed, written).unwrap_or(false)
+            });
+            self.tries[frame].touched.insert(fact.clone());
             if !keeps {
                 self.tries[frame].broken.push(fact);
+            }
+        }
+    }
+
+    /// Drops what is known about `path` and the places reached through it,
+    /// except `preserved`, after something that may have changed them.
+    pub(super) fn invalidate_facts(&mut self, path: &FlowPath, preserved: &[FlowPath]) {
+        self.flow_state.invalidate_preserving(path, preserved);
+        // The place itself cannot be rebound from elsewhere, so only what is
+        // reached through it is lost to the loops and handlers around.
+        self.record_loss(|fact| FlowState::replaces(path, fact) && !preserved.contains(fact));
+    }
+
+    /// Drops every narrowing, after something that may have changed any.
+    pub(super) fn forget_facts(&mut self) {
+        self.flow_state.clear_refinements();
+        self.record_loss(FlowPath::is_projection);
+    }
+
+    fn record_loss(&mut self, lost: impl Fn(&FlowPath) -> bool) {
+        for frame in &self.loops {
+            for fact in frame.facts.iter().filter(|fact| lost(fact)) {
+                self.flow_state.record_write(fact.clone(), None);
+            }
+        }
+        for frame in &mut self.tries {
+            for (fact, _) in frame.facts.iter().filter(|(fact, _)| lost(fact)) {
+                frame.touched.insert(fact.clone());
+                frame.broken.push(fact.clone());
             }
         }
     }

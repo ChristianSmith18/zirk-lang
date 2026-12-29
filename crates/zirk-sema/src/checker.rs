@@ -22158,7 +22158,7 @@ impl<'a> Checker<'a> {
             }
             AssignTarget::Slice(slice) => {
                 if let Some(path) = self.flow_path_for_expr(&slice.receiver) {
-                    self.flow_state.invalidate(&path);
+                    self.invalidate_facts(&path, &[]);
                 }
             }
         }
@@ -23583,9 +23583,10 @@ impl<'a> Checker<'a> {
         let jumps = self.loop_jumps();
 
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        // One frame follows the body and then the handlers, for `finally`.
         self.tries.push(loop_flow::TryFrame::new(&self.flow_state));
         let body_always_returns = self.check_block(&stmt.body);
-        let broken = self.tries.pop().expect("the frame pushed above").broken();
+        let broken = self.tries.last().expect("pushed above").broken().to_vec();
         let body_flow = self.flow_state.checkpoint();
         // A `catch` can be reached from anywhere in the body.
         let mut thrown_flow = body_flow.clone();
@@ -23593,8 +23594,10 @@ impl<'a> Checker<'a> {
         // What a `catch` can start from, before or after any write.
         let mut entry_flow = incoming_flow.clone();
         for path in &broken {
-            entry_flow.invalidate(path);
-            thrown_flow.invalidate(path);
+            for state in [&mut entry_flow, &mut thrown_flow] {
+                state.invalidate(path);
+                state.record_write(path.clone(), None);
+            }
         }
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
@@ -23687,28 +23690,32 @@ impl<'a> Checker<'a> {
             }
         }
 
+        let left_early = self.tries.pop().expect("the frame pushed above");
         if let Some(finally) = &stmt.finally {
             self.reject_outcome_in_finally(finally);
-            let before = self.flow_state.take_written();
-            // A `finally` also runs while an exception leaves the body.
-            let narrowed: Vec<_> = broken
-                .iter()
-                .filter_map(|path| Some((path, self.flow_state.current(path)?)))
-                .collect();
-            for (path, _) in &narrowed {
-                self.flow_state.invalidate(path);
+            // A `finally` also runs while an exception leaves the body or a
+            // handler, so it starts with only what holds on those paths too.
+            let after = self.flow_state.checkpoint();
+            let mut thrown = incoming_flow.clone();
+            for path in left_early.broken() {
+                thrown.invalidate(path);
             }
+            self.join_flow_states(&thrown, &[thrown.clone(), after.clone()], finally.span);
+            self.flow_state.set_written(Default::default());
+            self.flow_state.set_dead(after.is_dead());
+            self.tries.push(loop_flow::TryFrame::new(&after));
             self.check_block(finally);
-            // Past it, only the paths that did not throw go on.
-            for (path, ty) in narrowed {
-                // The `finally` may have written it, which says more.
-                if self.flow_state.current(path) == self.flow_state.declared(path) {
-                    self.flow_state.refine(path.clone(), ty);
+            let ran = self.tries.pop().expect("the frame pushed above");
+            // Past it only the paths that did not throw go on, so what held
+            // there and was not written still holds.
+            for (path, ty) in ran.narrowed() {
+                if !ran.touched(path) {
+                    self.flow_state.restore_fact(path.clone(), *ty);
                 }
             }
             let added = self.flow_state.take_written();
             self.apply_finally_writes(jumps, &added);
-            let mut written = before;
+            let mut written = after.written().clone();
             written.extend(added);
             self.flow_state.set_written(written);
         }
@@ -23852,7 +23859,7 @@ impl<'a> Checker<'a> {
                 // the call; unrelated locals keep their refinements.
                 for argument in &e.args {
                     if let Some(path) = self.flow_path_for_expr(&argument.value) {
-                        self.flow_state.invalidate(&path);
+                        self.invalidate_facts(&path, &[]);
                     }
                 }
                 if let Expr::Path(callee) = &*e.callee
@@ -23867,14 +23874,14 @@ impl<'a> Checker<'a> {
                     if let Some(captures) = captures {
                         for capture in captures {
                             if let Some(resolved) = self.scopes.resolve(&capture.name) {
-                                self.flow_state
-                                    .invalidate(&FlowPath::local(resolved.binding.span));
+                                let path = FlowPath::local(resolved.binding.span);
+                                self.invalidate_facts(&path, &[]);
                             }
                         }
                     } else {
                         // An unknown function value may close over any local
                         // visible at this call site; forget its flow facts.
-                        self.flow_state.clear_refinements();
+                        self.forget_facts();
                     }
                 }
                 ty
@@ -32001,7 +32008,7 @@ impl<'a> Checker<'a> {
                 .filter(|property| property.readonly)
                 .map(|property| path.project(property.name))
                 .collect::<Vec<_>>();
-            self.flow_state.invalidate_preserving(&path.root(), &stable);
+            self.invalidate_facts(&path.root(), &stable);
         }
 
         if let Base::Union(id) = object.base {
