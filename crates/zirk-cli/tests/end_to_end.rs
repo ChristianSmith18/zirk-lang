@@ -23674,6 +23674,19 @@ fn spread(a: Array<Float64>, first: Int64, last: Int64, step: Int64): Void {
     stdout.println("spread {s} {at}");
 }
 
+fn stepped(a: Array<Int64>, i: Int64, touch: Boolean): Void {
+    mut j: Int64 = i;
+    try {
+        if touch {
+            a[j] = 1;
+        }
+        j = j + 1;
+        stdout.println("stepped {j}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("stepped {e.code()} {j}");
+    }
+}
+
 fn main(): Void {
     for length in [0, 1, 11, 12, 13, 63, 64, 65, 128, 200] {
         report("whole", fresh(length), fresh(length), 0, length, 3);
@@ -23841,6 +23854,9 @@ fn main(): Void {
         spread(a, 1, 135, 1);
         spread(a, 5, 5, 1);
     }
+    stepped(fresh(4), 3, true);
+    stepped(fresh(4), -4, true);
+    stepped(fresh(4), 9223372036854775807, false);
     stdout.println("failing");
     // An index outside its array ends the program: one per run.
     FAILING
