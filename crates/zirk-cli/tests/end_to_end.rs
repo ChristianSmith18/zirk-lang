@@ -25297,13 +25297,9 @@ fn a_union_held_by_a_mutex_is_read_inside_with_in_release_while_collecting() {
         &["--release"],
         &[("ZIRK_GC_THRESHOLD", "1")],
     );
-    assert!(
-        output.status.success(),
-        "{}",
-        String::from_utf8_lossy(&output.stderr)
-    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
     assert_eq!(
-        String::from_utf8_lossy(&output.stdout),
+        normalize(&output.stdout),
         include_str!("views/mutex_union_in_with.out")
     );
 }
