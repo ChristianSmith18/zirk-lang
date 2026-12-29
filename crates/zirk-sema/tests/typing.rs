@@ -53,8 +53,33 @@ fn parse_and_check(source_text: &str) -> (SourceMap, DiagnosticSink) {
         }
         program.modules.extend(standard_modules);
     }
+    // The collection pipeline, loaded on the same condition as the loaders do.
+    if zirk_sema::stdlib::uses_collection_pipeline(sources.entry().text()) {
+        let pipeline = bundled_collection_pipeline(&mut sources, &mut sink);
+        program.classes.extend(pipeline.classes);
+        program.functions.extend(pipeline.functions);
+    }
     check(&mut sources, &program, &mut sink);
     (sources, sink)
+}
+
+fn bundled_collection_pipeline(
+    sources: &mut SourceMap,
+    sink: &mut DiagnosticSink,
+) -> zirk_ast::Program {
+    let mut file = SourceFile::new(
+        "std.collections/pipeline.zrk",
+        include_str!("../../../stdlib/std/collections/pipeline.zrk"),
+    );
+    file.set_identity(zirk_diagnostics::SourceIdentity {
+        package: "std.collections".into(),
+        canonical_module_path: "pipeline".into(),
+        written_path: "std.collections/pipeline.zrk".into(),
+        package_root: "std.collections".into(),
+    });
+    let file = sources.add(file);
+    let tokens = tokenize(sources.file(file), sink);
+    parse(sources.file(file), &tokens, sink)
 }
 
 #[test]
