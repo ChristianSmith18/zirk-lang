@@ -1,0 +1,12 @@
+class P {
+    construct() { }
+    #override to_string(): String { return "p"; }
+}
+
+fn main(): Void {
+    inmut p = P();
+    inmut text = "{p}{p.to_string()}";
+    if text != "pp" { fatalError(text); }
+}
+
+main();

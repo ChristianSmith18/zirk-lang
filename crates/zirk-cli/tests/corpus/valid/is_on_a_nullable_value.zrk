@@ -1,0 +1,14 @@
+import { stdout } from std.io;
+
+class P { construct() { } }
+class Q extends P { construct() { super(); } }
+
+fn kind(x: P?): Void { stdout.println("{x is P} {x is Q}"); }
+
+fn main(): Void {
+    kind(null);
+    kind(P());
+    kind(Q());
+}
+
+main();

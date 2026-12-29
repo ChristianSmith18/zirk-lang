@@ -7637,6 +7637,66 @@ impl<'a> FunctionLowering<'a> {
             .map(|(id, _)| id)
     }
 
+    /// Takes the payload of a union whose alternatives all hold `expected`.
+    fn project_single_payload(
+        &mut self,
+        value: Operand,
+        ty: IrType,
+        union_id: u32,
+        expected: IrType,
+        span: Span,
+    ) -> Operand {
+        let count = self.module.union_types[union_id as usize]
+            .alternatives
+            .len() as u32;
+        let held = self.spill(value, ty, span);
+        let result = self.declare_slot("<payload>", expected, span);
+        let done = self.new_block();
+        for alternative in 0..count {
+            let next = (alternative + 1 < count).then(|| {
+                let value = self.emit(InstKind::Load(held), ty, span);
+                let tag = self.emit(InstKind::UnionTag(value), IrType::Int(IntWidth::U32), span);
+                let wanted =
+                    self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+                let equal = self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: tag,
+                        right: wanted,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                let taken = self.new_block();
+                let next = self.new_block();
+                self.terminate(Terminator::Branch {
+                    condition: equal,
+                    then_block: taken,
+                    else_block: next,
+                });
+                self.current = taken;
+                next
+            });
+            let value = self.emit(InstKind::Load(held), ty, span);
+            let payload = self.emit(
+                InstKind::UnionProject {
+                    value,
+                    union_id,
+                    alternative,
+                },
+                expected,
+                span,
+            );
+            self.emit_effect(InstKind::Store(result, payload), span);
+            self.terminate(Terminator::Jump(done));
+            if let Some(next) = next {
+                self.current = next;
+            }
+        }
+        self.current = done;
+        self.emit(InstKind::Load(result), expected, span)
+    }
+
     /// Lowers an expression into the type its destination expects.
     ///
     /// `T` is accepted where `T?` is expected, `null` fits any nullable type,
@@ -7708,6 +7768,24 @@ impl<'a> FunctionLowering<'a> {
                 }
             }
         }
+        // A union of literals of one type, read as that type: its payload is
+        // taken from whichever alternative it holds.
+        if let Some(actual) = self.alternative_type(expr.span())
+            && let Base::Union(union_id) = actual.base
+            && !actual.nullable
+            && self.union_id_for_ir_type(expected).is_none()
+            && self.module.union_types[union_id as usize]
+                .alternatives
+                .iter()
+                .all(|alternative| *alternative == expected)
+        {
+            let value = self.lower_expr(expr);
+            let ty = self.type_of_operand(value);
+            return match self.union_id_for_ir_type(ty) {
+                Some(id) => self.project_single_payload(value, ty, id, expected, expr.span()),
+                None => value,
+            };
+        }
         // `std.io::Stringifiable` is a compiler-provided trait, not an
         // erased `String` parameter.  Values that do not already have the
         // trait's object representation are put in a small ordinary object
@@ -7774,9 +7852,12 @@ impl<'a> FunctionLowering<'a> {
         ) && self.type_of(expr, expr.span()) == IrType::Never
         {
             let diverged = self.lower_expr(expr);
+            if matches!(expected, IrType::Never | IrType::Void) {
+                return diverged;
+            }
             return self
                 .default_value(expected, expr.span())
-                .unwrap_or(diverged);
+                .unwrap_or_else(|| self.emit(InstKind::Undefined, expected, expr.span()));
         }
 
         // A bare variant access with no associated data (`Iteration.Done`)
@@ -11897,6 +11978,9 @@ impl<'a> FunctionLowering<'a> {
                         IrType::Object(parent),
                         span,
                     )
+                } else if self.checked.expr_types.get(&ident.span) == Some(&Type::VOID) {
+                    // A name bound to a `Void` payload stands for nothing.
+                    self.emit(InstKind::Undefined, IrType::Void, ident.span)
                 } else {
                     // A bare function name with no local shadowing it is a
                     // boxed callable value (`Checker::check_path`, roadmap
@@ -22331,11 +22415,14 @@ impl<'a> FunctionLowering<'a> {
             );
         }
         let expected = match pattern {
-            ast::Pattern::Int(lit) => self.emit(
-                InstKind::ConstInt(lit.value),
-                IrType::Int(IntWidth::I32),
-                span,
-            ),
+            ast::Pattern::Int(lit) => {
+                // An `Int64` or wider scrutinee compares at its own width.
+                let ty = match narrowed_type {
+                    IrType::Int(_) => narrowed_type,
+                    _ => IrType::Int(IntWidth::I32),
+                };
+                self.emit(InstKind::ConstInt(lit.value), ty, span)
+            }
             ast::Pattern::Float(lit) => {
                 let IrType::Float(width) = narrowed_type else {
                     unreachable!("the checker only admits Float patterns for Float scrutinees")
@@ -22642,6 +22729,8 @@ impl<'a> FunctionLowering<'a> {
     /// without emitting anything — see the call site in [`Self::lower_match`].
     fn declare_pattern_types(&mut self, pattern: &ast::Pattern, scrutinee_type: IrType) {
         match pattern {
+            // A `Void` payload has no slot.
+            ast::Pattern::Binding(_) if scrutinee_type == IrType::Void => {}
             ast::Pattern::Binding(ident) => {
                 self.declare_slot(&ident.name, scrutinee_type, ident.span);
             }
@@ -24343,7 +24432,8 @@ impl<'a> FunctionLowering<'a> {
     /// same trade-off `fase-4b-excepciones`'s own D6 already flagged and
     /// accepted if this ever happened.
     fn lower_throws_check(&mut self, result: Operand, ty: IrType, span: Span) -> Operand {
-        let holder = (ty != IrType::Void).then(|| {
+        // A `Never` call produced no value to hold.
+        let holder = (!matches!(ty, IrType::Void | IrType::Never)).then(|| {
             let slot = self.declare_slot("<call_result>", ty, span);
             self.emit_effect(InstKind::Store(slot, result), span);
             slot
@@ -24368,6 +24458,7 @@ impl<'a> FunctionLowering<'a> {
             self.current = continue_block;
             return match holder {
                 Some(slot) => self.emit(InstKind::Load(slot), ty, span),
+                None if ty == IrType::Never => result,
                 None => self.emit(InstKind::Undefined, IrType::Void, span),
             };
         }
@@ -24437,6 +24528,7 @@ impl<'a> FunctionLowering<'a> {
             // meaningless as `result` was — nothing ever reads a `Void`
             // value — so there is nothing to actually carry across, only a
             // valid one to produce here.
+            None if ty == IrType::Never => result,
             None => self.emit(InstKind::Undefined, IrType::Void, span),
         }
     }
@@ -24778,6 +24870,10 @@ impl<'a> FunctionLowering<'a> {
             }
             return;
         };
+        // A `Void` payload, as in `Result<Void, E>`, holds nothing to bind.
+        if field_ty == IrType::Void {
+            return;
+        }
         let object = self.emit(InstKind::Load(source), source_type, span);
         let value = self.emit(InstKind::LoadField { object, index }, field_ty, ident.span);
         let slot = self.declare_slot(&ident.name, field_ty, ident.span);
@@ -25641,8 +25737,12 @@ impl<'a> FunctionLowering<'a> {
             .catches
             .iter()
             .map(|catch| {
+                let mut name = self.declaration_of(&catch.ty.name, catch.ty.span);
+                while let Some(target) = self.checked.type_aliases.get(&name) {
+                    name = target.name.clone();
+                }
                 let class = self
-                    .class_id(&catch.ty.name)
+                    .class_id(&name)
                     .expect("the checker resolved this catch type to a class");
                 let handler = self.new_block();
                 let slot = self.declare_slot(
@@ -32474,6 +32574,34 @@ impl<'a> FunctionLowering<'a> {
             receiver_ty,
             span,
         );
+        Self::emit_effect_ptr(this, InstKind::Store(right, len), span);
+        let header = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        // An empty sequence has no last position to start from.
+        let ready = self.new_block();
+        let empty = Self::emit_ptr(
+            this,
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: len,
+                right: Self::const_int_at_ptr(this, 0, IrType::Int(IntWidth::U64), span),
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: empty,
+            then_block: done,
+            else_block: ready,
+        });
+        self.current = ready;
+        let len = Self::emit_ptr(
+            this,
+            InstKind::Load(right),
+            IrType::Int(IntWidth::U64),
+            span,
+        );
         let one = Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span);
         let last = Self::emit_ptr(
             this,
@@ -32486,9 +32614,6 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         Self::emit_effect_ptr(this, InstKind::Store(right, last), span);
-        let header = self.new_block();
-        let body = self.new_block();
-        let done = self.new_block();
         self.terminate(Terminator::Jump(header));
         self.current = header;
         let l = Self::emit_ptr(this, InstKind::Load(left), IrType::Int(IntWidth::U64), span);
@@ -34897,6 +35022,46 @@ impl<'a> FunctionLowering<'a> {
         let value = self.lower_expr(&expr.left);
         let actual_ir = self.type_of_operand(value);
 
+        // An absent value is of no type; a present one is tested as itself.
+        if let IrType::Nullable(base) = actual_ir
+            && !matches!(target_ir, IrType::Nullable(_))
+        {
+            let held = self.spill(value, actual_ir, span);
+            let result = self.declare_slot("<is-result>", IrType::Boolean, span);
+            let no = self.emit(InstKind::ConstBool(false), IrType::Boolean, span);
+            self.emit_effect(InstKind::Store(result, no), span);
+            let value = self.emit(InstKind::Load(held), actual_ir, span);
+            let absent = self.emit(InstKind::IsNull(value), IrType::Boolean, span);
+            let present = self.new_block();
+            let done = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: absent,
+                then_block: done,
+                else_block: present,
+            });
+            self.current = present;
+            let inner = base.inner();
+            let value = self.emit(InstKind::Load(held), actual_ir, span);
+            let value = self.emit(InstKind::Unwrap(value), inner, span);
+            let tested = self.test_value_type(value, inner, target, target_ir, span);
+            self.emit_effect(InstKind::Store(result, tested), span);
+            self.terminate(Terminator::Jump(done));
+            self.current = done;
+            return self.emit(InstKind::Load(result), IrType::Boolean, span);
+        }
+
+        self.test_value_type(value, actual_ir, target, target_ir, span)
+    }
+
+    /// `value is target` for a value that is present.
+    fn test_value_type(
+        &mut self,
+        value: Operand,
+        actual_ir: IrType,
+        target: Type,
+        target_ir: IrType,
+        span: Span,
+    ) -> Operand {
         if actual_ir == IrType::Dynamic {
             if let IrType::Contract(contract) = target_ir {
                 let cast = self.lower_dynamic_contract_optional_cast(value, contract, span);
@@ -42368,6 +42533,54 @@ impl<'a> FunctionLowering<'a> {
                 narrowed,
                 span,
             );
+        }
+        // A union held in a field, tested with `is`: a local is already
+        // projected by its own read.
+        if matches!(expr, ast::Expr::Field(_))
+            && matches!(ty, IrType::Union(_))
+            && ty != narrowed
+            && self.checked.refined_reads.contains(&span)
+            && let Some(union_id) = self.union_id_for_ir_type(ty)
+            && let Some(&semantic) = self.checked.expr_types.get(&span)
+        {
+            let key = union_member_canonical_key(semantic.base, self.checked);
+            let layout = &self.module.union_types[union_id as usize];
+            if let Some(alternative) = layout
+                .canonical_alternatives
+                .iter()
+                .position(|candidate| *candidate == key)
+                && layout.alternatives[alternative] == narrowed
+            {
+                let holder = self.spill(value, ty, span);
+                let held = self.emit(InstKind::Load(holder), ty, span);
+                let tag = self.emit(InstKind::UnionTag(held), IrType::Int(IntWidth::U32), span);
+                let expected =
+                    self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+                let equal = self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: tag,
+                        right: expected,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.require_still(
+                    equal,
+                    "a union no longer holds the member it was tested for",
+                    span,
+                );
+                value = self.emit(InstKind::Load(holder), ty, span);
+                return self.emit(
+                    InstKind::UnionProject {
+                        value,
+                        union_id,
+                        alternative: alternative as u32,
+                    },
+                    narrowed,
+                    span,
+                );
+            }
         }
         if read_only
             || !self.checked.refined_reads.contains(&span)

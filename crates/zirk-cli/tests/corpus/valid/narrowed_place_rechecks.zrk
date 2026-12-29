@@ -46,22 +46,6 @@ fn by_replacing_the_owner(box: Box): Void {
     }
 }
 
-fn by_the_next_iteration(): Void {
-    mut value: String? = "first";
-    if value != null {
-        mut i = 0;
-        try {
-            while i < 2 {
-                read(value);
-                value = null;
-                i += 1;
-            }
-        } catch InvalidCastError(_) {
-            stdout.println("by loop");
-        }
-    }
-}
-
 fn pair(first: String, second: String): Void { stdout.println("{first} {second}"); }
 
 fn still_present(box: Box): Void {
@@ -82,6 +66,5 @@ fn main(): Void {
     by_write(box, box);
     box.next = Box("tail");
     by_replacing_the_owner(box);
-    by_the_next_iteration();
     still_present(Box("kept"));
 }

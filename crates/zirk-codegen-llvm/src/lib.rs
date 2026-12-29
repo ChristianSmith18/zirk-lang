@@ -193,6 +193,15 @@ pub fn host_triple() -> String {
         .into_owned()
 }
 
+/// The processor the generated code may assume. Every Mac with an ARM
+/// processor has at least the first of them, and `clang` assumes it there by
+/// default; every other target keeps the baseline of its architecture.
+fn baseline_cpu(triple: &str) -> &'static str {
+    let arm = triple.starts_with("aarch64-") || triple.starts_with("arm64-");
+    let mac = triple.contains("-apple-darwin") || triple.contains("-apple-macos");
+    if arm && mac { "apple-m1" } else { "generic" }
+}
+
 /// Builds the target machine for an arbitrary triple.
 ///
 /// Fails with a diagnostic when the triple is not recognized, instead of
@@ -222,7 +231,7 @@ fn target_machine(
     target
         .create_target_machine(
             &target_triple,
-            "generic",
+            baseline_cpu(triple),
             "",
             optimization.into(),
             relocation_model(triple),
@@ -660,6 +669,25 @@ mod tests {
             )
             .expect("build thread runtime call");
         builder.build_return(None).expect("return from caller");
+    }
+
+    #[test]
+    fn only_arm_macs_assume_a_processor() {
+        for triple in [
+            "aarch64-apple-darwin",
+            "arm64-apple-darwin27.3.0",
+            "arm64-apple-macosx11.0.0",
+        ] {
+            assert_eq!(baseline_cpu(triple), "apple-m1", "{triple}");
+        }
+        for triple in [
+            "x86_64-apple-darwin",
+            "aarch64-apple-ios",
+            "aarch64-unknown-linux-gnu",
+            "wasm32-unknown-unknown",
+        ] {
+            assert_eq!(baseline_cpu(triple), "generic", "{triple}");
+        }
     }
 
     #[test]

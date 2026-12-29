@@ -1,0 +1,12 @@
+// A binding, a wildcard or a scalar literal tests a variant's field; a
+// variant nested inside one is not compiled.
+enum Inner { A, B }
+enum Outer { Holds(inner: Inner) }
+
+fn main(): Void {
+    mut o = Outer.Holds(inner: Inner.A);
+    match o {
+        Outer.Holds(Inner.A) => { }
+        _ => { }
+    }
+}
