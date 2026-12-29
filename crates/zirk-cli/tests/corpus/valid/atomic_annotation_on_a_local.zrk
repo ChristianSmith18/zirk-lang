@@ -1,0 +1,9 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    inmut::strict cell: Atomic<Int32> = Atomic(2);
+    cell.fetch_add(1);
+    stdout.println("{cell.load()}");
+}
+
+main();

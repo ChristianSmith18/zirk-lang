@@ -7176,6 +7176,18 @@ impl<'a> FunctionLowering<'a> {
                 return Type::of(Base::Channel(id));
             }
 
+            if reference.name == "Atomic" {
+                let scalar = self.resolve_written_type_with_nullability(&reference.arguments[0]);
+                let id = self
+                    .checked
+                    .atomic_types
+                    .iter()
+                    .position(|&ty| ty == scalar)
+                    .expect("the checker interned every Atomic<T> it type-checked")
+                    as u32;
+                return Type::of(Base::Atomic(id));
+            }
+
             if reference.name == "Mutex" {
                 let payload = self.resolve_written_type_with_nullability(&reference.arguments[0]);
                 let id = self
@@ -35213,17 +35225,18 @@ impl<'a> FunctionLowering<'a> {
         if channel_object && matches!(expr.name.name.as_str(), "length" | "capacity" | "is_closed")
         {
             let channel = self.lower_expr(&expr.object);
+            // The runtime answers a machine word; the property is an `Int32`.
+            let count = IrType::Int(IntWidth::U64);
+            let property = IrType::Int(IntWidth::I32);
             return match expr.name.name.as_str() {
-                "length" => self.emit(
-                    InstKind::ChannelLength(channel),
-                    IrType::Int(IntWidth::I32),
-                    span,
-                ),
-                "capacity" => self.emit(
-                    InstKind::ChannelCapacity(channel),
-                    IrType::Int(IntWidth::I32),
-                    span,
-                ),
+                "length" => {
+                    let value = self.emit(InstKind::ChannelLength(channel), count, span);
+                    self.emit(InstKind::IntCast(value), property, span)
+                }
+                "capacity" => {
+                    let value = self.emit(InstKind::ChannelCapacity(channel), count, span);
+                    self.emit(InstKind::IntCast(value), property, span)
+                }
                 "is_closed" => self.emit(InstKind::ChannelIsClosed(channel), IrType::Boolean, span),
                 _ => unreachable!(),
             };
@@ -42612,14 +42625,15 @@ impl<'a> FunctionLowering<'a> {
         }
         if let ast::Expr::Call(call) = expr
             && (self.checked.mutex_with_calls.contains_key(&call.span)
-                || self.is_mutex_constructor_call(call))
+                || self.is_mutex_constructor_call(call)
+                || self.is_thread_run_call(call))
         {
             return self
                 .checked
                 .expr_types
                 .get(&call.span)
                 .map(|ty| self.ir_type(*ty))
-                .expect("the checker records Mutex construction and with result types");
+                .expect("the checker records these result types");
         }
         // A flow-refined path keeps its declared slot type in storage, while
         // operations in this branch use the checked narrowed type. The path
