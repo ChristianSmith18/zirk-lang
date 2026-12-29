@@ -3095,3 +3095,12 @@ fn objects_and_dynamic_values_have_the_same_text() {
         include_str!("corpus/valid/dynamic_object_text.out"),
     );
 }
+
+#[test]
+fn a_nullable_dynamic_holds_a_scalar() {
+    assert_parity(
+        "nullable_dynamic_field",
+        include_str!("corpus/valid/nullable_dynamic_field.zrk"),
+        include_str!("corpus/valid/nullable_dynamic_field.out"),
+    );
+}

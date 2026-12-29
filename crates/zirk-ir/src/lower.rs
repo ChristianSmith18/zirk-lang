@@ -8070,6 +8070,12 @@ impl<'a> FunctionLowering<'a> {
                 )
             } else if actual == base.inner() {
                 value
+            } else if base == Nullable::Dynamic && actual.dynamic_tag().is_some() {
+                self.emit(
+                    InstKind::DynamicPack { value },
+                    IrType::Dynamic,
+                    expr.span(),
+                )
             } else if matches!(
                 actual,
                 IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
