@@ -13744,6 +13744,53 @@ impl<'a> FunctionLowering<'a> {
                     let semantic = self.checked.expr_types[&e.span];
                     let returns = self.ir_type(semantic);
                     return match binding.as_str() {
+                        binding if binding.starts_with("std.json.tape.") => {
+                            let op = json_tape_op(binding);
+                            // An argument may suspend or allocate, so each one
+                            // waits in a slot for the others.
+                            let slots: Vec<_> = e
+                                .args
+                                .iter()
+                                .zip(op.parameters())
+                                .map(|(argument, &ty)| {
+                                    let operand = self.lower_expr_as(&argument.value, ty);
+                                    (self.spill(operand, ty, span), ty)
+                                })
+                                .collect();
+                            let operands = slots
+                                .into_iter()
+                                .map(|(slot, ty)| self.emit(InstKind::Load(slot), ty, span))
+                                .collect();
+                            let result = op.result();
+                            let made = self.emit(InstKind::JsonTape { op, operands }, result, span);
+                            let message = match op {
+                                JsonTapeOp::Read => {
+                                    "JSON document is invalid or exceeds conversion limits"
+                                }
+                                JsonTapeOp::Index => {
+                                    "JSON Schema is invalid, unresolved, or exceeds conversion limits"
+                                }
+                                _ => return made,
+                            };
+                            let absent = self.emit(InstKind::IsNull(made), IrType::Boolean, span);
+                            let made_slot = self.spill(made, result, span);
+                            let fail = self.new_block();
+                            let success = self.new_block();
+                            self.terminate(Terminator::Branch {
+                                condition: absent,
+                                then_block: fail,
+                                else_block: success,
+                            });
+                            self.current = fail;
+                            let native = self
+                                .checked
+                                .native_exceptions
+                                .expect("JSON conversion registers JsonConversionError");
+                            self.throw_native_failure(native.json_conversion, message, span);
+                            self.current = success;
+                            let made = self.emit(InstKind::Load(made_slot), result, span);
+                            self.emit(InstKind::Unwrap(made), returns, span)
+                        }
                         "std.json.null_dynamic" => {
                             self.emit(InstKind::JsonNullDynamic, returns, span)
                         }
@@ -44101,3 +44148,33 @@ pub(crate) fn is_reference(ty: IrType) -> bool {
 
 #[path = "lower_pipeline.rs"]
 mod pipeline;
+
+fn json_tape_op(binding: &str) -> JsonTapeOp {
+    let width = |name: &str| match name {
+        "int8" => IntWidth::I8,
+        "int16" => IntWidth::I16,
+        "int32" => IntWidth::I32,
+        "int64" => IntWidth::I64,
+        "uint8" => IntWidth::U8,
+        "uint16" => IntWidth::U16,
+        "uint32" => IntWidth::U32,
+        "uint64" => IntWidth::U64,
+        _ => unreachable!("closed JSON binding registry"),
+    };
+    let name = binding.trim_start_matches("std.json.tape.");
+    match name {
+        "read" => JsonTapeOp::Read,
+        "index" => JsonTapeOp::Index,
+        "matches" => JsonTapeOp::Matches,
+        "field" => JsonTapeOp::Field,
+        "child" => JsonTapeOp::Child,
+        "next" => JsonTapeOp::Next,
+        "length" => JsonTapeOp::Length,
+        "kind" => JsonTapeOp::Kind,
+        "text" => JsonTapeOp::Text,
+        name => match name.strip_prefix("fits_") {
+            Some(name) => JsonTapeOp::Fits(width(name)),
+            None => JsonTapeOp::Integer(width(name)),
+        },
+    }
+}

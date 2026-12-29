@@ -71,6 +71,7 @@ pub mod http_runtime;
 mod http_serve;
 mod http_value_api;
 mod http_waits;
+mod json_codec;
 pub mod local_transport;
 mod priority_queue;
 mod private_storage;

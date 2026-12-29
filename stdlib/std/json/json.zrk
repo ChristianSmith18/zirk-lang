@@ -6,9 +6,15 @@ package std.json;
 // Explicit codecs keep type conversion visible and avoid runtime reflection.
 // Implementations validate the JSON shape with Object/contract semantics and
 // construct values through their normal constructors.
-share contract JSONCodec<T> {
+share trait JSONCodec<T> {
     decode(value: Dynamic): T throws JsonConversionError;
     encode(value: T): Dynamic;
+
+    // Decodes a whole document. Generated codecs replace it, so that they read
+    // their fields without building the value tree first.
+    __decode_document(document: String): T throws JsonConversionError {
+        return this.decode(JSON.parse(document));
+    }
 }
 
 share class JSONLimits {
@@ -355,7 +361,7 @@ share class JSON {
     }
 
     static decode<T>(document: String, codec: JSONCodec<T>): T throws JsonConversionError {
-        return codec.decode(JSON.parse(document));
+        return codec.__decode_document(document);
     }
 
     static encode<T>(value: T, codec: JSONCodec<T>): String throws JsonConversionError {
@@ -431,5 +437,109 @@ share class JSON {
         resources: Dynamic
     ): List<Dynamic> throws JsonConversionError {
         return [];
+    }
+
+    // The operations generated codecs decode with. The compiler supplies them;
+    // they are public because the generated methods belong to other packages. A
+    // document is what `__codec_read` or `__codec_index` returned, and a node is a
+    // position in it, with zero for the whole document.
+    static __codec_read(document: String): Dynamic throws JsonConversionError {
+        return document;
+    }
+
+    static __codec_index(value: Dynamic): Dynamic throws JsonConversionError {
+        return value;
+    }
+
+    static __codec_matches(document: Dynamic, node: UInt64, shape: String): Boolean {
+        return false;
+    }
+
+    static __codec_field(document: Dynamic, node: UInt64, name: String): UInt64 {
+        return node;
+    }
+
+    static __codec_child(document: Dynamic, node: UInt64): UInt64 {
+        return node;
+    }
+
+    static __codec_next(document: Dynamic, node: UInt64): UInt64 {
+        return node;
+    }
+
+    static __codec_length(document: Dynamic, node: UInt64): UInt64 {
+        return node;
+    }
+
+    static __codec_kind(document: Dynamic, node: UInt64): Int32 {
+        return 0;
+    }
+
+    static __codec_text(document: Dynamic, node: UInt64): String {
+        return "";
+    }
+
+    static __codec_fits_int8(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_int8(document: Dynamic, node: UInt64): Int8 {
+        return 0;
+    }
+
+    static __codec_fits_int16(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_int16(document: Dynamic, node: UInt64): Int16 {
+        return 0;
+    }
+
+    static __codec_fits_int32(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_int32(document: Dynamic, node: UInt64): Int32 {
+        return 0;
+    }
+
+    static __codec_fits_int64(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_int64(document: Dynamic, node: UInt64): Int64 {
+        return 0;
+    }
+
+    static __codec_fits_uint8(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_uint8(document: Dynamic, node: UInt64): UInt8 {
+        return 0;
+    }
+
+    static __codec_fits_uint16(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_uint16(document: Dynamic, node: UInt64): UInt16 {
+        return 0;
+    }
+
+    static __codec_fits_uint32(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_uint32(document: Dynamic, node: UInt64): UInt32 {
+        return 0;
+    }
+
+    static __codec_fits_uint64(document: Dynamic, node: UInt64): Boolean {
+        return false;
+    }
+
+    static __codec_uint64(document: Dynamic, node: UInt64): UInt64 {
+        return 0;
     }
 }

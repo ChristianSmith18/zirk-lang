@@ -503,7 +503,11 @@ impl Lister<'_> {
                 member.signature = text.signature(text.signature_start(span.start), &[";", "}"]);
                 declaration.members.push(member);
             }
-            for method in &contract.methods {
+            for method in contract
+                .methods
+                .iter()
+                .filter(|method| listed(&text, method))
+            {
                 declaration.members.push(self.method(&text, method));
             }
             sort_by_position(&mut declaration.members);
@@ -628,7 +632,7 @@ impl Lister<'_> {
         for method in class
             .methods
             .iter()
-            .filter(|method| method.visibility == Visibility::Public)
+            .filter(|method| method.visibility == Visibility::Public && listed(text, method))
         {
             declaration.members.push(self.method(text, method));
         }
@@ -711,6 +715,16 @@ fn sort_by_position(declarations: &mut [Declaration]) {
 }
 
 /// One source file with its tokens, used to quote declarations as written.
+/// Whether a method belongs in the public API. A standard library name that
+/// starts with two underscores is there for generated code.
+fn listed(text: &SourceText, method: &zirk_ast::MethodDecl) -> bool {
+    !method.name.name.starts_with("__")
+        || !text
+            .source
+            .identity()
+            .is_some_and(|identity| identity.package.starts_with("std."))
+}
+
 struct SourceText<'a> {
     source: &'a SourceFile,
     tokens: Vec<Span>,

@@ -368,6 +368,28 @@ pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
     object
 }
 
+/// Keeps bytes that need not be text in a string object, so the collector
+/// counts them. Only [`raw_bytes`] may read the result: it is not a String.
+pub(crate) fn alloc_raw(bytes: &[u8]) -> *mut c_void {
+    let object = unsafe { alloc_string(bytes.len()) };
+    unsafe {
+        if !bytes.is_empty() {
+            copy_bytes(bytes.as_ptr(), data_ptr(object), bytes.len());
+        }
+        (*payload_ptr(object)).is_ascii = false;
+    }
+    object
+}
+
+/// The bytes of an object made by [`alloc_raw`].
+///
+/// # Safety
+///
+/// `handle` must come from [`alloc_raw`] and stay live for `'a`.
+pub(crate) unsafe fn raw_bytes<'a>(handle: *mut c_void) -> &'a [u8] {
+    unsafe { std::slice::from_raw_parts(data_ptr(handle), (*payload_ptr(handle)).len) }
+}
+
 /// Builds a string object whose bytes are not owned by the runtime.
 ///
 /// # Safety

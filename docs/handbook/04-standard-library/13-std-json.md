@@ -198,6 +198,19 @@ and contract violations use ordinary Zirk errors and can be caught by the
 caller. `JSON.encode` first asks the codec for an ordinary JSON-compatible value
 and then delegates to `JSON.stringify`.
 
+A generated codec reads a document without building `Dynamic` values. `JSON.decode`
+checks and indexes the whole document in one pass, and the generated method
+takes each declared field from that index. It applies the same limits and
+rejects the same documents as `JSON.parse`. A property that the class does not
+declare is checked as JSON and then ignored. `Person.decode_json(value)` does the
+same from a value that is already parsed, so prefer `JSON.decode` when you have
+the text.
+
+A value that does not fit its field throws `JsonConversionError`: the declared
+shape is checked first, and then each field in order. An integer field accepts
+only a number written without a fraction or exponent, and a `Char` field accepts
+only text with a single character.
+
 Generated codecs preserve field defaults when a property is absent. When JSON
 supplies an immutable defaulted field, the generated construction path decodes
 that value before the instance is complete; it does not mutate the field after
