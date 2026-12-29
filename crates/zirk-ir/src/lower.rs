@@ -21208,12 +21208,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// Lowers a lambda into a module function plus a boxed callable value.
-    ///
-    /// The body becomes a function whose leading parameters are the captures,
-    /// and the value pairs a function pointer with a heap-allocated capture
-    /// block (`MakeCallable`). The capture block lets the callable escape the
-    /// frame that created it (roadmap Phase 4d, `phase-4d-callables`).
     /// The symbol of a function lifted out of the body being lowered. Each
     /// specialization of a generic body lifts its own, with its own types, so
     /// the substitution is part of the name.
@@ -21239,6 +21233,12 @@ impl<'a> FunctionLowering<'a> {
         (self.module.closures.len() - 1) as u32
     }
 
+    /// Lowers a lambda into a module function plus a boxed callable value.
+    ///
+    /// The body becomes a function whose leading parameters are the captures,
+    /// and the value pairs a function pointer with a heap-allocated capture
+    /// block (`MakeCallable`). The capture block lets the callable escape the
+    /// frame that created it (roadmap Phase 4d, `phase-4d-callables`).
     fn lower_lambda(&mut self, expr: &ast::LambdaExpr, span: Span) -> Operand {
         let info = self
             .checked
