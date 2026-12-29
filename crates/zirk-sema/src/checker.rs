@@ -31948,24 +31948,26 @@ impl<'a> Checker<'a> {
             return Type::UNKNOWN;
         }
 
-        // An enum's only method is the derived `.clone()` handled at the
-        // top (roadmap Phase 7) — anything else is an ordinary unknown
-        // member, reported rather than unreachable.
-        if matches!(object.base, Base::Enum(_) | Base::EnumInstance(_)) {
-            let name = self.name(object);
-            self.error(
-                codes::UNKNOWN_MEMBER,
-                field.name.span,
-                format!("`{name}` has no method `{}`", field.name.name),
-                "an enum's only method is the derived `.clone()`",
-                None,
-            );
-            for arg in &expr.args {
-                self.check_expr(&arg.value);
-            }
-            return Type::UNKNOWN;
+        // Anything left has no such method: an enum offers only the derived
+        // `.clone()` handled at the top (roadmap Phase 7), and a `Job` has
+        // none of its own.
+        let name = self.name(object);
+        let cause = if matches!(object.base, Base::Enum(_) | Base::EnumInstance(_)) {
+            "an enum's only method is the derived `.clone()`"
+        } else {
+            "the type declares no method with that name"
+        };
+        self.error(
+            codes::UNKNOWN_MEMBER,
+            field.name.span,
+            format!("`{name}` has no method `{}`", field.name.name),
+            cause,
+            None,
+        );
+        for arg in &expr.args {
+            self.check_expr(&arg.value);
         }
-        unreachable!("caller already matched object.base against these three")
+        Type::UNKNOWN
     }
 
     /// Checks a method call available on every alternative of a union. Each

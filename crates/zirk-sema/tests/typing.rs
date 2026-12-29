@@ -13789,3 +13789,13 @@ fn the_implicit_super_warning_suggests_super_only_when_the_base_declares_a_const
         );
     }
 }
+
+#[test]
+fn a_job_has_no_methods_of_its_own() {
+    let output = rejected(&in_main(
+        "concurrent { inmut job = spawn { 1 }; job.nothing(); }",
+    ));
+    assert!(output.contains(codes::UNKNOWN_MEMBER.as_str()), "{output}");
+    let output = rejected("fn main(): Void { inmut job = spawn { 1 }; job.nothing(); }");
+    assert!(output.contains("has no method `nothing`"), "{output}");
+}
