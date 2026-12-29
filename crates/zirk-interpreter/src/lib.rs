@@ -1112,6 +1112,9 @@ fn browser_extern_capability_message(name: &str) -> String {
     if name.starts_with("zirk_network_") {
         return "native network host access is unavailable in the browser".into();
     }
+    if name.starts_with("zirk_rt_system_") {
+        return "process information is unavailable in the browser".into();
+    }
     format!("extern `{name}` is unavailable in the browser")
 }
 

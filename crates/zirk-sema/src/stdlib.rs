@@ -836,9 +836,9 @@ pub fn compiler_binding_for_path_member(
 /// The runtime function behind a private leaf of the bundled `std.system`.
 pub fn system_leaf(name: &str) -> Option<&'static str> {
     Some(match name {
-        "host_os_native" => "zirk_rt_system_host_os",
-        "host_arch_native" => "zirk_rt_system_host_arch",
-        "host_abi_native" => "zirk_rt_system_host_abi",
+        "host_os_native" => "std.system/host_os",
+        "host_arch_native" => "std.system/host_arch",
+        "host_abi_native" => "std.system/host_abi",
         "target_os_native" => "zirk_rt_system_target_os",
         "target_arch_native" => "zirk_rt_system_target_arch",
         "target_abi_native" => "zirk_rt_system_target_abi",

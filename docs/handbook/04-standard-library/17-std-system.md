@@ -129,6 +129,9 @@ paths. It does not promise ordinary structured cleanup, application `finally`
 execution, or complete buffered output. Code that can return a status from
 `main` should do so instead.
 
+The compiler does not yet know that `exit` never returns, so a function that
+returns a value still needs a `return` after the call.
+
 ## Shutdown signals
 
 > Specified, not implemented.

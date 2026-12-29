@@ -40,37 +40,6 @@ share enum Abi {
     Unspecified,
 }
 
-// The codes are those of `zirk_runtime_core::platform`.
-fn operating_system(code: Int64): OperatingSystem {
-    return match code {
-        1 => OperatingSystem.Linux;
-        2 => OperatingSystem.MacOS;
-        3 => OperatingSystem.Windows;
-        4 => OperatingSystem.Android;
-        5 => OperatingSystem.iOS;
-        6 => OperatingSystem.FreeBSD;
-        _ => OperatingSystem.Unknown;
-    };
-}
-
-fn architecture(code: Int64): Architecture {
-    return match code {
-        1 => Architecture.X86_64;
-        2 => Architecture.AArch64;
-        3 => Architecture.Wasm32;
-        _ => Architecture.Unknown;
-    };
-}
-
-fn abi_of(code: Int64): Abi {
-    return match code {
-        1 => Abi.Gnu;
-        2 => Abi.Musl;
-        3 => Abi.Msvc;
-        _ => Abi.Unspecified;
-    };
-}
-
 // The runtime functions behind what follows. The package does not share them.
 class PlatformLeaves {
     static host_os_native(): Int64 { return 0; }
@@ -84,6 +53,37 @@ class PlatformLeaves {
     static target_arch_native(): Int64 { return 0; }
 
     static target_abi_native(): Int64 { return 0; }
+
+    // The codes are those of `zirk_runtime_core::platform`.
+    static operating_system(code: Int64): OperatingSystem {
+        return match code {
+            1 => OperatingSystem.Linux;
+            2 => OperatingSystem.MacOS;
+            3 => OperatingSystem.Windows;
+            4 => OperatingSystem.Android;
+            5 => OperatingSystem.iOS;
+            6 => OperatingSystem.FreeBSD;
+            _ => OperatingSystem.Unknown;
+        };
+    }
+
+    static architecture(code: Int64): Architecture {
+        return match code {
+            1 => Architecture.X86_64;
+            2 => Architecture.AArch64;
+            3 => Architecture.Wasm32;
+            _ => Architecture.Unknown;
+        };
+    }
+
+    static abi_of(code: Int64): Abi {
+        return match code {
+            1 => Abi.Gnu;
+            2 => Abi.Musl;
+            3 => Abi.Msvc;
+            _ => Abi.Unspecified;
+        };
+    }
 }
 
 class SystemLeaves {
@@ -102,6 +102,17 @@ class SystemLeaves {
     static current_directory_native(): String { return ""; }
 
     static exit_native(code: Int32): Void { }
+
+    static read_arguments(): List<String> {
+        mut arguments: List<String> = [];
+        mut index: Int64 = 0;
+        inmut count: Int64 = SystemLeaves.argument_count_native();
+        while index < count {
+            arguments.add(SystemLeaves.argument_native(index));
+            index = index + 1;
+        }
+        return arguments;
+    }
 }
 
 share class PlatformDescriptor {
@@ -129,21 +140,21 @@ share class PlatformDescriptor {
 share class Platform {
     // The machine that compiled the program.
     static inmut host: PlatformDescriptor = PlatformDescriptor(
-        operating_system(PlatformLeaves.host_os_native()),
-        architecture(PlatformLeaves.host_arch_native()),
-        abi_of(PlatformLeaves.host_abi_native()),
+        PlatformLeaves.operating_system(PlatformLeaves.host_os_native()),
+        PlatformLeaves.architecture(PlatformLeaves.host_arch_native()),
+        PlatformLeaves.abi_of(PlatformLeaves.host_abi_native()),
     );
 
     // The machine the program was generated for. The members below describe it.
     static inmut target: PlatformDescriptor = PlatformDescriptor(
-        operating_system(PlatformLeaves.target_os_native()),
-        architecture(PlatformLeaves.target_arch_native()),
-        abi_of(PlatformLeaves.target_abi_native()),
+        PlatformLeaves.operating_system(PlatformLeaves.target_os_native()),
+        PlatformLeaves.architecture(PlatformLeaves.target_arch_native()),
+        PlatformLeaves.abi_of(PlatformLeaves.target_abi_native()),
     );
 
-    static inmut os: OperatingSystem = operating_system(PlatformLeaves.target_os_native());
-    static inmut arch: Architecture = architecture(PlatformLeaves.target_arch_native());
-    static inmut abi: Abi = abi_of(PlatformLeaves.target_abi_native());
+    static inmut os: OperatingSystem = PlatformLeaves.operating_system(PlatformLeaves.target_os_native());
+    static inmut arch: Architecture = PlatformLeaves.architecture(PlatformLeaves.target_arch_native());
+    static inmut abi: Abi = PlatformLeaves.abi_of(PlatformLeaves.target_abi_native());
     static inmut family: PlatformFamily = Platform.target.family;
     static inmut is_windows: Boolean = PlatformLeaves.target_os_native() == 3;
     static inmut is_unix: Boolean = Platform.target.family == PlatformFamily.Unix;
@@ -160,17 +171,6 @@ share class Platform {
     };
 }
 
-fn read_arguments(): List<String> {
-    mut arguments: List<String> = [];
-    mut index: Int64 = 0;
-    inmut count: Int64 = SystemLeaves.argument_count_native();
-    while index < count {
-        arguments.add(SystemLeaves.argument_native(index));
-        index = index + 1;
-    }
-    return arguments;
-}
-
 share class System {
     static inmut process_id: Int64 = SystemLeaves.process_id_native();
 
@@ -181,7 +181,7 @@ share class System {
     static inmut executable: String = SystemLeaves.executable_native();
 
     // The arguments after the program's own name.
-    static inmut::strict arguments: List<String> = read_arguments();
+    static inmut::strict arguments: List<String> = SystemLeaves.read_arguments();
 
     static current_directory(): Result<Path, SystemError> {
         inmut status: Int64 = SystemLeaves.current_directory_status_native();

@@ -647,6 +647,9 @@ task-aware `Signal.Interrupt`/`Signal.Terminate` events without executing Zirk
 inside native signal handlers. The root supervisor always owns shutdown; a
 second signal or exhausted deadline forces controlled exit.
 
+`System`, `Platform` and `exit` are delivered for native programs; `Signal` and
+`Signals` are not implemented yet.
+
 ## 16. Common contracts
 
 Public stdlib APIs must:

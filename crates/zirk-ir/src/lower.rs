@@ -12784,11 +12784,9 @@ impl<'a> FunctionLowering<'a> {
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
                     // The compiler runs on the host, so it answers for it here.
                     let host = match callee {
-                        "zirk_rt_system_host_os" => Some(zirk_runtime_core::platform::os_code()),
-                        "zirk_rt_system_host_arch" => {
-                            Some(zirk_runtime_core::platform::arch_code())
-                        }
-                        "zirk_rt_system_host_abi" => Some(zirk_runtime_core::platform::abi_code()),
+                        "std.system/host_os" => Some(zirk_runtime_core::platform::os_code()),
+                        "std.system/host_arch" => Some(zirk_runtime_core::platform::arch_code()),
+                        "std.system/host_abi" => Some(zirk_runtime_core::platform::abi_code()),
                         _ => None,
                     };
                     if let Some(code) = host {

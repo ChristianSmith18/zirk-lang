@@ -35,6 +35,7 @@ const EXCLUDED: &[(&str, &str)] = &[
     ("sync_barrier", "type Job"),
     ("sync_once", "type Mutex"),
     ("sync_rwlock", "type Mutex"),
+    ("sync_semaphore", "timers"),
     ("atomic_annotation_on_a_local", "type Atomic"),
     ("atomic_managed_operations", "type Atomic"),
     ("atomic_supported_type", "type Atomic"),
