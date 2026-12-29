@@ -390,6 +390,8 @@ pub enum HeapEntry {
         value: Box<Value>,
     },
     JsonNumber(String),
+    /// See `zirk_runtime_core::json_tape`. Only a generated codec holds one.
+    JsonTape(Vec<u8>),
     Tuple {
         layout: u32,
         fields: Vec<Value>,
@@ -1832,6 +1834,7 @@ impl<'module> Interpreter<'module> {
                 }
                 Some(HeapEntry::DynamicValue { ty, value }) => self.debug_render_value(*ty, value),
                 Some(HeapEntry::JsonNumber(value)) => value.clone(),
+                Some(HeapEntry::JsonTape(_)) => "<Dynamic>".into(),
                 Some(HeapEntry::Tuple { layout, .. }) => self
                     .module
                     .values
@@ -5937,6 +5940,7 @@ impl<'module> Interpreter<'module> {
                 };
                 Ok(Some(Value::Nullable(selected)))
             }
+            InstKind::JsonTape { op, operands } => self.json_tape(frame_index, *op, operands).map(Some),
             InstKind::JsonPointerErrorKind { value, pointer } => {
                 let value = self.value(frame_index, *value)?;
                 let pointer = self.string_operand(frame_index, *pointer)?;
@@ -9722,7 +9726,9 @@ impl<'module> Interpreter<'module> {
                     | HeapEntry::Regex(_)
                     | HeapEntry::Range(_)
                     | HeapEntry::RuntimeError { .. } => return Ok(Value::Heap(source)),
-                    HeapEntry::JsonNumber(_) => return Ok(Value::Heap(source)),
+                    HeapEntry::JsonNumber(_) | HeapEntry::JsonTape(_) => {
+                        return Ok(Value::Heap(source));
+                    }
                     HeapEntry::Object { fields, .. }
                     | HeapEntry::Tuple { fields, .. }
                     | HeapEntry::Enum { fields, .. } => (entry.clone(), fields.len()),
@@ -10163,7 +10169,20 @@ impl<'module> Interpreter<'module> {
                 width: FloatWidth::F128,
                 ..
             } => Err(()),
-            Value::Float { text, .. } | Value::Decimal(text) => {
+            // Native programs write every width from its Float64 value.
+            Value::Float { width, text } => {
+                let number = match width {
+                    FloatWidth::F32 => text.parse::<f32>().map(f64::from),
+                    _ => text.parse::<f64>(),
+                };
+                let number = number.ok().and_then(serde_json::Number::from_f64);
+                let number = number.ok_or(())?;
+                if limits.is_some_and(|limits| number.to_string().len() > limits.max_number_bytes) {
+                    return Err(());
+                }
+                Ok(serde_json::Value::Number(number))
+            }
+            Value::Decimal(text) => {
                 if limits.is_some_and(|limits| text.len() > limits.max_number_bytes) {
                     return Err(());
                 }
@@ -10357,6 +10376,106 @@ impl<'module> Interpreter<'module> {
             )
             .map(Value::Heap)
             .map_err(ExecutionFault::Limit)
+    }
+
+    /// The same operations as `zirk_rt_json_tape_*` in the native runtime.
+    fn json_tape(
+        &mut self,
+        frame_index: usize,
+        op: zirk_ir::JsonTapeOp,
+        operands: &[zirk_ir::Operand],
+    ) -> Result<Value, ExecutionFault> {
+        use zirk_ir::JsonTapeOp as Op;
+        use zirk_runtime_core::json_tape::{self, Tape};
+
+        if matches!(op, Op::Read | Op::Index) {
+            let block = if op == Op::Read {
+                json_tape::read(&self.string_operand(frame_index, operands[0])?)
+            } else {
+                let value = self.value(frame_index, operands[0])?;
+                let mut active = std::collections::HashSet::new();
+                let limits = zirk_runtime_core::json::JsonLimits::default();
+                self.json_value(&value, &mut active, 0, &mut 100_000, Some(limits))
+                    .ok()
+                    .and_then(|value| json_tape::from_value(&value))
+            };
+            let Some(block) = block else {
+                return Ok(Value::Nullable(None));
+            };
+            let bytes = std::mem::size_of::<HeapEntry>() + block.len();
+            let id = self
+                .heap
+                .allocate(HeapEntry::JsonTape(block), bytes, self.limits)
+                .map_err(ExecutionFault::Limit)?;
+            return Ok(Value::Nullable(Some(Box::new(Value::Heap(id)))));
+        }
+
+        let Value::Int(node) = self.value(frame_index, operands[1])? else {
+            return Err(ExecutionFault::Internal(
+                "a JSON node is not an integer".into(),
+            ));
+        };
+        let node = node.unsigned() as u64;
+        let name = match op {
+            Op::Matches | Op::Field => self.string_operand(frame_index, operands[2])?,
+            _ => String::new(),
+        };
+        let document = self.value(frame_index, operands[0])?;
+        let tape = match &document {
+            Value::Heap(id) => match self.heap.get(*id) {
+                Some(HeapEntry::JsonTape(block)) => Tape::new(block),
+                _ => None,
+            },
+            _ => None,
+        };
+        let int = |value: u128, width| Ok(Value::Int(IntegerValue::from_bits(value, width)));
+        match op {
+            Op::Read | Op::Index => unreachable!("handled above"),
+            Op::Matches => Ok(Value::Boolean(
+                tape.is_some_and(|tape| tape.matches(node, &name)),
+            )),
+            Op::Field => int(
+                tape.map_or(0, |tape| tape.field(node, &name)).into(),
+                IntWidth::U64,
+            ),
+            Op::Child => int(
+                tape.map_or(0, |tape| tape.child(node)).into(),
+                IntWidth::U64,
+            ),
+            Op::Next => int(tape.map_or(0, |tape| tape.next(node)).into(), IntWidth::U64),
+            Op::Length => int(
+                tape.map_or(0, |tape| tape.length(node)).into(),
+                IntWidth::U64,
+            ),
+            Op::Kind => {
+                let kind = tape
+                    .and_then(|tape| tape.kind(node))
+                    .map_or(-1, |kind| kind as i128);
+                int(kind as u128, IntWidth::I32)
+            }
+            Op::Text => {
+                let text = tape
+                    .and_then(|tape| tape.text(node))
+                    .unwrap_or_default()
+                    .to_owned();
+                self.allocate_string(text).map(Value::Heap)
+            }
+            Op::Fits(width) => {
+                let bits = width.bits();
+                let (low, high) = if width.signed() {
+                    (i64::MIN >> (64 - bits), (i64::MAX >> (64 - bits)) as u64)
+                } else {
+                    (0, u64::MAX >> (64 - bits))
+                };
+                Ok(Value::Boolean(
+                    tape.is_some_and(|tape| tape.fits_range(node, low, high)),
+                ))
+            }
+            Op::Integer(width) => int(
+                tape.and_then(|tape| tape.integer(node)).unwrap_or_default() as u128,
+                width,
+            ),
+        }
     }
 
     fn json5_dynamic_value(
@@ -12033,11 +12152,13 @@ pub fn instruction_support(instruction: &InstKind) -> BrowserSupport {
         | InstKind::JsonStringifyDynamicPretty { .. }
         | InstKind::JsonCanonicalizeDynamic { .. }
         | InstKind::JsonStringifyDynamicWithLimits { .. }
+        | InstKind::JsonNullDynamic
         | InstKind::JsonParseDynamic { .. }
         | InstKind::Json5ParseDynamic { .. }
         | InstKind::JsonParseDynamicWithLimits { .. }
         | InstKind::JsonPointerDynamic { .. }
         | InstKind::JsonPathDynamic { .. }
+        | InstKind::JsonTape { .. }
         | InstKind::JsonSchemaValidateDynamic { .. } => BrowserSupport::RuntimeCore,
         InstKind::JsonPointerErrorKind { .. } | InstKind::JsonPathErrorKind { .. } => {
             BrowserSupport::RuntimeCore

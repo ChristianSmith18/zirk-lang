@@ -8597,23 +8597,7 @@ impl<'a> FunctionLowering<'a> {
         self.current = body_entry;
         self.lower_stack_check(function.span);
 
-        let has_unmaterialized_decorator_member = self
-            .checked
-            .decorator_provisional_member_accesses
-            .iter()
-            .any(|access| {
-                access.file == function.span.file
-                    && access.start >= function.span.start
-                    && access.end <= function.span.end
-            });
-
-        if has_unmaterialized_decorator_member {
-            // This function is checked provisionally while a decorator's
-            // generated declarations are not present yet. It is not callable
-            // by compile-time helpers; keeping an unreachable body preserves
-            // its declared symbol without pretending the not-yet-generated
-            // layout is executable. The coordinator rechecks and lowers the
-            // committed program with ordinary member loads.
+        if self.awaits_generated_member(function.span) {
             self.terminate(Terminator::Unreachable);
         } else {
             // `main` runs in an implicit `concurrent` scope
@@ -8792,7 +8776,7 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        self.lower_block(&constructor.body);
+        self.lower_member_body(constructor.span, &constructor.body);
         self.terminate(Terminator::Return(None));
         self.scopes.pop();
 
@@ -8813,6 +8797,28 @@ impl<'a> FunctionLowering<'a> {
         };
 
         (lowered, lifted)
+    }
+
+    /// Whether `span` uses a member that a decorator has yet to generate.
+    /// Such a body is checked only provisionally during expansion, and the
+    /// final program is checked and lowered again.
+    fn awaits_generated_member(&self, span: Span) -> bool {
+        self.checked
+            .decorator_provisional_member_accesses
+            .iter()
+            .any(|access| {
+                access.file == span.file && access.start >= span.start && access.end <= span.end
+            })
+    }
+
+    /// Lowers the body of a constructor or a method. One that awaits a
+    /// generated member keeps its symbol and is never executed.
+    fn lower_member_body(&mut self, span: Span, body: &ast::Block) {
+        if self.awaits_generated_member(span) {
+            self.terminate(Terminator::Unreachable);
+        } else {
+            self.lower_block(body);
+        }
     }
 
     /// Lowers a trait's default body into a function over the receiver.
@@ -8861,7 +8867,7 @@ impl<'a> FunctionLowering<'a> {
                 .map(|(p, ty)| self.declare_slot(&p.name.name, ty, p.name.span)),
         );
 
-        self.lower_block(body);
+        self.lower_member_body(method.span, body);
         if self.return_type == IrType::Void {
             self.terminate(Terminator::Return(None));
         } else {
@@ -8911,6 +8917,11 @@ impl<'a> FunctionLowering<'a> {
                 continue;
             };
             let value = if let Some(default) = &checked.default {
+                // The default sits outside the constructor's own span, so it
+                // is asked about by itself.
+                if self.awaits_generated_member(default.span()) {
+                    continue;
+                }
                 self.lower_expr(default)
             } else {
                 let Some(value) = self.default_value(*ty, span) else {
@@ -9073,7 +9084,7 @@ impl<'a> FunctionLowering<'a> {
                 .map(|(p, ty)| self.declare_slot(&p.name.name, ty, p.name.span)),
         );
 
-        self.lower_block(body);
+        self.lower_member_body(method.span, body);
 
         // Same rule as an ordinary function: a `Void` one may end without an
         // explicit return, and in any other the checker already proved every
@@ -9123,14 +9134,20 @@ impl<'a> FunctionLowering<'a> {
         self.current = entry;
         self.scopes.push(HashMap::new());
 
-        let value = if let Some(default) = &info.default {
-            self.lower_expr(default)
-        } else {
-            self.default_value(return_type, field.name.span)
-                .expect("a static field must be initializable")
-        };
-
-        self.terminate(Terminator::Return(Some(value)));
+        match &info.default {
+            Some(default) if self.awaits_generated_member(default.span()) => {
+                self.terminate(Terminator::Unreachable);
+            }
+            default => {
+                let value = if let Some(default) = default {
+                    self.lower_expr(default)
+                } else {
+                    self.default_value(return_type, field.name.span)
+                        .expect("a static field must be initializable")
+                };
+                self.terminate(Terminator::Return(Some(value)));
+            }
+        }
         self.scopes.pop();
 
         let lifted = std::mem::take(&mut self.lifted);
@@ -13932,6 +13949,53 @@ impl<'a> FunctionLowering<'a> {
                     let semantic = self.checked.expr_types[&e.span];
                     let returns = self.ir_type(semantic);
                     return match binding.as_str() {
+                        binding if binding.starts_with("std.json.tape.") => {
+                            let op = json_tape_op(binding);
+                            // An argument may suspend or allocate, so each one
+                            // waits in a slot for the others.
+                            let slots: Vec<_> = e
+                                .args
+                                .iter()
+                                .zip(op.parameters())
+                                .map(|(argument, &ty)| {
+                                    let operand = self.lower_expr_as(&argument.value, ty);
+                                    (self.spill(operand, ty, span), ty)
+                                })
+                                .collect();
+                            let operands = slots
+                                .into_iter()
+                                .map(|(slot, ty)| self.emit(InstKind::Load(slot), ty, span))
+                                .collect();
+                            let result = op.result();
+                            let made = self.emit(InstKind::JsonTape { op, operands }, result, span);
+                            let message = match op {
+                                JsonTapeOp::Read => {
+                                    "JSON document is invalid or exceeds conversion limits"
+                                }
+                                JsonTapeOp::Index => {
+                                    "JSON Schema is invalid, unresolved, or exceeds conversion limits"
+                                }
+                                _ => return made,
+                            };
+                            let absent = self.emit(InstKind::IsNull(made), IrType::Boolean, span);
+                            let made_slot = self.spill(made, result, span);
+                            let fail = self.new_block();
+                            let success = self.new_block();
+                            self.terminate(Terminator::Branch {
+                                condition: absent,
+                                then_block: fail,
+                                else_block: success,
+                            });
+                            self.current = fail;
+                            let native = self
+                                .checked
+                                .native_exceptions
+                                .expect("JSON conversion registers JsonConversionError");
+                            self.throw_native_failure(native.json_conversion, message, span);
+                            self.current = success;
+                            let made = self.emit(InstKind::Load(made_slot), result, span);
+                            self.emit(InstKind::Unwrap(made), returns, span)
+                        }
                         "std.json.null_dynamic" => {
                             self.emit(InstKind::JsonNullDynamic, returns, span)
                         }
@@ -44649,3 +44713,33 @@ pub(crate) fn is_reference(ty: IrType) -> bool {
 
 #[path = "lower_pipeline.rs"]
 mod pipeline;
+
+fn json_tape_op(binding: &str) -> JsonTapeOp {
+    let width = |name: &str| match name {
+        "int8" => IntWidth::I8,
+        "int16" => IntWidth::I16,
+        "int32" => IntWidth::I32,
+        "int64" => IntWidth::I64,
+        "uint8" => IntWidth::U8,
+        "uint16" => IntWidth::U16,
+        "uint32" => IntWidth::U32,
+        "uint64" => IntWidth::U64,
+        _ => unreachable!("closed JSON binding registry"),
+    };
+    let name = binding.trim_start_matches("std.json.tape.");
+    match name {
+        "read" => JsonTapeOp::Read,
+        "index" => JsonTapeOp::Index,
+        "matches" => JsonTapeOp::Matches,
+        "field" => JsonTapeOp::Field,
+        "child" => JsonTapeOp::Child,
+        "next" => JsonTapeOp::Next,
+        "length" => JsonTapeOp::Length,
+        "kind" => JsonTapeOp::Kind,
+        "text" => JsonTapeOp::Text,
+        name => match name.strip_prefix("fits_") {
+            Some(name) => JsonTapeOp::Fits(width(name)),
+            None => JsonTapeOp::Integer(width(name)),
+        },
+    }
+}

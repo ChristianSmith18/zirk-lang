@@ -1,0 +1,82 @@
+// A method that a decorator generates can be called wherever it is in reach:
+// from a function, on `this`, in a chain and in the initial value of a field.
+import { stdout } from std.io;
+
+class MethodDescriptor {
+    construct(public name: String, public function_name: String) { }
+}
+
+fn describe_helper(): String {
+    return "user";
+}
+
+fn greet_helper(who: String, times: Int32): String {
+    return "hi {who} {times}";
+}
+
+fn seven_helper(): Int32 {
+    return 7;
+}
+
+fn dec Generate() {
+    class(target) {
+        match target.transform {
+            Augment(builder) => {
+                builder.add_method(MethodDescriptor("describe", "describe_helper"));
+                builder.add_method(MethodDescriptor("greet", "greet_helper"));
+                builder.add_method(MethodDescriptor("seven", "seven_helper"));
+            }
+            _ => { }
+        }
+    }
+}
+
+@Generate
+class User {
+    twice(): Int32 {
+        inmut first: Int32 = this.seven();
+        inmut second: Int32 = this.seven();
+        return first + second;
+    }
+}
+
+trait Shows {
+    show(): String {
+        inmut text: String = User().describe();
+        return text;
+    }
+}
+
+class Holder implements Shows {
+    public static shared: String = User().describe();
+    public name: String = User().describe();
+    public seen: String;
+
+    construct() {
+        this.seen = User().describe();
+    }
+}
+
+fn make(): User {
+    return User();
+}
+
+fn main(): Void {
+    inmut user: User = User();
+    inmut described: String = user.describe();
+    stdout.println(described);
+    inmut greeting: String = user.greet("Ada", 2);
+    stdout.println(greeting);
+    inmut length: Int32 = make().greet("Lin", 3).length as Int32;
+    stdout.println(length);
+    stdout.println(user.twice());
+    stdout.println(user.seven().to_string());
+    stdout.println("{user.seven()}");
+    inmut holder: Holder = Holder();
+    stdout.println(holder.name);
+    stdout.println(holder.seen);
+    stdout.println(Holder.shared);
+    stdout.println(holder.show());
+}
+
+main();

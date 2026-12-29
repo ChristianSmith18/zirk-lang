@@ -2920,6 +2920,96 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         Some(self.entry_alloca(ty, "frame.string"))
     }
 
+    /// Calls the runtime function of a JSON tape operation. Node numbers and
+    /// counts are plain integers; a nullable result is a pointer that may be
+    /// null.
+    fn json_tape(
+        &self,
+        op: ir::JsonTapeOp,
+        operands: &[ir::Operand],
+        ty: ir::IrType,
+    ) -> BasicValueEnum<'ctx> {
+        use ir::JsonTapeOp as Op;
+        let i64 = self.context.i64_type();
+        let i32 = self.context.i32_type();
+        let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = operands
+            .iter()
+            .map(|operand| self.operand(*operand).into())
+            .collect();
+        let index = match op {
+            Op::Read => 0,
+            Op::Index => 1,
+            Op::Matches => 2,
+            Op::Field => 3,
+            Op::Child => 4,
+            Op::Next => 5,
+            Op::Length => 6,
+            Op::Kind => 7,
+            Op::Text => 8,
+            Op::Fits(width) => {
+                let bits = width.bits();
+                let (low, high) = if width.signed() {
+                    (i64::MIN >> (64 - bits), (i64::MAX >> (64 - bits)) as u64)
+                } else {
+                    (0, u64::MAX >> (64 - bits))
+                };
+                arguments.push(i64.const_int(low as u64, true).into());
+                arguments.push(i64.const_int(high, false).into());
+                9
+            }
+            Op::Integer(_) => 10,
+        };
+        let result = self
+            .builder
+            .build_call(self.runtime.json_tape[index], &arguments, "json_tape")
+            .expect("the JSON tape operations are declared")
+            .try_as_basic_value()
+            .basic()
+            .expect("every JSON tape operation returns a value");
+        match op {
+            Op::Matches | Op::Fits(_) => self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    result.into_int_value(),
+                    i32.const_zero(),
+                    "json_tape_flag",
+                )
+                .expect("a JSON tape flag is an integer")
+                .into(),
+            Op::Integer(width) if width.bits() < 64 => self
+                .builder
+                .build_int_truncate(
+                    result.into_int_value(),
+                    self.llvm_type(ty)
+                        .expect("an integer has a type")
+                        .into_int_type(),
+                    "json_tape_integer",
+                )
+                .expect("a JSON tape integer was checked to fit")
+                .into(),
+            Op::Read | Op::Index => {
+                let present = self
+                    .builder
+                    .build_is_not_null(result.into_pointer_value(), "json_tape_present")
+                    .expect("a JSON tape document is a pointer");
+                let nullable = self
+                    .llvm_type(ty)
+                    .expect("a nullable Dynamic has a type")
+                    .into_struct_type();
+                let flagged = self
+                    .builder
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_tape_flagged")
+                    .expect("the JSON tape result stores its presence flag");
+                self.builder
+                    .build_insert_value(flagged, result, 1, "json_tape_nullable")
+                    .expect("the JSON tape result stores its Dynamic")
+                    .as_basic_value_enum()
+            }
+            _ => result,
+        }
+    }
+
     /// Stack storage in the current function's entry block. Storage allocated
     /// where it is used would grow the stack every time a loop reaches it. One
     /// slot therefore serves every execution of its instruction: write it
@@ -9426,6 +9516,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .expect("the JSON Pointer error classifier returns an i32")
                     .as_basic_value_enum(),
             ),
+
+            ir::InstKind::JsonTape { op, operands } => {
+                Some(self.json_tape(*op, operands, instruction.ty))
+            }
 
             ir::InstKind::JsonPathDynamic {
                 value,

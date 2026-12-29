@@ -170,6 +170,10 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
             "demo/fixtures/59-metodo-generado-firma-completa.zrk",
             "42\ntyped\nhello Ada\nhello Lin\none\nnegative\n",
         ),
+        (
+            "demo/fixtures/59-metodo-generado-llamadas.zrk",
+            "user\nhi Ada 2\n8\n14\n7\n7\nuser\nuser\nuser\nuser\n",
+        ),
         ("demo/fixtures/61-registry-positive.zrk", ""),
         (
             "demo/fixtures/54-parametro-numerico-matriz.zrk",

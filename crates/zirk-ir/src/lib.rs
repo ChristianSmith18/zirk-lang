@@ -42,8 +42,8 @@ pub use atomic::{
 };
 pub use ir::{
     BinaryOp, Block, BlockId, BranchKind, ClosureLayout, ContractLayout, ContractTable, EnumLayout,
-    ExternFn, FloatWidth, Function, GateOp, InstKind, Instruction, IntWidth, IrType, LockMode,
-    Module, MutexId, NetworkEntry, Nullable, ObjectField, ObjectLayout, Operand,
+    ExternFn, FloatWidth, Function, GateOp, InstKind, Instruction, IntWidth, IrType, JsonTapeOp,
+    LockMode, Module, MutexId, NetworkEntry, Nullable, ObjectField, ObjectLayout, Operand,
     ProjectGlobalLayout, ProjectGlobalWatchEvent, ROOT_SLOT, SetOperation, Slot, SlotId, StringId,
     SyncKind, Terminator, UnaryOp, ValueId, ValueLayout,
 };

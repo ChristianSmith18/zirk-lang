@@ -549,6 +549,7 @@ fn an_expired_handler_releases_its_slot_and_the_listener_keeps_serving() {
                     count: AtomicUsize::new(3),
                 };
                 let limits = Limits {
+                    reuse: false,
                     max_accepted: 3,
                     max_connections: 4,
                     max_handlers: 1,
