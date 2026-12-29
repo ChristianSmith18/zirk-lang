@@ -31,6 +31,11 @@ done
 arch="$(uname -m)"
 
 if [ -z "$bin_dir" ]; then
+    # The folder is named by the commit, so what is built must be that commit.
+    if [ -e "$root/.git" ]; then
+        git -C "$root" diff --quiet HEAD -- ||
+            fail "tracked files have uncommitted changes; commit them first"
+    fi
     (cd "$root" && cargo build --release -p zirk-cli -p zirk-lsp -p zirk-dap -p zirk-runtime)
     bin_dir="${CARGO_TARGET_DIR:-$root/target}/release"
     tools="zirk zirk-check zirk-lsp zirk-dap"
