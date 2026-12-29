@@ -113,11 +113,20 @@ fn json_codec_enum_instance(reference: &TypeRef, declaration: &EnumDecl) -> Opti
     Some(instance)
 }
 
-fn json_codec_schema_type(
+/// Appends a name to a shape: its length, a colon, and the name.
+fn json_codec_shape_name(name: &str) -> String {
+    format!("{}:{name}", name.len())
+}
+
+/// The shape a JSON value must have to become a value of this type, in the
+/// notation that `zirk_runtime_core::json_tape::Tape::matches` reads. A class
+/// with its own generated codec is only an object here, because that codec
+/// checks its fields.
+fn json_codec_shape(
     reference: &TypeRef,
     generated_types: &HashSet<String>,
     generated_enums: &HashMap<String, EnumDecl>,
-) -> Option<serde_json::Value> {
+) -> Option<String> {
     if reference.expression.is_some()
         || reference.value.is_some()
         || reference.function.is_some()
@@ -127,111 +136,64 @@ fn json_codec_schema_type(
     {
         return None;
     }
+    let shape = |reference: &TypeRef| json_codec_shape(reference, generated_types, generated_enums);
     if reference.nullable {
         let mut inner = reference.clone();
         inner.nullable = false;
-        return Some(serde_json::json!({
-            "anyOf": [
-                json_codec_schema_type(&inner, generated_types, generated_enums)?,
-                {"type": "null"}
-            ]
-        }));
+        return Some(format!("?{}", shape(&inner)?));
     }
-    let base_schema = match reference.name.as_str() {
-        "String" | "Char" => serde_json::json!({"type": "string"}),
-        "Boolean" => serde_json::json!({"type": "boolean"}),
+    Some(match reference.name.as_str() {
+        "String" | "Char" => "s".into(),
+        "Boolean" => "b".into(),
         "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64"
-        | "BigInt" => serde_json::json!({"type": "integer"}),
-        "Float32" | "Float64" | "Float128" | "Decimal" => {
-            serde_json::json!({"type": "number"})
+        | "BigInt" => "i".into(),
+        "Float32" | "Float64" | "Float128" | "Decimal" => "n".into(),
+        "List" | "Array" | "Set" if reference.arguments.len() == 1 => {
+            format!("[{}", shape(&reference.arguments[0])?)
         }
-        "List" | "Array" if reference.arguments.len() == 1 => serde_json::json!({
-            "type": "array",
-            "items": json_codec_schema_type(&reference.arguments[0], generated_types, generated_enums)?
-        }),
-        "Set" if reference.arguments.len() == 1 => serde_json::json!({
-            "type": "array",
-            "items": json_codec_schema_type(&reference.arguments[0], generated_types, generated_enums)?
-        }),
-        "Map" if reference.arguments.len() == 2 => serde_json::json!({
-            "type": "array",
-            "items": {
-                "type": "array",
-                "prefixItems": [
-                    json_codec_schema_type(&reference.arguments[0], generated_types, generated_enums)?,
-                    json_codec_schema_type(&reference.arguments[1], generated_types, generated_enums)?
-                ],
-                "items": false,
-                "minItems": 2,
-                "maxItems": 2
-            }
-        }),
-        name if generated_types.contains(name) => serde_json::json!({"type": "object"}),
+        "Map" if reference.arguments.len() == 2 => format!(
+            "m{}{}",
+            shape(&reference.arguments[0])?,
+            shape(&reference.arguments[1])?
+        ),
+        name if generated_types.contains(name) => "o".into(),
         name if generated_enums.contains_key(name) => {
             let enum_decl = json_codec_enum_instance(reference, &generated_enums[name])?;
-            if enum_decl
+            let has_payload = enum_decl
                 .variants
                 .iter()
-                .all(|variant| variant.associated.is_empty())
-            {
-                serde_json::json!({
-                    "type": "string",
-                    "enum": enum_decl.variants.iter().map(|variant| &variant.name.name).collect::<Vec<_>>()
-                })
-            } else {
-                let alternatives = enum_decl
-                    .variants
-                    .iter()
-                    .map(|variant| {
-                        let tag = serde_json::json!({"const": variant.name.name});
-                        if variant.associated.is_empty() {
-                            Some(serde_json::json!({
-                                "type": "object",
-                                "properties": {"$variant": tag},
-                                "required": ["$variant"],
-                                "additionalProperties": false
-                            }))
-                        } else {
-                            let mut properties = serde_json::Map::new();
-                            let mut required = Vec::new();
-                            for field in &variant.associated {
-                                let schema = json_codec_schema_type(
-                                    &field.ty,
-                                    generated_types,
-                                    generated_enums,
-                                )?;
-                                properties.insert(field.name.name.clone(), schema);
-                                required.push(field.name.name.clone());
-                            }
-                            Some(serde_json::json!({
-                                "type": "object",
-                                "properties": {
-                                    "$variant": tag,
-                                    "$payload": {
-                                        "type": "object",
-                                        "properties": properties,
-                                        "required": required,
-                                        "additionalProperties": false
-                                    }
-                                },
-                                "required": ["$variant", "$payload"],
-                                "additionalProperties": false
-                            }))
-                        }
-                    })
-                    .collect::<Option<Vec<_>>>()?;
-                serde_json::json!({"oneOf": alternatives})
+                .any(|variant| !variant.associated.is_empty());
+            let kind = if has_payload { 'v' } else { 'e' };
+            let mut result = format!("{kind}{};", enum_decl.variants.len());
+            for variant in &enum_decl.variants {
+                result.push_str(&json_codec_shape_name(&variant.name.name));
+                if !has_payload {
+                    continue;
+                }
+                if variant.associated.is_empty() {
+                    result.push('0');
+                    continue;
+                }
+                result.push_str(&format!("1{};", variant.associated.len()));
+                for field in &variant.associated {
+                    result.push('!');
+                    result.push_str(&json_codec_shape_name(&field.name.name));
+                    result.push_str(&shape(&field.ty)?);
+                }
             }
+            result
         }
         _ => return None,
-    };
-    Some(base_schema)
+    })
 }
 
+/// Writes the statements that declare `target` from the JSON value at `node`, a
+/// variable with its position in `__json_document`. The value was already found
+/// to have the shape of `reference`.
 #[allow(clippy::too_many_arguments)] // Recursive codec generation threads one shared output and ID counter.
 fn json_codec_decode_code(
     reference: &TypeRef,
-    input: &str,
+    node: &str,
     target: &str,
     generated_types: &HashSet<String>,
     generated_enums: &HashMap<String, EnumDecl>,
@@ -240,101 +202,77 @@ fn json_codec_decode_code(
     field_name: &str,
 ) -> Option<()> {
     let ty = json_codec_type_source(reference)?;
-    if reference.nullable {
-        let mut inner = reference.clone();
-        inner.nullable = false;
-        let raw = format!("__json_raw_{}", *next_id);
-        let decoded = format!("__json_unwrapped_{}", *next_id);
-        *next_id += 1;
-        output.push_str(&format!(
-            "inmut {raw}: Dynamic = {input};\nmut {target}: {ty} = null;\nif JSON.stringify({raw}) != \"null\" {{\n"
-        ));
+    let id = *next_id;
+    *next_id += 1;
+    let mut decode = |reference: &TypeRef, node: &str, target: &str, output: &mut String| {
         json_codec_decode_code(
-            &inner,
-            &raw,
-            &decoded,
+            reference,
+            node,
+            target,
             generated_types,
             generated_enums,
             output,
             next_id,
             field_name,
-        )?;
+        )
+    };
+    if reference.nullable {
+        let mut inner = reference.clone();
+        inner.nullable = false;
+        let decoded = format!("__json_unwrapped_{id}");
+        output.push_str(&format!(
+            "mut {target}: {ty} = null;\nif JSON.__codec_kind(__json_document, {node}) != 0 {{\n"
+        ));
+        decode(&inner, node, &decoded, output)?;
         output.push_str(&format!("{target} = {decoded};\n}}\n"));
         return Some(());
     }
 
     if matches!(reference.name.as_str(), "List" | "Array" | "Set") && reference.arguments.len() == 1
     {
-        let raw = format!("__json_items_{}", *next_id);
-        let item = format!("__json_item_{}", *next_id);
-        let converted = format!("__json_converted_{}", *next_id);
-        let index = format!("__json_index_{}", *next_id);
-        *next_id += 1;
+        let item = format!("__json_item_{id}");
+        let converted = format!("__json_converted_{id}");
+        let index = format!("__json_index_{id}");
+        let store = match reference.name.as_str() {
+            "Array" => {
+                output.push_str(&format!(
+                    "mut {target}: {ty} = Array(JSON.__codec_length(__json_document, {node}));\nmut {index}: Int32 = 0;\n"
+                ));
+                format!("{target}[{index}] = {converted};\n{index} += 1;\n")
+            }
+            collection => {
+                output.push_str(&format!("mut {target}: {ty} = {collection}();\n"));
+                format!("{target}.add({converted});\n")
+            }
+        };
         output.push_str(&format!(
-            "inmut {raw}: List<Dynamic> = {input} as List<Dynamic>;\n"
+            "mut {item}: UInt64 = JSON.__codec_child(__json_document, {node});\nwhile {item} != 0 {{\n"
         ));
-        if reference.name == "Array" {
-            output.push_str(&format!(
-                "mut {target}: {ty} = Array({raw}.length);\nmut {index}: Int32 = 0;\n"
-            ));
-        } else if reference.name == "Set" {
-            output.push_str(&format!("mut {target}: {ty} = Set();\n"));
-        } else {
-            output.push_str(&format!("mut {target}: {ty} = List();\n"));
-        }
-        output.push_str(&format!("for {item} in {raw} {{\n"));
-        json_codec_decode_code(
-            &reference.arguments[0],
-            &item,
-            &converted,
-            generated_types,
-            generated_enums,
-            output,
-            next_id,
-            field_name,
-        )?;
-        if reference.name == "Array" {
-            output.push_str(&format!(
-                "{target}[{index}] = {converted};\n{index} += 1;\n"
-            ));
-        } else {
-            output.push_str(&format!("{target}.add({converted});\n"));
-        }
-        output.push_str("}\n");
+        decode(&reference.arguments[0], &item, &converted, output)?;
+        output.push_str(&format!(
+            "{store}{item} = JSON.__codec_next(__json_document, {item});\n}}\n"
+        ));
         return Some(());
     }
 
     if reference.name == "Map" && reference.arguments.len() == 2 {
-        let raw = format!("__json_map_items_{}", *next_id);
-        let pair = format!("__json_map_pair_{}", *next_id);
-        let key = format!("__json_map_key_{}", *next_id);
-        let value = format!("__json_map_value_{}", *next_id);
-        let entry = format!("__json_map_entry_{}", *next_id);
-        *next_id += 1;
+        let pair = format!("__json_map_pair_{id}");
+        let key_node = format!("__json_map_key_node_{id}");
+        let value_node = format!("__json_map_value_node_{id}");
+        let key = format!("__json_map_key_{id}");
+        let value = format!("__json_map_value_{id}");
         output.push_str(&format!(
-            "inmut {raw}: List<Dynamic> = {input} as List<Dynamic>;\nmut {target}: {ty} = Map();\nfor {pair} in {raw} {{\ninmut {entry}: List<Dynamic> = {pair} as List<Dynamic>;\n"
+            "mut {target}: {ty} = Map();\n\
+             mut {pair}: UInt64 = JSON.__codec_child(__json_document, {node});\n\
+             while {pair} != 0 {{\n\
+             inmut {key_node}: UInt64 = JSON.__codec_child(__json_document, {pair});\n\
+             inmut {value_node}: UInt64 = JSON.__codec_next(__json_document, {key_node});\n"
         ));
-        json_codec_decode_code(
-            &reference.arguments[0],
-            &format!("{entry}[0]"),
-            &key,
-            generated_types,
-            generated_enums,
-            output,
-            next_id,
-            field_name,
-        )?;
-        json_codec_decode_code(
-            &reference.arguments[1],
-            &format!("{entry}[1]"),
-            &value,
-            generated_types,
-            generated_enums,
-            output,
-            next_id,
-            field_name,
-        )?;
-        output.push_str(&format!("{target}.set({key}, {value});\n}}\n"));
+        decode(&reference.arguments[0], &key_node, &key, output)?;
+        decode(&reference.arguments[1], &value_node, &value, output)?;
+        output.push_str(&format!(
+            "{target}.set({key}, {value});\n{pair} = JSON.__codec_next(__json_document, {pair});\n}}\n"
+        ));
         return Some(());
     }
 
@@ -343,16 +281,15 @@ fn json_codec_decode_code(
         .and_then(|declaration| json_codec_enum_instance(reference, declaration))
     {
         let first = enum_decl.variants.first()?;
-        let raw = format!("__json_enum_name_{}", *next_id);
-        let matched = format!("__json_enum_matched_{}", *next_id);
-        *next_id += 1;
+        let raw = format!("__json_enum_name_{id}");
         let has_payload = enum_decl
             .variants
             .iter()
             .any(|variant| !variant.associated.is_empty());
         if !has_payload {
+            let matched = format!("__json_enum_matched_{id}");
             output.push_str(&format!(
-                "inmut {raw}: String = {input} as String;\nmut {target}: {ty} = {ty}.{};\nmut {matched}: Boolean = {raw} == \"{}\";\n",
+                "inmut {raw}: String = JSON.__codec_text(__json_document, {node});\nmut {target}: {ty} = {ty}.{};\nmut {matched}: Boolean = {raw} == \"{}\";\n",
                 first.name.name, first.name.name
             ));
             for variant in enum_decl.variants.iter().skip(1) {
@@ -361,82 +298,76 @@ fn json_codec_decode_code(
                     variant.name.name, variant.name.name
                 ));
             }
-        } else {
             output.push_str(&format!(
-                "inmut {raw}: String = JSON.pointer({input}, \"/$variant\") as String;\nmut {target}: {ty};\nmatch {raw} {{\n"
-            ));
-            for variant in &enum_decl.variants {
-                let pattern = &variant.name.name;
-                if variant.associated.is_empty() {
-                    output.push_str(&format!(
-                        "\"{pattern}\" => {{ {target} = {}.{pattern}; }}\n",
-                        reference.name
-                    ));
-                } else {
-                    let mut arguments = Vec::new();
-                    let mut branch = String::new();
-                    for field in &variant.associated {
-                        let field_target = format!("__json_enum_{}_{}", *next_id, field.name.name);
-                        *next_id += 1;
-                        let pointer = format!(
-                            "/$payload/{}",
-                            field.name.name.replace('~', "~0").replace('/', "~1")
-                        );
-                        json_codec_decode_code(
-                            &field.ty,
-                            &format!("JSON.pointer({input}, \"{pointer}\")"),
-                            &field_target,
-                            generated_types,
-                            generated_enums,
-                            &mut branch,
-                            next_id,
-                            field_name,
-                        )?;
-                        arguments.push(field_target);
-                    }
-                    output.push_str(&format!(
-                        "\"{pattern}\" => {{\n{branch}{target} = {}.{pattern}({});\n}}\n",
-                        reference.name,
-                        arguments.join(", "),
-                        branch = branch
-                    ));
-                }
-            }
-            output.push_str(&format!(
-                "_ => {{ throw JsonConversionError(\"field `{field_name}` has an unknown enum variant\"); }}\n}}\n"
+                "if !{matched} {{ throw JsonConversionError(\"field `{field_name}` has an unknown enum variant\"); }}\n"
             ));
             return Some(());
         }
+        let payload = format!("__json_enum_payload_{id}");
         output.push_str(&format!(
-            "if !{matched} {{ throw JsonConversionError(\"field `{field_name}` has an unknown enum variant\"); }}\n"
+            "inmut {raw}: String = JSON.__codec_text(__json_document, JSON.__codec_field(__json_document, {node}, \"$variant\"));\n\
+             inmut {payload}: UInt64 = JSON.__codec_field(__json_document, {node}, \"$payload\");\n\
+             mut {target}: {ty};\nmatch {raw} {{\n"
+        ));
+        for variant in &enum_decl.variants {
+            let pattern = &variant.name.name;
+            if variant.associated.is_empty() {
+                output.push_str(&format!(
+                    "\"{pattern}\" => {{ {target} = {}.{pattern}; }}\n",
+                    reference.name
+                ));
+                continue;
+            }
+            output.push_str(&format!("\"{pattern}\" => {{\n"));
+            let mut arguments = Vec::new();
+            for field in &variant.associated {
+                let name = &field.name.name;
+                let field_target = format!("__json_enum_{id}_{name}");
+                let field_node = format!("__json_enum_node_{id}_{name}");
+                output.push_str(&format!(
+                    "inmut {field_node}: UInt64 = JSON.__codec_field(__json_document, {payload}, \"{name}\");\n"
+                ));
+                decode(&field.ty, &field_node, &field_target, output)?;
+                arguments.push(field_target);
+            }
+            output.push_str(&format!(
+                "{target} = {}.{pattern}({});\n}}\n",
+                reference.name,
+                arguments.join(", ")
+            ));
+        }
+        output.push_str(&format!(
+            "_ => {{ throw JsonConversionError(\"field `{field_name}` has an unknown enum variant\"); }}\n}}\n"
         ));
         return Some(());
     }
 
-    let expression = if generated_types.contains(&reference.name) {
-        format!("{}.decode_json({input})", reference.name)
-    } else if matches!(
-        reference.name.as_str(),
-        "Int8"
-            | "Int16"
-            | "Int32"
-            | "Int64"
-            | "UInt8"
-            | "UInt16"
-            | "UInt32"
-            | "UInt64"
-            | "BigInt"
-            | "Float32"
-            | "Float64"
-            | "Float128"
-            | "Decimal"
-    ) {
-        format!(
-            "match {}.parse(JSON.stringify({input})) {{ Ok(parsed) => parsed; Error(_) => {{ throw JsonConversionError(\"field `{field_name}` has an invalid numeric value\"); 0 as {}; }} }}",
-            reference.name, reference.name
-        )
-    } else {
-        format!("{input} as {ty}")
+    let expression = match reference.name.as_str() {
+        name if generated_types.contains(name) => {
+            format!("{name}.__decode_node(__json_document, {node})")
+        }
+        "Int8" | "Int16" | "Int32" | "Int64" | "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
+            let width = reference.name.to_ascii_lowercase();
+            output.push_str(&format!(
+                "if !JSON.__codec_fits_{width}(__json_document, {node}) {{ throw JsonConversionError(\"field `{field_name}` has an invalid numeric value\"); }}\n"
+            ));
+            format!("JSON.__codec_{width}(__json_document, {node})")
+        }
+        "BigInt" | "Float32" | "Float64" | "Float128" | "Decimal" => format!(
+            "match {name}.parse(JSON.__codec_text(__json_document, {node})) {{ Ok(parsed) => parsed; Error(_) => {{ throw JsonConversionError(\"field `{field_name}` has an invalid numeric value\"); 0 as {name}; }} }}",
+            name = reference.name
+        ),
+        "String" => format!("JSON.__codec_text(__json_document, {node})"),
+        // The number of `Kind::True`.
+        "Boolean" => format!("JSON.__codec_kind(__json_document, {node}) == 2"),
+        "Char" => {
+            let raw = format!("__json_character_{id}");
+            output.push_str(&format!(
+                "inmut {raw}: String = JSON.__codec_text(__json_document, {node});\nif {raw}.length != 1 {{ throw JsonConversionError(\"field `{field_name}` is not a single character\"); }}\n"
+            ));
+            format!("{raw}[0]")
+        }
+        _ => return None,
     };
     output.push_str(&format!("inmut {target}: {ty} = {expression};\n"));
     Some(())
@@ -6120,8 +6051,7 @@ impl<'a> Checker<'a> {
                         ));
                         break;
                     };
-                    if json_codec_schema_type(&field.ty, generated_types, generated_enums).is_none()
-                    {
+                    if json_codec_shape(&field.ty, generated_types, generated_enums).is_none() {
                         unsupported = Some((
                             field.name.name.clone(),
                             "this field type has no generated JSON validation and conversion yet",
@@ -6161,7 +6091,7 @@ impl<'a> Checker<'a> {
 
                 // Immutable defaults cannot be applied after construction. The
                 // derived codec therefore adds a private-shape constructor
-                // overload that receives the codec witness and raw JSON values,
+                // overload that receives the document and where each value is,
                 // decodes supplied values inside the constructor, and evaluates
                 // the original initializer only when the property is absent.
                 let immutable_default_fields = class
@@ -6175,28 +6105,17 @@ impl<'a> Checker<'a> {
                     .collect::<Vec<_>>();
                 let uses_immutable_default_constructor = !immutable_default_fields.is_empty();
 
-                let mut schema_properties = serde_json::Map::new();
-                let mut required_properties = Vec::new();
-                for field in class.fields.iter().filter(|field| !field.is_static) {
-                    let schema =
-                        json_codec_schema_type(&field.ty, generated_types, generated_enums)
-                            .expect("field schema was checked above");
-                    schema_properties.insert(field.name.name.clone(), schema);
-                    if field.default.is_none() {
-                        required_properties.push(field.name.name.clone());
-                    }
+                let instance_fields = || class.fields.iter().filter(|field| !field.is_static);
+                let mut shape = format!("{{{};", instance_fields().count());
+                for field in instance_fields() {
+                    shape.push(if field.default.is_none() { '!' } else { '~' });
+                    shape.push_str(&json_codec_shape_name(&field.name.name));
+                    shape.push_str(
+                        &json_codec_shape(&field.ty, generated_types, generated_enums)
+                            .expect("field shape was checked above"),
+                    );
                 }
-                let schema = serde_json::json!({
-                    "type": "object",
-                    "properties": schema_properties,
-                    "required": required_properties
-                });
-                let schema_document =
-                    serde_json::to_string(&schema).expect("generated JSON Schema is serializable");
-                let schema_literal = serde_json::to_string(&schema_document)
-                    .expect("generated JSON Schema string is serializable")
-                    .replace('{', "\\{")
-                    .replace('}', "\\}");
+                let shape = shape.replace('{', "\\{");
 
                 let decode_argument_names = fields
                     .iter()
@@ -6211,12 +6130,13 @@ impl<'a> Checker<'a> {
                     .enumerate()
                     .filter(|(_, (_, _, _, has_default))| !has_default)
                     .map(|(index, (name, _, field_type, _))| {
-                        let pointer = format!("/{}", name.replace('~', "~0").replace('/', "~1"));
-                        let field_expression = format!("JSON.pointer(value, \"{pointer}\")");
-                        let mut code = String::new();
+                        let node = format!("__json_node_{index}");
+                        let mut code = format!(
+                            "inmut {node}: UInt64 = JSON.__codec_field(__json_document, __json_node, \"{name}\");\n"
+                        );
                         json_codec_decode_code(
                             field_type,
-                            &field_expression,
+                            &node,
                             &format!("__json_field_{index}"),
                             generated_types,
                             generated_enums,
@@ -6241,12 +6161,14 @@ impl<'a> Checker<'a> {
                         {
                             return String::new();
                         }
-                        let pointer = format!("/{}", name.replace('~', "~0").replace('/', "~1"));
+                        let node = format!("__json_node_{index}");
                         let target = format!("__json_optional_field_{index}");
-                        let mut code = format!("if JSON.has_pointer(value, \"{pointer}\") {{\n");
+                        let mut code = format!(
+                            "inmut {node}: UInt64 = JSON.__codec_field(__json_document, __json_node, \"{name}\");\nif {node} != 0 {{\n"
+                        );
                         json_codec_decode_code(
                             field_type,
-                            &format!("JSON.pointer(value, \"{pointer}\")"),
+                            &node,
                             &target,
                             generated_types,
                             generated_enums,
@@ -6272,11 +6194,14 @@ impl<'a> Checker<'a> {
                         .unwrap_or(0)
                         + 1;
                     let mut constructor_params = (0..marker_count)
-                        .map(|index| format!("__json_marker_{index}: Dynamic"))
+                        .map(|index| match index {
+                            0 => "__json_document: Dynamic".to_owned(),
+                            _ => format!("__json_marker_{index}: Dynamic"),
+                        })
                         .collect::<Vec<_>>();
                     let mut constructor_body = String::new();
                     let mut constructor_call_args = (0..marker_count)
-                        .map(|_| "value".to_owned())
+                        .map(|_| "__json_document".to_owned())
                         .collect::<Vec<_>>();
                     for (index, (field_name, field_type, _, has_default)) in
                         fields.iter().enumerate()
@@ -6292,16 +6217,11 @@ impl<'a> Checker<'a> {
                     let mut constructor_decode_id = next_optional_decode_id;
                     for (index, field) in immutable_default_fields.iter().enumerate() {
                         let raw = format!("__json_default_raw_{index}");
-                        let present = format!("__json_default_present_{index}");
-                        let pointer =
-                            format!("/{}", field.name.name.replace('~', "~0").replace('/', "~1"));
-                        constructor_params.push(format!("{raw}: Dynamic"));
-                        constructor_params.push(format!("{present}: Boolean"));
+                        constructor_params.push(format!("{raw}: UInt64"));
                         constructor_call_args.push(format!(
-                            "if JSON.has_pointer(value, \"{pointer}\") {{ JSON.pointer(value, \"{pointer}\") }} else {{ value }}"
+                            "JSON.__codec_field(__json_document, __json_node, \"{}\")",
+                            field.name.name
                         ));
-                        constructor_call_args
-                            .push(format!("JSON.has_pointer(value, \"{pointer}\")"));
                         let decoded = format!("__json_default_decoded_{index}");
                         let mut decode_body = String::new();
                         json_codec_decode_code(
@@ -6321,7 +6241,7 @@ impl<'a> Checker<'a> {
                             .span();
                         let default_expression = checker.sources.file(default.file).slice(default);
                         constructor_body.push_str(&format!(
-                            "if {present} {{\n{decode_body}this.{field_name} = {decoded};\n}} else {{\nthis.{field_name} = {default_expression};\n}}\n",
+                            "if {raw} != 0 {{\n{decode_body}this.{field_name} = {decoded};\n}} else {{\nthis.{field_name} = {default_expression};\n}}\n",
                             field_name = field.name.name
                         ));
                     }
@@ -6370,8 +6290,14 @@ impl<'a> Checker<'a> {
                          return {name}.decode_json(value);\n\
                      }}\n\
                      static decode_json(value: Dynamic): {name} throws JsonConversionError {{\n\
-                         inmut __json_issues: List<Dynamic> = JSON.validate(value, {schema_literal});\n\
-                         if __json_issues.length > 0 {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
+                         return {name}.__decode_node(JSON.__codec_index(value), 0);\n\
+                     }}\n\
+                     #override\n\
+                     __decode_document(document: String): {name} throws JsonConversionError {{\n\
+                         return {name}.__decode_node(JSON.__codec_read(document), 0);\n\
+                     }}\n\
+                     static __decode_node(__json_document: Dynamic, __json_node: UInt64): {name} throws JsonConversionError {{\n\
+                         if !JSON.__codec_matches(__json_document, __json_node, \"{shape}\") {{ throw JsonConversionError(\"JSON value does not match the declared `{name}` fields\"); }}\n\
                          {decode_field_bindings}\n\
                          {construct_instance}\n\
                          return __json_instance;\n\
@@ -6419,7 +6345,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 4 {
+                if generated_sink.has_errors() || generated_class.methods.len() != 6 {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -32840,6 +32766,8 @@ impl<'a> Checker<'a> {
         let class_name = readable_view_names(class.name.clone());
         let Some(method) = class.method(&field.name.name).cloned() else {
             if self.decorator_expansion_mode && self.decorated_class_ids.contains(&id) {
+                self.decorator_provisional_member_accesses
+                    .insert(field.span);
                 for arg in &expr.args {
                     self.check_expr(&arg.value);
                 }

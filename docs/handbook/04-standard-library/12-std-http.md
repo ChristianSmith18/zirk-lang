@@ -124,8 +124,11 @@ behavior belong in packages built on this module.
 > enforced by `TLSListener`. `HTTPServer.serve_forever(listener, handler)`,
 > `HTTPRouter.serve_forever(listener)` and `serve_tls_forever(listener)` accept
 > connections until their owner task is cancelled. Each connection runs on its
-> own task, TLS handshake included, and handles one request, so an idle or
-> failing peer delays nobody else. Without `HTTPServerOptions`, at most 128
+> own task, TLS handshake included, so an idle or failing peer delays nobody
+> else. These methods, and those that take an `HTTPServerControl`, keep an
+> HTTP/1.1 connection open for further requests; see
+> [Kept connections](#kept-connections). The finite methods answer one request
+> per connection. Without `HTTPServerOptions`, at most 128
 > connections are open, 4 handlers run at once, a peer has 10 seconds to send
 > its request headers, and a shutdown drains for 30 seconds. Handlers may
 > interleave wherever they suspend, including when they share captured mutable
@@ -150,8 +153,9 @@ behavior belong in packages built on this module.
 > (default 10000) to send its request headers. Independently of these options,
 > a server gives a peer 60 seconds in total to send a request body and 60
 > seconds to take a response; each chunk of a streaming response must be taken
-> within 60 seconds. A connection that carries several requests, and HTTP/3,
-> apply the 60 seconds to each piece of a response instead; see
+> within 60 seconds. HTTP/3, and a connection that carries several requests,
+> apply the 60 seconds to each piece of a response instead. The second kind also
+> closes when its peer falls 60 seconds behind a rate of 16 KiB per second; see
 > [Server limits](#server-limits). `HTTPRouter` provides matching TCP, TLS, and
 > `serve_http3` wrappers. The control is shareable across structured tasks;
 > repeated `request_shutdown()` calls are idempotent. It wakes a pending TCP/TLS
@@ -1582,6 +1586,33 @@ form data, uploads, routes, and active protocol streams. `HTTPServerOptions`
 adjusts the connection, request, concurrency and drain limits of the controlled
 serving methods. Finite serving methods take the number of accepted requests or
 streams in their `max_requests` arguments.
+
+### Kept connections
+
+`serve_forever`, `serve_tls_forever`, `serve_until_shutdown` and
+`serve_tls_until_shutdown` answer the requests of an HTTP/1.1 connection one
+after another, in the order they arrive. The handler needs no change. Every
+request passes the same checks and limits as the first one. A TLS connection
+that negotiated HTTP/2 through these methods still carries one request.
+
+A connection closes after a response when:
+
+- the client asked for it with `Connection: close`, or uses HTTP/1.0 without
+  asking to keep it;
+- the request was refused, or its handler ran past its time;
+- the request had a `Transfer-Encoding` or `Upgrade` field, or line endings
+  other than CRLF. Only a request whose length was declared leaves no doubt
+  about where the next one starts;
+- it has carried 1000 requests;
+- `max_requests` has no requests left for it. Requests are counted, not
+  connections, and a peer that leaves an admitted request unused gives it back.
+
+An idle connection closes when the next request's headers have not arrived
+within the header time (`header_timeout_ms`, 10 seconds by default). A shutdown
+closes idle connections at once. While `max_connections` connections are open, a
+connection that has been quiet for 50 milliseconds gives up its place, and a
+busy one does so after 64 requests, so kept connections do not lock other
+clients out.
 
 ### Server limits
 
