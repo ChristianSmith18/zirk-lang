@@ -18,6 +18,10 @@ fn main(): Void {
     inmut::strict lock: RwLock<Int32> = RwLock(1);
     lock.write((value: Int32): Void => { value = value + 1; });
     stdout.println(lock.read((value: Int32): Int32 => value));
+    // Readers that left no longer hold back a writer.
+    stdout.println(lock.read((value: Int32): Int32 => value));
+    lock.write((value: Int32): Void => { value = value + 1; });
+    stdout.println(lock.read((value: Int32): Int32 => value));
     try {
         lock.write((value: Int32): Void => { value = value + 2147483647; });
     } catch ArithmeticOverflowError(error) {
