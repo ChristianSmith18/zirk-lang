@@ -239,7 +239,10 @@ checked view. Empty `reduce` without an initial value returns
 
 Sorting is stable by default. `sort_by` extracts a key; `sort_with` accepts an
 advanced comparator; `sort_unstable` explicitly trades stability for an
-implementation advantage. `Range` always has a finite end—there is no
+implementation advantage. Sorting works on a copy and writes the
+collection once the order is complete: a comparator that raises or is cancelled
+leaves it as it was, and changes a comparator makes to it are replaced by the
+sorted elements, up to the length it has then. `Range` always has a finite end—there is no
 `Range.from(0)`—and equality compares its definition.
 
 Pure CPU iteration does not suspend or check cancellation magically. Use an

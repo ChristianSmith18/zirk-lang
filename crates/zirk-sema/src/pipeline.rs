@@ -56,6 +56,9 @@ const EAGER_METHODS: &[&str] = &[
 
 const CONVERSIONS: &[&str] = &["to_list", "to_array", "to_set", "to_map"];
 
+/// The in-place sorts of `Array` and `List`.
+const SORTS: &[&str] = &["sort", "sort_unstable", "sort_by", "sort_with"];
+
 /// The collection family of a type, as the pipeline function names spell it.
 fn collection_family(base: Base) -> Option<&'static str> {
     Some(match base {
@@ -213,7 +216,8 @@ impl Checker<'_> {
                     || (family == "map"
                         && matches!(name, "filter" | "map_values" | "get_or_insert_with"))
                     || (sequence && EAGER_METHODS.contains(&name))
-                    || (matches!(family, "array" | "list") && matches!(name, "sort_with" | "fill"))
+                    || (matches!(family, "array" | "list")
+                        && (SORTS.contains(&name) || name == "fill"))
                     || (family == "list" && matches!(name, "remove_at" | "splice" | "clear"))
                     || (matches!(family, "array" | "list") && name == "view")
                     || (matches!(family, "array" | "list" | "deque") && name == "windows_view")
@@ -224,7 +228,10 @@ impl Checker<'_> {
         if !known || !self.pipeline_declares("__zirk_iter_map") || name == "remainder" {
             return None;
         }
-        self.mark_suspend_unknown();
+        // A natural order runs no code of the program's.
+        if !matches!(name, "sort" | "sort_unstable") {
+            self.mark_suspend_unknown();
+        }
 
         if expr.args.iter().any(|argument| argument.name.is_some()) {
             self.error(
@@ -235,7 +242,10 @@ impl Checker<'_> {
                 None,
             );
         }
-        let mutates = matches!(name, "fill" | "remove_at" | "splice" | "clear");
+        let mutates = matches!(
+            name,
+            "fill" | "remove_at" | "splice" | "clear" | "sort_unstable"
+        );
         if mutates
             && let Some((root_name, Mutability::Strict)) =
                 self.root_binding_mutability(&field.object)
@@ -428,6 +438,16 @@ impl Checker<'_> {
                 has_natural_order(element) || self.collection_hash_eq(element).is_some(),
                 "an element type with equality",
             ),
+            "sort" | "sort_unstable" if !has_natural_order(element) => {
+                self.error(
+                    codes::TYPE_MISMATCH,
+                    span,
+                    format!("`{name}` requires an element type with a natural ordering"),
+                    "use `sort_by` with an explicit comparator",
+                    None,
+                );
+                return false;
+            }
             _ if function.ends_with("to_map") => {
                 let pair = matches!(element.base, Base::Tuple(id)
                     if self.tuple_types[id as usize].elements.len() == 2);
