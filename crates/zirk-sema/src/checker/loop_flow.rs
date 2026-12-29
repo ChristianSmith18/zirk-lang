@@ -27,6 +27,27 @@ pub(super) struct LoopFrame {
     back_edge: Option<HashMap<FlowPath, Option<Type>>>,
 }
 
+/// The narrowings a `try` body starts with. A throw can leave it after any
+/// write, on a path the states that fall through do not show.
+pub(super) struct TryFrame {
+    facts: Vec<(FlowPath, Type)>,
+    broken: Vec<FlowPath>,
+}
+
+impl TryFrame {
+    pub(super) fn new(state: &FlowState) -> Self {
+        Self {
+            facts: state.narrowed(),
+            broken: Vec::new(),
+        }
+    }
+
+    /// The narrowings that do not hold wherever the body may be left from.
+    pub(super) fn broken(self) -> Vec<FlowPath> {
+        self.broken
+    }
+}
+
 /// What checking a body adds to, so that checking it again starts clean.
 struct Mark {
     diagnostics: usize,
@@ -176,6 +197,31 @@ impl Checker<'_> {
         }
         for (fact, value) in writes {
             self.flow_state.record_write(fact, value);
+        }
+        self.record_try_write(path, value);
+    }
+
+    fn record_try_write(&mut self, path: &FlowPath, value: Option<Type>) {
+        let mut broken = Vec::new();
+        for (frame, try_frame) in self.tries.iter().enumerate() {
+            for (fact, ty) in &try_frame.facts {
+                if fact == path {
+                    broken.push((frame, fact.clone(), Some((*ty, value))));
+                } else if FlowState::replaces(path, fact) {
+                    broken.push((frame, fact.clone(), None));
+                }
+            }
+        }
+        for (frame, fact, types) in broken {
+            let keeps = match types {
+                Some((narrowed, Some(written))) => {
+                    self.assignable_relation(narrowed, written).unwrap_or(false)
+                }
+                _ => false,
+            };
+            if !keeps {
+                self.tries[frame].broken.push(fact);
+            }
         }
     }
 

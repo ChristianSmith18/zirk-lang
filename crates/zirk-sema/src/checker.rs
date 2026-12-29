@@ -2834,6 +2834,7 @@ struct Checker<'a> {
     /// Zero means `break` and `continue` have nothing to jump out of.
     loop_depth: u32,
     loops: Vec<loop_flow::LoopFrame>,
+    tries: Vec<loop_flow::TryFrame>,
     /// Nested reusable closure bodies being checked. A capture cannot be
     /// transferred from a closure that may be invoked more than once.
     lambda_depth: u32,
@@ -4014,6 +4015,7 @@ impl<'a> Checker<'a> {
             in_constructor: false,
             loop_depth: 0,
             loops: Vec::new(),
+            tries: Vec::new(),
             lambda_depth: 0,
             concurrent_depth: 0,
             in_main_scope: false,
@@ -23581,11 +23583,19 @@ impl<'a> Checker<'a> {
         let jumps = self.loop_jumps();
 
         let outer_pending = std::mem::take(&mut self.pending_throws);
+        self.tries.push(loop_flow::TryFrame::new(&self.flow_state));
         let body_always_returns = self.check_block(&stmt.body);
+        let broken = self.tries.pop().expect("the frame pushed above").broken();
         let body_flow = self.flow_state.checkpoint();
         // A `catch` can be reached from anywhere in the body.
         let mut thrown_flow = body_flow.clone();
         thrown_flow.set_dead(false);
+        // What a `catch` can start from, before or after any write.
+        let mut entry_flow = incoming_flow.clone();
+        for path in &broken {
+            entry_flow.invalidate(path);
+            thrown_flow.invalidate(path);
+        }
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
         let mut exit_moves = vec![body_moves.clone()];
@@ -23641,8 +23651,8 @@ impl<'a> Checker<'a> {
             self.scopes
                 .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
             self.join_flow_states(
-                &incoming_flow,
-                &[incoming_flow.clone(), thrown_flow.clone()],
+                &entry_flow,
+                &[entry_flow.clone(), thrown_flow.clone()],
                 catch.span,
             );
             let previous_catch = self.catch_type.replace(ty);
@@ -23680,7 +23690,22 @@ impl<'a> Checker<'a> {
         if let Some(finally) = &stmt.finally {
             self.reject_outcome_in_finally(finally);
             let before = self.flow_state.take_written();
+            // A `finally` also runs while an exception leaves the body.
+            let narrowed: Vec<_> = broken
+                .iter()
+                .filter_map(|path| Some((path, self.flow_state.current(path)?)))
+                .collect();
+            for (path, _) in &narrowed {
+                self.flow_state.invalidate(path);
+            }
             self.check_block(finally);
+            // Past it, only the paths that did not throw go on.
+            for (path, ty) in narrowed {
+                // The `finally` may have written it, which says more.
+                if self.flow_state.current(path) == self.flow_state.declared(path) {
+                    self.flow_state.refine(path.clone(), ty);
+                }
+            }
             let added = self.flow_state.take_written();
             self.apply_finally_writes(jumps, &added);
             let mut written = before;

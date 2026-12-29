@@ -13966,3 +13966,30 @@ fn an_unknown_member_of_a_spawn_binding_is_reported() {
         assert!(output.contains(codes::UNKNOWN_MEMBER.as_str()), "{output}");
     }
 }
+
+#[test]
+fn a_narrowing_that_a_try_body_breaks_before_throwing_does_not_reach_its_handlers() {
+    let program = |handlers: &str, after: &str| {
+        format!(
+            "class E2 implements Throwable {{ construct() {{}} message(): String {{ return \"m\"; }} \
+             code(): String {{ return \"c\"; }} cause(): Error? {{ return null; }} \
+             stack_trace(): StackTrace {{ return StackTrace(); }} }}\n\
+             fn f(c: Boolean): Void throws E2 {{\n  mut x: String? = \"a\";\n  if x != null {{\n    \
+             try {{ if c {{ x = null; throw E2(); }} }} {handlers}\n    {after}\n  }}\n}}"
+        )
+    };
+    for (handlers, after) in [
+        ("catch E2(_) { inmut n = x.length; }", ""),
+        ("catch E2(_) {}", "inmut n = x.length;"),
+        ("finally { inmut n = x.length; }", ""),
+    ] {
+        let output = rejected(&program(handlers, after));
+        assert!(output.contains("length"), "{output}");
+    }
+    accepted(&program("catch E2(_) { return; }", "inmut n = x.length;"));
+    accepted(&program("finally {}", "inmut n = x.length;"));
+    accepted(
+        "fn f(): Void {\n  mut x: String? = \"a\";\n  if x != null {\n    \
+         try { mut y = x; } catch Throwable(_) { inmut n = x.length; }\n  }\n}",
+    );
+}
