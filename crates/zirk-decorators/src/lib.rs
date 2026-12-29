@@ -8078,6 +8078,8 @@ fn wrapper_template_file(
     if let Some(identity) = identity {
         file.set_identity(identity);
     }
+    // It also keeps reaching the private declarations of the original file.
+    file.set_generated_for(template_span.file);
     let generated = sources.add(file);
     files.insert(application_span, generated);
     generated
