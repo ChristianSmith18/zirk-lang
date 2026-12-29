@@ -477,12 +477,24 @@ pub(super) fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
         copy_block(&mut writer, &targets, block);
     }
 
+    let targets_copy = targets.copies;
     next.value = writer.next_value;
     next.block = writer.next_block;
     // The original stands as it was, so the plans of its loops still hold. A
     // marked block of turns that runs again there goes in through them too.
     for inner in &plan.fallback {
         apply(function, inner, next);
+    }
+    // So do the loops the copy holds as they were.
+    let again = plan
+        .again
+        .iter()
+        .map(|header| targets_copy[header])
+        .collect::<Vec<_>>();
+    if !again.is_empty() {
+        for inner in plans_at(function, &again) {
+            apply(function, &inner, next);
+        }
     }
 }
 

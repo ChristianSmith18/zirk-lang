@@ -58,6 +58,8 @@ pub(super) struct Plan {
     /// Versions of loops inside the unit for its original, which runs when the
     /// proof of the unit fails.
     pub(super) fallback: Vec<Plan>,
+    /// The headers of loops the copy holds as they are, to be versioned there.
+    pub(super) again: Vec<BlockId>,
     pub(super) span: Span,
 }
 
@@ -103,12 +105,31 @@ pub(super) struct Forest<'a> {
 
 /// The units of `function` that can be versioned.
 pub(super) fn plans(function: &Function) -> Vec<Plan> {
+    let Some((forest, roots)) = forest(function) else {
+        return Vec::new();
+    };
+    roots.iter().flat_map(|&root| forest.best(root)).collect()
+}
+
+/// The units of the loops of `function` that `headers` start.
+pub(super) fn plans_at(function: &Function, headers: &[BlockId]) -> Vec<Plan> {
+    let Some((forest, _)) = forest(function) else {
+        return Vec::new();
+    };
+    (0..forest.loops.len())
+        .filter(|&of| headers.contains(&forest.loops[of].header))
+        .flat_map(|of| forest.best(of))
+        .collect()
+}
+
+/// The loops of `function` and the ones that are inside no other.
+fn forest(function: &Function) -> Option<(Forest<'_>, Vec<usize>)> {
     if !function
         .blocks
         .iter()
         .any(|block| block.id == function.entry)
     {
-        return Vec::new();
+        return None;
     }
     // A pointer to a variable could write it behind the proof's back. A
     // closure cannot: it holds copies.
@@ -118,7 +139,7 @@ pub(super) fn plans(function: &Function) -> Vec<Plan> {
         .flat_map(|block| &block.instructions)
         .any(|instruction| matches!(instruction.kind, InstKind::PointerFromSlot(_)))
     {
-        return Vec::new();
+        return None;
     }
     let shape = Shape::new(function);
     let dominators = Dominators::new(function);
@@ -179,7 +200,7 @@ pub(super) fn plans(function: &Function) -> Vec<Plan> {
         predecessors,
         loops,
     };
-    roots.iter().flat_map(|&root| forest.best(root)).collect()
+    Some((forest, roots))
 }
 
 impl Forest<'_> {
@@ -190,13 +211,52 @@ impl Forest<'_> {
             .iter()
             .flat_map(|&child| self.best(child))
             .collect::<Vec<_>>();
-        match self.unit(of) {
+        match self.unit(of, false) {
             Some(mut plan) if inner.iter().all(|own| plan.covers(own)) => {
                 plan.fallback = self.fallback(&plan);
                 vec![plan]
             }
-            _ => inner,
+            _ => match self.around_conditional(of) {
+                Some(plan) => vec![plan],
+                None => inner,
+            },
         }
+    }
+
+    /// A unit of the loop `of` alone, when a loop inside it runs only in some
+    /// turns: what that one reads cannot be tested before them. The copy holds
+    /// the inner loops as they are, to be versioned there.
+    fn around_conditional(&self, of: usize) -> Option<Plan> {
+        let natural = &self.loops[of];
+        let conditional = natural.children.iter().any(|&child| {
+            !self
+                .dominators
+                .dominates(self.loops[child].header, natural.latch)
+        });
+        // The inner loops are written out twice more.
+        let size = natural
+            .blocks
+            .iter()
+            .map(|&id| self.shape.block(id).instructions.len())
+            .sum::<usize>();
+        if !conditional || size > FALLBACK_SIZE {
+            return None;
+        }
+        let mut plan = self.unit(of, true)?;
+        plan.again = natural
+            .children
+            .iter()
+            .map(|&child| self.loops[child].header)
+            .collect();
+        // The original keeps the versions of the innermost loops.
+        plan.fallback = (0..self.loops.len())
+            .filter(|&inner| {
+                let inner = &self.loops[inner];
+                inner.children.is_empty() && natural.blocks.contains(&inner.header)
+            })
+            .filter_map(|inner| self.unit(inner, false))
+            .collect();
+        Some(plan)
     }
 
     /// The versions the innermost loops of a unit have on their own. A proof
@@ -224,7 +284,7 @@ impl Forest<'_> {
                     .loops
                     .iter()
                     .position(|natural| natural.header == of.header)?;
-                self.unit(own)
+                self.unit(own, false)
             })
             .collect()
     }
@@ -252,9 +312,15 @@ impl Forest<'_> {
         )
     }
 
-    fn unit(&self, of: usize) -> Option<Plan> {
+    /// The proof of the loop `of` with every loop inside it, or, when `alone`,
+    /// of the loop by itself with those inside it left as they are.
+    fn unit(&self, of: usize, alone: bool) -> Option<Plan> {
         let shape = &self.shape;
-        let members = self.members(of)?;
+        let members = if alone {
+            vec![(&self.loops[of], None)]
+        } else {
+            self.members(of)?
+        };
         let outer = members[0].0;
         if members.len() > 1 {
             let size = outer
@@ -268,7 +334,7 @@ impl Forest<'_> {
         }
         // A loop with more than one latch is not one the unit knows.
         let inside = outer.blocks.iter().filter(|id| self.headers.contains(id));
-        if inside.count() != members.len() {
+        if !alone && inside.count() != members.len() {
             return None;
         }
 
@@ -412,7 +478,13 @@ impl Forest<'_> {
                 .filter(|(natural, _)| natural.blocks.contains(&id))
                 .map(|&(natural, _)| natural)
                 .min_by_key(|natural| natural.blocks.len())?;
-            if !self.dominators.dominates(id, innermost.latch) {
+            // Alone, the loop proves nothing of those inside it.
+            let held = alone
+                && self.loops[of]
+                    .children
+                    .iter()
+                    .any(|&child| self.loops[child].blocks.contains(&id));
+            if held || !self.dominators.dominates(id, innermost.latch) {
                 continue;
             }
             for (at, instruction) in shape.block(id).instructions.iter().enumerate() {
@@ -461,7 +533,10 @@ impl Forest<'_> {
             return None;
         }
 
-        self.cut(&mut loops, &members, &writes, &unchecked, &proven);
+        // A turn around a loop left as it is keeps its poll.
+        if !alone {
+            self.cut(&mut loops, &members, &writes, &unchecked, &proven);
+        }
         let span = shape.block(outer.header).instructions.first()?.span;
         Some(Plan {
             loops,
@@ -469,6 +544,7 @@ impl Forest<'_> {
             proven,
             unchecked,
             fallback: Vec::new(),
+            again: Vec::new(),
             span,
         })
     }

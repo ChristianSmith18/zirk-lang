@@ -5887,3 +5887,21 @@ fn the_original_of_a_unit_keeps_the_versions_of_its_long_inner_loops() {
     // Too large to be worth copying again.
     assert_eq!(versions(&nest("n", &"a[j] = a[j] + 1; ".repeat(40))), 1);
 }
+
+#[test]
+fn a_loop_around_a_conditional_one_is_proved_by_itself() {
+    let body = "for mut i: Int64 = 0; i < n; i++ { if b[i] == 0 { \
+                for mut j: Int64 = i; j < n; j++ { a[j] = 1; } } }";
+    // `b[i]` in the copy, and `a[j]` in the version of the inner loop both in
+    // the copy and in the original.
+    assert_eq!(of_body(body), 3);
+    // The outer loop polls in every turn; only the inner versions run in
+    // blocks.
+    assert_eq!(
+        polls_added(
+            "for mut i: Int64 = 0; i < n; i++ { if a[i] == 0 { \
+             for mut j: Int64 = 0; j < n; j++ { a[j] = 1; } } }"
+        ),
+        4
+    );
+}

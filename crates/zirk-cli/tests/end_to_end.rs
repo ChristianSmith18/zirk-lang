@@ -24221,6 +24221,43 @@ fn lagged(a: Array<Float64>, rows: Int64): Void {
     stdout.println("lagged {sum}");
 }
 
+// A digest of values up to the largest one of their type.
+fn folded(a: Array<Int64>): Int64 {
+    mut d: Int64 = 0;
+    for mut i: Int64 = 0; i < a.length; i++ { d = (d % 1000003) * 31 + a[i] % 1000003; }
+    return d;
+}
+
+// The inner loop runs only in some turns, so the outer one is proved alone.
+fn marks(a: Array<Int64>, n: Int64, step: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut count: Int64 = 0;
+    try {
+        while i < n {
+            if a[i] == 0 {
+                count = count + 1;
+                j = i + step;
+                while j < n {
+                    a[j] = a[j] + i;
+                    j += step;
+                }
+            }
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("marks {e.code()} at {i} {j} {count} {folded(a)}");
+        return;
+    }
+    stdout.println("marks {count} {folded(a)}");
+}
+
+fn gaps(length: Int64): Array<Int64> {
+    inmut a: Array<Int64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = i % 3; }
+    return a;
+}
+
 fn zeros(length: Int64): Array<Float64> {
     inmut a: Array<Float64> = Array(length);
     return a;
@@ -24313,6 +24350,16 @@ fn main(): Void {
         a[at] = Float64.NEGATIVE_INFINITY;
         lagged(a, 200);
     }
+    for at in [0, 1, 63, 64, 65, 135] {
+        inmut a: Array<Int64> = gaps(200);
+        marks(a, 200, 1);
+        marks(gaps(200), 200, 7);
+        inmut top: Int64 = 9223372036854775807;
+        inmut b: Array<Int64> = gaps(200);
+        b[at] = top;
+        marks(b, 200, 1);
+    }
+    marks(gaps(0), 0, 1);
     near64(fresh(40), 9223372036854775780, 9223372036854775806, 0);
     near64(fresh(40), 9223372036854775780, 9223372036854775807, 0);
     near32(fresh(60), 2147483600, 2147483647, 0);
@@ -24346,6 +24393,8 @@ main();
         "five(fresh(4), fresh(5));",
         "five(fresh(5), fresh(0));",
         "lagged(zeros(198), 200);",
+        "marks(gaps(199), 200, 7);",
+        "marks(gaps(50), 200, 60);",
     ];
     let dir = workspace("versioned_nests");
     for (number, call) in failing.iter().enumerate() {

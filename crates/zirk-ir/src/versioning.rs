@@ -15,7 +15,9 @@
 //! variables of the loops around, and only goes up when they do. Each
 //! induction variable then has a least and a greatest value, and a term is
 //! tested at both. A loop that cannot be such a unit leaves each loop inside
-//! it to be one of its own.
+//! it to be one of its own. A loop with an inner loop that runs only in some
+//! turns is proved by itself, keeping its polls, and the inner loop is
+//! versioned in its copy and in its original.
 //!
 //! The original loops stay. Blocks before them test the range of every index
 //! and enter the copy only when all of them hold, so an error, its moment and
