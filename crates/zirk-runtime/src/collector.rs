@@ -591,6 +591,13 @@ fn stress_mode() -> bool {
     std::env::var_os("ZIRK_GC_STRESS").is_some_and(|value| value != "0")
 }
 
+/// `ZIRK_GC_POISON` (any value but `0`) overwrites dead objects, so that a test
+/// run fails at once on a reference that was not kept alive.
+fn poison_mode() -> bool {
+    static POISON: OnceLock<bool> = OnceLock::new();
+    *POISON.get_or_init(|| std::env::var_os("ZIRK_GC_POISON").is_some_and(|value| value != "0"))
+}
+
 /// How many empty blocks a heap keeps after a collection: what the next cycle
 /// can fill, so that it does not give blocks back only to ask for them again,
 /// and never fewer than [`MIN_CACHED_BLOCKS`].
@@ -1848,6 +1855,7 @@ fn sweep(space: &mut AllocationSet) -> usize {
     crate::exceptions::drop_dead_owners(|owner| space.is_dead(owner));
     crate::object::drop_dead_owners(|owner| space.is_dead(owner));
     space.sweep(
+        poison_mode(),
         |object| unsafe { teardown(object) },
         |object| {
             let descriptor = unsafe { object_descriptor(object) };
