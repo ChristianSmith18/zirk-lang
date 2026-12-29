@@ -243,6 +243,25 @@ impl Checker<'_> {
         self.record_loss(|fact| FlowState::replaces(path, fact) && !preserved.contains(fact));
     }
 
+    /// [`Self::invalidate_facts`] for a value handed to a call. The call can
+    /// change what the value reaches, but cannot rebind the local that holds
+    /// it, so a local known not to be null stays so.
+    pub(super) fn invalidate_passed_to_call(&mut self, path: &FlowPath, preserved: &[FlowPath]) {
+        let not_null = self.flow_state.declared(path).filter(|declared| {
+            declared.nullable
+                && !path.is_projection()
+                && self
+                    .flow_state
+                    .current(path)
+                    .is_some_and(|current| !current.nullable)
+        });
+        self.invalidate_facts(path, preserved);
+        if let Some(declared) = not_null {
+            self.flow_state
+                .restore_fact(path.clone(), declared.without_null());
+        }
+    }
+
     /// Drops every narrowing, after something that may have changed any.
     pub(super) fn forget_facts(&mut self) {
         self.flow_state.clear_refinements();

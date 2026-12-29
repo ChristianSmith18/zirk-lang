@@ -24008,7 +24008,7 @@ impl<'a> Checker<'a> {
                 // the call; unrelated locals keep their refinements.
                 for argument in &e.args {
                     if let Some(path) = self.flow_path_for_expr(&argument.value) {
-                        self.invalidate_facts(&path, &[]);
+                        self.invalidate_passed_to_call(&path, &[]);
                     }
                 }
                 if let Expr::Path(callee) = &*e.callee
@@ -32175,7 +32175,7 @@ impl<'a> Checker<'a> {
                 .filter(|property| property.readonly)
                 .map(|property| path.project(property.name))
                 .collect::<Vec<_>>();
-            self.invalidate_facts(&path.root(), &stable);
+            self.invalidate_passed_to_call(&path.root(), &stable);
         }
 
         if let Base::Union(id) = object.base {

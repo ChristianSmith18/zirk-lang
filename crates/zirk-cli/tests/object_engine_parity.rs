@@ -3157,3 +3157,24 @@ fn uncaught_exceptions_are_reported_alike_by_both_engines() {
         );
     }
 }
+
+#[test]
+fn a_local_passed_to_a_call_stays_narrowed_from_null() {
+    assert_parity(
+        "narrowed_across_calls",
+        r#"
+import { stdout } from std.io;
+fn square(x: Int32): Int32 { return x * x; }
+fn main(): Void {
+    mut job: Int32? = 3;
+    while job != null {
+        stdout.println(Int64(job) * Int64(job));
+        stdout.println(square(job) + square(job));
+        job = null;
+    }
+}
+main();
+"#,
+        "9\n18\n",
+    );
+}
