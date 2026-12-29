@@ -164,13 +164,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                 .then_some(id as u32)
         })
         .collect();
-    for lambda in checked.lambdas.values().filter(|lambda| {
-        lambda
-            .captures
-            .iter()
-            .any(|capture| type_contains_param(&checked, capture.ty, &mut HashSet::new()))
-    }) {
-        generic_callable_ids.insert(lambda.fn_type);
+    // A closure that captures another one of these has a layout that depends
+    // on the substitution too, however deeply they are nested.
+    loop {
+        let found = generic_callable_ids.len();
+        for lambda in checked.lambdas.values() {
+            if lambda.captures.iter().any(|capture| {
+                type_contains_param(&checked, capture.ty, &mut HashSet::new())
+                    || matches!(capture.ty.base, Base::Function(id) if generic_callable_ids.contains(&id))
+            }) {
+                generic_callable_ids.insert(lambda.fn_type);
+            }
+        }
+        if generic_callable_ids.len() == found {
+            break;
+        }
     }
     let mut generic_substitutions: Vec<HashMap<u32, Type>> = generic_function_specializations
         .iter()
@@ -6638,7 +6646,7 @@ impl<'a> FunctionLowering<'a> {
     /// Starts a no-op ambient timer task which participates in the same
     /// completion-sequence ordering as the pipeline branches.
     fn lower_deadline_timer(&mut self, delay: Operand, scope_slot: SlotId, span: Span) -> Operand {
-        let target = format!("zirk.within.deadline.{}.{}", span.file.0, span.start);
+        let target = self.lifted_name("zirk.within.deadline", span);
         let closure = self.module.closures.len() as u32;
         self.module.closures.push(ClosureLayout {
             captures: vec![],
@@ -16586,16 +16594,19 @@ impl<'a> FunctionLowering<'a> {
             .map(|slot| self.slot_type(*slot))
             .collect();
         let returns = self.ir_type(self.checked.fn_types[info.fn_type as usize].returns);
-        let id = info.fn_type;
-        let name = format!("branch.{}.{}", key.file.0, key.start);
+        let mut id = info.fn_type;
+        let name = self.lifted_name("branch", key);
 
         if !info.captures.is_empty() {
-            self.module.closures[id as usize] = ClosureLayout {
-                captures: capture_types.clone(),
-                params: Vec::new(),
-                returns,
-                variadic: None,
-            };
+            id = self.define_lifted_layout(
+                id,
+                ClosureLayout {
+                    captures: capture_types.clone(),
+                    params: Vec::new(),
+                    returns,
+                    variadic: None,
+                },
+            );
         }
 
         let captures: Vec<Operand> = capture_slots
@@ -16664,17 +16675,20 @@ impl<'a> FunctionLowering<'a> {
                 .iter()
                 .map(|slot| self.emit(InstKind::Load(*slot), self.slot_type(*slot), span))
                 .collect();
-            let target = format!("background.{}.{}", lambda.span.file.0, lambda.span.start);
+            let target = self.lifted_name("background", lambda.span);
             let body_ast = match &*lambda.body {
                 ast::LambdaBody::Expr(expr) => BranchBody::Expr(expr),
                 ast::LambdaBody::Block(block) => BranchBody::Block(block),
             };
-            self.module.closures[info.fn_type as usize] = ClosureLayout {
-                captures: capture_types.clone(),
-                params: Vec::new(),
-                returns: IrType::Void,
-                variadic: None,
-            };
+            let id = self.define_lifted_layout(
+                info.fn_type,
+                ClosureLayout {
+                    captures: capture_types.clone(),
+                    params: Vec::new(),
+                    returns: IrType::Void,
+                    variadic: None,
+                },
+            );
             let lifted = self.lift_branch_body(
                 &target,
                 &names,
@@ -16689,7 +16703,7 @@ impl<'a> FunctionLowering<'a> {
                     target: target.clone(),
                     captures: values,
                 },
-                IrType::Callable(info.fn_type),
+                IrType::Callable(id),
                 span,
             );
             (target, body)
@@ -16706,14 +16720,15 @@ impl<'a> FunctionLowering<'a> {
                 returns: IrType::Void,
                 variadic: None,
             });
-            let target = format!("background.invoke.{}.{}", span.file.0, span.start);
+            let target = self.lifted_name("background.invoke", span);
             let mut inner = FunctionLowering::new(
                 self.module,
                 self.checked,
                 self.declarations,
                 self.instance_base,
                 self.enum_instance_base,
-            );
+            )
+            .with_type_substitution(self.type_substitution.clone());
             inner.return_type = IrType::Void;
             let entry = inner.new_block();
             inner.current = entry;
@@ -16774,9 +16789,7 @@ impl<'a> FunctionLowering<'a> {
         let info = self.checked.service_spawns[&call.span].clone();
         let callback = &call.args[0].value;
         let target = match callback {
-            ast::Expr::Lambda(lambda) => {
-                format!("lambda.{}.{}", lambda.span.file.0, lambda.span.start)
-            }
+            ast::Expr::Lambda(lambda) => self.lifted_name("lambda", lambda.span),
             ast::Expr::Path(path) => {
                 let (_, target) = self
                     .named_function_value(&path.name, path.span)
@@ -18351,7 +18364,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = returns;
         let entry = inner.new_block();
         inner.current = entry;
@@ -19303,7 +19317,7 @@ impl<'a> FunctionLowering<'a> {
         result_ty: IrType,
         span: Span,
     ) -> (String, u32) {
-        let target = format!("concurrent.each.adapter.{}.{}", span.file.0, span.start);
+        let target = self.lifted_name("concurrent.each.adapter", span);
         let closure_id = self.module.closures.len() as u32;
         self.module.closures.push(ClosureLayout {
             captures: vec![callback_ty, element_ty],
@@ -19317,7 +19331,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = result_ty;
         let entry = inner.new_block();
         inner.current = entry;
@@ -21199,6 +21214,31 @@ impl<'a> FunctionLowering<'a> {
     /// and the value pairs a function pointer with a heap-allocated capture
     /// block (`MakeCallable`). The capture block lets the callable escape the
     /// frame that created it (roadmap Phase 4d, `phase-4d-callables`).
+    /// The symbol of a function lifted out of the body being lowered. Each
+    /// specialization of a generic body lifts its own, with its own types, so
+    /// the substitution is part of the name.
+    fn lifted_name(&self, kind: &str, span: Span) -> String {
+        let name = format!("{kind}.{}.{}", span.file.0, span.start);
+        if self.type_substitution.is_empty() {
+            return name;
+        }
+        let mut hasher = DefaultHasher::new();
+        specialization_key(&self.type_substitution).hash(&mut hasher);
+        format!("{name}.{:016x}", hasher.finish())
+    }
+
+    /// Records the layout of a body lifted under the checker's closure `id`.
+    /// A specialization of a generic body takes a layout of its own, since
+    /// what it captures has the types of that specialization.
+    fn define_lifted_layout(&mut self, id: u32, layout: ClosureLayout) -> u32 {
+        if self.type_substitution.is_empty() {
+            self.module.closures[id as usize] = layout;
+            return id;
+        }
+        self.module.closures.push(layout);
+        (self.module.closures.len() - 1) as u32
+    }
+
     fn lower_lambda(&mut self, expr: &ast::LambdaExpr, span: Span) -> Operand {
         let info = self
             .checked
@@ -21287,7 +21327,7 @@ impl<'a> FunctionLowering<'a> {
         // tracks "one entry per lambda occurrence" now that a capture-less
         // lambda shares its canonical id with every other value of the same
         // shape (design D12).
-        let name = format!("lambda.{}.{}", expr.span.file.0, expr.span.start);
+        let name = self.lifted_name("lambda", expr.span);
         if mutex_view.is_some() && info.captures.is_empty() {
             id = self.module.closures.len() as u32;
             self.module.closures.push(ClosureLayout {
@@ -25801,15 +25841,17 @@ impl<'a> FunctionLowering<'a> {
         captures.push(collection);
         names.push("<parallel_for_collection>".to_string());
 
-        let id = info.fn_type;
-        let name = format!("parallel_for.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_for", span);
 
-        self.module.closures[id as usize] = ClosureLayout {
-            captures: capture_types.clone(),
-            params: Vec::new(),
-            returns: IrType::Void,
-            variadic: None,
-        };
+        let id = self.define_lifted_layout(
+            info.fn_type,
+            ClosureLayout {
+                captures: capture_types.clone(),
+                params: Vec::new(),
+                returns: IrType::Void,
+                variadic: None,
+            },
+        );
 
         let lifted =
             self.lift_parallel_for_body(&name, &names, &capture_types, for_in, iterable_ty, span);
@@ -25881,7 +25923,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -30926,7 +30969,7 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_map.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_map", span);
         let lifted = self.lift_parallel_sequence_map_body(
             &name,
             &capture_types,
@@ -30987,7 +31030,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -31201,14 +31245,15 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_each.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_each", span);
         let mut inner = FunctionLowering::new(
             self.module,
             self.checked,
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -31332,7 +31377,7 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_reduce.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_reduce", span);
         let lifted = self.lift_parallel_sequence_reduce_body(
             &name,
             &capture_types,
@@ -31400,7 +31445,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -31493,7 +31539,7 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_sum.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_sum", span);
         let lifted = self.lift_parallel_sequence_sum_body(
             &name,
             &capture_types,
@@ -31544,7 +31590,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -39905,7 +39952,9 @@ impl<'a> FunctionLowering<'a> {
             // placeholder body.
             ast::Expr::Call(e)
                 if self.checked.pipeline_intrinsics.contains(&e.span)
-                    || self.checked.pipeline_calls.contains_key(&e.span) =>
+                    || self.checked.pipeline_calls.contains_key(&e.span)
+                    // Only the call's own substitution says what it returns.
+                    || self.checked.generic_call_substitutions.contains_key(&e.span) =>
             {
                 let _ = self.lower_expr(expr);
             }

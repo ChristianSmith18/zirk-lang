@@ -35145,10 +35145,7 @@ impl<'a> Checker<'a> {
         if matches!(
             (object.base, field.name.name.as_str()),
             (Base::List(_), "add" | "insert" | "remove" | "pop")
-                | (
-                    Base::Array(_) | Base::List(_),
-                    "copy_from" | "sort_unstable"
-                )
+                | (Base::Array(_) | Base::List(_), "copy_from")
         ) && let Some((root_name, Mutability::Strict)) =
             self.root_binding_mutability(&field.object)
         {
@@ -35369,21 +35366,6 @@ impl<'a> Checker<'a> {
                 }
                 Some(Type::VOID)
             }
-            name @ ("sort" | "sort_unstable") => {
-                if !expr.args.is_empty() {
-                    self.sequence_wrong_arity(expr, name, 0);
-                }
-                if !element.is_unknown() && !has_natural_order(element) {
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        field.name.span,
-                        format!("`{name}` requires an element type with a natural ordering"),
-                        "use `sort_by` with an explicit comparator",
-                        None,
-                    );
-                }
-                Some(Type::VOID)
-            }
             "copy_from" => {
                 if expr.args.len() != 1 {
                     self.sequence_wrong_arity(expr, "copy_from", 1);
@@ -35392,26 +35374,6 @@ impl<'a> Checker<'a> {
                 self.expected_type = Some(object);
                 let source = self.check_expr(&expr.args[0].value);
                 self.check_replacement_source(object, source, expr.args[0].value.span());
-                Some(Type::VOID)
-            }
-            "sort_by" => {
-                if expr.args.len() != 1 {
-                    self.sequence_wrong_arity(expr, "sort_by", 1);
-                    return Some(Type::VOID);
-                }
-                let callback = self.check_expr(&expr.args[0].value);
-                let result = self.check_sequence_callback(
-                    callback,
-                    &[element, element],
-                    expr.args[0].value.span(),
-                    "sort_by",
-                );
-                self.require_sequence_return(
-                    result,
-                    Type::INT32,
-                    expr.args[0].value.span(),
-                    "sort_by",
-                );
                 Some(Type::VOID)
             }
             "first" | "last" => {
