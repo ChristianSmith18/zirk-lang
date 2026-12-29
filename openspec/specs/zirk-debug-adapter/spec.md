@@ -52,7 +52,7 @@ The debugger SHALL map source breakpoints to executable locations and SHALL supp
 
 #### Scenario: Program of top-level statements
 - **WHEN** a program is launched with `stopOnEntry`
-- **THEN** execution starts where `zirk run` starts it and stops at the entry file's first top-level statement
+- **THEN** execution starts where `zirk run` starts it and stops at the first top-level statement that runs, which belongs to an imported file when one has such statements
 - **AND** the frame of a file's top-level statements is named after the file and lists its top-level locals
 - **AND** the generated entry point is not shown as a frame
 
