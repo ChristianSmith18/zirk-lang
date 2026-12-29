@@ -872,7 +872,7 @@ impl Reader<'_> {
 
 /// How many bytes come before the first quote, backslash or control character.
 /// Eight are looked at together.
-fn plain_length(bytes: &[u8]) -> usize {
+pub fn plain_length(bytes: &[u8]) -> usize {
     const ONES: u64 = 0x0101_0101_0101_0101;
     const HIGH: u64 = 0x8080_8080_8080_8080;
     let special = |byte: u8| byte == b'"' || byte == b'\\' || byte < 0x20;

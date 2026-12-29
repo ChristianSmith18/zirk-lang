@@ -1,0 +1,6 @@
+import { JSON } from std.json;
+
+fn main(): Void {
+    inmut writer = JSON.__codec_write_new();
+}
+main();

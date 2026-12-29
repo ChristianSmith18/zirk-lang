@@ -772,15 +772,10 @@ share enum HTTPParameter<T> {
 // Byte-level helpers shared by the URL, query, and cookie code.
 class HTTPText {
     static bytes_of(value: String): Array<Byte> {
-        mut source = value.bytes();
-        mut bytes: Array<Byte> = Array(source.length);
-        mut index: UInt64 = 0;
-        while index < source.length {
-            bytes[index] = source[index];
-            index += 1;
-        }
-        return bytes;
+        return HTTPText.utf8_bytes_native(value);
     }
+
+    static utf8_bytes_native(value: String): Array<Byte> { return []; }
 
     // Index of the first `target` at or after `from`, or the length.
     static find(bytes: Array<Byte>, target: Int32, begin: UInt64): UInt64 {
@@ -1882,14 +1877,7 @@ share class HTTPResponse {
     }
 
     private static utf8_bytes(value: String): Array<Byte> {
-        mut encoded = value.bytes();
-        mut bytes: Array<Byte> = Array(encoded.length);
-        mut index: UInt64 = 0;
-        while index < encoded.length {
-            bytes[index] = encoded[index];
-            index = index + 1;
-        }
-        return bytes;
+        return HTTPText.utf8_bytes_native(value);
     }
 
     static method_not_allowed(

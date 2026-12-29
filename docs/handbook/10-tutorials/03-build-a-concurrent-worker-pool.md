@@ -1,67 +1,61 @@
 # Build a Concurrent Worker Pool
 
 Zirk has no standalone `worker` primitive. This tutorial composes a bounded
-channel and child tasks inside one structured scope.
-
-> **Status:** target Phase 5 semantics; use this as a design/tutorial contract,
-> not a claim that the current compiler runs it.
+channel and spawned tasks inside one `concurrent` block.
 
 ```zirk
-fn run_jobs(jobs: List<Job>, workers: UInt): Task<List<JobResult>> {
-    return task scope {
-        mut input = Channel<Job>.bounded(capacity: workers * 2);
-        mut output = Channel<JobResult>.bounded(capacity: workers * 2);
+import { stdout } from std.io;
 
-        for mut index = 0; index < workers; index++ {
-            task(name: "worker-{index}") {
-                loop {
-                    match await input.receive() {
-                        Value(job) => await output.send(process(job));
-                        Closed => break;
-                        Error(error) => throw ChannelFailure(error);
-                    }
-                }
-            }
-        }
-
-        task {
-            for job in jobs { await input.send(job); }
-            input.close();
-        }
-
-        mut results = List<JobResult>();
-        while results.length < jobs.length {
-            match await output.receive() {
-                Value(result) => results.add(result);
-                Closed => break;
-                Error(error) => throw ChannelFailure(error);
-            }
-        }
-        return results;
-    };
+fn worker(jobs: Channel<Int32>, results: Channel<Int64>): Void {
+    mut job: Int32? = jobs.receive();
+    while job != null {
+        inmut value: Int64 = Int64(job);
+        results.send(value * value);
+        job = jobs.receive();
+    }
 }
+
+fn produce(jobs: Channel<Int32>, count: Int32): Void {
+    for mut job: Int32 = 0; job < count; job ++ {
+        jobs.send(job);
+    }
+    jobs.close();
+}
+
+fn main(): Void {
+    mut jobs: Channel<Int32> = Channel(4);
+    mut results: Channel<Int64> = Channel(4);
+    mut total: Int64 = 0;
+    concurrent {
+        for mut id: Int32 = 0; id < 3; id ++ {
+            spawn worker(jobs, results);
+        }
+        spawn produce(jobs, 10);
+        for mut received: Int32 = 0; received < 10; received ++ {
+            total = total + (results.receive() ?? 0);
+        }
+    }
+    stdout.println(total);
+}
+main();
 ```
 
-The bounded input provides backpressure. Scope exit waits for every child and
-closes scope-owned channels. An unhandled child exception cancels siblings and
-cleanup completes before propagation. If every outcome is required instead,
-collect child tasks with `Task.settled` and inspect `Fulfilled`, `Rejected`, and
-`Cancelled` in input order.
+The program prints `285`, the sum of the squares of 0 to 9. The bounded input
+provides backpressure: `produce` waits while four jobs are queued. `close` ends
+each worker's loop, because `receive` then answers `null`, and the `concurrent`
+block returns only when every spawned task has finished. Results arrive in the
+order the workers finish, so this program only adds them.
 
 Do not share an unsynchronized result list between workers. Either send owned
 results through a channel or use synchronization-aware state. Test one worker,
-more workers than jobs, channel closure, first failure, settled aggregation,
-cancellation during send/receive, bounded timeout, stable output ordering, and
-leak-free cleanup with a fixed seed. See
-[Structured Concurrency](../02-handbook/18-concurrency/README.md) and
-the structured-concurrency handbook.
+more workers than jobs, and channel closure. See
+[Structured Concurrency](../02-handbook/18-concurrency/README.md).
 
 ## Completion contract
 
-- **Prerequisites:** tasks, channels, cancellation, `Result`, and collections.
-- **Expected success:** exactly one result per input with the selected ordering.
-- **Failure recovery:** sibling failure or timeout cancels remaining work and
-  awaits cleanup; settled mode retains every outcome.
+- **Prerequisites:** tasks, channels, and `concurrent` blocks.
+- **Expected success:** exactly one result per job.
+- **Failure recovery:** a task that fails makes the `concurrent` block fail.
 - **Next:** apply structured tasks to an [HTTP service](04-build-an-http-service.md).
 
 ---

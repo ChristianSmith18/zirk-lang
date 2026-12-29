@@ -117,8 +117,12 @@ pub(crate) mod requester {
 #[cfg(task_context_native)]
 mod imp {
     use super::{DEFAULT_TASK_STACK_BYTES, Run, requester};
-    use corosensei::stack::{DefaultStack, MIN_STACK_SIZE, Stack};
+    #[cfg(windows)]
+    use corosensei::stack::DefaultStack as TaskStack;
+    use corosensei::stack::{MIN_STACK_SIZE, Stack};
     use corosensei::{Coroutine, CoroutineResult};
+    #[cfg(unix)]
+    use reused::TaskStack;
     use std::cell::Cell;
 
     type Yielder = corosensei::Yielder<(), ()>;
@@ -129,6 +133,97 @@ mod imp {
         /// body execution (its own `Yielder::suspend` holds `&self` across the
         /// switch), so this pointer stays valid between body entry and return.
         static ARMED: Cell<*const Yielder> = const { Cell::new(std::ptr::null()) };
+    }
+
+    /// Stacks of finished tasks, kept for the next ones. Mapping, protecting
+    /// and unmapping a stack costs more than a short task does, and a server
+    /// runs two tasks for each request.
+    #[cfg(unix)]
+    pub(super) mod reused {
+        use super::DEFAULT_TASK_STACK_BYTES;
+        use corosensei::stack::{DefaultStack, Stack, StackPointer};
+        use std::cell::RefCell;
+
+        /// How many free stacks a thread keeps.
+        pub const MOST: usize = 64;
+        /// A stack used deeper than this is given back, so that the free ones
+        /// hold little memory.
+        pub const SHALLOW_BYTES: usize = 64 * 1024;
+        /// The bytes at that depth that are looked at for traces of use.
+        const TRACE_BYTES: usize = 1024;
+
+        thread_local! {
+            static FREE: RefCell<Vec<DefaultStack>> = const { RefCell::new(Vec::new()) };
+        }
+
+        pub struct TaskStack(Option<DefaultStack>);
+
+        impl TaskStack {
+            pub fn new(size: usize) -> std::io::Result<Self> {
+                let free = (size == DEFAULT_TASK_STACK_BYTES)
+                    .then(|| FREE.with_borrow_mut(Vec::pop))
+                    .flatten();
+                free.map_or_else(|| DefaultStack::new(size), Ok)
+                    .map(|stack| Self(Some(stack)))
+            }
+
+            fn stack(&self) -> &DefaultStack {
+                self.0.as_ref().expect("a stack is taken only by its drop")
+            }
+        }
+
+        fn is_shallow(stack: &DefaultStack) -> bool {
+            let end = stack.base().get() - SHALLOW_BYTES;
+            let words = TRACE_BYTES / size_of::<usize>();
+            // SAFETY: the stack is mapped, longer than this, and no longer
+            // runs anything. Pages that were never written read as zeros.
+            let trace = unsafe {
+                std::slice::from_raw_parts(
+                    std::ptr::with_exposed_provenance::<usize>(end - TRACE_BYTES),
+                    words,
+                )
+            };
+            trace.iter().all(|word| *word == 0)
+        }
+
+        impl Drop for TaskStack {
+            fn drop(&mut self) {
+                let Some(stack) = self.0.take() else {
+                    return;
+                };
+                let size = stack.base().get() - stack.limit().get();
+                // A stack of another size is longer by more than its guard.
+                let is_default =
+                    (DEFAULT_TASK_STACK_BYTES..DEFAULT_TASK_STACK_BYTES * 2).contains(&size);
+                if is_default && is_shallow(&stack) {
+                    // Without the thread's list, the stack is unmapped here.
+                    let _ = FREE.try_with(|free| {
+                        let mut free = free.borrow_mut();
+                        if free.len() < MOST {
+                            free.push(stack);
+                        }
+                    });
+                }
+            }
+        }
+
+        // SAFETY: the bounds are those of the stack it holds until it drops.
+        unsafe impl Stack for TaskStack {
+            #[inline]
+            fn base(&self) -> StackPointer {
+                self.stack().base()
+            }
+
+            #[inline]
+            fn limit(&self) -> StackPointer {
+                self.stack().limit()
+            }
+        }
+
+        #[cfg(test)]
+        pub fn free() -> usize {
+            FREE.with_borrow(Vec::len)
+        }
     }
 
     /// The handle a running task uses to switch back to the executor.
@@ -165,7 +260,7 @@ mod imp {
 
     /// A suspendable unit of execution with its own stack.
     pub struct TaskContext {
-        coroutine: Coroutine<(), (), usize, DefaultStack>,
+        coroutine: Coroutine<(), (), usize, TaskStack>,
         /// The stack-exhaustion limit installed while the task runs.
         limit: usize,
     }
@@ -180,7 +275,7 @@ mod imp {
             F: FnOnce(&Suspender<'_>) -> usize + Send + 'static,
         {
             let size = stack_bytes.max(MIN_STACK_SIZE);
-            let stack = DefaultStack::new(size).expect("task stack allocation failed");
+            let stack = TaskStack::new(size).expect("task stack allocation failed");
             let low = stack.limit().get();
             let limit = crate::stack_limit::floor(low, stack.base().get() - low);
             // A task runs on behalf of whoever created it.
@@ -402,6 +497,50 @@ mod tests {
         assert_eq!(ctx.resume(), Run::Finished(0));
         assert!(ctx.is_finished());
         assert_eq!(ran.load(Ordering::SeqCst), 1);
+    }
+
+    #[cfg(all(task_context_native, unix))]
+    #[test]
+    fn stacks_are_reused_unless_a_task_went_deep() {
+        use imp::reused::{MOST, SHALLOW_BYTES, free};
+
+        fn descend(bytes: usize) -> usize {
+            let frame = std::hint::black_box([1u8; 1024]);
+            let below = if bytes > frame.len() {
+                descend(bytes - frame.len())
+            } else {
+                0
+            };
+            below + usize::from(std::hint::black_box(frame)[0])
+        }
+
+        std::thread::spawn(|| {
+            let run = |bytes| {
+                let mut context = spawn_default(move |_| descend(bytes));
+                assert!(matches!(context.resume(), Run::Finished(_)));
+            };
+            run(1024);
+            run(1024);
+            assert_eq!(free(), 1);
+            run(SHALLOW_BYTES * 2);
+            assert_eq!(free(), 0);
+
+            // One that never finished is unwound and then reused as well.
+            let mut suspended = spawn_default(|suspender| {
+                suspender.suspend();
+                0
+            });
+            assert_eq!(suspended.resume(), Run::Suspended);
+            drop(suspended);
+            assert_eq!(free(), 1);
+
+            let many: Vec<_> = (0..MOST + 5).map(|_| spawn_default(|_| 0)).collect();
+            assert_eq!(free(), 0);
+            drop(many);
+            assert_eq!(free(), MOST);
+        })
+        .join()
+        .unwrap();
     }
 
     #[test]

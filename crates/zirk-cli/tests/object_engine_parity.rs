@@ -3122,3 +3122,38 @@ fn a_tuple_enum_or_union_clone_runs_each_declared_clone() {
         include_str!("corpus/valid/declared_clone_in_aggregates.out"),
     );
 }
+
+#[test]
+fn uncaught_exceptions_are_reported_alike_by_both_engines() {
+    // Only native failures reach the end of a file: the checker asks for
+    // every other exception to be caught or declared.
+    let cases = [
+        (
+            "index",
+            "fn main(): Void { inmut a = [1, 2]; mut at = 9; inmut x = a[at]; }\nmain();\n",
+            "IndexOutOfBoundsError",
+            "index out of bounds",
+        ),
+        (
+            "remainder",
+            "fn main(): Void { mut zero = 0; inmut x = 1 % zero; }\nmain();\n",
+            "DivisionByZeroError",
+            "division by zero",
+        ),
+    ];
+    for (name, program, class, message) in cases {
+        let (native, interpreted) = run_same_program(name, program);
+        let line = format!("`{class}` escaped `main` uncaught: {message}");
+        assert!(!native.status.success(), "{name}");
+        let stderr = normalize(&native.stderr);
+        assert!(
+            stderr.contains(&format!("fatal error: {line}\n")),
+            "native `{name}`: {stderr}"
+        );
+        let shown = normalize(&interpreted.stdout) + &normalize(&interpreted.stderr);
+        assert!(
+            shown.contains(&format!("[failure: Runtime {class} {message}]")),
+            "interpreter `{name}`: {shown}"
+        );
+    }
+}

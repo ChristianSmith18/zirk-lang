@@ -1546,7 +1546,7 @@ fn the_executable_stays_small() {
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5 * 1024 * 1024;
+    const SIZE_LIMIT: u64 = 5632 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");

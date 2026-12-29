@@ -1,0 +1,45 @@
+// A class that extends one with a generated codec, and overrides part of it,
+// has its own methods used for whole documents too.
+import { JSON, JSONCodec } from std.json;
+import { stdout } from std.io;
+
+class Point implements JSONCodec<Point> {
+    x: Int32;
+
+    construct(x: Int32) { this.x = x; }
+}
+
+class Quiet extends Point {
+    construct(x: Int32) { super(x); }
+}
+
+class Loud extends Quiet {
+    construct() { super(3); }
+
+    #override encode(value: Point): Dynamic { return "loud {value.x}"; }
+}
+
+class Fixed extends Point {
+    construct() { super(4); }
+
+    #override decode(value: Dynamic): Point throws JsonConversionError { return Point(9); }
+}
+
+fn show(codec: JSONCodec<Point>): Void {
+    try {
+        inmut text = JSON.encode<Point>(Point(2), codec);
+        inmut point = JSON.decode<Point>("\{\"x\":5\}", codec);
+        stdout.println("{text} {point.x}");
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+fn main(): Void {
+    show(Point(1));
+    show(Quiet(1));
+    show(Loud());
+    show(Fixed());
+}
+
+main();

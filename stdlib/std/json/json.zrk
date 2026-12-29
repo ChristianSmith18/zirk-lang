@@ -15,6 +15,12 @@ share trait JSONCodec<T> {
     __decode_document(document: String): T throws JsonConversionError {
         return this.decode(JSON.parse(document));
     }
+
+    // Encodes a whole document. Generated codecs replace it, so that they write
+    // their fields without building the value tree first.
+    __encode_document(value: T): String throws JsonConversionError {
+        return JSON.stringify(this.encode(value));
+    }
 }
 
 share class JSONLimits {
@@ -365,7 +371,7 @@ share class JSON {
     }
 
     static encode<T>(value: T, codec: JSONCodec<T>): String throws JsonConversionError {
-        return JSON.stringify(codec.encode(value));
+        return codec.__encode_document(value);
     }
 
     private static parse_dynamic_native(document: String): Dynamic throws JsonConversionError {
@@ -439,10 +445,59 @@ share class JSON {
         return [];
     }
 
-    // The operations generated codecs decode with. The compiler supplies them;
+    // The operations generated codecs encode and decode with. The compiler supplies them;
     // they are public because the generated methods belong to other packages. A
     // document is what `__codec_read` or `__codec_index` returned, and a node is a
-    // position in it, with zero for the whole document.
+    // position in it, with zero for the whole document. A writer is what
+    // `__codec_write_new` returned; writing tells whether the document is good.
+    static __codec_write_new(): Dynamic {
+        return "";
+    }
+
+    static __codec_write_open(writer: Dynamic, is_object: Boolean): Boolean {
+        return is_object;
+    }
+
+    static __codec_write_close(writer: Dynamic, is_object: Boolean): Boolean {
+        return is_object;
+    }
+
+    static __codec_write_key(writer: Dynamic, name: String): Boolean {
+        return true;
+    }
+
+    static __codec_write_null(writer: Dynamic): Boolean {
+        return true;
+    }
+
+    static __codec_write_boolean(writer: Dynamic, value: Boolean): Boolean {
+        return value;
+    }
+
+    static __codec_write_signed(writer: Dynamic, value: Int64): Boolean {
+        return true;
+    }
+
+    static __codec_write_unsigned(writer: Dynamic, value: UInt64): Boolean {
+        return true;
+    }
+
+    static __codec_write_float(writer: Dynamic, value: Float64): Boolean {
+        return true;
+    }
+
+    static __codec_write_text(writer: Dynamic, value: String): Boolean {
+        return true;
+    }
+
+    static __codec_write_value(writer: Dynamic, value: Dynamic): Boolean {
+        return true;
+    }
+
+    static __codec_write_finish(writer: Dynamic): String throws JsonConversionError {
+        return "";
+    }
+
     static __codec_read(document: String): Dynamic throws JsonConversionError {
         return document;
     }

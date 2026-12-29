@@ -389,6 +389,7 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_zoned_datetime_parse_value",
     "zirk_rt_zoned_datetime_with_zone",
     "zirk_rt_zoned_datetime_zone",
+    "zirk_str_byte_array",
     "zirk_str_byte_length",
     "zirk_str_bytes",
     "zirk_str_chars",
@@ -438,6 +439,7 @@ mod tests {
     /// that are not externs: code generation calls them itself. The native-call
     /// check is here because only the consumer may add it.
     const NOT_DECLARED_BY_LOWERING: &[&str] = &[
+        "zirk_rt_json_write_value",
         "zirk_rt_list_remove_value",
         "zirk_rt_native_call_check",
         "zirk_str_compare",

@@ -1,0 +1,124 @@
+// The JSON text of values of every kind: what is written, in which order, and
+// what is refused.
+import { JSON, JSONLimits } from std.json;
+import { stdout } from std.io;
+
+class Base {
+    public id: Int32 = 1;
+    private token: String = "base-secret";
+
+    construct() { }
+}
+
+class Child extends Base {
+    public name: String;
+    protected note: String = "kept";
+    public tags: List<String>;
+
+    construct(name: String, tags: List<String>) {
+        super();
+        this.name = name;
+        this.tags = tags;
+    }
+}
+
+class Hidden {
+    private only: Int32 = 7;
+
+    construct() { }
+}
+
+class Numbers {
+    public i8: Int8 = -128;
+    public i16: Int16 = -32768;
+    public i32: Int32 = -2147483648;
+    public i64: Int64 = -9223372036854775807;
+    public u8: UInt8 = 255;
+    public u16: UInt16 = 65535;
+    public u32: UInt32 = 4294967295;
+    public u64: UInt64 = 18446744073709551615;
+    public u128: UInt128 = 170141183460469231731687303715884105727 * 2 + 1;
+    public i128: Int128 = -170141183460469231731687303715884105727;
+    public f32: Float32 = 0.1;
+    public whole: Float64 = 3.0;
+    public large: Float64 = 1.0e300;
+    public small: Float64 = -0.000001;
+    public price: Decimal = 12.50;
+    public yes: Boolean = true;
+    public no: Boolean = false;
+    public missing: Int64?;
+    public present: Int64?;
+
+    construct() {
+        this.missing = null;
+        this.present = 9;
+    }
+}
+
+fn show(value: Dynamic): Void {
+    try {
+        inmut text = JSON.stringify(value);
+        stdout.println(text);
+        // Reading it back and writing it again changes nothing.
+        if JSON.stringify(JSON.parse(text)) != text { stdout.println("changed"); }
+        if JSON.stringify_with_limits(value, JSONLimits.defaults()) != text {
+            stdout.println("differs under limits");
+        }
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+
+fn limited(value: Dynamic, limits: JSONLimits): Void {
+    try {
+        stdout.println(JSON.stringify_with_limits(value, limits));
+    } catch JsonConversionError(_) {
+        stdout.println("refused");
+    }
+}
+
+fn main(): Void {
+    show(Numbers());
+    show("");
+    show("plain text longer than eight bytes");
+    show("a \"quote\", a \\ and a / in it");
+    show("line\nreturn\rtab\tend");
+    show("1234567\"");
+    show("12345678\"");
+    show("ñandú 雪 🙂 \u{7f} \u{2028}");
+    show("\u{0}\u{1}\u{8}\u{c}\u{1f}");
+
+    inmut empty: List<Int32> = [];
+    inmut nested: List<List<Int32>> = [[1, 2], [], [3]];
+    show(empty);
+    show(nested);
+
+    inmut child = Child("Ada", ["x", "y\n"]);
+    show(child);
+    show(Hidden());
+
+    inmut family: List<Child> = [child, child];
+    show(family);
+
+    inmut key = "a \"b\"";
+    inmut open: Object = { "{key}": child, second: { third: [1.5, 2.0] }, last: "z" };
+    show(open);
+
+    mut cycle: Object = { inner: { depth: 1 } };
+    cycle.again = cycle;
+    show(cycle);
+
+    inmut infinite: Float64 = 1.0e308 * 10.0;
+    show(infinite);
+
+    // The text takes exactly ten bytes.
+    limited("12345678", JSONLimits(10, 8, 100, 10, 10));
+    limited("12345678", JSONLimits(9, 8, 100, 10, 10));
+    limited(open, JSONLimits(1000, 8, 4, 10, 10));
+    limited(nested, JSONLimits(1000, 2, 100, 10, 10));
+    limited(nested, JSONLimits(1000, 1, 100, 10, 10));
+    limited(nested, JSONLimits(1000, 8, 100, 2, 10));
+    limited(123456, JSONLimits(1000, 8, 100, 10, 5));
+}
+
+main();
