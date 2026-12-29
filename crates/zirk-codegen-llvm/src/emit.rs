@@ -2378,7 +2378,7 @@ struct FunctionEmitter<'ctx, 'a> {
     optimized: bool,
     /// The array elements already reached in the current block.
     places: places::Places<'ctx>,
-    guards: guard::Guards<'ctx>,
+    guards: guard::Guards<guard::Element<'ctx>>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
@@ -2804,6 +2804,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.current_instruction = instruction_id;
                 instruction_id += 1;
                 self.places.pass(instruction);
+                self.guards.pass(instruction);
                 if let (Some(debug), Some(subprogram)) = (self.debug, self.subprogram) {
                     self.builder.set_current_debug_location(debug.location(
                         instruction.span,
@@ -15752,26 +15753,36 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::IndexOutside { receiver, index } => {
                 let array = self.operand(*receiver).into_pointer_value();
-                let position = self.operand(*index).into_int_value();
-                let is_array = matches!(self.value_types[&receiver.0], ir::IrType::Array(_));
-                let length = if is_array {
-                    self.load_array_length(self.builder, array)
+                let at = self.operand(*index).into_int_value();
+                let receiver_ty = self.value_types[&receiver.0];
+                let (outside, element) = if matches!(receiver_ty, ir::IrType::Array(_)) {
+                    let length = self.load_array_length(self.builder, array);
+                    let (outside, position) = self.array_position(length, at);
+                    (outside, guard::Element::Position(position))
                 } else {
-                    self.builder
-                        .build_call(self.runtime.list_length, &[array.into()], "list_length")
-                        .expect("list length")
+                    // The runtime finds the element, and tests the index, once.
+                    let (_, element, _) = self.array_list_element(receiver_ty);
+                    let size = self.byte_size_of(element);
+                    let address = self
+                        .builder
+                        .build_call(
+                            self.runtime.list_element_or_null,
+                            &[array.into(), at.into(), size.into()],
+                            "list_element",
+                        )
+                        .expect("list element lookup")
                         .try_as_basic_value()
                         .basic()
-                        .expect("a list has a length")
-                        .into_int_value()
+                        .expect("a lookup answers a pointer")
+                        .into_pointer_value();
+                    let outside = self
+                        .builder
+                        .build_is_null(address, "index_outside")
+                        .expect("test the lookup");
+                    (outside, guard::Element::Address(address))
                 };
-                let (outside, position) = self.array_position(length, position);
-                // A list finds its element through the runtime, which tests the
-                // index itself.
-                if is_array {
-                    let result = instruction.result.expect("a check has a result");
-                    self.guards.checked(result, *receiver, *index, position);
-                }
+                let result = instruction.result.expect("a check has a result");
+                self.guards.checked(result, *receiver, *index, element);
                 Some(outside.into())
             }
 
@@ -20787,8 +20798,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     ) -> PointerValue<'ctx> {
         let ty = self.value_types[&receiver.0];
         // The branch that led here has checked this very access.
-        if let Some(position) = self.guards.position(receiver, index) {
-            return self.element_in_bounds(array, position, element_size);
+        match self.guards.position(receiver, index) {
+            Some(guard::Element::Position(position)) => {
+                return self.element_in_bounds(array, position, element_size);
+            }
+            Some(guard::Element::Address(address)) => return address,
+            None => {}
         }
         let position = self.operand(index).into_int_value();
         if !matches!(ty, ir::IrType::Array(_)) {

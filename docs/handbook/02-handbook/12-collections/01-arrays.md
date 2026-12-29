@@ -64,6 +64,9 @@ independent[0] = "Y";
 
 ## Slicing
 
+A written bound outside the array raises `IndexOutOfBoundsError`, on a read and
+on a slice assignment, and a written step of zero raises `InvalidStepError`.
+
 A slice is a new array that holds the same elements. Replacing an element of the
 slice does not change the source. An element that is a reference is the same
 object in both:

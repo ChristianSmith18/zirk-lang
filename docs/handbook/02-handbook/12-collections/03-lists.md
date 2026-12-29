@@ -40,8 +40,9 @@ numbers.is_empty; // false
 
 Insertion and removal shift the later elements. Indexing is bounds-checked: an
 out-of-range read or write raises `IndexOutOfBoundsError`. An invalid position
-given to `remove_at` or `splice` raises it too and leaves the list unchanged;
-one given to `insert` ends the program.
+given to `insert`, `remove_at` or `splice`, or written as a slice bound, raises
+it too and leaves the list unchanged. A written slice step of zero raises
+`InvalidStepError`.
 
 `remove` reads its argument by type. An integer whose type differs from the
 element type is a position, and the removed element is returned. Any other

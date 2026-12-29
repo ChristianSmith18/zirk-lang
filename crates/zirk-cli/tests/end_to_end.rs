@@ -19477,7 +19477,7 @@ fn collections_structural_positions_are_checked() {
         assert_ne!(output.status, 0, "{name}: {}", output.stdout);
         assert!(!output.stdout.contains("changed"), "{name}");
         assert!(
-            output.stderr.contains("index out of bounds"),
+            output.stderr.contains("escaped `main` uncaught"),
             "{name}: {}",
             output.stderr
         );
@@ -19511,8 +19511,7 @@ fn array_positions_are_checked_at_both_ends() {
         assert_ne!(output.status, 0, "{name}: {}", output.stdout);
         assert!(output.stdout.is_empty(), "{name}: {}", output.stdout);
         assert!(
-            output.stderr.contains("IndexOutOfBoundsError")
-                && output.stderr.contains("index out of bounds"),
+            output.stderr.contains("escaped `main` uncaught"),
             "{name}: {}",
             output.stderr
         );
@@ -24180,8 +24179,8 @@ main();
         // The failing call raises, and either the program catches the error or
         // it ends there.
         let after = checked.1.split_once("failing").expect("checked above").1;
-        let raised =
-            after.contains("E_INDEX_OUT_OF_BOUNDS") || checked.2.contains("index out of bounds");
+        let raised = after.contains("E_INDEX_OUT_OF_BOUNDS")
+            || checked.2.contains("escaped `main` uncaught");
         assert_eq!(raised, number != 0, "{call}: {checked:?}");
         assert_eq!(run(&["--release"]), checked, "{call}");
     }

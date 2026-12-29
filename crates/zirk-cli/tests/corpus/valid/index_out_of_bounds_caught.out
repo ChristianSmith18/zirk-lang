@@ -16,3 +16,17 @@ loop
 remove_at
 splice
 2
+slice bounds out of range
+list slice
+slice write
+insert
+insert from the end
+1
+2
+firstlast
+0
+a slice's step cannot be zero
+list step
+string step
+30
+map key not found

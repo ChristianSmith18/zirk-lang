@@ -901,9 +901,14 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `s[start:end:step]` (roadmap Phase 7, `String` slicing):
         // `i64::MIN` marks a part the source left out.
         ExternFn {
-            name: "zirk_rt_index_error_raised".to_string(),
-            params: Vec::new(),
-            return_type: IrType::Void,
+            name: "zirk_rt_slice_outside".to_string(),
+            params: vec![IrType::Int(IntWidth::I64); 4],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_insertion_outside".to_string(),
+            params: vec![IrType::Int(IntWidth::I64); 2],
+            return_type: IrType::Boolean,
         },
         ExternFn {
             name: "zirk_str_slice_outside".to_string(),
@@ -23610,19 +23615,6 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
-        if self
-            .checked
-            .native_exceptions
-            .is_some_and(|native| native.index_out_of_bounds == class_id)
-        {
-            self.emit_effect(
-                InstKind::Call {
-                    callee: "zirk_rt_index_error_raised".to_string(),
-                    args: Vec::new(),
-                },
-                span,
-            );
-        }
         self.terminate(Terminator::Return(None));
         self.scopes.pop();
         Function {
@@ -30865,10 +30857,26 @@ impl<'a> FunctionLowering<'a> {
                 Some(self.emit(InstKind::ListAdd { receiver, value }, IrType::Void, span))
             }
             ("insert", 2, IrType::List(_)) => {
+                let index_ty = IrType::Int(IntWidth::I64);
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
-                let index = self.lower_expr_as(&call.args[0].value, IrType::Int(IntWidth::I64));
+                let index = self.lower_expr_as(&call.args[0].value, index_ty);
+                let index_slot = self.spill(index, index_ty, span);
                 let value = self.lower_expr_as(&call.args[1].value, element_ty);
+                let value_slot = self.spill(value, element_ty, span);
+                let length = self.sequence_length_as_i64(receiver_slot, receiver_ty, span);
+                let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+                let outside = self.emit(
+                    InstKind::Call {
+                        callee: "zirk_rt_insertion_outside".to_string(),
+                        args: vec![length, index],
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                self.raise_index_error_if(outside, "index out of bounds", span);
                 let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+                let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+                let value = self.emit(InstKind::Load(value_slot), element_ty, span);
                 Some(self.emit(
                     InstKind::ListInsert {
                         receiver,
@@ -38609,6 +38617,20 @@ impl<'a> FunctionLowering<'a> {
     }
 
     fn raise_index_error_if(&mut self, condition: Operand, message: &str, span: Span) {
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program that indexes registered the exception hierarchy");
+        self.raise_native_failure_if(condition, native.index_out_of_bounds, message, span);
+    }
+
+    fn raise_native_failure_if(
+        &mut self,
+        condition: Operand,
+        class_id: u32,
+        message: &str,
+        span: Span,
+    ) {
         let fail = self.new_block();
         let cont = self.new_block();
         self.terminate(Terminator::Branch {
@@ -38618,13 +38640,71 @@ impl<'a> FunctionLowering<'a> {
         });
 
         self.current = fail;
+        self.throw_native_failure(class_id, message, span);
+
+        self.current = cont;
+    }
+
+    /// Raises for a written slice step of zero, before anything is read.
+    fn guard_slice_step(&mut self, step: SlotId, span: Span) {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        let step = self.emit(InstKind::Load(step), i64_ty, span);
+        let zero = self.const_i64(0, span);
+        let stuck = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: step,
+                right: zero,
+            },
+            IrType::Boolean,
+            span,
+        );
         let native = self
             .checked
             .native_exceptions
-            .expect("a program that indexes registered the exception hierarchy");
-        self.throw_native_failure(native.index_out_of_bounds, message, span);
+            .expect("a slice step registers InvalidStepError");
+        self.raise_native_failure_if(
+            stuck,
+            native.invalid_step,
+            "a slice's step cannot be zero",
+            span,
+        );
+    }
 
-        self.current = cont;
+    /// Raises for a step of zero or a written bound outside an `Array` or a
+    /// `List`, before the slice reads or writes any element.
+    fn guard_sequence_slice(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        parts: [SlotId; 3],
+        span: Span,
+    ) {
+        let i64_ty = IrType::Int(IntWidth::I64);
+        self.guard_slice_step(parts[2], span);
+        let length = self.sequence_length_as_i64(receiver_slot, receiver_ty, span);
+        let mut args = vec![length];
+        args.extend(parts.map(|part| self.emit(InstKind::Load(part), i64_ty, span)));
+        let outside = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_slice_outside".to_string(),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "slice bounds out of range", span);
+    }
+
+    fn sequence_length_as_i64(
+        &mut self,
+        receiver_slot: SlotId,
+        receiver_ty: IrType,
+        span: Span,
+    ) -> Operand {
+        let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let length = self.sequence_length(receiver, receiver_ty, span);
+        self.emit(InstKind::IntCast(length), IrType::Int(IntWidth::I64), span)
     }
 
     /// `s[start:end:step]` for `String` (roadmap Phase 7): every part is an
@@ -38680,6 +38760,7 @@ impl<'a> FunctionLowering<'a> {
         let step = lower_part(&expr.step);
 
         if matches!(receiver_ty, IrType::Array(_) | IrType::List(_)) {
+            self.guard_sequence_slice(receiver_slot, receiver_ty, [start, end, step], span);
             let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
             let start = self.emit(InstKind::Load(start), i64_ty, span);
             let end = self.emit(InstKind::Load(end), i64_ty, span);
@@ -38702,6 +38783,7 @@ impl<'a> FunctionLowering<'a> {
             args.extend(parts.map(|part| this.emit(InstKind::Load(part), i64_ty, span)));
             args
         };
+        self.guard_slice_step(step, span);
         let args = arguments(self);
         let outside = self.emit(
             InstKind::Call {
@@ -38756,6 +38838,7 @@ impl<'a> FunctionLowering<'a> {
             (None, Some(staged)) => staged,
             (None, None) => unreachable!("a slice assignment has a source"),
         };
+        self.guard_sequence_slice(receiver_slot, receiver_ty, bounds, span);
         let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
         let [start, end, step] = bounds.map(|slot| self.emit(InstKind::Load(slot), i64_ty, span));
         let source = self.emit(InstKind::Load(source_slot), source_ty, span);
