@@ -52,6 +52,13 @@ Native views, pinned borrows, borrowed iterators, resource-derived handles, and 
 - **WHEN** code attempts to return a `NativeSlice<T>` whose validated owner ends in the function
 - **THEN** compilation fails with the owner and escape path identified
 
+### Requirement: Aggregate clone runs declared clones
+The `clone()` of a tuple, enum or union SHALL copy each class it holds with the `clone()` that class declares, at any depth, and SHALL fail at compile time when a declared `clone()` does not answer its own class.
+
+#### Scenario: Tuple holding a class with a declared clone
+- **WHEN** a tuple holding an instance of a class that declares `clone()` is cloned
+- **THEN** that method produces the instance held by the copy
+
 ### Requirement: Deep clone graph semantics
 
 Deep `clone()` SHALL create new identity for cloned reference objects, preserve internal sharing and cycles within the new graph, and fail at compile time when the declared graph contains a non-`Clone` resource, pointer, lock, task, or other member.

@@ -3077,3 +3077,48 @@ fn json_writes_collection_decimal_and_dynamic_fields_alike() {
         include_str!("corpus/valid/json_field_collections.out"),
     );
 }
+
+#[test]
+fn the_default_text_of_a_class_ends_at_a_cycle() {
+    assert_parity(
+        "self_referring_class_text",
+        include_str!("corpus/valid/self_referring_class_text.zrk"),
+        include_str!("corpus/valid/self_referring_class_text.out"),
+    );
+}
+
+#[test]
+fn objects_and_dynamic_values_have_the_same_text() {
+    assert_parity(
+        "dynamic_object_text",
+        include_str!("corpus/valid/dynamic_object_text.zrk"),
+        include_str!("corpus/valid/dynamic_object_text.out"),
+    );
+}
+
+#[test]
+fn a_nullable_dynamic_holds_a_scalar() {
+    assert_parity(
+        "nullable_dynamic_field",
+        include_str!("corpus/valid/nullable_dynamic_field.zrk"),
+        include_str!("corpus/valid/nullable_dynamic_field.out"),
+    );
+}
+
+#[test]
+fn only_public_fields_reach_the_text_and_json_of_an_object() {
+    assert_parity(
+        "private_fields_output",
+        include_str!("corpus/valid/private_fields_output.zrk"),
+        include_str!("corpus/valid/private_fields_output.out"),
+    );
+}
+
+#[test]
+fn a_tuple_enum_or_union_clone_runs_each_declared_clone() {
+    assert_parity(
+        "declared_clone_in_aggregates",
+        include_str!("corpus/valid/declared_clone_in_aggregates.zrk"),
+        include_str!("corpus/valid/declared_clone_in_aggregates.out"),
+    );
+}

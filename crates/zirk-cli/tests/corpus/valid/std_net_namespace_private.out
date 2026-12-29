@@ -1,6 +1,6 @@
 mine
 Port()
 80
-Port(value: 80)
+Port()
 InvalidPort
 local field

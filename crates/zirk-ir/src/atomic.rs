@@ -529,10 +529,12 @@ mod tests {
                 crate::ObjectField {
                     name: "left".into(),
                     ty: IrType::Int(IntWidth::I32),
+                    unlisted: false,
                 },
                 crate::ObjectField {
                     name: "right".into(),
                     ty: IrType::Int(IntWidth::I32),
+                    unlisted: false,
                 },
             ],
         });

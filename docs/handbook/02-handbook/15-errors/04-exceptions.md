@@ -19,6 +19,21 @@ explicit set. Built-in safety failures belong to typed `RuntimeError`
 subclasses and remain catchable without appearing in every signature. An
 exception crosses frames while resource and `finally` cleanup still runs.
 
+An implementation cannot throw what its declaration does not. A method that
+implements a contract, overrides a method of a base class or fills an abstract
+one is called through that declaration, so its `throws` may name only the
+errors declared there, or subclasses of them. `Clone` declares no errors: a
+`clone()` that can throw does not satisfy `Clone` or `T from Clone`. To fix it,
+catch the error inside the method or add it to the declaration. Failures any
+expression can raise, such as arithmetic overflow or an invalid cast, do not
+count.
+
+```zirk
+contract Loader {
+    load(): String throws StorageError;
+}
+```
+
 > **Implementation status:** declared exception sets participating in `Fn`
 > compatibility is normative but not applicable yet — `Fn(...) => T` has no
 > writable syntax in Zirk today (function-type annotations are rejected by

@@ -1,0 +1,18 @@
+import { stdout } from std.io;
+
+fn main(): Void {
+    mut child: Object = { ok: true };
+    mut object: Object = { a: 1, b: "x", c: 1.5, d: [1, 2], e: child };
+    stdout.println(object);
+    stdout.println("{child} {object.to_string()}");
+
+    mut held: Dynamic = object["a"];
+    stdout.println(held);
+    stdout.println("{held} {held.to_string()}");
+    stdout.println(object["e"]);
+
+    child["self"] = child;
+    stdout.println(child);
+}
+
+main();
