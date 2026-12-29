@@ -197,6 +197,15 @@ default. It offers:
 - exit code, signal and captured bytes/text;
 - timeout and cooperative cancellation.
 
+`Process.run`, `Process.command(...)` (arguments, `env`, `clear_environment`,
+`current_directory`, `null_input`, bounded `capture`, `timeout`, `run`, `spawn`)
+and `ChildProcess` (`wait`, `terminate`, `kill`, `close`) are delivered for
+native programs on macOS and Linux. Consent names the resolved executable and
+each argument, plus a chosen directory and variables. `spawn` also names a
+method here and after `.`, though it is a keyword elsewhere. Stream pipes, file
+redirection, `inherit_environment()`, `detach`, pipelines and the shell API are
+not implemented.
+
 Shell execution is a different and visibly dangerous API. It requires the
 process permission; extra environment requires its corresponding capability.
 Nonzero exit is a successfully observed process result, not an API failure.

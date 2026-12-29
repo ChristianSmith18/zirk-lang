@@ -73,6 +73,7 @@ mod http_waits;
 pub mod local_transport;
 mod priority_queue;
 mod private_storage;
+mod process;
 // The cooperative executor (`ADR-017`): `zirk_rt_run_main` drives it, and
 // `fase-5-structured-tasks` will add the `task` / `await` C-ABI surface.
 #[allow(dead_code)]

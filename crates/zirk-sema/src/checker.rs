@@ -38330,6 +38330,17 @@ impl<'a> Checker<'a> {
                     {
                         self.host_clock_reads.insert(expr.span, callee);
                     }
+                    if standard_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.package == "std.process")
+                        && let Some(callee) = crate::stdlib::process_leaf(&method.name)
+                    {
+                        // Starting can ask for consent; closing waits for the child.
+                        if matches!(method.name.as_str(), "start_native" | "release_native") {
+                            self.mark_may_block();
+                        }
+                        self.host_clock_reads.insert(expr.span, callee);
+                    }
                     let standard_module = standard_identity
                         .as_ref()
                         .and_then(|identity| identity.canonical_module_path.rsplit('.').next())

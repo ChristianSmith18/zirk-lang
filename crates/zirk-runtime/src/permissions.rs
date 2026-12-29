@@ -624,7 +624,8 @@ fn is_canonical_resource(capability: &str, resource: &str) -> bool {
                 })
                 && paths::spelled(&path).as_deref() == Ok(resource)
         }
-        "process.execute" | "process.shell" => false,
+        "process.execute" => crate::process::is_canonical_resource(resource),
+        "process.shell" => false,
         "native.call" => resource == NATIVE_RESOURCE,
         _ => false,
     }

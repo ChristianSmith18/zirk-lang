@@ -108,6 +108,10 @@ pub fn standard_module(path: &str) -> Option<StandardModule> {
             package: "std.io",
             module: "stderr",
         }),
+        "std.process" => Some(StandardModule {
+            package: "std.process",
+            module: "process",
+        }),
         "std.system" => Some(StandardModule {
             package: "std.system",
             module: "system",
@@ -831,6 +835,28 @@ pub fn compiler_binding_for_path_member(
         "same_file_async_native" => Some("std.path.Path.same_file_async"),
         _ => None,
     }
+}
+
+/// The runtime function behind a private leaf of the bundled `std.process`.
+pub fn process_leaf(name: &str) -> Option<&'static str> {
+    Some(match name {
+        "command_native" => "zirk_rt_process_command",
+        "argument_native" => "zirk_rt_process_argument",
+        "variable_native" => "zirk_rt_process_variable",
+        "directory_native" => "zirk_rt_process_directory",
+        "options_native" => "zirk_rt_process_options",
+        "start_native" => "zirk_rt_process_start",
+        "poll_native" => "zirk_rt_process_poll",
+        "exit_code_native" => "zirk_rt_process_exit_code",
+        "signal_native" => "zirk_rt_process_signal",
+        "output_length_native" => "zirk_rt_process_output_length",
+        "output_byte_native" => "zirk_rt_process_output_byte",
+        "output_is_text_native" => "zirk_rt_process_output_is_text",
+        "output_text_native" => "zirk_rt_process_output_text",
+        "send_native" => "zirk_rt_process_send",
+        "release_native" => "zirk_rt_process_release",
+        _ => return None,
+    })
 }
 
 /// The runtime function behind a private leaf of the bundled `std.system`.

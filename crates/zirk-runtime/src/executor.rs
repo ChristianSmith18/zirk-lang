@@ -1084,6 +1084,8 @@ impl Executor {
             self.timers.release_reservation();
         }
         if was_nonterminal {
+            // A program the task started does not outlive it.
+            crate::process::task_ended(task);
             self.active_tasks = self
                 .active_tasks
                 .checked_sub(1)

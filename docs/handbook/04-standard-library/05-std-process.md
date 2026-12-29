@@ -1,143 +1,118 @@
 # `std.process`
 
-`std.process` starts programs without invoking a shell, connects typed streams,
-captures results and binds every child to structured cancellation and cleanup.
-The executable and its arguments are always separate.
+`std.process` starts programs without invoking a shell, captures their results
+and ends every child it started. The executable and its arguments are always
+separate.
 
-> **Implementation status:** target Zirk 1.x contract. Process and shell APIs
-> are not currently exposed by the compiler. `process.execute` and
-> `process.shell` are reserved capability identifiers. The implemented
-> environment APIs use the shared `requires` declaration and exact runtime
-> consent described in the permissions guide.
+> **Availability:** delivered for native programs on macOS and Linux. On Windows
+> every start answers `ProcessError.Unsupported`, and the browser interpreter
+> does not run programs that use this package. Pipes between programs, file
+> redirection, `detach`, `inherit_environment()` and `Shell.run` are specified
+> but not implemented.
 
 ## Commands and results
 
 ```zirk
-inmut operation = Process.command("git")
-.args(["status", "--short"])
-.capture()
-.run(timeout: 5s);
+import { stdout } from std.io;
+import { Process, ProcessError, ProcessResult } from std.process;
 
-match operation {
-    Ok(result) => inspect(result),
-    Error(error) => report(error),
+fn show(result: Result<ProcessResult, ProcessError>): Void {
+    match result {
+        Ok(ended) => stdout.print(ended.stdout_text_lossy());
+        Error(_) => stdout.println("git did not run");
+    };
 }
+
+show(
+    Process.command("git")
+        .args(["status", "--short"])
+        .capture()
+        .timeout(5s)
+        .run(),
+);
 ```
 
-`run` waits task-safely and returns a `ProcessResult`. A nonzero exit is a
-successfully observed process outcome, not a process API failure:
+`Process.run(program, arguments)` runs a program with this program's input,
+output and error, and `Process.spawn(program, arguments)` starts it and returns
+the running child. `Process.command(program)` builds the same with options:
 
-```zirk
-if ! result.success {
-    println(result.stderr_text_lossy());
-}
-```
+| Method | Effect |
+|--------|--------|
+| `arg`, `args` | add arguments, each passed as written |
+| `env(name, value)` | set a variable for the child |
+| `clear_environment()` | give the child only the variables set with `env` |
+| `current_directory(path)` | run in that directory |
+| `null_input()` | the child reads no input |
+| `capture()` | keep standard output and error, up to 1 MiB each |
+| `capture_limit(bytes)` | the same with another limit per stream |
+| `timeout(duration)` | end the child if it runs longer |
+| `run()` | start and wait |
+| `spawn()` | start and return a `ChildProcess` |
 
-`ProcessResult` preserves `stdout` and `stderr` as bytes. Strict text conversion
-can return an encoding error; lossy conversion is explicit. Start failures,
-missing authority and management failures belong to `ProcessError`.
+`run` waits without blocking other tasks. A nonzero exit is a result, not an
+error: `ProcessResult` has `success`, `exit_code` (null when a signal ended the
+program), `signal`, the captured bytes in `stdout` and `stderr`, `stdout_text()`
+and `stderr_text()`, which fail with `InvalidEncoding` for bytes that are not
+text, and their `_lossy` forms.
 
-Executables accept `String` lookup or an explicit `Path`. Permission checks
-resolve the canonical executable and declared argument patterns before launch.
-
-## Standard I/O modes
-
-```zirk
-enum ProcessIo {
-    Inherit;
-    Pipe;
-    Null;
-    File(File);
-}
-```
-
-`Process.run` inherits terminal streams by default so interactive CLI output is
-visible. `.capture()` pipes and buffers bounded output for inspection. Explicit
-pipes support streaming and backpressure without loading an unlimited child
-output into memory.
-
-```zirk
-match Process.command("zirk")
-    .arg("build")
-    .stdout(ProcessIo.Pipe)
-    .spawn() with child {
-    Ok(child) => consume_build_output(child),
-    Error(error) => report(error),
-}
-```
-
-## Environment and working directory
-
-Children inherit only a safe functional environment by default, such as
-necessary path, locale and terminal information. Secrets and unrelated parent
-variables are not copied implicitly.
-
-```zirk
-Process.command("deploy")
-.env("DEPLOY_REGION", "us-east-1")
-.current_directory(project_root)
-.run();
-```
-
-`inherit_environment()` deliberately requests the full accessible environment,
-emits a security warning and requires corresponding authority.
-`clear_environment()` starts from an empty set. Secret values remain
-`SecretString` until deliberately revealed at the authorized process boundary.
+`ProcessError` is `PermissionDenied`, `NotFound`, `InvalidArgument`,
+`StartFailed`, `TimedOut`, `OutputLimit`, `InvalidEncoding`, `Unsupported` or
+`Closed`. A child that passes its time or output limit is ended.
 
 ## Managed children
 
-`spawn()` returns `ChildProcess`, a `Resource<ProcessError>`. Scope exit for a
-live child performs a bounded cleanup sequence:
-
-1. request cooperative termination;
-2. wait for the configured grace duration;
-3. force `kill()` if the child does not exit;
-4. `wait()` to reap native process state;
-5. close every owned pipe and handle.
-
-`terminate()` is cooperative, `kill()` is forceful and `wait()` observes and
-reaps the exit. This policy prevents zombies and leaked pipes. A process may
-outlive its scope only through explicit privileged `detach()`, which transfers
-responsibility rather than silently abandoning it.
-
-Child operations are cooperative cancellation points. Cancelling a branch
-requests child cleanup and waits for it before the branch finishes. Process
-operations do not expose the removed `Task` aggregation or `select` APIs.
-
-## Pipelines
-
-Typed pipelines connect process streams directly and preserve the exit result
-of every stage:
+`spawn()` returns a `ChildProcess`, a resource, with `wait()`,
+`terminate()` (asks it to end), `kill()` and `close()`:
 
 ```zirk
-inmut pipeline = Process.command("cat")
-.arg("access.log")
-.pipe(Process.command("grep").arg("ERROR"))
-.pipe(Process.command("sort"));
+import { stdout } from std.io;
+import { Process } from std.process;
 
-inmut operation = pipeline.capture().run(timeout: 10s);
+match Process.command("sleep").arg("1").spawn() with child {
+    Ok(child) => {
+        match child.wait() {
+            Ok(ended) => stdout.println(ended.success);
+            Error(_) => stdout.println("could not wait");
+        };
+    }
+    Error(_) => stdout.println("could not start");
+};
 ```
 
-Because methods are first-class, `|>` can compose builders, but fluent `.pipe`
-is the documentation convention. Pipeline cancellation closes pipes, applies
-backpressure, identifies a stage that could not start and cleans every child.
+Closing a child that still runs asks it to end, kills it after two seconds and
+reaps it. That happens when the `with` scope is left, also by cancellation or a
+failure. A child that is never closed is ended when the task that started it
+ends, and no child outlives the program. Processes the child itself started are
+not ended.
+
+## Permissions
+
+Starting a program needs `process.execute` in `requires` and the user's consent
+for exactly what runs. The program name is resolved once, through `PATH` or
+relative to the working directory, to the file it stands for; consent names that
+file and each argument, and that file is what starts:
+
+```text
+["/usr/bin/git","status","--short"]
+```
+
+A working directory, variables set with `env` and `clear_environment()` change
+what a program does, so they are part of the consent too. Without consent the
+result is `PermissionDenied` and nothing is started. A program reached through a
+symbolic link runs under the name of the file the link points to.
+
+## Environment and descriptors
+
+A child gets `PATH`, `HOME`, `TMPDIR`, `TZ`, the locale variables (`LANG`,
+`LANGUAGE`, `LC_*`) and the terminal ones (`TERM`, `COLORTERM`, `NO_COLOR`),
+plus those set with `env`. Names starting with `ZIRK_` are refused. It gets the
+three standard streams and no other descriptor.
 
 ## Shell execution
 
 No command API interprets quotes, globbing, redirection, substitutions or shell
-metacharacters. `Shell.run(command)` is a separate visibly dangerous API with a
-separate high-risk permission. Prefer `Process.command` whenever arguments can
-be expressed structurally.
-
-## Permissions and portability
-
-The target process contract restricts the canonical executable and optionally
-safe argument forms. `arguments: all` is possible but warned. When the API is
-implemented, process and shell operations will use distinct identifiers in
-the same `requires` list and ask consent for their exact executable or command.
-Platform-specific signals and termination behavior are represented through
-typed capabilities and documented fallbacks; portable code must not assume
-POSIX signal numbers on every target.
+metacharacters. A shell API is a separate capability, `process.shell`, and is
+not implemented.
 
 ---
 

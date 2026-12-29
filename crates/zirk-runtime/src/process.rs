@@ -1,0 +1,750 @@
+//! The host side of `std.process`.
+//!
+//! A program is resolved to one file, consent is asked for that file and its
+//! arguments, and exactly that is started: no shell, an environment built from
+//! a short list, and no descriptor beyond the three standard ones. Nothing here
+//! waits for a child: the package polls, so waiting stays cancellable.
+
+use std::collections::BTreeMap;
+use std::ffi::c_void;
+
+use crate::string::alloc_owned;
+
+const PERMISSION_DENIED: i64 = 1;
+const NOT_FOUND: i64 = 2;
+const INVALID_ARGUMENT: i64 = 3;
+const START_FAILED: i64 = 4;
+const TIMEOUT: i64 = 5;
+const CAPTURE_LIMIT: i64 = 6;
+#[cfg(not(unix))]
+const UNSUPPORTED: i64 = 7;
+const CLOSED: i64 = 8;
+
+const RUNNING: i64 = -1;
+/// Still running, and there may be more output to take at once.
+const BUSY: i64 = -2;
+
+#[derive(Default, Clone)]
+struct Request {
+    program: String,
+    arguments: Vec<String>,
+    environment: BTreeMap<String, String>,
+    clear_environment: bool,
+    directory: Option<String>,
+    capture_limit: Option<usize>,
+    timeout_nanos: Option<u64>,
+    null_input: bool,
+    invalid: bool,
+}
+
+/// What consent is given for. A program started with its defaults is named by
+/// the list of its path and arguments; a chosen directory or variables change
+/// what it does, so they are part of the name.
+#[derive(serde::Serialize, serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Adjusted {
+    argv: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    directory: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    environment: Vec<String>,
+}
+
+fn resource_text(argv: Vec<String>, directory: Option<String>, environment: Vec<String>) -> String {
+    if directory.is_none() && environment.is_empty() {
+        serde_json::to_string(&argv)
+    } else {
+        serde_json::to_string(&Adjusted {
+            argv,
+            directory,
+            environment,
+        })
+    }
+    .expect("a list of strings serializes")
+}
+
+/// Whether `resource` is how [`resource_text`] spells a `process.execute`
+/// resource.
+pub(crate) fn is_canonical_resource(resource: &str) -> bool {
+    let parsed = if resource.starts_with('[') {
+        serde_json::from_str(resource).map(|argv| (argv, None, Vec::new()))
+    } else {
+        serde_json::from_str(resource).map(|it: Adjusted| (it.argv, it.directory, it.environment))
+    };
+    let Ok((argv, directory, environment)) = parsed else {
+        return false;
+    };
+    argv.first()
+        .is_some_and(|program| std::path::Path::new(program).is_absolute())
+        && resource_text(argv, directory, environment) == resource
+}
+
+#[cfg(unix)]
+mod host {
+    use std::io::Read;
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::path::{Path, PathBuf};
+    use std::process::{Child, Command, ExitStatus, Stdio};
+    use std::sync::{Mutex, Once, PoisonError};
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    /// How long a child that was asked to end has before it is killed.
+    const GRACE: Duration = Duration::from_secs(2);
+    /// How long output is still read after the child ended, while something
+    /// else holds its pipes open.
+    const DRAIN: Duration = Duration::from_millis(200);
+    const ENVIRONMENT: &[&str] = &[
+        "PATH",
+        "HOME",
+        "TMPDIR",
+        "LANG",
+        "LANGUAGE",
+        "TZ",
+        "TERM",
+        "COLORTERM",
+        "NO_COLOR",
+    ];
+
+    struct Stream {
+        pipe: Option<Box<dyn Read + Send>>,
+        bytes: Vec<u8>,
+    }
+
+    impl Stream {
+        fn new<P: Read + AsRawFd + Send + 'static>(pipe: Option<P>) -> Self {
+            let pipe = pipe.map(|pipe| {
+                // SAFETY: the descriptor belongs to `pipe`, which is alive.
+                unsafe {
+                    let flags = libc::fcntl(pipe.as_raw_fd(), libc::F_GETFL);
+                    libc::fcntl(pipe.as_raw_fd(), libc::F_SETFL, flags | libc::O_NONBLOCK);
+                }
+                Box::new(pipe) as Box<dyn Read + Send>
+            });
+            Self {
+                pipe,
+                bytes: Vec::new(),
+            }
+        }
+
+        /// Takes what is ready. `Err` when it passes `limit`; `true` when
+        /// something arrived.
+        fn read(&mut self, limit: usize) -> Result<bool, ()> {
+            let mut buffer = [0; 64 * 1024];
+            let mut read_any = false;
+            while let Some(pipe) = &mut self.pipe {
+                match pipe.read(&mut buffer) {
+                    Ok(0) => self.pipe = None,
+                    Ok(count) if count > limit - self.bytes.len() => return Err(()),
+                    Ok(count) => {
+                        self.bytes.extend_from_slice(&buffer[..count]);
+                        read_any = true;
+                        // Let the caller see its deadline and cancellation.
+                        break;
+                    }
+                    Err(error) if error.kind() == std::io::ErrorKind::Interrupted => {}
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => break,
+                    Err(_) => self.pipe = None,
+                }
+            }
+            Ok(read_any)
+        }
+    }
+
+    pub(super) struct Running {
+        /// `None` once reaped.
+        child: Option<Child>,
+        status: Option<ExitStatus>,
+        streams: [Stream; 2],
+        limit: usize,
+        deadline: Option<Instant>,
+        ended_at: Option<Instant>,
+        failure: Option<i64>,
+        owner: Option<crate::task::TaskId>,
+    }
+
+    impl Running {
+        fn signal(&self, signal: i32) {
+            // A reaped child's number can belong to another process.
+            if let Some(child) = &self.child {
+                // SAFETY: the child is ours and not yet reaped.
+                unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+            }
+        }
+
+        fn reap(&mut self) -> bool {
+            if let Some(child) = &mut self.child {
+                match child.try_wait() {
+                    Ok(Some(status)) => self.status = Some(status),
+                    Ok(None) => return false,
+                    Err(_) => {}
+                }
+                self.child = None;
+                self.ended_at = Some(Instant::now());
+            }
+            true
+        }
+
+        /// Ends and reaps the child: asks first, then kills.
+        fn stop(&mut self) {
+            if self.reap() {
+                return;
+            }
+            self.signal(libc::SIGTERM);
+            let deadline = Instant::now() + GRACE;
+            while !self.reap() {
+                if Instant::now() >= deadline {
+                    self.kill_and_reap();
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+        }
+
+        fn kill_and_reap(&mut self) {
+            if let Some(mut child) = self.child.take() {
+                let _ = child.kill();
+                self.status = child.wait().ok();
+                self.ended_at = Some(Instant::now());
+            }
+        }
+
+        fn poll(&mut self) -> i64 {
+            if let Some(failure) = self.failure {
+                return failure;
+            }
+            let ended = self.reap();
+            let mut busy = false;
+            for stream in &mut self.streams {
+                match stream.read(self.limit) {
+                    Ok(read) => busy |= read,
+                    Err(()) => {
+                        self.kill_and_reap();
+                        return self.fail(CAPTURE_LIMIT);
+                    }
+                }
+            }
+            let drained = self.streams.iter().all(|stream| stream.pipe.is_none());
+            if ended && (drained || self.ended_at.is_some_and(|at| at.elapsed() >= DRAIN)) {
+                return 0;
+            }
+            if !ended
+                && self
+                    .deadline
+                    .is_some_and(|deadline| Instant::now() >= deadline)
+            {
+                self.stop();
+                return self.fail(TIMEOUT);
+            }
+            if busy { BUSY } else { RUNNING }
+        }
+
+        fn fail(&mut self, code: i64) -> i64 {
+            self.failure = Some(code);
+            for stream in &mut self.streams {
+                stream.pipe = None;
+            }
+            code
+        }
+    }
+
+    #[derive(Default)]
+    struct Table {
+        last: i64,
+        requests: BTreeMap<i64, Request>,
+        running: BTreeMap<i64, Running>,
+    }
+
+    static TABLE: Mutex<Table> = Mutex::new(Table {
+        last: 0,
+        requests: BTreeMap::new(),
+        running: BTreeMap::new(),
+    });
+
+    fn table() -> std::sync::MutexGuard<'static, Table> {
+        TABLE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    pub(super) fn new_request(request: Request) -> i64 {
+        let mut table = table();
+        table.last += 1;
+        let handle = table.last;
+        table.requests.insert(handle, request);
+        handle
+    }
+
+    pub(super) fn with_request(handle: i64, change: impl FnOnce(&mut Request)) {
+        if let Some(request) = table().requests.get_mut(&handle) {
+            change(request);
+        }
+    }
+
+    pub(super) fn with_running<T>(handle: i64, read: impl FnOnce(&mut Running) -> T) -> Option<T> {
+        table().running.get_mut(&handle).map(read)
+    }
+
+    /// The file a program name stands for, as the host would find it.
+    fn resolve(program: &str, directory: Option<&Path>) -> Option<PathBuf> {
+        let executable = |path: &Path| {
+            path.metadata()
+                .is_ok_and(|it| it.is_file() && it.permissions().mode() & 0o111 != 0)
+        };
+        let found = if program.contains('/') {
+            Some(match directory {
+                Some(directory) => directory.join(program),
+                None => PathBuf::from(program),
+            })
+        } else {
+            std::env::var_os("PATH").and_then(|path| {
+                std::env::split_paths(&path)
+                    // A relative entry would depend on where the program is.
+                    .filter(|entry| entry.is_absolute())
+                    .map(|entry| entry.join(program))
+                    .find(|candidate| executable(candidate))
+            })
+        }?;
+        let found = found.canonicalize().ok()?;
+        executable(&found).then_some(found)
+    }
+
+    /// Marks every descriptor above the standard three to close in the program
+    /// that is about to start. Runs between `fork` and `exec`.
+    fn close_descriptors_on_exec() {
+        #[cfg(target_os = "linux")]
+        {
+            // SAFETY: a system call that only sets flags; it allocates nothing.
+            let done = unsafe {
+                libc::syscall(
+                    libc::SYS_close_range,
+                    3u32,
+                    u32::MAX,
+                    libc::CLOSE_RANGE_CLOEXEC,
+                )
+            };
+            if done == 0 {
+                return;
+            }
+        }
+        // SAFETY: both calls are async-signal-safe and take plain numbers.
+        unsafe {
+            for descriptor in 3..libc::getdtablesize() {
+                libc::fcntl(descriptor, libc::F_SETFD, libc::FD_CLOEXEC);
+            }
+        }
+    }
+
+    fn allowed(name: &str) -> bool {
+        ENVIRONMENT.contains(&name) || name.starts_with("LC_")
+    }
+
+    pub(super) fn start(handle: i64) -> i64 {
+        let Some(request) = table().requests.remove(&handle) else {
+            return CLOSED;
+        };
+        let text = std::iter::once(&request.program)
+            .chain(&request.arguments)
+            .chain(request.environment.values())
+            .chain(request.directory.as_ref());
+        if request.invalid
+            || request.program.is_empty()
+            || text.into_iter().any(|text| text.contains('\0'))
+            || request.environment.keys().any(|name| {
+                // The runtime's own variables carry authority to a Zirk child.
+                name.is_empty() || name.contains(['=', '\0']) || name.starts_with("ZIRK_")
+            })
+        {
+            return INVALID_ARGUMENT;
+        }
+
+        let directory = match &request.directory {
+            None => None,
+            Some(directory) => match Path::new(directory).canonicalize() {
+                Ok(path) if path.is_dir() => Some(path),
+                _ => return NOT_FOUND,
+            },
+        };
+        let Some(program) = resolve(&request.program, directory.as_deref()) else {
+            return NOT_FOUND;
+        };
+        let (Some(program_text), Ok(directory_text)) = (
+            program.to_str(),
+            directory
+                .as_ref()
+                .map(|path| path.to_str().ok_or(()))
+                .transpose(),
+        ) else {
+            return INVALID_ARGUMENT;
+        };
+
+        let mut argv = vec![program_text.to_owned()];
+        argv.extend(request.arguments.iter().cloned());
+        let mut assignments = request
+            .environment
+            .iter()
+            .map(|(name, value)| format!("{name}={value}"))
+            .collect::<Vec<_>>();
+        if request.clear_environment {
+            // No name is empty, so this cannot be taken for an assignment.
+            assignments.insert(0, "=cleared".to_owned());
+        }
+        let resource = resource_text(argv, directory_text.map(str::to_owned), assignments);
+        if !crate::permissions::request_resource("process.execute", &resource) {
+            return PERMISSION_DENIED;
+        }
+
+        let mut command = Command::new(&program);
+        command.args(&request.arguments).env_clear();
+        if !request.clear_environment {
+            command
+                .envs(std::env::vars_os().filter(|(name, _)| name.to_str().is_some_and(allowed)));
+        }
+        command.envs(&request.environment);
+        if let Some(directory) = &directory {
+            command.current_dir(directory);
+        }
+        if request.null_input {
+            command.stdin(Stdio::null());
+        }
+        if request.capture_limit.is_some() {
+            command.stdout(Stdio::piped()).stderr(Stdio::piped());
+        }
+        // SAFETY: the closure only makes async-signal-safe calls.
+        unsafe {
+            command.pre_exec(|| {
+                close_descriptors_on_exec();
+                Ok(())
+            });
+        }
+        // What this program wrote comes before what the child writes.
+        crate::terminal::prepare_for_direct_terminal();
+
+        static AT_EXIT: Once = Once::new();
+        AT_EXIT.call_once(|| {
+            // SAFETY: the handler takes no arguments and lives for the process.
+            unsafe { libc::atexit(kill_all_at_exit) };
+        });
+        let Ok(mut child) = command.spawn() else {
+            return START_FAILED;
+        };
+        let streams = [
+            Stream::new(child.stdout.take()),
+            Stream::new(child.stderr.take()),
+        ];
+        let now = Instant::now();
+        table().running.insert(
+            handle,
+            Running {
+                child: Some(child),
+                status: None,
+                streams,
+                limit: request.capture_limit.unwrap_or(0),
+                deadline: request
+                    .timeout_nanos
+                    .and_then(|nanos| now.checked_add(Duration::from_nanos(nanos))),
+                ended_at: None,
+                failure: None,
+                owner: crate::executor::try_current_task(),
+            },
+        );
+        0
+    }
+
+    pub(super) fn poll(handle: i64) -> i64 {
+        with_running(handle, Running::poll).unwrap_or(CLOSED)
+    }
+
+    pub(super) fn exit_code(handle: i64) -> i64 {
+        with_running(handle, |it| it.status.and_then(|status| status.code()))
+            .flatten()
+            .map_or(-1, i64::from)
+    }
+
+    pub(super) fn signal_number(handle: i64) -> i64 {
+        with_running(handle, |it| it.status.and_then(|status| status.signal()))
+            .flatten()
+            .map_or(0, i64::from)
+    }
+
+    pub(super) fn output(handle: i64, stream: i64) -> Vec<u8> {
+        with_running(handle, |it| {
+            it.streams[usize::from(stream != 0)].bytes.clone()
+        })
+        .unwrap_or_default()
+    }
+
+    pub(super) fn output_byte(handle: i64, stream: i64, index: i64) -> u8 {
+        with_running(handle, |it| {
+            usize::try_from(index)
+                .ok()
+                .and_then(|index| it.streams[usize::from(stream != 0)].bytes.get(index))
+                .copied()
+        })
+        .flatten()
+        .unwrap_or(0)
+    }
+
+    pub(super) fn output_length(handle: i64, stream: i64) -> i64 {
+        with_running(handle, |it| {
+            it.streams[usize::from(stream != 0)].bytes.len() as i64
+        })
+        .unwrap_or(0)
+    }
+
+    pub(super) fn send(handle: i64, force: bool) -> i64 {
+        with_running(handle, |it| {
+            it.reap();
+            it.signal(if force { libc::SIGKILL } else { libc::SIGTERM });
+            0
+        })
+        .unwrap_or(CLOSED)
+    }
+
+    pub(super) fn release(handle: i64) {
+        let running = {
+            let mut table = table();
+            table.requests.remove(&handle);
+            table.running.remove(&handle)
+        };
+        if let Some(mut running) = running {
+            running.stop();
+        }
+    }
+
+    pub(super) fn task_ended(task: crate::task::TaskId) {
+        let orphans = {
+            let mut table = table();
+            let handles = table
+                .running
+                .iter()
+                .filter(|(_, it)| it.owner == Some(task))
+                .map(|(handle, _)| *handle)
+                .collect::<Vec<_>>();
+            handles
+                .into_iter()
+                .filter_map(|handle| table.running.remove(&handle))
+                .collect::<Vec<_>>()
+        };
+        for mut orphan in orphans {
+            orphan.stop();
+        }
+    }
+
+    /// The process is ending: no child outlives it. Waits for no lock, so a
+    /// forced exit is not delayed.
+    pub(super) extern "C" fn kill_all_at_exit() {
+        if let Ok(mut table) = TABLE.try_lock() {
+            for running in table.running.values_mut() {
+                running.kill_and_reap();
+            }
+        }
+    }
+}
+
+#[cfg(not(unix))]
+mod host {
+    use super::*;
+
+    pub(super) fn new_request(_: Request) -> i64 {
+        0
+    }
+    pub(super) fn with_request(_: i64, _: impl FnOnce(&mut Request)) {}
+    pub(super) fn start(_: i64) -> i64 {
+        UNSUPPORTED
+    }
+    pub(super) fn poll(_: i64) -> i64 {
+        CLOSED
+    }
+    pub(super) fn exit_code(_: i64) -> i64 {
+        -1
+    }
+    pub(super) fn signal_number(_: i64) -> i64 {
+        0
+    }
+    pub(super) fn output(_: i64, _: i64) -> Vec<u8> {
+        Vec::new()
+    }
+    pub(super) fn output_byte(_: i64, _: i64, _: i64) -> u8 {
+        0
+    }
+    pub(super) fn output_length(_: i64, _: i64) -> i64 {
+        0
+    }
+    pub(super) fn send(_: i64, _: bool) -> i64 {
+        CLOSED
+    }
+    pub(super) fn release(_: i64) {}
+    pub(super) fn task_ended(_: crate::task::TaskId) {}
+    pub(super) extern "C" fn kill_all_at_exit() {}
+}
+
+pub(crate) fn task_ended(task: crate::task::TaskId) {
+    host::task_ended(task);
+}
+
+pub(crate) fn kill_all_at_exit() {
+    host::kill_all_at_exit();
+}
+
+/// # Safety
+/// `text` is a live Zirk string handle.
+unsafe fn text(text: *const c_void) -> Option<String> {
+    // SAFETY: the caller's contract.
+    unsafe { crate::string::borrow(text).map(|text| text.as_str().to_owned()) }
+}
+
+/// Starts the description of a program to run and returns its handle.
+///
+/// # Safety
+/// `program` is a live Zirk string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_process_command(program: *const c_void) -> i64 {
+    // SAFETY: the caller's contract.
+    let program = unsafe { text(program) }.unwrap_or_default();
+    host::new_request(Request {
+        program,
+        ..Request::default()
+    })
+}
+
+/// # Safety
+/// `argument` is a live Zirk string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_process_argument(handle: i64, argument: *const c_void) {
+    // SAFETY: the caller's contract.
+    let argument = unsafe { text(argument) };
+    host::with_request(handle, |request| match argument {
+        Some(argument) => request.arguments.push(argument),
+        None => request.invalid = true,
+    });
+}
+
+/// # Safety
+/// `name` and `value` are live Zirk string handles.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_process_variable(
+    handle: i64,
+    name: *const c_void,
+    value: *const c_void,
+) {
+    // SAFETY: the caller's contract.
+    let pair = unsafe { text(name).zip(text(value)) };
+    host::with_request(handle, |request| match pair {
+        Some((name, value)) => drop(request.environment.insert(name, value)),
+        None => request.invalid = true,
+    });
+}
+
+/// # Safety
+/// `directory` is a live Zirk string handle.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_process_directory(handle: i64, directory: *const c_void) {
+    // SAFETY: the caller's contract.
+    let directory = unsafe { text(directory) };
+    host::with_request(handle, |request| {
+        request.invalid |= directory.is_none();
+        request.directory = directory;
+    });
+}
+
+/// The settings that are numbers or flags. A negative `capture_limit` or
+/// `timeout_nanos` means none.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_options(
+    handle: i64,
+    capture_limit: i64,
+    timeout_nanos: i64,
+    clear_environment: bool,
+    null_input: bool,
+) {
+    host::with_request(handle, |request| {
+        request.capture_limit = usize::try_from(capture_limit).ok();
+        request.timeout_nanos = u64::try_from(timeout_nanos).ok();
+        request.clear_environment = clear_environment;
+        request.null_input = null_input;
+    });
+}
+
+/// Asks for consent and starts the program: 0, or an error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_start(handle: i64) -> i64 {
+    host::start(handle)
+}
+
+/// -1 or -2 while it runs, 0 once it has ended and its output is read, or an
+/// error code.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_poll(handle: i64) -> i64 {
+    host::poll(handle)
+}
+
+/// The exit status, or -1 when a signal ended the child.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_exit_code(handle: i64) -> i64 {
+    host::exit_code(handle)
+}
+
+/// The signal that ended the child, or 0.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_signal(handle: i64) -> i64 {
+    host::signal_number(handle)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_output_length(handle: i64, stream: i64) -> i64 {
+    host::output_length(handle, stream)
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_output_byte(handle: i64, stream: i64, index: i64) -> u8 {
+    host::output_byte(handle, stream, index)
+}
+
+/// Whether the captured bytes are UTF-8 text.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_output_is_text(handle: i64, stream: i64) -> bool {
+    std::str::from_utf8(&host::output(handle, stream)).is_ok()
+}
+
+/// The captured bytes as text, with what is not text replaced.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_output_text(handle: i64, stream: i64) -> *mut c_void {
+    alloc_owned(&String::from_utf8_lossy(&host::output(handle, stream)))
+}
+
+/// Asks the child to end, or kills it.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_send(handle: i64, force: bool) -> i64 {
+    host::send(handle, force)
+}
+
+/// Ends and reaps the child if it still runs, and forgets the handle.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_process_release(handle: i64) {
+    host::release(handle);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_resource_has_one_spelling() {
+        let plain = resource_text(vec!["/bin/echo".into(), "a b".into()], None, Vec::new());
+        assert_eq!(plain, r#"["/bin/echo","a b"]"#);
+        assert!(is_canonical_resource(&plain));
+        let adjusted = resource_text(vec!["/bin/echo".into()], Some("/tmp".into()), Vec::new());
+        assert!(is_canonical_resource(&adjusted));
+        for other in [
+            r#"[ "/bin/echo"]"#,
+            r#"["echo"]"#,
+            "[]",
+            "/bin/echo",
+            r#"{"argv":["/bin/echo"]}"#,
+        ] {
+            assert!(!is_canonical_resource(other), "{other}");
+        }
+    }
+}

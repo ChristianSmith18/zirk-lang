@@ -913,3 +913,6 @@ suspend, block, or spawn. Completion combinators and bounded
 independent `worker`.
 Internal `Transfer`/`Share` properties are compiler-derived and never ordinary
 user-implemented contracts.
+
+`spawn` also names a method in a class and after `.` or `?.`, as in
+`Process.spawn`; there it does not start a task.

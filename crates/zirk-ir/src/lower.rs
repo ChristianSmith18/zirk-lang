@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
+mod process;
 mod system;
 mod testing;
 
@@ -792,6 +793,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
 
     module.externs.extend(temporal_library::externs());
     module.externs.extend(system::externs());
+    module.externs.extend(process::externs());
 
     module.externs.extend([
         ExternFn {
@@ -12832,7 +12834,10 @@ impl<'a> FunctionLowering<'a> {
                             span,
                         );
                     }
-                    if let Some(function) = system::externs().find(|f| f.name == callee) {
+                    if let Some(function) = system::externs()
+                        .chain(process::externs())
+                        .find(|f| f.name == callee)
+                    {
                         let args = self.lower_typed_args(&e.args, &function.params);
                         let kind = InstKind::Call {
                             callee: function.name,

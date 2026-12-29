@@ -325,6 +325,7 @@ fn flush_within(limit: Duration) {
 
 #[cfg(unix)]
 fn hard_exit_124() -> ! {
+    crate::process::kill_all_at_exit();
     crate::terminal::restore_terminal();
     // `_exit` bypasses destructors and atexit handlers: the CLI deadline must
     // remain enforceable even when arbitrary native code is stuck.
@@ -333,6 +334,7 @@ fn hard_exit_124() -> ! {
 
 #[cfg(windows)]
 fn hard_exit_124() -> ! {
+    crate::process::kill_all_at_exit();
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn ExitProcess(exit_code: u32) -> !;
@@ -344,6 +346,7 @@ fn hard_exit_124() -> ! {
 
 #[cfg(not(any(unix, windows)))]
 fn hard_exit_124() -> ! {
+    crate::process::kill_all_at_exit();
     std::process::exit(124)
 }
 

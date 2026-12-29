@@ -1,0 +1,287 @@
+//! `std.process` run by compiled programs, with the approvals an interactive
+//! run would have saved.
+#![cfg(unix)]
+
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output, Stdio};
+
+use zirk_runtime_core::permission_grant::{PermissionScopes, SignedPermissionGrant};
+
+const HEADER: &str = r#"import { stdout } from std.io;
+import { Process, ProcessError, ProcessResult, ChildProcess } from std.process;
+
+fn name_of(error: ProcessError): String {
+    return match error {
+        ProcessError.PermissionDenied => "denied";
+        ProcessError.NotFound => "not found";
+        ProcessError.InvalidArgument => "invalid argument";
+        ProcessError.TimedOut => "timed out";
+        ProcessError.OutputLimit => "output limit";
+        _ => "other error";
+    };
+}
+
+fn report(label: String, result: Result<ProcessResult, ProcessError>): Void {
+    match result {
+        Ok(ended) => {
+            inmut code: Int64? = ended.exit_code;
+            if code != null {
+                stdout.println(label + ": exit {code} {ended.success}");
+            } else {
+                stdout.println(label + ": signalled");
+            }
+            stdout.print(ended.stdout_text_lossy());
+        }
+        Error(error) => stdout.println(label + ": " + name_of(error));
+    };
+}
+"#;
+
+struct Fixture {
+    project: PathBuf,
+    home: PathBuf,
+}
+
+impl Fixture {
+    fn new(name: &str, body: &str) -> Self {
+        let root = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join(format!("std_process_{name}"));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(root.join("project/src")).unwrap();
+        std::fs::create_dir_all(root.join("home")).unwrap();
+        std::fs::write(
+            root.join("project/.zkinit"),
+            format!(
+                "project {{ name: \"{name}.fixture\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }}\nrequires {{ process.execute; }}\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(root.join("project/src/main.zrk"), format!("{HEADER}{body}")).unwrap();
+        Self {
+            project: std::fs::canonicalize(root.join("project")).unwrap(),
+            home: root.join("home"),
+        }
+    }
+
+    fn approve(&self, resources: &[String]) {
+        let runtime = zirk_cli::approvals::runtime_environment_for_path(&self.project)
+            .unwrap()
+            .unwrap();
+        let security = self.home.join(".local/share/zirk/security");
+        let approvals = security.join("approvals");
+        std::fs::create_dir_all(&approvals).unwrap();
+        let mut scopes = PermissionScopes::default();
+        scopes.of_mut("local").process_execute = resources.iter().cloned().collect();
+        let key = [0x5a; 32];
+        let id = &runtime["ZIRK_RUNTIME_PROJECT_ID"];
+        let signed = SignedPermissionGrant::sign(
+            id.clone(),
+            runtime["ZIRK_RUNTIME_MANIFEST_DIGEST"].clone(),
+            scopes,
+            &key,
+        )
+        .unwrap();
+        let record = approvals.join(format!("{id}.json"));
+        std::fs::write(security.join("permissions.key"), key).unwrap();
+        std::fs::write(&record, signed.encode().unwrap()).unwrap();
+        for path in [security.join("permissions.key"), record] {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        }
+    }
+
+    fn run_from(&self, mut command: Command) -> (String, String, Output) {
+        let output = command
+            .current_dir(&self.project)
+            .env("HOME", &self.home)
+            .env("PARENT_ONLY", "not for children")
+            .stdin(Stdio::null())
+            .output()
+            .unwrap();
+        let text = |bytes: &[u8]| String::from_utf8_lossy(bytes).into_owned();
+        (text(&output.stdout), text(&output.stderr), output)
+    }
+
+    fn run(&self) -> (String, String) {
+        let mut command = Command::new(env!("CARGO_BIN_EXE_zirk"));
+        command.args(["run", "."]);
+        let (stdout, stderr, output) = self.run_from(command);
+        assert!(output.status.success(), "{stdout}{stderr}");
+        (stdout, stderr)
+    }
+}
+
+fn real(program: &str) -> String {
+    std::fs::canonicalize(program)
+        .unwrap()
+        .to_str()
+        .unwrap()
+        .to_owned()
+}
+
+/// The resource a program started with its defaults is approved as.
+fn plain(program: &str, arguments: &[&str]) -> String {
+    let mut argv = vec![real(program)];
+    argv.extend(arguments.iter().map(|it| (*it).to_owned()));
+    serde_json::to_string(&argv).unwrap()
+}
+
+fn assert_gone(pid_file: &Path) {
+    let pid = std::fs::read_to_string(pid_file).expect("the child started");
+    let alive = Command::new("kill")
+        .args(["-0", pid.trim()])
+        .stderr(Stdio::null())
+        .status()
+        .unwrap()
+        .success();
+    assert!(!alive, "process {pid} is still there");
+}
+
+#[test]
+fn results_arguments_environment_and_descriptors() {
+    let leak = "if [ -e /dev/fd/9 ]; then echo leaked; else echo closed; fi";
+    let body = format!(
+        r#"
+report("status", Process.run("/bin/sh", ["-c", "exit 3"]));
+stdout.println("before child");
+report("inherited", Process.run("echo", ["from child"]));
+report("literal", Process.command("echo").arg("; rm -rf x").arg("$HOME *").capture().run());
+report("signal", Process.command("/bin/sh").args(["-c", "kill -TERM $$"]).run());
+report("environment", Process.command("/usr/bin/env").capture().run());
+report("set", Process.command("/usr/bin/env").clear_environment().env("A", "1").capture().run());
+report("directory", Process.command("/bin/pwd").current_directory("/").capture().run());
+report("descriptors", Process.command("/bin/sh").args(["-c", "{leak}"]).capture().run());
+report("missing", Process.run("zirk-no-such-program", []));
+report("reserved", Process.command("echo").env("ZIRK_RUNTIME_SECURITY_DIR", "/tmp").run());
+"#
+    );
+    let fixture = Fixture::new("basics", &body);
+    fixture.approve(&[
+        plain("/bin/sh", &["-c", "exit 3"]),
+        plain("/bin/echo", &["from child"]),
+        plain("/bin/echo", &["; rm -rf x", "$HOME *"]),
+        plain("/bin/sh", &["-c", "kill -TERM $$"]),
+        plain("/usr/bin/env", &[]),
+        serde_json::json!({"argv": [real("/usr/bin/env")], "environment": ["=cleared", "A=1"]})
+            .to_string(),
+        serde_json::json!({"argv": [real("/bin/pwd")], "directory": "/"}).to_string(),
+        plain("/bin/sh", &["-c", leak]),
+    ]);
+    // Descriptor 9 reaches the program without the close-on-exec flag.
+    let mut command = Command::new("/bin/sh");
+    command.args([
+        "-c",
+        "exec 9</dev/null; exec \"$0\" run .",
+        env!("CARGO_BIN_EXE_zirk"),
+    ]);
+    let (stdout, stderr, output) = fixture.run_from(command);
+    assert!(output.status.success(), "{stdout}{stderr}");
+    for expected in [
+        "status: exit 3 false\n",
+        "before child\nfrom child\ninherited: exit 0 true\n",
+        "literal: exit 0 true\n; rm -rf x $HOME *\n",
+        "signal: signalled\n",
+        "set: exit 0 true\nA=1\n",
+        "directory: exit 0 true\n/\n",
+        "descriptors: exit 0 true\nclosed\n",
+        "missing: not found\n",
+        "reserved: invalid argument\n",
+    ] {
+        assert!(
+            stdout.contains(expected),
+            "{expected}\n---\n{stdout}{stderr}"
+        );
+    }
+    let environment = stdout
+        .split("environment: exit 0 true\n")
+        .nth(1)
+        .and_then(|rest| rest.split("set: ").next())
+        .unwrap();
+    assert!(environment.contains("PATH="), "{environment}");
+    assert!(!environment.contains("PARENT_ONLY"), "{environment}");
+    assert!(!environment.contains("ZIRK_"), "{environment}");
+}
+
+#[test]
+fn without_consent_nothing_is_started() {
+    let body = r#"
+report("other arguments", Process.run("/usr/bin/touch", ["other"]));
+report("none", Process.run("/bin/sh", ["-c", "echo > started"]));
+report("changed directory", Process.command("/usr/bin/touch").arg("approved").current_directory("/tmp").run());
+report("added variable", Process.command("/usr/bin/touch").arg("approved").env("A", "1").run());
+report("approved", Process.run("/usr/bin/touch", ["approved"]));
+"#;
+    let fixture = Fixture::new("denial", body);
+    fixture.approve(&[plain("/usr/bin/touch", &["approved"])]);
+    let (stdout, stderr) = fixture.run();
+    assert_eq!(
+        stdout,
+        "other arguments: denied\nnone: denied\nchanged directory: denied\nadded variable: denied\napproved: exit 0 true\n",
+        "{stderr}"
+    );
+    assert!(stderr.contains("process.execute"), "{stderr}");
+    assert!(!fixture.project.join("other").exists());
+    assert!(!fixture.project.join("started").exists());
+    assert!(fixture.project.join("approved").exists());
+}
+
+#[test]
+fn a_child_does_not_outlive_its_limits_or_its_owner() {
+    let cancelled = "echo $$ > cancelled.pid; exec sleep 30";
+    let dropped = "echo $$ > dropped.pid; exec sleep 30";
+    let limited = "echo $$ > limited.pid; exec yes";
+    let slow = "echo $$ > slow.pid; exec sleep 30";
+    // `exec` keeps the signal ignored, so only killing ends it.
+    let stubborn = "trap '' TERM; echo $$ > stubborn.pid; exec sleep 30";
+    let body = format!(
+        r#"
+fn waits(): Void {{
+    report("cancelled", Process.command("/bin/sh").args(["-c", "{cancelled}"]).run());
+}}
+
+fn drops(): Void {{
+    match Process.command("/bin/sh").args(["-c", "{dropped}"]).spawn() {{
+        Ok(child) => Timer.sleep(300ms);
+        Error(error) => stdout.println(name_of(error));
+    }};
+}}
+
+fn cancel_soon(job: Job<Void>): Boolean {{
+    Timer.sleep(500ms);
+    job.cancel();
+    return true;
+}}
+
+report("limit", Process.command("/bin/sh").args(["-c", "{limited}"]).capture_limit(1000).run());
+report("slow", Process.command("/bin/sh").args(["-c", "{slow}"]).timeout(500ms).run());
+report("stubborn", Process.command("/bin/sh").args(["-c", "{stubborn}"]).timeout(500ms).run());
+concurrent {{
+    inmut job = spawn waits();
+    inmut stopped: Boolean = cancel_soon(job);
+    _ = job;
+}}
+concurrent {{
+    spawn drops();
+}}
+stdout.println("end");
+"#
+    );
+    let fixture = Fixture::new("limits", &body);
+    fixture.approve(
+        &[cancelled, dropped, limited, slow, stubborn]
+            .map(|script| plain("/bin/sh", &["-c", script])),
+    );
+    let started = std::time::Instant::now();
+    let (stdout, stderr) = fixture.run();
+    assert!(
+        started.elapsed() < std::time::Duration::from_secs(25),
+        "{:?}",
+        started.elapsed()
+    );
+    assert_eq!(
+        stdout, "limit: output limit\nslow: timed out\nstubborn: timed out\nend\n",
+        "{stderr}"
+    );
+    for name in ["limited", "slow", "stubborn", "cancelled", "dropped"] {
+        assert_gone(&fixture.project.join(format!("{name}.pid")));
+    }
+}
