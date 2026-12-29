@@ -117,46 +117,19 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
     // instantiation. Materialize those layouts under each monomorphization
     // before the IR enum/class tables are frozen below.
     for (declaration, substitution) in &generic_function_specializations {
-        let types = checked
-            .expr_types
-            .iter()
-            .filter(|(span, _)| {
-                span.file == declaration.span.file
-                    && span.start >= declaration.span.start
-                    && span.end <= declaration.span.end
-            })
-            .map(|(_, ty)| *ty)
-            .collect::<Vec<_>>();
+        let types = types_within(&checked, declaration.span);
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
     }
     for (_, _, declaration, _, substitution) in &generic_static_method_specializations {
-        let types = checked
-            .expr_types
-            .iter()
-            .filter(|(span, _)| {
-                span.file == declaration.span.file
-                    && span.start >= declaration.span.start
-                    && span.end <= declaration.span.end
-            })
-            .map(|(_, ty)| *ty)
-            .collect::<Vec<_>>();
+        let types = types_within(&checked, declaration.span);
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
     }
     for (_, _, declaration, _, substitution) in &generic_contract_method_specializations {
-        let types = checked
-            .expr_types
-            .iter()
-            .filter(|(span, _)| {
-                span.file == declaration.span.file
-                    && span.start >= declaration.span.start
-                    && span.end <= declaration.span.end
-            })
-            .map(|(_, ty)| *ty)
-            .collect::<Vec<_>>();
+        let types = types_within(&checked, declaration.span);
         for ty in types {
             materialize_specialized_type(&mut checked, ty, substitution);
         }
@@ -3454,10 +3427,9 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
         return;
     }
     let declarations = class_decls(program, checked);
-    let calls: Vec<_> = checked
-        .generic_call_substitutions
-        .values()
-        .cloned()
+    let calls: Vec<_> = generic_calls(checked)
+        .into_iter()
+        .map(|(_, call)| call.clone())
         .collect();
     // Materializing one body can intern further instances, so the length is
     // read again on every pass.
@@ -3480,15 +3452,7 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
         }
         if let Some(declaration) = declarations.get(&instance.class) {
             let span = declaration.span;
-            types.extend(
-                checked
-                    .expr_types
-                    .iter()
-                    .filter(|(at, _)| {
-                        at.file == span.file && at.start >= span.start && at.end <= span.end
-                    })
-                    .map(|(_, ty)| *ty),
-            );
+            types.extend(types_within(checked, span));
         }
         for ty in types {
             materialize_specialized_type(checked, ty, &substitution);
@@ -3562,14 +3526,29 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
     }
 }
 
-/// The types the checker recorded for what is written inside `span`.
+/// The types the checker recorded for what is written inside `span`, in the
+/// order of the source.
 fn types_within(checked: &CheckedProgram, span: Span) -> Vec<Type> {
-    checked
+    let mut types: Vec<_> = checked
         .expr_types
         .iter()
         .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
-        .map(|(_, ty)| *ty)
-        .collect()
+        .collect();
+    types.sort_unstable_by_key(|(at, _)| (at.start, at.end));
+    types.into_iter().map(|(_, ty)| *ty).collect()
+}
+
+/// The calls that instantiate something generic, in the order of the source.
+/// Types and bodies are numbered as they are asked for, so any other order
+/// would give a different binary each time.
+fn generic_calls(checked: &CheckedProgram) -> Vec<(Span, &zirk_sema::GenericCallInfo)> {
+    let mut calls: Vec<_> = checked
+        .generic_call_substitutions
+        .iter()
+        .map(|(span, call)| (*span, call))
+        .collect();
+    calls.sort_unstable_by_key(|(span, _)| (span.file, span.start, span.end));
+    calls
 }
 
 /// The method with type parameters of its own that `call` asks of the generic
@@ -3602,8 +3581,7 @@ fn specialize_generic_class_methods(
     instance_base: u32,
 ) -> Vec<GenericStaticMethodSpecialization> {
     let declarations = class_decls(program, checked);
-    let mut calls: Vec<_> = checked.generic_call_substitutions.iter().collect();
-    calls.sort_by_key(|(span, _)| (span.file, span.start, span.end));
+    let calls = generic_calls(checked);
     let mut specializations = Vec::new();
     let mut emitted = HashSet::new();
     for (index, instance) in checked.generic_instances.iter().enumerate() {
@@ -3891,8 +3869,7 @@ fn specialize_generic_trait_default_methods(
     program: &ast::Program,
     checked: &CheckedProgram,
 ) -> Vec<GenericContractDefaultSpecialization> {
-    let mut calls: Vec<_> = checked.generic_call_substitutions.iter().collect();
-    calls.sort_by_key(|(span, _)| (span.file, span.start, span.end));
+    let calls = generic_calls(checked);
     let mut result = Vec::new();
     let mut emitted = HashSet::new();
     for (_, call) in calls {
@@ -4041,10 +4018,9 @@ fn contract_method_specialization_keys(
     checked: &CheckedProgram,
 ) -> Vec<ContractMethodSpecializationKey> {
     let mut keys = Vec::new();
-    for call in checked
-        .generic_call_substitutions
-        .values()
-        .filter(|call| call.owner_contract.is_some())
+    for (_, call) in generic_calls(checked)
+        .into_iter()
+        .filter(|(_, call)| call.owner_contract.is_some())
     {
         let Some(contract_id) = call.owner_contract else {
             continue;
@@ -4227,11 +4203,10 @@ fn specialize_generic_static_methods(
     checked: &mut CheckedProgram,
 ) -> Vec<GenericStaticMethodSpecialization> {
     let declarations = class_decls(program, checked);
-    let calls: Vec<_> = checked
-        .generic_call_substitutions
-        .values()
+    let calls: Vec<_> = generic_calls(checked)
+        .into_iter()
+        .map(|(_, call)| call.clone())
         .filter(|call| call.owner_class.is_some())
-        .cloned()
         .collect();
     let mut specializations = Vec::new();
     let mut emitted = HashSet::new();
@@ -4332,10 +4307,9 @@ fn specialize_generic_functions(
     declarations: &[ast::FnDecl],
     checked: &mut CheckedProgram,
 ) -> Vec<GenericFunctionSpecialization> {
-    let calls: Vec<_> = checked
-        .generic_call_substitutions
-        .values()
-        .cloned()
+    let calls: Vec<_> = generic_calls(checked)
+        .into_iter()
+        .map(|(_, call)| call.clone())
         .collect();
     let mut specializations = Vec::new();
     let mut emitted = HashSet::new();
@@ -4435,17 +4409,7 @@ fn specialize_generic_functions(
         specialized_declaration.type_params.clear();
         specializations.push((specialized_declaration, substitution.clone()));
 
-        let body_types: Vec<_> = checked
-            .expr_types
-            .iter()
-            .filter(|(span, _)| {
-                span.file == declaration.span.file
-                    && span.start >= declaration.body.span.start
-                    && span.end <= declaration.body.span.end
-            })
-            .map(|(_, ty)| *ty)
-            .collect();
-        for ty in body_types {
+        for ty in types_within(checked, declaration.body.span) {
             materialize_specialized_type(checked, ty, &substitution);
         }
 
@@ -4454,9 +4418,8 @@ fn specialize_generic_functions(
         // specialization so direct forwarding such as `wrap<T>(x) {
         // return identity(x); }` receives the same concrete monomorphization
         // as an equivalent call written at top level.
-        let nested_calls: Vec<_> = checked
-            .generic_call_substitutions
-            .iter()
+        let nested_calls: Vec<_> = generic_calls(checked)
+            .into_iter()
             .filter(|(span, _)| {
                 span.file == declaration.span.file
                     && span.start >= declaration.body.span.start

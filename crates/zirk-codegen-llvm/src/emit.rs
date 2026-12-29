@@ -20934,8 +20934,6 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into_pointer_value()
     }
 
-    /// The address of an element of an array, for an index already known to be
-    /// inside it.
     /// The number of leading elements that pass, of the `lanes` from
     /// `receiver[index]` on, or down from it, all inside the array.
     fn scan_block(
@@ -21110,6 +21108,8 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             .into()
     }
 
+    /// The address of an element of an array, for an index already known to be
+    /// inside it.
     fn element_in_bounds(
         &self,
         array: PointerValue<'ctx>,
