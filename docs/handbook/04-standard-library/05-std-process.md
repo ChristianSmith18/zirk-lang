@@ -25,10 +25,10 @@ fn show(result: Result<ProcessResult, ProcessError>): Void {
 
 show(
     Process.command("git")
-        .args(["status", "--short"])
-        .capture()
-        .timeout(5s)
-        .run(),
+    .args(["status", "--short"])
+    .capture()
+    .timeout(5s)
+    .run(),
 );
 ```
 
