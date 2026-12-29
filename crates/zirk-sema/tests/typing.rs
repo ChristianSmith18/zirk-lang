@@ -13693,3 +13693,37 @@ fn a_declared_clone_held_in_an_aggregate_is_followed() {
         rejected(&format!("{class}\nfn main(): Void {{ {body} }}"));
     }
 }
+
+/// Whether something is `Clone` does not depend on where in the program a
+/// subclass that is not `Clone` is declared.
+#[test]
+fn a_subclass_declared_later_still_decides_whether_a_clone_is_allowed() {
+    let base = "class Target {} class Base { mut n: Int32; }";
+    let sub = "class Handle extends Base { mut link: Weak<Target>?; }";
+    let uses = [
+        "fn dup(b: Base): Base { return b.clone(); }",
+        "fn dup(all: Array<Base>): Array<Base> { return all.clone(); }",
+        "class Holder { mut held: Base?; }
+         fn dup(h: Holder): Holder { return h.clone(); }",
+        "fn copy<T from Clone>(value: T): T { return value.clone(); }
+         fn dup(b: Base): Base { return copy(b); }",
+        "fn dup(all: List<Base>): List<Base> { return all.clone(); }",
+    ];
+    for function in uses {
+        accepted(&format!("{base}\n{function}\nfn main(): Void {{}}"));
+        let later = [
+            format!("fn main(): Void {{ {sub} }}"),
+            format!("fn main(): Void {{}} fn other(): Void {{ {sub} }}"),
+            format!("fn main(): Void {{ inmut make = (): Void => {{ {sub} }}; make(); }}"),
+            "class Handle<T> extends Base { mut value: T; } fn main(): Void {}".to_string(),
+        ];
+        for declared in later {
+            let program =
+                format!("class Target {{}} class Base {{ mut n: Int32; }}\n{function}\n{declared}");
+            assert!(
+                parse_and_check(&program).1.has_errors(),
+                "accepted:\n{program}"
+            );
+        }
+    }
+}

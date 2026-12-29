@@ -2621,6 +2621,14 @@ impl TypeNames for Names<'_> {
     }
 }
 
+/// A place the program was accepted because something is `Clone`.
+struct CloneAnswer {
+    ty: Type,
+    at: Span,
+    /// The contents of a collection rather than the value itself.
+    contents: bool,
+}
+
 /// What the walk over the shape of a collection's contents has seen.
 #[derive(Default)]
 struct HeldWalk {
@@ -3044,6 +3052,9 @@ struct Checker<'a> {
     /// provisional cycle-breaking `true` seen mid-computation is never
     /// cached as final ahead of the fields that would actually disprove it.
     clone_cache: HashMap<u32, bool>,
+    /// Every place that was answered "this is `Clone`", asked again once all
+    /// classes are known: see [`Self::revisit_clone_answers`].
+    clone_answers: Vec<CloneAnswer>,
     /// The inferred type of every expression, keyed by span. Lowering reads
     /// this to emit literals and operations at the width the context chose.
     expr_types: HashMap<Span, Type>,
@@ -4066,6 +4077,7 @@ impl<'a> Checker<'a> {
             native_consent_calls: HashMap::new(),
             native_clone: None,
             clone_cache: HashMap::new(),
+            clone_answers: Vec::new(),
             expr_types: HashMap::new(),
             result_projections: HashMap::new(),
             preserve_result_exprs: HashSet::new(),
@@ -5018,6 +5030,7 @@ impl<'a> Checker<'a> {
             }
         }
         self.validate_recursive_generic_specializations();
+        self.revisit_clone_answers();
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
@@ -10592,7 +10605,7 @@ impl<'a> Checker<'a> {
                 if let Some(default) = &p.default {
                     let resolved = self.resolve_type(default);
                     for &constraint in &constraints {
-                        if !self.satisfies_constraint(resolved, constraint) {
+                        if !self.satisfies_constraint(resolved, constraint, default.span) {
                             let param_name = p.name.name.clone();
                             let default_name = self.name(resolved);
                             let constraint_name = self.name(constraint);
@@ -18238,7 +18251,7 @@ impl<'a> Checker<'a> {
             for constraint in &param.constraints {
                 let constraint = substitute_alias_type_ref(constraint, &substitutions);
                 let required = self.resolve_type(&constraint);
-                if !self.satisfies_constraint(argument_type, required) {
+                if !self.satisfies_constraint(argument_type, required, argument.span) {
                     let actual_name = self.name(argument_type);
                     let required_name = self.name(required);
                     self.error(
@@ -18410,7 +18423,7 @@ impl<'a> Checker<'a> {
         for (&param_id, &arg) in expected.iter().zip(&args) {
             let constraints = self.type_params[param_id as usize].constraints.clone();
             for constraint in &constraints {
-                if self.satisfies_constraint(arg, *constraint) {
+                if self.satisfies_constraint(arg, *constraint, reference.span) {
                     continue;
                 }
                 let param_name = self.type_params[param_id as usize].name.clone();
@@ -18461,7 +18474,7 @@ impl<'a> Checker<'a> {
     /// `T from Clone` (the "Generic projection needs Clone" scenario) work
     /// without every `Clone`-eligible class needing to spell out
     /// `implements Clone` by hand.
-    fn satisfies_constraint(&mut self, arg: Type, constraint: Type) -> bool {
+    fn satisfies_constraint(&mut self, arg: Type, constraint: Type, at: Span) -> bool {
         // The expansion coordinator performs a provisional semantic pass
         // before typed class builders have committed their additive
         // conformance records. Permit a decorated class to satisfy a contract
@@ -18512,7 +18525,11 @@ impl<'a> Checker<'a> {
             && constraint == Type::of(Base::Contract(clone_id))
         {
             let mut in_progress = Vec::new();
-            return self.is_clone_type(arg, &mut in_progress);
+            let holds = self.is_clone_type(arg, &mut in_progress);
+            if holds {
+                self.claim_clone(arg, at);
+            }
+            return holds;
         }
         arg == constraint || self.is_subclass_of(arg, constraint)
     }
@@ -21390,8 +21407,17 @@ impl<'a> Checker<'a> {
     /// cloned.
     fn require_cloneable_contents(&mut self, collection: Type, at: Span) {
         if self.cloneable_in_collection(collection) {
+            self.clone_answers.push(CloneAnswer {
+                ty: collection,
+                at,
+                contents: true,
+            });
             return;
         }
+        self.reject_cloneable_contents(collection, at);
+    }
+
+    fn reject_cloneable_contents(&mut self, collection: Type, at: Span) {
         let name = self.name(collection);
         self.error(
             codes::NOT_CLONE,
@@ -21489,6 +21515,63 @@ impl<'a> Checker<'a> {
                 true
             }
             _ => self.is_clone_type(ty, &mut Vec::new()),
+        }
+    }
+
+    fn claim_clone(&mut self, ty: Type, at: Span) {
+        self.clone_answers.push(CloneAnswer {
+            ty,
+            at,
+            contents: false,
+        });
+    }
+
+    /// Asks every accepted `Clone` question again. A class may gain a subclass
+    /// after it was asked about, from a local class in a body not yet checked,
+    /// so only the answer given once all bodies are checked is final.
+    fn revisit_clone_answers(&mut self) {
+        self.clone_cache.clear();
+        // Asking about contents records what a declared `clone()` throws,
+        // which was already accounted for where it was written.
+        let throws = std::mem::take(&mut self.pending_throws);
+        let mut reported = Vec::new();
+        for answer in std::mem::take(&mut self.clone_answers) {
+            let holds = if answer.contents {
+                self.cloneable_in_collection(answer.ty)
+            } else if let Base::Function(id) = answer.ty.base {
+                self.callable_is_clone(id, &mut Vec::new())
+            } else {
+                self.is_clone_type(answer.ty, &mut Vec::new())
+            };
+            if holds || reported.contains(&answer.at) {
+                continue;
+            }
+            reported.push(answer.at);
+            if answer.contents {
+                self.reject_cloneable_contents(answer.ty, answer.at);
+                continue;
+            }
+            let name = self.name(answer.ty);
+            let path = self.find_non_clone_path(answer.ty);
+            self.error(
+                codes::NOT_CLONE,
+                answer.at,
+                format!("`{name}` is not `Clone`"),
+                format!("it reaches {path}, which is not `Clone`"),
+                Some("declare `clone()` on the class, or remove the offending member".into()),
+            );
+        }
+        self.pending_throws = throws;
+        let types: Vec<(String, Type)> = self
+            .project_globals
+            .iter()
+            .map(|(name, global)| (name.clone(), global.ty))
+            .collect();
+        for (name, ty) in types {
+            let cloneable = self.is_clone_type(ty, &mut Vec::new());
+            if let Some(global) = self.project_globals.get_mut(&name) {
+                global.snapshot_cloneable = cloneable;
+            }
         }
     }
 
@@ -31633,6 +31716,7 @@ impl<'a> Checker<'a> {
         {
             let mut in_progress = Vec::new();
             if self.is_clone_type(object, &mut in_progress) {
+                self.claim_clone(object, field.name.span);
                 return object;
             }
             let name = self.name(object);
@@ -31832,6 +31916,7 @@ impl<'a> Checker<'a> {
             if field.name.name == "clone" && expr.args.is_empty() {
                 let mut in_progress = Vec::new();
                 if self.callable_is_clone(id, &mut in_progress) {
+                    self.claim_clone(object, field.name.span);
                     return object;
                 }
                 self.error(
@@ -32233,6 +32318,7 @@ impl<'a> Checker<'a> {
     fn check_derived_clone_call(&mut self, object: Type, id: u32, field: &FieldExpr) -> Type {
         let mut in_progress = Vec::new();
         if self.class_is_clone(id, &mut in_progress) {
+            self.claim_clone(object, field.name.span);
             return object;
         }
         let name = self.classes[id as usize].name.clone();
@@ -36255,6 +36341,9 @@ impl<'a> Checker<'a> {
                     );
                     return Type::UNKNOWN;
                 }
+                if global.snapshot_cloneable {
+                    self.claim_clone(global.ty, expr.span);
+                }
                 if !global.snapshot_cloneable {
                     self.error(
                         codes::TYPE_MISMATCH,
@@ -36322,6 +36411,9 @@ impl<'a> Checker<'a> {
                 Type::of(Base::Instance(instance))
             }
         };
+        if operation != ProjectGlobalOperation::Watch && global.snapshot_cloneable {
+            self.claim_clone(global.ty, expr.span);
+        }
         if operation != ProjectGlobalOperation::Watch && !global.snapshot_cloneable {
             self.error(
                 codes::TYPE_MISMATCH,
@@ -40348,7 +40440,7 @@ impl<'a> Checker<'a> {
             let constraints = self.type_params[id as usize].constraints.clone();
             for constraint in &constraints {
                 let constraint = self.substitute(*constraint, &substitution);
-                if self.satisfies_constraint(solved, constraint) {
+                if self.satisfies_constraint(solved, constraint, call_span) {
                     continue;
                 }
                 let param_name = self.type_params[id as usize].name.clone();
