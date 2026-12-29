@@ -420,13 +420,20 @@ fn token_gap(
     ) {
         return "";
     }
-    // `spawn` also names a method, whose parentheses stay with it.
+    // A keyword after a dot is a member's name, and some also name a method
+    // where it is declared: its parentheses stay with it.
     if matches!(next, LParen)
-        && matches!(previous, Keyword(zirk_lexer::Keyword::Spawn))
-        && (original_gap.is_empty()
-            || matches!(
-                before_previous,
-                Some(Dot | QuestionDot | Keyword(zirk_lexer::Keyword::Static))
+        && let Keyword(keyword) = previous
+        && (matches!(
+            before_previous,
+            Some(Dot | QuestionDot | Keyword(zirk_lexer::Keyword::Static))
+        ) || original_gap.is_empty()
+            && matches!(
+                keyword,
+                zirk_lexer::Keyword::Spawn
+                    | zirk_lexer::Keyword::Is
+                    | zirk_lexer::Keyword::Extends
+                    | zirk_lexer::Keyword::Implements
             ))
     {
         return "";
@@ -1271,6 +1278,14 @@ fn canonical_literal(text: &str, start: usize, end: usize) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_keyword_naming_a_member_keeps_its_parentheses() {
+        let source = "fn main(): Void {\n    a.type();\n    a.is(B);\n    a.extends(B);\n    a.implements(B);\n    a?.spawn();\n    a.with(1);\n    a.parallel(2);\n}\n";
+        assert_eq!(format("members.zrk", source).unwrap(), source);
+        let spaced = source.replace("type(", "type (").replace("is(", "is (");
+        assert_eq!(format("members.zrk", &spaced).unwrap(), source);
+    }
 
     #[test]
     fn type_alias_formatting_round_trips_generic_structural_algebra() {
