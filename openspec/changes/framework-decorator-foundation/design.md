@@ -130,7 +130,7 @@ fn dec Controller(prefix: String) {
     class(target) { match target.transform { Augment(builder) => {
         for member in target.members {
             for applied in member.decorators {
-                if applied.name == "Get" { /* prefix + applied.arguments.path */ }
+                if applied.name == "Get" { /* prefix + the value of `path` */ }
             }
         }
     } _ => {} } }
@@ -141,9 +141,11 @@ The specification forbids inspecting "another declaration". This amends it: the 
 
 ### Decorators in packages
 
-Reuse the pattern of `generic_templates`: store the checked declaration, its helper functions, and its source spans in a new versioned section. The consumer validates it, repeats the purity check, and applies its own limits. A package cannot vouch for its own purity.
+A new versioned section carries the source text of the exported decorators, of the private declarations they reach by name, and of the bodies of the public functions they call. The consumer adds that text to the package's generated API modules. Name resolution, isolation of private names, purity, limits, and diagnostics then work as for a source package, with no second implementation, and the package cannot vouch for its own purity.
 
-Alternative: a separate typed decorator IR. It would hide more of the source and allow the compiler's syntax tree to change freely, but it is a second language to version, verify, and interpret. Since templates already tie the format to the syntax tree, a new IR is better decided for both together.
+Alternatives:
+- Store the checked declarations as a syntax tree, like `generic_templates`. That was the first plan. It reveals the same code, ties the format to the compiler's syntax tree, and needs its own handling of names and spans.
+- A separate typed decorator IR. It would hide more of the source, but it is a second language to version, verify, and interpret.
 
 Source packages come first because they need only name resolution.
 

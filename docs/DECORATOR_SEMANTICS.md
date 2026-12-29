@@ -37,6 +37,9 @@ Status: normative design source for Zirk 1.x. This document defines the language
 > artifact digest before decoding package data; locks and verified caches bind
 > the registry and signing key. Imported generated-API diagnostics retain
 > package provenance. HTTPS registry publish/install and yank/unyank behavior are covered by deterministic loopback TLS fixtures; interoperability with an independently hosted service remains unverified. Browser package inputs are supported for signed in-memory graphs, generated declarations, generic free functions/methods, and transitive generic calls; non-generic IR linking, generic constructors, and generic contract methods remain excluded.
+> Decorators are exported from source packages and `.zpkg` artifacts. Routes
+> run on functions and on methods of classes with a provider; a route that the
+> generated table cannot serve is a compile error, not a missing route.
 > Decorator code has no host permissions and fails closed for unsupported
 > builder/wrapper operations.
 > Typed framework metadata now feeds static provider graphs and direct factory
@@ -133,6 +136,60 @@ match target.transform {
 The global order is `Inspect -> Augment -> Wrap -> normal compiler validation`. If inspection emits an error, no later change from that application is committed. `Inspect` cannot mutate; `Augment` uses target-specific builders; `Wrap` exists only for executable targets with bodies.
 
 No compiler-provided binding is implicit. `context`, `builder`, `wrapper`, and repeatable `applications` exist only where named in a matched payload.
+
+### Decorators of the members of a class
+
+A `class` target describes its public members in `target.members`, and each
+member lists the decorators applied to it in `member.decorators`:
+
+| Value | Fields |
+| --- | --- |
+| Decorator | `name`, `package_name`, `arguments` |
+| Argument | `name`, `type_name`, `value`, `is_null`, `values` |
+
+`name` is the declared name, even when the file imports the decorator under
+another one, and `package_name` is the package that declares it (`local` for
+the application). There is one argument per parameter, with defaults applied:
+`value` is its text, and `values` holds the elements of a list. Arguments must
+be constant text, numbers, booleans, or lists of them; another value is an
+error at the application, only for classes whose decorator reads them. The
+members of other classes are not visible.
+
+This is how a controller adds its prefix to the routes of its methods:
+
+```zirk
+share fn dec Get(path: String = "") { method(target) {} }
+
+share fn dec Controller(prefix: String) {
+    class(target) { match target.transform { Augment(builder) => {
+        for member in target.members {
+            for applied in member.decorators {
+                if applied.name == "Get" && applied.package_name == "acme.web" {
+                    mut path: String = prefix;
+                    for argument in applied.arguments { path = path + argument.value; }
+                    builder.emit_metadata(
+                        "route",
+                        RouteDescriptor("GET", path, member.name, "String", "text/plain"),
+                    );
+                }
+            }
+        }
+    } _ => {} } }
+}
+```
+
+A route that a class decorator emits belongs to the public method its `handler`
+names.
+
+### Decorators from a package
+
+`share fn dec` exports a decorator, and the application imports it like any
+other name. It behaves the same from a source package and from a `.zpkg`. The
+artifact carries the text of the exported decorators and of the private
+declarations they use, in a versioned section; the rest of the source stays
+out. The consumer's compiler checks that text again, including its purity and
+limits, and rejects a section version it does not know. Only decorators at the
+top level of a file can be exported in an artifact.
 
 ### Implemented augmentation subset
 
@@ -253,12 +310,33 @@ supported literal defaults; aggregate, handle, spread, and dynamic values fail
 at the application before the group commits. No decorator object or metadata
 lookup survives at runtime.
 
-When each `Around` layer calls `next` exactly once with the complete target
-signature and returns a supported expression containing that call, expansion
-inlines the wrapper chain into the target body. This removes per-invocation
-captured-callable construction while retaining ordinary semantic checks. A
-wrapper with conditional, repeated, stored, or differently-argumented `next`
-calls uses the general callable path.
+Inside `Around(next)`, `next(...)` calls `next` with every argument the target
+received, in order. Defaults are already applied and variadic arguments are
+kept, so one decorator works on any signature, including one without
+parameters. The form is accepted only as the whole argument list of a call to
+`next`. `next()` still calls it without arguments.
+
+```zirk
+share fn dec Timed() {
+    function(target) { match target.transform { Wrap(wrapper) => { match target.wrap {
+        Around(next) => {
+            start_timer(target.name);
+            return next(...);
+        }
+        _ => {}
+    } } _ => {} } }
+}
+```
+
+Each layer becomes a private function that calls the next one directly, so a
+wrapper that only calls `next` creates no callable value, whether the call is
+conditional, repeated, or has its result stored. A callable value is created
+only when `next` itself is stored, passed, returned, or captured by a lambda.
+A wrapper can call the private functions of the file that declares it. It
+cannot read the local variables of its target block, which exist only during
+compilation. Every part of a wrapped function asks for permissions as the package that
+wrote it: the wrapper as the package of the decorator, and the target as its
+own.
 
 ### Result transformation
 
