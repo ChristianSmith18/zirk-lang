@@ -21,6 +21,8 @@ CORPUS = "crates/zirk-cli/tests/corpus/valid/"
 STRESSED = {"zirk-runtime", "zirk-runtime-core", "zirk-ir", "zirk-codegen-llvm"}
 # Too slow to run whole: only the modules that changed.
 BY_MODULE = {"zirk-runtime"}
+# A change to any of these also builds and runs the decorator demo programs.
+EXPANDS = {"zirk-decorators", "zirk-interpreter", "zirk-ir", "zirk-sema"}
 # Whose tests read what another crate produces.
 READS = {"zirk-ir": "zirk-codegen-llvm", "zirk-sema": "zirk-lsp"}
 
@@ -83,6 +85,9 @@ def main():
         # Each program runs in the browser too, or says why it cannot.
         step("corpus in the browser",
              "cargo", "test", "-p", "zirk-browser", "--test", "corpus_parity")
+    if EXPANDS & crates.keys():
+        step("decorator programs, native and browser",
+             "cargo", "test", "-p", "zirk-browser", "--test", "decorator_parity")
     if STRESSED & crates.keys():
         stress = {**sample, "ZIRK_GC_THRESHOLD": "1"}
         step("sample programs, collecting at every allocation",
