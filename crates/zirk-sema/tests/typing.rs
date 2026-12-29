@@ -13839,3 +13839,79 @@ fn a_tuple_pattern_of_the_wrong_size_is_reported_once() {
     let output = sink.render(RenderStyle::Human);
     assert_eq!(output.matches("error[").count(), 1, "{output}");
 }
+
+fn in_loop_narrowing(body: &str) -> String {
+    format!(
+        "class P {{ construct() {{}} hi(): Void {{}} }}
+         fn go(): Boolean {{ return true; }}
+         fn f(mut_x: P?, y: P): Void {{ mut x: P? = mut_x; if x != null {{ {body} }} }}
+         fn main(): Void {{}}"
+    )
+}
+
+#[test]
+fn a_narrowing_a_loop_turn_can_break_does_not_hold_at_the_top() {
+    for body in [
+        "while go() { x.hi(); x = null; }",
+        "loop { x.hi(); x = null; }",
+        "for mut i = 0; go(); i += 1 { x.hi(); x = null; }",
+        "for i in 0..3 { x.hi(); x = null; }",
+        "do { x.hi(); x = null; } while go();",
+        "while go() { x.hi(); if go() { x = null; continue; } x = y; }",
+        "while go() { while go() { x.hi(); x = null; } x = y; x.hi(); }",
+        "while go() { x.hi(); while go() { x = null; } }",
+        "while go() { while go() { x = null; break; } x.hi(); }",
+        "while go() { x.hi(); while go() { x = null; break; } }",
+        "while go() { x.hi(); try { x = null; continue; } finally { } }",
+        "while go() { x.hi(); try { continue; } finally { x = null; } }",
+        "while go() { x.hi(); match go() { true => { x = null; }, _ => { }, } }",
+        "while go() { x.hi(); x = mut_x; }",
+    ] {
+        let output = rejected(&in_loop_narrowing(body));
+        assert!(output.contains("may be absent"), "{body}: {output}");
+    }
+}
+
+#[test]
+fn a_narrowing_every_loop_turn_keeps_holds_at_the_top() {
+    for body in [
+        "while go() { x.hi(); x = y; }",
+        "while go() { x.hi(); x = null; break; }",
+        "loop { x.hi(); x = null; break; }",
+        "for i in 0..3 { x.hi(); x = y; }",
+        "while go() { x.hi(); if go() { x = null; break; } }",
+        "while go() { x.hi(); x = null; x = y; }",
+        "while go() { x.hi(); if go() { x = null; return; } }",
+        "while go() { x.hi(); match go() { true => { x = null; return; }, _ => { }, } }",
+        "while go() { x.hi(); while go() { x = y; } }",
+        "while go() { while go() { x.hi(); x = y; } }",
+        "while go() { x.hi(); }",
+    ] {
+        accepted(&in_loop_narrowing(body));
+    }
+}
+
+#[test]
+fn a_union_narrowed_by_is_is_checked_again_when_a_loop_replaces_it() {
+    let source = |write: &str| {
+        format!(
+            "fn go(): Boolean {{ return true; }}
+             fn f(start: Int32 | String): Void {{
+                 mut v: Int32 | String = start;
+                 if v is Int32 {{ while go() {{ mut n: Int32 = v; v = {write}; }} }}
+             }}
+             fn main(): Void {{}}"
+        )
+    };
+    accepted(&source("2"));
+    rejected(&source("\"a\""));
+}
+
+#[test]
+fn a_loop_checked_again_reports_nothing_twice() {
+    let (_sources, sink) = parse_and_check(&in_loop_narrowing(
+        "while go() { mut n: Int32 = \"a\"; x = null; }",
+    ));
+    let output = sink.render(RenderStyle::Human);
+    assert_eq!(output.matches("error[").count(), 1, "{output}");
+}

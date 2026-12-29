@@ -27,6 +27,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 mod contract_defaults;
 mod equality;
 mod failure_text;
+mod loop_flow;
 mod native_memory;
 mod strict_flow;
 mod testing;
@@ -2832,6 +2833,7 @@ struct Checker<'a> {
     ///
     /// Zero means `break` and `continue` have nothing to jump out of.
     loop_depth: u32,
+    loops: Vec<loop_flow::LoopFrame>,
     /// Nested reusable closure bodies being checked. A capture cannot be
     /// transferred from a closure that may be invoked more than once.
     lambda_depth: u32,
@@ -4005,6 +4007,7 @@ impl<'a> Checker<'a> {
             current_class_body: None,
             in_constructor: false,
             loop_depth: 0,
+            loops: Vec::new(),
             lambda_depth: 0,
             concurrent_depth: 0,
             in_main_scope: false,
@@ -19278,6 +19281,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Break(s) => {
                 self.check_jump(s, "break");
+                self.record_jump(true);
                 // `break` leaves the loop, and the loop's own analysis accounts
                 // for it: from the enclosing block's point of view nothing is
                 // guaranteed to have returned.
@@ -19285,6 +19289,7 @@ impl<'a> Checker<'a> {
             }
             Stmt::Continue(s) => {
                 self.check_jump(s, "continue");
+                self.record_jump(false);
                 false
             }
             Stmt::Return(s) => {
@@ -22056,12 +22061,14 @@ impl<'a> Checker<'a> {
         match target {
             AssignTarget::Name(name) => {
                 if let Some(binding) = self.scopes.resolve(&name.name) {
-                    self.flow_state
-                        .invalidate(&FlowPath::local(binding.binding.span));
+                    let path = FlowPath::local(binding.binding.span);
+                    self.flow_state.invalidate(&path);
+                    self.record_loop_write(&path, Some(value));
                 }
             }
             AssignTarget::Field(field) => {
                 if let Some(path) = self.flow_path_for_expr(&field.object) {
+                    self.record_loop_write(&path.project(field.name.name.clone()), Some(value));
                     let object_type = self.flow_state.current(&path);
                     let stable = object_type
                         .and_then(|ty| self.structural_properties_for_relation(ty))
@@ -22076,6 +22083,7 @@ impl<'a> Checker<'a> {
             AssignTarget::Index(index) => {
                 if let Some(path) = self.flow_path_for_expr(&index.receiver) {
                     self.flow_state.invalidate(&path);
+                    self.record_loop_write(&path.project("[]"), None);
                 }
             }
             AssignTarget::Slice(slice) => {
@@ -22761,6 +22769,16 @@ impl<'a> Checker<'a> {
                 self.flow_state.refine(path, joined);
             }
         }
+        // Only what falls through to here carries its writes on.
+        let written: Vec<_> = alternatives
+            .iter()
+            .filter(|state| !state.is_dead())
+            .map(|state| state.written().clone())
+            .collect();
+        let dead = !alternatives.is_empty() && written.is_empty();
+        let written = self.join_written(&written, span);
+        self.flow_state.set_written(written);
+        self.flow_state.set_dead(dead);
     }
 
     fn condition_literal_type(&mut self, expression: &Expr) -> Option<Type> {
@@ -23049,23 +23067,31 @@ impl<'a> Checker<'a> {
         // Conditions are re-evaluated on every iteration, just like the body
         // and the step clause. They therefore share the loop transfer gate.
         self.loop_depth += 1;
-        if let Some(condition) = &stmt.condition {
-            let ty = self.check_expr(condition);
-            let context = format!("the condition of a `{}`", stmt.kind.as_str());
-            self.expect_boolean(ty, condition.span(), &context);
-            self.flow_state.restore(loop_entry_flow.clone());
-            if stmt.kind != LoopKind::DoWhile {
-                self.apply_condition_refinement(condition, true);
+        let (body_returns, body_flow) = self.check_turns(stmt.span, |checker| {
+            if let Some(condition) = &stmt.condition {
+                let entry = checker.flow_state.checkpoint();
+                let ty = checker.check_expr(condition);
+                let context = format!("the condition of a `{}`", stmt.kind.as_str());
+                checker.expect_boolean(ty, condition.span(), &context);
+                checker.flow_state.restore(entry);
+                if stmt.kind != LoopKind::DoWhile {
+                    checker.apply_condition_refinement(condition, true);
+                }
             }
-        }
 
-        let body_returns = self.check_block(&stmt.body);
+            let body_returns = checker.check_block(&stmt.body);
+            checker.end_loop_body(body_returns, stmt.span);
 
-        if let Some(step) = &stmt.step {
-            self.check_stmt(step);
-        }
-        let body_flow = self.flow_state.checkpoint();
+            if let Some(step) = &stmt.step {
+                checker.check_stmt(step);
+                checker.end_loop_step();
+            }
+            (body_returns, checker.flow_state.checkpoint())
+        });
         self.loop_depth -= 1;
+        // The joins below start from what held on entry and keep what the
+        // loop wrote for the loops around it.
+        let written = self.flow_state.written().clone();
 
         let has_break = self.contains_break(&stmt.body);
         if let Some(condition) = &stmt.condition {
@@ -23124,6 +23150,8 @@ impl<'a> Checker<'a> {
         } else {
             self.flow_state.restore(loop_entry_flow.clone());
         }
+        self.flow_state.set_written(written);
+        self.flow_state.set_dead(false);
 
         self.scopes.pop();
 
@@ -23188,7 +23216,10 @@ impl<'a> Checker<'a> {
         });
 
         self.loop_depth += 1;
-        self.check_block(&stmt.body);
+        self.check_turns(stmt.span, |checker| {
+            let body_returns = checker.check_block(&stmt.body);
+            checker.end_loop_body(body_returns, stmt.span);
+        });
         self.loop_depth -= 1;
 
         self.scopes.pop();
@@ -23479,10 +23510,14 @@ impl<'a> Checker<'a> {
         // for each catch, then join all normal and handled exits below.
         let incoming_moves = self.scopes.move_snapshot();
         let incoming_flow = self.flow_state.checkpoint();
+        let jumps = self.loop_jumps();
 
         let outer_pending = std::mem::take(&mut self.pending_throws);
         let body_always_returns = self.check_block(&stmt.body);
         let body_flow = self.flow_state.checkpoint();
+        // A `catch` can be reached from anywhere in the body.
+        let mut thrown_flow = body_flow.clone();
+        thrown_flow.set_dead(false);
         let body_moves = self.scopes.move_snapshot();
         let body_escapees = std::mem::replace(&mut self.pending_throws, outer_pending);
         let mut exit_moves = vec![body_moves.clone()];
@@ -23539,7 +23574,7 @@ impl<'a> Checker<'a> {
                 .join_moves(&[incoming_moves.clone(), body_moves.clone()]);
             self.join_flow_states(
                 &incoming_flow,
-                &[incoming_flow.clone(), body_flow.clone()],
+                &[incoming_flow.clone(), thrown_flow.clone()],
                 catch.span,
             );
             let previous_catch = self.catch_type.replace(ty);
@@ -23576,7 +23611,13 @@ impl<'a> Checker<'a> {
 
         if let Some(finally) = &stmt.finally {
             self.reject_outcome_in_finally(finally);
+            let before = self.flow_state.take_written();
             self.check_block(finally);
+            let added = self.flow_state.take_written();
+            self.apply_finally_writes(jumps, &added);
+            let mut written = before;
+            written.extend(added);
+            self.flow_state.set_written(written);
         }
 
         body_always_returns && !stmt.catches.is_empty() && catches_always_return
@@ -23755,7 +23796,14 @@ impl<'a> Checker<'a> {
             Expr::Collection(e) => self.check_collection_literal(e, expected),
             Expr::Tuple(tuple) => self.check_tuple_literal(tuple, expected),
             Expr::Object(e) => self.check_object_literal(e, expected),
-            Expr::If(e) => self.check_if_expr(e, expected),
+            Expr::If(e) => {
+                // The branches of a value are checked one after the other, so
+                // a `break` in one says nothing about what follows.
+                let dead = self.flow_state.is_dead();
+                let ty = self.check_if_expr(e, expected);
+                self.flow_state.set_dead(dead);
+                ty
+            }
             Expr::This(e) => match self.this_type {
                 Some(ty) => {
                     // `this` used inside a lambda is a capture exactly like
@@ -27568,7 +27616,10 @@ impl<'a> Checker<'a> {
 
     fn check_match(&mut self, expr: &MatchExpr, as_value: bool, expected: Option<Type>) -> Type {
         if !expr.acquisitions.is_empty() {
-            return self.check_grouped_match(expr, as_value);
+            let dead = self.flow_state.is_dead();
+            let ty = self.check_grouped_match(expr, as_value);
+            self.flow_state.set_dead(dead);
+            return ty;
         }
 
         self.preserve_result_exprs.insert(expr.scrutinee.span());

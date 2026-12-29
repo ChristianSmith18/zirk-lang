@@ -48,6 +48,11 @@ impl FlowPath {
 pub(crate) struct FlowState {
     declared: HashMap<FlowPath, Type>,
     refined: HashMap<FlowPath, Type>,
+    /// What the current turn of a loop wrote to each place a loop relies on:
+    /// the type written, or `None` when nothing is known about it.
+    written: HashMap<FlowPath, Option<Type>>,
+    /// Set after `break` or `continue`: nothing falls through to here.
+    dead: bool,
 }
 
 impl FlowState {
@@ -72,6 +77,9 @@ impl FlowState {
 
     #[allow(dead_code)] // Consumed by the following narrowing implementation tasks.
     pub(crate) fn refine(&mut self, path: FlowPath, ty: Type) {
+        if let Some(written) = self.written.get_mut(&path) {
+            *written = Some(ty);
+        }
         self.refined.insert(path, ty);
     }
 
@@ -99,6 +107,47 @@ impl FlowState {
             .copied()
             .or_else(|| self.declared(path))
             .unwrap_or(declared)
+    }
+
+    /// Whether `self` is a proper prefix of `other`.
+    pub(crate) fn replaces(written: &FlowPath, place: &FlowPath) -> bool {
+        written != place && written.contains(place)
+    }
+
+    pub(crate) fn record_write(&mut self, path: FlowPath, ty: Option<Type>) {
+        self.written.insert(path, ty);
+    }
+
+    pub(crate) fn written(&self) -> &HashMap<FlowPath, Option<Type>> {
+        &self.written
+    }
+
+    pub(crate) fn take_written(&mut self) -> HashMap<FlowPath, Option<Type>> {
+        std::mem::take(&mut self.written)
+    }
+
+    pub(crate) fn set_written(&mut self, written: HashMap<FlowPath, Option<Type>>) {
+        self.written = written;
+    }
+
+    pub(crate) fn is_dead(&self) -> bool {
+        self.dead
+    }
+
+    pub(crate) fn set_dead(&mut self, dead: bool) {
+        self.dead = dead;
+    }
+
+    /// The places narrowed to something other than their declared type.
+    pub(crate) fn narrowed(&self) -> Vec<(FlowPath, Type)> {
+        let mut narrowed: Vec<_> = self
+            .refined
+            .iter()
+            .filter(|(path, ty)| self.declared.get(path) != Some(ty))
+            .map(|(path, ty)| (path.clone(), *ty))
+            .collect();
+        narrowed.sort_by(|a, b| a.0.cmp(&b.0));
+        narrowed
     }
 
     pub(crate) fn checkpoint(&self) -> Self {
