@@ -653,6 +653,11 @@ pub struct Module {
     /// package cannot choose it.
     #[serde(skip)]
     pub requester: Option<String>,
+    /// Whether some module of the program creates a `Weak<T>`, which lets it
+    /// see how long a reference is held. Set by whoever compiles the program;
+    /// never read from the serialized form.
+    #[serde(skip)]
+    pub observes_liveness: bool,
     /// Application-only project globals. Each payload is backed by a
     /// GC-managed mutex cell so replacement and snapshot reads remain
     /// synchronized across executor workers.
@@ -909,6 +914,22 @@ pub struct ClosureLayout {
 }
 
 impl Module {
+    /// Whether code of this module can tell how long a reference is kept: it
+    /// creates a `Weak<T>`, or takes a pointer to a field, which is an address
+    /// inside an object that does not keep the object alive by itself.
+    pub fn observes_reference_lifetime(&self) -> bool {
+        self.functions
+            .iter()
+            .flat_map(|function| &function.blocks)
+            .flat_map(|block| &block.instructions)
+            .any(|instruction| {
+                matches!(
+                    instruction.kind,
+                    InstKind::WeakFrom(_) | InstKind::PointerFromField { .. }
+                )
+            })
+    }
+
     /// Derives the target-independent tag, payload, alignment, and reference
     /// map contract for one canonical source union.
     pub fn union_layout_descriptor(

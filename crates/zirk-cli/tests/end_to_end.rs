@@ -488,6 +488,25 @@ fn managed_background_error_handler_roots_throwable_and_captures_during_gc() {
 }
 
 #[test]
+fn a_pointer_into_an_object_keeps_it_through_collections_in_a_release_build() {
+    let name = "unsafe_field_pointer_keeps_its_object.zrk";
+    let output = zirk_with_runtime_env(
+        "run",
+        &corpus("valid").join(name),
+        "unsafe_field_pointer_collections",
+        name,
+        &["--release"],
+        &[
+            ("ZIRK_GC_THRESHOLD", "1"),
+            ("ZIRK_GC_STRESS", "1"),
+            ("ZIRK_GC_POISON", "1"),
+        ],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(normalize(&output.stdout), "64000\n7\n64000\n8\n64000\n9\n");
+}
+
+#[test]
 fn managed_background_error_handler_failure_is_reported_without_recursion() {
     let source = corpus("valid").join("background_error_handler_failure_contained.zrk");
     let output = zirk(

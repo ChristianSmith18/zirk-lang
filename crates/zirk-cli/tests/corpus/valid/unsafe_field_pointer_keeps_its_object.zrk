@@ -1,0 +1,41 @@
+// A pointer and a slice taken from a field are all that is left of the object:
+// it has to outlive the collections that the later allocations cause.
+import { stdout } from std.io;
+
+class Cell {
+    value: Int32;
+    construct(value: Int32) { this.value = value; }
+}
+
+fn churn(): Int32 {
+    mut total: Int32 = 0;
+    mut i: Int32 = 0;
+    while i < 64 {
+        mut other: Cell = Cell(1000);
+        total = total + other.value;
+        i = i + 1;
+    }
+    return total;
+}
+
+fn main(): Void {
+    mut owner: Cell = Cell(7);
+    unsafe {
+        mut p: Pointer<Int32> = Pointer.from (owner.value);
+        match p.as_slice_mut(1) {
+            Ok(view) => {
+                stdout.println(churn());
+                stdout.println(p.read());
+                view[0] = 8;
+                stdout.println(churn());
+                stdout.println(p.read());
+                p.write(9);
+                stdout.println(churn());
+                stdout.println(view[0]);
+            }
+            Error(_) => stdout.println("slice construction failed");
+        }
+    }
+}
+
+main();
