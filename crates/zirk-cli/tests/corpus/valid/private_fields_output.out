@@ -1,0 +1,4 @@
+Account(shown: 1, name: a)
+Closed() Told(5)
+{"shown":1,"name":"a"}
+{}

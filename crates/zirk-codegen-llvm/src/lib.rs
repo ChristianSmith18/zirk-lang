@@ -1111,6 +1111,7 @@ mod tests {
                 .map(|(index, &ty)| zirk_ir::ObjectField {
                     name: format!("payload{index}"),
                     ty,
+                    unlisted: false,
                 })
                 .collect(),
             variants: vec![vec![0], vec![1]],

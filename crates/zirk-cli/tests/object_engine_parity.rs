@@ -3104,3 +3104,12 @@ fn a_nullable_dynamic_holds_a_scalar() {
         include_str!("corpus/valid/nullable_dynamic_field.out"),
     );
 }
+
+#[test]
+fn only_public_fields_reach_the_text_and_json_of_an_object() {
+    assert_parity(
+        "private_fields_output",
+        include_str!("corpus/valid/private_fields_output.zrk"),
+        include_str!("corpus/valid/private_fields_output.out"),
+    );
+}

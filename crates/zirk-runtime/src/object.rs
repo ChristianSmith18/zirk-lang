@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
 use zirk_runtime_core::display::{
     CONCEALED_FIELD_TAG, DYNAMIC_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
+    UNLISTED_FIELD_BIT,
 };
 
 use crate::ordered::TemporaryRoots;
@@ -167,6 +168,8 @@ struct DescriptorField {
     tag: u32,
     reference_offsets: *const usize,
     reference_count: usize,
+    /// Whether the JSON of the object writes it.
+    listed: bool,
 }
 
 /// Find a declared class field by its normalized UTF-8 source name. Class
@@ -205,6 +208,7 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
                     tag,
                     reference_offsets: references,
                     reference_count,
+                    listed: *words.add(entry + 4) as u64 & UNLISTED_FIELD_BIT == 0,
                 });
             }
             entry += 6 + reference_count;
@@ -263,6 +267,7 @@ fn all_descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)
                     tag,
                     reference_offsets: references,
                     reference_count,
+                    listed: *words.add(entry + 4) as u64 & UNLISTED_FIELD_BIT == 0,
                 },
             ));
             entry += 6 + reference_count;
@@ -1918,6 +1923,9 @@ unsafe fn object_json_value(
             return Err(());
         }
         let key_text = key_text.to_owned();
+        if descriptor_field(object, &key_text).is_some_and(|field| !field.listed) {
+            continue;
+        }
         let mut child = std::ptr::null_mut();
         if unsafe { zirk_rt_object_get(object, key, &mut child) } != 1 {
             active.remove(&(object as usize));

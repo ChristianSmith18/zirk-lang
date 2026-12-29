@@ -105,6 +105,13 @@ An `Object` without an explicit `to_string()` implementation SHALL render as a r
 - **WHEN** a class or contract view provides a compatible `to_string()` implementation
 - **THEN** ordinary dispatch uses that implementation
 
+### Requirement: Only public fields are written
+The default rendering of a class and the JSON of a class instance SHALL include only its `public` fields, inherited ones included. A declared `to_string()` is not restricted.
+
+#### Scenario: Private and protected fields
+- **WHEN** a class with only `private` and `protected` fields is printed and stringified
+- **THEN** it renders as `A()` and `{}`
+
 ### Requirement: Default class rendering ends at a cycle
 The default rendering of a class SHALL write `<cycle>` for an object that is already being rendered around the current position, identified by identity. An object that appears more than once without containing itself SHALL be rendered each time.
 

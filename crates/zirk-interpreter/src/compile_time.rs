@@ -1503,10 +1503,12 @@ mod tests {
                     ObjectField {
                         name: "name".into(),
                         ty: IrType::String,
+                        unlisted: false,
                     },
                     ObjectField {
                         name: "public".into(),
                         ty: IrType::Boolean,
+                        unlisted: false,
                     },
                 ],
                 contracts: Vec::new(),

@@ -10106,8 +10106,9 @@ impl<'module> Interpreter<'module> {
                             .ok_or(())?
                             .fields
                             .iter()
-                            .map(|field| &field.name)
                             .zip(fields)
+                            .filter(|(field, _)| !field.unlisted)
+                            .map(|(field, value)| (&field.name, value))
                             .chain(properties.iter().map(|(key, value)| (key, value)))
                             .collect(),
                         HeapEntry::DynamicObject { properties, .. } => {
@@ -12099,6 +12100,7 @@ mod tests {
             fields: vec![ObjectField {
                 name: "__secret_payload".into(),
                 ty: IrType::String,
+                unlisted: false,
             }],
             contracts: Vec::new(),
             methods: Vec::new(),
@@ -12114,6 +12116,7 @@ mod tests {
                     fields: vec![ObjectField {
                         name: "value".into(),
                         ty: IrType::String,
+                        unlisted: false,
                     }],
                     ..layout("OrdinaryValue", vec![2])
                 },
@@ -13763,6 +13766,7 @@ mod tests {
                         .map(|(index, ty)| ObjectField {
                             name: format!("payload_{index}"),
                             ty: *ty,
+                            unlisted: false,
                         })
                         .collect(),
                     variants: (0..layout.alternatives.len())
@@ -14005,6 +14009,7 @@ mod tests {
                 .map(|(index, ty)| ObjectField {
                     name: format!("payload_{index}"),
                     ty: *ty,
+                    unlisted: false,
                 })
                 .collect(),
             variants: (0..layout.alternatives.len())
@@ -15202,6 +15207,7 @@ mod tests {
             fields: vec![ObjectField {
                 name: "value".into(),
                 ty,
+                unlisted: false,
             }],
             contracts: Vec::new(),
             methods: Vec::new(),
@@ -15275,6 +15281,7 @@ mod tests {
         let field = ObjectField {
             name: "payload".into(),
             ty,
+            unlisted: false,
         };
         let module = Module {
             functions: vec![main],
@@ -15369,6 +15376,7 @@ mod tests {
                 fields: vec![ObjectField {
                     name: "x".into(),
                     ty: int_type,
+                    unlisted: false,
                 }],
             }],
             ..Module::default()
@@ -15951,6 +15959,7 @@ mod tests {
                 fields: vec![ObjectField {
                     name: "name".into(),
                     ty: IrType::String,
+                    unlisted: false,
                 }],
                 contracts: Vec::new(),
                 methods: Vec::new(),
