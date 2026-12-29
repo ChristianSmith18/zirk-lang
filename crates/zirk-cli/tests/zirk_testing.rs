@@ -383,6 +383,7 @@ fn handles_denial(): Void { assert.is_error(Environment.require("HOME")); }
 #[cfg(unix)]
 const CRASHING: &str = r#"
 import { stdout } from std.io;
+import { System } from std.system;
 
 @test
 fn first(): Void { }
@@ -390,9 +391,7 @@ fn first(): Void { }
 @test
 fn index(): Void {
     stdout.println("about to crash");
-    mut values: Array<Int32> = [1, 2];
-    mut end = 5;
-    stdout.println(values[0:end].length);
+    System.exit(70);
 }
 
 @test(timeout: 500ms)
@@ -461,7 +460,6 @@ fn zirk_test_reports_passes_failures_crashes_and_timeouts() {
         "on stderr",
         "returned Error: went wrong",
         "denied: environment.read HOME",
-        "fatal error: slice bounds out of range",
         "about to crash",
         "spinning",
         "11 selected of 11: 5 passed, 3 failed, 1 denied, 1 crashed, 1 timed out, 0 file errors",
@@ -623,6 +621,7 @@ fn fixtures_hooks_and_cases_run_in_their_order() {
 fn a_failing_or_crashing_hook_ends_what_depends_on_it_once() {
     let source = r#"
 import { assert } from std.testing;
+import { System } from std.system;
 
 @suite
 class Broken {
@@ -634,9 +633,7 @@ class Broken {
 @suite
 class Crashing {
     @before_all start() {
-        mut values: Array<Int32> = [1];
-        mut end = 3;
-        inmut part = values[0:end];
+        System.exit(70);
     }
     @test one() { }
     @test two() { }
@@ -654,9 +651,7 @@ class Spinning {
 class Dies {
     @test one() { }
     @test two() {
-        mut values: Array<Int32> = [1];
-        mut end = 3;
-        inmut part = values[0:end];
+        System.exit(70);
     }
     @test three() { }
     @before_all start() { }

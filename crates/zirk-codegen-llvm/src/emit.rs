@@ -2378,7 +2378,7 @@ struct FunctionEmitter<'ctx, 'a> {
     optimized: bool,
     /// The array elements already reached in the current block.
     places: places::Places<'ctx>,
-    guards: guard::Guards<'ctx>,
+    guards: guard::Guards<guard::Element<'ctx>>,
     /// The slots that only keep a value alive.
     root_slots: std::collections::HashSet<ir::SlotId>,
     project_global_handles: &'a [PointerValue<'ctx>],
@@ -2804,6 +2804,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                 self.current_instruction = instruction_id;
                 instruction_id += 1;
                 self.places.pass(instruction);
+                self.guards.pass(instruction);
                 if let (Some(debug), Some(subprogram)) = (self.debug, self.subprogram) {
                     self.builder.set_current_debug_location(debug.location(
                         instruction.span,
@@ -2876,6 +2877,96 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
         let words = bytes.div_ceil(8);
         let ty = self.context.i64_type().array_type(words as u32);
         Some(self.entry_alloca(ty, "frame.string"))
+    }
+
+    /// Calls the runtime function of a JSON tape operation. Node numbers and
+    /// counts are plain integers; a nullable result is a pointer that may be
+    /// null.
+    fn json_tape(
+        &self,
+        op: ir::JsonTapeOp,
+        operands: &[ir::Operand],
+        ty: ir::IrType,
+    ) -> BasicValueEnum<'ctx> {
+        use ir::JsonTapeOp as Op;
+        let i64 = self.context.i64_type();
+        let i32 = self.context.i32_type();
+        let mut arguments: Vec<BasicMetadataValueEnum<'ctx>> = operands
+            .iter()
+            .map(|operand| self.operand(*operand).into())
+            .collect();
+        let index = match op {
+            Op::Read => 0,
+            Op::Index => 1,
+            Op::Matches => 2,
+            Op::Field => 3,
+            Op::Child => 4,
+            Op::Next => 5,
+            Op::Length => 6,
+            Op::Kind => 7,
+            Op::Text => 8,
+            Op::Fits(width) => {
+                let bits = width.bits();
+                let (low, high) = if width.signed() {
+                    (i64::MIN >> (64 - bits), (i64::MAX >> (64 - bits)) as u64)
+                } else {
+                    (0, u64::MAX >> (64 - bits))
+                };
+                arguments.push(i64.const_int(low as u64, true).into());
+                arguments.push(i64.const_int(high, false).into());
+                9
+            }
+            Op::Integer(_) => 10,
+        };
+        let result = self
+            .builder
+            .build_call(self.runtime.json_tape[index], &arguments, "json_tape")
+            .expect("the JSON tape operations are declared")
+            .try_as_basic_value()
+            .basic()
+            .expect("every JSON tape operation returns a value");
+        match op {
+            Op::Matches | Op::Fits(_) => self
+                .builder
+                .build_int_compare(
+                    IntPredicate::NE,
+                    result.into_int_value(),
+                    i32.const_zero(),
+                    "json_tape_flag",
+                )
+                .expect("a JSON tape flag is an integer")
+                .into(),
+            Op::Integer(width) if width.bits() < 64 => self
+                .builder
+                .build_int_truncate(
+                    result.into_int_value(),
+                    self.llvm_type(ty)
+                        .expect("an integer has a type")
+                        .into_int_type(),
+                    "json_tape_integer",
+                )
+                .expect("a JSON tape integer was checked to fit")
+                .into(),
+            Op::Read | Op::Index => {
+                let present = self
+                    .builder
+                    .build_is_not_null(result.into_pointer_value(), "json_tape_present")
+                    .expect("a JSON tape document is a pointer");
+                let nullable = self
+                    .llvm_type(ty)
+                    .expect("a nullable Dynamic has a type")
+                    .into_struct_type();
+                let flagged = self
+                    .builder
+                    .build_insert_value(nullable.const_zero(), present, 0, "json_tape_flagged")
+                    .expect("the JSON tape result stores its presence flag");
+                self.builder
+                    .build_insert_value(flagged, result, 1, "json_tape_nullable")
+                    .expect("the JSON tape result stores its Dynamic")
+                    .as_basic_value_enum()
+            }
+            _ => result,
+        }
     }
 
     /// Stack storage in the current function's entry block. Storage allocated
@@ -9385,6 +9476,10 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
                     .as_basic_value_enum(),
             ),
 
+            ir::InstKind::JsonTape { op, operands } => {
+                Some(self.json_tape(*op, operands, instruction.ty))
+            }
+
             ir::InstKind::JsonPathDynamic {
                 value,
                 query,
@@ -15752,26 +15847,36 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
 
             ir::InstKind::IndexOutside { receiver, index } => {
                 let array = self.operand(*receiver).into_pointer_value();
-                let position = self.operand(*index).into_int_value();
-                let is_array = matches!(self.value_types[&receiver.0], ir::IrType::Array(_));
-                let length = if is_array {
-                    self.load_array_length(self.builder, array)
+                let at = self.operand(*index).into_int_value();
+                let receiver_ty = self.value_types[&receiver.0];
+                let (outside, element) = if matches!(receiver_ty, ir::IrType::Array(_)) {
+                    let length = self.load_array_length(self.builder, array);
+                    let (outside, position) = self.array_position(length, at);
+                    (outside, guard::Element::Position(position))
                 } else {
-                    self.builder
-                        .build_call(self.runtime.list_length, &[array.into()], "list_length")
-                        .expect("list length")
+                    // The runtime finds the element, and tests the index, once.
+                    let (_, element, _) = self.array_list_element(receiver_ty);
+                    let size = self.byte_size_of(element);
+                    let address = self
+                        .builder
+                        .build_call(
+                            self.runtime.list_element_or_null,
+                            &[array.into(), at.into(), size.into()],
+                            "list_element",
+                        )
+                        .expect("list element lookup")
                         .try_as_basic_value()
                         .basic()
-                        .expect("a list has a length")
-                        .into_int_value()
+                        .expect("a lookup answers a pointer")
+                        .into_pointer_value();
+                    let outside = self
+                        .builder
+                        .build_is_null(address, "index_outside")
+                        .expect("test the lookup");
+                    (outside, guard::Element::Address(address))
                 };
-                let (outside, position) = self.array_position(length, position);
-                // A list finds its element through the runtime, which tests the
-                // index itself.
-                if is_array {
-                    let result = instruction.result.expect("a check has a result");
-                    self.guards.checked(result, *receiver, *index, position);
-                }
+                let result = instruction.result.expect("a check has a result");
+                self.guards.checked(result, *receiver, *index, element);
                 Some(outside.into())
             }
 
@@ -20787,8 +20892,12 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
     ) -> PointerValue<'ctx> {
         let ty = self.value_types[&receiver.0];
         // The branch that led here has checked this very access.
-        if let Some(position) = self.guards.position(receiver, index) {
-            return self.element_in_bounds(array, position, element_size);
+        match self.guards.position(receiver, index) {
+            Some(guard::Element::Position(position)) => {
+                return self.element_in_bounds(array, position, element_size);
+            }
+            Some(guard::Element::Address(address)) => return address,
+            None => {}
         }
         let position = self.operand(index).into_int_value();
         if !matches!(ty, ir::IrType::Array(_)) {
