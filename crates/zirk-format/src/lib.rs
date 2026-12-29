@@ -1416,6 +1416,14 @@ mod tests {
     }
 
     #[test]
+    fn preserves_the_form_that_forwards_every_argument() {
+        let source = "fn dec Pass() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Around(next) => { return next(...); } _ => {} } } _ => {} } } }\n";
+        let formatted = format("pass.zrk", source).unwrap();
+        assert!(formatted.contains("return next(...);"), "{formatted}");
+        assert_eq!(format("pass.zrk", &formatted).unwrap(), formatted);
+    }
+
+    #[test]
     fn preserves_constructor_sugar_without_synthesizing_members() {
         let source = "class User { construct(public name: String) { } }\nclass Marker { }\nfn main(): Void { }\n";
         let formatted = format("oop.zrk", source).unwrap();

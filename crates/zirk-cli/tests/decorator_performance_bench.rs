@@ -79,7 +79,7 @@ struct Case {
     expected: i64,
 }
 
-fn cases() -> [Case; 7] {
+fn cases() -> [Case; 11] {
     let triangular = (CALLS * (CALLS - 1) / 2) as i64;
     [
         Case {
@@ -206,6 +206,34 @@ fn cases() -> [Case; 7] {
             "#,
             setup: "inmut service: Service = Service();",
             invocation: "service.first(index)",
+            expected: triangular,
+        },
+        Case {
+            name: "plain_statements",
+            declarations: "fn work(value: Int32): Int32 { mut result: Int32 = value; if value < 0 { result = 0; } return result; }",
+            setup: "",
+            invocation: "work(index)",
+            expected: triangular,
+        },
+        Case {
+            name: "around_forward_stored_result",
+            declarations: "fn dec Wrapped() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Around(next) => { inmut result: Int32 = next(...); return result; } _ => {} } } _ => {} } } } @Wrapped fn work(value: Int32): Int32 { mut result: Int32 = value; if value < 0 { result = 0; } return result; }",
+            setup: "",
+            invocation: "work(index)",
+            expected: triangular,
+        },
+        Case {
+            name: "around_forward_branch",
+            declarations: "fn dec Wrapped() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Around(next) => { if value < 0 { return 0; } return next(...); } _ => {} } } _ => {} } } } @Wrapped fn work(value: Int32): Int32 { mut result: Int32 = value; if value < 0 { result = 0; } return result; }",
+            setup: "",
+            invocation: "work(index)",
+            expected: triangular,
+        },
+        Case {
+            name: "before_beside_around",
+            declarations: "fn dec Wrapped() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Around(next) => { inmut result: Int32 = next(...); return result; } _ => {} } } _ => {} } } } fn dec First() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Before() => { inmut seen: Int32 = value; } _ => {} } } _ => {} } } } @First @Wrapped fn work(value: Int32): Int32 { mut result: Int32 = value; if value < 0 { result = 0; } return result; }",
+            setup: "",
+            invocation: "work(index)",
             expected: triangular,
         },
     ]
@@ -511,4 +539,52 @@ fn timed_command_samples(samples: usize, mut action: impl FnMut()) -> Vec<Durati
         timings.push(start.elapsed());
     }
     timings
+}
+
+/// How compile time and executable size grow with the number of decorated
+/// functions, with and without the wrapper.
+#[test]
+#[ignore = "opt-in release benchmark for the cost of many wrapper applications"]
+fn benchmark_many_wrapper_applications() {
+    let _runtime_archive = RuntimeArchiveCopy::expose_to_cli();
+    let temp = TempDir::new();
+    for applications in [1usize, 3, 100, 1_000] {
+        for decorated in [false, true] {
+            let application = if decorated { "@Stored " } else { "" };
+            let mut source = String::from(
+                "import { stdout } from std.io;\nfn dec Stored() { function(target) { match target.transform { Wrap(wrapper) => { match target.wrap { Around(next) => { inmut result: Int32 = next(...); return result + 1; } _ => {} } } _ => {} } } }\n",
+            );
+            let mut calls = String::new();
+            for index in 0..applications {
+                source.push_str(&format!(
+                    "{application}fn work{index}(value: Int32): Int32 {{ return value + {index}; }}\n"
+                ));
+                calls.push_str(&format!("total = total + (work{index}(1) as Int64); "));
+            }
+            source.push_str(&format!(
+                "fn main(): Void {{ mut total: Int64 = 0; {calls} stdout.println(total); }}\nmain();\n"
+            ));
+            let name = format!("many-{applications}-{decorated}");
+            let path = temp.0.join(format!("{name}.zrk"));
+            fs::write(&path, source).expect("write benchmark source");
+            let start = Instant::now();
+            let compilation = zirk_cli::driver::compile_with_optimization(
+                &path,
+                &temp.0.join(format!("bin-{name}")),
+                zirk_cli::driver::CodegenOptimizationLevel::Aggressive,
+            );
+            let elapsed = start.elapsed();
+            let executable = compilation
+                .executable
+                .unwrap_or_else(|| panic!("{name}: {:?}", compilation.sink));
+            println!(
+                "BENCH applications={applications} decorated={decorated} compile_link_ms={} executable_bytes={}",
+                elapsed.as_millis(),
+                fs::metadata(&executable).expect("executable size").len()
+            );
+            let total =
+                applications * (applications + 1) / 2 + if decorated { applications } else { 0 };
+            run(&executable, total as i64, &name);
+        }
+    }
 }
