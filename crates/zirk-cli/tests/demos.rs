@@ -67,6 +67,10 @@ const PROJECTS: &[(&str, Project)] = &[
     ),
     ("64-spring-service", Project::Run),
     (
+        "65-controller-service",
+        Project::Check("asks for permission, serves requests"),
+    ),
+    (
         "fixtures",
         Project::Skip("compiler inputs, many of them meant to fail"),
     ),

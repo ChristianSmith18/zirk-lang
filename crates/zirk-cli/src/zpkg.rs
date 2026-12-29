@@ -4064,7 +4064,7 @@ fn remap_local_range(
 
 /// The loaded file a portable source range names, where `package` is the one
 /// the file belongs to.
-pub(crate) fn find_portable_source(
+pub fn find_portable_source(
     sources: &zirk_diagnostics::SourceMap,
     package: &str,
     file: &str,

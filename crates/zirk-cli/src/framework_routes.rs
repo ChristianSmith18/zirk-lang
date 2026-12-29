@@ -90,6 +90,12 @@ impl RouteFailure {
     }
 }
 
+/// The limits of the text the generated table reads from a request.
+const MAX_QUERY_BYTES: usize = 16 * 1024;
+const MAX_FIELDS: usize = 128;
+const MAX_SCALAR_BYTES: usize = 8 * 1024;
+const MAX_BODY_BYTES: usize = 1024 * 1024;
+
 struct ErrorMapping {
     type_name: String,
     status: u16,
@@ -101,7 +107,8 @@ struct ResolvedRoute<'a> {
     method: &'a str,
     path: &'a str,
     imports: BTreeSet<String>,
-    alias: String,
+    /// The expression that is called with the bound arguments.
+    callee: String,
     prelude: Vec<String>,
     arguments: Vec<String>,
     errors: Vec<ErrorMapping>,
@@ -212,22 +219,10 @@ fn resolve_route<'a>(
         package: record.target.package.clone(),
         source: record.target_source.clone(),
     };
-    if record.target_kind != "function" {
-        return Err(fail(
-            format!(
-                "the route is declared on a {}, and only functions are served",
-                record.target_kind
-            ),
-            "declare the route on a shared function that receives what it needs as parameters",
-        ));
-    }
     let checked = context.checked;
-    let Some(signature) = checked.functions.get(&record.target.declaration) else {
-        return Err(fail(
-            "its handler function is not part of the program".to_owned(),
-            "import the module that declares the handler",
-        ));
-    };
+    let mut imports = BTreeSet::new();
+    let handler = resolve_handler(context, record, index, &mut imports)
+        .map_err(|(cause, help): ArgumentFailure| fail(cause, &help))?;
     let field = |name: &str| {
         portable_component_field(&record.descriptor, name)
             .and_then(portable_framework_string)
@@ -243,7 +238,7 @@ fn resolve_route<'a>(
     field("response_type")?;
     // `HTTPResponse` is the transport adapter returned by a generated handler.
     // The descriptor separately declares the body schema consumed by OpenAPI.
-    let returns = checked.describe_type(signature.returns);
+    let returns = checked.describe_type(handler.returns);
     if !returns.ends_with("HTTPResponse") {
         return Err(fail(
             format!("the handler returns `{returns}`"),
@@ -251,7 +246,7 @@ fn resolve_route<'a>(
         ));
     }
 
-    let thrown = signature
+    let thrown = handler
         .throws
         .iter()
         .map(|error| checked.describe_type(*error))
@@ -261,29 +256,12 @@ fn resolve_route<'a>(
         .iter()
         .any(|error| !errors.iter().any(|mapping| mapping.type_name == *error));
 
-    let alias = format!("_zirk_framework_route_{index}");
-    let mut imports = BTreeSet::new();
-    let import_source = handler_import_source(context, record).ok_or_else(|| {
-        fail(
-            "the generated table cannot import its handler".to_owned(),
-            "declare the handler in a module of the program and mark it `share`",
-        )
-    })?;
-    imports.insert(format!(
-        "import {{ {} -> {alias} }} from {import_source};",
-        record.target.declaration
-    ));
     for mapping in &errors {
         let import = checked
             .classes
             .iter()
             .find(|class| class.name == mapping.type_name)
-            .and_then(|class| {
-                relative_import_path(
-                    context.generated_file_name,
-                    context.sources.file(class.span.file).name(),
-                )
-            })
+            .and_then(|class| class_import(context, class))
             .ok_or_else(|| {
                 fail(
                     format!(
@@ -293,10 +271,7 @@ fn resolve_route<'a>(
                     "declare the error in a module of the program and mark it `share`",
                 )
             })?;
-        imports.insert(format!(
-            "import {{ {} }} from \"{import}\";",
-            mapping.type_name
-        ));
+        imports.insert(import);
     }
 
     let mut bindings = context
@@ -306,8 +281,8 @@ fn resolve_route<'a>(
         .collect::<Vec<_>>();
     bindings.sort_by_key(|binding| binding.position);
     let mut prelude = Vec::new();
-    let mut arguments = Vec::with_capacity(signature.params.len());
-    for (position, parameter) in signature.params.iter().enumerate() {
+    let mut arguments = Vec::with_capacity(handler.params.len());
+    for (position, parameter) in handler.params.iter().enumerate() {
         let mut at_position = bindings
             .iter()
             .filter(|binding| binding.position as usize == position);
@@ -320,16 +295,22 @@ fn resolve_route<'a>(
                 "decorate every handler parameter with one route binding",
             ));
         };
-        let value = resolve_argument(context, index, binding, &mut prelude, &mut imports).map_err(
-            |(cause, help)| RouteFailure {
-                route: record.target.declaration.clone(),
-                cause: format!("parameter `{}` {cause}", binding.label),
-                help,
-                package: record.target.package.clone(),
-                source: parameter_source(context, binding)
-                    .unwrap_or_else(|| record.target_source.clone()),
-            },
-        )?;
+        let value = resolve_argument(
+            context,
+            index,
+            binding,
+            parameter.default,
+            &mut prelude,
+            &mut imports,
+        )
+        .map_err(|(cause, help)| RouteFailure {
+            route: record.target.declaration.clone(),
+            cause: format!("parameter `{}` {cause}", binding.label),
+            help,
+            package: record.target.package.clone(),
+            source: parameter_source(context, binding)
+                .unwrap_or_else(|| record.target_source.clone()),
+        })?;
         arguments.push(value);
     }
 
@@ -337,13 +318,155 @@ fn resolve_route<'a>(
         method,
         path,
         imports,
-        alias,
+        callee: handler.callee,
         prelude,
         arguments,
         errors,
         throws: !thrown.is_empty(),
         has_unmapped_error,
     })
+}
+
+/// The function or method that answers a route.
+struct Handler<'a> {
+    callee: String,
+    params: Vec<HandlerParameter<'a>>,
+    returns: zirk_sema::Type,
+    throws: Vec<zirk_sema::Type>,
+}
+
+struct HandlerParameter<'a> {
+    name: &'a str,
+    default: Option<&'a zirk_ast::Expr>,
+}
+
+fn handler_parameters(params: &[zirk_ast::Param]) -> Vec<HandlerParameter<'_>> {
+    params
+        .iter()
+        .map(|parameter| HandlerParameter {
+            name: &parameter.name.name,
+            default: parameter.default.as_ref(),
+        })
+        .collect()
+}
+
+fn resolve_handler<'a>(
+    context: &RouteContext<'a>,
+    record: &PortableFrameworkRecord,
+    index: usize,
+    imports: &mut BTreeSet<String>,
+) -> Result<Handler<'a>, ArgumentFailure> {
+    let name = &record.target.declaration;
+    let missing = || {
+        (
+            "its handler is not part of the program".to_owned(),
+            "import the module that declares the handler".to_owned(),
+        )
+    };
+    match record.target_kind.as_str() {
+        "function" => {
+            let signature = context.checked.functions.get(name).ok_or_else(missing)?;
+            let declaration = context
+                .program
+                .functions
+                .iter()
+                .find(|function| {
+                    function.name.name == *name && function.name.span.file == signature.span.file
+                })
+                .ok_or_else(missing)?;
+            let source = handler_import_source(context, record).ok_or_else(|| {
+                (
+                    "the generated table cannot import its handler".to_owned(),
+                    "declare the handler in a module of the program and mark it `share`".to_owned(),
+                )
+            })?;
+            let callee = format!("_zirk_framework_route_{index}");
+            imports.insert(format!("import {{ {name} -> {callee} }} from {source};"));
+            Ok(Handler {
+                callee,
+                params: handler_parameters(&declaration.params),
+                returns: signature.returns,
+                throws: signature.throws.clone(),
+            })
+        }
+        "method" => {
+            let (class, method) = find_method(context, record).ok_or_else(missing)?;
+            let class_name = &class.name.name;
+            let reject = |cause: String, help: &str| Err((cause, help.to_owned()));
+            if method.is_static || !method.type_params.is_empty() || method.body.is_none() {
+                return reject(
+                    format!("`{class_name}.{name}` is static, generic or abstract"),
+                    "declare the route on an ordinary method",
+                );
+            }
+            if method.visibility != zirk_ast::Visibility::Public {
+                return reject(
+                    format!("`{class_name}.{name}` is not public"),
+                    "remove `private` or `protected` from the handler",
+                );
+            }
+            let info = context
+                .checked
+                .classes
+                .iter()
+                .find(|checked| checked.span == class.name.span)
+                .and_then(|checked| checked.method(name))
+                .ok_or_else(missing)?;
+            let instance = resolve_provider(context, class_name)?;
+            Ok(Handler {
+                callee: format!("{instance}.{name}"),
+                params: handler_parameters(&method.params),
+                returns: info.returns,
+                throws: info.throws.clone(),
+            })
+        }
+        kind => Err((
+            format!("it is declared on a {kind}"),
+            "declare the route on a function or a method".to_owned(),
+        )),
+    }
+}
+
+/// The method a route decorates, found by its place in the source because
+/// several classes can have a method with the same name.
+fn find_method<'a>(
+    context: &RouteContext<'a>,
+    record: &PortableFrameworkRecord,
+) -> Option<(&'a zirk_ast::ClassDecl, &'a zirk_ast::MethodDecl)> {
+    let source = &record.target_source;
+    let file = find_portable_source(context.sources, &record.target.package, &source.file)?;
+    context.program.classes.iter().find_map(|class| {
+        let method = class
+            .methods
+            .iter()
+            .find(|method| method.span == Span::in_file(file, source.start, source.end))?;
+        Some((class, method))
+    })
+}
+
+/// The import of a class that generated code names.
+fn class_import(context: &RouteContext<'_>, class: &zirk_sema::ClassType) -> Option<String> {
+    let file = context.sources.file(class.span.file);
+    let source = match file.identity() {
+        Some(identity)
+            if identity.package != "local" && identity.package != context.local_package =>
+        {
+            let module = identity
+                .canonical_module_path
+                .strip_prefix("src.")
+                .unwrap_or(&identity.canonical_module_path);
+            if module == "package" {
+                identity.package.clone()
+            } else {
+                format!("{}::{module}", identity.package)
+            }
+        }
+        _ => format!(
+            "\"{}\"",
+            relative_import_path(context.generated_file_name, file.name())?
+        ),
+    };
+    Some(format!("import {{ {} }} from {source};", class.name))
 }
 
 fn resolve_error_mappings(
@@ -444,84 +567,353 @@ fn parameter_source(
 type ArgumentFailure = (String, String);
 
 /// Returns the expression passed to the handler. Statements that must run
-/// first, including the early 400 and 415 responses, go to `prelude`.
+/// first, including the early 4xx responses, go to `prelude`.
 fn resolve_argument(
     context: &RouteContext<'_>,
     route_index: usize,
     binding: &PortableRouteParameterBinding,
+    default: Option<&zirk_ast::Expr>,
     prelude: &mut Vec<String>,
     imports: &mut BTreeSet<String>,
 ) -> Result<String, ArgumentFailure> {
-    if binding.is_optional || binding.is_variadic || binding.has_default {
+    if binding.is_variadic {
         return Err((
-            "is optional, variadic or has a default value".to_owned(),
-            "make the parameter required".to_owned(),
+            "is variadic".to_owned(),
+            "declare one parameter for each value".to_owned(),
         ));
     }
+    let may_be_absent = binding.type_name.ends_with('?') || binding.has_default;
     let parameter = format!("_zirk_route_{route_index}_arg_{}", binding.position);
     match binding.binding {
-        RouteParameterBinding::Dependency => return resolve_dependency(context, binding),
-        RouteParameterBinding::Path => {
-            let bad_request = "HTTPResponse.from_text(400, \"Invalid route parameter\")";
-            let key = zirk_string_literal(binding.key.as_deref().unwrap_or(&binding.label));
-            match binding.type_name.as_str() {
-                "String" => prelude.push(format!(
-                    "mut {parameter}: String = parameters.get({key}) ?? \"\";"
-                )),
-                "Int32" => prelude.push(format!(
-                    "mut {parameter}_raw: String = parameters.get({key}) ?? \"\"; mut {parameter}: Int32 = 0; match Int32.parse({parameter}_raw) {{ Ok(value) => {{ {parameter} = value; }} Error(_) => {{ return {bad_request}; }} }}"
-                )),
-                other => {
-                    return Err((
-                        format!("has type `{other}`, which cannot be read from the path"),
-                        "use `String` or `Int32`".to_owned(),
-                    ));
-                }
-            }
-            push_validators(binding, &parameter, bad_request, prelude)?;
-        }
+        RouteParameterBinding::Dependency | RouteParameterBinding::Path if may_be_absent => Err((
+            "is optional or has a default value, and its source always has one".to_owned(),
+            "make the parameter required".to_owned(),
+        )),
+        RouteParameterBinding::Dependency => resolve_provider(context, &binding.type_name),
+        RouteParameterBinding::JsonBody if may_be_absent => Err((
+            "is an optional body".to_owned(),
+            "make the parameter required".to_owned(),
+        )),
         RouteParameterBinding::JsonBody => {
-            if binding.type_name != "Int32" {
-                return Err((
-                    format!(
-                        "has type `{}`, which cannot be read from a JSON body",
-                        binding.type_name
-                    ),
-                    "use `Int32`, or read the body from an `HTTPRequest` handler".to_owned(),
-                ));
-            }
+            let rejection = "HTTPResponse.from_text(400, \"JSON body validation failed\")";
             imports.insert("import { JSON } from std.json;".to_owned());
-            push_json_scalar(&parameter, prelude);
-            push_validators(
-                binding,
-                &parameter,
-                "HTTPResponse.from_text(400, \"JSON body validation failed\")",
-                prelude,
-            )?;
+            if binding.type_name == "Int32" {
+                push_json_scalar(&parameter, prelude);
+            } else {
+                push_json_class(context, binding, &parameter, prelude, imports)?;
+            }
+            push_validators(binding, &parameter, rejection, prelude)?;
+            Ok(parameter)
+        }
+        RouteParameterBinding::Path => {
+            let rejection = "HTTPResponse.from_text(400, \"Invalid route parameter\")";
+            let key = binding_key(binding);
+            if binding.type_name == "String" {
+                prelude.push(format!(
+                    "mut {parameter}: String = parameters.get({key}) ?? \"\";"
+                ));
+            } else {
+                let empty = scalar_zero(binding)?;
+                prelude.push(format!(
+                    "mut {parameter}_raw: String = parameters.get({key}) ?? \"\"; mut {parameter}: {} = {empty};",
+                    binding.type_name
+                ));
+                push_scalar(binding, &parameter, rejection, prelude);
+            }
+            push_validators(binding, &parameter, rejection, prelude)?;
+            Ok(parameter)
         }
         RouteParameterBinding::Query
         | RouteParameterBinding::Header
         | RouteParameterBinding::Cookie => {
-            return Err((
-                "is bound to the query, a header or a cookie, which are not served yet".to_owned(),
-                "bind it to the path or to the JSON body".to_owned(),
-            ));
+            push_field(context, binding, default, &parameter, prelude)?;
+            Ok(parameter)
         }
     }
-    Ok(parameter)
+}
+
+fn binding_key(binding: &PortableRouteParameterBinding) -> String {
+    zirk_string_literal(binding.key.as_deref().unwrap_or(&binding.label))
+}
+
+fn scalar_type(binding: &PortableRouteParameterBinding) -> &str {
+    binding
+        .type_name
+        .strip_suffix('?')
+        .unwrap_or(&binding.type_name)
+}
+
+/// The value a scalar variable holds until the request's text is parsed.
+fn scalar_zero(binding: &PortableRouteParameterBinding) -> Result<&'static str, ArgumentFailure> {
+    match scalar_type(binding) {
+        "String" => Ok("\"\""),
+        "Int32" | "Int64" | "UInt64" => Ok("0"),
+        "Float64" => Ok("0.0"),
+        "Boolean" => Ok("false"),
+        other => Err((
+            format!("has type `{other}`, which cannot be read from text"),
+            "use `String`, `Int32`, `Int64`, `UInt64`, `Float64` or `Boolean`".to_owned(),
+        )),
+    }
+}
+
+/// Parses `{parameter}_raw` into `parameter`, or answers with `rejection`.
+fn push_scalar(
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    rejection: &str,
+    prelude: &mut Vec<String>,
+) {
+    prelude.push(match scalar_type(binding) {
+        "String" => format!("{parameter} = {parameter}_raw;"),
+        "Boolean" => format!(
+            "if {parameter}_raw == \"true\" {{ {parameter} = true; }} else if {parameter}_raw == \"false\" {{ {parameter} = false; }} else {{ return {rejection}; }}"
+        ),
+        number => format!(
+            "match {number}.parse({parameter}_raw) {{ Ok(value) => {{ {parameter} = value; }} Error(_) => {{ return {rejection}; }} }}"
+        ),
+    });
+}
+
+/// Reads a query, header or cookie value. The client's text never goes into
+/// a response, only the name the route declares.
+fn push_field(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    default: Option<&zirk_ast::Expr>,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+) -> Result<(), ArgumentFailure> {
+    let key = binding_key(binding);
+    let source = match binding.binding {
+        RouteParameterBinding::Query => "query",
+        RouteParameterBinding::Header => "header",
+        _ => "cookie",
+    };
+    let respond = |status: u16, problem: &str| {
+        let text = format!(
+            "{problem} {source} parameter: {}",
+            binding.key.as_deref().unwrap_or(&binding.label)
+        );
+        format!(
+            "HTTPResponse.from_text({status}, {})",
+            zirk_string_literal(&text)
+        )
+    };
+    let (invalid, too_large) = (respond(400, "Invalid"), respond(413, "Too large"));
+    let values = format!("{parameter}_values");
+    let mut read = format!("mut {values}: List<String> = List(); ");
+    read.push_str(&match binding.binding {
+        RouteParameterBinding::Query => format!(
+            "if request.target().bytes().length > {MAX_QUERY_BYTES} {{ return {too_large}; }} match request.query_parameters() {{ Ok(fields) => {{ if fields.length() > {MAX_FIELDS} {{ return {too_large}; }} {values} = fields.get_all({key}); }} Error(_) => {{ return {invalid}; }} }}"
+        ),
+        RouteParameterBinding::Header => format!(
+            "match request.header_values({key}) {{ Ok(fields) => {{ {values} = fields; }} Error(_) => {{ return {invalid}; }} }}"
+        ),
+        _ => format!(
+            "match request.header_values(\"cookie\") {{ Ok(fields) => {{ for field in fields {{ if field.bytes().length > {MAX_SCALAR_BYTES} {{ return {too_large}; }} }} }} Error(_) => {{ return {invalid}; }} }} for cookie in request.cookies() {{ if cookie.name() == {key} {{ {values}.add(cookie.value()); }} }}"
+        ),
+    });
+    read.push_str(&format!(" if {values}.length > 1 {{ return {invalid}; }}"));
+    prelude.push(read);
+
+    let initial = match default {
+        Some(default) => default_literal(context, default)?,
+        None if binding.type_name.ends_with('?') => "null".to_owned(),
+        None => {
+            prelude.push(format!(
+                "if {values}.length == 0 {{ return {}; }}",
+                respond(400, "Missing")
+            ));
+            scalar_zero(binding)?.to_owned()
+        }
+    };
+    scalar_zero(binding)?;
+    prelude.push(format!(
+        "mut {parameter}: {} = {initial};",
+        binding.type_name
+    ));
+    let mut parse = Vec::new();
+    push_scalar(binding, parameter, &invalid, &mut parse);
+    // A value the client did not send is the handler's own default, so only
+    // what was sent is validated.
+    let checked = format!("{parameter}_sent");
+    let mut validate = Vec::new();
+    push_validators(binding, &checked, &invalid, &mut validate)?;
+    let parse = parse.join(" ");
+    let parse = if validate.is_empty() {
+        parse
+    } else {
+        format!(
+            "mut {checked}: {} = {}; {} {} {parameter} = {checked};",
+            scalar_type(binding),
+            scalar_zero(binding)?,
+            parse.replace(&format!("{parameter} = "), &format!("{checked} = ")),
+            validate.join(" ")
+        )
+    };
+    prelude.push(format!(
+        "if {values}.length == 1 {{ inmut {parameter}_raw: String = {values}[0]; if {parameter}_raw.bytes().length > {MAX_SCALAR_BYTES} {{ return {too_large}; }} {parse} }}"
+    ));
+    Ok(())
+}
+
+/// The source of a default value. The generated table cannot omit one
+/// argument among several, so it repeats the value, which has to mean the
+/// same outside the handler's module.
+fn default_literal(
+    context: &RouteContext<'_>,
+    default: &zirk_ast::Expr,
+) -> Result<String, ArgumentFailure> {
+    use zirk_ast::Expr;
+    let operand = match default {
+        Expr::Unary(unary) => &unary.operand,
+        other => other,
+    };
+    match operand {
+        Expr::Str(value) => Ok(zirk_string_literal(&value.value)),
+        Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Null(_) => {
+            Ok(context.sources.slice(default.span()).to_owned())
+        }
+        _ => Err((
+            "has a default value that is not a literal".to_owned(),
+            "use a literal, or make the parameter nullable and choose the value in the handler"
+                .to_owned(),
+        )),
+    }
+}
+
+/// Decodes the body into a class through the codec the program declares.
+fn push_json_class(
+    context: &RouteContext<'_>,
+    binding: &PortableRouteParameterBinding,
+    parameter: &str,
+    prelude: &mut Vec<String>,
+    imports: &mut BTreeSet<String>,
+) -> Result<(), ArgumentFailure> {
+    let type_name = &binding.type_name;
+    let checked = context.checked;
+    let decode = match body_codec(checked, context.sources, type_name) {
+        Ok(BodyCodec::Generated) => {
+            format!("{type_name}.decode_json(JSON.parse({parameter}_text))")
+        }
+        Ok(BodyCodec::Declared(codec)) => {
+            let import = class_import(context, codec).filter(|_| codec.shared);
+            imports.insert(import.ok_or_else(|| {
+                (
+                    format!("is decoded by `{}`, which is not shared", codec.name),
+                    format!("declare it as `share class {}`", codec.name),
+                )
+            })?);
+            format!(
+                "JSON.decode<{type_name}>({parameter}_text, {}())",
+                codec.name
+            )
+        }
+        Err(cause) => {
+            return Err((
+                format!("has type `{type_name}`, {cause}"),
+                format!(
+                    "declare `share class {type_name} implements JSONCodec<{type_name}>`, or one codec class without constructor parameters"
+                ),
+            ));
+        }
+    };
+    let import = checked
+        .classes
+        .iter()
+        .find(|class| class.name == *type_name && class.shared)
+        .and_then(|class| class_import(context, class))
+        .ok_or_else(|| {
+            (
+                format!("has type `{type_name}`, which is not shared"),
+                format!("declare it as `share class {type_name}`"),
+            )
+        })?;
+    imports.insert(import);
+    push_json_text(parameter, prelude);
+    // A codec written by hand can fail with any error, and none of them may
+    // reach the client.
+    prelude.push(format!(
+        "mut {parameter}: {type_name}; try {{ {parameter} = {decode}; }} catch Throwable(_) {{ return HTTPResponse.from_text(400, \"Invalid JSON request body\"); }}"
+    ));
+    Ok(())
+}
+
+/// How a JSON body becomes a value of a class.
+pub(crate) enum BodyCodec<'a> {
+    /// The class asked for a generated codec.
+    Generated,
+    /// Another class implements `JSONCodec` for it by hand.
+    Declared(&'a zirk_sema::ClassType),
+}
+
+pub(crate) fn body_codec<'a>(
+    checked: &'a zirk_sema::CheckedProgram,
+    sources: &SourceMap,
+    type_name: &str,
+) -> Result<BodyCodec<'a>, &'static str> {
+    let Some(target) = checked
+        .classes
+        .iter()
+        .position(|class| class.name == type_name)
+    else {
+        return Err("which is neither `Int32` nor a class of the program");
+    };
+    let implements = |class: &zirk_sema::ClassType| {
+        class.contract_instances.iter().any(|instance| {
+            let Some(instance) = checked.contract_instances.get(*instance as usize) else {
+                return false;
+            };
+            let Some(contract) = checked.contracts.get(instance.contract as usize) else {
+                return false;
+            };
+            zirk_ast::declared_name(&contract.name) == "JSONCodec"
+                && sources
+                    .file(contract.span.file)
+                    .identity()
+                    .is_some_and(|identity| identity.package == "std.json")
+                && matches!(instance.args.as_slice(), [argument]
+                    if checked.describe_type(*argument) == checked.classes[target].name)
+        })
+    };
+    let own = &checked.classes[target];
+    if implements(own) && own.method("decode_json").is_some() {
+        return Ok(BodyCodec::Generated);
+    }
+    let mut codecs = checked.classes.iter().filter(|class| {
+        implements(class)
+            && (class.constructors.is_empty()
+                || class.constructors.iter().any(|params| params.is_empty()))
+    });
+    match (codecs.next(), codecs.next()) {
+        (Some(codec), None) => Ok(BodyCodec::Declared(codec)),
+        (None, _) => Err("which has no `JSONCodec` that the server can create"),
+        (Some(_), Some(_)) => Err("which has more than one `JSONCodec`"),
+    }
+}
+
+/// Checks the media type and reads the body into `{parameter}_text`.
+fn push_json_text(parameter: &str, prelude: &mut Vec<String>) {
+    let bad_text = "HTTPResponse.from_text(400, \"Invalid UTF-8 request body\")";
+    let too_large = "HTTPResponse.from_text(413, \"Request body too large\")";
+    let bad_media = "HTTPResponse.from_text(415, \"Unsupported media type\")";
+    prelude.push(format!(
+        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 {{ return {bad_media}; }}"
+    ));
+    // `application/json` or `application/*+json`, with or without options.
+    prelude.push(format!(
+        "inmut {parameter}_media: String = {parameter}_content_types[0].split(\";\")[0].trim().to_lowercase(); if {parameter}_media != \"application/json\" && !({parameter}_media.starts_with(\"application/\") && {parameter}_media.ends_with(\"+json\")) {{ return {bad_media}; }}"
+    ));
+    prelude.push(format!(
+        "if request.body().length > {MAX_BODY_BYTES} {{ return {too_large}; }} mut {parameter}_text: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter}_text = value; }} Error(_) => {{ return {bad_text}; }} }}"
+    ));
 }
 
 fn push_json_scalar(parameter: &str, prelude: &mut Vec<String>) {
-    let bad_text = "HTTPResponse.from_text(400, \"Invalid UTF-8 request body\")";
     let bad_json = "HTTPResponse.from_text(400, \"Malformed JSON request body\")";
     let bad_scalar = "HTTPResponse.from_text(400, \"Invalid JSON scalar\")";
-    let bad_media = "HTTPResponse.from_text(415, \"Unsupported media type\")";
-    prelude.push(format!(
-        "mut {parameter}_content_types: List<String> = List(); match request.header_values(\"content-type\") {{ Ok(values) => {{ {parameter}_content_types = values; }} Error(_) => {{ return {bad_media}; }} }} if {parameter}_content_types.length != 1 || !{parameter}_content_types[0].starts_with(\"application/json\") {{ return {bad_media}; }}"
-    ));
-    prelude.push(format!(
-        "mut {parameter}_text: String = \"\"; match request.text_body() {{ Ok(value) => {{ {parameter}_text = value; }} Error(_) => {{ return {bad_text}; }} }}"
-    ));
+    push_json_text(parameter, prelude);
     prelude.push(format!(
         "mut {parameter}_json: Dynamic = JSON.null_value(); try {{ {parameter}_json = JSON.parse({parameter}_text); }} catch JsonConversionError(_) {{ return {bad_json}; }}"
     ));
@@ -540,14 +932,35 @@ fn push_validators(
     prelude: &mut Vec<String>,
 ) -> Result<(), ArgumentFailure> {
     for validator in &binding.validators {
-        let check = match (validator, binding.type_name.as_str()) {
-            (RouteValidator::Required, _) => continue,
-            (RouteValidator::MinValue(value), "Int32") => format!("{parameter} < {value}"),
-            (RouteValidator::MaxValue(value), "Int32") => format!("{parameter} > {value}"),
-            (_, type_name) => {
+        let number = matches!(
+            scalar_type(binding),
+            "Int32" | "Int64" | "UInt64" | "Float64"
+        );
+        let text = scalar_type(binding) == "String";
+        let fraction = if scalar_type(binding) == "Float64" {
+            ".0"
+        } else {
+            ""
+        };
+        let check = match validator {
+            RouteValidator::Required => continue,
+            RouteValidator::MinValue(value) if number => {
+                format!("{parameter} < {value}{fraction}")
+            }
+            RouteValidator::MaxValue(value) if number => {
+                format!("{parameter} > {value}{fraction}")
+            }
+            RouteValidator::NonEmpty if text => format!("{parameter}.length == 0"),
+            RouteValidator::MinLength(value) if text => format!("{parameter}.length < {value}"),
+            RouteValidator::MaxLength(value) if text => format!("{parameter}.length > {value}"),
+            _ => {
                 return Err((
-                    format!("has a validator that does not apply to `{type_name}`"),
-                    "use `min` and `max` with `Int32`, and `required` with any type".to_owned(),
+                    format!(
+                        "has a validator that does not apply to `{}`",
+                        binding.type_name
+                    ),
+                    "use `min` and `max` with numbers, and `non_empty`, `min_length` and `max_length` with `String`"
+                        .to_owned(),
                 ));
             }
         };
@@ -556,11 +969,11 @@ fn push_validators(
     Ok(())
 }
 
-fn resolve_dependency(
+/// The expression that reads the provided value of `type_name`.
+fn resolve_provider(
     context: &RouteContext<'_>,
-    binding: &PortableRouteParameterBinding,
+    type_name: &str,
 ) -> Result<String, ArgumentFailure> {
-    let type_name = binding.type_name.as_str();
     let missing = || {
         (
             format!("needs a provider of `{type_name}`, and there is none"),
@@ -609,7 +1022,7 @@ fn resolve_dependency(
 
 /// The `routes.add(...)` statement of one resolved route.
 fn registration(context: &RouteContext<'_>, route: &ResolvedRoute<'_>) -> String {
-    let call = format!("{}({})", route.alias, route.arguments.join(", "));
+    let call = format!("{}({})", route.callee, route.arguments.join(", "));
     let closes_request = context
         .request
         .as_ref()

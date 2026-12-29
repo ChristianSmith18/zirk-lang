@@ -121,7 +121,7 @@ fn routes_that_cannot_be_served_are_diagnosed() {
             r#"share class Items {{ @GetMethod("/items") list(): HTTPResponse {{ {response} }} }}"#
         ),
         "list",
-        "declared on a method",
+        "needs a provider of `Items`",
     );
     assert_rejected(
         r#"@Get("/text") share fn text(): String { return "ok"; }"#,
@@ -135,17 +135,10 @@ fn routes_that_cannot_be_served_are_diagnosed() {
     );
     assert_rejected(
         &format!(
-            r#"@Get("/flag/\{{on\}}") share fn flag(@Bind("path", "on", no_strings()) on: Boolean): HTTPResponse {{ {response} }}"#
+            r#"@Get("/flag/\{{on\}}") share fn flag(@Bind("path", "on", no_strings()) on: List<Boolean>): HTTPResponse {{ {response} }}"#
         ),
         "flag",
-        "parameter `on` has type `Boolean`",
-    );
-    assert_rejected(
-        &format!(
-            r#"@Get("/name/\{{name\}}") share fn named(@Bind("path", "name", ["min_length:2"]) name: String): HTTPResponse {{ {response} }}"#
-        ),
-        "named",
-        "validator that does not apply to `String`",
+        "parameter `on` has type `List<Boolean>`",
     );
 }
 

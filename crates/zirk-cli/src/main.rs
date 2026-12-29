@@ -980,14 +980,21 @@ fn openapi(args: &[String]) -> i32 {
         .project
         .as_ref()
         .map_or("Zirk API", |project| project.manifest.name.as_str());
-    let document = match zirk_cli::framework_openapi::generate(
+    let document = match zirk_cli::framework_openapi::generate_for_program(
         &result.framework_metadata_graph,
         &result.route_parameter_bindings,
         title,
+        &result.checked,
+        &result.sources,
     ) {
         Ok(document) => document,
         Err(error) => {
-            let location = result.sources.find(&error.source.file).map(|file| {
+            let file = zirk_cli::zpkg::find_portable_source(
+                &result.sources,
+                &error.package,
+                &error.source.file,
+            );
+            let location = file.map(|file| {
                 result.sources.location(zirk_diagnostics::Span::in_file(
                     file,
                     error.source.start,

@@ -8782,6 +8782,259 @@ fn nestjs_like_modules_run_guard_interceptor_and_scoped_lifecycle() {
     );
 }
 
+/// Sends one request to a program that may still be starting.
+fn request_when_ready(
+    child: &mut std::process::Child,
+    address: std::net::SocketAddr,
+    request: &str,
+) -> Result<String, String> {
+    let deadline = std::time::Instant::now() + STARTUP_TIMEOUT;
+    let mut stream = loop {
+        if let Some(status) = child.try_wait().map_err(|error| error.to_string())? {
+            return Err(format!("the program ended first, with {status}"));
+        }
+        match std::net::TcpStream::connect(address) {
+            Ok(stream) => break stream,
+            Err(error) if listener_is_not_ready(&error) && std::time::Instant::now() < deadline => {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            Err(error) => return Err(error.to_string()),
+        }
+    };
+    stream
+        .set_read_timeout(Some(std::time::Duration::from_secs(10)))
+        .map_err(|error| error.to_string())?;
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|error| error.to_string())?;
+    let mut response = String::new();
+    stream
+        .read_to_string(&mut response)
+        .map_err(|error| error.to_string())?;
+    Ok(response)
+}
+
+#[test]
+fn controller_methods_answer_every_documented_path() {
+    let address = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let project = workspace("framework_demo_controller");
+    let home = workspace("framework_demo_controller_home");
+    std::fs::create_dir_all(project.join("src")).unwrap();
+    std::fs::create_dir_all(&home).unwrap();
+    let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/65-controller-service");
+    std::fs::copy(demo.join(".zkinit"), project.join(".zkinit")).unwrap();
+    for file in ["framework.zrk", "items.zrk"] {
+        std::fs::copy(demo.join("src").join(file), project.join("src").join(file)).unwrap();
+    }
+
+    let long = "x".repeat(8193);
+    let json = |body: &str| {
+        (
+            "POST /items",
+            "Content-Type: application/json\r\n".to_owned(),
+            body.to_owned(),
+        )
+    };
+    let get = |target: &str, headers: &str| (format!("GET {target}"), headers.to_owned());
+    let mut cases: Vec<(String, String, String, &str, &str)> = Vec::new();
+    for ((line, headers, body), status, text) in [
+        (json(r#"{"name":"lamp"}"#), "201", "1 lamp 1"),
+        (json(r#"{"name":"desk","amount":4}"#), "201", "2 desk 4"),
+        (json(r#"{"name":"#), "400", "Invalid JSON request body"),
+        (json(r#"{"amount":4}"#), "400", "Invalid JSON request body"),
+        (json(r#"{"name":7}"#), "400", "Invalid JSON request body"),
+        (
+            (
+                "POST /items",
+                "Content-Type: application/vnd.item+json; charset=utf-8\r\n".to_owned(),
+                r#"{"name":"rug"}"#.to_owned(),
+            ),
+            "201",
+            "3 rug 1",
+        ),
+        (
+            (
+                "POST /items",
+                "Content-Type: text/plain\r\n".to_owned(),
+                "{}".to_owned(),
+            ),
+            "415",
+            "Unsupported media type",
+        ),
+        (
+            ("POST /items", String::new(), "{}".to_owned()),
+            "415",
+            "Unsupported media type",
+        ),
+    ] {
+        cases.push((line.to_owned(), headers, body, status, text));
+    }
+    for ((line, headers), status, text) in [
+        (get("/items", ""), "200", "3 10 - - light"),
+        (
+            get(
+                "/items?limit=5&search=la%20mp",
+                "X-Client: cli\r\nCookie: a=b; theme=dark\r\n",
+            ),
+            "200",
+            "3 5 la mp cli dark",
+        ),
+        (
+            get("/items?limit=0", ""),
+            "400",
+            "Invalid query parameter: limit",
+        ),
+        (
+            get("/items?limit=51", ""),
+            "400",
+            "Invalid query parameter: limit",
+        ),
+        (
+            get("/items?limit=many", ""),
+            "400",
+            "Invalid query parameter: limit",
+        ),
+        (
+            get("/items?limit=1&limit=2", ""),
+            "400",
+            "Invalid query parameter: limit",
+        ),
+        (
+            get("/items?search=x", ""),
+            "400",
+            "Invalid query parameter: search",
+        ),
+        (
+            get("/items?search=%zz", ""),
+            "400",
+            "Invalid query parameter: search",
+        ),
+        (
+            get(&format!("/items?search={long}"), ""),
+            "413",
+            "Too large query parameter: search",
+        ),
+        (
+            get("/items", "X-Client: a\r\nX-Client: b\r\n"),
+            "400",
+            "Invalid header parameter: x-client",
+        ),
+        (
+            get("/items", "Cookie: theme=a; theme=b\r\n"),
+            "400",
+            "Invalid cookie parameter: theme",
+        ),
+        (get("/items/9000000000", ""), "200", "item 9000000000"),
+        (get("/items/0", ""), "400", "Invalid route parameter"),
+        (get("/items/one", ""), "400", "Invalid route parameter"),
+    ] {
+        cases.push((line, headers, String::new(), status, text));
+    }
+
+    let main = std::fs::read_to_string(demo.join("src/main.zrk"))
+        .unwrap()
+        .replace("127.0.0.1:18765", &address.to_string())
+        .replace(
+            "serve(listener, 3)",
+            &format!("serve(listener, {})", cases.len()),
+        );
+    std::fs::write(project.join("src/main.zrk"), main).unwrap();
+    let manifest = zirk_cli::project::parse_manifest(
+        &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
+    )
+    .unwrap();
+    let mut scopes = test_permission_scopes(&manifest);
+    scopes.of_mut("local").network_listen = [address.to_string()].into();
+    seed_exact_test_consent_with_scopes(&project, &home, scopes);
+
+    let document = TestCommand::new(compiler())
+        .args(["openapi", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .output()
+        .unwrap();
+    assert!(
+        document.status.success(),
+        "{}",
+        String::from_utf8_lossy(&document.stderr)
+    );
+    let document: serde_json::Value = serde_json::from_slice(&document.stdout).unwrap();
+    // Every documented operation is requested below, and none is missing.
+    for (path, methods) in document["paths"].as_object().unwrap() {
+        for method in methods.as_object().unwrap().keys() {
+            let start = format!("{} {}", method.to_uppercase(), path.replace("{id}", "9"));
+            assert!(
+                cases.iter().any(|(line, ..)| line.starts_with(&start)),
+                "`{start}` is documented and not tested"
+            );
+        }
+    }
+    assert_eq!(document["paths"].as_object().unwrap().len(), 2);
+    assert_eq!(
+        document["paths"]["/items"]["post"]["requestBody"]["content"]["application/json"]["schema"]
+            ["$ref"],
+        "#/components/schemas/NewItem"
+    );
+    let item = &document["components"]["schemas"]["NewItem"];
+    assert_eq!(item["required"], serde_json::json!(["name"]));
+    assert_eq!(item["properties"]["amount"]["format"], "int32");
+    let parameters = document["paths"]["/items"]["get"]["parameters"]
+        .as_array()
+        .unwrap();
+    assert_eq!(parameters.len(), 4);
+    assert!(
+        parameters
+            .iter()
+            .all(|parameter| parameter["required"] == false)
+    );
+
+    let mut child = TestCommand::new(compiler())
+        .args(["run", "."])
+        .current_dir(&project)
+        .env("HOME", &home)
+        .env("LOCALAPPDATA", home.join("AppData/Local"))
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("start the controller demo");
+    let mut responses = Vec::new();
+    for (line, headers, body, ..) in &cases {
+        let request = format!(
+            "{line} HTTP/1.1\r\nHost: localhost\r\n{headers}Connection: close\r\nContent-Length: {}\r\n\r\n{body}",
+            body.len()
+        );
+        match request_when_ready(&mut child, address, &request) {
+            Ok(response) => responses.push(response),
+            Err(error) => {
+                end_program(&mut child);
+                let output = child.wait_with_output().unwrap();
+                panic!(
+                    "`{line}` failed: {error}; stdout: {}; stderr: {}",
+                    String::from_utf8_lossy(&output.stdout),
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    }
+    let output = wait_within_limit(child).unwrap();
+    for ((line, _, _, status, text), response) in cases.iter().zip(&responses) {
+        let line = &line[..line.len().min(80)];
+        assert!(
+            response.starts_with(&format!("HTTP/1.1 {status}")),
+            "{line}: {response}"
+        );
+        assert!(response.ends_with(text), "{line}: {response}");
+    }
+    assert!(output.status.success());
+    assert_eq!(
+        normalize(&String::from_utf8_lossy(&output.stdout)),
+        "served\n"
+    );
+}
+
 #[test]
 fn spring_like_demo_commits_rolls_back_and_closes_transactions() {
     let project = workspace("framework_demo_spring");
