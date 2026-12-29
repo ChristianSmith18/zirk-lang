@@ -133,6 +133,14 @@ zirk format --diff examples/main.zrk
 
 If the LLVM pin is wrong, the build fails before compiling, with a diagnostic naming the version found and the version expected. There is no need to interpret linker errors.
 
+## Packaging an installable folder
+
+```sh
+./scripts/artifacts.py run -- ./scripts/package-release.sh
+```
+
+On macOS this builds the release binaries and leaves in `dist/` the installable folder, its `.tar.gz`, and the archive's SHA-256. It neither installs nor publishes anything. The standard library is embedded in the compiler by a build step that lists `stdlib/std`, so a new file there needs no registration.
+
 ## Platform notes
 
 - **Windows:** the prefix is declared with forward slashes (`C:/LLVM`, not `C:\LLVM`). This avoids escaping issues when passing through bash-like shells, and Windows APIs accept both separators.
