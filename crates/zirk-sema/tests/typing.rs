@@ -4380,7 +4380,7 @@ fn invalid_override_without_the_keyword() {
          fn main(): Void { }",
     );
     assert!(
-        output.contains(codes::MISSING_OVERRIDE.as_str()),
+        output.contains(codes::.as_str()),
         "{output}"
     );
     assert!(output.contains("#override` above `value"), "{output}");
@@ -4411,7 +4411,7 @@ fn a_class_to_string_requires_override_for_the_standard_trait_default() {
          fn main(): Void { stdout.println(Label()); }",
     );
     assert!(
-        output.contains(codes::MISSING_OVERRIDE.as_str()),
+        output.contains(codes::.as_str()),
         "{output}"
     );
     assert!(output.contains("trait's default method"), "{output}");
@@ -4428,7 +4428,7 @@ fn invalid_override_that_overrides_nothing() {
          fn main(): Void { }",
     );
     assert!(
-        output.contains(codes::MISSING_OVERRIDE.as_str()),
+        output.contains(codes::.as_str()),
         "{output}"
     );
     assert!(output.contains("overrides nothing"), "{output}");
@@ -14090,6 +14090,19 @@ fn an_output_function_imported_from_std_io_is_reported_at_the_import() {
     );
     assert!(
         !report.contains("is not available in this file"),
+        "{report}"
+    );
+}
+
+#[test]
+fn to_string_of_a_class_that_adopts_a_contract_needs_the_override_marker() {
+    let report = rejected(
+        "contract Printable { to_string(): String; }
+         class Widget implements Printable { construct() { } to_string(): String { return \"w\"; } }
+         fn main(): Void { }",
+    );
+    assert!(
+        report.contains(codes::.as_str()),
         "{report}"
     );
 }
