@@ -8,20 +8,20 @@ import { File, FileError, FileLine, OpenOptions } from std.fs::fs;
 import { Path } from std.path::path;
 
 fn process(input: Path, output: Path): Result<Void, FileError> {
-    match File.open(input, OpenOptions.read_only()) with source {
+    return match File.open(input, OpenOptions.read_only()) with source {
         Ok(source) => {
-            mut normalized = List<String>();
+            mut normalized = "";
             for item in source.lines() {
                 match item {
-                    FileLine.Line(line) => normalized.add(line.trim().lowercase());
-                    FileLine.Error(error) => return Error(error);
+                    FileLine.Line(line) => { normalized = normalized + line.trim().to_lowercase() + "\n"; }
+                    FileLine.Error(error) => { return Error(error); }
                     FileLine.End => {}
                 }
             }
-            return File.write_text_atomic(output, normalized.join("\n"));
+            File.write_text_atomic(output, normalized);
         }
-        Error(error) => return Error(error);
-    }
+        Error(error) => Error(error);
+    };
 }
 ```
 

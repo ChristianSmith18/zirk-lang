@@ -6,9 +6,11 @@
 #![cfg_attr(windows, allow(dead_code, unused_imports))]
 
 use std::collections::BTreeSet;
-use std::io::Write;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::Duration;
 
 use zirk_runtime_core::permission_grant::{
     FilesystemOperationScope, FilesystemScopeExtent, PermissionScopes, SignedPermissionGrant,
@@ -39,11 +41,11 @@ impl Fixture {
             ),
         )
         .unwrap();
-        std::fs::copy(
-            host(&format!("handbook_{name}.zrk")),
-            root.join("project/src/main.zrk"),
-        )
-        .unwrap();
+        // Tutorial programs are written by their test, from the chapter.
+        let chapter = host(&format!("handbook_{name}.zrk"));
+        if chapter.exists() {
+            std::fs::copy(chapter, root.join("project/src/main.zrk")).unwrap();
+        }
         Self {
             project: std::fs::canonicalize(root.join("project")).unwrap(),
             home: root.join("home"),
@@ -327,4 +329,111 @@ fn the_stream_and_terminal_chapters_hold() {
         "a pipe gets no control sequences"
     );
     assert_eq!(stderr, expected("handbook_io.err"));
+}
+
+/// Every `zirk` block of the tutorials is a whole program or library and must
+/// compile. `<!-- zirk:fragment -->` before a block marks one that is not.
+#[test]
+fn every_tutorial_program_compiles() {
+    let tutorials =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../docs/handbook/10-tutorials");
+    let work = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("std_handbook_tutorials");
+    let _ = std::fs::remove_dir_all(&work);
+    std::fs::create_dir_all(&work).unwrap();
+
+    let mut checked = 0;
+    let mut failures = String::new();
+    for entry in std::fs::read_dir(&tutorials).unwrap() {
+        let chapter = entry.unwrap().path();
+        let text = std::fs::read_to_string(&chapter).unwrap();
+        let mut lines = text.lines().enumerate();
+        let mut previous = "";
+        while let Some((number, line)) = lines.next() {
+            if line == "```zirk" && previous != "<!-- zirk:fragment -->" {
+                let program: String = lines
+                    .by_ref()
+                    .take_while(|(_, line)| *line != "```")
+                    .map(|(_, line)| format!("{line}\n"))
+                    .collect();
+                let stem = chapter.file_stem().unwrap().to_string_lossy();
+                let source = work.join(format!("{stem}-{}.zrk", number + 1));
+                std::fs::write(&source, program).unwrap();
+                let output = Command::new(env!("CARGO_BIN_EXE_zirk"))
+                    .arg("check")
+                    .arg(&source)
+                    .output()
+                    .unwrap();
+                checked += 1;
+                if !output.status.success() {
+                    failures.push_str(&String::from_utf8_lossy(&output.stderr));
+                }
+            }
+            if !line.is_empty() {
+                previous = line;
+            }
+        }
+    }
+    assert!(checked > 0, "no tutorial programs found");
+    assert!(failures.is_empty(), "{failures}");
+}
+
+/// The HTTP tutorial, on a free port: one request gets the body the chapter
+/// shows, and the server reports the one request it served.
+#[test]
+fn the_http_service_tutorial_answers_as_written() {
+    let chapter = std::fs::read_to_string(
+        PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../docs/handbook/10-tutorials/04-build-an-http-service.md"),
+    )
+    .unwrap()
+    .replace("\r\n", "\n");
+    let program = chapter
+        .split("```zirk\n")
+        .nth(1)
+        .and_then(|rest| rest.split("```").next())
+        .expect("the chapter has a program");
+    let port = TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap()
+        .port();
+    let address = format!("127.0.0.1:{port}");
+
+    let fixture = Fixture::new("http_service", "requires { network.listen; }");
+    std::fs::write(
+        fixture.project.join("src/main.zrk"),
+        program.replace("127.0.0.1:8080", &address),
+    )
+    .unwrap();
+    let mut scopes = PermissionScopes::default();
+    scopes.of_mut("local").network_listen = BTreeSet::from([address.clone()]);
+    fixture.consent(scopes);
+
+    let mut server = fixture
+        .command()
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    // The program is compiled first; it listens when a connection is taken.
+    let mut stream = loop {
+        if let Ok(stream) = TcpStream::connect(&address) {
+            break stream;
+        }
+        if server.try_wait().unwrap().is_some() {
+            let output = server.wait_with_output().unwrap();
+            panic!("{}", String::from_utf8_lossy(&output.stderr));
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    stream
+        .write_all(b"GET /health HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
+        .unwrap();
+    let mut response = String::new();
+    stream.read_to_string(&mut response).unwrap();
+    assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    assert!(response.ends_with("\r\n\r\n{\"value\":42}"), "{response}");
+    let output = server.wait_with_output().unwrap();
+    assert!(output.status.success());
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "1");
 }
