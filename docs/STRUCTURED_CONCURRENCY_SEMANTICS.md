@@ -136,8 +136,8 @@ A concurrent branch cannot mutate a variable captured from an enclosing scope.
 Inside a `parallel` block, a `.parallel` adapter, or a `Thread.run` or
 `Parallel.each` callback, every captured value is immutable, however it is
 reached: directly, through a call, an element, a field or an alias. A value that
-another task can reach while the region runs, or that a thread callback
-captures, is immutable outside it too.
+another task can reach while the region runs, or that `Thread.run` captures,
+is immutable outside it too.
 
 ## 6. Suspended-operation reachability
 

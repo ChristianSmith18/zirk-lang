@@ -13502,3 +13502,73 @@ fn captured_values_stay_writable_around_parallel_code() {
          }",
     );
 }
+
+/// Calls are resolved to the body that runs, and what cannot be resolved is
+/// taken to modify what it receives.
+#[test]
+fn a_strict_value_is_followed_into_the_body_that_actually_runs() {
+    let programs = [
+        "class P { construct(s: String) { s[0] = \"X\"; } }
+         fn main(): Void { inmut::strict name = \"abc\";
+             { class P { construct(s: String) { } } inmut local = P(\"y\"); }
+             inmut outer = P(name); }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Base { construct() { } poke(s: String): Void { s[0] = \"X\"; } }
+             class Sub extends Base { construct() { super(); }
+                 run(s: String): Void { super.poke(s); } }
+             Sub().run(name); }",
+        "abstract class Poke { abstract poke(s: String): Void; }
+         fn main(): Void { inmut::strict name = \"abc\";
+             { class P implements Poke { construct() { } poke(s: String): Void { } }
+               inmut a: Poke = P(); a.poke(\"y\"); }
+             { class P implements Poke { construct() { } poke(s: String): Void { s[0] = \"X\"; } }
+               inmut b: Poke = P(); b.poke(name); } }",
+        "class Key { text: String; construct(text: String) { this.text = text; }
+             _equals(other: Key): Boolean { other.text[0] = \"X\"; return true; } }
+         fn main(): Void { inmut::strict a = Key(\"abc\"); inmut same = (Key(\"b\"), 1) == (a, 1); }",
+        "fn main(): Void { inmut::strict name = \"abc\";
+             class Base { text: String = name; }
+             class Sub extends Base { }
+             inmut t = Sub().text; t[0] = \"X\"; }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+}
+
+/// Only the guarded view may write what a lock or a channel holds, and
+/// `Parallel.each` treats its elements like `.parallel` does.
+#[test]
+fn a_captured_value_is_written_only_through_its_guard() {
+    let programs = [
+        "fn main(): Void { mut table: Map<String, Int32> = Map();
+             inmut queue: Channel<Map<String, Int32>> = Channel(4);
+             queue.send(table);
+             parallel { table.set(\"a\", 1); } }",
+        "fn main(): Void { mut row: List<Int32> = [1];
+             inmut sizes = Parallel.each([row, row], (r: List<Int32>): Int32 => {
+                 r.add(2);
+                 return 1;
+             }); }",
+    ];
+    for program in programs {
+        let output = rejected(program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{program}\n{output}"
+        );
+    }
+    accepted(
+        "fn main(): Void {
+             inmut queue: Channel<Int32> = Channel(1);
+             inmut::strict counter: Mutex<Int32> = Mutex(0);
+             inmut n = counter.with((view: Int32): Int32 => { view = view + 1; return view; });
+             inmut sent = queue.try_send(n);
+             inmut total = parallel { n + 1 };
+         }",
+    );
+}

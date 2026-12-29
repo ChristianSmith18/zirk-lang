@@ -149,9 +149,9 @@ type Body = Option<Span>;
 /// Code whose captured values are immutable.
 #[derive(Clone, Copy)]
 enum Root {
-    /// `parallel` and `.parallel`: immutable inside.
+    /// `parallel`, `.parallel` and `Parallel.each`: immutable inside.
     Region(&'static str),
-    /// `Thread.run` and `Parallel.each`: immutable while the program runs.
+    /// `Thread.run`: immutable while the program runs.
     Thread(&'static str),
     /// A branch that the scheduler interleaves with the others.
     Task,
@@ -170,8 +170,6 @@ struct Flow {
     roots: Vec<(Root, Body, Body, Captured)>,
     /// Parameters and receivers: values a caller may still hold.
     params: HashSet<usize>,
-    /// Locks and channels, whose contents are reached through them.
-    synchronizers: Vec<usize>,
     transferred: Vec<usize>,
 }
 
@@ -323,6 +321,10 @@ struct Callee {
 struct Index<'p> {
     functions: HashMap<&'p str, &'p FnDecl>,
     classes: HashMap<&'p str, &'p ClassDecl>,
+    /// Every class of the file tree, by declaration: two may share a name.
+    declarations: HashMap<Span, &'p ClassDecl>,
+    /// The checker's class for each declaration.
+    ids: HashMap<Span, u32>,
     contracts: HashMap<&'p str, &'p ContractDecl>,
     enums: HashSet<&'p str>,
 }
@@ -332,6 +334,8 @@ struct Local {
     node: Option<usize>,
     /// The lambda an immutable binding holds, so calling it uses its body.
     lambda: Option<Span>,
+    /// The declaration of a local class, which has no value of its own.
+    class: Option<Span>,
 }
 
 struct Walk<'a, 'p> {
@@ -344,10 +348,10 @@ struct Walk<'a, 'p> {
     strict: bool,
     this: Option<usize>,
     result: Span,
-    class: Option<String>,
-    /// Classes declared inside a body, by declaration and by name.
+    /// The class whose body is being walked.
+    class: Option<u32>,
+    /// Classes declared inside a body.
     local_classes: HashMap<Span, Rc<ClassDecl>>,
-    local_names: HashMap<String, Span>,
     /// The body being walked.
     body: Body,
     /// Where each enclosing body starts in `scopes`.
@@ -356,6 +360,9 @@ struct Walk<'a, 'p> {
     unsafe_depth: usize,
     /// What this round of the walk saw, for the rule on captures.
     flow: Flow,
+    /// Values that are a lock's guarded view, or came out of a channel:
+    /// writing through them is the synchronized way to write.
+    guarded: HashSet<usize>,
 }
 
 /// One value a call gives to a body.
@@ -398,12 +405,34 @@ impl<'a, 'p> Walk<'a, 'p> {
         self.flow.calls.entry(None).or_default().push(Some(body));
     }
 
-    /// The class declared under `name`, as written in the source.
+    /// The class declared under `name` where the walk stands.
     fn class_named(&self, name: &str) -> Option<ClassRef<'p, '_>> {
-        match self.local_names.get(name) {
-            Some(span) => self.local_classes.get(span).map(ClassRef::Local),
+        match self.scopes.iter().rev().find_map(|scope| scope.get(name)) {
+            Some(local) => self.declaration(local.class?),
             None => self.index.classes.get(name).copied().map(ClassRef::Global),
         }
+    }
+
+    fn declaration(&self, at: Span) -> Option<ClassRef<'p, '_>> {
+        match self.local_classes.get(&at) {
+            Some(class) => Some(ClassRef::Local(class)),
+            None => self
+                .index
+                .declarations
+                .get(&at)
+                .copied()
+                .map(ClassRef::Global),
+        }
+    }
+
+    /// The declaration of one of the checker's classes.
+    fn declaration_of(&self, id: u32) -> Option<ClassRef<'p, '_>> {
+        self.declaration(self.checker.classes[id as usize].span)
+    }
+
+    /// The class `id` and every class it derives from.
+    fn lineage(&self, id: u32) -> impl Iterator<Item = u32> + '_ {
+        std::iter::successors(Some(id), |&id| self.checker.classes[id as usize].base)
     }
 
     fn temp(&mut self, at: Span) -> usize {
@@ -449,14 +478,37 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// Records a write, both on the value and in the body that makes it.
     fn write(&mut self, id: usize, at: Span, how: impl FnOnce() -> String) {
         let how = how();
-        self.flow.writes.entry(self.body).or_default().push((
-            id,
-            Written {
+        if !self.guarded.contains(&id) {
+            let written = Written {
                 at,
                 how: how.clone(),
-            },
-        ));
+            };
+            self.flow
+                .writes
+                .entry(self.body)
+                .or_default()
+                .push((id, written));
+        }
         self.graph.write(id, at, || how);
+    }
+
+    /// What is reached through a guarded value is guarded too.
+    fn through(&mut self, from: Option<usize>, to: usize) {
+        if from.is_some_and(|from| self.guarded.contains(&from)) {
+            self.guarded.insert(to);
+        }
+    }
+
+    /// The node of what is reached through `object`, at `at`.
+    fn part(&mut self, object: usize, at: Span) -> usize {
+        let inner = self.graph.inner(object);
+        if !self.guarded.contains(&object) {
+            return inner;
+        }
+        let part = self.temp(at);
+        self.graph.unify(part, inner);
+        self.guarded.insert(part);
+        part
     }
 
     /// The running body may run `callee`.
@@ -483,6 +535,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 Local {
                     node: Some(node),
                     lambda: None,
+                    class: None,
                 },
             );
         }
@@ -508,6 +561,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         };
         let plain = init.and_then(|init| self.ty(init)).is_some_and(is_plain);
         let node = self.declare(name);
+        self.through(value, node);
         self.link(node, value);
         if let Some(scope) = self.scopes.last_mut()
             && let Some(local) = scope.get_mut(&name.name)
@@ -523,6 +577,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         match pattern {
             Pattern::Binding(name) => {
                 let node = self.declare(name);
+                self.through(value, node);
                 self.link(node, value);
             }
             Pattern::Variant(variant) => {
@@ -570,10 +625,7 @@ impl<'a, 'p> Walk<'a, 'p> {
     /// The class that declares a field, and its declaration.
     fn field_mutability(&self, object: &Expr, name: &str) -> Option<Mutability> {
         let ty = self.ty(object).or_else(|| match object {
-            Expr::This(_) => self.class.as_deref().and_then(|class| {
-                let id = self.checker.classes.iter().position(|c| c.name == class)?;
-                Some(Type::of(Base::Class(id as u32)))
-            }),
+            Expr::This(_) => self.class.map(|id| Type::of(Base::Class(id))),
             _ => None,
         })?;
         let id = self.class_of(ty)?;
@@ -718,6 +770,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 self.scopes.push(HashMap::new());
                 let node = self.declare(&s.binding);
                 let element = iterable.map(|v| self.graph.inner(v));
+                self.through(iterable, node);
                 self.link(node, element);
                 if let (Some(iterable), Some(ty)) = (iterable, self.ty(&s.iterable)) {
                     self.iterate(&s.iterable, ty, iterable, node);
@@ -772,8 +825,14 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             Stmt::LocalClass(decl) => {
                 let class = Rc::new(decl.clone());
-                self.local_names
-                    .insert(decl.name.name.clone(), decl.name.span);
+                if let Some(scope) = self.scopes.last_mut() {
+                    let local = Local {
+                        node: None,
+                        lambda: None,
+                        class: Some(decl.name.span),
+                    };
+                    scope.insert(decl.name.name.clone(), local);
+                }
                 self.local_classes.insert(decl.name.span, class.clone());
                 let result = self.result;
                 let outer = self.class.take();
@@ -846,6 +905,12 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn match_arm(&mut self, arm: &MatchArm, scrutinee: Option<usize>, result: usize) {
         self.scopes.push(HashMap::new());
         self.pattern(&arm.pattern, scrutinee);
+        if scrutinee.is_some_and(|value| self.guarded.contains(&value))
+            && let Some(scope) = self.scopes.last()
+        {
+            let bound = scope.values().filter_map(|local| local.node);
+            self.guarded.extend(bound);
+        }
         self.arm_body(&arm.body, result);
         self.scopes.pop();
     }
@@ -863,13 +928,13 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn expr(&mut self, expr: &Expr) -> Option<usize> {
         match expr {
             Expr::Path(ident) => match self.lookup(&ident.name) {
-                Some(local) => {
+                Some(local) if local.class.is_none() => {
                     if let Some(lambda) = local.lambda {
                         self.escape(lambda);
                     }
                     local.node
                 }
-                None => {
+                _ => {
                     if let Some(function) = self.index.functions.get(ident.name.as_str()) {
                         self.escape(function.span);
                         return None;
@@ -906,12 +971,12 @@ impl<'a, 'p> Walk<'a, 'p> {
                     self.hold_strict(&field.name.name, node);
                     return Some(node);
                 }
-                Some(self.graph.inner(object))
+                Some(self.part(object, field.span))
             }
             Expr::Index(index) => {
                 let receiver = self.expr(&index.receiver);
                 self.expr(&index.index);
-                receiver.map(|r| self.graph.inner(r))
+                receiver.map(|r| self.part(r, index.span))
             }
             Expr::Slice(slice) => {
                 let receiver = self.expr(&slice.receiver);
@@ -1113,11 +1178,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                 has_body: method.body.is_some(),
             });
         }
-        let owner = &self.checker.classes[method.owner as usize];
-        let decl = match self.local_classes.get(&owner.span) {
-            Some(class) => ClassRef::Local(class),
-            None => ClassRef::Global(self.index.classes.get(owner.name.as_str())?),
-        };
+        let decl = self.declaration_of(method.owner)?;
         let owner = &decl.name.name;
         let method = decl.methods.iter().find(|m| m.name.name == name)?;
         Some(Callee {
@@ -1170,7 +1231,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         };
         for class in candidates {
             if let Some(callee) = self.method_of(class, name)
-                && !found.iter().any(|other| other.name == callee.name)
+                && !found.iter().any(|other| other.span == callee.span)
             {
                 found.push(callee);
             }
@@ -1337,6 +1398,20 @@ impl<'a, 'p> Walk<'a, 'p> {
                 return;
             }
         }
+        // Comparing an aggregate compares what it holds.
+        if matches!(e.op, BinaryOp::Eq | BinaryOp::NotEq)
+            && let (Some(left), Some(right)) = (left, right)
+        {
+            let (left, right) = (self.graph.inner(left), self.graph.inner(right));
+            self.implicit(
+                e.span,
+                ANY,
+                name,
+                left,
+                &[Arg::positional(Some(right))],
+                result,
+            );
+        }
     }
 
     /// A value turned into text runs its `to_string`, or its elements'.
@@ -1348,7 +1423,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             return;
         };
         let answered = self.graph.node(Key::Implicit(expr.span(), 0));
-        if self.class_of(ty).is_some() || !self.methods(ty, "to_string").is_empty() {
+        if !self.methods(ty, "to_string").is_empty() {
             self.implicit(expr.span(), ty, "to_string", node, &[], answered);
         } else if ty.base != Base::String {
             let element = self.graph.inner(node);
@@ -1376,7 +1451,7 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// The walk of every body and field initializer a class declares.
     fn class_bodies(&mut self, class: &ClassDecl) {
-        let name = class.name.name.as_str();
+        let id = self.index.ids.get(&class.name.span).copied();
         for field in &class.fields {
             let Some(default) = &field.default else {
                 continue;
@@ -1395,7 +1470,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         for constructor in &class.constructors {
             self.body(
                 constructor.span,
-                Some(name),
+                id,
                 true,
                 &constructor.params,
                 &constructor.body,
@@ -1403,13 +1478,7 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
         for method in &class.methods {
             if let Some(body) = &method.body {
-                self.body(
-                    method.span,
-                    Some(name),
-                    !method.is_static,
-                    &method.params,
-                    body,
-                );
+                self.body(method.span, id, !method.is_static, &method.params, body);
             }
         }
     }
@@ -1456,11 +1525,17 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// Records the callbacks of this call that run beside other code.
-    fn roots_of(&mut self, call: &CallExpr, receiver: Option<usize>) {
+    fn roots_of(&mut self, call: &CallExpr, receiver: Option<usize>, first: Option<usize>) {
         let (root, inputs) = if self.checker.thread_run_calls.contains(&call.span) {
             (Root::Thread("`Thread.run`"), Vec::new())
         } else if self.checker.parallel_each_calls.contains(&call.span) {
-            (Root::Thread("`Parallel.each`"), Vec::new())
+            let collection = call.args.first().map(|argument| &argument.value);
+            let inputs = first
+                .zip(collection)
+                .map(|(node, collection)| (node, Arc::<str>::from(source_name(collection))))
+                .into_iter()
+                .collect();
+            (Root::Region("`Parallel.each`"), inputs)
         } else if let Expr::Field(field) = &*call.callee {
             let spawns = matches!(&*field.object, Expr::Path(path) if path.name == "Concurrent")
                 || field.name.name == "spawn_service";
@@ -1498,7 +1573,8 @@ impl<'a, 'p> Walk<'a, 'p> {
     }
 
     /// A function given to a built-in receives values reached through `source`.
-    fn feed(&mut self, argument: &Expr, source: usize, result: usize, collects: bool) {
+    /// `view` says the function receives a lock's guarded view.
+    fn feed(&mut self, argument: &Expr, source: usize, result: usize, collects: bool, view: bool) {
         if !self
             .ty(argument)
             .is_some_and(|ty| matches!(ty.base, Base::Function(_)))
@@ -1506,13 +1582,22 @@ impl<'a, 'p> Walk<'a, 'p> {
         {
             return;
         }
-        let element = self.graph.inner(source);
+        let mut element = self.graph.inner(source);
+        if view {
+            let part = self.temp(argument.span());
+            self.graph.unify(part, element);
+            self.guarded.insert(part);
+            element = part;
+        }
         let body = match argument {
             Expr::Lambda(lambda) => {
                 self.runs(Some(lambda.span));
                 for param in &lambda.params {
                     let node = self.graph.node(Key::Binding(param.name.span));
                     self.graph.unify(node, element);
+                    if view {
+                        self.guarded.insert(node);
+                    }
                 }
                 let answered = self.graph.node(Key::Result(lambda.span));
                 if collects {
@@ -1564,6 +1649,21 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    /// The class a call by name constructs: the one the checker gave the
+    /// call, or else the one the name stands for here.
+    fn constructed(&self, name: &str, call: Span) -> Option<ClassRef<'p, '_>> {
+        if self.index.functions.contains_key(name) {
+            return None;
+        }
+        self.checker
+            .expr_types
+            .get(&call)
+            .and_then(|&ty| self.class_of(ty))
+            .and_then(|id| self.declaration_of(id))
+            .filter(|class| class.name.name == name)
+            .or_else(|| self.class_named(name))
+    }
+
     fn call(&mut self, call: &CallExpr) -> Option<usize> {
         let result = self.temp(call.span);
         let mut receiver_expr = None;
@@ -1578,7 +1678,9 @@ impl<'a, 'p> Walk<'a, 'p> {
 
         match &*call.callee {
             Expr::Path(ident) => {
-                if let Some(local) = self.lookup(&ident.name) {
+                if let Some(local) = self.lookup(&ident.name)
+                    && local.class.is_none()
+                {
                     match local.lambda {
                         Some(lambda) if self.lambdas.contains_key(&lambda) => {
                             callees.push(Callee {
@@ -1591,7 +1693,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                         }
                         _ => function_value = Some(format!("`{}`", ident.name)),
                     }
-                } else if let Some(class) = self.class_named(&ident.name) {
+                } else if let Some(class) = self.constructed(&ident.name, call.span) {
                     constructs = true;
                     for constructor in &class.constructors {
                         callees.push(Callee {
@@ -1603,11 +1705,19 @@ impl<'a, 'p> Walk<'a, 'p> {
                         });
                     }
                     stores = class.constructors.is_empty();
-                    for field in &class.fields {
-                        if !field.is_static
-                            && let Some(default) = &field.default
-                        {
-                            defaults.push(default.clone());
+                    // Base classes initialize their fields too.
+                    if let Some(&id) = self.index.ids.get(&class.name.span) {
+                        for class in self.lineage(id) {
+                            let Some(class) = self.declaration_of(class) else {
+                                continue;
+                            };
+                            defaults.extend(
+                                class
+                                    .fields
+                                    .iter()
+                                    .filter(|field| !field.is_static)
+                                    .filter_map(|field| field.default.clone()),
+                            );
                         }
                     }
                 } else if let Some(function) = self.index.functions.get(ident.name.as_str()) {
@@ -1619,53 +1729,55 @@ impl<'a, 'p> Walk<'a, 'p> {
             Expr::Super(_) => {
                 constructs = true;
                 receiver = self.this;
-                if let Some(base) = self
+                let base = self
                     .class
-                    .as_deref()
-                    .and_then(|class| self.index.classes.get(class))
-                    .and_then(|class| class.extends.as_ref())
-                    .and_then(|base| self.index.classes.get(base.name.as_str()))
-                {
-                    for constructor in &base.constructors {
-                        callees.push(Callee {
-                            span: constructor.span,
-                            name: base.name.name.clone(),
-                            params: constructor.params.clone(),
-                            has_receiver: true,
-                            has_body: true,
-                        });
+                    .and_then(|class| self.checker.classes[class as usize].base)
+                    .and_then(|base| self.declaration_of(base));
+                match base {
+                    Some(base) => {
+                        for constructor in &base.constructors {
+                            callees.push(Callee {
+                                span: constructor.span,
+                                name: base.name.name.clone(),
+                                params: constructor.params.clone(),
+                                has_receiver: true,
+                                has_body: true,
+                            });
+                        }
                     }
+                    None => function_value = Some("of the base constructor".to_owned()),
                 }
             }
             Expr::Field(field) => {
                 let name = field.name.name.as_str();
                 let namespace = match &*field.object {
-                    Expr::Path(path) if self.lookup(&path.name).is_none() => Some(&path.name),
+                    Expr::Path(path)
+                        if self.lookup(&path.name).is_none_or(|l| l.class.is_some()) =>
+                    {
+                        Some(&path.name)
+                    }
                     _ => None,
                 };
                 if matches!(&*field.object, Expr::Super(_)) {
                     receiver = self.this;
                     if let Some(base) = self
                         .class
-                        .as_deref()
-                        .and_then(|class| self.index.classes.get(class))
-                        .and_then(|class| class.extends.as_ref())
-                        && let Some(id) = self
-                            .checker
-                            .classes
-                            .iter()
-                            .position(|c| c.name == base.name)
+                        .and_then(|class| self.checker.classes[class as usize].base)
                     {
-                        callees.extend(self.method_of(id as u32, name));
+                        callees.extend(self.method_of(base, name));
+                    }
+                    if callees.is_empty() {
+                        function_value = Some(format!("`super.{name}`"));
                     }
                 } else if let Some(namespace) = namespace {
-                    if let Some(id) = self
-                        .checker
-                        .classes
-                        .iter()
-                        .position(|c| &c.name == namespace)
-                    {
-                        callees.extend(self.method_of(id as u32, name));
+                    let class = self
+                        .class_named(namespace)
+                        .and_then(|class| self.index.ids.get(&class.name.span).copied());
+                    if let Some(id) = class {
+                        callees.extend(self.method_of(id, name));
+                        if callees.is_empty() {
+                            function_value = Some(format!("`{namespace}.{name}`"));
+                        }
                     } else if self.index.enums.contains(namespace.as_str()) {
                         stores = true;
                     } else if let Some(function) = self.index.functions.get(name) {
@@ -1718,7 +1830,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             self.keep(result, value);
         }
 
-        self.roots_of(call, receiver);
+        self.roots_of(call, receiver, arguments.first().copied().flatten());
         if constructs && matches!(&*call.callee, Expr::Path(_)) {
             receiver = Some(result);
         }
@@ -1750,15 +1862,12 @@ impl<'a, 'p> Walk<'a, 'p> {
             }
             let source = arguments.first().copied().flatten().unwrap_or(result);
             for argument in &call.args {
-                self.feed(&argument.value, source, result, true);
+                self.feed(&argument.value, source, result, true, false);
             }
         }
         if let Some((ty, name)) = builtin_method
             && let Some(receiver) = receiver
         {
-            if is_synchronizer(ty.base) {
-                self.flow.synchronizers.push(receiver);
-            }
             let string = ty.base == Base::String;
             if !string && !is_synchronizer(ty.base) && WRITING.contains(&name) {
                 let shown = match receiver_expr {
@@ -1781,6 +1890,7 @@ impl<'a, 'p> Walk<'a, 'p> {
                     receiver,
                     result,
                     FROM_CALLBACK.contains(&name),
+                    is_synchronizer(ty.base),
                 );
             }
             if !string {
@@ -1802,6 +1912,11 @@ impl<'a, 'p> Walk<'a, 'p> {
                 let element = self.graph.inner(receiver);
                 self.graph.unify(result, element);
             }
+            let received =
+                matches!(ty.base, Base::Channel(_)) && matches!(name, "receive" | "try_receive");
+            if received || self.guarded.contains(&receiver) {
+                self.guarded.insert(result);
+            }
         }
         Some(result)
     }
@@ -1809,13 +1924,13 @@ impl<'a, 'p> Walk<'a, 'p> {
     fn body(
         &mut self,
         span: Span,
-        class: Option<&str>,
+        class: Option<u32>,
         receiver: bool,
         params: &[Param],
         body: &Block,
     ) {
         self.result = span;
-        self.class = class.map(str::to_owned);
+        self.class = class;
         self.this = receiver.then(|| self.graph.node(Key::This(span)));
         self.flow.params.extend(self.this);
         let outer_body = self.body.replace(span);
@@ -1917,16 +2032,6 @@ impl<'a, 'p> Walk<'a, 'p> {
 
     /// Writes made inside a region to what it captures.
     fn writes_in_regions(&mut self) -> Vec<(Written, Holder)> {
-        let synced: HashSet<usize> = {
-            let nodes = self.flow.synchronizers.clone();
-            nodes
-                .into_iter()
-                .map(|node| {
-                    let inner = self.graph.inner(node);
-                    self.graph.find(inner)
-                })
-                .collect()
-        };
         let mut found = Vec::new();
         for (root, body, _, inputs) in self.flow.roots.clone() {
             let Root::Region(region) = root else {
@@ -1943,9 +2048,7 @@ impl<'a, 'p> Walk<'a, 'p> {
             for body in bodies {
                 for (node, written) in self.flow.writes.get(&body).cloned().unwrap_or_default() {
                     let class = self.graph.find(node);
-                    if !synced.contains(&class)
-                        && let Some(name) = reach.get(&class)
-                    {
+                    if let Some(name) = reach.get(&class) {
                         found.push((written, Holder::Captured(name.clone(), region)));
                     }
                 }
@@ -1978,6 +2081,7 @@ fn callee_of(function: &FnDecl) -> Callee {
 
 fn index_class<'p>(index: &mut Index<'p>, decl: &'p ClassDecl) {
     index.classes.insert(decl.name.name.as_str(), decl);
+    index.declarations.insert(decl.name.span, decl);
     for nested in &decl.nested {
         index_class(index, nested);
     }
@@ -2001,6 +2105,9 @@ impl Checker<'_> {
         for class in &program.classes {
             index_class(&mut index, class);
         }
+        for (id, class) in self.classes.iter().enumerate() {
+            index.ids.entry(class.span).or_insert(id as u32);
+        }
         index.contracts.extend(
             program
                 .contracts
@@ -2022,11 +2129,11 @@ impl Checker<'_> {
             result: program.span,
             class: None,
             local_classes: HashMap::new(),
-            local_names: HashMap::new(),
             body: None,
             boundaries: Vec::new(),
             unsafe_depth: 0,
             flow: Flow::default(),
+            guarded: HashSet::new(),
         };
         loop {
             walk.graph.changed = false;
@@ -2049,7 +2156,7 @@ impl Checker<'_> {
                 }
             }
             // Declaration order, so a run reports the same site every time.
-            let mut classes: Vec<&ClassDecl> = index.classes.values().copied().collect();
+            let mut classes: Vec<&ClassDecl> = index.declarations.values().copied().collect();
             classes.sort_by_key(|class| (class.span.file.0, class.span.start));
             for class in classes {
                 walk.class_bodies(class);
