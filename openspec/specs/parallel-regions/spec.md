@@ -59,8 +59,10 @@ known to perform I/O. The compiler SHALL reject such a region.
 Values SHALL copy into a `parallel` region and references SHALL be shared,
 whether the enclosing binding is `mut` or `inmut`: everything captured is
 immutable inside without any declaration. A write to a captured value inside the
-region, or outside it while other code can reach the value at the same time,
-SHALL be rejected and SHALL name the write. A type that cannot be shared between
+region SHALL be rejected. A write by a task that can reach the value SHALL be
+rejected, naming both the write and the read. Writes before or after the region
+that no task can make while it runs SHALL be accepted. `Thread.run` SHALL follow
+the same rules. A type that cannot be shared between
 threads SHALL be rejected. A parallel reduction SHALL require an associative combiner; a
 `reduce_ordered` variant SHALL provide deterministic grouping.
 
@@ -71,6 +73,14 @@ threads SHALL be rejected. A parallel reduction SHALL require an associative com
 #### Scenario: a write to a captured value is rejected
 - **WHEN** a `parallel` region mutates a list its enclosing scope also reads
 - **THEN** compilation fails and names the write
+
+#### Scenario: a write around a thread is accepted
+- **WHEN** code appends to a list before and after a `Thread.run` that reads it, and no task reaches the list
+- **THEN** compilation succeeds
+
+#### Scenario: a task write beside a thread is rejected
+- **WHEN** a `Timer` callback appends to a list that a `Thread.run` callback reads
+- **THEN** compilation fails and names the write and the read
 
 #### Scenario: non-associative parallel reduce is rejected
 - **WHEN** `parallel { rows.reduce(0, (a, b) => a - b) }` is checked

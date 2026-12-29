@@ -13486,11 +13486,7 @@ fn captured_values_are_immutable_inside_parallel_code() {
         "fn poke(s: String): Void { s[0] = \"X\"; }
          fn main(): Void { mut name = \"abc\"; parallel { poke(name); } }",
         "fn main(): Void { mut name = \"abc\";
-             inmut size = Thread.run((): Int32 => name.length);
-             name[0] = \"X\"; }",
-        "fn count(table: Map<String, Int32>): Int32 { if table.length > 0 { return 1; } return 0; }
-         fn main(): Void { mut table: Map<String, Int32> = Map();
-             inmut n = Thread.run((): Int32 => count(table)); table.set(\"a\", 1); }",
+             inmut size = Thread.run((): Int32 => { name[0] = \"X\"; return 1; }); }",
         "fn total(items: Set<Int32>): Void { parallel { inmut size = items.length; } }
          fn grow(items: Set<Int32>): Void { items.add(2); }
          fn main(): Void { mut items: Set<Int32> = Set();
@@ -13526,7 +13522,7 @@ fn captured_values_stay_writable_around_parallel_code() {
              inmut::strict total = Atomic(0);
              parallel { total.fetch_add(size); }
              mut free = \"free\";
-             inmut length = Thread.run((): Int32 => 4);
+             inmut length = Thread.run((): Int32 => free.length);
              free[0] = \"F\";
          }",
     );
@@ -14289,8 +14285,6 @@ fn a_write_that_another_thread_could_see_is_named() {
          Parallel.each(values, (n: Int32): Int32 => { values.add(n); return n; });",
         // by a thread, and by the code around it
         "mut values: List<Int32> = [1]; Thread.run((): Void => { values.add(2); });",
-        "mut values: List<Int32> = [1]; inmut n = Thread.run((): Int32 => values.length as Int32);
-         values.add(2);",
     ];
     for body in region {
         let output = rejected_body(body);
@@ -14302,9 +14296,9 @@ fn a_write_that_another_thread_could_see_is_named() {
     }
 
     for program in [
-        // a field of a captured object, written by a method and by a function
+        // a field of a captured object
         "class Box { public value: Int32 = 0; }
-         fn main(): Void { mut box = Box(); inmut n = Thread.run((): Int32 => box.value); box.value = 2; }",
+         fn main(): Void { mut box = Box(); inmut n = parallel { box.value = 2; 1 }; }",
         "fn grow(values: List<Int32>): Void { values.add(2); }
          fn main(): Void { mut values: List<Int32> = [1];
              inmut n = parallel { grow(values); values.length }; }",
@@ -14334,4 +14328,87 @@ fn a_write_that_another_thread_could_see_is_named() {
             "{body}\n{output}"
         );
     }
+}
+
+/// One program per way of starting a task: each would let the task write a
+/// value while a thread reads it.
+#[test]
+fn a_task_may_not_write_what_a_thread_reads() {
+    let prelude = "class Store { public static items: List<Int32> = [1];
+             public static grow(): Void { Store.items.add(2); } }
+         fn bump(): Void { Store.items.add(2); }
+         fn serve(context: ServiceContext): Void { bump(); }
+         fn count(list: List<Int32>): Int32 { return Thread.run((): Int32 => list.length as Int32); }";
+    let read = "inmut n = Thread.run((): Int32 => Store.items.length as Int32);";
+    for start in [
+        "concurrent { spawn { Store.items.add(2); }; spawn { bump(); }; }",
+        "concurrent { bump(); bump(); }",
+        "inmut::strict k: List<Int32> = [1];
+         inmut r = Concurrent.each(k, (x: Int32): Int32 => { bump(); return x; });",
+        "Concurrent.detach((): Void => { bump(); });",
+        "inmut t = Timer.every(1ms, (): Void => { Store.items.add(2); });",
+        "inmut t = Timer.after(1ms, (): Void => { bump(); });",
+        "inmut t = Timer.after(1ms, (): Void => { mut other = Store.items; other.add(2); });",
+        "mut act: Fn() => Void = (): Void => { bump(); };
+         inmut t = Timer.after(1ms, (): Void => { act(); });",
+        "application.spawn_service(serve);",
+    ] {
+        let program = format!("{prelude}\nfn main(): Void {{ {start} {read} }}");
+        let output = rejected(&program);
+        assert!(
+            output.contains("which `Thread.run` reads on another thread")
+                && output.contains("`Store` is read by this `Thread.run`"),
+            "{start}\n{output}"
+        );
+    }
+
+    for body in [
+        // through the parameter of the function that starts the thread
+        "inmut t = Timer.after(1ms, (): Void => { bump(); }); inmut n = count(Store.items);",
+        // by a region
+        "inmut t = Timer.after(1ms, (): Void => { bump(); });
+         inmut n = parallel { Store.items.length };",
+        // as the handler for background errors
+        "App.on_background_error = report; inmut n = Thread.run((): Int32 => Store.items.length as Int32);",
+    ] {
+        let program = format!(
+            "{prelude}\nfn report(error: Throwable): Void {{ bump(); }}\nfn main(): Void {{ {body} }}"
+        );
+        let output = rejected(&program);
+        assert!(
+            output.contains(codes::STRICT_ALIAS_VIOLATION.as_str()),
+            "{body}\n{output}"
+        );
+    }
+}
+
+/// Writes that cannot happen while the thread runs need nothing.
+#[test]
+fn writes_before_and_after_a_thread_are_accepted() {
+    accepted(
+        "class Box { public value: Int32 = 0; bump(): Void { this.value += 1; } }
+         class Store { public static items: List<Int32> = [1]; }
+         fn work(): Void { mut list: List<Int32> = [1];
+             inmut a = Thread.run((): Int32 => list.length as Int32); list.add(2); }
+         fn main(): Void {
+             mut list: List<Int32> = [1];
+             list.add(2);
+             inmut a = Thread.run((): Int32 => list.length as Int32);
+             list.add(3);
+             mut box = Box();
+             box.bump();
+             inmut b = Thread.run((): Int32 => box.value);
+             box.value = 2;
+             Store.items.add(4);
+             inmut c = Thread.run((): Int32 => Store.items.length as Int32);
+             Store.items.add(5);
+             inmut t = Timer.after(1ms, (): Void => { });
+             list.add(6);
+             concurrent {
+                 spawn { work(); };
+                 spawn { mut own: List<Int32> = [1];
+                     inmut d = Thread.run((): Int32 => own.length as Int32); own.add(2); };
+             }
+         }",
+    );
 }

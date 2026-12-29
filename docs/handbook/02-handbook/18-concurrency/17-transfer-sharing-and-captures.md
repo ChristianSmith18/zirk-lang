@@ -26,7 +26,8 @@ At a concurrent boundary:
   available.
 
 In `parallel` blocks, `.parallel` adapters and `Thread.run` or `Parallel.each`
-callbacks this is implemented: captured values are immutable inside. See
+callbacks this is implemented: captured values are immutable inside, and no
+task may write them while the region or thread runs. See
 [`parallel`](08-parallel.md).
 
 Concurrent branch captures use those same rules in the design. Capturing
