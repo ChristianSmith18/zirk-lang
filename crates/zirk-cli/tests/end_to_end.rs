@@ -8816,18 +8816,48 @@ fn request_when_ready(
 
 #[test]
 fn controller_methods_answer_every_documented_path() {
+    check_controller_demo("framework_demo_controller", false);
+}
+
+#[test]
+fn a_framework_installed_as_an_artifact_serves_the_same_controller() {
+    check_controller_demo("framework_demo_controller_artifact", true);
+}
+
+fn check_controller_demo(name: &str, artifact: bool) {
     let address = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
         .local_addr()
         .unwrap();
-    let project = workspace("framework_demo_controller");
-    let home = workspace("framework_demo_controller_home");
+    let project = workspace(name);
+    let home = workspace(&format!("{name}_home"));
     std::fs::create_dir_all(project.join("src")).unwrap();
     std::fs::create_dir_all(&home).unwrap();
     let demo = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../demo/65-controller-service");
     std::fs::copy(demo.join(".zkinit"), project.join(".zkinit")).unwrap();
-    for file in ["framework.zrk", "items.zrk"] {
-        std::fs::copy(demo.join("src").join(file), project.join("src").join(file)).unwrap();
+    std::fs::copy(demo.join("src/items.zrk"), project.join("src/items.zrk")).unwrap();
+    let framework = project.join("framework");
+    std::fs::create_dir_all(framework.join("src")).unwrap();
+    for file in [".zkinit", "src/package.zrk"] {
+        std::fs::copy(demo.join("framework").join(file), framework.join(file)).unwrap();
+    }
+    if artifact {
+        let output = TestCommand::new(compiler())
+            .args(["package", "create", ".", "--output", "../framework.zpkg"])
+            .current_dir(&framework)
+            .env("HOME", &home)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        std::fs::remove_dir_all(&framework).unwrap();
+        let manifest = std::fs::read_to_string(project.join(".zkinit"))
+            .unwrap()
+            .replace("path:framework", "path:framework.zpkg");
+        std::fs::write(project.join(".zkinit"), manifest).unwrap();
     }
 
     let long = "x".repeat(8193);
@@ -8942,6 +8972,7 @@ fn controller_methods_answer_every_documented_path() {
             &format!("serve(listener, {})", cases.len()),
         );
     std::fs::write(project.join("src/main.zrk"), main).unwrap();
+    relock(&project, &home);
     let manifest = zirk_cli::project::parse_manifest(
         &std::fs::read_to_string(project.join(".zkinit")).unwrap(),
     )

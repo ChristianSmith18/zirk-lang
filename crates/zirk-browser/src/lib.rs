@@ -309,7 +309,22 @@ fn check_isolated_source(
                     return (None, sink);
                 }
             };
-        let modules = match zirk_package_core::api::generate_api_shims(&api, &source_map) {
+        let decorators =
+            match zirk_package_core::decorators::read_decorators(&package.artifact, &source_map) {
+                Ok(decorators) => decorators,
+                Err(error) => {
+                    sink.emit(zirk_diagnostics::Diagnostic::error(
+                        zirk_diagnostics::Code::new("ZB108"),
+                        error.0,
+                    ));
+                    return (None, sink);
+                }
+            };
+        let modules = match zirk_package_core::api::generate_api_shims(
+            &api,
+            &source_map,
+            decorators.as_ref(),
+        ) {
             Ok(modules) => modules,
             Err(_) => {
                 sink.emit(zirk_diagnostics::Diagnostic::error(
@@ -771,9 +786,16 @@ fn attach_browser_package_origins(
         ) else {
             continue;
         };
-        let Ok((_, ranges)) =
-            zirk_package_core::api::generate_api_shims_with_origins(&api, &source_map)
+        let Ok(decorators) =
+            zirk_package_core::decorators::read_decorators(&package.artifact, &source_map)
         else {
+            continue;
+        };
+        let Ok((_, ranges)) = zirk_package_core::api::generate_api_shims_with_origins(
+            &api,
+            &source_map,
+            decorators.as_ref(),
+        ) else {
             continue;
         };
         let Some(origins) = package
