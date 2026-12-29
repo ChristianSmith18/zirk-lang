@@ -69,6 +69,11 @@ fn workspace(name: &str) -> PathBuf {
 fn run(dir: &Path, args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_zirk"))
         .current_dir(dir)
+        // Where a definition in the bundled library is written to be opened.
+        .env(
+            "XDG_CACHE_HOME",
+            PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("query-cache"),
+        )
         .args(args)
         .output()
         .expect("zirk runs")

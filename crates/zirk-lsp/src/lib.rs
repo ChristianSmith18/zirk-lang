@@ -3604,6 +3604,8 @@ mod tests {
 
     #[test]
     fn a_bundled_source_opens_as_a_file_with_the_same_text() {
+        // Writes the user's cache: the same read-only, content-addressed copy
+        // that go-to-definition of this compiler writes.
         let url = source_url(zirk_sema::bundled::name("io/stdout.zrk")).unwrap();
         assert!(is_library_copy(&url));
         let text = std::fs::read_to_string(url.to_file_path().unwrap()).unwrap();
