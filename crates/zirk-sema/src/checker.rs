@@ -12419,7 +12419,7 @@ impl<'a> Checker<'a> {
             self.sealed_constructors.insert(id);
         }
         // The compiler alone builds a type's identity.
-        if decl.name.name == "Type"
+        if decl.name.name.rsplit('$').next() == Some("Type")
             && self
                 .sources
                 .file(decl.name.span.file)
@@ -37288,7 +37288,8 @@ impl<'a> Checker<'a> {
     /// The class `std.reflect` declares as `Type`, when the module is loaded.
     fn reflect_type(&mut self) -> Option<Type> {
         let id = self.classes.iter().position(|class| {
-            class.name == "Type"
+            // A program's own `Type` leaves this one under its package's name.
+            class.name.rsplit('$').next() == Some("Type")
                 && self
                     .sources
                     .file(class.span.file)

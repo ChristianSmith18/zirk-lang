@@ -207,3 +207,117 @@ fn a_boxed_scalar_is_never_misnamed() {
         text(&interpreted.stdout)
     );
 }
+
+fn assert_program(name: &str, program: &str, expected: &str) {
+    let dir = workspace(&format!("std_reflect_{name}"));
+    std::fs::write(dir.join("main.zrk"), program).expect("write fixture");
+    let native = zirk(&dir, &["run", "main.zrk"]);
+    assert!(native.status.success(), "{}", text(&native.stderr));
+    assert_eq!(text(&native.stdout), expected);
+    let interpreted = Command::new(interpreter())
+        .arg(dir.join("main.zrk"))
+        .output()
+        .expect("run interpreter harness");
+    let payload: String = text(&interpreted.stdout)
+        .lines()
+        .skip(1)
+        .filter(|line| !line.starts_with("[completion: ") && !line.starts_with("[diag "))
+        .map(|line| format!("{line}\n"))
+        .collect();
+    assert_eq!(payload, expected, "{}", text(&interpreted.stderr));
+}
+
+#[test]
+fn two_local_classes_of_one_name_are_two_types() {
+    assert_program(
+        "local_classes",
+        "import { stdout } from std.io;
+fn first(): Object {
+    class Local { }
+    return Local();
+}
+fn second(): Object {
+    class Local { }
+    return Local();
+}
+fn main(): Void {
+    stdout.println(first().type().name);
+    stdout.println(second().type().name);
+    stdout.println(first().type() == first().type());
+    stdout.println(first().type() == second().type());
+    stdout.println(first().type().is(second().type()));
+}
+main();
+",
+        "Local\nLocal\ntrue\nfalse\nfalse\n",
+    );
+}
+
+/// The standard library's names give way to the program's.
+#[test]
+fn a_program_may_declare_its_own_type_and_type_kind() {
+    assert_program(
+        "own_type",
+        "import { stdout } from std.io;
+class Type { }
+enum TypeKind { Own }
+fn main(): Void {
+    stdout.println(Int32.type().name);
+    stdout.println(Type().type().name);
+    stdout.println(TypeKind.type().name);
+    stdout.println(Type().type() == Int32.type());
+}
+main();
+",
+        "Int32\nType\nTypeKind\nfalse\n",
+    );
+}
+
+/// An enum of the program and one of a dependency may share their name.
+#[test]
+fn enums_of_one_name_in_two_packages_are_two_types() {
+    let root = workspace("std_reflect_two_enums");
+    std::fs::create_dir_all(root.join("dep/src")).unwrap();
+    std::fs::create_dir_all(root.join("app/src")).unwrap();
+    std::fs::write(
+        root.join("dep/.zkinit"),
+        "project { name: \"acme.dep\"; version: \"1.0.0\"; type: package; root: \"src/package.zrk\"; }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("dep/src/package.zrk"),
+        "package acme.dep;
+import { Type } from std.reflect;
+enum Status { On }
+share fn status(): Type { return Status.type(); }
+",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/.zkinit"),
+        "project { name: \"two.enums\"; version: \"0.1.0\"; type: application; entry: \"src/main.zrk\"; }\ndependencies { acme.dep: { from: \"path:../dep\"; version: \"^1.0\"; } }\n",
+    )
+    .unwrap();
+    std::fs::write(
+        root.join("app/src/main.zrk"),
+        "import { status } from acme.dep;
+import { stdout } from std.io;
+enum Status { On }
+stdout.println(Status.type().qualified_name);
+stdout.println(status().qualified_name);
+stdout.println(status().name);
+stdout.println(status() == Status.type());
+",
+    )
+    .unwrap();
+    for directory in [root.join("dep"), root.join("app")] {
+        let output = zirk(&directory, &["install"]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+    }
+    let output = zirk(&root.join("app"), &["run", "."]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "two.enums::main::Status\nacme.dep::package::Status\nStatus\nfalse\n"
+    );
+}

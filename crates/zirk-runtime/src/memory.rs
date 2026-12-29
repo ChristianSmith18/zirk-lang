@@ -244,6 +244,8 @@ pub unsafe extern "C" fn zirk_rt_class_index(
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
     #[test]
     fn a_class_index_stays_inside_the_listed_classes() {
         let first: [usize; 2] = [0, 1];
@@ -251,12 +253,10 @@ mod tests {
         let plain: [usize; 2] = [0, 0];
         let known = [first.as_ptr().cast(), second.as_ptr().cast()];
         let index = |descriptor: &[usize; 2]| unsafe {
-            super::zirk_rt_class_index(descriptor.as_ptr().cast(), known.as_ptr(), 2, 1)
+            zirk_rt_class_index(descriptor.as_ptr().cast(), known.as_ptr(), 2, 1)
         };
         assert_eq!((index(&first), index(&second), index(&plain)), (0, 1, -1));
     }
-
-    use super::*;
 
     #[test]
     fn an_allocation_is_zeroed() {

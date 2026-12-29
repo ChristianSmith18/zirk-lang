@@ -20,17 +20,20 @@ share enum TypeKind {
 share class Type {
     // The declaration's short name.
     inmut name: String;
-    // Module and name, with the type arguments. It identifies the type.
+    // Module and name, with the type arguments.
     inmut qualified_name: String;
     inmut kind: TypeKind;
     inmut generic_arguments: List<Type>;
     inmut is_generic: Boolean;
+    // What tells two types apart, even when they read the same.
+    private inmut identity: String;
     private inmut ancestors: List<String>;
     private inmut contracts: List<String>;
 
     private construct() {
         this.name = "";
         this.qualified_name = "";
+        this.identity = "";
         this.kind = TypeKind.Primitive;
         this.generic_arguments = List();
         this.is_generic = false;
@@ -39,16 +42,16 @@ share class Type {
     }
 
     _equals(other: Type): Boolean {
-        return this.qualified_name == other.qualified_name;
+        return this.identity == other.identity;
     }
 
     is(other: Type): Boolean {
-        return this.qualified_name == other.qualified_name;
+        return this.identity == other.identity;
     }
 
     extends(other: Type): Boolean {
         for ancestor in this.ancestors {
-            if ancestor == other.qualified_name {
+            if ancestor == other.identity {
                 return true;
             }
         }
@@ -57,7 +60,7 @@ share class Type {
 
     implements(other: Type): Boolean {
         for related in this.contracts {
-            if related == other.qualified_name {
+            if related == other.identity {
                 return true;
             }
         }

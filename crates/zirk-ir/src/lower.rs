@@ -5974,21 +5974,33 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
         Base::Deque(id) => {
             let mut key = vec![50];
             key.extend_from_slice(
-                describe(Type::of(Base::Deque(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::Deque(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
         Base::Queue(id) => {
             let mut key = vec![51];
             key.extend_from_slice(
-                describe(Type::of(Base::Queue(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::Queue(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
         Base::Stack(id) => {
             let mut key = vec![52];
             key.extend_from_slice(
-                describe(Type::of(Base::Stack(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::Stack(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
@@ -6006,35 +6018,54 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
         }
         Base::Shape(id) => {
             let mut key = vec![44];
-            let description = describe(Type::of(Base::Shape(id)), &TypeNamesResolver(checked));
+            let description = describe(
+                Type::of(Base::Shape(id)),
+                &TypeNamesResolver(checked, Naming::Written),
+            );
             key.extend_from_slice(description.as_bytes());
             return key;
         }
         Base::Array(id) => {
             let mut key = vec![46];
             key.extend_from_slice(
-                describe(Type::of(Base::Array(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::Array(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
         Base::List(id) => {
             let mut key = vec![47];
             key.extend_from_slice(
-                describe(Type::of(Base::List(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::List(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
         Base::Map(id) => {
             let mut key = vec![48];
             key.extend_from_slice(
-                describe(Type::of(Base::Map(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::Map(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
         Base::Set(id) => {
             let mut key = vec![49];
             key.extend_from_slice(
-                describe(Type::of(Base::Set(id)), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(Base::Set(id)),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
@@ -6046,7 +6077,11 @@ fn union_member_canonical_key(member: Base, checked: &CheckedProgram) -> Vec<u8>
         Base::Tuple(_) | Base::Intersection(_) | Base::EnumInstance(_) | Base::Contract(_) => {
             let mut key = vec![60];
             key.extend_from_slice(
-                describe(Type::of(member), &TypeNamesResolver(checked)).as_bytes(),
+                describe(
+                    Type::of(member),
+                    &TypeNamesResolver(checked, Naming::Written),
+                )
+                .as_bytes(),
             );
             return key;
         }
@@ -6599,11 +6634,46 @@ struct GlobalWatchHandle {
 
 /// Resolver for [`zirk_sema::describe`] used to materialise the `value.type`
 /// name at lowering time.
-struct TypeNamesResolver<'a>(&'a CheckedProgram);
+struct TypeNamesResolver<'a>(&'a CheckedProgram, Naming);
+
+/// How a declaration is written inside a type's name.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Naming {
+    /// As the program holds it.
+    Written,
+    /// As its source spells it.
+    Declared,
+    /// As its source spells it, after its package and module.
+    Qualified,
+    /// Different for any two declarations: a name the program holds is unique,
+    /// whatever its source spells.
+    Identity,
+}
+
+impl TypeNamesResolver<'_> {
+    fn declared(&self, held: &str, span: Span) -> String {
+        let spelled = match held.split_once("$local$") {
+            Some((spelled, _)) => spelled,
+            None => held.rsplit('$').next().unwrap_or(held),
+        };
+        let name = match self.1 {
+            Naming::Written => return held.to_string(),
+            Naming::Declared => return spelled.to_string(),
+            Naming::Qualified => spelled,
+            Naming::Identity => held,
+        };
+        match self.0.reflect.modules.get(&span.file) {
+            // A declaration the compiler provides has no source to name.
+            Some(module) if span.start != span.end => format!("{module}::{name}"),
+            _ => name.to_string(),
+        }
+    }
+}
 
 impl<'a> TypeNames for TypeNamesResolver<'a> {
     fn enum_name(&self, id: u32) -> String {
-        self.0.enums[id as usize].name.clone()
+        let declaration = &self.0.enums[id as usize];
+        self.declared(&declaration.name, declaration.span)
     }
     fn function_type(&self, id: u32) -> String {
         let f = &self.0.fn_types[id as usize];
@@ -6635,10 +6705,12 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
         self.0.mutex_types[id as usize].kind
     }
     fn class_name(&self, id: u32) -> String {
-        self.0.classes[id as usize].name.clone()
+        let declaration = &self.0.classes[id as usize];
+        self.declared(&declaration.name, declaration.span)
     }
     fn contract_name(&self, id: u32) -> String {
-        self.0.contracts[id as usize].name.clone()
+        let declaration = &self.0.contracts[id as usize];
+        self.declared(&declaration.name, declaration.span)
     }
     fn type_param_name(&self, id: u32) -> String {
         self.0.type_params[id as usize].name.clone()
@@ -6646,29 +6718,17 @@ impl<'a> TypeNames for TypeNamesResolver<'a> {
     fn instance_name(&self, id: u32) -> String {
         let i = &self.0.generic_instances[id as usize];
         let args: Vec<String> = i.args.iter().map(|a| describe(*a, self)).collect();
-        format!(
-            "{}<{}>",
-            self.0.classes[i.class as usize].name,
-            args.join(", ")
-        )
+        format!("{}<{}>", self.class_name(i.class), args.join(", "))
     }
     fn contract_instance_name(&self, id: u32) -> String {
         let i = &self.0.contract_instances[id as usize];
         let args: Vec<String> = i.args.iter().map(|a| describe(*a, self)).collect();
-        format!(
-            "{}<{}>",
-            self.0.contracts[i.contract as usize].name,
-            args.join(", ")
-        )
+        format!("{}<{}>", self.contract_name(i.contract), args.join(", "))
     }
     fn enum_instance_name(&self, id: u32) -> String {
         let i = &self.0.enum_instances[id as usize];
         let args: Vec<String> = i.args.iter().map(|a| describe(*a, self)).collect();
-        format!(
-            "{}<{}>",
-            self.0.enums[i.enum_id as usize].name,
-            args.join(", ")
-        )
+        format!("{}<{}>", self.enum_name(i.enum_id), args.join(", "))
     }
     fn union_name(&self, id: u32) -> String {
         let parts: Vec<String> = self.0.unions[id as usize]
@@ -6998,7 +7058,7 @@ impl<'a> FunctionLowering<'a> {
             return self.build_type_identity(subject, span);
         };
         let value_ty = self.type_of_operand(value);
-        let name = format!("zk.reflect.identity.{}", self.qualified_type_name(subject));
+        let name = format!("zk.reflect.identity.{}", self.identity_name(subject));
         if !self.module.functions.iter().any(|it| it.name == name) {
             let function = FunctionLowering::new(
                 &mut *self.module,
@@ -7150,46 +7210,33 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// `package::module::Name<Arguments>`, which is what tells types apart.
+    /// `package::module::Name<Arguments>`, for a reader.
     fn qualified_type_name(&self, ty: Type) -> String {
-        let checked = self.checked;
-        let mut name = self.short_type_name(ty);
-        let declared = match ty.base {
-            Base::Class(id) => Some(checked.classes[id as usize].span),
-            Base::Instance(id) => {
-                let class = checked.generic_instances[id as usize].class;
-                Some(checked.classes[class as usize].span)
-            }
-            Base::Contract(id) => Some(checked.contracts[id as usize].span),
-            Base::ContractInstance(id) => {
-                let contract = checked.contract_instances[id as usize].contract;
-                Some(checked.contracts[contract as usize].span)
-            }
-            _ => None,
-        };
-        if let Some(module) = declared.and_then(|span| checked.reflect.modules.get(&span.file)) {
-            name = format!("{module}::{name}");
-        }
-        let arguments = self.type_arguments(ty);
-        if !arguments.is_empty() {
-            let arguments: Vec<String> = arguments
-                .into_iter()
-                .map(|argument| self.qualified_type_name(argument))
-                .collect();
-            name = format!("{name}<{}>", arguments.join(", "));
-        }
-        if ty.nullable {
-            name.push('?');
-        }
-        name
+        describe(ty, &TypeNamesResolver(self.checked, Naming::Qualified))
     }
 
-    /// The declaration's own name, without arguments.
+    /// The text `std.reflect` tells types apart by.
+    fn identity_name(&self, ty: Type) -> String {
+        describe(ty, &TypeNamesResolver(self.checked, Naming::Identity))
+    }
+
+    /// The declaration's own name, without arguments. A type no declaration
+    /// names is written whole.
     fn short_type_name(&self, ty: Type) -> String {
-        let written = self.type_name(Type::of(ty.base));
+        let resolver = TypeNamesResolver(self.checked, Naming::Declared);
+        let written = describe(Type::of(ty.base), &resolver);
+        let composed = matches!(
+            ty.base,
+            Base::Tuple(_)
+                | Base::Union(_)
+                | Base::Intersection(_)
+                | Base::Function(_)
+                | Base::Shape(_)
+                | Base::Singleton(_)
+        );
         match written.find('<') {
-            Some(end) => written[..end].to_string(),
-            None => written,
+            Some(end) if !composed => written[..end].to_string(),
+            _ => written,
         }
     }
 
@@ -7281,7 +7328,12 @@ impl<'a> FunctionLowering<'a> {
 
         let short = self.short_type_name(ty);
         let qualified = self.qualified_type_name(ty);
-        for (name, text) in [("name", short), ("qualified_name", qualified)] {
+        let identity = self.identity_name(ty);
+        for (name, text) in [
+            ("name", short),
+            ("qualified_name", qualified),
+            ("identity", identity),
+        ] {
             let id = self.module.intern_string(&text);
             let value = self.emit(InstKind::ConstString(id), IrType::String, span);
             self.store_type_field(object, object_ty, field(name).0, value, span);
@@ -7352,7 +7404,7 @@ impl<'a> FunctionLowering<'a> {
         self.emit_effect(store, span);
     }
 
-    /// The qualified names of the bases and of the declared contracts of `ty`.
+    /// The identities of the bases and of the declared contracts of `ty`.
     fn declared_relations(&self, ty: Type) -> (Vec<String>, Vec<String>) {
         let checked = self.checked;
         let id = match ty.base {
@@ -7370,36 +7422,36 @@ impl<'a> FunctionLowering<'a> {
         let mut ancestors = Vec::new();
         let mut base = class.base;
         while let Some(id) = base {
-            ancestors.push(self.qualified_type_name(Type::of(Base::Class(id))));
+            ancestors.push(self.identity_name(Type::of(Base::Class(id))));
             base = checked.classes[id as usize].base;
         }
         let mut contracts: Vec<String> = class
             .contracts
             .iter()
-            .map(|&id| self.qualified_type_name(Type::of(Base::Contract(id))))
+            .map(|&id| self.identity_name(Type::of(Base::Contract(id))))
             .collect();
         for &id in &class.contract_instances {
             let instance = &checked.contract_instances[id as usize];
-            let name = self.qualified_type_name(Type::of(Base::Contract(instance.contract)));
+            let name = self.identity_name(Type::of(Base::Contract(instance.contract)));
             let arguments: Vec<String> = instance
                 .args
                 .iter()
                 .map(|&argument| {
                     let argument = substitute_specialized_type(checked, argument, &substitution);
-                    self.qualified_type_name(argument)
+                    self.identity_name(argument)
                 })
                 .collect();
             contracts.push(format!("{name}<{}>", arguments.join(", ")));
         }
         for &id in &class.abstract_bases {
-            contracts.push(self.qualified_type_name(Type::of(Base::Class(id))));
+            contracts.push(self.identity_name(Type::of(Base::Class(id))));
         }
         (ancestors, contracts)
     }
 
     /// Human-readable name for a semantic `Type`, used for `value.type`.
     fn type_name(&self, ty: Type) -> String {
-        describe(ty, &TypeNamesResolver(self.checked))
+        describe(ty, &TypeNamesResolver(self.checked, Naming::Written))
     }
 
     // --- Construction helpers ---------------------------------------------
