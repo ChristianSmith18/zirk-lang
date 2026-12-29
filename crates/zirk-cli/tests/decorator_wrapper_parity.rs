@@ -374,6 +374,15 @@ fn one_wrapper_forwards_the_arguments_of_any_signature() {
 }
 
 #[test]
+fn a_catch_wrapper_keeps_its_place_beside_around() {
+    assert_successful_pair(
+        "catch_with_around",
+        include_str!("../../../demo/fixtures/61-catch-con-around.zrk"),
+        "enter outside\nrecovered outside: failed\n1\nenter outside\nleave outside\n10\nenter inside\nrecovered inside: failed\nleave inside\n2\nenter load\nrecovered load: failed\n3\n",
+    );
+}
+
+#[test]
 fn wrappers_that_use_next_as_a_value_keep_their_behavior() {
     assert_successful_pair(
         "escaping_wrappers",
@@ -402,4 +411,32 @@ fn transparent_around_layers_do_not_emit_runtime_callable_allocations() {
         callable_allocations, 0,
         "transparent generic/variadic Around wrappers must not allocate next callables per invocation"
     );
+}
+
+#[test]
+fn a_wrapper_that_only_forwards_leaves_the_function_as_it_was() {
+    let functions = |decorated: bool| {
+        let application = if decorated { "@Forward" } else { "" };
+        let source = format!(
+            "fn dec Forward() {{ function(target) {{ match target.transform {{ Wrap(wrapper) => {{ match target.wrap {{ Around(next) => {{ return next(...); }} _ => {{}} }} }} _ => {{}} }} }} }}\n{application} fn add(left: Int32, right: Int32): Int32 {{ inmut sum: Int32 = left + right; return sum; }}\nfn main(): Void {{ inmut total: Int32 = add(1, 2); }}\nmain();\n"
+        );
+        let path = std::env::temp_dir().join(format!(
+            "zirk-forwarding-{}-{decorated}.zrk",
+            std::process::id()
+        ));
+        std::fs::write(&path, source).expect("write the program");
+        let mut diagnostics = zirk_diagnostics::DiagnosticSink::default();
+        let frontend = zirk_cli::frontend::run_frontend(&path, &mut diagnostics)
+            .unwrap_or_else(|| panic!("{:?}", diagnostics.diagnostics()));
+        let _ = std::fs::remove_file(&path);
+        zirk_ir::lower(&frontend.program, &frontend.checked)
+            .functions
+            .iter()
+            .map(|function| {
+                let instructions = function.blocks.iter().map(|block| block.instructions.len());
+                (function.name.clone(), instructions.sum::<usize>())
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(functions(true), functions(false));
 }

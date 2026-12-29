@@ -8682,7 +8682,32 @@ fn compose_wrapper_layers(
                     }));
                 }
             }
-            _ => continue,
+            "Catch" => {
+                let call = form.call(&current_callable, &layer_params, arm.span);
+                let statement = if is_void {
+                    Stmt::Expr(ExprStmt {
+                        expr: call,
+                        span: arm.span,
+                    })
+                } else {
+                    Stmt::Return(ReturnStmt {
+                        value: Some(call),
+                        span: arm.span,
+                    })
+                };
+                let mut body = Block {
+                    statements: vec![statement],
+                    span: arm.span,
+                };
+                let mut handler = wrapper.clone();
+                handler.arm = arm.clone();
+                handler.parameter_renames = layer_renames;
+                if !wrap_target_with_catches(&mut body, &[handler], target_name, sources, sink) {
+                    return None;
+                }
+                layer_statements = body.statements;
+            }
+            variant => unreachable!("`{variant}` was rejected with the wrapper's arms"),
         }
         let layer_name = callable_name(layer_index + 1);
         layers.push(WrapperLayer {

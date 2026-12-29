@@ -582,7 +582,7 @@ fn browser_uses_packaged_decorators_and_rejects_text_that_does_more() {
                     keys: vec![PackageTrustedKey {
                         key_id: "browser-fixture".into(),
                         public_key_base64: base64::engine::general_purpose::STANDARD
-                            .encode(&public_key),
+                            .encode(public_key),
                         package_prefixes: vec!["acme.".into()],
                         valid_from_unix: 0,
                         expires_at_unix: None,

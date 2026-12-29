@@ -176,6 +176,14 @@ fn native_and_browser_execution_match_for_each_decorator_target_and_wrapper_form
         ),
         ("demo/fixtures/61-registry-positive.zrk", ""),
         (
+            "demo/fixtures/61-reenvio-argumentos.zrk",
+            "enter answer\n42\nenter greet\nhello Ada\nenter greet\nbye Ada\nenter count\n6\nenter same\ntext\n3\n305\n11\nmethod add\n6\n",
+        ),
+        (
+            "demo/fixtures/61-catch-con-around.zrk",
+            "enter outside\nrecovered outside: failed\n1\nenter outside\nleave outside\n10\nenter inside\nrecovered inside: failed\nleave inside\n2\nenter load\nrecovered load: failed\n3\n",
+        ),
+        (
             "demo/fixtures/54-parametro-numerico-matriz.zrk",
             "@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at most 200\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at most 3\n@Float32Range requires `value` to be at least 1.5\n@IntRange requires `value` to be at least 1\n@Float128Range requires `value` to be at most 3.5\n@DecimalRange requires `value` to be at most 3.75\n@IntRange requires `value` to be at most 5\n@IntRange requires `value` to be at least 2\n@IntRange requires `value` to be at most 5\n",
         ),
