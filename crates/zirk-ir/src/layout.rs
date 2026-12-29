@@ -488,10 +488,12 @@ mod tests {
                     ObjectField {
                         name: "number".into(),
                         ty: IrType::Int(IntWidth::I64),
+                        unlisted: false,
                     },
                     ObjectField {
                         name: "text".into(),
                         ty: IrType::String,
+                        unlisted: false,
                     },
                 ],
             }],
@@ -500,6 +502,7 @@ mod tests {
                 fields: vec![ObjectField {
                     name: "payload".into(),
                     ty: IrType::Value(0),
+                    unlisted: false,
                 }],
                 variants: vec![vec![], vec![0]],
                 union_layout: None,

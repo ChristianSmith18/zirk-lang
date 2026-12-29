@@ -1,0 +1,23 @@
+import { stdout } from std.io;
+
+class Holder {
+    public later: Dynamic?;
+    public never: Dynamic?;
+
+    construct() {
+        this.later = 5;
+        this.never = null;
+    }
+}
+
+fn main(): Void {
+    mut holder = Holder();
+    stdout.println("{holder.later} {holder.never}");
+    holder.never = "s";
+    mut local: Dynamic? = true;
+    stdout.println("{holder.never} {local}");
+    local = null;
+    stdout.println(local);
+}
+
+main();

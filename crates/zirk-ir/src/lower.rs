@@ -346,6 +346,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                     .map(|field| ObjectField {
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
+                        unlisted: field.visibility != ast::Visibility::Public,
                     })
                     .collect(),
                 // Ordered by index, which is what makes the table of a
@@ -439,6 +440,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             fields: vec![ObjectField {
                 name: "text".into(),
                 ty: IrType::String,
+                unlisted: false,
             }],
             methods: Vec::new(),
             contracts: vec![ContractTable {
@@ -466,6 +468,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                 .map(|(index, &ty)| ObjectField {
                     name: format!("_{index}"),
                     ty: ir_type(ty, instance_base, enum_instance_base, checked),
+                    unlisted: false,
                 })
                 .collect(),
         });
@@ -516,6 +519,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                     fields.push(ObjectField {
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
+                        unlisted: false,
                     });
                 }
                 variants.push(indices);
@@ -2480,6 +2484,26 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `Regex.parse` — the `ok` half; the handle comes from the existing
         // `zirk_regex_from_pattern`.
         ExternFn {
+            name: "zirk_rt_object_to_string".to_string(),
+            params: vec![IrType::ObjectAny],
+            return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_dynamic_to_string".to_string(),
+            params: vec![IrType::Dynamic],
+            return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_render_path_contains".to_string(),
+            params: vec![IrType::String, IrType::ObjectAny],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_render_path_extend".to_string(),
+            params: vec![IrType::String, IrType::ObjectAny],
+            return_type: IrType::String,
+        },
+        ExternFn {
             name: "zirk_regex_is_valid_pattern".to_string(),
             params: vec![IrType::String],
             return_type: IrType::Boolean,
@@ -3007,7 +3031,23 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         module.functions.extend(lifted);
     }
 
-    while let Some(pending) = module.equality_functions.pending.pop() {
+    loop {
+        if let Some(id) = module.render_functions.pending.pop() {
+            let lowering = FunctionLowering::new(
+                &mut module,
+                checked,
+                &declarations,
+                instance_base,
+                enum_instance_base,
+            );
+            let (function, lifted) = lowering.run_render(id);
+            module.functions.push(function);
+            module.functions.extend(lifted);
+            continue;
+        }
+        let Some(pending) = module.equality_functions.pending.pop() else {
+            break;
+        };
         let lowering = FunctionLowering::new(
             &mut module,
             checked,
@@ -5541,6 +5581,104 @@ fn surface_name(interned: &str) -> &str {
     ast::declared_name(name)
 }
 
+/// The fields the default text of a class lists: its `public` ones, inherited
+/// ones included. The hidden reference of an inner class to its `outer` object
+/// is not one.
+fn listed_fields(class: &zirk_sema::ClassType) -> Vec<(u32, String, zirk_sema::Type)> {
+    class
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.visibility == ast::Visibility::Public
+                && !(f.is_static || f.name == "outer" && class.enclosing.is_some())
+        })
+        .map(|(i, f)| (i as u32, f.name.clone(), f.ty))
+        .collect()
+}
+
+fn render_symbol(id: u32) -> String {
+    format!("render${id}")
+}
+
+/// Whether printing an object of this class can reach another of the same
+/// class through the types of what is listed, without a `to_string` of its own
+/// in between.
+fn class_holds_itself(
+    checked: &CheckedProgram,
+    class: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+) -> bool {
+    use zirk_sema::Base;
+    let mut pending: Vec<zirk_sema::Type> = listed_fields(&checked.classes[class as usize])
+        .into_iter()
+        .map(|field| field.2)
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty.base) {
+            continue;
+        }
+        let other = match ty.base {
+            Base::Class(id) => id,
+            Base::Instance(id) => instance_base + id,
+            Base::Tuple(id) => {
+                pending.extend(&checked.tuple_types[id as usize].elements);
+                continue;
+            }
+            Base::Array(id) => {
+                pending.push(checked.array_types[id as usize]);
+                continue;
+            }
+            Base::List(id) => {
+                pending.push(checked.list_types[id as usize]);
+                continue;
+            }
+            Base::Set(id) => {
+                pending.push(checked.set_types[id as usize]);
+                continue;
+            }
+            Base::Map(id) => {
+                let map = &checked.map_types[id as usize];
+                pending.extend([map.key, map.value]);
+                continue;
+            }
+            Base::Union(id) => {
+                pending.extend(
+                    checked.unions[id as usize]
+                        .iter()
+                        .map(|&m| zirk_sema::Type::of(m)),
+                );
+                continue;
+            }
+            Base::Enum(_) | Base::EnumInstance(_) => {
+                let id = match ty.base {
+                    Base::Enum(id) => id,
+                    Base::EnumInstance(id) => enum_instance_base + id,
+                    _ => unreachable!(),
+                };
+                let variants = &checked.enums[id as usize].variants;
+                pending.extend(
+                    variants
+                        .iter()
+                        .flat_map(|v| v.associated.iter().map(|f| f.ty)),
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        if other == class {
+            return true;
+        }
+        let info = &checked.classes[other as usize];
+        if info.method("to_string").is_none() {
+            pending.extend(listed_fields(info).into_iter().map(|field| field.2));
+        }
+    }
+    false
+}
+
 /// Converts a frontend type into an IR type.
 ///
 /// `instance_base` is where the specialized copies of generic classes start
@@ -6158,6 +6296,9 @@ struct FunctionLowering<'a> {
     /// and, for an `inner class`, the hidden `outer` reference resolve
     /// against.
     current_class: Option<u32>,
+    /// The objects being printed around the value being lowered, in the body
+    /// of a class that can hold itself.
+    render_path: Option<SlotId>,
     /// The slot holding each enclosing structured-concurrency scope's runtime
     /// id, innermost last (`concurrent-blocks-and-timers`) — a `concurrent { }`
     /// block, or `main`'s implicit root scope. A slot, not an SSA value,
@@ -6589,6 +6730,7 @@ impl<'a> FunctionLowering<'a> {
             next_scope_seq: 0,
             recursive_call: None,
             current_class: None,
+            render_path: None,
             scope_stack: Vec::new(),
             parallel_depth: 0,
         }
@@ -7984,6 +8126,12 @@ impl<'a> FunctionLowering<'a> {
                 )
             } else if actual == base.inner() {
                 value
+            } else if base == Nullable::Dynamic && actual.dynamic_tag().is_some() {
+                self.emit(
+                    InstKind::DynamicPack { value },
+                    IrType::Dynamic,
+                    expr.span(),
+                )
             } else if matches!(
                 actual,
                 IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
@@ -21060,12 +21208,6 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
-    /// Lowers a lambda into a module function plus a boxed callable value.
-    ///
-    /// The body becomes a function whose leading parameters are the captures,
-    /// and the value pairs a function pointer with a heap-allocated capture
-    /// block (`MakeCallable`). The capture block lets the callable escape the
-    /// frame that created it (roadmap Phase 4d, `phase-4d-callables`).
     /// The symbol of a function lifted out of the body being lowered. Each
     /// specialization of a generic body lifts its own, with its own types, so
     /// the substitution is part of the name.
@@ -21091,6 +21233,12 @@ impl<'a> FunctionLowering<'a> {
         (self.module.closures.len() - 1) as u32
     }
 
+    /// Lowers a lambda into a module function plus a boxed callable value.
+    ///
+    /// The body becomes a function whose leading parameters are the captures,
+    /// and the value pairs a function pointer with a heap-allocated capture
+    /// block (`MakeCallable`). The capture block lets the callable escape the
+    /// frame that created it (roadmap Phase 4d, `phase-4d-callables`).
     fn lower_lambda(&mut self, expr: &ast::LambdaExpr, span: Span) -> Operand {
         let info = self
             .checked
@@ -38931,7 +39079,11 @@ impl<'a> FunctionLowering<'a> {
         };
         let ty = self.type_of(&field.object, field.object.span());
         let value = self.lower_expr(&field.object);
-        self.lower_clone_value(value, ty, span)
+        if !matches!(ty, IrType::Object(_)) && self.runs_declared_clone(ty) {
+            self.lower_held_clone(value, ty, span)
+        } else {
+            self.lower_clone_value(value, ty, span)
+        }
     }
 
     /// A clone of a value that may be absent; `held` says it is an element or
@@ -38995,8 +39147,8 @@ impl<'a> FunctionLowering<'a> {
         Some((class_body_symbol(self.checked, id, method), virtual_index))
     }
 
-    /// Whether cloning a value of `ty` held in a collection runs a declared
-    /// `clone()`.
+    /// Whether copying a `ty` held in a collection, tuple, enum or union runs
+    /// a declared `clone()`.
     fn runs_declared_clone(&self, ty: IrType) -> bool {
         self.runs_declared_clone_in(ty, &mut Vec::new())
     }
@@ -40046,6 +40198,22 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_collection_to_string(operand, ty, span);
         }
 
+        if matches!(ty, IrType::ObjectAny | IrType::Dynamic) {
+            let callee = if ty == IrType::ObjectAny {
+                "zirk_rt_object_to_string"
+            } else {
+                "zirk_rt_dynamic_to_string"
+            };
+            return self.emit(
+                InstKind::Call {
+                    callee: callee.to_string(),
+                    args: vec![operand],
+                },
+                IrType::String,
+                span,
+            );
+        }
+
         if let IrType::Enum(enum_id) = ty {
             return self.lower_enum_to_string(operand, enum_id, span);
         }
@@ -40090,24 +40258,34 @@ impl<'a> FunctionLowering<'a> {
                 return self.lower_throws_check(result, IrType::String, span);
             }
 
-            // Same default for classes without their own `to_string` — the
-            // surface name (no `$local$N`) and no hidden `outer` reference.
-            let class = &self.checked.classes[id as usize];
-            let layout_name = surface_name(&class.name);
-            let fields: Vec<(u32, String, zirk_sema::Type)> = class
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| !(f.is_static || f.name == "outer" && class.enclosing.is_some()))
-                .map(|(i, f)| (i as u32, f.name.clone(), f.ty))
-                .collect();
-            return self.lower_default_render_to_string(
-                operand,
-                &format!("{layout_name}("),
-                &fields,
-                false,
-                span,
-            );
+            // A class that can hold itself is printed by a function of its
+            // own, which calls itself and stops at an object already open.
+            if class_holds_itself(
+                self.checked,
+                id,
+                self.instance_base,
+                self.enum_instance_base,
+            ) {
+                let functions = &mut self.module.render_functions;
+                if functions.requested.insert(id) {
+                    functions.pending.push(id);
+                }
+                let path = match self.render_path {
+                    Some(slot) => self.emit(InstKind::Load(slot), IrType::String, span),
+                    None => self.const_string("", span),
+                };
+                let result = self.emit(
+                    InstKind::Call {
+                        callee: render_symbol(id),
+                        args: vec![operand, path],
+                    },
+                    IrType::String,
+                    span,
+                );
+                return self.lower_throws_check(result, IrType::String, span);
+            }
+
+            return self.lower_class_default_to_string(operand, id, span);
         }
 
         // A value reached through a contract that declares `to_string()`:
@@ -40338,6 +40516,83 @@ impl<'a> FunctionLowering<'a> {
             IrType::String,
             span,
         )
+    }
+
+    /// The default text of a class: its surface name (no `$local$N`) and the
+    /// fields `listed_fields` chooses.
+    fn lower_class_default_to_string(&mut self, operand: Operand, id: u32, span: Span) -> Operand {
+        let class = &self.checked.classes[id as usize];
+        let prefix = format!("{}(", surface_name(&class.name));
+        let fields = listed_fields(class);
+        self.lower_default_render_to_string(operand, &prefix, &fields, false, span)
+    }
+
+    /// The body of `render_symbol(id)`: `<cycle>` for an object already being
+    /// printed, else its default text with the object added to the path.
+    fn run_render(mut self, id: u32) -> (Function, Vec<Function>) {
+        let span = self.checked.classes[id as usize].span;
+        self.return_type = IrType::String;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        self.lower_stack_check(span);
+        let object = self.declare_slot("<render.object>", IrType::Object(id), span);
+        let path = self.declare_slot("<render.path>", IrType::String, span);
+
+        let held = self.emit(InstKind::Load(object), IrType::Object(id), span);
+        let so_far = self.emit(InstKind::Load(path), IrType::String, span);
+        let held = self.emit(InstKind::Retype(held), IrType::ObjectAny, span);
+        let open = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_contains".to_string(),
+                args: vec![so_far, held],
+            },
+            IrType::Boolean,
+            span,
+        );
+        let cycle = self.new_block();
+        let text = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: open,
+            then_block: cycle,
+            else_block: text,
+        });
+        self.current = cycle;
+        let marker = self.const_string("<cycle>", span);
+        self.terminate(Terminator::Return(Some(marker)));
+
+        self.current = text;
+        let held = self.emit(InstKind::Load(object), IrType::Object(id), span);
+        let so_far = self.emit(InstKind::Load(path), IrType::String, span);
+        let held = self.emit(InstKind::Retype(held), IrType::ObjectAny, span);
+        let extended = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_extend".to_string(),
+                args: vec![so_far, held],
+            },
+            IrType::String,
+            span,
+        );
+        let inner = self.declare_slot("<render.inner>", IrType::String, span);
+        self.emit_effect(InstKind::Store(inner, extended), span);
+        self.render_path = Some(inner);
+        let held = self.emit(InstKind::Load(object), IrType::Object(id), span);
+        let rendered = self.lower_class_default_to_string(held, id, span);
+        self.terminate(Terminator::Return(Some(rendered)));
+        self.scopes.pop();
+
+        let lifted = std::mem::take(&mut self.lifted);
+        let function = Function {
+            name: render_symbol(id),
+            params: vec![object, path],
+            return_type: IrType::String,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        };
+        (function, lifted)
     }
 
     /// Default `to_string` for an algebraic enum: switch on the discriminant
