@@ -4214,11 +4214,13 @@ fn specialize_generic_functions(
         specialized_declaration.type_params.clear();
         specializations.push((specialized_declaration, substitution.clone()));
 
+        // The body of a decorator wrapper is in the file of its template, not
+        // in the file of the function that runs it.
         let body_types: Vec<_> = checked
             .expr_types
             .iter()
             .filter(|(span, _)| {
-                span.file == declaration.span.file
+                span.file == declaration.body.span.file
                     && span.start >= declaration.body.span.start
                     && span.end <= declaration.body.span.end
             })
@@ -4237,7 +4239,7 @@ fn specialize_generic_functions(
             .generic_call_substitutions
             .iter()
             .filter(|(span, _)| {
-                span.file == declaration.span.file
+                span.file == declaration.body.span.file
                     && span.start >= declaration.body.span.start
                     && span.end <= declaration.body.span.end
             })
