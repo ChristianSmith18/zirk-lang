@@ -1128,18 +1128,6 @@ fn add_bundled_source(
     sources.add(file)
 }
 
-fn bundled_standard_source_ids(sources: &SourceMap) -> Vec<zirk_diagnostics::FileId> {
-    sources
-        .files()
-        .filter_map(|(id, source)| {
-            source
-                .identity()
-                .is_some_and(|identity| identity.package.starts_with("std."))
-                .then_some(id)
-        })
-        .collect()
-}
-
 fn portable_module_target(source_file: &str, source_path: &str) -> Option<String> {
     if source_file.starts_with('/') || source_path.starts_with('/') || source_path.contains('\\') {
         return None;
@@ -1690,7 +1678,7 @@ pub fn run(request: contract::Request) -> contract::Response {
         response.completion = None;
         return response;
     };
-    interpreter.set_bundled_standard_sources(bundled_standard_source_ids(&frontend.sources));
+    interpreter.set_bundled_standard_sources(frontend.sources.standard_library_files());
     let trace_limits = trace_options.as_ref().map(|options| {
         let defaults = zirk_interpreter::TraceLimits::DEFAULT;
         zirk_interpreter::TraceLimits {
@@ -1871,7 +1859,7 @@ async fn run_with_fetch_async(
         response.completion = None;
         return response;
     };
-    let standard_sources = bundled_standard_source_ids(&frontend.sources);
+    let standard_sources = frontend.sources.standard_library_files();
     let module = zirk_ir::lower_for_host(&frontend.program, &frontend.checked);
     if zirk_ir::verify(&module).is_err() {
         response.failure = Some(Failure {
@@ -2390,8 +2378,8 @@ fn diagnostic_start(source: &str, location: &zirk_diagnostics::Location) -> u32 
 #[cfg(test)]
 mod tests {
     use super::{
-        API_VERSION, BrowserApi, bundled_standard_source_ids, check, check_source, format,
-        preflight_encoded_package_lengths, run, verify_browser_package_graph,
+        API_VERSION, BrowserApi, check, check_source, format, preflight_encoded_package_lengths,
+        run, verify_browser_package_graph,
     };
     use crate::contract::{FailureKind, Limits, Request};
 
@@ -3049,7 +3037,7 @@ mod tests {
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid HTTP fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -3186,7 +3174,7 @@ mod tests {
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid HTTP request fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -3251,7 +3239,7 @@ fn main(): Void {
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid HTTP convenience fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,
@@ -4129,7 +4117,7 @@ fn main(): Void {
             zirk_interpreter::InterpreterLimits::default(),
         )
         .expect("compatible fixture");
-        interpreter.set_bundled_standard_sources(bundled_standard_source_ids(&frontend.sources));
+        interpreter.set_bundled_standard_sources(frontend.sources.standard_library_files());
         let mut host = zirk_interpreter::CapturedHost::default();
         let result = interpreter.run_main_with_host(&mut host);
         assert!(matches!(
@@ -4202,8 +4190,7 @@ fn main(): Void {
                 zirk_interpreter::InterpreterLimits::default(),
             )
             .unwrap();
-            interpreter
-                .set_bundled_standard_sources(bundled_standard_source_ids(&frontend.sources));
+            interpreter.set_bundled_standard_sources(frontend.sources.standard_library_files());
             let mut host = zirk_interpreter::CapturedHost::default();
             let host_result = interpreter.run_main_with_host(&mut host);
             let browser = run(Request {
@@ -4406,7 +4393,7 @@ main();
             diagnostics.diagnostics()
         );
         let frontend = frontend.expect("valid secret fixture");
-        let standard_sources = bundled_standard_source_ids(&frontend.sources);
+        let standard_sources = frontend.sources.standard_library_files();
         let module = zirk_ir::lower(&frontend.program, &frontend.checked);
         let mut interpreter = zirk_interpreter::Interpreter::new(
             &module,

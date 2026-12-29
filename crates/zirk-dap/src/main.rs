@@ -399,6 +399,7 @@ impl<W: Write> Session<W> {
         let executable_lines = executable_lines(&module, &sources);
         let mut interpreter = Interpreter::new_owned(module, InterpreterLimits::default())
             .map_err(|failure| format!("cannot create interpreter: {}", failure.message))?;
+        interpreter.set_bundled_standard_sources(sources.standard_library_files());
         self.host = DebugHost::default();
         interpreter
             .prepare_main_for_debug(&self.host)
@@ -970,6 +971,27 @@ mod tests {
             .find(|variable| variable["name"] == "copy")
             .unwrap();
         assert_eq!(copy["value"], "<unavailable>");
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn a_program_importing_a_standard_module_launches() {
+        let root = scratch().join("standard");
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join("main.zrk");
+        std::fs::write(
+            &file,
+            "import { stdout } from std.io;\n\
+             import { Environment } from std.environment;\n\
+             fn main(): Void { stdout.println(\"ready\"); }\n\
+             main();\n",
+        )
+        .unwrap();
+        let file = file.canonicalize().unwrap();
+        let mut session = Session::new(Vec::new());
+        session
+            .launch(&json!({"program": file, "cwd": root, "stopOnEntry": false}))
+            .expect("unused standard host declarations are not a capability request");
         let _ = std::fs::remove_dir_all(root);
     }
 

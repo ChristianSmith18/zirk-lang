@@ -424,6 +424,19 @@ impl SourceMap {
             .map(|(index, file)| (FileId(index as u32), file))
     }
 
+    /// The bundled standard library files among the sources, whose host
+    /// declarations an interpreter accepts until a program reaches them.
+    pub fn standard_library_files(&self) -> Vec<FileId> {
+        self.files()
+            .filter(|(_, source)| {
+                source
+                    .identity()
+                    .is_some_and(|identity| identity.package.starts_with("std."))
+            })
+            .map(|(id, _)| id)
+            .collect()
+    }
+
     pub fn is_empty(&self) -> bool {
         self.files.is_empty()
     }
