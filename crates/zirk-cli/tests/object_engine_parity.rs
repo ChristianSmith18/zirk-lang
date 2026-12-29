@@ -3077,3 +3077,12 @@ fn json_writes_collection_decimal_and_dynamic_fields_alike() {
         include_str!("corpus/valid/json_field_collections.out"),
     );
 }
+
+#[test]
+fn the_default_text_of_a_class_ends_at_a_cycle() {
+    assert_parity(
+        "self_referring_class_text",
+        include_str!("corpus/valid/self_referring_class_text.zrk"),
+        include_str!("corpus/valid/self_referring_class_text.out"),
+    );
+}

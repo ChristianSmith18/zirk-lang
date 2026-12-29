@@ -115,6 +115,9 @@ render their visible fields; local-class compiler suffixes and synthetic
 inner-class `outer` fields never appear. The former `record` declaration form
 was removed.
 
+A class value that is already being printed around the current one renders as
+`<cycle>`. The same object twice side by side is printed twice.
+
 ## Repetition
 
 `String * Integer` and `Integer * String` return a new repeated String:

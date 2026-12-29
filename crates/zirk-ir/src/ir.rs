@@ -618,6 +618,13 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// The default-text functions of a module while it is being lowered.
+#[derive(Debug, Clone, Default)]
+pub struct RenderFunctions {
+    pub(crate) requested: std::collections::BTreeSet<u32>,
+    pub(crate) pending: Vec<u32>,
+}
+
 /// The content-equality functions of a module while it is being lowered.
 #[derive(Debug, Clone, Default)]
 pub struct EqualityFunctions {
@@ -644,6 +651,10 @@ pub struct Module {
     /// Only lowering reads or fills this.
     #[serde(skip)]
     pub equality_functions: EqualityFunctions,
+    /// The classes whose default text is a function of its own, asked for so
+    /// far and waiting to be built. Only lowering reads or fills this.
+    #[serde(skip)]
+    pub render_functions: RenderFunctions,
     /// The functions raising a native failure that lowering has asked for, by
     /// class and message. Only lowering reads or fills this.
     #[serde(skip)]

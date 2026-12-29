@@ -105,6 +105,17 @@ An `Object` without an explicit `to_string()` implementation SHALL render as a r
 - **WHEN** a class or contract view provides a compatible `to_string()` implementation
 - **THEN** ordinary dispatch uses that implementation
 
+### Requirement: Default class rendering ends at a cycle
+The default rendering of a class SHALL write `<cycle>` for an object that is already being rendered around the current position, identified by identity. An object that appears more than once without containing itself SHALL be rendered each time.
+
+#### Scenario: Object that reaches itself
+- **WHEN** two nodes that refer to each other are printed
+- **THEN** the second reference to the first node renders as `<cycle>`
+
+#### Scenario: Shared object
+- **WHEN** an object holds the same object in two fields
+- **THEN** both fields render it in full
+
 ### Requirement: Non-object structured rendering remains stable
 Classes, tuples, payload enum cases, `Result`, named and anonymous functions, runtime handles, weak references, and regular expressions SHALL retain their documented readable renderings and surface names. Dynamic `Object` rendering SHALL follow the separate bounded rule above and SHALL NOT be confused with JSON serialization.
 

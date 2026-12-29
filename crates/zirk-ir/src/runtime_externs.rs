@@ -283,6 +283,8 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_period_scale_ok",
     "zirk_rt_period_scale_value",
     "zirk_rt_period_to_string",
+    "zirk_rt_render_path_contains",
+    "zirk_rt_render_path_extend",
     "zirk_rt_set_sorted_elements",
     "zirk_rt_temporal_name",
     "zirk_rt_test_event",

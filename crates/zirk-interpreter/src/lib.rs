@@ -1167,7 +1167,11 @@ fn is_browser_intrinsic(name: &str) -> bool {
     }
     matches!(
         name,
-        "zirk_rt_array_from_list" | "zirk_rt_map_sorted_keys" | "zirk_rt_set_sorted_elements"
+        "zirk_rt_array_from_list"
+            | "zirk_rt_map_sorted_keys"
+            | "zirk_rt_set_sorted_elements"
+            | "zirk_rt_render_path_contains"
+            | "zirk_rt_render_path_extend"
     )
 }
 
@@ -6910,6 +6914,21 @@ impl<'module> Interpreter<'module> {
     ) -> Result<Value, ExecutionFault> {
         if name.starts_with("zirk_rt_decimal_") || name == "zirk_str_from_decimal" {
             return self.execute_decimal_intrinsic(name, arguments, ty);
+        }
+        if let ("zirk_rt_render_path_contains" | "zirk_rt_render_path_extend", [path, object]) =
+            (name, arguments)
+        {
+            let Value::Heap(object) = object else {
+                return Err(ExecutionFault::Internal(format!("{name} needs an object")));
+            };
+            let entry = format!("{object:?}");
+            let path = self.render_owned_value(path.clone())?;
+            return if name == "zirk_rt_render_path_contains" {
+                Ok(Value::Boolean(path.split(';').any(|open| open == entry)))
+            } else {
+                self.allocate_string(format!("{path}{entry};"))
+                    .map(Value::Heap)
+            };
         }
         if name.starts_with("zirk_int_") {
             return self.execute_int_intrinsic(name, arguments, ty);
