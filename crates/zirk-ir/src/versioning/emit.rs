@@ -167,8 +167,7 @@ impl Writer<'_> {
         }
     }
 
-    /// Whether `condition` holds or `slot` holds a `NaN`, the only value that
-    /// differs from itself.
+    /// Whether either condition holds.
     pub(super) fn either(&mut self, left: Operand, right: Operand) -> Operand {
         self.value(
             InstKind::Binary {
@@ -199,6 +198,8 @@ impl Writer<'_> {
         )
     }
 
+    /// Whether `condition` holds or `slot` holds a `NaN`, the only value that
+    /// differs from itself.
     pub(super) fn or_nan(&mut self, condition: Operand, slot: SlotId) -> Operand {
         let value = self.load(slot);
         let same = self.value(
