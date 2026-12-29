@@ -366,11 +366,16 @@ fn emit_inner<'ctx>(
 
     let mut passing = HashMap::new();
     if pass_stack_limits {
-        for (name, cycle) in crate::recursion::cycles(module) {
-            passing.insert(
-                name,
-                (cycle, takes_stack_limit(context, &llvm, functions[name])),
-            );
+        let cycles = crate::recursion::cycles(module);
+        // Each of these declares a function, so in the order of the module.
+        for function in &module.functions {
+            let name = function.name.as_str();
+            if let Some(&cycle) = cycles.get(name) {
+                passing.insert(
+                    name,
+                    (cycle, takes_stack_limit(context, &llvm, functions[name])),
+                );
+            }
         }
     }
 

@@ -17,7 +17,7 @@ mod carry;
 mod equality;
 mod temporal_library;
 mod unions;
-use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
@@ -3733,11 +3733,11 @@ fn lower_class_body_with_substitution<'a>(
 fn class_decls<'a>(
     program: &'a ast::Program,
     checked: &CheckedProgram,
-) -> HashMap<u32, &'a ast::ClassDecl> {
+) -> BTreeMap<u32, &'a ast::ClassDecl> {
     fn register<'a>(
         decl: &'a ast::ClassDecl,
         checked: &CheckedProgram,
-        out: &mut HashMap<u32, &'a ast::ClassDecl>,
+        out: &mut BTreeMap<u32, &'a ast::ClassDecl>,
     ) {
         if let Some(id) = checked
             .classes
@@ -3762,7 +3762,7 @@ fn class_decls<'a>(
     fn walk_block<'a>(
         block: &'a ast::Block,
         checked: &CheckedProgram,
-        out: &mut HashMap<u32, &'a ast::ClassDecl>,
+        out: &mut BTreeMap<u32, &'a ast::ClassDecl>,
     ) {
         for stmt in &block.statements {
             walk_stmt(stmt, checked, out);
@@ -3772,7 +3772,7 @@ fn class_decls<'a>(
     fn walk_stmt<'a>(
         stmt: &'a ast::Stmt,
         checked: &CheckedProgram,
-        out: &mut HashMap<u32, &'a ast::ClassDecl>,
+        out: &mut BTreeMap<u32, &'a ast::ClassDecl>,
     ) {
         use ast::Stmt;
         match stmt {
@@ -3811,7 +3811,7 @@ fn class_decls<'a>(
         }
     }
 
-    let mut out = HashMap::new();
+    let mut out = BTreeMap::new();
     for decl in &program.classes {
         register(decl, checked, &mut out);
     }
