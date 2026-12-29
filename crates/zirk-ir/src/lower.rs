@@ -32477,6 +32477,34 @@ impl<'a> FunctionLowering<'a> {
             receiver_ty,
             span,
         );
+        Self::emit_effect_ptr(this, InstKind::Store(right, len), span);
+        let header = self.new_block();
+        let body = self.new_block();
+        let done = self.new_block();
+        // An empty sequence has no last position to start from.
+        let ready = self.new_block();
+        let empty = Self::emit_ptr(
+            this,
+            InstKind::Binary {
+                op: BinaryOp::Eq,
+                left: len,
+                right: Self::const_int_at_ptr(this, 0, IrType::Int(IntWidth::U64), span),
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: empty,
+            then_block: done,
+            else_block: ready,
+        });
+        self.current = ready;
+        let len = Self::emit_ptr(
+            this,
+            InstKind::Load(right),
+            IrType::Int(IntWidth::U64),
+            span,
+        );
         let one = Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span);
         let last = Self::emit_ptr(
             this,
@@ -32489,9 +32517,6 @@ impl<'a> FunctionLowering<'a> {
             span,
         );
         Self::emit_effect_ptr(this, InstKind::Store(right, last), span);
-        let header = self.new_block();
-        let body = self.new_block();
-        let done = self.new_block();
         self.terminate(Terminator::Jump(header));
         self.current = header;
         let l = Self::emit_ptr(this, InstKind::Load(left), IrType::Int(IntWidth::U64), span);
