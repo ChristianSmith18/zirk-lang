@@ -52,6 +52,7 @@ const EXCLUDED: &[(&str, &str)] = &[
         "managed background work",
     ),
     ("concurrent_fanout", "job handles"),
+    ("generics_lifted_bodies", "job handles"),
     ("concurrent_each_caller_cancel_joins", "type Job"),
     (
         "concurrent_each_fail_fast_cancels_and_joins",

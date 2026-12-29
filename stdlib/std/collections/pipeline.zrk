@@ -1161,12 +1161,35 @@ fn __zirk_iter_zip_exact<T, U>(source: Iterator<T>, other: Iterator<U>): Result<
     return Result.Ok(pairs);
 }
 
+// Every sort is a stable merge sort of a private copy, over runs an insertion
+// sort orders first. The receiver is written when the order is complete, so a
+// comparator that raises or is cancelled leaves it as it was, and what a
+// comparator does to the receiver is replaced, up to its length then, by the
+// elements the sort took when it started.
 fn __zirk_merge_sorted<T>(items: List<T>, order: Fn(T, T) => Int32): List<T> {
-    mut runs: List<T> = items;
-    mut width: UInt64 = 1;
-    inmut length: UInt64 = runs.length;
+    inmut length: UInt64 = items.length;
+    mut run: UInt64 = 0;
+    while run < length {
+        mut end: UInt64 = run + 16;
+        if end > length { end = length; }
+        mut next: UInt64 = run + 1;
+        while next < end {
+            inmut item: T = items[next];
+            mut at: UInt64 = next;
+            while at > run && order(item, items[at - 1]) < 0 {
+                items[at] = items[at - 1];
+                at = at - 1;
+            }
+            items[at] = item;
+            next = next + 1;
+        }
+        run = end;
+    }
+    if length <= 16 { return items; }
+    mut taken: List<T> = items;
+    mut merging: List<T> = __zirk_copy<T>(items);
+    mut width: UInt64 = 16;
     while width < length {
-        mut into: List<T> = List();
         mut start: UInt64 = 0;
         while start < length {
             mut middle: UInt64 = start + width;
@@ -1175,33 +1198,123 @@ fn __zirk_merge_sorted<T>(items: List<T>, order: Fn(T, T) => Int32): List<T> {
             if end > length { end = length; }
             mut left: UInt64 = start;
             mut right: UInt64 = middle;
+            mut at: UInt64 = start;
+            // Runs already in order are copied without comparing each element.
+            if middle < end && !(order(taken[middle], taken[middle - 1]) < 0) {
+                middle = end;
+                right = end;
+            }
             while left < middle && right < end {
-                if order(runs[right], runs[left]) < 0 {
-                    into.add(runs[right]);
+                if order(taken[right], taken[left]) < 0 {
+                    merging[at] = taken[right];
                     right = right + 1;
                 } else {
-                    into.add(runs[left]);
+                    merging[at] = taken[left];
                     left = left + 1;
                 }
+                at = at + 1;
             }
             while left < middle {
-                into.add(runs[left]);
+                merging[at] = taken[left];
                 left = left + 1;
+                at = at + 1;
             }
             while right < end {
-                into.add(runs[right]);
+                merging[at] = taken[right];
                 right = right + 1;
+                at = at + 1;
             }
             start = end;
         }
-        runs = into;
+        inmut merged: List<T> = merging;
+        merging = taken;
+        taken = merged;
         width = width + width;
     }
-    return runs;
+    return taken;
+}
+
+// The same sort by the natural order, which needs no callback.
+fn __zirk_merge_natural<T>(items: List<T>): List<T> {
+    inmut length: UInt64 = items.length;
+    mut run: UInt64 = 0;
+    while run < length {
+        mut end: UInt64 = run + 16;
+        if end > length { end = length; }
+        mut next: UInt64 = run + 1;
+        while next < end {
+            inmut item: T = items[next];
+            mut at: UInt64 = next;
+            while at > run && __zirk_compare<T>(item, items[at - 1]) < 0 {
+                items[at] = items[at - 1];
+                at = at - 1;
+            }
+            items[at] = item;
+            next = next + 1;
+        }
+        run = end;
+    }
+    if length <= 16 { return items; }
+    mut taken: List<T> = items;
+    mut merging: List<T> = __zirk_copy<T>(items);
+    mut width: UInt64 = 16;
+    while width < length {
+        mut start: UInt64 = 0;
+        while start < length {
+            mut middle: UInt64 = start + width;
+            if middle > length { middle = length; }
+            mut end: UInt64 = middle + width;
+            if end > length { end = length; }
+            mut left: UInt64 = start;
+            mut right: UInt64 = middle;
+            mut at: UInt64 = start;
+            // Runs already in order are copied without comparing each element.
+            if middle < end && !(__zirk_compare<T>(taken[middle], taken[middle - 1]) < 0) {
+                middle = end;
+                right = end;
+            }
+            while left < middle && right < end {
+                if __zirk_compare<T>(taken[right], taken[left]) < 0 {
+                    merging[at] = taken[right];
+                    right = right + 1;
+                } else {
+                    merging[at] = taken[left];
+                    left = left + 1;
+                }
+                at = at + 1;
+            }
+            while left < middle {
+                merging[at] = taken[left];
+                left = left + 1;
+                at = at + 1;
+            }
+            while right < end {
+                merging[at] = taken[right];
+                right = right + 1;
+                at = at + 1;
+            }
+            start = end;
+        }
+        inmut merged: List<T> = merging;
+        merging = taken;
+        taken = merged;
+        width = width + width;
+    }
+    return taken;
+}
+
+fn __zirk_copy<T>(source: List<T>): List<T> {
+    mut copy: List<T> = List();
+    mut at: UInt64 = 0;
+    while at < source.length {
+        copy.add(source[at]);
+        at = at + 1;
+    }
+    return copy;
 }
 
 fn __zirk_list_sort_with<T>(source: List<T>, order: Fn(T, T) => Int32): Void {
-    inmut sorted: List<T> = __zirk_merge_sorted<T>(__zirk_iter_to_list<T>(__zirk_list_iterator<T>(source)), order);
+    inmut sorted: List<T> = __zirk_merge_sorted<T>(__zirk_copy<T>(source), order);
     mut at: UInt64 = 0;
     while at < sorted.length && at < source.length {
         source[at] = sorted[at];
@@ -1210,12 +1323,58 @@ fn __zirk_list_sort_with<T>(source: List<T>, order: Fn(T, T) => Int32): Void {
 }
 
 fn __zirk_array_sort_with<T>(source: Array<T>, order: Fn(T, T) => Int32): Void {
-    inmut sorted: List<T> = __zirk_merge_sorted<T>(__zirk_iter_to_list<T>(__zirk_array_iterator<T>(source)), order);
+    mut items: List<T> = List();
     mut at: UInt64 = 0;
+    while at < source.length {
+        items.add(source[at]);
+        at = at + 1;
+    }
+    inmut sorted: List<T> = __zirk_merge_sorted<T>(items, order);
+    at = 0;
     while at < sorted.length && at < source.length {
         source[at] = sorted[at];
         at = at + 1;
     }
+}
+
+fn __zirk_list_sort_by<T>(source: List<T>, order: Fn(T, T) => Int32): Void {
+    __zirk_list_sort_with<T>(source, order);
+}
+
+fn __zirk_array_sort_by<T>(source: Array<T>, order: Fn(T, T) => Int32): Void {
+    __zirk_array_sort_with<T>(source, order);
+}
+
+fn __zirk_list_sort<T>(source: List<T>): Void {
+    inmut sorted: List<T> = __zirk_merge_natural<T>(__zirk_copy<T>(source));
+    mut at: UInt64 = 0;
+    while at < sorted.length {
+        source[at] = sorted[at];
+        at = at + 1;
+    }
+}
+
+fn __zirk_array_sort<T>(source: Array<T>): Void {
+    mut items: List<T> = List();
+    mut at: UInt64 = 0;
+    while at < source.length {
+        items.add(source[at]);
+        at = at + 1;
+    }
+    inmut sorted: List<T> = __zirk_merge_natural<T>(items);
+    at = 0;
+    while at < sorted.length {
+        source[at] = sorted[at];
+        at = at + 1;
+    }
+}
+
+fn __zirk_list_sort_unstable<T>(source: List<T>): Void {
+    __zirk_list_sort<T>(source);
+}
+
+fn __zirk_array_sort_unstable<T>(source: Array<T>): Void {
+    __zirk_array_sort<T>(source);
 }
 
 fn __zirk_list_fill<T>(source: List<T>, value: T): Void {

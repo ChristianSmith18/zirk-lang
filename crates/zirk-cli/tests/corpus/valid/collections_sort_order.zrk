@@ -1,0 +1,144 @@
+// Every sort is stable and `O(n log n)`; a comparator that raises leaves the
+// collection as it was, and one that may raise is accepted like any callback.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Item {
+    public mut key: Int32;
+    public mut at: Int32;
+    public construct(key: Int32, at: Int32) {
+        this.key = key;
+        this.at = at;
+    }
+}
+
+fn by_key(left: Item, right: Item): Int32 {
+    return left.key - right.key;
+}
+
+fn checked(left: Int32, right: Int32): Int32 throws DivisionByZeroError {
+    if left == 0 { return 1 %(right - right); }
+    return left - right;
+}
+
+fn stable(items: List<Item>): Boolean {
+    mut previous: Int32 = -1;
+    mut key: Int32 = -1;
+    for item in items {
+        if item.key < key { return false; }
+        if item.key == key && item.at < previous { return false; }
+        key = item.key;
+        previous = item.at;
+    }
+    return true;
+}
+
+fn ascending(values: List<Int32>): Boolean {
+    mut previous: Int32 = -1;
+    for value in values {
+        if value < previous { return false; }
+        previous = value;
+    }
+    return true;
+}
+
+fn join(values: List<Int32>): String {
+    mut text: String = "";
+    for value in values {
+        text = text + value.to_string() + " ";
+    }
+    return text;
+}
+
+fn large(): Void {
+    mut items: List<Item> = [];
+    for mut i: Int32 = 0; i < 90; i ++ {
+        items.add(Item((i * 7919) % 13, i));
+    }
+    items.sort_by(by_key);
+    stdout.println(stable(items));
+
+    mut mixed: List<Int32> = [];
+    mut reversed: List<Int32> = [];
+    mut equal: List<Int32> = [];
+    for mut i: Int32 = 0; i < 100; i ++ {
+        mixed.add((i * 7919) % 101);
+        reversed.add(100 - i);
+        equal.add(7);
+    }
+    mixed.sort();
+    reversed.sort();
+    equal.sort_unstable();
+    stdout.println(ascending(mixed));
+    stdout.println(ascending(reversed));
+    stdout.println(ascending(equal));
+    mixed.sort();
+    stdout.println(ascending(mixed));
+}
+
+fn natural(): Void {
+    mut words: Array<String> = ["pear", "apple", "fig", "apple"];
+    words.sort();
+    for word in words {
+        stdout.println(word);
+    }
+    mut ratios: List<Float64> = [2.5, -1.0, 0.5];
+    ratios.sort();
+    for ratio in ratios {
+        stdout.println(ratio);
+    }
+}
+
+fn raising(): Void {
+    mut numbers: List<Int32> = [];
+    for mut i: Int32 = 40; i >= 0; i -- {
+        numbers.add(i);
+    }
+    inmut before: String = join(numbers);
+    try {
+        numbers.sort_by(checked);
+    } catch DivisionByZeroError(error) {
+        stdout.println("sort_by raised");
+    }
+    stdout.println(join(numbers) == before);
+    try {
+        numbers.sort_with((left: Int32, right: Int32): Int32 => checked(left, right));
+    } catch DivisionByZeroError(error) {
+        stdout.println("sort_with raised");
+    }
+    stdout.println(join(numbers) == before);
+}
+
+// What the comparator does to the list is replaced by the sorted elements, up
+// to the length the list has when the sort ends.
+fn changing(): Void {
+    mut emptied: List<Int32> = [3, 1, 2];
+    emptied.sort_by(
+        (left: Int32, right: Int32): Int32 => {
+        emptied.clear();
+        return left - right;
+    },
+    );
+    stdout.println(emptied.length);
+
+    mut grown: List<Int32> = [3, 1, 2];
+    mut added: List<Int32> = [];
+    grown.sort_by(
+        (left: Int32, right: Int32): Int32 => {
+        if added.length == 0 {
+            added.add(1);
+            grown.add(0);
+        }
+        return left - right;
+    },
+    );
+    stdout.println(join(grown));
+}
+
+fn main(): Void {
+    large();
+    natural();
+    raising();
+    changing();
+}
+main();

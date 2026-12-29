@@ -39,7 +39,9 @@ numbers.is_empty; // false
 ```
 
 Insertion and removal shift the later elements. Indexing is bounds-checked: an
-out-of-range read or write is a controlled error.
+out-of-range read or write raises `IndexOutOfBoundsError`. An invalid position
+given to `remove_at` or `splice` raises it too and leaves the list unchanged;
+one given to `insert` ends the program.
 
 `remove` reads its argument by type. An integer whose type differs from the
 element type is a position, and the removed element is returned. Any other
@@ -60,7 +62,7 @@ no user-facing capacity setting; use `Array<T>` when the final size is fixed.
 
 ```zirk
 numbers[0]; // 5
-numbers[10]; // error: index out of bounds
+numbers[10]; // raises IndexOutOfBoundsError
 ```
 
 ## Sharing and cloning

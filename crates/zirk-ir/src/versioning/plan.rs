@@ -241,7 +241,7 @@ impl Forest<'_> {
         let size = natural
             .blocks
             .iter()
-            .map(|&id| self.shape.block(id).instructions.len())
+            .map(|&id| self.shape.size(id))
             .sum::<usize>();
         if !conditional || size > FALLBACK_SIZE {
             return None;
@@ -278,11 +278,7 @@ impl Forest<'_> {
             // One known to be this short would never run a version.
             .filter(|(_, of)| of.turns.is_none_or(|turns| turns >= SHORT))
             .filter_map(|(_, of)| {
-                let size = of
-                    .blocks
-                    .iter()
-                    .map(|&id| self.shape.block(id).instructions.len())
-                    .sum();
+                let size = of.blocks.iter().map(|&id| self.shape.size(id)).sum();
                 room = room.checked_sub(size)?;
                 let own = self
                     .loops
@@ -327,11 +323,7 @@ impl Forest<'_> {
         };
         let outer = members[0].0;
         if members.len() > 1 {
-            let size = outer
-                .blocks
-                .iter()
-                .map(|&id| shape.block(id).instructions.len())
-                .sum::<usize>();
+            let size = outer.blocks.iter().map(|&id| shape.size(id)).sum::<usize>();
             if size > NEST_SIZE {
                 return None;
             }
@@ -515,6 +507,20 @@ impl Forest<'_> {
                             accesses.push((array, index));
                             unchecked.insert((id, at));
                             arrays.insert((id, at), array);
+                        }
+                    }
+                    // The proof that covers the access behind this check
+                    // answers it too.
+                    InstKind::IndexOutside { receiver, index } => {
+                        if !matches!(shape.producer(id, receiver)?.ty, IrType::Array(_))
+                            || shape.producer(id, index)?.ty != wide
+                        {
+                            continue;
+                        }
+                        let array = terms.of(id, receiver);
+                        let index = terms.of(id, index).filter(|t| t.moves().is_some());
+                        if let (Some(Term::Variable(_)), Some(index)) = (array, index) {
+                            proven.push((id, instruction.result?, index));
                         }
                     }
                     InstKind::CheckedArithmetic {

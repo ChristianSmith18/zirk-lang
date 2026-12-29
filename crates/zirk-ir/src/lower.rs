@@ -165,13 +165,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                 .then_some(id as u32)
         })
         .collect();
-    for lambda in checked.lambdas.values().filter(|lambda| {
-        lambda
-            .captures
-            .iter()
-            .any(|capture| type_contains_param(&checked, capture.ty, &mut HashSet::new()))
-    }) {
-        generic_callable_ids.insert(lambda.fn_type);
+    // A closure that captures another one of these has a layout that depends
+    // on the substitution too, however deeply they are nested.
+    loop {
+        let found = generic_callable_ids.len();
+        for lambda in checked.lambdas.values() {
+            if lambda.captures.iter().any(|capture| {
+                type_contains_param(&checked, capture.ty, &mut HashSet::new())
+                    || matches!(capture.ty.base, Base::Function(id) if generic_callable_ids.contains(&id))
+            }) {
+                generic_callable_ids.insert(lambda.fn_type);
+            }
+        }
+        if generic_callable_ids.len() == found {
+            break;
+        }
     }
     let mut generic_substitutions: Vec<HashMap<u32, Type>> = generic_function_specializations
         .iter()
@@ -339,6 +347,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                     .map(|field| ObjectField {
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
+                        unlisted: field.visibility != ast::Visibility::Public,
                     })
                     .collect(),
                 // Ordered by index, which is what makes the table of a
@@ -432,6 +441,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             fields: vec![ObjectField {
                 name: "text".into(),
                 ty: IrType::String,
+                unlisted: false,
             }],
             methods: Vec::new(),
             contracts: vec![ContractTable {
@@ -459,6 +469,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                 .map(|(index, &ty)| ObjectField {
                     name: format!("_{index}"),
                     ty: ir_type(ty, instance_base, enum_instance_base, checked),
+                    unlisted: false,
                 })
                 .collect(),
         });
@@ -509,6 +520,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
                     fields.push(ObjectField {
                         name: field.name.clone(),
                         ty: ir_type(field.ty, instance_base, enum_instance_base, checked),
+                        unlisted: false,
                     });
                 }
                 variants.push(indices);
@@ -890,6 +902,21 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         },
         // `s[start:end:step]` (roadmap Phase 7, `String` slicing):
         // `i64::MIN` marks a part the source left out.
+        ExternFn {
+            name: "zirk_rt_index_error_raised".to_string(),
+            params: Vec::new(),
+            return_type: IrType::Void,
+        },
+        ExternFn {
+            name: "zirk_str_slice_outside".to_string(),
+            params: vec![
+                IrType::String,
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I64),
+                IrType::Int(IntWidth::I64),
+            ],
+            return_type: IrType::Boolean,
+        },
         ExternFn {
             name: "zirk_str_slice".to_string(),
             params: vec![
@@ -2459,6 +2486,26 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         // `Regex.parse` — the `ok` half; the handle comes from the existing
         // `zirk_regex_from_pattern`.
         ExternFn {
+            name: "zirk_rt_object_to_string".to_string(),
+            params: vec![IrType::ObjectAny],
+            return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_dynamic_to_string".to_string(),
+            params: vec![IrType::Dynamic],
+            return_type: IrType::String,
+        },
+        ExternFn {
+            name: "zirk_rt_render_path_contains".to_string(),
+            params: vec![IrType::String, IrType::ObjectAny],
+            return_type: IrType::Boolean,
+        },
+        ExternFn {
+            name: "zirk_rt_render_path_extend".to_string(),
+            params: vec![IrType::String, IrType::ObjectAny],
+            return_type: IrType::String,
+        },
+        ExternFn {
             name: "zirk_regex_is_valid_pattern".to_string(),
             params: vec![IrType::String],
             return_type: IrType::Boolean,
@@ -2986,7 +3033,23 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         module.functions.extend(lifted);
     }
 
-    while let Some(pending) = module.equality_functions.pending.pop() {
+    loop {
+        if let Some(id) = module.render_functions.pending.pop() {
+            let lowering = FunctionLowering::new(
+                &mut module,
+                checked,
+                &declarations,
+                instance_base,
+                enum_instance_base,
+            );
+            let (function, lifted) = lowering.run_render(id);
+            module.functions.push(function);
+            module.functions.extend(lifted);
+            continue;
+        }
+        let Some(pending) = module.equality_functions.pending.pop() else {
+            break;
+        };
         let lowering = FunctionLowering::new(
             &mut module,
             checked,
@@ -5520,6 +5583,104 @@ fn surface_name(interned: &str) -> &str {
     ast::declared_name(name)
 }
 
+/// The fields the default text of a class lists: its `public` ones, inherited
+/// ones included. The hidden reference of an inner class to its `outer` object
+/// is not one.
+fn listed_fields(class: &zirk_sema::ClassType) -> Vec<(u32, String, zirk_sema::Type)> {
+    class
+        .fields
+        .iter()
+        .enumerate()
+        .filter(|(_, f)| {
+            f.visibility == ast::Visibility::Public
+                && !(f.is_static || f.name == "outer" && class.enclosing.is_some())
+        })
+        .map(|(i, f)| (i as u32, f.name.clone(), f.ty))
+        .collect()
+}
+
+fn render_symbol(id: u32) -> String {
+    format!("render${id}")
+}
+
+/// Whether printing an object of this class can reach another of the same
+/// class through the types of what is listed, without a `to_string` of its own
+/// in between.
+fn class_holds_itself(
+    checked: &CheckedProgram,
+    class: u32,
+    instance_base: u32,
+    enum_instance_base: u32,
+) -> bool {
+    use zirk_sema::Base;
+    let mut pending: Vec<zirk_sema::Type> = listed_fields(&checked.classes[class as usize])
+        .into_iter()
+        .map(|field| field.2)
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(ty) = pending.pop() {
+        if !seen.insert(ty.base) {
+            continue;
+        }
+        let other = match ty.base {
+            Base::Class(id) => id,
+            Base::Instance(id) => instance_base + id,
+            Base::Tuple(id) => {
+                pending.extend(&checked.tuple_types[id as usize].elements);
+                continue;
+            }
+            Base::Array(id) => {
+                pending.push(checked.array_types[id as usize]);
+                continue;
+            }
+            Base::List(id) => {
+                pending.push(checked.list_types[id as usize]);
+                continue;
+            }
+            Base::Set(id) => {
+                pending.push(checked.set_types[id as usize]);
+                continue;
+            }
+            Base::Map(id) => {
+                let map = &checked.map_types[id as usize];
+                pending.extend([map.key, map.value]);
+                continue;
+            }
+            Base::Union(id) => {
+                pending.extend(
+                    checked.unions[id as usize]
+                        .iter()
+                        .map(|&m| zirk_sema::Type::of(m)),
+                );
+                continue;
+            }
+            Base::Enum(_) | Base::EnumInstance(_) => {
+                let id = match ty.base {
+                    Base::Enum(id) => id,
+                    Base::EnumInstance(id) => enum_instance_base + id,
+                    _ => unreachable!(),
+                };
+                let variants = &checked.enums[id as usize].variants;
+                pending.extend(
+                    variants
+                        .iter()
+                        .flat_map(|v| v.associated.iter().map(|f| f.ty)),
+                );
+                continue;
+            }
+            _ => continue,
+        };
+        if other == class {
+            return true;
+        }
+        let info = &checked.classes[other as usize];
+        if info.method("to_string").is_none() {
+            pending.extend(listed_fields(info).into_iter().map(|field| field.2));
+        }
+    }
+    false
+}
+
 /// Converts a frontend type into an IR type.
 ///
 /// `instance_base` is where the specialized copies of generic classes start
@@ -6137,6 +6298,9 @@ struct FunctionLowering<'a> {
     /// and, for an `inner class`, the hidden `outer` reference resolve
     /// against.
     current_class: Option<u32>,
+    /// The objects being printed around the value being lowered, in the body
+    /// of a class that can hold itself.
+    render_path: Option<SlotId>,
     /// The slot holding each enclosing structured-concurrency scope's runtime
     /// id, innermost last (`concurrent-blocks-and-timers`) — a `concurrent { }`
     /// block, or `main`'s implicit root scope. A slot, not an SSA value,
@@ -6487,7 +6651,7 @@ impl<'a> FunctionLowering<'a> {
     /// Starts a no-op ambient timer task which participates in the same
     /// completion-sequence ordering as the pipeline branches.
     fn lower_deadline_timer(&mut self, delay: Operand, scope_slot: SlotId, span: Span) -> Operand {
-        let target = format!("zirk.within.deadline.{}.{}", span.file.0, span.start);
+        let target = self.lifted_name("zirk.within.deadline", span);
         let closure = self.module.closures.len() as u32;
         self.module.closures.push(ClosureLayout {
             captures: vec![],
@@ -6571,6 +6735,7 @@ impl<'a> FunctionLowering<'a> {
             next_scope_seq: 0,
             recursive_call: None,
             current_class: None,
+            render_path: None,
             scope_stack: Vec::new(),
             parallel_depth: 0,
         }
@@ -7966,6 +8131,12 @@ impl<'a> FunctionLowering<'a> {
                 )
             } else if actual == base.inner() {
                 value
+            } else if base == Nullable::Dynamic && actual.dynamic_tag().is_some() {
+                self.emit(
+                    InstKind::DynamicPack { value },
+                    IrType::Dynamic,
+                    expr.span(),
+                )
             } else if matches!(
                 actual,
                 IrType::Object(_) | IrType::Contract(_) | IrType::ObjectAny
@@ -9571,6 +9742,7 @@ impl<'a> FunctionLowering<'a> {
                     let index_ty = IrType::Int(IntWidth::I64);
                     let index = self.lower_expr_as(&index_expr.index, index_ty);
                     let index_slot = self.spill(index, index_ty, span);
+                    self.guard_index(receiver_slot, receiver_ty, index_slot, span);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
                     let index = self.emit(InstKind::Load(index_slot), index_ty, span);
                     let value = self.emit(InstKind::Load(value_slot), value_ty, span);
@@ -9889,6 +10061,9 @@ impl<'a> FunctionLowering<'a> {
                         self.spill(index_operand, IrType::Int(IntWidth::I64), stmt.span);
                     let element_ty = self.array_list_element_type(receiver_ty);
                     let value = self.lower_expr_as(&stmt.value, element_ty);
+                    let value_slot = self.spill(value, element_ty, stmt.span);
+                    self.guard_index(receiver_slot, receiver_ty, index_slot, stmt.span);
+                    let value = self.emit(InstKind::Load(value_slot), element_ty, stmt.span);
                     let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, stmt.span);
                     let index = self.emit(
                         InstKind::Load(index_slot),
@@ -16460,16 +16635,19 @@ impl<'a> FunctionLowering<'a> {
             .map(|slot| self.slot_type(*slot))
             .collect();
         let returns = self.ir_type(self.checked.fn_types[info.fn_type as usize].returns);
-        let id = info.fn_type;
-        let name = format!("branch.{}.{}", key.file.0, key.start);
+        let mut id = info.fn_type;
+        let name = self.lifted_name("branch", key);
 
         if !info.captures.is_empty() {
-            self.module.closures[id as usize] = ClosureLayout {
-                captures: capture_types.clone(),
-                params: Vec::new(),
-                returns,
-                variadic: None,
-            };
+            id = self.define_lifted_layout(
+                id,
+                ClosureLayout {
+                    captures: capture_types.clone(),
+                    params: Vec::new(),
+                    returns,
+                    variadic: None,
+                },
+            );
         }
 
         let captures: Vec<Operand> = capture_slots
@@ -16538,17 +16716,20 @@ impl<'a> FunctionLowering<'a> {
                 .iter()
                 .map(|slot| self.emit(InstKind::Load(*slot), self.slot_type(*slot), span))
                 .collect();
-            let target = format!("background.{}.{}", lambda.span.file.0, lambda.span.start);
+            let target = self.lifted_name("background", lambda.span);
             let body_ast = match &*lambda.body {
                 ast::LambdaBody::Expr(expr) => BranchBody::Expr(expr),
                 ast::LambdaBody::Block(block) => BranchBody::Block(block),
             };
-            self.module.closures[info.fn_type as usize] = ClosureLayout {
-                captures: capture_types.clone(),
-                params: Vec::new(),
-                returns: IrType::Void,
-                variadic: None,
-            };
+            let id = self.define_lifted_layout(
+                info.fn_type,
+                ClosureLayout {
+                    captures: capture_types.clone(),
+                    params: Vec::new(),
+                    returns: IrType::Void,
+                    variadic: None,
+                },
+            );
             let lifted = self.lift_branch_body(
                 &target,
                 &names,
@@ -16563,7 +16744,7 @@ impl<'a> FunctionLowering<'a> {
                     target: target.clone(),
                     captures: values,
                 },
-                IrType::Callable(info.fn_type),
+                IrType::Callable(id),
                 span,
             );
             (target, body)
@@ -16580,14 +16761,15 @@ impl<'a> FunctionLowering<'a> {
                 returns: IrType::Void,
                 variadic: None,
             });
-            let target = format!("background.invoke.{}.{}", span.file.0, span.start);
+            let target = self.lifted_name("background.invoke", span);
             let mut inner = FunctionLowering::new(
                 self.module,
                 self.checked,
                 self.declarations,
                 self.instance_base,
                 self.enum_instance_base,
-            );
+            )
+            .with_type_substitution(self.type_substitution.clone());
             inner.return_type = IrType::Void;
             let entry = inner.new_block();
             inner.current = entry;
@@ -16648,9 +16830,7 @@ impl<'a> FunctionLowering<'a> {
         let info = self.checked.service_spawns[&call.span].clone();
         let callback = &call.args[0].value;
         let target = match callback {
-            ast::Expr::Lambda(lambda) => {
-                format!("lambda.{}.{}", lambda.span.file.0, lambda.span.start)
-            }
+            ast::Expr::Lambda(lambda) => self.lifted_name("lambda", lambda.span),
             ast::Expr::Path(path) => {
                 let (_, target) = self
                     .named_function_value(&path.name, path.span)
@@ -18225,7 +18405,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = returns;
         let entry = inner.new_block();
         inner.current = entry;
@@ -19177,7 +19358,7 @@ impl<'a> FunctionLowering<'a> {
         result_ty: IrType,
         span: Span,
     ) -> (String, u32) {
-        let target = format!("concurrent.each.adapter.{}.{}", span.file.0, span.start);
+        let target = self.lifted_name("concurrent.each.adapter", span);
         let closure_id = self.module.closures.len() as u32;
         self.module.closures.push(ClosureLayout {
             captures: vec![callback_ty, element_ty],
@@ -19191,7 +19372,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = result_ty;
         let entry = inner.new_block();
         inner.current = entry;
@@ -21067,6 +21249,31 @@ impl<'a> FunctionLowering<'a> {
         }
     }
 
+    /// The symbol of a function lifted out of the body being lowered. Each
+    /// specialization of a generic body lifts its own, with its own types, so
+    /// the substitution is part of the name.
+    fn lifted_name(&self, kind: &str, span: Span) -> String {
+        let name = format!("{kind}.{}.{}", span.file.0, span.start);
+        if self.type_substitution.is_empty() {
+            return name;
+        }
+        let mut hasher = DefaultHasher::new();
+        specialization_key(&self.type_substitution).hash(&mut hasher);
+        format!("{name}.{:016x}", hasher.finish())
+    }
+
+    /// Records the layout of a body lifted under the checker's closure `id`.
+    /// A specialization of a generic body takes a layout of its own, since
+    /// what it captures has the types of that specialization.
+    fn define_lifted_layout(&mut self, id: u32, layout: ClosureLayout) -> u32 {
+        if self.type_substitution.is_empty() {
+            self.module.closures[id as usize] = layout;
+            return id;
+        }
+        self.module.closures.push(layout);
+        (self.module.closures.len() - 1) as u32
+    }
+
     /// Lowers a lambda into a module function plus a boxed callable value.
     ///
     /// The body becomes a function whose leading parameters are the captures,
@@ -21161,7 +21368,7 @@ impl<'a> FunctionLowering<'a> {
         // tracks "one entry per lambda occurrence" now that a capture-less
         // lambda shares its canonical id with every other value of the same
         // shape (design D12).
-        let name = format!("lambda.{}.{}", expr.span.file.0, expr.span.start);
+        let name = self.lifted_name("lambda", expr.span);
         if mutex_view.is_some() && info.captures.is_empty() {
             id = self.module.closures.len() as u32;
             self.module.closures.push(ClosureLayout {
@@ -23446,6 +23653,19 @@ impl<'a> FunctionLowering<'a> {
         self.scopes.push(HashMap::new());
         let exception = self.build_native_failure(class_id, message, span);
         self.emit_effect(InstKind::Throw(exception), span);
+        if self
+            .checked
+            .native_exceptions
+            .is_some_and(|native| native.index_out_of_bounds == class_id)
+        {
+            self.emit_effect(
+                InstKind::Call {
+                    callee: "zirk_rt_index_error_raised".to_string(),
+                    args: Vec::new(),
+                },
+                span,
+            );
+        }
         self.terminate(Terminator::Return(None));
         self.scopes.pop();
         Function {
@@ -25667,15 +25887,17 @@ impl<'a> FunctionLowering<'a> {
         captures.push(collection);
         names.push("<parallel_for_collection>".to_string());
 
-        let id = info.fn_type;
-        let name = format!("parallel_for.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_for", span);
 
-        self.module.closures[id as usize] = ClosureLayout {
-            captures: capture_types.clone(),
-            params: Vec::new(),
-            returns: IrType::Void,
-            variadic: None,
-        };
+        let id = self.define_lifted_layout(
+            info.fn_type,
+            ClosureLayout {
+                captures: capture_types.clone(),
+                params: Vec::new(),
+                returns: IrType::Void,
+                variadic: None,
+            },
+        );
 
         let lifted =
             self.lift_parallel_for_body(&name, &names, &capture_types, for_in, iterable_ty, span);
@@ -25747,7 +25969,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -30657,10 +30880,6 @@ impl<'a> FunctionLowering<'a> {
                 self.lower_sequence_reverse(receiver, receiver_ty, element_ty, span);
                 Some(self.emit(InstKind::Undefined, IrType::Void, span))
             }
-            ("sort" | "sort_unstable", 0, IrType::Array(_) | IrType::List(_)) => {
-                self.lower_sequence_sort(call, receiver, receiver_ty, element_ty, span, false);
-                Some(self.emit(InstKind::Undefined, IrType::Void, span))
-            }
             ("copy_from", 1, IrType::Array(_) | IrType::List(_)) => {
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
                 let source = self.lower_expr(&call.args[0].value);
@@ -30670,10 +30889,6 @@ impl<'a> FunctionLowering<'a> {
                 let source = self.emit(InstKind::Load(source_slot), source_ty, span);
                 let missing = self.const_i64(i64::MIN as i128, span);
                 self.emit_slice_assign(receiver, source, missing, missing, missing, span);
-                Some(self.emit(InstKind::Undefined, IrType::Void, span))
-            }
-            ("sort_by", 1, IrType::Array(_) | IrType::List(_)) => {
-                self.lower_sequence_sort(call, receiver, receiver_ty, element_ty, span, true);
                 Some(self.emit(InstKind::Undefined, IrType::Void, span))
             }
             ("first", 0, IrType::Array(_) | IrType::List(_)) => Some(self.lower_sequence_edge(
@@ -30801,7 +31016,7 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_map.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_map", span);
         let lifted = self.lift_parallel_sequence_map_body(
             &name,
             &capture_types,
@@ -30862,7 +31077,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -31076,14 +31292,15 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_each.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_each", span);
         let mut inner = FunctionLowering::new(
             self.module,
             self.checked,
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -31207,7 +31424,7 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_reduce.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_reduce", span);
         let lifted = self.lift_parallel_sequence_reduce_body(
             &name,
             &capture_types,
@@ -31275,7 +31492,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -31368,7 +31586,7 @@ impl<'a> FunctionLowering<'a> {
             returns: IrType::Void,
             variadic: None,
         });
-        let name = format!("parallel_sum.{}.{}", span.file.0, span.start);
+        let name = self.lifted_name("parallel_sum", span);
         let lifted = self.lift_parallel_sequence_sum_body(
             &name,
             &capture_types,
@@ -31419,7 +31637,8 @@ impl<'a> FunctionLowering<'a> {
             self.declarations,
             self.instance_base,
             self.enum_instance_base,
-        );
+        )
+        .with_type_substitution(self.type_substitution.clone());
         inner.return_type = IrType::Void;
         let entry = inner.new_block();
         inner.current = entry;
@@ -33021,284 +33240,6 @@ impl<'a> FunctionLowering<'a> {
         self.terminate(Terminator::Jump(done));
         self.current = done;
         Self::emit_ptr(this, InstKind::Load(result), result_ty, span)
-    }
-
-    /// Stable in-place insertion sort for the mutable sequence families.
-    /// `sort_by` callbacks follow the documented convention: a positive
-    /// result means the left value belongs after the right value.
-    fn lower_sequence_sort(
-        &mut self,
-        call: &ast::CallExpr,
-        receiver: Operand,
-        receiver_ty: IrType,
-        element_ty: IrType,
-        span: Span,
-        by: bool,
-    ) {
-        let this = self as *mut Self;
-        let receiver_slot = Self::spill_ptr(this, receiver, receiver_ty, span);
-        let length = Self::sequence_length_ptr(
-            this,
-            Self::emit_ptr(this, InstKind::Load(receiver_slot), receiver_ty, span),
-            receiver_ty,
-            span,
-        );
-        let length_slot = Self::spill_ptr(this, length, IrType::Int(IntWidth::U64), span);
-        let outer = self.declare_slot("<sort_outer>", IrType::Int(IntWidth::U64), span);
-        let inner = self.declare_slot("<sort_inner>", IrType::Int(IntWidth::U64), span);
-        let callback = if by {
-            let callback_value = self.lower_expr(&call.args[0].value);
-            let callback_type = self.type_of_operand(callback_value);
-            Some(Self::spill_ptr(this, callback_value, callback_type, span))
-        } else {
-            None
-        };
-        let one = Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span);
-        Self::emit_effect_ptr(this, InstKind::Store(outer, one), span);
-        let oh = self.new_block();
-        let ob = self.new_block();
-        let ih = self.new_block();
-        let ib = self.new_block();
-        let swap = self.new_block();
-        let istep = self.new_block();
-        let ostep = self.new_block();
-        let done = self.new_block();
-        self.terminate(Terminator::Jump(oh));
-        self.current = oh;
-        let o = Self::emit_ptr(
-            this,
-            InstKind::Load(outer),
-            IrType::Int(IntWidth::U64),
-            span,
-        );
-        let keep = Self::emit_ptr(
-            this,
-            InstKind::Binary {
-                op: BinaryOp::Lt,
-                left: o,
-                right: Self::emit_ptr(
-                    this,
-                    InstKind::Load(length_slot),
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-            },
-            IrType::Boolean,
-            span,
-        );
-        self.terminate(Terminator::Branch {
-            condition: keep,
-            then_block: ob,
-            else_block: done,
-        });
-        self.current = ob;
-        Self::emit_effect_ptr(
-            this,
-            InstKind::Store(
-                inner,
-                Self::emit_ptr(
-                    this,
-                    InstKind::Load(outer),
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-            ),
-            span,
-        );
-        self.terminate(Terminator::Jump(ih));
-        self.current = ih;
-        let i = Self::emit_ptr(
-            this,
-            InstKind::Load(inner),
-            IrType::Int(IntWidth::U64),
-            span,
-        );
-        let keep = Self::emit_ptr(
-            this,
-            InstKind::Binary {
-                op: BinaryOp::Gt,
-                left: i,
-                right: Self::const_int_at_ptr(this, 0, IrType::Int(IntWidth::U64), span),
-            },
-            IrType::Boolean,
-            span,
-        );
-        self.terminate(Terminator::Branch {
-            condition: keep,
-            then_block: ib,
-            else_block: ostep,
-        });
-        self.current = ib;
-        let left_index = Self::emit_ptr(
-            this,
-            InstKind::Binary {
-                op: BinaryOp::Sub,
-                left: Self::emit_ptr(
-                    this,
-                    InstKind::Load(inner),
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-                right: Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span),
-            },
-            IrType::Int(IntWidth::U64),
-            span,
-        );
-        let right_index = Self::emit_ptr(
-            this,
-            InstKind::Load(inner),
-            IrType::Int(IntWidth::U64),
-            span,
-        );
-        let left = Self::sequence_load_ptr(
-            this,
-            Self::emit_ptr(this, InstKind::Load(receiver_slot), receiver_ty, span),
-            left_index,
-            element_ty,
-            span,
-        );
-        let right = Self::sequence_load_ptr(
-            this,
-            Self::emit_ptr(this, InstKind::Load(receiver_slot), receiver_ty, span),
-            right_index,
-            element_ty,
-            span,
-        );
-        let left_slot = Self::spill_ptr(this, left, element_ty, span);
-        let right_slot = Self::spill_ptr(this, right, element_ty, span);
-        let should_swap = if by {
-            let callback_ty = self.slot_type(callback.expect("sort callback"));
-            let result = Self::emit_ptr(
-                this,
-                InstKind::CallCallable {
-                    callable: Self::emit_ptr(
-                        this,
-                        InstKind::Load(callback.expect("sort callback")),
-                        callback_ty,
-                        span,
-                    ),
-                    args: vec![
-                        Self::emit_ptr(this, InstKind::Load(left_slot), element_ty, span),
-                        Self::emit_ptr(this, InstKind::Load(right_slot), element_ty, span),
-                    ],
-                },
-                IrType::Int(IntWidth::I32),
-                span,
-            );
-            let result = self.lower_throws_check(result, IrType::Int(IntWidth::I32), span);
-            Self::emit_ptr(
-                this,
-                InstKind::Binary {
-                    op: BinaryOp::Gt,
-                    left: result,
-                    right: Self::const_int_at_ptr(this, 0, IrType::Int(IntWidth::I32), span),
-                },
-                IrType::Boolean,
-                span,
-            )
-        } else {
-            Self::emit_ptr(
-                this,
-                InstKind::Binary {
-                    op: BinaryOp::Gt,
-                    left: Self::emit_ptr(this, InstKind::Load(left_slot), element_ty, span),
-                    right: Self::emit_ptr(this, InstKind::Load(right_slot), element_ty, span),
-                },
-                IrType::Boolean,
-                span,
-            )
-        };
-        self.terminate(Terminator::Branch {
-            condition: should_swap,
-            then_block: swap,
-            else_block: istep,
-        });
-        self.current = swap;
-        let swap_left = Self::emit_ptr(
-            this,
-            InstKind::Binary {
-                op: BinaryOp::Sub,
-                left: Self::emit_ptr(
-                    this,
-                    InstKind::Load(inner),
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-                right: Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span),
-            },
-            IrType::Int(IntWidth::U64),
-            span,
-        );
-        let swap_right = Self::emit_ptr(
-            this,
-            InstKind::Load(inner),
-            IrType::Int(IntWidth::U64),
-            span,
-        );
-        Self::sequence_store_ptr(
-            this,
-            Self::emit_ptr(this, InstKind::Load(receiver_slot), receiver_ty, span),
-            swap_left,
-            Self::emit_ptr(this, InstKind::Load(right_slot), element_ty, span),
-            span,
-        );
-        Self::sequence_store_ptr(
-            this,
-            Self::emit_ptr(this, InstKind::Load(receiver_slot), receiver_ty, span),
-            swap_right,
-            Self::emit_ptr(this, InstKind::Load(left_slot), element_ty, span),
-            span,
-        );
-        self.terminate(Terminator::Jump(istep));
-        self.current = istep;
-        Self::emit_effect_ptr(
-            this,
-            InstKind::Store(
-                inner,
-                Self::emit_ptr(
-                    this,
-                    InstKind::Binary {
-                        op: BinaryOp::Sub,
-                        left: Self::emit_ptr(
-                            this,
-                            InstKind::Load(inner),
-                            IrType::Int(IntWidth::U64),
-                            span,
-                        ),
-                        right: Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span),
-                    },
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-            ),
-            span,
-        );
-        self.terminate(Terminator::Jump(ih));
-        self.current = ostep;
-        Self::emit_effect_ptr(
-            this,
-            InstKind::Store(
-                outer,
-                Self::emit_ptr(
-                    this,
-                    InstKind::Binary {
-                        op: BinaryOp::Add,
-                        left: Self::emit_ptr(
-                            this,
-                            InstKind::Load(outer),
-                            IrType::Int(IntWidth::U64),
-                            span,
-                        ),
-                        right: Self::const_int_at_ptr(this, 1, IrType::Int(IntWidth::U64), span),
-                    },
-                    IrType::Int(IntWidth::U64),
-                    span,
-                ),
-            ),
-            span,
-        );
-        self.terminate(Terminator::Jump(oh));
-        self.current = done;
     }
 
     /// `Array<T>(capacity)` and `List<T>()` are lowered to dedicated
@@ -38682,16 +38623,55 @@ impl<'a> FunctionLowering<'a> {
         span: Span,
     ) -> Operand {
         let element_ty = self.array_list_element_type(receiver_ty);
-        let index = self.lower_expr_as(index_expr, IrType::Int(IntWidth::I64));
-        // Index expressions may open checked-arithmetic or conditional blocks.
-        // Reload the receiver from its spill only after that control flow so
-        // its SSA definition dominates the ArrayListLoad instruction.
+        let index_ty = IrType::Int(IntWidth::I64);
+        let index = self.lower_expr_as(index_expr, index_ty);
+        let index_slot = self.spill(index, index_ty, span);
+        self.guard_index(receiver_slot, receiver_ty, index_slot, span);
+        // Index expressions and the check open blocks of their own: both
+        // operands are read again in the block that makes the access.
         let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+        let index = self.emit(InstKind::Load(index_slot), index_ty, span);
         self.emit(
             InstKind::ArrayListLoad { receiver, index },
             element_ty,
             span,
         )
+    }
+
+    /// Raises `IndexOutOfBoundsError` unless the index held in `index` names an
+    /// element of the `Array` or `List` held in `receiver`. What is lowered
+    /// next runs only when it does.
+    fn guard_index(&mut self, receiver: SlotId, receiver_ty: IrType, index: SlotId, span: Span) {
+        let array = self.emit(InstKind::Load(receiver), receiver_ty, span);
+        let at = self.emit(InstKind::Load(index), IrType::Int(IntWidth::I64), span);
+        let outside = self.emit(
+            InstKind::IndexOutside {
+                receiver: array,
+                index: at,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "index out of bounds", span);
+    }
+
+    fn raise_index_error_if(&mut self, condition: Operand, message: &str, span: Span) {
+        let fail = self.new_block();
+        let cont = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition,
+            then_block: fail,
+            else_block: cont,
+        });
+
+        self.current = fail;
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program that indexes registered the exception hierarchy");
+        self.throw_native_failure(native.index_out_of_bounds, message, span);
+
+        self.current = cont;
     }
 
     /// `s[start:end:step]` for `String` (roadmap Phase 7): every part is an
@@ -38763,14 +38743,27 @@ impl<'a> FunctionLowering<'a> {
             );
         }
 
-        let string = self.emit(InstKind::Load(receiver_slot), IrType::String, span);
-        let start = self.emit(InstKind::Load(start), i64_ty, span);
-        let end = self.emit(InstKind::Load(end), i64_ty, span);
-        let step = self.emit(InstKind::Load(step), i64_ty, span);
+        let parts = [start, end, step];
+        let arguments = |this: &mut Self| {
+            let mut args = vec![this.emit(InstKind::Load(receiver_slot), IrType::String, span)];
+            args.extend(parts.map(|part| this.emit(InstKind::Load(part), i64_ty, span)));
+            args
+        };
+        let args = arguments(self);
+        let outside = self.emit(
+            InstKind::Call {
+                callee: "zirk_str_slice_outside".to_string(),
+                args,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.raise_index_error_if(outside, "slice bounds out of range", span);
+        let args = arguments(self);
         self.emit(
             InstKind::Call {
                 callee: "zirk_str_slice".to_string(),
-                args: vec![string, start, end, step],
+                args,
             },
             IrType::String,
             span,
@@ -39133,7 +39126,11 @@ impl<'a> FunctionLowering<'a> {
         };
         let ty = self.type_of(&field.object, field.object.span());
         let value = self.lower_expr(&field.object);
-        self.lower_clone_value(value, ty, span)
+        if !matches!(ty, IrType::Object(_)) && self.runs_declared_clone(ty) {
+            self.lower_held_clone(value, ty, span)
+        } else {
+            self.lower_clone_value(value, ty, span)
+        }
     }
 
     /// A clone of a value that may be absent; `held` says it is an element or
@@ -39197,8 +39194,8 @@ impl<'a> FunctionLowering<'a> {
         Some((class_body_symbol(self.checked, id, method), virtual_index))
     }
 
-    /// Whether cloning a value of `ty` held in a collection runs a declared
-    /// `clone()`.
+    /// Whether copying a `ty` held in a collection, tuple, enum or union runs
+    /// a declared `clone()`.
     fn runs_declared_clone(&self, ty: IrType) -> bool {
         self.runs_declared_clone_in(ty, &mut Vec::new())
     }
@@ -40002,7 +39999,9 @@ impl<'a> FunctionLowering<'a> {
             // placeholder body.
             ast::Expr::Call(e)
                 if self.checked.pipeline_intrinsics.contains(&e.span)
-                    || self.checked.pipeline_calls.contains_key(&e.span) =>
+                    || self.checked.pipeline_calls.contains_key(&e.span)
+                    // Only the call's own substitution says what it returns.
+                    || self.checked.generic_call_substitutions.contains_key(&e.span) =>
             {
                 let _ = self.lower_expr(expr);
             }
@@ -40246,6 +40245,22 @@ impl<'a> FunctionLowering<'a> {
             return self.lower_collection_to_string(operand, ty, span);
         }
 
+        if matches!(ty, IrType::ObjectAny | IrType::Dynamic) {
+            let callee = if ty == IrType::ObjectAny {
+                "zirk_rt_object_to_string"
+            } else {
+                "zirk_rt_dynamic_to_string"
+            };
+            return self.emit(
+                InstKind::Call {
+                    callee: callee.to_string(),
+                    args: vec![operand],
+                },
+                IrType::String,
+                span,
+            );
+        }
+
         if let IrType::Enum(enum_id) = ty {
             return self.lower_enum_to_string(operand, enum_id, span);
         }
@@ -40290,24 +40305,34 @@ impl<'a> FunctionLowering<'a> {
                 return self.lower_throws_check(result, IrType::String, span);
             }
 
-            // Same default for classes without their own `to_string` — the
-            // surface name (no `$local$N`) and no hidden `outer` reference.
-            let class = &self.checked.classes[id as usize];
-            let layout_name = surface_name(&class.name);
-            let fields: Vec<(u32, String, zirk_sema::Type)> = class
-                .fields
-                .iter()
-                .enumerate()
-                .filter(|(_, f)| !(f.is_static || f.name == "outer" && class.enclosing.is_some()))
-                .map(|(i, f)| (i as u32, f.name.clone(), f.ty))
-                .collect();
-            return self.lower_default_render_to_string(
-                operand,
-                &format!("{layout_name}("),
-                &fields,
-                false,
-                span,
-            );
+            // A class that can hold itself is printed by a function of its
+            // own, which calls itself and stops at an object already open.
+            if class_holds_itself(
+                self.checked,
+                id,
+                self.instance_base,
+                self.enum_instance_base,
+            ) {
+                let functions = &mut self.module.render_functions;
+                if functions.requested.insert(id) {
+                    functions.pending.push(id);
+                }
+                let path = match self.render_path {
+                    Some(slot) => self.emit(InstKind::Load(slot), IrType::String, span),
+                    None => self.const_string("", span),
+                };
+                let result = self.emit(
+                    InstKind::Call {
+                        callee: render_symbol(id),
+                        args: vec![operand, path],
+                    },
+                    IrType::String,
+                    span,
+                );
+                return self.lower_throws_check(result, IrType::String, span);
+            }
+
+            return self.lower_class_default_to_string(operand, id, span);
         }
 
         // A value reached through a contract that declares `to_string()`:
@@ -40538,6 +40563,83 @@ impl<'a> FunctionLowering<'a> {
             IrType::String,
             span,
         )
+    }
+
+    /// The default text of a class: its surface name (no `$local$N`) and the
+    /// fields `listed_fields` chooses.
+    fn lower_class_default_to_string(&mut self, operand: Operand, id: u32, span: Span) -> Operand {
+        let class = &self.checked.classes[id as usize];
+        let prefix = format!("{}(", surface_name(&class.name));
+        let fields = listed_fields(class);
+        self.lower_default_render_to_string(operand, &prefix, &fields, false, span)
+    }
+
+    /// The body of `render_symbol(id)`: `<cycle>` for an object already being
+    /// printed, else its default text with the object added to the path.
+    fn run_render(mut self, id: u32) -> (Function, Vec<Function>) {
+        let span = self.checked.classes[id as usize].span;
+        self.return_type = IrType::String;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+        self.lower_stack_check(span);
+        let object = self.declare_slot("<render.object>", IrType::Object(id), span);
+        let path = self.declare_slot("<render.path>", IrType::String, span);
+
+        let held = self.emit(InstKind::Load(object), IrType::Object(id), span);
+        let so_far = self.emit(InstKind::Load(path), IrType::String, span);
+        let held = self.emit(InstKind::Retype(held), IrType::ObjectAny, span);
+        let open = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_contains".to_string(),
+                args: vec![so_far, held],
+            },
+            IrType::Boolean,
+            span,
+        );
+        let cycle = self.new_block();
+        let text = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: open,
+            then_block: cycle,
+            else_block: text,
+        });
+        self.current = cycle;
+        let marker = self.const_string("<cycle>", span);
+        self.terminate(Terminator::Return(Some(marker)));
+
+        self.current = text;
+        let held = self.emit(InstKind::Load(object), IrType::Object(id), span);
+        let so_far = self.emit(InstKind::Load(path), IrType::String, span);
+        let held = self.emit(InstKind::Retype(held), IrType::ObjectAny, span);
+        let extended = self.emit(
+            InstKind::Call {
+                callee: "zirk_rt_render_path_extend".to_string(),
+                args: vec![so_far, held],
+            },
+            IrType::String,
+            span,
+        );
+        let inner = self.declare_slot("<render.inner>", IrType::String, span);
+        self.emit_effect(InstKind::Store(inner, extended), span);
+        self.render_path = Some(inner);
+        let held = self.emit(InstKind::Load(object), IrType::Object(id), span);
+        let rendered = self.lower_class_default_to_string(held, id, span);
+        self.terminate(Terminator::Return(Some(rendered)));
+        self.scopes.pop();
+
+        let lifted = std::mem::take(&mut self.lifted);
+        let function = Function {
+            name: render_symbol(id),
+            params: vec![object, path],
+            return_type: IrType::String,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        };
+        (function, lifted)
     }
 
     /// Default `to_string` for an algebraic enum: switch on the discriminant

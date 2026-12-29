@@ -643,6 +643,13 @@ pub struct ObjectConformanceRequirement {
     pub tag: u32,
 }
 
+/// The default-text functions of a module while it is being lowered.
+#[derive(Debug, Clone, Default)]
+pub struct RenderFunctions {
+    pub(crate) requested: std::collections::BTreeSet<u32>,
+    pub(crate) pending: Vec<u32>,
+}
+
 /// The content-equality functions of a module while it is being lowered.
 #[derive(Debug, Clone, Default)]
 pub struct EqualityFunctions {
@@ -669,6 +676,10 @@ pub struct Module {
     /// Only lowering reads or fills this.
     #[serde(skip)]
     pub equality_functions: EqualityFunctions,
+    /// The classes whose default text is a function of its own, asked for so
+    /// far and waiting to be built. Only lowering reads or fills this.
+    #[serde(skip)]
+    pub render_functions: RenderFunctions,
     /// The functions raising a native failure that lowering has asked for, by
     /// class and message. Only lowering reads or fills this.
     #[serde(skip)]
@@ -877,6 +888,9 @@ pub struct ContractLayout {
 pub struct ObjectField {
     pub name: String,
     pub ty: IrType,
+    /// Not `public` in the source: left out of the JSON of the object.
+    #[serde(default)]
+    pub unlisted: bool,
 }
 
 impl ObjectField {
@@ -3391,6 +3405,13 @@ pub enum InstKind {
         index: Operand,
         value: Operand,
     },
+    /// Whether `receiver[index]` names no element of an `Array` or `List`, a
+    /// negative index counting from the end. The branch on it raises
+    /// `IndexOutOfBoundsError` ahead of the access.
+    IndexOutside {
+        receiver: Operand,
+        index: Operand,
+    },
     /// [`InstKind::ArrayListLoad`] of an array, at an index already known to
     /// be inside it and not negative. Only [`crate::version_loops`] writes it.
     ArrayLoadInBounds {
@@ -3925,6 +3946,7 @@ impl InstKind {
             | InstKind::MapNew { .. }
             | InstKind::SetNew { .. }
             | InstKind::ArrayListLoad { .. }
+            | InstKind::IndexOutside { .. }
             | InstKind::ArrayListStore { .. }
             | InstKind::ArrayLoadInBounds { .. }
             | InstKind::ArrayStoreInBounds { .. }
@@ -4738,7 +4760,8 @@ impl InstKind {
             | InstKind::MapNew { .. }
             | InstKind::SetNew { .. } => Vec::new(),
             InstKind::ArrayListLoad { receiver, index }
-            | InstKind::ArrayLoadInBounds { receiver, index } => vec![receiver, index],
+            | InstKind::ArrayLoadInBounds { receiver, index }
+            | InstKind::IndexOutside { receiver, index } => vec![receiver, index],
             InstKind::DequeLength(receiver)
             | InstKind::DequeIsEmpty(receiver)
             | InstKind::DequeVersion(receiver)

@@ -354,6 +354,35 @@ pub unsafe extern "C" fn zirk_str_frame_concat_many(
     }
 }
 
+/// Whether `object` is one of the objects `path` says are being printed.
+///
+/// # Safety
+///
+/// `path` must be a runtime string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_render_path_contains(
+    path: *mut c_void,
+    object: *mut c_void,
+) -> bool {
+    let path = unsafe { (*payload_ptr(path)).as_str() };
+    let entry = format!("{:x}", object as usize);
+    path.split(';').any(|open| open == entry)
+}
+
+/// `path` with `object` added to it.
+///
+/// # Safety
+///
+/// `path` must be a runtime string.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_render_path_extend(
+    path: *mut c_void,
+    object: *mut c_void,
+) -> *mut c_void {
+    let path = unsafe { (*payload_ptr(path)).as_str() };
+    alloc_owned(&format!("{path}{:x};", object as usize))
+}
+
 /// Builds an owned string from `text`.
 pub(crate) fn alloc_owned(text: &str) -> *mut c_void {
     let len = text.len();
@@ -1318,6 +1347,25 @@ pub unsafe extern "C" fn zirk_str_slice(
         .map(|string| unsafe { string.as_str() })
         .unwrap_or("");
     alloc_owned(&core_text::grapheme_slice(text, start, end, step))
+}
+
+/// Whether a bound written in `handle[start:end:step]` falls outside it, which
+/// the program answers by raising before it takes the slice.
+///
+/// # Safety
+///
+/// The handle must come from this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_str_slice_outside(
+    handle: *const c_void,
+    start: i64,
+    end: i64,
+    step: i64,
+) -> bool {
+    let text = unsafe { borrow(handle) }
+        .map(|string| unsafe { string.as_str() })
+        .unwrap_or("");
+    core_text::slice_outside(text, start, end, step)
 }
 
 /// The byte index of the first occurrence of `pat` in `handle`, or `-1`.

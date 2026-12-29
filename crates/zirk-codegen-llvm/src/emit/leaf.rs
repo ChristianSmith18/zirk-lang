@@ -58,6 +58,7 @@ pub(super) fn needs_no_check(
             | I::Unary { .. }
             | I::Binary { .. }
             | I::CheckedArithmetic { .. }
+            | I::IndexOutside { .. }
             | I::ArrayLength(_)
             | I::ListLength(_)
             | I::ArrayListLoad { .. }

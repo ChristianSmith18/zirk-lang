@@ -203,6 +203,7 @@ impl<'ctx> FunctionEmitter<'ctx, '_> {
             | I::Unary { .. }
             | I::Binary { .. }
             | I::CheckedArithmetic { .. }
+            | I::IndexOutside { .. }
             | I::IntCast(_)
             | I::WordCast(_)
             | I::FloatCast(_)

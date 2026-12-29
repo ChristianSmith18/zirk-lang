@@ -16,6 +16,10 @@ pub const SECRET_PAYLOAD_FIELD: &str = "__secret_payload";
 /// lists, reads, or serializes it.
 pub const CONCEALED_FIELD_TAG: u32 = u32::MAX;
 
+/// Set in the tag word of a field the JSON of its object leaves out. The tag
+/// is the low half of the word.
+pub const UNLISTED_FIELD_BIT: u64 = 1 << 32;
+
 /// The type tag a class descriptor gives a `Dynamic` field: the field holds a
 /// `Dynamic` box.
 pub const DYNAMIC_FIELD_TAG: u32 = u32::MAX - 2;

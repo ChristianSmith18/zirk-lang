@@ -462,6 +462,7 @@ fn value_field_nullable_nested_union_emits_recursive_gc_descriptor() {
     module.values.push(zirk_ir::ValueLayout {
         name: "Envelope".into(),
         fields: vec![zirk_ir::ObjectField {
+            unlisted: false,
             name: "payload".into(),
             ty: zirk_ir::IrType::Nullable(zirk_ir::Nullable::Union(inner_representation)),
         }],
@@ -478,6 +479,7 @@ fn value_field_nullable_nested_union_emits_recursive_gc_descriptor() {
         .iter()
         .enumerate()
         .map(|(index, ty)| zirk_ir::ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -526,6 +528,7 @@ fn union_gc_descriptor_guards_enum_nested_unions_by_discriminant() {
     module.enums.push(zirk_ir::EnumLayout {
         name: "PayloadChoice".into(),
         fields: vec![zirk_ir::ObjectField {
+            unlisted: false,
             name: "nested".into(),
             ty: zirk_ir::IrType::Union(inner_representation),
         }],
@@ -544,6 +547,7 @@ fn union_gc_descriptor_guards_enum_nested_unions_by_discriminant() {
         .iter()
         .enumerate()
         .map(|(index, ty)| zirk_ir::ObjectField {
+            unlisted: false,
             name: format!("payload{index}"),
             ty: *ty,
         })
@@ -1497,16 +1501,9 @@ fn an_array_access_and_a_loop_poll_call_nothing_while_all_is_well() {
     for symbol in ["@zirk_rt_array_element", "@zirk_rt_array_length"] {
         assert!(!body.contains(symbol), "`{symbol}` is not called:\n{body}");
     }
-    // The check is the module's own, inlined by an optimized build.
-    assert!(body.contains("call ptr @zirk.array.element"), "{body}");
-    let definition = ir
-        .find("define internal ptr @zirk.array.element(")
-        .expect("the check is defined");
-    let check = ir[definition..].split("\n}").next().expect("a whole body");
-    assert!(
-        check.contains("call void @zirk_rt_index_out_of_bounds"),
-        "{check}"
-    );
+    // The check is written in the function and raises ahead of the access.
+    assert!(body.contains("br i1 %index_outside"), "{body}");
+    assert!(body.contains("$raise$"), "{body}");
 }
 
 // --- Exact base-ten `Decimal` ---------------------------------------------
@@ -2915,6 +2912,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
             ValueLayout {
                 name: "NestedCapture".into(),
                 fields: vec![ObjectField {
+                    unlisted: false,
                     name: "text".into(),
                     ty: IrType::String,
                 }],
@@ -2922,6 +2920,7 @@ fn mutex_with_emits_runtime_adapter_result_and_rooted_nested_captures() {
             ValueLayout {
                 name: "Payload".into(),
                 fields: vec![ObjectField {
+                    unlisted: false,
                     name: "text".into(),
                     ty: IrType::String,
                 }],
@@ -3018,6 +3017,7 @@ fn mutex_new_emits_typed_allocation_and_roots_nested_payload_references() {
         values: vec![ValueLayout {
             name: "Payload".into(),
             fields: vec![ObjectField {
+                unlisted: false,
                 name: "text".into(),
                 ty: IrType::String,
             }],
@@ -3153,6 +3153,7 @@ fn borrowed_value_field_projection_emits_typed_gep_access() {
         values: vec![ValueLayout {
             name: "Payload".into(),
             fields: vec![ObjectField {
+                unlisted: false,
                 name: "count".into(),
                 ty: IrType::Int(IntWidth::I32),
             }],

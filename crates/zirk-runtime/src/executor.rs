@@ -1077,6 +1077,13 @@ impl Executor {
             tcb.pending_cancel = None;
             tcb.completion_sequence = Some(completion_sequence);
             tcb.state = state;
+            // Nobody joins a detached job. A cancelled one keeps its stack
+            // until shutdown: a native callback may still point into it.
+            if (background_job.is_some() || managed_handler_delivery.is_some())
+                && state != TaskState::Cancelled
+            {
+                tcb.result_consumed = true;
+            }
             let release_timer_reservation = std::mem::replace(&mut tcb.timer_reservation, false);
             (tcb.waiter.take(), release_timer_reservation)
         };
@@ -2133,6 +2140,22 @@ where
     F: FnOnce() -> usize + Send + 'static,
 {
     try_spawn(body).expect("executor task capacity exceeded")
+}
+
+/// Spawns a task whose result nobody takes, so that it is freed when it ends
+/// instead of waiting for a join until the executor stops.
+pub(crate) fn spawn_unjoined<F>(body: F) -> TaskId
+where
+    F: FnOnce() -> usize + Send + 'static,
+{
+    let task = spawn(body);
+    with_exec(|exec| {
+        exec.registry
+            .get_mut(task)
+            .expect("a task just spawned is registered")
+            .result_consumed = true;
+    });
+    task
 }
 
 /// Attempts task admission and reports capacity exhaustion explicitly.
@@ -3266,6 +3289,12 @@ pub fn in_task_context() -> bool {
     CURRENT_TASK.get().is_some()
 }
 
+/// How many tasks the running executor keeps, finished ones included.
+#[cfg(test)]
+pub(crate) fn registered_tasks() -> usize {
+    with_exec(|exec| exec.registry.live_ids().count())
+}
+
 /// Whether `target` has reached a terminal state. Safe to call on a stale id
 /// (returns `false`).
 pub fn is_done(target: TaskId) -> bool {
@@ -3731,7 +3760,7 @@ mod tests {
             )
             .expect("background task admission");
             yield_now();
-            assert!(is_done(task));
+            assert!(task_is_terminal(task));
             0
         });
 
@@ -4262,6 +4291,29 @@ mod tests {
 
         assert!(matches!(outcome, TaskOutcome::Value(1)));
         crate::collector::reset_state_for_tests();
+    }
+
+    #[test]
+    fn a_task_nobody_joins_is_freed_when_it_ends() {
+        let outcome = run(|| {
+            let before = registered_tasks();
+            for _ in 0..100 {
+                spawn_unjoined(|| 0);
+                let sleeping = spawn_unjoined(|| {
+                    sleep(60_000_000_000);
+                    0
+                });
+                spawn_background(|| 0).unwrap();
+                yield_now();
+                cancel_current(sleeping);
+                yield_now();
+                yield_now();
+            }
+            // The last one to end is freed by the next.
+            assert!(registered_tasks() <= before + 1, "{}", registered_tasks());
+            0
+        });
+        assert_eq!(outcome, 0);
     }
 
     #[test]

@@ -33,6 +33,7 @@ mod native_memory;
 mod strict_flow;
 mod testing;
 mod testing_declarations;
+mod throws;
 mod tuple_match;
 use std::fmt::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -2679,6 +2680,8 @@ struct HeldWalk {
     open: Vec<Base>,
     recursive: bool,
     declared: bool,
+    /// The value is a tuple, enum or union, which holds no collection.
+    no_collections: bool,
 }
 
 type KeyofMemo = RefCell<HashMap<(Type, Option<Type>, Option<u32>), Type>>;
@@ -3107,6 +3110,9 @@ struct Checker<'a> {
     /// Every place that was answered "this is `Clone`", asked again once all
     /// classes are known: see [`Self::revisit_clone_answers`].
     clone_answers: Vec<CloneAnswer>,
+    /// What implementations throw, against what they are allowed to, asked
+    /// once every class is linked.
+    throws_checks: Vec<throws::ThrowsCheck>,
     /// The inferred type of every expression, keyed by span. Lowering reads
     /// this to emit literals and operations at the width the context chose.
     expr_types: HashMap<Span, Type>,
@@ -4142,6 +4148,7 @@ impl<'a> Checker<'a> {
             native_clone: None,
             clone_cache: HashMap::new(),
             clone_answers: Vec::new(),
+            throws_checks: Vec::new(),
             expr_types: HashMap::new(),
             result_projections: HashMap::new(),
             preserve_result_exprs: HashSet::new(),
@@ -5103,6 +5110,7 @@ impl<'a> Checker<'a> {
         }
         self.validate_recursive_generic_specializations();
         self.revisit_clone_answers();
+        self.verify_implementation_throws();
 
         let suspend_summaries = self.build_suspend_summaries(program);
         let callable_capability_effects = self.build_capability_summaries(program);
@@ -7939,7 +7947,9 @@ impl<'a> Checker<'a> {
             | Base::Dependent(_)
             | Base::Pin(_)
             | Base::Instance(_)
-            | Base::Singleton(_) => true,
+            | Base::Singleton(_)
+            | Base::Object
+            | Base::Dynamic => true,
             // A union prints the member it holds.
             Base::Union(id) => self.unions[id as usize]
                 .iter()
@@ -10051,6 +10061,14 @@ impl<'a> Checker<'a> {
                 continue;
             }
 
+            self.require_throws_within(
+                &supplied.throws,
+                &method.throws,
+                supplied.span,
+                &method.name,
+                abstract_name.clone(),
+            );
+
             // An abstract class's requirement is signature-only: nothing is
             // replaced, so `#override` is unnecessary there — a warning, not
             // an obligation.
@@ -10259,6 +10277,9 @@ impl<'a> Checker<'a> {
         if self.invalid_json_codec_implementations.contains(&at) {
             return;
         }
+        if self.native_clone == Some(contract) {
+            self.require_clone_throws_nothing(Type::of(Base::Class(class)), at);
+        }
         let properties = self.contracts[contract as usize].properties.clone();
         let required = self.contracts[contract as usize].methods.clone();
         let contract_name = self.contracts[contract as usize].name.clone();
@@ -10444,6 +10465,14 @@ impl<'a> Checker<'a> {
         contract: &str,
         at: Span,
     ) {
+        self.require_throws_within(
+            &supplied.throws,
+            &required.throws,
+            supplied.span,
+            &supplied.name,
+            contract.to_string(),
+        );
+
         // Generic method parameter IDs are allocated independently for the
         // class and contract declarations. Compare signatures after mapping
         // each required method parameter onto its supplied counterpart.
@@ -13492,6 +13521,8 @@ impl<'a> Checker<'a> {
     /// expects something different, which is the one thing the base's type is
     /// supposed to promise.
     fn require_same_signature(&mut self, base: &MethodInfo, override_: &MethodInfo, at: Span) {
+        let owner = self.classes[base.owner as usize].name.clone();
+        self.require_throws_within(&override_.throws, &base.throws, at, &override_.name, owner);
         let same_params = base.params.len() == override_.params.len()
             && base
                 .params
@@ -18829,10 +18860,13 @@ impl<'a> Checker<'a> {
         if let Some(clone_id) = self.native_clone
             && constraint == Type::of(Base::Contract(clone_id))
         {
-            let mut in_progress = Vec::new();
-            let holds = self.is_clone_type(arg, &mut in_progress);
+            // Satisfying the bound calls nothing, so it throws nothing here.
+            let throws = self.pending_throws.len();
+            let holds = self.is_clone_value(arg);
+            self.pending_throws.truncate(throws);
             if holds {
                 self.claim_clone(arg, at);
+                self.require_clone_throws_nothing(arg, at);
             }
             return holds;
         }
@@ -21757,6 +21791,9 @@ impl<'a> Checker<'a> {
     fn cloneable_part(&mut self, ty: Type, walk: &mut HeldWalk) -> bool {
         let ty = ty.without_null();
         match ty.base {
+            Base::Array(_) | Base::List(_) | Base::Map(_) | Base::Set(_) if walk.no_collections => {
+                false
+            }
             Base::Array(id) => {
                 let element = self.array_types[id as usize];
                 self.cloneable_part(element, walk)
@@ -21834,6 +21871,22 @@ impl<'a> Checker<'a> {
         }
     }
 
+    /// Whether `value.clone()` is defined for `ty`. A tuple, enum or union
+    /// copies each class it holds with that class's own `clone()`, as a
+    /// collection does.
+    fn is_clone_value(&mut self, ty: Type) -> bool {
+        match ty.without_null().base {
+            Base::Tuple(_) | Base::Enum(_) | Base::EnumInstance(_) | Base::Union(_) => {
+                let mut walk = HeldWalk {
+                    no_collections: true,
+                    ..HeldWalk::default()
+                };
+                self.cloneable_part(ty, &mut walk) && !(walk.recursive && walk.declared)
+            }
+            _ => self.is_clone_type(ty, &mut Vec::new()),
+        }
+    }
+
     fn claim_clone(&mut self, ty: Type, at: Span) {
         self.clone_answers.push(CloneAnswer {
             ty,
@@ -21856,10 +21909,8 @@ impl<'a> Checker<'a> {
                 self.cloneable_in_collection(answer.ty)
             } else if let Base::Function(id) = answer.ty.base {
                 self.callable_is_clone(id, &mut Vec::new())
-            } else if matches!(answer.ty.base, Base::Tuple(_)) {
-                self.tuple_part_is_clone(answer.ty)
             } else {
-                self.is_clone_type(answer.ty, &mut Vec::new())
+                self.is_clone_value(answer.ty)
             };
             if holds || reported.contains(&answer.at) {
                 continue;
@@ -32197,8 +32248,7 @@ impl<'a> Checker<'a> {
                 Base::Enum(_) | Base::EnumInstance(_) | Base::Tuple(_) | Base::Union(_)
             )
         {
-            let mut in_progress = Vec::new();
-            if self.is_clone_type(object, &mut in_progress) {
+            if self.is_clone_value(object) {
                 self.claim_clone(object, field.name.span);
                 return object;
             }
@@ -35155,10 +35205,7 @@ impl<'a> Checker<'a> {
         if matches!(
             (object.base, field.name.name.as_str()),
             (Base::List(_), "add" | "insert" | "remove" | "pop")
-                | (
-                    Base::Array(_) | Base::List(_),
-                    "copy_from" | "sort_unstable"
-                )
+                | (Base::Array(_) | Base::List(_), "copy_from")
         ) && let Some((root_name, Mutability::Strict)) =
             self.root_binding_mutability(&field.object)
         {
@@ -35379,21 +35426,6 @@ impl<'a> Checker<'a> {
                 }
                 Some(Type::VOID)
             }
-            name @ ("sort" | "sort_unstable") => {
-                if !expr.args.is_empty() {
-                    self.sequence_wrong_arity(expr, name, 0);
-                }
-                if !element.is_unknown() && !has_natural_order(element) {
-                    self.error(
-                        codes::TYPE_MISMATCH,
-                        field.name.span,
-                        format!("`{name}` requires an element type with a natural ordering"),
-                        "use `sort_by` with an explicit comparator",
-                        None,
-                    );
-                }
-                Some(Type::VOID)
-            }
             "copy_from" => {
                 if expr.args.len() != 1 {
                     self.sequence_wrong_arity(expr, "copy_from", 1);
@@ -35402,26 +35434,6 @@ impl<'a> Checker<'a> {
                 self.expected_type = Some(object);
                 let source = self.check_expr(&expr.args[0].value);
                 self.check_replacement_source(object, source, expr.args[0].value.span());
-                Some(Type::VOID)
-            }
-            "sort_by" => {
-                if expr.args.len() != 1 {
-                    self.sequence_wrong_arity(expr, "sort_by", 1);
-                    return Some(Type::VOID);
-                }
-                let callback = self.check_expr(&expr.args[0].value);
-                let result = self.check_sequence_callback(
-                    callback,
-                    &[element, element],
-                    expr.args[0].value.span(),
-                    "sort_by",
-                );
-                self.require_sequence_return(
-                    result,
-                    Type::INT32,
-                    expr.args[0].value.span(),
-                    "sort_by",
-                );
                 Some(Type::VOID)
             }
             "first" | "last" => {
@@ -35935,7 +35947,7 @@ impl<'a> Checker<'a> {
                 if !expr.args.is_empty() {
                     self.sequence_wrong_arity(expr, "clone", 0);
                 }
-                if self.tuple_part_is_clone(object) {
+                if self.is_clone_value(object) {
                     self.claim_clone(object, field.name.span);
                 } else {
                     self.reject_clone_of(object, field.name.span);
@@ -35943,26 +35955,6 @@ impl<'a> Checker<'a> {
                 Some(object)
             }
             _ => None,
-        }
-    }
-
-    /// Whether a tuple, or an element of one, can be cloned. A type parameter
-    /// bounded by `Clone` can.
-    fn tuple_part_is_clone(&mut self, ty: Type) -> bool {
-        let ty = ty.without_null();
-        match ty.base {
-            Base::Unknown => true,
-            Base::Tuple(id) => self.tuple_types[id as usize]
-                .elements
-                .clone()
-                .into_iter()
-                .all(|element| self.tuple_part_is_clone(element)),
-            Base::Param(id) => self.native_clone.is_some_and(|clone| {
-                self.type_params[id as usize]
-                    .constraints
-                    .contains(&Type::of(Base::Contract(clone)))
-            }),
-            _ => self.is_clone_type(ty, &mut Vec::new()),
         }
     }
 
