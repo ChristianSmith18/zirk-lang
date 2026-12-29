@@ -1171,7 +1171,8 @@ fn is_browser_intrinsic(name: &str) -> bool {
     matches!(
         name,
         "zirk_rt_array_from_list"
-            | "zirk_rt_index_error_raised"
+            | "zirk_rt_slice_outside"
+            | "zirk_rt_insertion_outside"
             | "zirk_rt_map_sorted_keys"
             | "zirk_rt_set_sorted_elements"
     )
@@ -6949,8 +6950,20 @@ impl<'module> Interpreter<'module> {
             return self.execute_float_intrinsic(name, arguments, ty);
         }
         // The report of an uncaught exception names its class already.
-        if name == "zirk_rt_index_error_raised" {
-            return Ok(Value::Void);
+        if name == "zirk_rt_slice_outside" || name == "zirk_rt_insertion_outside" {
+            let number = |at| self.integer_from_value(arguments.get(at));
+            let length = number(0)?;
+            return Ok(Value::Boolean(if name == "zirk_rt_slice_outside" {
+                !zirk_runtime_core::collections::slice_bounds_inside(
+                    length,
+                    number(1)?,
+                    number(2)?,
+                    number(3)?,
+                )
+            } else {
+                zirk_runtime_core::collections::insertion_index(length as usize, number(1)?)
+                    .is_none()
+            }));
         }
         // No timer wait parks here, so there is nothing to count or wake.
         if is_timer_signal_extern(name) {

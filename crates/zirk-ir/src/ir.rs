@@ -3572,7 +3572,7 @@ pub enum InstKind {
 impl InstKind {
     /// Every variable this instruction names, whether it reads or writes it.
     /// There is no catch-all arm: a new instruction has to say.
-    pub(crate) fn slots(&self) -> Vec<SlotId> {
+    pub fn slots(&self) -> Vec<SlotId> {
         match self {
             InstKind::ProjectGlobalInit { value_slot, .. } => vec![*value_slot],
             InstKind::ProjectGlobalGet { out, .. } => vec![*out],

@@ -532,29 +532,39 @@ pub unsafe extern "C" fn zirk_rt_list_element(
     index: i64,
     elem_size: usize,
 ) -> *mut c_void {
+    let element = unsafe { zirk_rt_list_element_or_null(list, index, elem_size) };
+    if element.is_null() {
+        crate::failure::zirk_rt_index_out_of_bounds();
+    }
+    element
+}
+
+/// The element at `index`, or null when the list has none there.
+///
+/// # Safety
+///
+/// `list` must be a live list whose elements have `elem_size` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_list_element_or_null(
+    list: *mut c_void,
+    index: i64,
+    elem_size: usize,
+) -> *mut c_void {
     let length = unsafe { zirk_rt_list_length(list) };
     let Some(index) = zirk_runtime_core::collections::element_index(length, index) else {
-        crate::failure::zirk_rt_index_out_of_bounds();
+        return std::ptr::null_mut();
     };
     if !list.is_null() && unsafe { read_ptr(list, 0) } == crate::deque::deque_descriptor() {
-        let element = unsafe { crate::deque::zirk_rt_deque_element(list, index) };
-        if element.is_null() {
-            crate::failure::zirk_rt_index_out_of_bounds();
-        }
-        return element;
+        return unsafe { crate::deque::zirk_rt_deque_element(list, index) };
     }
     if !list.is_null()
         && unsafe { read_ptr(list, 0) } == crate::priority_queue::priority_queue_descriptor()
     {
-        let element = unsafe { crate::priority_queue::zirk_rt_priority_queue_element(list, index) };
-        if element.is_null() {
-            crate::failure::zirk_rt_index_out_of_bounds();
-        }
-        return element;
+        return unsafe { crate::priority_queue::zirk_rt_priority_queue_element(list, index) };
     }
     let data = unsafe { data_pointer(list) };
     if data.is_null() {
-        crate::failure::zirk_rt_index_out_of_bounds();
+        return std::ptr::null_mut();
     }
     unsafe { element_pointer(data, index, elem_size) }
 }
@@ -742,6 +752,18 @@ pub unsafe extern "C" fn zirk_rt_list_slice(
         unsafe { write_usize(slice, LENGTH_OFFSET, indices.len()) };
     }
     slice
+}
+
+/// Whether a written bound of `[start:end:step]` lies outside `length` elements.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_slice_outside(length: i64, start: i64, end: i64, step: i64) -> bool {
+    !zirk_runtime_core::collections::slice_bounds_inside(length, start, end, step)
+}
+
+/// Whether `index` is no position to insert at in a list of `length` elements.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_insertion_outside(length: i64, index: i64) -> bool {
+    zirk_runtime_core::collections::insertion_index(length as usize, index).is_none()
 }
 
 /// The first element and the length of an `Array` or a `List`.

@@ -1,7 +1,7 @@
 // A direct index outside a String, an Array or a List raises
 // IndexOutOfBoundsError, and so does a bound outside a String slice.
 import { stdout } from std.io;
-import { List } from std.collections;
+import { List, Map } from std.collections;
 
 fn read(values: Array<Int32>, at: Int64): Int32 {
     return values[at];
@@ -96,6 +96,65 @@ fn main(): Void {
         stdout.println("splice");
     }
     stdout.println(list.length);
+
+    // A written slice bound and a position to insert at are indexes too, and
+    // nothing is read or written past them.
+    try {
+        stdout.println(array[1:4].length);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println(e.message());
+    }
+    try {
+        stdout.println(list[-3:].length);
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("list slice");
+    }
+    try {
+        array[0:4] = [9, 9, 9, 9];
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("slice write");
+    }
+    try {
+        list.insert(3, "x");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("insert");
+    }
+    try {
+        list.insert(-3, "x");
+    } catch IndexOutOfBoundsError(e) {
+        stdout.println("insert from the end");
+    }
+    stdout.println(array[0]);
+    stdout.println(list.length);
+    list.insert(-2, "first");
+    list.insert(3, "last");
+    stdout.println(list[0] + list[3]);
+    stdout.println(array[3:].length);
+
+    mut step: Int64 = 0;
+    try {
+        stdout.println(array[::step].length);
+    } catch InvalidStepError(e) {
+        stdout.println(e.message());
+    }
+    try {
+        stdout.println(list[0:1:step].length);
+    } catch InvalidStepError(e) {
+        stdout.println("list step");
+    }
+    try {
+        stdout.println(text[::step]);
+    } catch InvalidStepError(e) {
+        stdout.println("string step");
+    }
+
+    mut ages: Map<String, Int32> = Map(("ann", 30), ("eve", 41));
+    stdout.println(ages["ann"]);
+    try {
+        stdout.println(ages["bob"]);
+    } catch LookupError(e) {
+        stdout.println(e.message());
+    }
 }
 
 main();
