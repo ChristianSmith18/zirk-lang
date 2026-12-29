@@ -33,6 +33,15 @@ no safe points for them. A value copies into the region; a
 still holds may not be captured (see
 [Transfer, Sharing, and Captures](17-transfer-sharing-and-captures.md)).
 
+Inside the region everything captured is immutable, as if held by
+`inmut::strict`; nothing has to be declared. A write to a captured value,
+directly or through a call, an element, a field or an alias, is a compile
+error. Return the new value from the region, use a `Mutex` or an `Atomic`, or
+work on a `clone()` made outside. The value is writable again after the region,
+unless another task can reach it while the region runs. The same rule covers
+`.parallel` adapters and `Parallel.each`, whose input and elements count as
+captured. Values captured by `Thread.run` stay immutable throughout the program.
+
 `parallel { }` may also be used where an expression is expected, and then
 types as its final expression:
 

@@ -20,6 +20,30 @@ The reverse acquisition is also restricted: `inmut::strict frozen = mutable`
 is invalid while the mutable alias remains accessible. This is an alias
 invariant, not merely a read-only view.
 
+The guarantee covers everything reached from the value, wherever it goes:
+elements, fields, loop variables, pattern and destructuring bindings, closures,
+parameters, and results. The compiler records which values each function,
+method, and constructor modifies, keeps, or returns. A strict value can only go
+where nothing modifies it. A function value whose body is not known counts as
+modifying what it receives. `clone()` gives an independent object when one has
+to change.
+
+```zirk
+fn shout(text: String): Void {
+    text[0] = "!";
+}
+
+inmut::strict name = "zirk";
+shout(name); // error: `shout` modifies its parameter `text`
+shout(name.clone()); // valid
+```
+
+The same holds for a value reached through an `inmut` binding: it can be bound
+as `inmut::strict` only when nothing writes to it.
+
+The check does not follow the order of execution, so a write that happens
+before the strict binding is rejected too.
+
 Prefer ordinary `inmut` for stable references to intentionally mutable services. Prefer `inmut::strict` for values passed across concurrency boundaries or treated as durable configuration.
 
 ---
