@@ -13774,3 +13774,18 @@ fn a_parallel_adapter_callback_does_not_capture_a_mutex() {
         "fn main(): Void {{ {setup} all.for_each((n: Int32): Void => {{ count.with((v: Int32): Int32 => v); }}); }}"
     ));
 }
+
+#[test]
+fn the_implicit_super_warning_suggests_super_only_when_the_base_declares_a_constructor() {
+    for (base, suggested) in [("", false), ("construct() {}", true)] {
+        let output = accepted_with_warnings(&format!(
+            "class Base {{ {base} }} class Child extends Base {{}} fn main(): Void {{ mut c = Child(); }}"
+        ));
+        assert!(output.contains(codes::IMPLICIT_SUPER.as_str()), "{output}");
+        assert_eq!(
+            output.contains("`super()` for clarity"),
+            suggested,
+            "{output}"
+        );
+    }
+}

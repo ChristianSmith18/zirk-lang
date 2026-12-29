@@ -32628,7 +32628,9 @@ impl<'a> Checker<'a> {
                             expr.span,
                             format!("implicit constructor of `{class_name}` calls `super()`"),
                             "the subclass declares no constructor",
-                            Some("write an explicit constructor and `super()` for clarity".into()),
+                            (!base_info.constructors.is_empty()).then(|| {
+                                "write an explicit constructor and `super()` for clarity".into()
+                            }),
                         );
                     }
                 }
