@@ -123,9 +123,11 @@ fails while another throwable propagates, the original remains primary and the
 cleanup error is appended to `suppressed`. Stack traces materialize lazily,
 carry source/generated/async context, omit locals and secrets, and have human
 and structured forms. An uncaught task exception fails its task; an uncaught
-`main` exception emits a diagnostic/trace and exits nonzero. Exceptions must be
-translated explicitly at C ABI, process, serialization, and other exception-
-free boundaries.
+`main` exception emits a diagnostic/trace and exits nonzero. The diagnostic
+names the exception's class and its `message()`; a `message()` that throws
+leaves the class alone, and nothing is called for a `StackOverflowError`.
+Exceptions must be translated explicitly at C ABI,
+process, serialization, and other exception-free boundaries.
 
 ## 4. Deterministic resources
 
@@ -249,8 +251,10 @@ OS-assigned port `0` is checked as an ephemeral bind request for the requested
 address.
 
 The manifest accepts the finite filesystem and process identifiers. The
-compiler-owned `std.fs`/`std.path` subset enforces exact path consent; process
-APIs remain unavailable and their identifiers do not create access.
+compiler-owned `std.fs`/`std.path` subset enforces exact path consent.
+`std.process` asks `process.execute` consent for the executable the program name
+resolves to, each argument, the directory it runs in and the variables set for
+it, before anything starts. The shell API under `process.shell` is not available.
 
 `native.call` covers `extern "C"` code. A package that declares or calls a
 native function without requiring it does not compile. The application's own

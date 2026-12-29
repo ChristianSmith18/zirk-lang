@@ -420,6 +420,17 @@ fn token_gap(
     ) {
         return "";
     }
+    // `spawn` also names a method, whose parentheses stay with it.
+    if matches!(next, LParen)
+        && matches!(previous, Keyword(zirk_lexer::Keyword::Spawn))
+        && (original_gap.is_empty()
+            || matches!(
+                before_previous,
+                Some(Dot | QuestionDot | Keyword(zirk_lexer::Keyword::Static))
+            ))
+    {
+        return "";
+    }
     if matches!(next, LParen) {
         return match previous {
             Keyword(
@@ -1405,6 +1416,12 @@ mod tests {
             .render()
             .contains("\n")
         );
+    }
+
+    #[test]
+    fn a_method_named_spawn_keeps_its_parentheses() {
+        let source = "class C {\n    spawn(): Void {\n        this.spawn();\n    }\n    static spawn(): Void { }\n}\n";
+        assert_eq!(format("test.zrk", source).unwrap(), source);
     }
 
     #[test]

@@ -80,3 +80,25 @@ pub extern "C" fn zirk_rt_system_exit(code: i32) {
     crate::terminal::restore_terminal();
     std::process::exit(code);
 }
+
+/// The next event of a loop over `shutdown_events`: 2 for an interrupt, 15 for
+/// a termination and 0 when the flow has ended. A loop receives one event, so
+/// asking after it (`delivered`) releases the task and ends the flow.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn zirk_rt_system_shutdown_signal(delivered: bool) -> i64 {
+    if delivered {
+        crate::executor::release_shutdown_signal();
+        return 0;
+    }
+    match crate::executor::wait_shutdown_signal() {
+        Some(2) => 2,
+        Some(_) => 15,
+        None => 0,
+    }
+}
+
+/// A loop over `shutdown_events` was left.
+#[unsafe(no_mangle)]
+pub extern "C-unwind" fn zirk_rt_system_signal_release() {
+    crate::executor::release_shutdown_signal();
+}

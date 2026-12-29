@@ -170,15 +170,10 @@ share class JSONStream {
     }
 
     private static bytes_of(text: String): Array<Byte> {
-        mut source = text.bytes();
-        mut bytes: Array<Byte> = Array(source.length);
-        mut index: UInt64 = 0;
-        while index < source.length {
-            bytes[index] = source[index];
-            index += 1;
-        }
-        return bytes;
+        return JSONStream.utf8_bytes_native(text);
     }
+
+    private static utf8_bytes_native(text: String): Array<Byte> { return []; }
 
     private static unit(): Void { return; }
 }

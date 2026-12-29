@@ -314,6 +314,23 @@ pub unsafe extern "C" fn zirk_rt_set_suppressed(
     entries.insert(tail, child);
 }
 
+/// The line the generated root task built for the exception that escaped
+/// `main`.
+static REPORT: Mutex<Option<String>> = Mutex::new(None);
+
+/// Keeps `line` for [`zirk_rt_uncaught_exception`]. It is built while the
+/// exception object is alive and reported once every task has finished.
+///
+/// # Safety
+///
+/// `line` must be a live `String` of this runtime.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_hold_uncaught_report(line: *const c_void) {
+    let line =
+        unsafe { crate::string::borrow(line) }.map(|line| unsafe { line.as_str() }.to_string());
+    *REPORT.lock().unwrap_or_else(PoisonError::into_inner) = line;
+}
+
 /// Reports an exception that escaped `main` uncaught and terminates
 /// (roadmap Phase 4b) — `docs/ERROR_RESOURCE_PERMISSION_SEMANTICS.md`
 /// section 3: "an uncaught `main` exception emits a diagnostic/trace and
@@ -324,7 +341,13 @@ pub unsafe extern "C" fn zirk_rt_set_suppressed(
 /// through — the same narrowing `stack_trace()`'s own empty stub already
 /// makes, for the same reason (rich diagnostics are a separate piece).
 #[unsafe(no_mangle)]
-pub extern "C" fn zirk_rt_uncaught_exception() -> ! {
+pub extern "C" fn zirk_rt_uncaught_exception() {
+    if let Some(line) = REPORT.lock().unwrap_or_else(PoisonError::into_inner).take() {
+        crate::failure::fatal(&line);
+    }
+    if !zirk_rt_has_pending_exception() {
+        return;
+    }
     if crate::stack_limit::is_stack_overflow(PENDING.with(|cell| cell.get())) {
         crate::failure::fatal("stack overflow: a `StackOverflowError` escaped `main` uncaught")
     }

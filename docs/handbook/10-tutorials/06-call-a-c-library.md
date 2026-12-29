@@ -9,29 +9,31 @@ The package manifest records the library, integrity, supported targets, ABI,
 linkage, and native-load permission. The raw declaration mirrors the header:
 
 ```zirk
-extern "C" fn checksum_update(
-    state: Pointer<ChecksumState>,
-    bytes: Pointer<UInt8>,
-    length: UIntSize,
-): CInt unsafe;
+extern "C" fn checksum_update(state: Pointer<UInt64>, byte: UInt8): Int32;
 ```
 
-Do not publish this declaration. Build a safe wrapper that owns the handle,
-validates bounds, creates a bounded view, pins only for the call, and translates
-the status:
+Do not publish this declaration. Build a safe wrapper that owns the state,
+passes a pointer to it only for the call, and translates the status:
 
 ```zirk
-share fn checksum(bytes: Bytes): Result<UInt64, ChecksumError> {
-    unsafe {
-        mut state = ChecksumState.create();
-        mut status = checksum_update(
-            state.pointer(),
-            bytes.native_view().pointer(),
-            bytes.length,
-        );
-        if status != 0 return Error(ChecksumError.Native(status));
-        return Ok(state.finish());
+extern "C" fn checksum_update(state: Pointer<UInt64>, byte: UInt8): Int32;
+
+enum ChecksumError { Native(status: Int32) }
+
+share fn checksum(bytes: Array<UInt8>): Result<UInt64, ChecksumError> {
+    mut state: UInt64 = 0;
+    mut status: Int32 = 0;
+    for byte in bytes {
+        unsafe {
+            commit {
+                status = checksum_update(Pointer.from (state), byte);
+            }
+        }
+        if status != 0 {
+            return Error(ChecksumError.Native(status));
+        }
     }
+    return Ok(state);
 }
 ```
 

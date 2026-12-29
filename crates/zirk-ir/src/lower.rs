@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
+mod process;
 mod system;
 mod testing;
 
@@ -57,6 +58,20 @@ struct FirstCleanupContext<'a> {
 
 /// Lowers a verified program into an IR module.
 pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
+    let has_entry = program
+        .functions
+        .iter()
+        .any(|function| function.name.name == ast::GENERATED_ENTRYPOINT);
+    lower_reporting(program, checked, has_entry)
+}
+
+/// Like [`lower`], with [`crate::UNCAUGHT_REPORT`] for a host that enters the
+/// module at a function of its own, as the browser does at `main`.
+pub fn lower_for_host(program: &ast::Program, checked: &CheckedProgram) -> Module {
+    lower_reporting(program, checked, true)
+}
+
+fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: bool) -> Module {
     // Specialization comes first (roadmap task 11.1, D5): one concrete copy
     // of a generic class per combination of type arguments the program
     // actually uses (`checked.generic_instances`, deduplicated by the
@@ -754,6 +769,11 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         .iter()
         .position(|&t| t == Type::of(Base::Int(SemaIntWidth::U8)))
         .map(|index| index as u32);
+    let array_u8_id = checked
+        .array_types
+        .iter()
+        .position(|&t| t == Type::of(Base::Int(SemaIntWidth::U8)))
+        .map(|index| index as u32);
     let list_u32_id = checked
         .list_types
         .iter()
@@ -804,6 +824,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
 
     module.externs.extend(temporal_library::externs());
     module.externs.extend(system::externs());
+    module.externs.extend(process::externs());
 
     module.externs.extend([
         ExternFn {
@@ -2725,6 +2746,14 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
         });
     }
 
+    if let Some(id) = array_u8_id {
+        module.externs.push(ExternFn {
+            name: "zirk_str_byte_array".to_string(),
+            params: vec![IrType::String],
+            return_type: IrType::Array(id),
+        });
+    }
+
     // One entry per `checked.fn_types` id, pushed first and in order so
     // `Base::Function(id)` and `IrType::Callable(id)` share the same number
     // (`Self::ir_type`'s own `Base::Function` arm relies on this).
@@ -3074,6 +3103,19 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
             enum_instance_base,
         );
         let function = lowering.run_native_raiser(name, class_id, &message, Span::empty(0));
+        module.functions.push(function);
+    }
+
+    // A module that is entered reports what escapes it.
+    if report && checked.native_exceptions.is_some() {
+        let lowering = FunctionLowering::new(
+            &mut module,
+            checked,
+            &declarations,
+            instance_base,
+            enum_instance_base,
+        );
+        let function = lowering.run_uncaught_report();
         module.functions.push(function);
     }
 
@@ -6335,6 +6377,9 @@ struct TryFrame {
     finally: Option<ast::Block>,
     /// Active lexical watch scopes at the start of the try body.
     watch_scope_depth: usize,
+    /// The frame is a loop over the shutdown events: leaving it releases the
+    /// task's hold on the shutdown.
+    releases_shutdown: bool,
     /// Push order relative to `unsafe_stack` frames (`FunctionLowering::next_scope_seq`,
     /// `fase-4e-unsafe-journal` design D2) — see
     /// `FunctionLowering::lower_pending_exception_dispatch`.
@@ -6855,6 +6900,19 @@ impl<'a> FunctionLowering<'a> {
         }
 
         operand
+    }
+
+    /// The UTF-8 bytes of a `String`, as the `Array<Byte>` type `returns`.
+    fn lower_text_byte_array(&mut self, text: &ast::Expr, returns: IrType, span: Span) -> Operand {
+        let text = self.lower_expr(text);
+        self.emit(
+            InstKind::Call {
+                callee: "zirk_str_byte_array".to_string(),
+                args: vec![text],
+            },
+            returns,
+            span,
+        )
     }
 
     /// Appends an instruction executed for its effect.
@@ -11832,6 +11890,22 @@ impl<'a> FunctionLowering<'a> {
             else_block: continue_block,
         });
 
+        // Below the loop's own depth: `break` and the end both reach
+        // `continue_block`, and a `return` or a throw runs the frame.
+        let observes_shutdown = self
+            .checked
+            .for_in_shutdown_events
+            .contains(&stmt.iterable.span());
+        if observes_shutdown {
+            let pushed_at = self.new_scope_seq();
+            self.try_stack.push(TryFrame {
+                catches: Vec::new(),
+                finally: None,
+                watch_scope_depth: self.watch_scopes.len(),
+                releases_shutdown: true,
+                pushed_at,
+            });
+        }
         self.loops.push(LoopTargets {
             break_to: continue_block,
             continue_to: header,
@@ -11857,6 +11931,10 @@ impl<'a> FunctionLowering<'a> {
         self.loops.pop();
 
         self.current = continue_block;
+        if observes_shutdown {
+            self.try_stack.pop();
+            self.release_shutdown(stmt.span);
+        }
         self.scopes.pop();
     }
 
@@ -11865,6 +11943,16 @@ impl<'a> FunctionLowering<'a> {
     /// (`Self::is_native_contract_name` on the checker side), so each is
     /// registered exactly once, unconditionally, before any program
     /// declaration is checked (task 6.9).
+    fn release_shutdown(&mut self, span: Span) {
+        self.emit_effect(
+            InstKind::Call {
+                callee: "zirk_rt_system_signal_release".to_string(),
+                args: Vec::new(),
+            },
+            span,
+        );
+    }
+
     fn native_contract_id(&self, name: &str) -> u32 {
         self.checked
             .contracts
@@ -11987,6 +12075,9 @@ impl<'a> FunctionLowering<'a> {
 
             match &scopes[index] {
                 Scope::Try(frame) => {
+                    if frame.releases_shutdown {
+                        self.release_shutdown(span);
+                    }
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
@@ -12995,7 +13086,10 @@ impl<'a> FunctionLowering<'a> {
                             span,
                         );
                     }
-                    if let Some(function) = system::externs().find(|f| f.name == callee) {
+                    if let Some(function) = system::externs()
+                        .chain(process::externs())
+                        .find(|f| f.name == callee)
+                    {
                         let args = self.lower_typed_args(&e.args, &function.params);
                         let kind = InstKind::Call {
                             callee: function.name,
@@ -13924,6 +14018,9 @@ impl<'a> FunctionLowering<'a> {
                     let semantic = self.checked.expr_types[&e.span];
                     let returns = self.ir_type(semantic);
                     return match binding.as_str() {
+                        "std.text.byte_array" => {
+                            self.lower_text_byte_array(&e.args[0].value, returns, span)
+                        }
                         binding if binding.starts_with("std.json.tape.") => {
                             let op = json_tape_op(binding);
                             // An argument may suspend or allocate, so each one
@@ -13950,6 +14047,7 @@ impl<'a> FunctionLowering<'a> {
                                 JsonTapeOp::Index => {
                                     "JSON Schema is invalid, unresolved, or exceeds conversion limits"
                                 }
+                                JsonTapeOp::WriteFinish => "value cannot be represented as JSON",
                                 _ => return made,
                             };
                             let absent = self.emit(InstKind::IsNull(made), IrType::Boolean, span);
@@ -15513,6 +15611,9 @@ impl<'a> FunctionLowering<'a> {
                                 returns,
                                 span,
                             )
+                        }
+                        "std.text.byte_array" => {
+                            self.lower_text_byte_array(&e.args[0].value, returns, span)
                         }
                         "std.http.response_text" => {
                             let IrType::Enum(enum_id) = returns else {
@@ -21840,6 +21941,7 @@ impl<'a> FunctionLowering<'a> {
                     catches: Vec::new(),
                     finally: Some(finally.clone()),
                     watch_scope_depth: self.watch_scopes.len(),
+                    releases_shutdown: false,
                     pushed_at,
                 });
             }
@@ -22704,6 +22806,7 @@ impl<'a> FunctionLowering<'a> {
             catches: Vec::new(),
             finally: finally.clone(),
             watch_scope_depth: self.watch_scopes.len(),
+            releases_shutdown: false,
             pushed_at,
         });
 
@@ -23693,6 +23796,140 @@ impl<'a> FunctionLowering<'a> {
             entry,
             span,
         }
+    }
+
+    /// The body of [`crate::UNCAUGHT_REPORT`]: takes the pending exception and
+    /// answers the line that reports it, its class and its `message()`. Both
+    /// engines run it. A `message()` that raises leaves the class alone, and
+    /// nothing is called for a `StackOverflowError`.
+    fn run_uncaught_report(mut self) -> Function {
+        let span = Span::empty(0);
+        let native = self
+            .checked
+            .native_exceptions
+            .expect("a program with an entry registers the exception hierarchy");
+        let throwable = self.throwable_object_id();
+        let throwable_ty = IrType::Object(throwable);
+        self.return_type = IrType::String;
+        let entry = self.new_block();
+        self.current = entry;
+        self.scopes.push(HashMap::new());
+
+        let exception = self.declare_slot("<uncaught>", throwable_ty, span);
+        let taken = self.emit(InstKind::TakePendingException, throwable_ty, span);
+        self.emit_effect(InstKind::Store(exception, taken), span);
+        let name = self.declare_slot("<uncaught name>", IrType::String, span);
+        let ask = self.new_block();
+
+        // The most derived first, so the first that matches is the class.
+        let mut classes = (0..self.module.objects.len() as u32)
+            .filter(|&id| {
+                self.module.objects[id as usize]
+                    .ancestors
+                    .contains(&throwable)
+                    && self
+                        .checked
+                        .classes
+                        .get(id as usize)
+                        .is_none_or(|class| class.kind != ast::ClassKind::Abstract)
+            })
+            .collect::<Vec<_>>();
+        classes
+            .sort_by_key(|&id| std::cmp::Reverse(self.module.objects[id as usize].ancestors.len()));
+
+        for id in classes {
+            let object = self.emit(InstKind::Load(exception), throwable_ty, span);
+            let is_one = self.emit(
+                InstKind::IsInstance {
+                    object,
+                    target_class: id,
+                },
+                IrType::Boolean,
+                span,
+            );
+            let matched = self.new_block();
+            let next = self.new_block();
+            self.terminate(Terminator::Branch {
+                condition: is_one,
+                then_block: matched,
+                else_block: next,
+            });
+            self.current = matched;
+            if id == native.stack_overflow {
+                let text = self.report_text(
+                    "stack overflow: a `StackOverflowError` escaped `main` uncaught",
+                    span,
+                );
+                self.terminate(Terminator::Return(Some(text)));
+            } else {
+                // A package prefixes the names of its classes.
+                let full = self.module.objects[id as usize].name.clone();
+                let short = full.rsplit('$').next().unwrap_or(&full);
+                let text = self.report_text(&format!("`{short}` escaped `main` uncaught"), span);
+                self.emit_effect(InstKind::Store(name, text), span);
+                self.terminate(Terminator::Jump(ask));
+            }
+            self.current = next;
+        }
+        let text = self.report_text("an exception escaped `main` uncaught", span);
+        self.terminate(Terminator::Return(Some(text)));
+
+        self.current = ask;
+        let message_index = self.checked.classes[native.throwable as usize]
+            .method("message")
+            .expect("`Throwable` declares `message`")
+            .index as u32;
+        let object = self.emit(InstKind::Load(exception), throwable_ty, span);
+        let message = self.emit(
+            InstKind::CallVirtual {
+                object,
+                index: message_index,
+                args: Vec::new(),
+            },
+            IrType::String,
+            span,
+        );
+        let held = self.spill(message, IrType::String, span);
+        let failed = self.emit(InstKind::HasPendingException, IrType::Boolean, span);
+        let bare = self.new_block();
+        let full = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: failed,
+            then_block: bare,
+            else_block: full,
+        });
+        self.current = bare;
+        self.emit(InstKind::TakePendingException, throwable_ty, span);
+        let text = self.emit(InstKind::Load(name), IrType::String, span);
+        self.terminate(Terminator::Return(Some(text)));
+
+        self.current = full;
+        let text = self.emit(InstKind::Load(name), IrType::String, span);
+        let separator = self.report_text(": ", span);
+        let message = self.emit(InstKind::Load(held), IrType::String, span);
+        let line = self.emit(
+            InstKind::ConcatParts(vec![text, separator, message]),
+            IrType::String,
+            span,
+        );
+        self.terminate(Terminator::Return(Some(line)));
+
+        self.scopes.pop();
+        Function {
+            name: crate::UNCAUGHT_REPORT.to_string(),
+            params: Vec::new(),
+            return_type: IrType::String,
+            gc_roots: gc_roots(self.module, &self.slots),
+            slots: self.slots,
+            blocks: self.blocks,
+            entry,
+            span,
+        }
+    }
+
+    fn report_text(&mut self, text: &str, span: Span) -> Operand {
+        let text = self.module.intern_string(text);
+        self.emit(InstKind::ConstString(text), IrType::String, span)
     }
 
     /// Raises `StackOverflowError` when the running stack cannot take this
@@ -25076,6 +25313,9 @@ impl<'a> FunctionLowering<'a> {
                     // further out, exactly as it would on any other exit
                     // from this `try`.
                     self.close_watch_scopes_from(frame.watch_scope_depth, span);
+                    if frame.releases_shutdown {
+                        self.release_shutdown(span);
+                    }
                     self.lower_finally_block(&frame.finally);
                 }
                 Scope::Unsafe(frame) => {
@@ -26191,6 +26431,7 @@ impl<'a> FunctionLowering<'a> {
             catches: catches.clone(),
             finally: stmt.finally.clone(),
             watch_scope_depth: self.watch_scopes.len(),
+            releases_shutdown: false,
             pushed_at,
         });
         self.lower_block(&stmt.body);
@@ -44578,6 +44819,18 @@ fn json_tape_op(binding: &str) -> JsonTapeOp {
         "length" => JsonTapeOp::Length,
         "kind" => JsonTapeOp::Kind,
         "text" => JsonTapeOp::Text,
+        "write_new" => JsonTapeOp::WriteNew,
+        "write_open" => JsonTapeOp::WriteOpen,
+        "write_close" => JsonTapeOp::WriteClose,
+        "write_key" => JsonTapeOp::WriteKey,
+        "write_null" => JsonTapeOp::WriteNull,
+        "write_boolean" => JsonTapeOp::WriteBoolean,
+        "write_signed" => JsonTapeOp::WriteSigned,
+        "write_unsigned" => JsonTapeOp::WriteUnsigned,
+        "write_float" => JsonTapeOp::WriteFloat,
+        "write_text" => JsonTapeOp::WriteText,
+        "write_value" => JsonTapeOp::WriteValue,
+        "write_finish" => JsonTapeOp::WriteFinish,
         name => match name.strip_prefix("fits_") {
             Some(name) => JsonTapeOp::Fits(width(name)),
             None => JsonTapeOp::Integer(width(name)),

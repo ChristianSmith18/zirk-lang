@@ -312,11 +312,9 @@ fn main(): Void {
 main();
 "#,
     );
-    assert!(
-        run.stdout.contains("credentials: <redacted>"),
-        "{}",
-        run.stdout
-    );
+    // The text of a class leaves its private fields out; `run` checks that the
+    // secret appears nowhere.
+    assert!(run.stdout.starts_with("HTTPProxy("), "{}", run.stdout);
     assert!(!run.stdout.contains("sent"), "{}", run.stdout);
 }
 

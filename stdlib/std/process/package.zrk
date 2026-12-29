@@ -1,0 +1,335 @@
+package std.process;
+
+// Programs are started without a shell: the executable and each argument stay
+// apart, and `process.execute` consent names exactly what runs.
+
+share enum ProcessError {
+    PermissionDenied,
+    NotFound,
+    InvalidArgument,
+    StartFailed,
+    TimedOut,
+    // A captured stream passed its limit.
+    OutputLimit,
+    // Captured output that is not text.
+    InvalidEncoding,
+    Unsupported,
+    Closed,
+}
+
+// The runtime functions behind what follows. The package does not share them.
+class ProcessLeaves {
+    static command_native(program: String): Int64 { return 0; }
+
+    static argument_native(handle: Int64, argument: String): Void { }
+
+    static variable_native(handle: Int64, name: String, value: String): Void { }
+
+    static directory_native(handle: Int64, directory: String): Void { }
+
+    static options_native(
+        handle: Int64,
+        capture_limit: Int64,
+        timeout_nanos: Int64,
+        clear_environment: Boolean,
+        null_input: Boolean,
+    ): Void { }
+
+    static start_native(handle: Int64): Int64 { return 7; }
+
+    static poll_native(handle: Int64): Int64 { return 8; }
+
+    static exit_code_native(handle: Int64): Int64 { return -1; }
+
+    static signal_native(handle: Int64): Int64 { return 0; }
+
+    static output_length_native(handle: Int64, stream: Int64): Int64 { return 0; }
+
+    static output_byte_native(handle: Int64, stream: Int64, index: Int64): Byte { return 0; }
+
+    static output_is_text_native(handle: Int64, stream: Int64): Boolean { return true; }
+
+    static output_text_native(handle: Int64, stream: Int64): String { return ""; }
+
+    static send_native(handle: Int64, force: Boolean): Int64 { return 8; }
+
+    static release_native(handle: Int64): Void { }
+
+    static error(code: Int64): ProcessError {
+        return match code {
+            1 => ProcessError.PermissionDenied;
+            2 => ProcessError.NotFound;
+            3 => ProcessError.InvalidArgument;
+            4 => ProcessError.StartFailed;
+            5 => ProcessError.TimedOut;
+            6 => ProcessError.OutputLimit;
+            7 => ProcessError.Unsupported;
+            _ => ProcessError.Closed;
+        };
+    }
+
+    static output(handle: Int64, stream: Int64): List<Byte> {
+        mut bytes: List<Byte> = [];
+        mut index: Int64 = 0;
+        inmut count: Int64 = ProcessLeaves.output_length_native(handle, stream);
+        while index < count {
+            bytes.add(ProcessLeaves.output_byte_native(handle, stream, index));
+            index = index + 1;
+        }
+        return bytes;
+    }
+}
+
+// How a program ended. A nonzero status is a result, not an error.
+share class ProcessResult {
+    // Null when a signal ended the program.
+    inmut exit_code: Int64?;
+    inmut signal: Int64?;
+    inmut success: Boolean;
+    // Empty unless the command captured its output.
+    inmut stdout: List<Byte>;
+    inmut stderr: List<Byte>;
+    private inmut stdout_lossy: String;
+    private inmut stderr_lossy: String;
+    private inmut stdout_is_text: Boolean;
+    private inmut stderr_is_text: Boolean;
+
+    private construct(handle: Int64) {
+        inmut code: Int64 = ProcessLeaves.exit_code_native(handle);
+        inmut number: Int64 = ProcessLeaves.signal_native(handle);
+        mut status: Int64? = null;
+        if code >= 0 {
+            status = code;
+        }
+        mut ended_by: Int64? = null;
+        if number != 0 {
+            ended_by = number;
+        }
+        this.exit_code = status;
+        this.signal = ended_by;
+        this.success = code == 0;
+        this.stdout = ProcessLeaves.output(handle, 0);
+        this.stderr = ProcessLeaves.output(handle, 1);
+        this.stdout_lossy = ProcessLeaves.output_text_native(handle, 0);
+        this.stderr_lossy = ProcessLeaves.output_text_native(handle, 1);
+        this.stdout_is_text = ProcessLeaves.output_is_text_native(handle, 0);
+        this.stderr_is_text = ProcessLeaves.output_is_text_native(handle, 1);
+    }
+
+    stdout_text(): Result<String, ProcessError> {
+        if this.stdout_is_text {
+            return Ok(this.stdout_lossy);
+        }
+        return Error(ProcessError.InvalidEncoding);
+    }
+
+    stderr_text(): Result<String, ProcessError> {
+        if this.stderr_is_text {
+            return Ok(this.stderr_lossy);
+        }
+        return Error(ProcessError.InvalidEncoding);
+    }
+
+    stdout_text_lossy(): String {
+        return this.stdout_lossy;
+    }
+
+    stderr_text_lossy(): String {
+        return this.stderr_lossy;
+    }
+}
+
+// A started program. Closing it ends a program that still runs and reaps it.
+share class ChildProcess implements Resource<Error> {
+    private inmut handle: Int64;
+    private mut closed: Boolean;
+
+    private construct(handle: Int64) {
+        this.handle = handle;
+        this.closed = false;
+    }
+
+    // Waits without blocking other tasks.
+    wait(): Result<ProcessResult, ProcessError> {
+        while true {
+            inmut status: Int64 = ProcessLeaves.poll_native(this.handle);
+            if status == 0 {
+                return Ok(ProcessResult(this.handle));
+            }
+            if status > 0 {
+                return Error(ProcessLeaves.error(status));
+            }
+            Timer.sleep(if status == -2 { 1ms } else { 5ms });
+        }
+        return Error(ProcessError.Closed);
+    }
+
+    // Asks the program to end.
+    terminate(): Result<Void, ProcessError> {
+        return this.send(false);
+    }
+
+    kill(): Result<Void, ProcessError> {
+        return this.send(true);
+    }
+
+    close(): Result<Void, Error> {
+        if ! this.closed {
+            this.closed = true;
+            ProcessLeaves.release_native(this.handle);
+        }
+        return Ok(this.nothing());
+    }
+
+    is_closed(): Boolean {
+        return this.closed;
+    }
+
+    private send(force: Boolean): Result<Void, ProcessError> {
+        inmut status: Int64 = ProcessLeaves.send_native(this.handle, force);
+        if status == 0 {
+            return Ok(this.nothing());
+        }
+        return Error(ProcessLeaves.error(status));
+    }
+
+    private nothing(): Void {
+        return;
+    }
+}
+
+share class Command {
+    private inmut program: String;
+    private inmut arguments: List<String>;
+    private inmut names: List<String>;
+    private inmut values: List<String>;
+    private mut directory: String?;
+    private mut limit: Int64;
+    private mut deadline: Duration?;
+    private mut cleared: Boolean;
+    private mut no_input: Boolean;
+
+    construct(program: String) {
+        this.program = program;
+        this.arguments = [];
+        this.names = [];
+        this.values = [];
+        this.directory = null;
+        this.limit = -1;
+        this.deadline = null;
+        this.cleared = false;
+        this.no_input = false;
+    }
+
+    arg(argument: String): Command {
+        this.arguments.add(argument);
+        return this;
+    }
+
+    args(arguments: List<String>): Command {
+        for argument in arguments {
+            this.arguments.add(argument);
+        }
+        return this;
+    }
+
+    env(name: String, value: String): Command {
+        this.names.add(name);
+        this.values.add(value);
+        return this;
+    }
+
+    // Starts from no variables but the ones given with `env`.
+    clear_environment(): Command {
+        this.cleared = true;
+        return this;
+    }
+
+    current_directory(directory: String): Command {
+        this.directory = directory;
+        return this;
+    }
+
+    // The program reads no input instead of this program's.
+    null_input(): Command {
+        this.no_input = true;
+        return this;
+    }
+
+    // Keeps standard output and error, up to 1 MiB each.
+    capture(): Command {
+        return this.capture_limit(1048576);
+    }
+
+    capture_limit(bytes: Int64): Command {
+        this.limit = 0;
+        if bytes > 0 {
+            this.limit = bytes;
+        }
+        return this;
+    }
+
+    timeout(limit: Duration): Command {
+        this.deadline = limit;
+        return this;
+    }
+
+    spawn(): Result<ChildProcess, ProcessError> {
+        inmut handle: Int64 = ProcessLeaves.command_native(this.program);
+        for argument in this.arguments {
+            ProcessLeaves.argument_native(handle, argument);
+        }
+        mut index: Int64 = 0;
+        while index < this.names.length {
+            ProcessLeaves.variable_native(handle, this.names[index], this.values[index]);
+            index = index + 1;
+        }
+        inmut directory: String? = this.directory;
+        if directory != null {
+            ProcessLeaves.directory_native(handle, directory);
+        }
+        mut nanos: Int64 = -1;
+        inmut deadline: Duration? = this.deadline;
+        if deadline != null {
+            nanos = deadline.whole_nanoseconds();
+            if nanos < 0 {
+                nanos = 0;
+            }
+        }
+        ProcessLeaves.options_native(handle, this.limit, nanos, this.cleared, this.no_input);
+        inmut status: Int64 = ProcessLeaves.start_native(handle);
+        if status == 0 {
+            return Ok(ChildProcess(handle));
+        }
+        return Error(ProcessLeaves.error(status));
+    }
+
+    // Starts the program and waits for it.
+    run(): Result<ProcessResult, ProcessError> {
+        match this.spawn() with child {
+            Ok(child) => {
+                return child.wait();
+            }
+            Error(error) => {
+                return Error(error);
+            }
+        };
+        return Error(ProcessError.Closed);
+    }
+}
+
+share class Process {
+    static command(program: String): Command {
+        return Command(program);
+    }
+
+    // Runs `program` with this program's input, output and error.
+    static run(program: String, arguments: List<String>): Result<ProcessResult, ProcessError> {
+        return Command(program).args(arguments).run();
+    }
+
+    // Starts `program` the same way and hands back the running child.
+    static spawn(program: String, arguments: List<String>): Result<ChildProcess, ProcessError> {
+        return Command(program).args(arguments).spawn();
+    }
+}

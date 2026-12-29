@@ -286,6 +286,21 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_period_scale_ok",
     "zirk_rt_period_scale_value",
     "zirk_rt_period_to_string",
+    "zirk_rt_process_argument",
+    "zirk_rt_process_command",
+    "zirk_rt_process_directory",
+    "zirk_rt_process_exit_code",
+    "zirk_rt_process_options",
+    "zirk_rt_process_output_byte",
+    "zirk_rt_process_output_is_text",
+    "zirk_rt_process_output_length",
+    "zirk_rt_process_output_text",
+    "zirk_rt_process_poll",
+    "zirk_rt_process_release",
+    "zirk_rt_process_send",
+    "zirk_rt_process_signal",
+    "zirk_rt_process_start",
+    "zirk_rt_process_variable",
     "zirk_rt_render_path_contains",
     "zirk_rt_render_path_extend",
     "zirk_rt_set_sorted_elements",
@@ -298,6 +313,8 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_system_executable",
     "zirk_rt_system_exit",
     "zirk_rt_system_process_id",
+    "zirk_rt_system_shutdown_signal",
+    "zirk_rt_system_signal_release",
     "zirk_rt_system_target_abi",
     "zirk_rt_system_target_arch",
     "zirk_rt_system_target_os",
@@ -372,6 +389,7 @@ const RUNTIME_EXTERNS: &[&str] = &[
     "zirk_rt_zoned_datetime_parse_value",
     "zirk_rt_zoned_datetime_with_zone",
     "zirk_rt_zoned_datetime_zone",
+    "zirk_str_byte_array",
     "zirk_str_byte_length",
     "zirk_str_bytes",
     "zirk_str_chars",
@@ -409,22 +427,132 @@ pub fn is_runtime_extern(name: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::collections::BTreeSet;
+    use std::path::{Path, PathBuf};
 
     #[test]
-    fn every_runtime_symbol_lowering_names_is_listed() {
-        assert!(RUNTIME_EXTERNS.is_sorted());
-        for source in [include_str!("lower.rs"), include_str!("atomic.rs")] {
-            let named = source
-                .split('"')
-                .skip(1)
-                .filter(|text| text.starts_with("zirk_"))
-                .filter(|text| text.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'));
-            for name in named {
-                assert!(
-                    name == "zirk_rt_native_call_check" || is_runtime_extern(name),
-                    "`{name}` is missing from RUNTIME_EXTERNS"
-                );
+    fn the_list_is_sorted_as_its_lookup_needs() {
+        assert!(RUNTIME_EXTERNS.is_sorted_by(|a, b| a < b));
+    }
+
+    /// Runtime functions whose names a `format!` in lowering also spells, but
+    /// that are not externs: code generation calls them itself. The native-call
+    /// check is here because only the consumer may add it.
+    const NOT_DECLARED_BY_LOWERING: &[&str] = &[
+        "zirk_rt_json_write_value",
+        "zirk_rt_list_remove_value",
+        "zirk_rt_native_call_check",
+        "zirk_str_compare",
+        "zirk_str_concat",
+        "zirk_str_concat_many",
+        "zirk_str_eq",
+        "zirk_str_frame_concat",
+        "zirk_str_frame_concat_many",
+        "zirk_str_frame_from_i64",
+        "zirk_str_frame_from_u64",
+        "zirk_str_from_bool",
+        "zirk_str_from_f32",
+        "zirk_str_from_f64",
+        "zirk_str_from_i128",
+        "zirk_str_from_i16",
+        "zirk_str_from_i32",
+        "zirk_str_from_i64",
+        "zirk_str_from_i8",
+        "zirk_str_from_u128",
+        "zirk_str_from_u16",
+        "zirk_str_from_u32",
+        "zirk_str_from_u64",
+        "zirk_str_from_u8",
+        "zirk_str_from_utf8",
+        "zirk_str_grapheme_len_at",
+        "zirk_str_grapheme_offset",
+        "zirk_str_grapheme_slice",
+        "zirk_str_hash",
+        "zirk_str_is_ascii",
+        "zirk_str_repeat",
+    ];
+
+    /// Externs that code generation replaces with an intrinsic, so the runtime
+    /// exports no function for them.
+    const WITHOUT_AN_EXPORT: &[&str] = &["zirk_float_powf"];
+
+    fn sources(directory: &Path, found: &mut Vec<(PathBuf, String)>) {
+        for entry in std::fs::read_dir(directory).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                sources(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let text = std::fs::read_to_string(&path).unwrap();
+                found.push((path, text));
             }
+        }
+    }
+
+    /// Whether `name` is what `template` formats, each `{..}` standing for at
+    /// least one character.
+    fn formats(template: &str, name: &str) -> bool {
+        let Some((head, rest)) = template.split_once('{') else {
+            return template == name;
+        };
+        let tail = rest.split_once('}').map_or("", |(_, tail)| tail);
+        name.strip_prefix(head)
+            .is_some_and(|name| (1..=name.len()).any(|taken| formats(tail, &name[taken..])))
+    }
+
+    /// Every symbol lowering can spell, against every function the runtime has.
+    #[test]
+    fn every_runtime_symbol_lowering_can_emit_is_listed() {
+        assert!(RUNTIME_EXTERNS.is_sorted());
+        let crates = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let mut runtime = Vec::new();
+        sources(&crates.join("zirk-runtime/src"), &mut runtime);
+        sources(&crates.join("zirk-runtime-core/src"), &mut runtime);
+        let exported: BTreeSet<&str> = runtime
+            .iter()
+            .flat_map(|(_, text)| text.split(|c: char| !c.is_ascii_alphanumeric() && c != '_'))
+            .filter(|word| word.starts_with("zirk_") && !word.ends_with('_'))
+            .collect();
+
+        let mut lowering = Vec::new();
+        sources(&crates.join("zirk-ir/src"), &mut lowering);
+        let spelled: Vec<&str> = lowering
+            .iter()
+            .filter(|(path, _)| !path.ends_with("runtime_externs.rs"))
+            .flat_map(|(_, text)| text.split('"').skip(1))
+            .filter(|text| text.starts_with("zirk_"))
+            .filter(|text| {
+                text.bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"_{}".contains(&b))
+            })
+            .collect();
+        // A temporal member is named once and declared as `_ok` and `_value`.
+        let emits = |name: &str| {
+            spelled.iter().any(|text| {
+                formats(text, name)
+                    || ["_ok", "_value"]
+                        .iter()
+                        .any(|suffix| name.strip_suffix(suffix) == Some(*text))
+            })
+        };
+
+        for name in &exported {
+            assert!(
+                !emits(name) || NOT_DECLARED_BY_LOWERING.contains(name) || is_runtime_extern(name),
+                "`{name}` is missing from RUNTIME_EXTERNS"
+            );
+        }
+        for name in RUNTIME_EXTERNS {
+            assert!(
+                exported.contains(name) || WITHOUT_AN_EXPORT.contains(name),
+                "the runtime has no `{name}`"
+            );
+            assert!(emits(name), "lowering never names `{name}`");
+        }
+        for name in WITHOUT_AN_EXPORT {
+            assert!(
+                is_runtime_extern(name),
+                "`{name}` is missing from RUNTIME_EXTERNS"
+            );
         }
     }
 }

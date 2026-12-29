@@ -541,6 +541,124 @@ fn json_codec_encode_code(
     Some(())
 }
 
+/// Writes the statements that add the value `input` to the document of
+/// `__json_writer`. It gives the text that `json_codec_encode_code` leads to.
+fn json_codec_write_code(
+    reference: &TypeRef,
+    input: &str,
+    generated_types: &HashSet<String>,
+    generated_enums: &HashMap<String, EnumDecl>,
+    output: &mut String,
+    next_id: &mut u32,
+) -> Option<()> {
+    let id = *next_id;
+    *next_id += 1;
+    let mut write = |reference: &TypeRef, input: &str, output: &mut String| {
+        json_codec_write_code(
+            reference,
+            input,
+            generated_types,
+            generated_enums,
+            output,
+            next_id,
+        )
+    };
+    let call = |name: &str, arguments: &str| {
+        format!("_ = JSON.__codec_write_{name}(__json_writer{arguments});\n")
+    };
+    if reference.nullable {
+        let mut inner = reference.clone();
+        inner.nullable = false;
+        let inner_type = json_codec_type_source(&inner)?;
+        let unwrapped = format!("__json_unwrapped_{id}");
+        output.push_str(&format!(
+            "if {input} == null {{\n{}}} else {{\n\
+             inmut {unwrapped}: {inner_type} = JSON.unwrap_nullable<{inner_type}>({input});\n",
+            call("null", "")
+        ));
+        write(&inner, &unwrapped, output)?;
+        output.push_str("}\n");
+        return Some(());
+    }
+    if matches!(reference.name.as_str(), "List" | "Array" | "Set") && reference.arguments.len() == 1
+    {
+        let item = format!("__json_item_{id}");
+        output.push_str(&call("open", ", false"));
+        output.push_str(&format!("for {item} in {input} {{\n"));
+        write(&reference.arguments[0], &item, output)?;
+        output.push_str(&format!("}}\n{}", call("close", ", false")));
+        return Some(());
+    }
+    if reference.name == "Map" && reference.arguments.len() == 2 {
+        let entry = format!("__json_entry_{id}");
+        output.push_str(&call("open", ", false"));
+        output.push_str(&format!("for {entry} in {input}.entries() {{\n"));
+        output.push_str(&call("open", ", false"));
+        write(&reference.arguments[0], &format!("{entry}[0]"), output)?;
+        write(&reference.arguments[1], &format!("{entry}[1]"), output)?;
+        output.push_str(&call("close", ", false"));
+        output.push_str(&format!("}}\n{}", call("close", ", false")));
+        return Some(());
+    }
+    if let Some(enum_decl) = generated_enums
+        .get(&reference.name)
+        .and_then(|declaration| json_codec_enum_instance(reference, declaration))
+    {
+        if enum_decl
+            .variants
+            .iter()
+            .all(|variant| variant.associated.is_empty())
+        {
+            output.push_str(&call("text", &format!(", {input}.name")));
+            return Some(());
+        }
+        output.push_str(&format!("match {input} {{\n"));
+        for variant in &enum_decl.variants {
+            let name = &variant.name.name;
+            let bindings: Vec<_> = (0..variant.associated.len())
+                .map(|index| format!("__json_payload_{id}_{index}"))
+                .collect();
+            let pattern = if bindings.is_empty() {
+                format!("{}.{name}", reference.name)
+            } else {
+                format!("{}.{name}({})", reference.name, bindings.join(", "))
+            };
+            output.push_str(&format!("{pattern} => {{\n"));
+            output.push_str(&call("open", ", true"));
+            output.push_str(&call("key", ", \"$variant\""));
+            output.push_str(&call("text", &format!(", \"{name}\"")));
+            if !bindings.is_empty() {
+                output.push_str(&call("key", ", \"$payload\""));
+                output.push_str(&call("open", ", true"));
+                for (field, binding) in variant.associated.iter().zip(&bindings) {
+                    output.push_str(&call("key", &format!(", \"{}\"", field.name.name)));
+                    write(&field.ty, binding, output)?;
+                }
+                output.push_str(&call("close", ", true"));
+            }
+            output.push_str(&call("close", ", true"));
+            output.push_str("}\n");
+        }
+        output.push_str("}\n");
+        return Some(());
+    }
+    output.push_str(&match reference.name.as_str() {
+        "String" => call("text", &format!(", {input}")),
+        "Char" => call("text", &format!(", {input}.to_string()")),
+        "Boolean" => call("boolean", &format!(", {input}")),
+        "Int8" | "Int16" | "Int32" | "Int64" => call("signed", &format!(", {input} as Int64")),
+        "UInt8" | "UInt16" | "UInt32" | "UInt64" => {
+            call("unsigned", &format!(", {input} as UInt64"))
+        }
+        "Float32" | "Float64" => call("float", &format!(", {input} as Float64")),
+        name if generated_types.contains(name) => {
+            format!("{name}.__encode_into(__json_writer, {input});\n")
+        }
+        _ => call("value", &format!(", {input}")),
+    });
+    Some(())
+}
+
 /// `members` with every nested intersection replaced by its own members,
 /// without repetitions.
 pub fn flatten_intersection(intersections: &[Vec<Base>], members: &[Base]) -> Vec<Base> {
@@ -1429,6 +1547,9 @@ pub struct CheckedProgram {
     /// `for ... in` loops whose source is itself an `Iterator<T>`: the loop
     /// advances it directly instead of asking it for an iterator.
     pub for_in_iterators: std::collections::HashSet<Span>,
+    /// Loops over `std.system`'s shutdown events, which release their task when
+    /// they are left.
+    pub for_in_shutdown_events: std::collections::HashSet<Span>,
     /// Which `Base::EnumInstance` a generic enum's variant construction
     /// resolved to (`Iteration.Item(value: v)`), keyed by the call's span —
     /// an id into `enum_instances`. The `implements`/construction
@@ -1562,6 +1683,15 @@ impl CheckedProgram {
             share: true,
         }
     }
+}
+
+/// Where the code on the far side of a capture boundary runs.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Boundary {
+    /// A task of the executor that owns the captured values.
+    SameExecutor,
+    /// Another operating system thread.
+    OtherThread,
 }
 
 struct OwnershipDeriver<'a> {
@@ -2921,6 +3051,10 @@ struct Checker<'a> {
     /// See [`CheckedProgram::for_in_iteration`].
     for_in_iteration: HashMap<Span, u32>,
     for_in_iterators: HashSet<Span>,
+    for_in_shutdown_events: HashSet<Span>,
+    /// Classes of the bundled packages that are built from a runtime handle
+    /// by constructors that are all private: only the package builds them.
+    sealed_constructors: HashSet<u32>,
     /// See [`CheckedProgram::variant_constructions`].
     variant_constructions: HashMap<Span, u32>,
     /// See [`CheckedProgram::native_result`].
@@ -4031,6 +4165,8 @@ impl<'a> Checker<'a> {
             native_resource_failure: None,
             for_in_iteration: HashMap::new(),
             for_in_iterators: HashSet::new(),
+            for_in_shutdown_events: HashSet::new(),
+            sealed_constructors: HashSet::new(),
             variant_constructions: HashMap::new(),
             pointer_types: Vec::new(),
             weak_types: Vec::new(),
@@ -4493,6 +4629,7 @@ impl<'a> Checker<'a> {
             | "std.fs.Directory.walk_async"
             | "std.fs.DirectoryWalker.next_entry_async"
             | "std.fs.FileWatcher.next_async"
+            | "std.system.ShutdownEvents.next"
             | "std.path.Path.absolute_async"
             | "std.path.Path.canonicalize_async"
             | "std.path.Path.same_file_async"
@@ -5215,6 +5352,7 @@ impl<'a> Checker<'a> {
             resolved_constructor_indices: self.resolved_constructor_indices,
             for_in_iteration: self.for_in_iteration,
             for_in_iterators: self.for_in_iterators,
+            for_in_shutdown_events: self.for_in_shutdown_events,
             variant_constructions: self.variant_constructions,
             native_result: self.native_result,
             native_channels: self.native_channels,
@@ -6284,6 +6422,20 @@ impl<'a> Checker<'a> {
                     .collect::<Vec<_>>()
                     .join(", ");
                 let encode_bindings = encode_bindings.join("\n");
+                let mut write_fields = String::new();
+                for (name, _, field_type, _) in &fields {
+                    write_fields.push_str(&format!(
+                        "_ = JSON.__codec_write_key(__json_writer, \"{name}\");\n"
+                    ));
+                    json_codec_write_code(
+                        field_type,
+                        &format!("value.{name}"),
+                        generated_types,
+                        generated_enums,
+                        &mut write_fields,
+                        &mut next_encode_id,
+                    );
+                }
                 let generated_source = format!(
                     "class __GeneratedJSONCodec {{\n\
                      decode(value: Dynamic): {name} throws JsonConversionError {{\n\
@@ -6309,6 +6461,17 @@ impl<'a> Checker<'a> {
                          {encode_bindings}\n\
                          inmut object: Object = {{ {encode_fields} }};\n\
                          return object;\n\
+                     }}\n\
+                     #override\n\
+                     __encode_document(value: {name}): String throws JsonConversionError {{\n\
+                         mut __json_writer: Dynamic = JSON.__codec_write_new();\n\
+                         {name}.__encode_into(__json_writer, value);\n\
+                         return JSON.__codec_write_finish(__json_writer);\n\
+                     }}\n\
+                     static __encode_into(__json_writer: Dynamic, value: {name}): Void {{\n\
+                         _ = JSON.__codec_write_open(__json_writer, true);\n\
+                         {write_fields}\n\
+                         _ = JSON.__codec_write_close(__json_writer, true);\n\
                      }}\n\
                      }}\n{generated_constructor}",
                     name = class.name.name,
@@ -6345,7 +6508,7 @@ impl<'a> Checker<'a> {
                     );
                     continue;
                 };
-                if generated_sink.has_errors() || generated_class.methods.len() != 6 {
+                if generated_sink.has_errors() || generated_class.methods.len() != 8 {
                     checker.error(
                         codes::NOT_LOWERED,
                         class.span,
@@ -6381,6 +6544,80 @@ impl<'a> Checker<'a> {
             &generated_types,
             &generated_enums,
         );
+
+        // The generated codecs of a class read and write whole documents
+        // without `decode` and `encode`. A class that extends it and overrides
+        // one of those has its own used instead.
+        fn restore_overridden(
+            checker: &mut Checker<'_>,
+            classes: &mut [ClassDecl],
+            codecs: &mut HashMap<String, String>,
+        ) {
+            for class in classes {
+                restore_overridden(checker, &mut class.nested, codecs);
+                let Some(base) = &class.extends else {
+                    continue;
+                };
+                let base = checker.resolved_name(&base.name, base.span);
+                let Some(value) = codecs.get(&base).cloned() else {
+                    continue;
+                };
+                if codecs
+                    .insert(class.name.name.clone(), value.clone())
+                    .is_some()
+                {
+                    continue;
+                }
+                let overrides =
+                    |name: &str| class.methods.iter().any(|method| method.name.name == name);
+                let mut methods = String::new();
+                if overrides("decode") {
+                    methods.push_str(&format!(
+                        "#override\n__decode_document(document: String): {value} throws JsonConversionError {{\n\
+                         return this.decode(JSON.parse(document));\n}}\n"
+                    ));
+                }
+                if overrides("encode") {
+                    methods.push_str(&format!(
+                        "#override\n__encode_document(value: {value}): String throws JsonConversionError {{\n\
+                         return JSON.stringify(this.encode(value));\n}}\n"
+                    ));
+                }
+                if methods.is_empty() {
+                    continue;
+                }
+                let mut file = zirk_diagnostics::SourceFile::new(
+                    "<generated-json-codec>",
+                    format!("class __GeneratedJSONCodec {{\n{methods}}}\n"),
+                );
+                if let Some(identity) = checker.sources.file(class.span.file).identity() {
+                    file.set_identity(identity.clone());
+                }
+                file.set_generated_for(class.span.file);
+                let id = checker.sources.add(file);
+                let file = checker.sources.file(id).clone();
+                let mut sink = DiagnosticSink::new();
+                let tokens = zirk_lexer::tokenize(&file, &mut sink);
+                let generated = zirk_parser::parse(&file, &tokens, &mut sink);
+                debug_assert!(!sink.has_errors());
+                for generated_class in generated.classes {
+                    class.methods.extend(generated_class.methods);
+                }
+            }
+        }
+
+        let mut codecs: HashMap<_, _> = generated_types
+            .iter()
+            .map(|name| (name.clone(), name.clone()))
+            .collect();
+        // A class may come before the one it extends.
+        loop {
+            let known = codecs.len();
+            restore_overridden(self, &mut program.classes, &mut codecs);
+            if codecs.len() == known {
+                break;
+            }
+        }
     }
 
     fn resolve_project_globals(&mut self, fallback_span: Span) {
@@ -12153,6 +12390,24 @@ impl<'a> Checker<'a> {
 
         self.classes[id as usize].fields = fields;
         self.classes[id as usize].constructors = constructors;
+        if !decl.constructors.is_empty()
+            && decl
+                .constructors
+                .iter()
+                .all(|it| it.visibility == zirk_ast::Visibility::Private)
+            && decl.constructors.iter().any(|it| {
+                it.params.iter().any(|param| {
+                    param.name.name.ends_with("handle") || param.name.name.ends_with("handles")
+                })
+            })
+            && self
+                .sources
+                .file(decl.name.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package.starts_with("std."))
+        {
+            self.sealed_constructors.insert(id);
+        }
         self.classes[id as usize].constructor_throws = constructor_throws;
         self.classes[id as usize].methods = methods;
 
@@ -13470,6 +13725,7 @@ impl<'a> Checker<'a> {
             return;
         };
         let class_type = Type::of(Base::Class(id as u32));
+        self.require_extensible(decl, id as u32);
         self.enter_type_params(&decl.type_params);
 
         // Field default initializers are evaluated with no instance available,
@@ -16041,6 +16297,17 @@ impl<'a> Checker<'a> {
         (self.atomic_types.len() - 1) as u32
     }
 
+    /// The `__Zirk` names stand for what only `std.sync` publishes, so nowhere
+    /// else declares them.
+    fn may_write_sync_name(&self, name: &str, at: Span) -> bool {
+        !name.starts_with("__Zirk")
+            || self
+                .sources
+                .file(at.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.sync")
+    }
+
     /// The synchronization kind `name` constructs: `Mutex`, or a name
     /// `std.sync` publishes for another kind.
     fn sync_constructor(&mut self, name: &str, at: Span) -> Option<SyncKind> {
@@ -16048,7 +16315,7 @@ impl<'a> Checker<'a> {
             return None;
         }
         if let Some(kind) = SyncKind::from_name(name) {
-            return Some(kind);
+            return self.may_write_sync_name(name, at).then_some(kind);
         }
         let resolved = self.resolved_name(name, at);
         let target = self.type_aliases.get(&resolved)?;
@@ -17148,7 +17415,9 @@ impl<'a> Checker<'a> {
             Some(self.resolve_channel_type_ref(reference))
         } else if reference.name == "Atomic" {
             Some(self.resolve_atomic_type_ref(reference))
-        } else if let Some(kind) = SyncKind::from_name(&reference.name) {
+        } else if let Some(kind) = SyncKind::from_name(&reference.name)
+            && self.may_write_sync_name(&reference.name, reference.span)
+        {
             Some(self.resolve_sync_type_ref(reference, kind))
         } else if reference.name == "Weak" {
             Some(self.resolve_weak_type_ref(reference))
@@ -20886,10 +21155,16 @@ impl<'a> Checker<'a> {
     /// Whatever crosses is immutable inside the region, for every type that
     /// holds a reference: `Checker::validate_strict_flow` enforces that.
     fn check_parallel_boundary(&mut self, span: Span, captures: &[Capture]) {
-        self.check_capture_boundary(span, "`parallel`", captures);
+        self.check_capture_boundary(span, "`parallel`", Boundary::OtherThread, captures);
     }
 
-    fn check_capture_boundary(&mut self, span: Span, boundary: &str, captures: &[Capture]) {
+    fn check_capture_boundary(
+        &mut self,
+        span: Span,
+        boundary: &str,
+        runs_on: Boundary,
+        captures: &[Capture],
+    ) {
         if self.unsafe_depth > 0 {
             return;
         }
@@ -20898,10 +21173,7 @@ impl<'a> Checker<'a> {
                 continue;
             };
             let mut deriver = OwnershipDeriver::from_checker(self);
-            deriver.cooperative = !matches!(
-                boundary,
-                "`parallel`" | "`Thread.run`" | "`.parallel` callback" | "`Parallel.each` callback"
-            );
+            deriver.cooperative = runs_on == Boundary::SameExecutor;
             let ownership = deriver.derive(capture.ty);
             let moved = resolved.binding.moved && ownership.transfer;
             let synchronized = matches!(capture.ty.base, Base::Channel(_));
@@ -23437,6 +23709,19 @@ impl<'a> Checker<'a> {
         self.scopes.pop();
     }
 
+    fn is_shutdown_events(&self, ty: Type) -> bool {
+        let Base::Class(id) = ty.base else {
+            return false;
+        };
+        let class = &self.classes[id as usize];
+        class.name.ends_with("ShutdownEvents")
+            && self
+                .sources
+                .file(class.span.file)
+                .identity()
+                .is_some_and(|identity| identity.package == "std.system")
+    }
+
     /// What `for ... in` binds for each element.
     ///
     /// `for ... in` requires `Iterable<T>` (D8, task 6.9): the closed set
@@ -23457,6 +23742,9 @@ impl<'a> Checker<'a> {
             found = self.iterator_element(iterable);
             if found.is_some() {
                 self.for_in_iterators.insert(span);
+                if self.is_shutdown_events(iterable) {
+                    self.for_in_shutdown_events.insert(span);
+                }
             }
         }
         let Some(element) = found else {
@@ -24401,7 +24689,7 @@ impl<'a> Checker<'a> {
                 .or_default()
                 .insert(expr.span);
         }
-        self.check_capture_boundary(expr.span, "`spawn`", &captures);
+        self.check_capture_boundary(expr.span, "`spawn`", Boundary::SameExecutor, &captures);
         let closure_captures_checked = matches!(
             &expr.body,
             SpawnBody::Expr(body) if matches!(&**body, Expr::Lambda(_))
@@ -31850,6 +32138,64 @@ impl<'a> Checker<'a> {
         result
     }
 
+    /// Refuses building a bundled package's handle-holding class from outside
+    /// that package.
+    fn require_constructible(&mut self, class: u32, at: Span) {
+        if !self.sealed_constructors.contains(&class) {
+            return;
+        }
+        let owner = self.classes[class as usize].span.file;
+        let package = |file| {
+            self.sources
+                .file(file)
+                .identity()
+                .map(|identity| identity.package.clone())
+        };
+        if package(owner) == package(at.file) {
+            return;
+        }
+        let name = self.classes[class as usize].name.clone();
+        self.error(
+            codes::NOT_CALLABLE,
+            at,
+            format!("`{name}` cannot be constructed here"),
+            "its constructor is private to its package",
+            Some("use the package's functions that return one".into()),
+        );
+    }
+
+    /// A class cannot extend, directly or further up, one that it could not
+    /// construct: a subclass builds its base, with or without a constructor.
+    fn require_extensible(&mut self, decl: &ClassDecl, class: u32) {
+        let Some(extends) = &decl.extends else {
+            return;
+        };
+        let package = |file| {
+            self.sources
+                .file(file)
+                .identity()
+                .map(|identity| identity.package.clone())
+        };
+        let own = package(decl.name.span.file);
+        let mut seen = HashSet::from([class]);
+        let mut next = self.classes[class as usize].base;
+        while let Some(base) = next.filter(|base| seen.insert(*base)) {
+            let info = &self.classes[base as usize];
+            if self.sealed_constructors.contains(&base) && package(info.span.file) != own {
+                let name = info.name.clone();
+                self.error(
+                    codes::FINAL_VIOLATION,
+                    extends.span,
+                    format!("`{name}` cannot be extended here"),
+                    "its constructor is private to its package",
+                    Some("hold one as a field instead".into()),
+                );
+                return;
+            }
+            next = info.base;
+        }
+    }
+
     /// `super(...)`, which runs the base's constructor on this instance.
     fn check_super_construction(&mut self, expr: &CallExpr) -> Type {
         let Some(base) = self.enclosing_base(expr.span, "super(...)") else {
@@ -31873,6 +32219,7 @@ impl<'a> Checker<'a> {
             return Type::VOID;
         }
 
+        self.require_constructible(base, expr.span);
         let class = &self.classes[base as usize];
         let name = class.name.clone();
         let span = class.span;
@@ -32971,6 +33318,7 @@ impl<'a> Checker<'a> {
 
         self.require_visible(span, shared, callee, kind.as_str());
         self.record_semantic_reference(callee.span, span, ReferenceRole::Call);
+        self.require_constructible(id, expr.span);
 
         if kind == ClassKind::Abstract {
             self.error(
@@ -34220,6 +34568,7 @@ impl<'a> Checker<'a> {
             self.check_capture_boundary(
                 lambda.span,
                 &format!("`Timer.{}` callback", field.name.name),
+                Boundary::SameExecutor,
                 &info.captures,
             );
         }
@@ -34338,6 +34687,7 @@ impl<'a> Checker<'a> {
             self.check_capture_boundary(
                 expr.args[1].value.span(),
                 "`Parallel.each` callback",
+                Boundary::OtherThread,
                 &info.captures,
             );
         }
@@ -34491,7 +34841,12 @@ impl<'a> Checker<'a> {
             );
         }
         if let Some(info) = self.lambdas.get(&lambda.span).cloned() {
-            self.check_capture_boundary(lambda.span, &format!("`{api}` callback"), &info.captures);
+            self.check_capture_boundary(
+                lambda.span,
+                &format!("`{api}` callback"),
+                Boundary::SameExecutor,
+                &info.captures,
+            );
         }
         self.check_concurrent_result(
             lambda.span,
@@ -34616,7 +34971,12 @@ impl<'a> Checker<'a> {
             if let Expr::Lambda(lambda) = &arg.value
                 && let Some(info) = self.lambdas.get(&lambda.span).cloned()
             {
-                self.check_capture_boundary(lambda.span, "`Concurrent.of` branch", &info.captures);
+                self.check_capture_boundary(
+                    lambda.span,
+                    "`Concurrent.of` branch",
+                    Boundary::SameExecutor,
+                    &info.captures,
+                );
             }
             self.check_concurrent_result(
                 arg.value.span(),
@@ -35621,7 +35981,12 @@ impl<'a> Checker<'a> {
                 .into_iter()
                 .filter(|capture| matches!(capture.ty.base, Base::Mutex(_)))
                 .collect();
-            self.check_capture_boundary(lambda.span, "`.parallel` callback", &mutexes);
+            self.check_capture_boundary(
+                lambda.span,
+                "`.parallel` callback",
+                Boundary::OtherThread,
+                &mutexes,
+            );
         }
     }
 
@@ -36571,7 +36936,12 @@ impl<'a> Checker<'a> {
                     .get(&lambda.span)
                     .map(|l| l.captures.clone())
                     .unwrap_or_default();
-                self.check_capture_boundary(expr.span, "`application.spawn_service`", &captures);
+                self.check_capture_boundary(
+                    expr.span,
+                    "`application.spawn_service`",
+                    Boundary::SameExecutor,
+                    &captures,
+                );
                 (span, captures)
             }
             Expr::Path(path) => {
@@ -37320,7 +37690,12 @@ impl<'a> Checker<'a> {
             if let Expr::Lambda(lambda) = &arg.value
                 && let Some(info) = self.lambdas.get(&lambda.span).cloned()
             {
-                self.check_capture_boundary(arg.value.span(), "`Thread.run`", &info.captures);
+                self.check_capture_boundary(
+                    arg.value.span(),
+                    "`Thread.run`",
+                    Boundary::OtherThread,
+                    &info.captures,
+                );
             }
             let span = arg.value.span();
             if let Base::Function(function) = actual.base
@@ -37488,6 +37863,7 @@ impl<'a> Checker<'a> {
                 self.check_capture_boundary(
                     arg.value.span(),
                     "`Concurrent.detach`",
+                    Boundary::SameExecutor,
                     &info.captures,
                 );
             }
@@ -38141,6 +38517,21 @@ impl<'a> Checker<'a> {
                         .file(class.span.file)
                         .identity()
                         .is_some_and(|identity| identity.package == "std.json");
+                    // Only the codecs the compiler generates call these.
+                    if is_bundled_json
+                        && method.name.starts_with("__codec_")
+                        && !(self.sources.file(expr.span.file).generated_for().is_some()
+                            && self.sources.file(expr.span.file).name() == "<generated-json-codec>")
+                    {
+                        self.error(
+                            codes::UNKNOWN_MEMBER,
+                            expr.span,
+                            format!("`JSON` has no visible member `{}`", method.name),
+                            "it belongs to the code the compiler generates",
+                            Some("use `JSON.encode` and `JSON.decode`".into()),
+                        );
+                        return Type::UNKNOWN;
+                    }
                     if is_bundled_json
                         && let Some(binding) =
                             crate::stdlib::compiler_binding_for_json_member(&method.name)
@@ -38171,6 +38562,17 @@ impl<'a> Checker<'a> {
                         .is_some_and(|identity| identity.package == "std.system")
                         && let Some(callee) = crate::stdlib::system_leaf(&method.name)
                     {
+                        self.host_clock_reads.insert(expr.span, callee);
+                    }
+                    if standard_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.package == "std.process")
+                        && let Some(callee) = crate::stdlib::process_leaf(&method.name)
+                    {
+                        // Starting can ask for consent.
+                        if method.name == "start_native" {
+                            self.mark_may_block();
+                        }
                         self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity

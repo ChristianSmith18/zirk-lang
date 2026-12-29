@@ -43,6 +43,7 @@ pub mod http_values;
 pub mod http_websocket;
 pub mod json;
 pub mod json_tape;
+pub mod json_text;
 pub mod locale;
 #[cfg(feature = "native-http")]
 pub mod network_policy;

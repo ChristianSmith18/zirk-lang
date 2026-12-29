@@ -67,7 +67,7 @@ pub(crate) fn restore_terminal() {
 
 /// The one place that readies the output streams for direct use of the
 /// terminal: everything queued or buffered must be out first.
-fn prepare_for_direct_terminal() {
+pub(crate) fn prepare_for_direct_terminal() {
     wait_queued(Stream::Out);
     wait_queued(Stream::Error);
     let _ = crate::io::flush_stdout();

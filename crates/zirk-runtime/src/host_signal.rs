@@ -13,6 +13,9 @@ const DEFAULT_GRACE_NANOS: u64 = 5_000_000_000;
 /// How late the watchdog may notice a signal. Ending the program does not wait
 /// for it: [`CliShutdownWatchdog::stop`] wakes the thread.
 const WATCHDOG_POLL: Duration = Duration::from_millis(10);
+/// Signals this close to the first are the same request: a terminal signals the
+/// whole process group and `zirk run` also forwards what it receives.
+const REPEAT_WINDOW: Duration = Duration::from_millis(250);
 
 struct SignalState {
     pending: AtomicUsize,
@@ -20,6 +23,8 @@ struct SignalState {
     // `pending`. The CLI watchdog needs to keep enforcing the same shutdown
     // grace while the executor is blocked in native code.
     watchdog_signal: AtomicUsize,
+    /// How many signals have arrived.
+    received: AtomicUsize,
 }
 
 impl SignalState {
@@ -27,6 +32,7 @@ impl SignalState {
         Self {
             pending: AtomicUsize::new(0),
             watchdog_signal: AtomicUsize::new(0),
+            received: AtomicUsize::new(0),
         }
     }
 
@@ -34,6 +40,7 @@ impl SignalState {
         if !(1..=127).contains(&signal) {
             return false;
         }
+        self.received.fetch_add(1, Ordering::AcqRel);
         if self
             .pending
             .compare_exchange(0, signal as usize, Ordering::AcqRel, Ordering::Acquire)
@@ -58,6 +65,7 @@ impl SignalState {
     fn reset(&self) {
         self.pending.store(0, Ordering::Release);
         self.watchdog_signal.store(0, Ordering::Release);
+        self.received.store(0, Ordering::Release);
     }
 }
 
@@ -254,6 +262,7 @@ impl CliShutdownWatchdog {
             .name("zirk-cli-shutdown-watchdog".into())
             .spawn(move || {
                 let mut deadline = None;
+                let mut first_request = 0;
                 loop {
                     if thread_stop.load(Ordering::Acquire) {
                         return;
@@ -262,7 +271,12 @@ impl CliShutdownWatchdog {
                         let started = deadline.get_or_insert_with(Instant::now);
                         let grace =
                             Duration::from_nanos(SHUTDOWN_GRACE_NANOS.load(Ordering::Acquire));
-                        if started.elapsed() >= grace {
+                        let received = SIGNAL_STATE.received.load(Ordering::Acquire);
+                        if started.elapsed() < REPEAT_WINDOW {
+                            first_request = received;
+                        }
+                        // A later signal forces the exit, and so does the grace.
+                        if received > first_request || started.elapsed() >= grace {
                             flush_within(Duration::from_millis(100));
                             hard_exit_124();
                         }
@@ -311,6 +325,7 @@ fn flush_within(limit: Duration) {
 
 #[cfg(unix)]
 fn hard_exit_124() -> ! {
+    crate::process::kill_all_at_exit();
     crate::terminal::restore_terminal();
     // `_exit` bypasses destructors and atexit handlers: the CLI deadline must
     // remain enforceable even when arbitrary native code is stuck.
@@ -319,6 +334,7 @@ fn hard_exit_124() -> ! {
 
 #[cfg(windows)]
 fn hard_exit_124() -> ! {
+    crate::process::kill_all_at_exit();
     #[link(name = "kernel32")]
     unsafe extern "system" {
         fn ExitProcess(exit_code: u32) -> !;
@@ -330,6 +346,7 @@ fn hard_exit_124() -> ! {
 
 #[cfg(not(any(unix, windows)))]
 fn hard_exit_124() -> ! {
+    crate::process::kill_all_at_exit();
     std::process::exit(124)
 }
 

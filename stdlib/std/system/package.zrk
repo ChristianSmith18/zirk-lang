@@ -9,6 +9,11 @@ share enum SystemError {
     InvalidEncoding,
 }
 
+share enum Signal {
+    Interrupt,
+    Terminate,
+}
+
 share enum OperatingSystem {
     Linux,
     MacOS,
@@ -103,6 +108,8 @@ class SystemLeaves {
 
     static exit_native(code: Int32): Void { }
 
+    static shutdown_signal_native(delivered: Boolean): Int64 { return 0; }
+
     static read_arguments(): List<String> {
         mut arguments: List<String> = [];
         mut index: Int64 = 0;
@@ -169,6 +176,36 @@ share class Platform {
         5 => "dylib";
         _ => "so";
     };
+}
+
+// The shutdown signal as a flow: each loop over it receives the event once. The
+// task in such a loop is not cancelled by the shutdown until it asks for the
+// next event, leaves the loop, or the grace runs out.
+share class ShutdownEvents implements Iterator<Signal> {
+    private mut delivered: Boolean;
+
+    construct() {
+        this.delivered = false;
+    }
+
+    next(): Iteration<Signal> {
+        inmut code: Int64 = SystemLeaves.shutdown_signal_native(this.delivered);
+        if code == 2 {
+            this.delivered = true;
+            return Iteration.Item(Signal.Interrupt);
+        }
+        if code == 15 {
+            this.delivered = true;
+            return Iteration.Item(Signal.Terminate);
+        }
+        return Iteration.Done;
+    }
+}
+
+share class Signals {
+    static shutdown_events(): ShutdownEvents {
+        return ShutdownEvents();
+    }
 }
 
 share class System {

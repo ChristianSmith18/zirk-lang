@@ -14,7 +14,7 @@ project {
 ```zirk
 // src/slug.zrk
 share fn slugify(source: String): String {
-    return source.trim().lowercase().replace(re'[^a-z0-9]+', "-");
+    return re'[^a-z0-9]+'.replace(source.trim().to_lowercase(), "-");
 }
 ```
 

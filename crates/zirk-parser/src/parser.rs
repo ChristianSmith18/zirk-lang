@@ -1944,9 +1944,12 @@ impl<'a> Parser<'a> {
             self.pos += 1;
         }
 
-        // A method is `ident (` or `ident <`; a field is `ident :`.
-        if matches!(self.peek(), TokenKind::Identifier(_))
-            && matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Lt)
+        // A method is `ident (` or `ident <`; a field is `ident :`. `spawn` can
+        // name a method: a declaration is never a `spawn` expression.
+        if matches!(
+            self.peek(),
+            TokenKind::Identifier(_) | TokenKind::Keyword(Keyword::Spawn)
+        ) && matches!(self.peek_at(1), TokenKind::LParen | TokenKind::Lt)
         {
             if is_override && is_static {
                 self.error(
@@ -2103,7 +2106,13 @@ impl<'a> Parser<'a> {
         is_static: bool,
         start: Span,
     ) -> Option<MethodDecl> {
-        let name = self.expect_identifier("as the name of a method")?;
+        let name = if self.check_keyword(Keyword::Spawn) {
+            let span = self.peek_span();
+            self.pos += 1;
+            Ident::new(Keyword::Spawn.as_str().to_string(), span)
+        } else {
+            self.expect_identifier("as the name of a method")?
+        };
         let type_params = self.parse_type_params();
         self.expect(&TokenKind::LParen, "after the method name");
         let params = self.parse_params(false, false);
@@ -6248,12 +6257,14 @@ impl<'a> Parser<'a> {
                     // The same applies to the universal `.type` member and to
                     // `collection.parallel` (design D2/D3 of
                     // `parallel-cpu-regions`), the adapter that runs one
-                    // pipeline chain across cores, and to `assert.throws`.
+                    // pipeline chain across cores, to `assert.throws` and to
+                    // `Process.spawn`.
                     let name = if let TokenKind::Keyword(
                         Keyword::From
                         | Keyword::Implements
                         | Keyword::Type
                         | Keyword::Parallel
+                        | Keyword::Spawn
                         | Keyword::Throws
                         | Keyword::With,
                     ) = self.peek()

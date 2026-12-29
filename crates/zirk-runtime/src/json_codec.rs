@@ -1,11 +1,16 @@
-//! The indexed JSON documents that generated codecs decode from. A `Dynamic`
+//! The indexed JSON documents that generated codecs decode from, and the
+//! writers they encode with. A `Dynamic`
 //! with a private tag holds one; see [`zirk_runtime_core::json_tape`].
 
 use std::ffi::c_void;
 
 use zirk_runtime_core::json_tape::{self, Tape};
+use zirk_runtime_core::json_text::Writer;
 
-use crate::object::{dynamic_payload, dynamic_to_json, zirk_rt_dynamic_value_new};
+use crate::object::{
+    dynamic_json_text, dynamic_payload, dynamic_to_json, json_writer, new_json_writer,
+    zirk_rt_dynamic_value_new,
+};
 use crate::ordered::TemporaryRoots;
 
 const JSON_TAPE_TAG: u32 = 0xffff_fff1;
@@ -158,4 +163,110 @@ pub unsafe extern "C" fn zirk_rt_json_tape_integer(document: *mut c_void, node: 
     unsafe { tape(document) }
         .and_then(|tape| tape.integer(node))
         .map_or(0, |value| value as u64)
+}
+
+/// A writer for one document.
+#[unsafe(no_mangle)]
+pub extern "C" fn zirk_rt_json_write_new() -> *mut c_void {
+    new_json_writer()
+}
+
+/// Lets `write` add to the document, and tells whether it is still good.
+///
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+unsafe fn write(writer: *mut c_void, write: impl FnOnce(&mut Writer)) -> i32 {
+    let Some(writer) = (unsafe { json_writer(writer) }) else {
+        return 0;
+    };
+    write(writer);
+    i32::from(writer.is_good())
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_open(writer: *mut c_void, is_object: i32) -> i32 {
+    unsafe { write(writer, |writer| writer.open(is_object != 0)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_close(writer: *mut c_void, is_object: i32) -> i32 {
+    unsafe { write(writer, |writer| writer.close(is_object != 0)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic and `name` a live String.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_key(writer: *mut c_void, name: *mut c_void) -> i32 {
+    let name = unsafe { (*crate::string::payload_ptr(name)).as_str() };
+    unsafe { write(writer, |writer| writer.key(name)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_null(writer: *mut c_void) -> i32 {
+    unsafe { write(writer, Writer::null) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_boolean(writer: *mut c_void, value: i32) -> i32 {
+    unsafe { write(writer, |writer| writer.boolean(value != 0)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_signed(writer: *mut c_void, value: i64) -> i32 {
+    unsafe { write(writer, |writer| writer.signed(value)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_unsigned(writer: *mut c_void, value: u64) -> i32 {
+    unsafe { write(writer, |writer| writer.unsigned(value)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_float(writer: *mut c_void, value: f64) -> i32 {
+    unsafe { write(writer, |writer| writer.float(value)) }
+}
+
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic and `text` a live String.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_text(writer: *mut c_void, text: *mut c_void) -> i32 {
+    let text = unsafe { (*crate::string::payload_ptr(text)).as_str() };
+    unsafe { write(writer, |writer| writer.string(text)) }
+}
+
+/// Writes a value of any other type.
+///
+/// # Safety
+/// `writer` and `value` must each be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_value(writer: *mut c_void, value: *mut c_void) -> i32 {
+    let text = crate::stack_limit::on_deep_stack(|| unsafe { dynamic_json_text(value) });
+    unsafe { write(writer, |writer| writer.json(text.as_deref())) }
+}
+
+/// The document, or null if a value in it cannot be represented as JSON.
+///
+/// # Safety
+/// `writer` must be null or a live Zirk Dynamic.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_json_write_finish(writer: *mut c_void) -> *mut c_void {
+    unsafe { json_writer(writer) }
+        .and_then(Writer::finish)
+        .map_or(std::ptr::null_mut(), |text| {
+            crate::string::alloc_owned(&text)
+        })
 }

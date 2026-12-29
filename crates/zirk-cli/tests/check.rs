@@ -614,6 +614,17 @@ fn generated_json_codec_partial_implementation_has_a_focused_diagnostic() {
 }
 
 #[test]
+fn only_generated_codecs_reach_the_internal_json_operations() {
+    let path = corpus("invalid").join("json_codec_internals.zrk");
+    let (success, _, stderr) = zirk_check(&path, "json_codec_internals");
+    assert!(!success);
+    assert!(
+        stderr.contains("has no visible member `__codec_write_new`"),
+        "{stderr}"
+    );
+}
+
+#[test]
 fn unsupported_generated_json_codec_field_fails_before_lowering() {
     let path = corpus("invalid").join("json_generated_codec_nullable_field.zrk");
     let (success, stdout, stderr) = zirk_check(&path, "json_codec_nullable_field");

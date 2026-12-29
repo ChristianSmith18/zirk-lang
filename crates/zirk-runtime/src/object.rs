@@ -7,7 +7,6 @@
 //! order; replacing a property leaves it in place.
 
 use std::collections::HashMap;
-use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -16,7 +15,13 @@ use zirk_runtime_core::display::{
     UNLISTED_FIELD_BIT,
 };
 
+use zirk_runtime_core::json_text::MAX_VALUES as JSON_VALUES;
+
 use crate::ordered::TemporaryRoots;
+
+// Named by path because a benchmark includes this file from another folder.
+#[path = "object_json.rs"]
+mod json_write;
 
 const BODY_OFFSET: usize = crate::collector::HEADER_BYTES;
 const WORD: usize = std::mem::size_of::<usize>();
@@ -91,6 +96,69 @@ struct DynamicValueBody {
     reference_offsets: Box<[usize]>,
 }
 
+/// The tag of a Dynamic whose bytes point to a `Writer` that it owns. Only a
+/// generated JSON codec holds one, while it encodes a document.
+const JSON_WRITER_TAG: u32 = 0xffff_fff2;
+
+impl Drop for DynamicValueBody {
+    fn drop(&mut self) {
+        if let Some(writer) = self.json_writer() {
+            // SAFETY: `new_json_writer` made it, and this body is its owner.
+            drop(unsafe { Box::from_raw(writer) });
+        }
+    }
+}
+
+impl DynamicValueBody {
+    fn json_writer(&self) -> Option<*mut zirk_runtime_core::json_text::Writer> {
+        if self.tag != JSON_WRITER_TAG {
+            return None;
+        }
+        let pointer = usize::from_ne_bytes(self.bytes.as_ref().try_into().ok()?);
+        Some(std::ptr::with_exposed_provenance_mut(pointer))
+    }
+}
+
+pub(crate) fn new_json_writer() -> *mut c_void {
+    let writer = Box::new(zirk_runtime_core::json_text::Writer::new(usize::MAX));
+    let pointer = Box::into_raw(writer).expose_provenance();
+    unsafe {
+        zirk_rt_dynamic_value_new(
+            JSON_WRITER_TAG,
+            (&raw const pointer).cast(),
+            WORD,
+            std::ptr::null(),
+            0,
+        )
+    }
+}
+
+/// The writer that `value` holds.
+///
+/// # Safety
+/// `value` must be null or a live Zirk Dynamic, and stay live for `'a`, with no
+/// other reference to its writer.
+pub(crate) unsafe fn json_writer<'a>(
+    value: *mut c_void,
+) -> Option<&'a mut zirk_runtime_core::json_text::Writer> {
+    if value.is_null() {
+        return None;
+    }
+    unsafe {
+        (*dynamic_body(value))
+            .json_writer()
+            .map(|writer| &mut *writer)
+    }
+}
+
+/// The JSON text of a Dynamic.
+///
+/// # Safety
+/// `value` must be null or a live Zirk Dynamic.
+pub(crate) unsafe fn dynamic_json_text(value: *mut c_void) -> Option<String> {
+    unsafe { json_write::text(value, JSON_VALUES, None) }.ok()
+}
+
 /// One statically known property requirement passed by generated contract
 /// validation. Operation signatures use the same tag slot as callable values.
 #[repr(C)]
@@ -129,7 +197,7 @@ fn key_text(key: *mut c_void) -> Option<Box<str>> {
         return None;
     }
     let text = unsafe { (*crate::string::payload_ptr(key)).as_str() };
-    Some(zirk_runtime_core::text::normalize(text, "NFC").into_boxed_str())
+    Some(zirk_runtime_core::text::nfc(text).into())
 }
 
 fn key_text_bytes(key: *const u8, key_len: usize) -> Option<Box<str>> {
@@ -142,7 +210,7 @@ fn key_text_bytes(key: *const u8, key_len: usize) -> Option<Box<str>> {
         unsafe { std::slice::from_raw_parts(key, key_len) }
     };
     let text = std::str::from_utf8(bytes).ok()?;
-    Some(zirk_runtime_core::text::normalize(text, "NFC").into_boxed_str())
+    Some(zirk_runtime_core::text::nfc(text).into())
 }
 
 fn descriptor_implements_contract(descriptor: *mut c_void, contract: u32) -> bool {
@@ -172,14 +240,54 @@ struct DescriptorField {
     listed: bool,
 }
 
-/// Find a declared class field by its normalized UTF-8 source name. Class
-/// descriptors include field layout metadata emitted by LLVM codegen.
-fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
-    let descriptor = managed_descriptor(object)?;
-    if descriptor == object_descriptor() {
-        return None;
+/// The fields a class descriptor lists, with their normalized UTF-8 source
+/// names. Class descriptors include field layout metadata emitted by LLVM
+/// codegen; an open object has none.
+#[derive(Clone)]
+struct DeclaredFields {
+    entry: *const usize,
+    left: usize,
+}
+
+impl Iterator for DeclaredFields {
+    type Item = (&'static str, DescriptorField);
+
+    fn next(&mut self) -> Option<Self::Item> {
+        self.left = self.left.checked_sub(1)?;
+        let entry = self.entry;
+        // SAFETY: `declared_fields` counted `left` entries from here, and a
+        // descriptor lives as long as the program.
+        unsafe {
+            let name = match *entry.add(1) {
+                0 => &[],
+                length => std::slice::from_raw_parts(*entry as *const u8, length),
+            };
+            let word = *entry.add(4) as u64;
+            let reference_count = *entry.add(5);
+            self.entry = entry.add(6 + reference_count);
+            Some((
+                std::str::from_utf8(name).unwrap_or_default(),
+                DescriptorField {
+                    offset: *entry.add(2),
+                    size: *entry.add(3),
+                    tag: word as u32,
+                    reference_offsets: entry.add(6),
+                    reference_count,
+                    listed: word & UNLISTED_FIELD_BIT == 0,
+                },
+            ))
+        }
     }
-    let words = descriptor.cast::<usize>();
+}
+
+fn declared_fields(descriptor: *mut c_void) -> DeclaredFields {
+    if descriptor == object_descriptor() {
+        return DeclaredFields {
+            entry: std::ptr::null(),
+            left: 0,
+        };
+    }
+    let words = descriptor.cast_const().cast::<usize>();
     unsafe {
         let ancestor_count = *words.add(1);
         let contract_count_slot = 2 + ancestor_count;
@@ -187,93 +295,32 @@ fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
         let gc_count_slot = contract_count_slot + 1 + contract_count * 2;
         let gc_count = *words.add(gc_count_slot);
         let field_count_slot = gc_count_slot + 1 + gc_count;
-        let field_count = *words.add(field_count_slot);
-        let mut entry = field_count_slot + 1;
-        for _ in 0..field_count {
-            let name_ptr = *words.add(entry) as *const u8;
-            let name_len = *words.add(entry + 1);
-            let offset = *words.add(entry + 2);
-            let size = *words.add(entry + 3);
-            let tag = *words.add(entry + 4) as u32;
-            let reference_count = *words.add(entry + 5);
-            let references = words.add(entry + 6);
-            if tag != CONCEALED_FIELD_TAG
-                && name_len == key.len()
-                && (name_len == 0
-                    || std::slice::from_raw_parts(name_ptr, name_len) == key.as_bytes())
-            {
-                return Some(DescriptorField {
-                    offset,
-                    size,
-                    tag,
-                    reference_offsets: references,
-                    reference_count,
-                    listed: *words.add(entry + 4) as u64 & UNLISTED_FIELD_BIT == 0,
-                });
-            }
-            entry += 6 + reference_count;
+        DeclaredFields {
+            entry: words.add(field_count_slot + 1),
+            left: *words.add(field_count_slot),
         }
     }
-    None
+}
+
+fn descriptor_field(object: *mut c_void, key: &str) -> Option<DescriptorField> {
+    declared_fields(managed_descriptor(object)?)
+        .find(|(name, field)| field.tag != CONCEALED_FIELD_TAG && *name == key)
+        .map(|(_, field)| field)
 }
 
 /// The declared fields a program may list, which leaves out secret payloads.
-fn descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)> {
-    let mut fields = all_descriptor_fields(object);
-    fields.retain(|(_, field)| field.tag != CONCEALED_FIELD_TAG);
-    fields
+fn descriptor_fields(object: *mut c_void) -> impl Iterator<Item = (&'static str, DescriptorField)> {
+    managed_descriptor(object)
+        .map(declared_fields)
+        .into_iter()
+        .flatten()
+        .filter(|(_, field)| field.tag != CONCEALED_FIELD_TAG)
 }
 
 fn holds_secret(object: *mut c_void) -> bool {
-    all_descriptor_fields(object)
-        .iter()
-        .any(|(_, field)| field.tag == CONCEALED_FIELD_TAG)
-}
-
-fn all_descriptor_fields(object: *mut c_void) -> Vec<(Box<str>, DescriptorField)> {
-    let Some(descriptor) = managed_descriptor(object) else {
-        return Vec::new();
-    };
-    if descriptor == object_descriptor() {
-        return Vec::new();
-    }
-    let words = descriptor.cast::<usize>();
-    let mut fields = Vec::new();
-    unsafe {
-        let ancestor_count = *words.add(1);
-        let contract_count_slot = 2 + ancestor_count;
-        let contract_count = *words.add(contract_count_slot);
-        let gc_count_slot = contract_count_slot + 1 + contract_count * 2;
-        let gc_count = *words.add(gc_count_slot);
-        let field_count_slot = gc_count_slot + 1 + gc_count;
-        let field_count = *words.add(field_count_slot);
-        let mut entry = field_count_slot + 1;
-        for _ in 0..field_count {
-            let name_ptr = *words.add(entry) as *const u8;
-            let name_len = *words.add(entry + 1);
-            let name = std::str::from_utf8(std::slice::from_raw_parts(name_ptr, name_len))
-                .unwrap_or_default()
-                .into();
-            let offset = *words.add(entry + 2);
-            let size = *words.add(entry + 3);
-            let tag = *words.add(entry + 4) as u32;
-            let reference_count = *words.add(entry + 5);
-            let references = words.add(entry + 6);
-            fields.push((
-                name,
-                DescriptorField {
-                    offset,
-                    size,
-                    tag,
-                    reference_offsets: references,
-                    reference_count,
-                    listed: *words.add(entry + 4) as u64 & UNLISTED_FIELD_BIT == 0,
-                },
-            ));
-            entry += 6 + reference_count;
-        }
-    }
-    fields
+    managed_descriptor(object).is_some_and(|descriptor| {
+        declared_fields(descriptor).any(|(_, field)| field.tag == CONCEALED_FIELD_TAG)
+    })
 }
 
 unsafe fn checked_offsets(
@@ -429,13 +476,7 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic(
         if value.is_null() || output.is_null() {
             return -1;
         }
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(value) = (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-        else {
-            return 1;
-        };
-        let Ok(document) = serde_json::to_string(&value) else {
+        let Ok(document) = (unsafe { json_write::text(value, JSON_VALUES, None) }) else {
             return 1;
         };
         let string = crate::string::alloc_owned(&document);
@@ -463,11 +504,7 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic_pretty(
             return -1;
         }
         let limits = zirk_runtime_core::json::JsonLimits::default();
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(value) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-        else {
+        let Ok(value) = (unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }) else {
             return 1;
         };
         let Ok(document) =
@@ -500,11 +537,7 @@ pub unsafe extern "C" fn zirk_rt_json_canonicalize_dynamic(
             return -1;
         }
         let limits = zirk_runtime_core::json::JsonLimits::default();
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(value) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-        else {
+        let Ok(value) = (unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }) else {
             return 1;
         };
         let Ok(document) = zirk_runtime_core::json::canonicalize_value_with_limits(&value, limits)
@@ -553,15 +586,7 @@ pub unsafe extern "C" fn zirk_rt_json_stringify_dynamic_with_limits(
         if zirk_runtime_core::json::validate_limits(limits).is_err() {
             return 1;
         }
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(value) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-        else {
-            return 1;
-        };
-        let Ok(document) = zirk_runtime_core::json::serialize_value_with_limits(&value, limits)
-        else {
+        let Ok(document) = (unsafe { json_write::text(value, JSON_VALUES, Some(limits)) }) else {
             return 1;
         };
         let string = crate::string::alloc_owned(&document);
@@ -955,11 +980,7 @@ pub unsafe extern "C" fn zirk_rt_json_stream_writer_create(
         if zirk_runtime_core::json::validate_limits(limits).is_err() {
             return 0;
         }
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(value) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, Some(limits)) })
-        else {
+        let Ok(value) = (unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }) else {
             return u64::MAX;
         };
         if max_chunk_bytes == 0
@@ -1038,11 +1059,7 @@ pub unsafe extern "C" fn zirk_rt_json_pointer_dynamic(
             return -1;
         }
         let pointer = unsafe { (*crate::string::payload_ptr(pointer)).as_str() };
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(document) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-        else {
+        let Ok(document) = (unsafe { json_write::tree(value, JSON_VALUES, None) }) else {
             return 1;
         };
         let Ok(selected) = zirk_runtime_core::json::lookup_pointer(&document, pointer) else {
@@ -1084,11 +1101,7 @@ pub unsafe extern "C" fn zirk_rt_json_pointer_error_kind_dynamic(
             return 5;
         }
         let pointer = unsafe { (*crate::string::payload_ptr(pointer)).as_str() };
-        let mut active = HashSet::new();
-        let mut budget = 100_000usize;
-        let Ok(document) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-        else {
+        let Ok(document) = (unsafe { json_write::tree(value, JSON_VALUES, None) }) else {
             return 5;
         };
         match zirk_runtime_core::json::lookup_pointer(&document, pointer) {
@@ -1118,11 +1131,8 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_dynamic(
             return -1;
         }
         let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
-        let mut active = HashSet::new();
-        let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-        let Ok(document) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-        else {
+        let most = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let Ok(document) = (unsafe { json_write::tree(value, most, None) }) else {
             return 4;
         };
         let selected = match zirk_runtime_core::json::query_jsonpath(&document, query) {
@@ -1187,40 +1197,16 @@ pub unsafe extern "C" fn zirk_rt_json_schema_validate_dynamic(
             return -1;
         }
         let schema = unsafe { (*crate::string::payload_ptr(schema)).as_str() };
-        let mut active = HashSet::new();
-        let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-        let Ok(instance) = (unsafe {
-            dynamic_json_value(
-                value,
-                &mut active,
-                0,
-                &mut budget,
-                Some(zirk_runtime_core::json::JsonLimits::default()),
-            )
-        }) else {
-            return 1;
-        };
-        let Ok(instance_document) = zirk_runtime_core::json::serialize_value_with_limits(
-            &instance,
-            zirk_runtime_core::json::JsonLimits::default(),
-        ) else {
-            return 1;
-        };
+        let most = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
         let limits = zirk_runtime_core::json::JsonLimits::default();
+        let Ok(instance_document) = (unsafe { json_write::text(value, most, Some(limits)) }) else {
+            return 1;
+        };
         let issues = match if resolver.is_null() {
             zirk_runtime_core::json::validate_json_schema(schema, &instance_document, limits)
         } else {
-            let mut resolver_active = HashSet::new();
-            let mut resolver_budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-            let Ok(resolver_value) = (unsafe {
-                dynamic_json_value(
-                    resolver,
-                    &mut resolver_active,
-                    0,
-                    &mut resolver_budget,
-                    Some(limits),
-                )
-            }) else {
+            let Ok(resolver_value) = (unsafe { json_write::tree(resolver, most, Some(limits)) })
+            else {
                 return 1;
             };
             let serde_json::Value::Object(resources) = resolver_value else {
@@ -1304,11 +1290,8 @@ pub unsafe extern "C" fn zirk_rt_jsonpath_error_kind_dynamic(
             return 4;
         }
         let query = unsafe { (*crate::string::payload_ptr(query)).as_str() };
-        let mut active = HashSet::new();
-        let mut budget = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
-        let Ok(document) =
-            (unsafe { dynamic_json_value(value, &mut active, 0, &mut budget, None) })
-        else {
+        let most = zirk_runtime_core::json::HARD_MAX_CONTAINER_ITEMS;
+        let Ok(document) = (unsafe { json_write::tree(value, most, None) }) else {
             return 4;
         };
         match zirk_runtime_core::json::query_jsonpath(&document, query) {
@@ -1513,21 +1496,7 @@ pub(crate) unsafe fn dynamic_payload<'a>(value: *mut c_void) -> Option<(u32, &'a
 /// `value` must be null or a live Zirk Dynamic.
 pub(crate) unsafe fn dynamic_to_json(value: *mut c_void) -> Option<serde_json::Value> {
     let limits = zirk_runtime_core::json::JsonLimits::default();
-    unsafe { dynamic_json_value(value, &mut HashSet::new(), 0, &mut 100_000, Some(limits)) }.ok()
-}
-
-unsafe fn dynamic_json_value(
-    value: *mut c_void,
-    active: &mut HashSet<usize>,
-    depth: usize,
-    budget: &mut usize,
-    limits: Option<zirk_runtime_core::json::JsonLimits>,
-) -> Result<serde_json::Value, ()> {
-    if value.is_null() || !crate::collector::is_managed_allocation(value) {
-        return Err(());
-    }
-    let body = unsafe { &*dynamic_body(value) };
-    unsafe { tagged_json_value(body.tag, body.bytes.as_ref(), active, depth, budget, limits) }
+    unsafe { json_write::tree(value, JSON_VALUES, Some(limits)) }.ok()
 }
 
 /// The tag and bytes of the value behind a nullable, `None` if it is absent,
@@ -1554,174 +1523,6 @@ fn present(mut tag: u32, mut bytes: &[u8]) -> Result<Option<(u32, &[u8])>, ()> {
         bytes = &bytes[bytes.len().checked_sub(payload).ok_or(())?..];
     }
     Ok(Some((tag, bytes)))
-}
-
-/// The JSON of the value `bytes` holds, laid out as `tag` says.
-unsafe fn tagged_json_value(
-    mut tag: u32,
-    mut bytes: &[u8],
-    active: &mut HashSet<usize>,
-    depth: usize,
-    budget: &mut usize,
-    limits: Option<zirk_runtime_core::json::JsonLimits>,
-) -> Result<serde_json::Value, ()> {
-    if depth > limits.map_or(256, |limits| limits.max_nesting_depth) || *budget == 0 {
-        return Err(());
-    }
-    *budget -= 1;
-    match present(tag, bytes)? {
-        Some(held) => (tag, bytes) = held,
-        None => return Ok(serde_json::Value::Null),
-    }
-    match tag {
-        // `IntWidth`'s stable IR discriminants: I8..I128, U8..U128.
-        0x100..=0x109 => {
-            let kind = (tag - 0x100) as usize;
-            let bits = match kind % 5 {
-                0 => 8,
-                1 => 16,
-                2 => 32,
-                3 => 64,
-                _ => 128,
-            };
-            let width = bits / 8;
-            if bytes.len() != width {
-                return Err(());
-            }
-            let mut raw = [0u8; 16];
-            raw[..width].copy_from_slice(bytes);
-            if kind < 5 && bytes[width - 1] & 0x80 != 0 {
-                raw[width..].fill(0xff);
-            }
-            let number = i128::from_ne_bytes(raw);
-            let text = if kind < 5 {
-                number.to_string()
-            } else {
-                u128::from_ne_bytes(raw).to_string()
-            };
-            if limits.is_some_and(|limits| text.len() > limits.max_number_bytes) {
-                return Err(());
-            }
-            serde_json::from_str(&text).map_err(|_| ())
-        }
-        0x200..=0x203 => {
-            let number = match tag - 0x200 {
-                0 if bytes.len() == 2 => {
-                    f16_to_f32(u16::from_ne_bytes(bytes.try_into().map_err(|_| ())?)) as f64
-                }
-                1 if bytes.len() == 4 => {
-                    f32::from_ne_bytes(bytes.try_into().map_err(|_| ())?) as f64
-                }
-                2 if bytes.len() == 8 => f64::from_ne_bytes(bytes.try_into().map_err(|_| ())?),
-                // Float128 cannot be represented by serde_json's native number
-                // model without changing its token, so reject it explicitly.
-                _ => return Err(()),
-            };
-            let number = serde_json::Number::from_f64(number).ok_or(())?;
-            if limits.is_some_and(|limits| number.to_string().len() > limits.max_number_bytes) {
-                return Err(());
-            }
-            Ok(serde_json::Value::Number(number))
-        }
-        0x300 => {
-            if bytes.len() != DECIMAL_SIZE {
-                return Err(());
-            }
-            let text = crate::decimal::format_decimal(crate::decimal::Decimal {
-                coef: i128::from_ne_bytes(bytes[..16].try_into().map_err(|_| ())?),
-                scale: bytes[16],
-            });
-            if limits.is_some_and(|limits| text.len() > limits.max_number_bytes) {
-                return Err(());
-            }
-            serde_json::from_str(&text).map_err(|_| ())
-        }
-        0x301 => {
-            let Some(&value) = bytes.first() else {
-                return Err(());
-            };
-            Ok(serde_json::Value::Bool(value != 0))
-        }
-        JSON_NUMBER_TAG => {
-            let token = std::str::from_utf8(bytes).map_err(|_| ())?;
-            if limits.is_some_and(|limits| token.len() > limits.max_number_bytes) {
-                return Err(());
-            }
-            serde_json::from_str(token).map_err(|_| ())
-        }
-        0x302 | 0x303 => {
-            let handle = read_payload_pointer(bytes)?;
-            if handle.is_null() {
-                return Err(());
-            }
-            let text = unsafe { (*crate::string::payload_ptr(handle)).as_str() };
-            if limits.is_some_and(|limits| text.len() > limits.max_string_bytes) {
-                return Err(());
-            }
-            Ok(serde_json::Value::String(text.to_owned()))
-        }
-        // Nullable<…> uses the leading presence flag. The all-zero inner tag
-        // is the canonical nullable-Object representation for `null`.
-        0x0f_0000 if bytes.first().copied() == Some(0) => Ok(serde_json::Value::Null),
-        0x1_0000..=0x3_ffff => {
-            let object = read_payload_pointer(bytes)?;
-            unsafe { object_json_value(object, active, depth, budget, limits) }
-        }
-        0x8_0000..=0x9_ffff => {
-            let is_array = tag < 0x9_0000;
-            let (element, size) = if is_array {
-                array_element(tag - 0x8_0000)
-            } else {
-                list_element(tag - 0x9_0000)
-            }
-            .ok_or(())?;
-            let list = read_payload_pointer(bytes)?;
-            if list.is_null() || !active.insert(list as usize) {
-                return Err(());
-            }
-            let length = if is_array {
-                unsafe { crate::array::zirk_rt_array_length(list) }
-            } else {
-                unsafe { crate::list::zirk_rt_list_length(list) }
-            };
-            if length > *budget || limits.is_some_and(|limits| length > limits.max_container_items)
-            {
-                active.remove(&(list as usize));
-                return Err(());
-            }
-            let mut items = Vec::with_capacity(length);
-            for index in 0..length {
-                let slot = if is_array {
-                    unsafe { crate::array::zirk_rt_array_element(list, index as i64, size) }
-                } else {
-                    unsafe { crate::list::zirk_rt_list_element(list, index as i64, size) }
-                };
-                let item = if element == LIST_ELEMENT_BOXED {
-                    let child = unsafe { (slot as *const *mut c_void).read_unaligned() };
-                    unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }
-                } else {
-                    // Copied out: rendering an object allocates, and the list
-                    // keeps what the element refers to alive.
-                    let element_bytes =
-                        unsafe { std::slice::from_raw_parts(slot.cast::<u8>(), size) }.to_vec();
-                    unsafe {
-                        tagged_json_value(
-                            element,
-                            &element_bytes,
-                            active,
-                            depth + 1,
-                            budget,
-                            limits,
-                        )
-                    }
-                };
-                items.push(item?);
-            }
-            active.remove(&(list as usize));
-            Ok(serde_json::Value::Array(items))
-        }
-        _ => Err(()),
-    }
 }
 
 /// How deep, and how many values, the text of a dynamic value goes.
@@ -1765,10 +1566,7 @@ impl Text {
             0x8_0000..=0x9_ffff => unsafe { self.collection(tag, bytes) },
             // Numbers, Booleans and strings read as they do in JSON.
             0x100..=0x109 | 0x200..=0x202 | 0x300..=0x303 | JSON_NUMBER_TAG => {
-                let mut budget = 1;
-                let value = unsafe {
-                    tagged_json_value(tag, bytes, &mut HashSet::new(), 0, &mut budget, None)
-                };
+                let value = unsafe { json_write::tagged_tree(tag, bytes, 1) };
                 match (tag, value) {
                     // Written by the conversion printing a float uses.
                     (0x200..=0x202, _) => self.float(tag, bytes),
@@ -1910,57 +1708,6 @@ pub unsafe extern "C" fn zirk_rt_dynamic_to_string(value: *mut c_void) -> *mut c
     text_of(|text| unsafe { text.dynamic(value) })
 }
 
-unsafe fn object_json_value(
-    object: *mut c_void,
-    active: &mut HashSet<usize>,
-    depth: usize,
-    budget: &mut usize,
-    limits: Option<zirk_runtime_core::json::JsonLimits>,
-) -> Result<serde_json::Value, ()> {
-    if object.is_null() {
-        return Err(());
-    }
-    if holds_secret(object) {
-        return Ok(serde_json::Value::String(REDACTED.to_owned()));
-    }
-    if !active.insert(object as usize) {
-        return Err(());
-    }
-    let length = zirk_rt_object_length(object);
-    if length > *budget || limits.is_some_and(|limits| length > limits.max_container_items) {
-        active.remove(&(object as usize));
-        return Err(());
-    }
-    let mut map = serde_json::Map::new();
-    for index in 0..length {
-        let key = zirk_rt_object_key_at(object, index);
-        if key.is_null() {
-            active.remove(&(object as usize));
-            return Err(());
-        }
-        let key_text = unsafe { (*crate::string::payload_ptr(key)).as_str() };
-        if limits.is_some_and(|limits| key_text.len() > limits.max_string_bytes) {
-            active.remove(&(object as usize));
-            return Err(());
-        }
-        let key_text = key_text.to_owned();
-        if descriptor_field(object, &key_text).is_some_and(|field| !field.listed) {
-            continue;
-        }
-        let mut child = std::ptr::null_mut();
-        if unsafe { zirk_rt_object_get(object, key, &mut child) } != 1 {
-            active.remove(&(object as usize));
-            return Err(());
-        }
-        // Reading a nested object allocates its keys.
-        let _child = TemporaryRoots::keeping(child);
-        let value = unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }?;
-        map.insert(key_text, value);
-    }
-    active.remove(&(object as usize));
-    Ok(serde_json::Value::Object(map))
-}
-
 fn read_payload_pointer(bytes: &[u8]) -> Result<*mut c_void, ()> {
     if bytes.len() < WORD {
         return Err(());
@@ -1988,7 +1735,7 @@ fn f16_to_f32(bits: u16) -> f32 {
 /// Return the number of own properties, or zero for a null handle.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_object_length(object: *mut c_void) -> usize {
-    let declared = descriptor_fields(object).len();
+    let declared = descriptor_fields(object).count();
     declared + with_body(object, false, |body| body.properties.len()).unwrap_or(0)
 }
 
@@ -1997,11 +1744,10 @@ pub extern "C" fn zirk_rt_object_length(object: *mut c_void) -> usize {
 /// while this function allocates the returned string.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_object_key_at(object: *mut c_void, index: usize) -> *mut c_void {
-    let declared = descriptor_fields(object);
-    if let Some((key, _)) = declared.get(index) {
+    if let Some((key, _)) = descriptor_fields(object).nth(index) {
         return crate::string::alloc_owned(key);
     }
-    let dynamic_index = index.saturating_sub(declared.len());
+    let dynamic_index = index.saturating_sub(descriptor_fields(object).count());
     let Some(Some(key)) = with_body(object, false, |body| {
         body.properties
             .get(dynamic_index)
@@ -2814,8 +2560,7 @@ mod tests {
 
     #[test]
     fn a_union_tag_is_never_read_as_a_number_token() {
-        let written =
-            unsafe { tagged_json_value(0x10_0000, b"7", &mut HashSet::new(), 0, &mut 10, None) };
+        let written = unsafe { json_write::tagged_tree(0x10_0000, b"7", 10) };
         assert!(written.is_err());
     }
 
