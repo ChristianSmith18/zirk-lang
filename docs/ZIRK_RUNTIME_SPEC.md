@@ -262,7 +262,9 @@ general thread handle or a user-controlled join operation.
 
 A thread has an optional name, a result, `join` and a cooperative cancellation
 request where applicable. It cannot be implicitly abandoned when its scope ends.
-Sharing mutable memory requires `sync`, a mutex or atomics.
+Threads share mutable memory only through an `inmut::strict` `Atomic<T>`. A
+`Mutex<T>` cannot be captured by `Thread.run`, a `parallel` region or a
+`.parallel` callback.
 
 Suspending `std.fs` operations run on a bounded managed-blocking pool. Other
 blocking APIs run on the calling thread.
