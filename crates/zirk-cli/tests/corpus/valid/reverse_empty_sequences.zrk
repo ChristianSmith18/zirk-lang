@@ -1,0 +1,20 @@
+import { stdout } from std.io;
+import { List } from std.collections;
+
+fn main(): Void {
+    mut list: List<Int32> = [];
+    list.reverse();
+    mut array: Array<Int32> = [];
+    array.reverse();
+    mut words: List<String> = [];
+    words.reverse();
+    mut one: List<Int32> = [1];
+    one.reverse();
+    mut three: Array<Int32> = [1, 2, 3];
+    three.reverse();
+    stdout.println(
+        "{list.length} {array.length} {words.length} {one[0]} {three[0]}{three[1]}{three[2]}",
+    );
+}
+
+main();

@@ -1,0 +1,22 @@
+import { stdout } from std.io;
+
+class Holder {
+    mut v: Int32 | String;
+    construct(v: Int32 | String) { this.v = v; }
+}
+
+fn show(h: Holder): Void {
+    if h.v is Int32 {
+        stdout.println("{h.v + 1}");
+        h.v = 9;
+    }
+    if h.v is Int32 { stdout.println("{h.v * 2}"); }
+    if h.v is String { stdout.println("{h.v.length}"); }
+}
+
+fn main(): Void {
+    show(Holder(4));
+    show(Holder("abc"));
+}
+
+main();

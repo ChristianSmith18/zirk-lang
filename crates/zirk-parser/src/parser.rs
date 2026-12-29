@@ -5924,6 +5924,17 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Str(value) => {
                 self.pos += 1;
+                // Only the first would be kept, so the rest is an error.
+                while matches!(self.peek(), TokenKind::Str(_)) {
+                    self.error(
+                        codes::UNEXPECTED_TOKEN,
+                        self.peek_span(),
+                        "two string literals in a row",
+                        "nothing joins them",
+                        Some("join them with `+` or write one literal".into()),
+                    );
+                    self.pos += 1;
+                }
                 Some(Expr::Str(StrLit { value, span }))
             }
             TokenKind::Float(lit) => {
