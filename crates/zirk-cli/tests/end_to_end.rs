@@ -681,7 +681,7 @@ fn dynamic_object_properties_read_write_and_raise_catchable_missing_errors() {
 /// Every valid program compiles, runs with its declared status, and prints its `.out` file.
 #[test]
 fn the_valid_corpus_compiles_and_produces_the_expected_output() {
-    check_valid_corpus(&[], "valid", 1);
+    check_valid_corpus(&[], "valid", 4);
 }
 
 /// The optimized build of every valid program must match the same status and
