@@ -211,10 +211,7 @@ impl Checker<'_> {
                         && (family != "map" || matches!(name, "to_list" | "to_array")))
                     || (family == "set" && matches!(name, "filter" | "map" | "clone"))
                     || (family == "map"
-                        && matches!(
-                            name,
-                            "filter" | "map_values" | "get_or_insert_with" | "clone"
-                        ))
+                        && matches!(name, "filter" | "map_values" | "get_or_insert_with"))
                     || (sequence && EAGER_METHODS.contains(&name))
                     || (matches!(family, "array" | "list") && matches!(name, "sort_with" | "fill"))
                     || (family == "list" && matches!(name, "remove_at" | "splice" | "clear"))

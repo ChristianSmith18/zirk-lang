@@ -75,7 +75,7 @@ second.add(4);
 ```
 
 The assignment makes `second` another name for the same list. To get a
-separate list, call `clone()`. The new list holds the same elements:
+separate list, call `clone()`. The new list holds copies of the elements:
 
 ```zirk
 inmut independent = first.clone();
@@ -218,7 +218,7 @@ Dynamically sized ordered sequence; keeps insertion order and supports eager cha
 | `l.sort_with(comparator)` | `Void` | Stable sort by a negative, zero or positive result | implemented |
 | `l.collect()` | `List<T>` | Materialize a sequence pipeline as a list | implemented |
 | `l.iterator()` | `Iterator<T>` | Lazy single-pass iterator | implemented |
-| `l.clone()` | `List<T>` | New list with the same elements | implemented |
+| `l.clone()` | `List<T>` | New list with copies of the elements | implemented |
 | `l.to_string()` | `String` | Rendering | implemented |
 
 Mutation through `inmut::strict` and mutation during iteration are controlled

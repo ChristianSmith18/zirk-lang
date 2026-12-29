@@ -86,6 +86,11 @@ pub extern "C" fn zirk_rt_allocation_failed() -> ! {
     fatal("could not allocate an object")
 }
 
+/// Reports a `clone()` that reached a value with no copy and terminates.
+pub(crate) fn zirk_rt_clone_unsupported() -> ! {
+    fatal("this value holds something that cannot be cloned")
+}
+
 /// Reports an out-of-bounds array/list index and terminates.
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_index_out_of_bounds() -> ! {

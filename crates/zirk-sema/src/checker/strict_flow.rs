@@ -65,7 +65,6 @@ const KEEPS: &[&str] = &[
 /// Methods that answer a new collection sharing the receiver's elements.
 const NEW_CONTAINER: &[&str] = &[
     "filter",
-    "clone",
     "to_list",
     "to_array",
     "to_set",
@@ -1358,6 +1357,140 @@ impl<'a, 'p> Walk<'a, 'p> {
         }
     }
 
+    /// Whether the clone of a collection of type `ty` still holds objects of
+    /// the original: map keys and set elements that are matched by identity.
+    /// Elements and map values are copies.
+    fn clone_shares(&self, ty: Type) -> bool {
+        self.clone_shares_in(ty, &mut Vec::new())
+    }
+
+    fn clone_shares_in(&self, ty: Type, open: &mut Vec<Base>) -> bool {
+        let checker = self.checker;
+        match ty.base {
+            Base::Array(id) => self.clone_shares_in(checker.array_types[id as usize], open),
+            Base::List(id) => self.clone_shares_in(checker.list_types[id as usize], open),
+            Base::Set(id) => !self.copied_as_key(checker.set_types[id as usize]),
+            Base::Map(id) => {
+                let entry = &checker.map_types[id as usize];
+                !self.copied_as_key(entry.key) || self.clone_shares_in(entry.value, open)
+            }
+            Base::Tuple(id) => checker.tuple_types[id as usize]
+                .elements
+                .iter()
+                .any(|&element| self.clone_shares_in(element, open)),
+            Base::Enum(_) | Base::EnumInstance(_) | Base::Union(_) => {
+                if open.contains(&ty.base) {
+                    return false;
+                }
+                open.push(ty.base);
+                let shares = self
+                    .alternatives(ty)
+                    .into_iter()
+                    .any(|part| self.clone_shares_in(part, open));
+                open.pop();
+                shares
+            }
+            // Other collections are copied by no `clone()`.
+            Base::Deque(_) | Base::Queue(_) | Base::Stack(_) | Base::PriorityQueue(_) => true,
+            _ => false,
+        }
+    }
+
+    /// Whether a map or set holds its own copy of a key of this type.
+    fn copied_as_key(&self, ty: Type) -> bool {
+        match ty.base {
+            Base::String => true,
+            Base::Tuple(id) => self.checker.tuple_types[id as usize]
+                .elements
+                .iter()
+                .all(|&element| self.copied_as_key(element)),
+            _ => is_plain(ty),
+        }
+    }
+
+    /// The types an enum's payload or a union's value may have. A generic
+    /// payload keeps its parameter, so its arguments stand for it as well.
+    fn alternatives(&self, ty: Type) -> Vec<Type> {
+        let checker = self.checker;
+        let fields = |id: u32| {
+            checker.enums[id as usize]
+                .variants
+                .iter()
+                .flat_map(|variant| variant.associated.iter().map(|field| field.ty))
+                .collect::<Vec<_>>()
+        };
+        match ty.base {
+            Base::Enum(id) => fields(id),
+            Base::EnumInstance(id) => {
+                let instance = &checker.enum_instances[id as usize];
+                let mut parts = fields(instance.enum_id);
+                parts.extend(instance.args.iter().copied());
+                parts
+            }
+            Base::Union(id) => checker.unions[id as usize]
+                .iter()
+                .map(|&alternative| Type::of(alternative))
+                .collect(),
+            _ => Vec::new(),
+        }
+    }
+
+    /// The `clone()` methods that cloning a collection calls on what it holds.
+    fn clone_held(&mut self, at: Span, ty: Type, source: usize, result: usize) {
+        self.clone_held_in(at, ty, source, result, &mut Vec::new());
+    }
+
+    fn clone_held_in(
+        &mut self,
+        at: Span,
+        ty: Type,
+        source: usize,
+        result: usize,
+        open: &mut Vec<Base>,
+    ) {
+        let checker = self.checker;
+        let held = match ty.base {
+            // An aggregate's parts are the elements of its value.
+            Base::Tuple(id) => {
+                let source = self.graph.inner(source);
+                let result = self.graph.inner(result);
+                for &element in &checker.tuple_types[id as usize].elements {
+                    self.clone_held_in(at, element, source, result, open);
+                }
+                return;
+            }
+            Base::Enum(_) | Base::EnumInstance(_) => {
+                if !open.contains(&ty.base) {
+                    open.push(ty.base);
+                    let source = self.graph.inner(source);
+                    let result = self.graph.inner(result);
+                    for part in self.alternatives(ty) {
+                        self.clone_held_in(at, part, source, result, open);
+                    }
+                    open.pop();
+                }
+                return;
+            }
+            Base::Union(_) => {
+                for part in self.alternatives(ty) {
+                    self.clone_held_in(at, part, source, result, open);
+                }
+                return;
+            }
+            Base::Array(id) => checker.array_types[id as usize],
+            Base::List(id) => checker.list_types[id as usize],
+            Base::Map(id) => checker.map_types[id as usize].value,
+            Base::Class(_) | Base::Instance(_) | Base::Param(_) => {
+                self.implicit(at, ty, "clone", source, &[], result);
+                return;
+            }
+            _ => return,
+        };
+        let source = self.graph.inner(source);
+        let result = self.graph.inner(result);
+        self.clone_held_in(at, held, source, result, open);
+    }
+
     /// Calls the method `name` that the language calls without it being
     /// written, on every class the value's type admits.
     fn implicit(
@@ -1905,6 +2038,12 @@ impl<'a, 'p> Walk<'a, 'p> {
                 if name == "to_string" {
                     self.graph.unify(result, receiver);
                 }
+            } else if name == "clone" {
+                if self.clone_shares(ty) {
+                    let elements = self.graph.inner(receiver);
+                    self.keep(result, Some(elements));
+                }
+                self.clone_held(call.span, ty, receiver, result);
             } else if NEW_CONTAINER.contains(&name) {
                 let elements = self.graph.inner(receiver);
                 self.keep(result, Some(elements));
@@ -2199,7 +2338,7 @@ impl Checker<'_> {
                     format!(
                         "values captured by {region} are immutable inside, and stay immutable wherever other code can run at the same time"
                     ),
-                    "guard the value with a `Mutex` or an atomic, return the new value instead, or work on a `clone()` made outside",
+                    "keep a shared counter or flag in an `inmut::strict` `Atomic`, return the new value instead, or work on a `clone()` made outside",
                 ),
             };
             self.error(

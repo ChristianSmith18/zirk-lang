@@ -305,7 +305,8 @@ Everything captured by a `parallel` block, a `.parallel` adapter, or a
 `Thread.run` or `Parallel.each` callback (with `Parallel.each`'s input and its
 elements) is immutable inside it, as if held by
 `inmut::strict`, with nothing declared. `Mutex`, `Atomic` and `Channel` values
-are changed through their own operations. A region's captures are writable
+are changed through their own operations. This does not decide what may cross a
+boundary: of the three, an `inmut::strict` `Atomic` crosses all of them. A region's captures are writable
 again outside it, unless another task can reach the value while the region runs;
 a value captured by `Thread.run` stays immutable throughout the program.
 

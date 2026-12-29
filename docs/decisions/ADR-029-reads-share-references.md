@@ -18,10 +18,21 @@ range) is copied. A reference type (class instance, `String`, `Array`, `List`,
 shares the references it holds. No `Clone` is needed.
 
 Copying is explicit. `clone()` on a class instance, tuple or enum copies the
-objects it reaches, preserving sharing and cycles. `clone()` on a collection
-makes a new collection that holds the same elements. A slice also makes a new
-collection with the same elements. `String` map keys and set elements are stored
-and handed out as copies.
+objects it reaches, preserving sharing and cycles. `clone()` on an `Array`,
+`List` or `Map` copies its elements and map values in the same way, at any
+depth, with one copy per source object. Map keys and set elements that are
+matched by identity, such as class instances, stay shared, so lookup still
+works on the copy. `String` map keys and set elements are stored and handed out
+as copies.
+
+An element or map value must be `Clone`; a type parameter needs
+`T from Clone`. When an element or map value is an instance of a class that
+declares `clone()` returning that class, the collection clone calls it, also
+through a tuple, enum payload, union or nullable that holds it, once for each
+place that holds the instance. A clone through a class variable follows that
+class: a declared `clone()` is dispatched, and otherwise the instance is copied
+as the class it is, so every subclass must be `Clone`. A slice makes a new
+collection with the same elements.
 
 The rules of `inmut::strict` do not change.
 
@@ -33,6 +44,6 @@ The rules of `inmut::strict` do not change.
 ## What is lost
 
 Code can change an object that it reached through a read. Call `clone()` when
-that matters. A collection `clone()` does not copy its elements, and a class
-with a collection field does not derive `Clone`, so copying such a graph takes
-code written by hand.
+that matters. A collection `clone()` costs the size of what it copies; a
+collection of plain values is one buffer copy. A class with a collection field
+does not derive `Clone`, so copying such a graph takes code written by hand.

@@ -30085,6 +30085,16 @@ impl<'a> FunctionLowering<'a> {
             return None;
         }
         let source_ty = self.checked.expr_types.get(&field.object.span())?;
+        if matches!(source_ty.base, Base::Map(_))
+            && field.name.name == "clone"
+            && call.args.is_empty()
+            && !field.safe
+            && !source_ty.nullable
+        {
+            let receiver_ty = self.type_of(&field.object, field.object.span());
+            let receiver = self.lower_expr(&field.object);
+            return Some(self.lower_collection_clone(receiver, receiver_ty, span));
+        }
         if !matches!(source_ty.base, Base::Array(_) | Base::List(_)) {
             return None;
         }
@@ -30439,13 +30449,8 @@ impl<'a> FunctionLowering<'a> {
                 }
             }
             ("clone", 0, _) => {
-                let kind = if matches!(self.value_types[&receiver.0], IrType::Array(_)) {
-                    InstKind::ArrayClone { receiver }
-                } else {
-                    InstKind::ListClone { receiver }
-                };
                 let ty = self.value_types[&receiver.0];
-                Some(self.emit(kind, ty, span))
+                Some(self.lower_collection_clone(receiver, ty, span))
             }
             _ => None,
         }
@@ -38760,6 +38765,364 @@ impl<'a> FunctionLowering<'a> {
         self.lower_clone_value(value, ty, span)
     }
 
+    /// A clone of a value that may be absent; `held` says it is an element or
+    /// map value of a collection being cloned.
+    fn lower_nullable_clone(
+        &mut self,
+        value: Operand,
+        ty: IrType,
+        inner: Nullable,
+        held: bool,
+        span: Span,
+    ) -> Operand {
+        let source = self.spill(value, ty, span);
+        let result = self.declare_slot("<clone_nullable>", ty, span);
+        let source_value = self.emit(InstKind::Load(source), ty, span);
+        let absent = self.emit(InstKind::IsNull(source_value), IrType::Boolean, span);
+        let absent_block = self.new_block();
+        let present_block = self.new_block();
+        let join_block = self.new_block();
+        self.terminate(Terminator::Branch {
+            condition: absent,
+            then_block: absent_block,
+            else_block: present_block,
+        });
+
+        self.current = absent_block;
+        let null = self.emit(InstKind::NullValue(inner), ty, span);
+        self.emit_effect(InstKind::Store(result, null), span);
+        self.terminate(Terminator::Jump(join_block));
+
+        self.current = present_block;
+        let source_value = self.emit(InstKind::Load(source), ty, span);
+        let inner_value = self.emit(InstKind::Unwrap(source_value), inner.inner(), span);
+        let cloned = if held {
+            self.lower_held_clone(inner_value, inner.inner(), span)
+        } else {
+            self.lower_clone_value(inner_value, inner.inner(), span)
+        };
+        let wrapped = self.emit(
+            InstKind::Wrap {
+                base: inner,
+                value: cloned,
+            },
+            ty,
+            span,
+        );
+        self.emit_effect(InstKind::Store(result, wrapped), span);
+        self.terminate(Terminator::Jump(join_block));
+
+        self.current = join_block;
+        self.emit(InstKind::Load(result), ty, span)
+    }
+
+    /// The `clone()` class `id` declares, when it answers that class.
+    fn declared_clone(&self, id: u32) -> Option<(String, Option<u32>)> {
+        let method = self.checked.classes[id as usize].method("clone")?;
+        if !method.params.is_empty() || method.returns != zirk_sema::Type::of(Base::Class(id)) {
+            return None;
+        }
+        let virtual_index = method.overridden.then_some(method.index as u32);
+        Some((class_body_symbol(self.checked, id, method), virtual_index))
+    }
+
+    /// Whether cloning a value of `ty` held in a collection runs a declared
+    /// `clone()`.
+    fn runs_declared_clone(&self, ty: IrType) -> bool {
+        self.runs_declared_clone_in(ty, &mut Vec::new())
+    }
+
+    fn runs_declared_clone_in(&self, ty: IrType, seen: &mut Vec<IrType>) -> bool {
+        if seen.contains(&ty) {
+            return false;
+        }
+        seen.push(ty);
+        let parts: Vec<IrType> = match ty {
+            IrType::Object(id) => return self.declared_clone(id).is_some(),
+            IrType::Nullable(inner) => vec![inner.inner()],
+            IrType::Array(id) => vec![self.module.array_types[id as usize]],
+            IrType::List(id) => vec![self.module.list_types[id as usize]],
+            IrType::Map(id) => vec![self.module.map_types[id as usize].1],
+            IrType::Value(id) => self.module.values[id as usize]
+                .fields
+                .iter()
+                .map(|field| field.ty)
+                .collect(),
+            IrType::Enum(id) => self.module.enums[id as usize]
+                .fields
+                .iter()
+                .map(|field| field.ty)
+                .collect(),
+            IrType::Union(representation) => self
+                .module
+                .union_type_for_representation(representation)
+                .map(|(_, layout)| layout.alternatives.clone())
+                .unwrap_or_default(),
+            _ => return false,
+        };
+        parts
+            .into_iter()
+            .any(|part| self.runs_declared_clone_in(part, seen))
+    }
+
+    /// The clone of an element or map value, or of a part of one.
+    fn lower_held_clone(&mut self, value: Operand, ty: IrType, span: Span) -> Operand {
+        let declared = match ty {
+            IrType::Object(id) => self.declared_clone(id),
+            _ => None,
+        };
+        if let Some((callee, index)) = declared {
+            let kind = match index {
+                Some(index) => InstKind::CallVirtual {
+                    object: value,
+                    index,
+                    args: Vec::new(),
+                },
+                None => InstKind::Call {
+                    callee,
+                    args: vec![value],
+                },
+            };
+            let result = self.emit(kind, ty, span);
+            return self.lower_throws_check(result, ty, span);
+        }
+        match ty {
+            IrType::Nullable(inner) => self.lower_nullable_clone(value, ty, inner, true, span),
+            IrType::Array(_) | IrType::List(_) | IrType::Map(_) => {
+                self.lower_collection_clone(value, ty, span)
+            }
+            IrType::Set(_) => self.emit(InstKind::Clone(value), ty, span),
+            IrType::Value(id) => self.lower_clone_fields(value, id, ty, true, span),
+            IrType::Enum(id) => self.lower_clone_enum(value, id, ty, true, span),
+            IrType::Union(representation) => {
+                self.lower_clone_union(value, representation, ty, true, span)
+            }
+            _ => self.lower_clone_value(value, ty, span),
+        }
+    }
+
+    /// Rebuilds an aggregate from the clone of each of its fields.
+    fn lower_clone_fields(
+        &mut self,
+        value: Operand,
+        id: u32,
+        ty: IrType,
+        held: bool,
+        span: Span,
+    ) -> Operand {
+        let field_tys: Vec<IrType> = self.module.values[id as usize]
+            .fields
+            .iter()
+            .map(|f| f.ty)
+            .collect();
+        let slot = self.spill(value, ty, span);
+        let mut cloned = Vec::with_capacity(field_tys.len());
+        for (index, field_ty) in field_tys.iter().copied().enumerate() {
+            let whole = self.emit(InstKind::Load(slot), ty, span);
+            let field = self.emit(
+                InstKind::LoadField {
+                    object: whole,
+                    index: index as u32,
+                },
+                field_ty,
+                span,
+            );
+            let copy = self.lower_part_clone(field, field_ty, held, span);
+            // A later field's clone may call user code or allocate.
+            cloned.push(self.spill(copy, field_ty, span));
+        }
+        let fields = cloned
+            .into_iter()
+            .zip(field_tys)
+            .map(|(slot, field_ty)| self.emit(InstKind::Load(slot), field_ty, span))
+            .collect();
+        self.emit(InstKind::BuildValue { class: id, fields }, ty, span)
+    }
+
+    fn lower_part_clone(&mut self, value: Operand, ty: IrType, held: bool, span: Span) -> Operand {
+        if held {
+            self.lower_held_clone(value, ty, span)
+        } else {
+            self.lower_clone_value(value, ty, span)
+        }
+    }
+
+    /// `clone()` of an `Array`, `List` or `Map`: elements and map values are
+    /// cloned, map keys are kept.
+    ///
+    /// A collection of plain values is one buffer copy. Otherwise the runtime
+    /// copies the whole graph, one copy per source object, except where a
+    /// class declares its own `clone()`, which is then called for each
+    /// element or value.
+    fn lower_collection_clone(&mut self, receiver: Operand, ty: IrType, span: Span) -> Operand {
+        let held = match ty {
+            IrType::Array(id) => self.module.array_types[id as usize],
+            IrType::List(id) => self.module.list_types[id as usize],
+            IrType::Map(id) => self.module.map_types[id as usize].1,
+            _ => unreachable!("only these collections are cloned here"),
+        };
+        let each = self.runs_declared_clone(held);
+        if let IrType::Map(id) = ty {
+            return if each {
+                self.lower_map_clone_each(receiver, id, span)
+            } else {
+                self.emit(InstKind::Clone(receiver), ty, span)
+            };
+        }
+        if !each && held.is_managed_reference(self.module) {
+            return self.emit(InstKind::Clone(receiver), ty, span);
+        }
+        let shallow = if matches!(ty, IrType::Array(_)) {
+            InstKind::ArrayClone { receiver }
+        } else {
+            InstKind::ListClone { receiver }
+        };
+        let copy = self.emit(shallow, ty, span);
+        if !each {
+            return copy;
+        }
+        let copy_slot = self.spill(copy, ty, span);
+        let source = self.emit(InstKind::Load(copy_slot), ty, span);
+        let length = self.sequence_length(source, ty, span);
+        self.lower_clone_loop(length, span, |this, counter| {
+            let index_ty = IrType::Int(IntWidth::U64);
+            let source = this.emit(InstKind::Load(copy_slot), ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            let value = this.emit(
+                InstKind::ArrayListLoad {
+                    receiver: source,
+                    index,
+                },
+                held,
+                span,
+            );
+            let cloned = this.lower_held_clone(value, held, span);
+            let cloned = this.spill(cloned, held, span);
+            let receiver = this.emit(InstKind::Load(copy_slot), ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            let value = this.emit(InstKind::Load(cloned), held, span);
+            this.emit_effect(
+                InstKind::ArrayListStore {
+                    receiver,
+                    index,
+                    value,
+                },
+                span,
+            );
+        });
+        self.emit(InstKind::Load(copy_slot), ty, span)
+    }
+
+    /// A map whose values declare `clone()`: a new map with the same keys,
+    /// built from snapshots so that the calls cannot disturb the walk.
+    fn lower_map_clone_each(&mut self, receiver: Operand, id: u32, span: Span) -> Operand {
+        let ty = IrType::Map(id);
+        let (key_ty, value_ty) = self.module.map_types[id as usize];
+        let source = self.spill(receiver, ty, span);
+        let keys_ty = IrType::Array(self.array_id_for(key_ty));
+        let values_ty = IrType::Array(self.array_id_for(value_ty));
+        let map = self.emit(InstKind::Load(source), ty, span);
+        let keys = self.emit(InstKind::MapKeys(map), keys_ty, span);
+        let keys = self.spill(keys, keys_ty, span);
+        let map = self.emit(InstKind::Load(source), ty, span);
+        let values = self.emit(InstKind::MapValues(map), values_ty, span);
+        let values = self.spill(values, values_ty, span);
+        let copy = self.emit(InstKind::MapNew { map_id: id }, ty, span);
+        let copy = self.spill(copy, ty, span);
+        let snapshot = self.emit(InstKind::Load(keys), keys_ty, span);
+        let length = self.sequence_length(snapshot, keys_ty, span);
+        self.lower_clone_loop(length, span, |this, counter| {
+            let index_ty = IrType::Int(IntWidth::U64);
+            let snapshot = this.emit(InstKind::Load(values), values_ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            let value = this.emit(
+                InstKind::ArrayListLoad {
+                    receiver: snapshot,
+                    index,
+                },
+                value_ty,
+                span,
+            );
+            let cloned = this.lower_held_clone(value, value_ty, span);
+            let cloned = this.spill(cloned, value_ty, span);
+            let snapshot = this.emit(InstKind::Load(keys), keys_ty, span);
+            let index = this.emit(InstKind::Load(counter), index_ty, span);
+            let key = this.emit(
+                InstKind::ArrayListLoad {
+                    receiver: snapshot,
+                    index,
+                },
+                key_ty,
+                span,
+            );
+            let receiver = this.emit(InstKind::Load(copy), ty, span);
+            let value = this.emit(InstKind::Load(cloned), value_ty, span);
+            let status = this.emit(
+                InstKind::MapSet {
+                    receiver,
+                    key,
+                    value,
+                },
+                IrType::Int(IntWidth::I32),
+                span,
+            );
+            this.lower_collection_allocation_check(status, span);
+        });
+        self.emit(InstKind::Load(copy), ty, span)
+    }
+
+    /// Runs `body` once for each index below `length`, handing it the slot
+    /// that holds the index.
+    fn lower_clone_loop(
+        &mut self,
+        length: Operand,
+        span: Span,
+        body: impl FnOnce(&mut Self, SlotId),
+    ) {
+        let index_ty = IrType::Int(IntWidth::U64);
+        let length = self.spill(length, index_ty, span);
+        let counter = self.declare_slot("<clone_index>", index_ty, span);
+        let zero = self.const_int_at(0, index_ty, span);
+        self.emit_effect(InstKind::Store(counter, zero), span);
+        let header = self.new_block();
+        let inside = self.new_block();
+        let done = self.new_block();
+        self.terminate(Terminator::Jump(header));
+        self.current = header;
+        let index = self.emit(InstKind::Load(counter), index_ty, span);
+        let bound = self.emit(InstKind::Load(length), index_ty, span);
+        let keep = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Lt,
+                left: index,
+                right: bound,
+            },
+            IrType::Boolean,
+            span,
+        );
+        self.terminate(Terminator::Branch {
+            condition: keep,
+            then_block: inside,
+            else_block: done,
+        });
+        self.current = inside;
+        body(self, counter);
+        let index = self.emit(InstKind::Load(counter), index_ty, span);
+        let one = self.const_int_at(1, index_ty, span);
+        let next = self.emit(
+            InstKind::Binary {
+                op: BinaryOp::Add,
+                left: index,
+                right: one,
+            },
+            index_ty,
+            span,
+        );
+        self.emit_effect(InstKind::Store(counter, next), span);
+        self.terminate(Terminator::Jump(header));
+        self.current = done;
+    }
+
     /// The `Clone` copy of one value: scalars copy as they are; an object or
     /// callable goes through `zirk_rt_clone`'s graph traversal
     /// (`InstKind::Clone`); a `record` (`IrType::Value`) rebuilds itself
@@ -38769,43 +39132,7 @@ impl<'a> FunctionLowering<'a> {
     /// payload, the hazard `Checker::is_clone_type`'s own comment names).
     fn lower_clone_value(&mut self, value: Operand, ty: IrType, span: Span) -> Operand {
         match ty {
-            IrType::Nullable(inner) => {
-                let source = self.spill(value, ty, span);
-                let result = self.declare_slot("<clone_nullable>", ty, span);
-                let source_value = self.emit(InstKind::Load(source), ty, span);
-                let absent = self.emit(InstKind::IsNull(source_value), IrType::Boolean, span);
-                let absent_block = self.new_block();
-                let present_block = self.new_block();
-                let join_block = self.new_block();
-                self.terminate(Terminator::Branch {
-                    condition: absent,
-                    then_block: absent_block,
-                    else_block: present_block,
-                });
-
-                self.current = absent_block;
-                let null = self.emit(InstKind::NullValue(inner), ty, span);
-                self.emit_effect(InstKind::Store(result, null), span);
-                self.terminate(Terminator::Jump(join_block));
-
-                self.current = present_block;
-                let source_value = self.emit(InstKind::Load(source), ty, span);
-                let inner_value = self.emit(InstKind::Unwrap(source_value), inner.inner(), span);
-                let cloned = self.lower_clone_value(inner_value, inner.inner(), span);
-                let wrapped = self.emit(
-                    InstKind::Wrap {
-                        base: inner,
-                        value: cloned,
-                    },
-                    ty,
-                    span,
-                );
-                self.emit_effect(InstKind::Store(result, wrapped), span);
-                self.terminate(Terminator::Jump(join_block));
-
-                self.current = join_block;
-                self.emit(InstKind::Load(result), ty, span)
-            }
+            IrType::Nullable(inner) => self.lower_nullable_clone(value, ty, inner, false, span),
             IrType::Object(_) | IrType::Callable(_) => self.emit(InstKind::Clone(value), ty, span),
             // A String can be modified through an indexed write, so a clone
             // needs a handle of its own.
@@ -38817,31 +39144,10 @@ impl<'a> FunctionLowering<'a> {
                 ty,
                 span,
             ),
-            IrType::Value(id) => {
-                let field_tys: Vec<IrType> = self.module.values[id as usize]
-                    .fields
-                    .iter()
-                    .map(|f| f.ty)
-                    .collect();
-                let mut fields = Vec::with_capacity(field_tys.len());
-                let slot = self.spill(value, ty, span);
-                for (index, field_ty) in field_tys.iter().copied().enumerate() {
-                    let whole = self.emit(InstKind::Load(slot), ty, span);
-                    let field = self.emit(
-                        InstKind::LoadField {
-                            object: whole,
-                            index: index as u32,
-                        },
-                        field_ty,
-                        span,
-                    );
-                    fields.push(self.lower_clone_value(field, field_ty, span));
-                }
-                self.emit(InstKind::BuildValue { class: id, fields }, ty, span)
-            }
-            IrType::Enum(id) => self.lower_clone_enum(value, id, ty, span),
+            IrType::Value(id) => self.lower_clone_fields(value, id, ty, false, span),
+            IrType::Enum(id) => self.lower_clone_enum(value, id, ty, false, span),
             IrType::Union(representation) => {
-                self.lower_clone_union(value, representation, ty, span)
+                self.lower_clone_union(value, representation, ty, false, span)
             }
             _ => value,
         }
@@ -38856,6 +39162,7 @@ impl<'a> FunctionLowering<'a> {
         value: Operand,
         enum_id: u32,
         ty: IrType,
+        held: bool,
         span: Span,
     ) -> Operand {
         let source = self.spill(value, ty, span);
@@ -38914,8 +39221,14 @@ impl<'a> FunctionLowering<'a> {
                     field_tys[i],
                     span,
                 );
-                fields.push(self.lower_clone_value(field, field_tys[i], span));
+                let copy = self.lower_part_clone(field, field_tys[i], held, span);
+                fields.push(self.spill(copy, field_tys[i], span));
             }
+            let fields = fields
+                .into_iter()
+                .zip(field_tys)
+                .map(|(slot, &field_ty)| self.emit(InstKind::Load(slot), field_ty, span))
+                .collect();
             let rebuilt = self.emit(
                 InstKind::BuildEnum {
                     enum_id,
@@ -38949,6 +39262,7 @@ impl<'a> FunctionLowering<'a> {
         value: Operand,
         representation: u32,
         ty: IrType,
+        held: bool,
         span: Span,
     ) -> Operand {
         let (union_id, layout) = self
@@ -38998,7 +39312,7 @@ impl<'a> FunctionLowering<'a> {
                 alternative_ty,
                 span,
             );
-            let cloned = self.lower_clone_value(payload, alternative_ty, span);
+            let cloned = self.lower_part_clone(payload, alternative_ty, held, span);
             let rebuilt = self.emit(
                 InstKind::UnionInject {
                     union_id,
