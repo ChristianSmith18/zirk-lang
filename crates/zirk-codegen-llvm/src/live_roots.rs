@@ -8,6 +8,11 @@
 //! The collector never moves an object, so a value already in a register stays
 //! valid across a collection.
 //!
+//! An argument is rooted by the function that receives it, for as long as that
+//! function uses it: a caller roots what it passes to a function of the program
+//! only if it uses it again itself. A call into the runtime, or through a
+//! pointer, keeps its arguments in the caller's frame.
+//!
 //! A reference is rooted as long as it is going to be used, not as long as a
 //! variable holds it. Only a program with `Weak<T>` can tell the two apart, and
 //! such a program is left to [`crate::roots`].
@@ -57,8 +62,14 @@ pub(crate) fn root_live_values(module: &Module<'_>, machine: &TargetMachine) -> 
             .get_functions()
             .map(|function| function.as_value_ref())
             .collect::<Vec<_>>();
+        // Decided before any frame is rewritten or removed.
+        let holders = functions
+            .iter()
+            .copied()
+            .filter(|&function| keeps_its_arguments(function))
+            .collect::<HashSet<_>>();
         for function in functions {
-            root_function(function, builder);
+            root_function(function, builder, &holders);
         }
         LLVMDisposeBuilder(builder);
     }
@@ -80,6 +91,36 @@ unsafe fn frame_push(function: LLVMValueRef) -> Option<LLVMValueRef> {
             });
         let push = pushes.next()?;
         (pushes.next().is_none() && LLVMGetInstructionParent(push) == entry).then_some(push)
+    }
+}
+
+/// Whether `function` keeps alive whatever it still needs of what it is passed:
+/// it has a body, and no call in it can collect outside its one frame.
+unsafe fn keeps_its_arguments(function: LLVMValueRef) -> bool {
+    unsafe {
+        let blocks = blocks_of(function);
+        if blocks.is_empty() {
+            return false;
+        }
+        let Some(push) = frame_push(function) else {
+            return !blocks
+                .iter()
+                .flat_map(|&block| instructions_of(block))
+                .any(|instruction| is_safepoint(instruction));
+        };
+        let early = instructions_of(blocks[0])
+            .into_iter()
+            .take_while(|&instruction| instruction != push)
+            .any(|instruction| is_safepoint(instruction));
+        let late = blocks.iter().any(|&block| {
+            instructions_of(block)
+                .into_iter()
+                .skip_while(|&instruction| {
+                    called_name(instruction) != Some(symbols::POP_FRAME.as_bytes())
+                })
+                .any(|instruction| is_safepoint(instruction))
+        });
+        !early && !late
     }
 }
 
@@ -236,6 +277,28 @@ impl Values {
         let roots = unsafe { self.find_roots(value) };
         self.known.borrow_mut().insert(value, roots.clone());
         roots
+    }
+
+    /// Whether a function that receives `value` finds in it every object that
+    /// has to be kept alive for it: it cannot when it is given an address inside
+    /// one, or one turned into a number.
+    unsafe fn holds_as_passed(&self, value: LLVMValueRef) -> bool {
+        unsafe {
+            let roots = self.roots(value);
+            if roots.is_empty() {
+                return true;
+            }
+            if is_pointer(value) {
+                return roots == [value];
+            }
+            if !LLVMIsAArgument(value).is_null() || self.fields.contains_key(&value) {
+                return true;
+            }
+            !LLVMIsAInstruction(value).is_null()
+                && LLVMGetInstructionOpcode(value) == LLVMOpcode::LLVMInsertValue
+                && self.holds_as_passed(LLVMGetOperand(value, 0))
+                && self.holds_as_passed(LLVMGetOperand(value, 1))
+        }
     }
 
     unsafe fn find_roots(&self, value: LLVMValueRef) -> Vec<LLVMValueRef> {
@@ -499,7 +562,11 @@ enum Holds {
     Unknown,
 }
 
-unsafe fn root_function(function: LLVMValueRef, builder: LLVMBuilderRef) {
+unsafe fn root_function(
+    function: LLVMValueRef,
+    builder: LLVMBuilderRef,
+    holders: &HashSet<LLVMValueRef>,
+) {
     unsafe {
         let Some(push) = frame_push(function) else {
             return;
@@ -585,6 +652,29 @@ unsafe fn root_function(function: LLVMValueRef, builder: LLVMBuilderRef) {
                 }
             }
         }
+        // At a call to a function that roots what it needs, the caller keeps
+        // only what is not simply one of its arguments.
+        let mut kept_here: HashMap<LLVMValueRef, Vec<usize>> = HashMap::new();
+        for &instruction in code.iter().flatten() {
+            if LLVMIsACallInst(instruction).is_null()
+                || !holders.contains(&LLVMGetCalledValue(instruction))
+                || !uses.contains_key(&instruction)
+            {
+                continue;
+            }
+            let arguments = LLVMGetNumArgOperands(instruction);
+            let mut kept = Vec::new();
+            for index in 0..LLVMGetNumOperands(instruction) as u32 {
+                let operand = LLVMGetOperand(instruction, index);
+                if LLVMIsABasicBlock(operand).is_null() {
+                    let roots = values.roots(operand);
+                    if index >= arguments || !values.holds_as_passed(operand) {
+                        kept.extend(roots.iter().map(|root| numbers[root]));
+                    }
+                }
+            }
+            kept_here.insert(instruction, kept);
+        }
         let count = rootable.len();
         // The number each instruction defines, if any.
         let definitions = rootable
@@ -614,8 +704,9 @@ unsafe fn root_function(function: LLVMValueRef, builder: LLVMBuilderRef) {
                     let used = uses.get(&instruction).map_or(&[][..], Vec::as_slice);
                     if is_safepoint(instruction) {
                         let mut during = now.clone();
-                        for &number in used {
-                            during.insert(number);
+                        match kept_here.get(&instruction) {
+                            Some(kept) => kept.iter().for_each(|&number| during.insert(number)),
+                            None => used.iter().for_each(|&number| during.insert(number)),
                         }
                         live.insert(instruction, during);
                     }
@@ -633,16 +724,49 @@ unsafe fn root_function(function: LLVMValueRef, builder: LLVMBuilderRef) {
             }
         }
 
-        // The cell of each value.
-        let mut cell_of = vec![None; count];
-        let mut cells = 0;
+        // The cell of each value. Values never wanted at the same call share
+        // one, a `phi` and what it chooses among preferably.
+        let mut interfering = vec![Set::empty(count); count];
         let mut needed = Set::empty(count);
         for during in live.values() {
             needed.add(during);
+            for number in during.members() {
+                interfering[number].add(during);
+            }
         }
+        let mut related = vec![Vec::new(); count];
+        for &instruction in code.iter().flatten() {
+            if let Some(&number) = definitions.get(&instruction)
+                && !LLVMIsAPHINode(instruction).is_null()
+            {
+                for edge in 0..LLVMCountIncoming(instruction) {
+                    for root in values.roots(LLVMGetIncomingValue(instruction, edge)) {
+                        let other = numbers[&root];
+                        related[number].push(other);
+                        related[other].push(number);
+                    }
+                }
+            }
+        }
+        let mut cell_of: Vec<Option<usize>> = vec![None; count];
+        let mut cells = 0;
         for number in needed.members() {
-            cell_of[number] = Some(cells);
-            cells += 1;
+            let taken = interfering[number]
+                .members()
+                .filter(|&other| other != number)
+                .filter_map(|other| cell_of[other])
+                .collect::<HashSet<_>>();
+            let cell = related[number]
+                .iter()
+                .filter_map(|&other| cell_of[other])
+                .find(|cell| !taken.contains(cell))
+                .unwrap_or_else(|| {
+                    (0..)
+                        .find(|cell| !taken.contains(cell))
+                        .expect("a free cell")
+                });
+            cell_of[number] = Some(cell);
+            cells = cells.max(cell + 1);
         }
 
         // What each cell holds on the way into each block, and the writes each
@@ -955,6 +1079,106 @@ mod tests {
         assert!(holds(&at[0], &["%chosen"]), "{ir}");
         // Used after the call in the branch only as what the `phi` takes.
         assert!(holds(&held_at(&ir, "f", "make")[1], &["%first"]), "{ir}");
+    }
+
+    #[test]
+    fn values_never_needed_together_share_a_cell() {
+        let ir = rooted(
+            "define void @f() {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %first = call ptr @make()\n\
+             call void @work()\n\
+             call void @take(ptr %first)\n\
+             %second = call ptr @make()\n\
+             call void @work()\n\
+             call void @take(ptr %second)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(
+            ir.contains("@zirk_rt_push_frame(ptr %gc_roots, i64 1)"),
+            "{ir}"
+        );
+        let work = held_at(&ir, "f", "work");
+        assert!(holds(&work[0], &["%first"]), "{ir}");
+        assert!(holds(&work[1], &["%second"]), "{ir}");
+    }
+
+    #[test]
+    fn an_argument_is_rooted_by_the_function_that_receives_it() {
+        let ir = rooted(
+            "define void @callee(ptr %given) {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             call void @work()\n\
+             call void @take(ptr %given)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n\
+             define void @f() {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %passed = call ptr @make()\n\
+             call void @callee(ptr %passed)\n\
+             %again = call ptr @make()\n\
+             call void @callee(ptr %again)\n\
+             %part = getelementptr i8, ptr %again, i64 8\n\
+             call void @callee(ptr %part)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert!(
+            holds(&held_at(&ir, "callee", "work")[0], &["%given"]),
+            "{ir}"
+        );
+        let calls = held_at(&ir, "f", "callee");
+        assert!(calls[0].is_empty(), "{ir}");
+        assert!(
+            calls[1].contains("%again"),
+            "used again by the caller: {ir}"
+        );
+        // The callee cannot keep alive an object it is only given a part of.
+        assert!(calls[2].contains("%again"), "{ir}");
+    }
+
+    #[test]
+    fn a_reference_passed_inside_a_value_is_rooted_by_the_function_that_receives_it() {
+        let ir = rooted(
+            "define void @callee({ i1, ptr } %given) {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %object = extractvalue { i1, ptr } %given, 1\n\
+             call void @work()\n\
+             call void @take(ptr %object)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n\
+             define void @f() {\n\
+             entry:\n\
+             %frame = alloca [4 x ptr]\n\
+             call void @zirk_rt_push_frame(ptr %frame, i64 0)\n\
+             %passed = call ptr @make()\n\
+             %value = insertvalue { i1, ptr } { i1 true, ptr null }, ptr %passed, 1\n\
+             call void @callee({ i1, ptr } %value)\n\
+             %again = call ptr @make()\n\
+             %part = getelementptr i8, ptr %again, i64 8\n\
+             %inside = insertvalue { i1, ptr } { i1 true, ptr null }, ptr %part, 1\n\
+             call void @callee({ i1, ptr } %inside)\n\
+             call void @zirk_rt_pop_frame()\n\
+             ret void\n\
+             }\n",
+        );
+        assert_eq!(held_at(&ir, "callee", "work")[0].len(), 1, "{ir}");
+        let calls = held_at(&ir, "f", "callee");
+        assert!(calls[0].is_empty(), "{ir}");
+        assert!(calls[1].contains("%again"), "{ir}");
     }
 
     #[test]
