@@ -21,6 +21,7 @@ use std::collections::{HashMap, HashSet, VecDeque, hash_map::DefaultHasher};
 use std::hash::{Hash, Hasher};
 use zirk_ast as ast;
 use zirk_diagnostics::Span;
+mod system;
 mod testing;
 
 use zirk_sema::{
@@ -790,6 +791,7 @@ pub fn lower(program: &ast::Program, checked: &CheckedProgram) -> Module {
     }
 
     module.externs.extend(temporal_library::externs());
+    module.externs.extend(system::externs());
 
     module.externs.extend([
         ExternFn {
@@ -12771,6 +12773,34 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
                 if let Some(&callee) = self.checked.host_clock_reads.get(&e.span) {
+                    // The compiler runs on the host, so it answers for it here.
+                    let host = match callee {
+                        "zirk_rt_system_host_os" => Some(zirk_runtime_core::platform::os_code()),
+                        "zirk_rt_system_host_arch" => {
+                            Some(zirk_runtime_core::platform::arch_code())
+                        }
+                        "zirk_rt_system_host_abi" => Some(zirk_runtime_core::platform::abi_code()),
+                        _ => None,
+                    };
+                    if let Some(code) = host {
+                        return self.const_int_at(
+                            i128::from(code),
+                            IrType::Int(IntWidth::I64),
+                            span,
+                        );
+                    }
+                    if let Some(function) = system::externs().find(|f| f.name == callee) {
+                        let args = self.lower_typed_args(&e.args, &function.params);
+                        let kind = InstKind::Call {
+                            callee: function.name,
+                            args,
+                        };
+                        if function.return_type != IrType::Void {
+                            return self.emit(kind, function.return_type, span);
+                        }
+                        self.emit_effect(kind, span);
+                        return self.emit(InstKind::Undefined, IrType::Void, span);
+                    }
                     // A `Duration` argument is its nanoseconds.
                     let args = vec![IrType::Int(IntWidth::I64); e.args.len()];
                     let args = self.lower_typed_args(&e.args, &args);

@@ -2113,6 +2113,15 @@ impl<'module> Interpreter<'module> {
                 // The preflight sees only the calls reachable from `main`
                 // directly; a `Clock` value reads the host through methods.
                 if let InstKind::Call { callee, .. } = &instruction.kind
+                    && callee.starts_with("zirk_rt_system_")
+                {
+                    return ExecutionResult::CapabilityFailure(CapabilityFailure {
+                        code: "ZB002".into(),
+                        message: "process information is unavailable in the browser".into(),
+                        span: Some(instruction.span),
+                    });
+                }
+                if let InstKind::Call { callee, .. } = &instruction.kind
                     && is_host_clock_extern(callee)
                 {
                     return ExecutionResult::CapabilityFailure(CapabilityFailure {

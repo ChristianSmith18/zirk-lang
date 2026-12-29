@@ -1346,8 +1346,8 @@ pub struct CheckedProgram {
     /// Current-value constructors given a clock, such as `Instant.now(clock)`,
     /// with the class id of `std.time`'s `Clock`.
     pub clock_reads: HashMap<Span, u32>,
-    /// Calls to the bundled `std.time` host leaves, with the runtime function
-    /// each one reads the host clock or zone through.
+    /// Calls to the bundled `std.time` and `std.system` host leaves, with the
+    /// runtime function each one goes through.
     pub host_clock_reads: HashMap<Span, &'static str>,
     /// `.parallel` adapter accesses (`collection.parallel`, design D2/D3 of
     /// `parallel-cpu-regions`), by the field expression's span. Typed
@@ -38245,6 +38245,13 @@ impl<'a> Checker<'a> {
                         if callee == "zirk_rt_timer_park" {
                             self.mark_may_suspend();
                         }
+                        self.host_clock_reads.insert(expr.span, callee);
+                    }
+                    if standard_identity
+                        .as_ref()
+                        .is_some_and(|identity| identity.package == "std.system")
+                        && let Some(callee) = crate::stdlib::system_leaf(&method.name)
+                    {
                         self.host_clock_reads.insert(expr.span, callee);
                     }
                     let standard_module = standard_identity

@@ -1682,25 +1682,24 @@ fn removed_concurrency_constructs_name_their_replacement() {
 #[test]
 fn pending_concurrency_types_report_the_phase_gate() {
     // `std.sync` delivers the other synchronization types.
-    for name in ["thread_pending_type"] {
-        let source = corpus("invalid").join(format!("{name}.zrk"));
-        let output = zirk("check", &source, &format!("pending_{name}"), &[]);
+    let name = "thread_pending_type";
+    let source = corpus("invalid").join(format!("{name}.zrk"));
+    let output = zirk("check", &source, &format!("pending_{name}"), &[]);
 
-        assert_ne!(output.status, 0, "`{name}` should remain unavailable");
-        assert!(
-            output.stderr.contains("error[E0402]"),
-            "`{name}` should use the pending-type diagnostic:\n{}",
-            output.stderr
-        );
-        assert!(
-            output
-                .stderr
-                .contains("exists in the language but arrives in Phase 5"),
-            "`{name}` should identify its delivery phase:\n{}",
-            output.stderr
-        );
-        assert!(output.stdout.is_empty());
-    }
+    assert_ne!(output.status, 0, "`{name}` should remain unavailable");
+    assert!(
+        output.stderr.contains("error[E0402]"),
+        "`{name}` should use the pending-type diagnostic:\n{}",
+        output.stderr
+    );
+    assert!(
+        output
+            .stderr
+            .contains("exists in the language but arrives in Phase 5"),
+        "`{name}` should identify its delivery phase:\n{}",
+        output.stderr
+    );
+    assert!(output.stdout.is_empty());
 }
 
 #[test]

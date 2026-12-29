@@ -131,6 +131,7 @@ mod sync_mutex;
 mod sync_primitives;
 #[allow(dead_code)] // Some operations are only reached by runtime tests.
 mod sync_rwlock;
+mod system;
 mod table;
 // `task` and `timer` back `crate::executor`; a few of their items (cancel
 // flags, `TimedOut`, `WaitReason::Timer` inspection) are only read once the
