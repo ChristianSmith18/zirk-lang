@@ -38518,6 +38518,21 @@ impl<'a> Checker<'a> {
                         .file(class.span.file)
                         .identity()
                         .is_some_and(|identity| identity.package == "std.json");
+                    // Only the codecs the compiler generates call these.
+                    if is_bundled_json
+                        && method.name.starts_with("__codec_")
+                        && !(self.generated_source_owners.contains_key(&expr.span.file)
+                            && self.sources.file(expr.span.file).name() == "<generated-json-codec>")
+                    {
+                        self.error(
+                            codes::UNKNOWN_MEMBER,
+                            expr.span,
+                            format!("`JSON` has no visible member `{}`", method.name),
+                            "it belongs to the code the compiler generates",
+                            Some("use `JSON.encode` and `JSON.decode`".into()),
+                        );
+                        return Type::UNKNOWN;
+                    }
                     if is_bundled_json
                         && let Some(binding) =
                             crate::stdlib::compiler_binding_for_json_member(&method.name)
