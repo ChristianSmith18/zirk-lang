@@ -4,7 +4,9 @@
 //!
 //! The loop is recognised from the shape of its IR, so `while` and `for` with
 //! three clauses come out the same: a header that compares one variable with a
-//! limit that the loop does not change, and one step of one. A loop over a
+//! limit that the loop does not change, and one step upwards by an amount that
+//! the loop does not change either, tested to be positive before it starts. A
+//! loop over a
 //! range does not have that shape, since its direction is decided when it
 //! runs, and keeps its checks.
 //!
@@ -458,7 +460,7 @@ impl Next {
 
 /// What an integer computed in the loop is, in terms of what is known before
 /// it starts.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 enum Term {
     /// The induction variable.
     Index,
@@ -503,6 +505,8 @@ struct Plan {
     /// `true` for `<=`, `false` for `<`.
     through: bool,
     limit: Term,
+    /// What each turn adds to the induction variable.
+    stride: Term,
     /// The array and the index of each access to prove.
     accesses: Vec<(SlotId, Term)>,
     /// Checked operations of the body that the proof covers: their block,
@@ -885,10 +889,13 @@ fn plan(
     let InstKind::Store(_, next) = shape.block(step_block).instructions[step_at].kind else {
         return None;
     };
-    match terms.of(step_block, next)? {
-        Term::Add(left, right)
-            if matches!(*left, Term::Index) && matches!(*right, Term::Constant(1)) => {}
+    let stride = match terms.of(step_block, next)? {
+        Term::Add(left, right) if *left == Term::Index && right.step() == Some(0) => *right,
+        Term::Add(left, right) if *right == Term::Index && left.step() == Some(0) => *left,
         _ => return None,
+    };
+    if matches!(stride, Term::Constant(value) if value < 1) {
+        return None;
     }
 
     let mut accesses = Vec::new();
@@ -958,6 +965,7 @@ fn plan(
         induction,
         through,
         limit,
+        stride,
         accesses,
         proven,
         unchecked,
@@ -1552,9 +1560,15 @@ fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
         writer.checked(BinaryOp::Sub, limit, one, slow)
     };
 
-    // The step fits at the last turn, so the variable never wraps, whether or
+    // No turn starts above `last`, so what holds there holds in the last one.
+    // The step upwards fits there, so the variable never wraps, whether or
     // not the program checks it.
-    writer.checked(BinaryOp::Add, last, one, slow);
+    let stride = writer.evaluate(&plan.stride, first, slow);
+    if !matches!(plan.stride, Term::Constant(_)) {
+        let not_upwards = writer.compare(BinaryOp::Lt, stride, one);
+        writer.leave_if(not_upwards, slow);
+    }
+    writer.checked(BinaryOp::Add, last, stride, slow);
 
     // The checks the copy drops hold at both ends, and so everywhere between.
     for (_, _, term) in &plan.proven {
@@ -1578,7 +1592,11 @@ fn apply(function: &mut Function, plan: &Plan, next: &mut Next) {
     }
 
     // One block of turns: up to the limit, or a whole block of them.
-    let reach = writer.kept(InstKind::ConstInt(BLOCK - i128::from(plan.through)));
+    let turns = writer.kept(InstKind::ConstInt(BLOCK));
+    let mut reach = writer.checked(BinaryOp::Mul, turns, stride, slow);
+    if plan.through {
+        reach = writer.known(BinaryOp::Sub, reach, one);
+    }
     let bound = writer.slot("<block>", wide);
     let strip = writer.block_id();
     let whole = writer.block_id();
