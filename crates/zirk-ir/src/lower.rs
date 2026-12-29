@@ -9440,7 +9440,11 @@ impl<'a> FunctionLowering<'a> {
                     // lowerer must not panic on the way to that diagnostic.
                     return IrType::Char;
                 }
-                self.native_slice_element_type(receiver_ty)
+                match receiver_ty {
+                    IrType::Array(_) | IrType::List(_) => self.array_list_element_type(receiver_ty),
+                    IrType::ObjectAny => IrType::Dynamic,
+                    _ => self.native_slice_element_type(receiver_ty),
+                }
             }
             ast::AssignTarget::Slice(slice) => self.type_of(&slice.receiver, slice.receiver.span()),
         }
@@ -9507,6 +9511,40 @@ impl<'a> FunctionLowering<'a> {
                     return;
                 }
                 let receiver_slot = self.spill(receiver, receiver_ty, span);
+
+                if receiver_ty == IrType::ObjectAny {
+                    let key = self.lower_expr_as(&index_expr.index, IrType::String);
+                    let key_slot = self.spill(key, IrType::String, span);
+                    let receiver =
+                        self.emit(InstKind::Load(receiver_slot), IrType::ObjectAny, span);
+                    let key = self.emit(InstKind::Load(key_slot), IrType::String, span);
+                    let value = self.emit(InstKind::Load(value_slot), value_ty, span);
+                    self.lower_dynamic_object_set(
+                        receiver,
+                        key,
+                        value,
+                        "cannot change the key set of a sealed object",
+                        span,
+                    );
+                    return;
+                }
+                if matches!(receiver_ty, IrType::Array(_) | IrType::List(_)) {
+                    let index_ty = IrType::Int(IntWidth::I64);
+                    let index = self.lower_expr_as(&index_expr.index, index_ty);
+                    let index_slot = self.spill(index, index_ty, span);
+                    let receiver = self.emit(InstKind::Load(receiver_slot), receiver_ty, span);
+                    let index = self.emit(InstKind::Load(index_slot), index_ty, span);
+                    let value = self.emit(InstKind::Load(value_slot), value_ty, span);
+                    self.emit_effect(
+                        InstKind::ArrayListStore {
+                            receiver,
+                            index,
+                            value,
+                        },
+                        span,
+                    );
+                    return;
+                }
 
                 let index_operand =
                     self.lower_expr_as(&index_expr.index, IrType::Int(IntWidth::U64));

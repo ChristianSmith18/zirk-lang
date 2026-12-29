@@ -1,0 +1,32 @@
+import { stdout } from std.io;
+
+class Point {
+    mut x: Int32;
+
+    construct() {
+        this.x = 0;
+    }
+}
+
+fn traced(label: String, value: Int32): Int32 {
+    stdout.println(label);
+    return value;
+}
+
+mut xs: List<Int32> = [1, 2, 3];
+mut p = Point();
+mut a = 0;
+
+xs[traced("first index", 0)], p.x, a = traced("first value", 7), traced("second value", 8), xs[1];
+stdout.println("{xs[0]} {p.x} {a}");
+
+xs[0], xs[2] = xs[2], xs[0];
+stdout.println("{xs[0]} {xs[1]} {xs[2]}");
+
+mut texts: Array<String> = ["a", "b"];
+texts[0], texts[1] = texts[1], texts[0];
+stdout.println(texts[0] + texts[1]);
+
+mut bag: Object = { left: 1, right: 2 };
+bag["left"], bag["right"] = bag["right"], bag["left"];
+stdout.println("{bag["left"] as Int32} {bag["right"] as Int32}");
