@@ -1691,7 +1691,8 @@ share class HTTPResponse {
     // Records where a client response came from; `hops` holds one redacted
     // `METHOD status destination` line per followed redirect.
     record_trace(url: URL, hops: String): HTTPResponse {
-        this.final_url_value = url;
+        // The caller keeps its `URL`: the response holds its own copy.
+        this.final_url_value = url.clone();
         this.hop_text = hops;
         return this;
     }
@@ -2373,7 +2374,7 @@ share class HTTPEventStream {
     private construct(response: HTTPResponse, url: URL, reconnect_enabled: Boolean) {
         this.response = response;
         this.ended = false;
-        this.source_url = url;
+        this.source_url = url.clone();
         this.reconnect_enabled = reconnect_enabled;
         this.last_event_id = "";
         this.retry_delay_ms = 3000 as UInt64;
@@ -6024,7 +6025,7 @@ share class HTTPClient {
         }
 
         mut current_method = method;
-        mut current_url = url;
+        mut current_url = url.clone();
         mut current_body = body;
         mut current_headers = headers;
         mut visited: String = "\n{url.as_string()}\n";
@@ -6167,7 +6168,7 @@ share class HTTPClient {
         }
 
         mut current_method = method;
-        mut current_url = url;
+        mut current_url = url.clone();
         mut current_body = body;
         mut current_headers = HTTPHeaders.create();
         mut empty_body: Array<Byte> = Array(0);
@@ -6575,7 +6576,7 @@ share class HTTPClient {
         if max_redirects < 0 || max_redirects > 20 {
             return HTTPClient.response_error(HTTPError.RedirectLimit);
         }
-        mut current_url = url;
+        mut current_url = url.clone();
         mut trace: String = "";
         mut redirects_left = max_redirects;
         mut empty_body: Array<Byte> = Array(0);
@@ -7066,7 +7067,7 @@ share class HTTP {
         if max_redirects < 0 || max_redirects > 20 {
             return HTTP.response_error(HTTPError.RedirectLimit);
         }
-        mut current_url = url;
+        mut current_url = url.clone();
         mut trace: String = "";
         mut redirects_left = max_redirects;
         mut finished = false;
@@ -7174,7 +7175,7 @@ share class HTTP {
         if max_redirects < 0 || max_redirects > 20 {
             return HTTP.response_error(HTTPError.RedirectLimit);
         }
-        mut current_url = url;
+        mut current_url = url.clone();
         mut trace: String = "";
         mut redirects_left = max_redirects;
         mut use_get = false;

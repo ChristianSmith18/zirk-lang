@@ -1,0 +1,79 @@
+import { stdout } from std.io;
+import { JSON } from std.json;
+
+class Item {
+    public n: Int32;
+
+    construct(n: Int32) {
+        this.n = n;
+    }
+}
+
+class Lists {
+    public i8: List<Int8>;
+    public i16: List<Int16>;
+    public i32: List<Int32>;
+    public i64: List<Int64>;
+    public u8: List<UInt8>;
+    public u16: List<UInt16>;
+    public u32: List<UInt32>;
+    public u64: List<UInt64>;
+    public f32: List<Float32>;
+    public f64: List<Float64>;
+    public flags: List<Boolean>;
+    public chars: List<Char>;
+    public texts: List<String>;
+    public maybeNumbers: List<Int32?>;
+    public maybeTexts: List<String?>;
+    public items: List<Item>;
+    public maybeItems: List<Item?>;
+    public nested: List<List<Int16 >>;
+    public nestedTexts: List<List<String >>;
+    public empty: List<Int64>;
+    public present: List<Int32>?;
+    public absent: List<Int32>?;
+
+    construct() {
+        this.i8 = [-1, 2];
+        this.i16 = [-300, 4];
+        this.i32 = [-70000, 5];
+        this.i64 = [-5000000000, 6];
+        this.u8 = [200, 1];
+        this.u16 = [60000, 1];
+        this.u32 = [4000000000, 1];
+        this.u64 = [10000000000, 1];
+        this.f32 = [1.5, -2.5];
+        this.f64 = [0.25, 8.5];
+        this.flags = [true, false, true];
+        this.chars = ['a', 'b'];
+        this.texts = ["x", "", "a longer text that is not inline"];
+        this.maybeNumbers = [1, null, 3];
+        this.maybeTexts = [null, "y"];
+        this.items = [Item(1), Item(2)];
+        this.maybeItems = [Item(3), null];
+        this.nested = [[1, 2], [], [3]];
+        this.nestedTexts = [["a"], ["b", "c"]];
+        this.empty = [];
+        this.present = [7, 8];
+        this.absent = null;
+    }
+}
+
+fn main(): Void {
+    try {
+        mut round: Int32 = 0;
+        inmut lists = Lists();
+        mut last: String = "";
+        loop {
+            if round == 50 {
+                break;
+            }
+            last = JSON.stringify(lists);
+            round = round + 1;
+        }
+        stdout.println(last);
+    } catch JsonConversionError(error) {
+        stdout.println(error.message());
+    }
+}
+main();

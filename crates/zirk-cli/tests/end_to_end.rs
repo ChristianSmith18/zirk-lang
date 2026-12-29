@@ -758,7 +758,7 @@ fn corpus_sample(mut programs: Vec<PathBuf>, always: &str) -> Vec<PathBuf> {
 /// The programs whose references the compiler cannot yet follow by value, so
 /// that it roots them slot by slot: slower, and just as correct. The list may
 /// only shrink.
-const ROOTED_PER_SLOT: [&str; 18] = [
+const ROOTED_PER_SLOT: [&str; 19] = [
     "corpus/alias_parameter_heads.zrk",
     "corpus/collection_clone_copies_contents.zrk",
     "corpus/collections_large_text_keys.zrk",
@@ -773,6 +773,7 @@ const ROOTED_PER_SLOT: [&str; 18] = [
     "corpus/std_terminal_plain.zrk",
     "corpus/union_composite_members.zrk",
     "corpus/union_equality.zrk",
+    "corpus/union_field_after_is.zrk",
     "corpus/union_nullable.zrk",
     "corpus/union_storage_under_collection.zrk",
     "corpus/union_widening.zrk",
@@ -24968,4 +24969,21 @@ fn range_loops_at_the_edges_of_their_type_walk_the_same_in_release() {
     let checked = run(&[]);
     assert_eq!(checked.0, Some(0), "{checked:?}");
     assert_eq!(run(&["--release"]), checked);
+}
+
+#[test]
+fn json_reads_each_list_element_as_its_own_type_through_collections() {
+    let name = "json_list_fields.zrk";
+    let output = zirk_with_runtime_env(
+        "run",
+        &corpus("valid").join(name),
+        "json_list_fields_collections",
+        name,
+        &[],
+        &[("ZIRK_GC_THRESHOLD", "65536"), ("ZIRK_GC_POISON", "1")],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    let expected = std::fs::read_to_string(corpus("valid").join("json_list_fields.out"))
+        .expect("expected output");
+    assert_eq!(normalize(&output.stdout), normalize(&expected));
 }

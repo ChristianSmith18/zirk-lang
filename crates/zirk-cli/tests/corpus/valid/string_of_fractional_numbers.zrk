@@ -1,0 +1,17 @@
+import { stdout } from std.io;
+
+mut d = 1.25;
+mut typed: String = String(1.5);
+stdout.println(typed);
+typed = String(d);
+stdout.println(typed);
+stdout.println(String(2.25));
+stdout.println("{String(d)} and {String(0.5)}");
+
+inmut wide: Float64 = 1.5;
+inmut narrow: Float32 = 0.5;
+mut fromWide: String = String(wide);
+stdout.println("{fromWide} {String(narrow)}");
+
+inmut exact: Decimal = 10.5;
+stdout.println(String(exact));

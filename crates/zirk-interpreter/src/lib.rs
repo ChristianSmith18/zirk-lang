@@ -9974,17 +9974,40 @@ impl<'module> Interpreter<'module> {
                 HeapEntry::Object { layout, .. } if self.is_secret_layout(*layout) => {
                     Ok(serde_json::Value::String(REDACTED.to_owned()))
                 }
-                HeapEntry::DynamicObject { properties, .. }
-                | HeapEntry::Object { properties, .. } => {
+                entry @ (HeapEntry::DynamicObject { .. } | HeapEntry::Object { .. }) => {
                     if !active.insert(*id) {
                         return Err(());
                     }
                     let mut result = serde_json::Map::new();
-                    if limits.is_some_and(|limits| properties.len() > limits.max_container_items) {
+                    // A class instance has its declared fields, inherited ones
+                    // included, and then whatever was added to it.
+                    let members: Vec<(&String, &Value)> = match entry {
+                        HeapEntry::Object {
+                            layout,
+                            fields,
+                            properties,
+                            ..
+                        } => self
+                            .module
+                            .objects
+                            .get(*layout as usize)
+                            .ok_or(())?
+                            .fields
+                            .iter()
+                            .map(|field| &field.name)
+                            .zip(fields)
+                            .chain(properties.iter().map(|(key, value)| (key, value)))
+                            .collect(),
+                        HeapEntry::DynamicObject { properties, .. } => {
+                            properties.iter().map(|(key, value)| (key, value)).collect()
+                        }
+                        _ => return Err(()),
+                    };
+                    if limits.is_some_and(|limits| members.len() > limits.max_container_items) {
                         active.remove(id);
                         return Err(());
                     }
-                    for (key, value) in properties {
+                    for (key, value) in members {
                         if limits.is_some_and(|limits| key.len() > limits.max_string_bytes) {
                             active.remove(id);
                             return Err(());
