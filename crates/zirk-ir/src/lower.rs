@@ -7646,6 +7646,66 @@ impl<'a> FunctionLowering<'a> {
     /// which methods a static type promises). None of those is a conversion
     /// the IR performs implicitly: this is where the widening becomes an
     /// instruction.
+    /// Takes the payload of a union whose alternatives all hold `expected`.
+    fn project_single_payload(
+        &mut self,
+        value: Operand,
+        ty: IrType,
+        union_id: u32,
+        expected: IrType,
+        span: Span,
+    ) -> Operand {
+        let count = self.module.union_types[union_id as usize]
+            .alternatives
+            .len() as u32;
+        let held = self.spill(value, ty, span);
+        let result = self.declare_slot("<payload>", expected, span);
+        let done = self.new_block();
+        for alternative in 0..count {
+            let next = (alternative + 1 < count).then(|| {
+                let value = self.emit(InstKind::Load(held), ty, span);
+                let tag = self.emit(InstKind::UnionTag(value), IrType::Int(IntWidth::U32), span);
+                let wanted =
+                    self.const_int_at(alternative as i128, IrType::Int(IntWidth::U32), span);
+                let equal = self.emit(
+                    InstKind::Binary {
+                        op: BinaryOp::Eq,
+                        left: tag,
+                        right: wanted,
+                    },
+                    IrType::Boolean,
+                    span,
+                );
+                let taken = self.new_block();
+                let next = self.new_block();
+                self.terminate(Terminator::Branch {
+                    condition: equal,
+                    then_block: taken,
+                    else_block: next,
+                });
+                self.current = taken;
+                next
+            });
+            let value = self.emit(InstKind::Load(held), ty, span);
+            let payload = self.emit(
+                InstKind::UnionProject {
+                    value,
+                    union_id,
+                    alternative,
+                },
+                expected,
+                span,
+            );
+            self.emit_effect(InstKind::Store(result, payload), span);
+            self.terminate(Terminator::Jump(done));
+            if let Some(next) = next {
+                self.current = next;
+            }
+        }
+        self.current = done;
+        self.emit(InstKind::Load(result), expected, span)
+    }
+
     fn lower_expr_as(&mut self, expr: &ast::Expr, expected: IrType) -> Operand {
         if let Some(union_id) = self.union_id_for_ir_type(expected)
             && let Some(actual) = self.alternative_type(expr.span())
@@ -7707,6 +7767,24 @@ impl<'a> FunctionLowering<'a> {
                     };
                 }
             }
+        }
+        // A union of literals of one type, read as that type: its payload is
+        // taken from whichever alternative it holds.
+        if let Some(actual) = self.alternative_type(expr.span())
+            && let Base::Union(union_id) = actual.base
+            && !actual.nullable
+            && self.union_id_for_ir_type(expected).is_none()
+            && self.module.union_types[union_id as usize]
+                .alternatives
+                .iter()
+                .all(|alternative| *alternative == expected)
+        {
+            let value = self.lower_expr(expr);
+            let ty = self.type_of_operand(value);
+            return match self.union_id_for_ir_type(ty) {
+                Some(id) => self.project_single_payload(value, ty, id, expected, expr.span()),
+                None => value,
+            };
         }
         // `std.io::Stringifiable` is a compiler-provided trait, not an
         // erased `String` parameter.  Values that do not already have the
@@ -7774,9 +7852,12 @@ impl<'a> FunctionLowering<'a> {
         ) && self.type_of(expr, expr.span()) == IrType::Never
         {
             let diverged = self.lower_expr(expr);
+            if matches!(expected, IrType::Never | IrType::Void) {
+                return diverged;
+            }
             return self
                 .default_value(expected, expr.span())
-                .unwrap_or(diverged);
+                .unwrap_or_else(|| self.emit(InstKind::Undefined, expected, expr.span()));
         }
 
         // A bare variant access with no associated data (`Iteration.Done`)
@@ -24346,7 +24427,8 @@ impl<'a> FunctionLowering<'a> {
     /// same trade-off `fase-4b-excepciones`'s own D6 already flagged and
     /// accepted if this ever happened.
     fn lower_throws_check(&mut self, result: Operand, ty: IrType, span: Span) -> Operand {
-        let holder = (ty != IrType::Void).then(|| {
+        // A `Never` call produced no value to hold.
+        let holder = (!matches!(ty, IrType::Void | IrType::Never)).then(|| {
             let slot = self.declare_slot("<call_result>", ty, span);
             self.emit_effect(InstKind::Store(slot, result), span);
             slot
@@ -24371,6 +24453,7 @@ impl<'a> FunctionLowering<'a> {
             self.current = continue_block;
             return match holder {
                 Some(slot) => self.emit(InstKind::Load(slot), ty, span),
+                None if ty == IrType::Never => result,
                 None => self.emit(InstKind::Undefined, IrType::Void, span),
             };
         }
@@ -24440,6 +24523,7 @@ impl<'a> FunctionLowering<'a> {
             // meaningless as `result` was — nothing ever reads a `Void`
             // value — so there is nothing to actually carry across, only a
             // valid one to produce here.
+            None if ty == IrType::Never => result,
             None => self.emit(InstKind::Undefined, IrType::Void, span),
         }
     }

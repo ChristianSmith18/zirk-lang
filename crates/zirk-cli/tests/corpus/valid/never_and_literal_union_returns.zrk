@@ -1,0 +1,18 @@
+import { stdout } from std.io;
+
+fn boom(): Never throws InvalidArgumentError { throw InvalidArgumentError("x"); }
+fn number(n: Int32): Int32 throws InvalidArgumentError { if n > 0 { return n; } return boom(); }
+fn text(n: Int32): String throws InvalidArgumentError { if n > 0 { return "kept"; } return boom(); }
+fn narrow(x: 1 | 2): Int32 { return x; }
+fn word(x: "a" | "b"): String { return x; }
+fn take(n: Int32): Int32 { return n; }
+
+fn main(): Void {
+    try { stdout.println("{number(1)} {text(1)}"); stdout.println("{number(0)}"); } catch InvalidArgumentError(e) { stdout.println("caught"); }
+    try { stdout.println(text(0)); } catch InvalidArgumentError(e) { stdout.println("caught"); }
+    inmut two: 1 | 2 = 2;
+    mut as_int: Int32 = two;
+    stdout.println("{narrow(1)} {narrow(2)} {word("a")} {word("b")} {take(two)} {as_int}");
+}
+
+main();
