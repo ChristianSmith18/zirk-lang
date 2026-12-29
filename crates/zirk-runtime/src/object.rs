@@ -9,9 +9,11 @@
 use std::collections::HashMap;
 use std::collections::HashSet;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicPtr, AtomicUsize, Ordering};
 use std::sync::{Mutex, OnceLock};
-use zirk_runtime_core::display::{CONCEALED_FIELD_TAG, REDACTED};
+use zirk_runtime_core::display::{
+    CONCEALED_FIELD_TAG, LIST_ELEMENT_BOXED, LIST_ELEMENT_UNKNOWN, REDACTED,
+};
 
 use crate::ordered::TemporaryRoots;
 
@@ -714,6 +716,7 @@ unsafe fn json5_value_to_dynamic(
                 };
             }
             let tag = 0x9_0000u32.checked_add(list_dynamic_id).ok_or(())?;
+            PARSED_LIST.store(list_dynamic_id as usize + 1, Ordering::Release);
             let offsets = [0usize];
             Ok(unsafe {
                 zirk_rt_dynamic_value_new(
@@ -1385,6 +1388,7 @@ unsafe fn json_value_to_dynamic(
                 };
             }
             let tag = 0x9_0000u32.checked_add(list_dynamic_id).ok_or(())?;
+            PARSED_LIST.store(list_dynamic_id as usize + 1, Ordering::Release);
             let offsets = [0usize];
             Ok(unsafe {
                 zirk_rt_dynamic_value_new(
@@ -1423,6 +1427,38 @@ unsafe fn json_value_to_dynamic(
     }
 }
 
+/// The `[tag, size]` of each list type's element, one pair per list id.
+static LIST_ELEMENTS: AtomicPtr<[usize; 2]> = AtomicPtr::new(std::ptr::null_mut());
+static LIST_ELEMENT_COUNT: AtomicUsize = AtomicUsize::new(0);
+
+/// Records what the program's list types hold.
+///
+/// # Safety
+///
+/// `elements` must point to `count` pairs that live as long as the program.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn zirk_rt_register_list_elements(elements: *const [usize; 2], count: usize) {
+    LIST_ELEMENTS.store(elements.cast_mut(), Ordering::Release);
+    LIST_ELEMENT_COUNT.store(count, Ordering::Release);
+}
+
+/// The id of `List<Dynamic>`, plus one, once a parser has built such a list.
+static PARSED_LIST: AtomicUsize = AtomicUsize::new(0);
+
+fn list_element(id: u32) -> Option<(u32, usize)> {
+    if PARSED_LIST.load(Ordering::Acquire) == id as usize + 1 {
+        return Some((LIST_ELEMENT_BOXED, WORD));
+    }
+    let elements = LIST_ELEMENTS.load(Ordering::Acquire);
+    if elements.is_null() || id as usize >= LIST_ELEMENT_COUNT.load(Ordering::Acquire) {
+        return None;
+    }
+    // SAFETY: registration gave this many pairs.
+    let [tag, size] = unsafe { *elements.add(id as usize) };
+    let tag = u32::try_from(tag).ok()?;
+    (tag != LIST_ELEMENT_UNKNOWN).then_some((tag, size))
+}
+
 unsafe fn dynamic_json_value(
     value: *mut c_void,
     active: &mut HashSet<usize>,
@@ -1430,24 +1466,38 @@ unsafe fn dynamic_json_value(
     budget: &mut usize,
     limits: Option<zirk_runtime_core::json::JsonLimits>,
 ) -> Result<serde_json::Value, ()> {
-    if value.is_null()
-        || !crate::collector::is_managed_allocation(value)
-        || depth > limits.map_or(256, |limits| limits.max_nesting_depth)
-        || *budget == 0
-    {
+    if value.is_null() || !crate::collector::is_managed_allocation(value) {
+        return Err(());
+    }
+    let body = unsafe { &*dynamic_body(value) };
+    unsafe { tagged_json_value(body.tag, body.bytes.as_ref(), active, depth, budget, limits) }
+}
+
+/// The JSON of the value `bytes` holds, laid out as `tag` says.
+unsafe fn tagged_json_value(
+    mut tag: u32,
+    mut bytes: &[u8],
+    active: &mut HashSet<usize>,
+    depth: usize,
+    budget: &mut usize,
+    limits: Option<zirk_runtime_core::json::JsonLimits>,
+) -> Result<serde_json::Value, ()> {
+    if depth > limits.map_or(256, |limits| limits.max_nesting_depth) || *budget == 0 {
         return Err(());
     }
     *budget -= 1;
-    let body = unsafe { &*dynamic_body(value) };
-    let mut bytes = body.bytes.as_ref();
-    let mut tag = body.tag;
     // A nullable is a presence flag followed by its payload, which starts at
     // the payload's own alignment: half of the whole for a scalar or a handle.
-    if matches!(tag, 0x0f_0100..=0x0f_03ff | 0x101_0000..=0x103_ffff | 0x109_0000..=0x109_ffff) {
+    if matches!(tag, 0x0f_0000..=0x0f_03ff | 0x101_0000..=0x103_ffff | 0x109_0000..=0x109_ffff) {
         if bytes.first().copied() == Some(0) {
             return Ok(serde_json::Value::Null);
         }
-        tag &= if tag < 0x100_0000 { 0xffff } else { 0xff_ffff };
+        tag = match tag {
+            // A nullable `Object` keeps the tag of the plain `null`.
+            0x0f_0000 => 0x3_0000,
+            tag if tag < 0x100_0000 => tag & 0xffff,
+            tag => tag & 0xff_ffff,
+        };
         bytes = &bytes[bytes.len() / 2..];
     }
     match tag {
@@ -1531,9 +1581,8 @@ unsafe fn dynamic_json_value(
             let object = read_payload_pointer(bytes)?;
             unsafe { object_json_value(object, active, depth, budget, limits) }
         }
-        // JSON parsing materializes arrays as List<Dynamic>; each element is
-        // therefore itself a managed Dynamic box.
         0x9_0000..=0x9_ffff => {
+            let (element, size) = list_element(tag - 0x9_0000).ok_or(())?;
             let list = read_payload_pointer(bytes)?;
             if list.is_null() || !active.insert(list as usize) {
                 return Err(());
@@ -1546,10 +1595,27 @@ unsafe fn dynamic_json_value(
             }
             let mut items = Vec::with_capacity(length);
             for index in 0..length {
-                let slot = unsafe { crate::list::zirk_rt_list_element(list, index as i64, WORD) };
-                let child = unsafe { (slot as *const *mut c_void).read_unaligned() };
-                items
-                    .push(unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }?);
+                let slot = unsafe { crate::list::zirk_rt_list_element(list, index as i64, size) };
+                let item = if element == LIST_ELEMENT_BOXED {
+                    let child = unsafe { (slot as *const *mut c_void).read_unaligned() };
+                    unsafe { dynamic_json_value(child, active, depth + 1, budget, limits) }
+                } else {
+                    // Copied out: rendering an object allocates, and the list
+                    // keeps what the element refers to alive.
+                    let element_bytes =
+                        unsafe { std::slice::from_raw_parts(slot.cast::<u8>(), size) }.to_vec();
+                    unsafe {
+                        tagged_json_value(
+                            element,
+                            &element_bytes,
+                            active,
+                            depth + 1,
+                            budget,
+                            limits,
+                        )
+                    }
+                };
+                items.push(item?);
             }
             active.remove(&(list as usize));
             Ok(serde_json::Value::Array(items))

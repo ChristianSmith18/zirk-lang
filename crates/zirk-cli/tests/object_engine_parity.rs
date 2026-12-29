@@ -3054,3 +3054,12 @@ main();
 "#,
     );
 }
+
+#[test]
+fn json_stringify_writes_the_elements_of_a_typed_list_field() {
+    assert_parity(
+        "json_list_fields",
+        include_str!("corpus/valid/json_list_fields.zrk"),
+        include_str!("corpus/valid/json_list_fields.out"),
+    );
+}
