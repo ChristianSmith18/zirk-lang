@@ -48,6 +48,7 @@ fn main(): Void {
         inmut narrowed = u;
     }
 }
+main();
 "#;
 
 fn workspace(name: &str) -> PathBuf {

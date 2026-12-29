@@ -60,35 +60,6 @@ fn still_a_dog(box: Box): Void {
     }
 }
 
-fn local_in_a_loop(): Void {
-    mut pet: Animal = Dog();
-    mut i = 0;
-    if pet is Dog {
-        try {
-            while i < 2 {
-                stdout.println(pet.bark());
-                pet = Cat();
-                i += 1;
-            }
-        } catch InvalidCastError(_) { stdout.println("local"); }
-    }
-}
-
-fn union_in_a_loop(): Void {
-    mut value: Int32 | String = "text";
-    mut i = 0;
-    if value is String {
-        try {
-            while i < 2 {
-                mut text: String = value;
-                stdout.println(text);
-                value = 41;
-                i += 1;
-            }
-        } catch InvalidCastError(_) { stdout.println("union"); }
-    }
-}
-
 fn main(): Void {
     mut a: Box = Box();
     direct(a, a);
@@ -97,6 +68,4 @@ fn main(): Void {
     mut c: Box = Box();
     through_a_contract(c, c);
     still_a_dog(Box());
-    local_in_a_loop();
-    union_in_a_loop();
 }

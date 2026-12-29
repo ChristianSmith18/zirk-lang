@@ -1,0 +1,288 @@
+//! What holds at the top of a loop.
+//!
+//! A body is checked with the narrowings in force where the loop starts. A
+//! narrowing that a turn can break (by writing something it does not allow
+//! before reaching the next turn) does not hold at the top, so the body is
+//! checked again without it, until what holds stops changing.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+
+use zirk_diagnostics::Span;
+
+use super::Checker;
+use crate::flow::{FlowPath, FlowState};
+use crate::scope::MoveSnapshot;
+use crate::types::{Base, Type};
+
+/// How many times a body is checked before every narrowing is dropped.
+const ROUNDS: usize = 4;
+
+/// The places the enclosing loop relies on, and the ways out of the turn.
+#[derive(Default)]
+pub(super) struct LoopFrame {
+    facts: Vec<FlowPath>,
+    breaks: Vec<FlowState>,
+    continues: Vec<FlowState>,
+    /// What can reach the next turn wrote, once the body is checked.
+    back_edge: Option<HashMap<FlowPath, Option<Type>>>,
+}
+
+/// What checking a body adds to, so that checking it again starts clean.
+struct Mark {
+    diagnostics: usize,
+    references: usize,
+    /// A local class is declared again, with the same identifier.
+    classes: usize,
+    local_classes: usize,
+    obligations: usize,
+    parallel_calls: usize,
+    cleanup_calls: usize,
+    thread_runs: usize,
+    key_types: usize,
+    mutex_callbacks: usize,
+    overrides: usize,
+    throws: usize,
+    type_entries: usize,
+    signature_checks: usize,
+    captures: Vec<usize>,
+    refined_reads: HashSet<Span>,
+    literal_reads: HashSet<Span>,
+    narrowed_literals: HashMap<Span, Type>,
+    moves: MoveSnapshot,
+}
+
+impl Checker<'_> {
+    /// Checks one loop. `turn` checks what a turn runs, calling
+    /// [`Self::end_loop_body`] after the body, and is run again while a
+    /// narrowing in force at the start turns out not to survive a turn.
+    pub(super) fn check_turns<R>(&mut self, span: Span, mut turn: impl FnMut(&mut Self) -> R) -> R {
+        let mut header = self.flow_state.checkpoint();
+        let outer_written = self.flow_state.take_written();
+        let outer_dead = self.flow_state.is_dead();
+        let mut round = 1;
+        let (result, frame) = loop {
+            let facts = header.narrowed();
+            let mark = (!facts.is_empty()).then(|| self.speculation_mark());
+            self.flow_state.restore(header.clone());
+            self.flow_state.set_dead(false);
+            self.loops.push(LoopFrame {
+                facts: facts.iter().map(|(path, _)| path.clone()).collect(),
+                ..LoopFrame::default()
+            });
+            let result = turn(self);
+            let frame = self.loops.pop().expect("the frame pushed above");
+
+            let lost: Vec<FlowPath> = match &frame.back_edge {
+                Some(written) => facts
+                    .into_iter()
+                    .filter(|(path, fact)| match written.get(path) {
+                        None => false,
+                        Some(None) => true,
+                        Some(Some(ty)) => !self.assignable_relation(*fact, *ty).unwrap_or(false),
+                    })
+                    .map(|(path, _)| path)
+                    .collect(),
+                None => Vec::new(),
+            };
+            // A body already rejected is not checked again.
+            let Some(mark) = mark else {
+                break (result, frame);
+            };
+            if lost.is_empty() || self.sink.has_errors_since(mark.diagnostics) {
+                break (result, frame);
+            }
+            self.rewind(mark);
+            if round < ROUNDS {
+                for path in lost {
+                    header.invalidate(&path);
+                }
+            } else {
+                header.clear_refinements();
+            }
+            round += 1;
+        };
+
+        // The ways out of the loop carry what was written to the loops
+        // around it. A loop may run no turn at all.
+        let mut exits = vec![outer_written];
+        exits.extend(frame.back_edge);
+        exits.extend(frame.breaks.iter().map(|state| state.written().clone()));
+        let joined = self.join_written(&exits, span);
+        self.flow_state.set_written(joined);
+        self.flow_state.set_dead(outer_dead);
+        result
+    }
+
+    /// Records what reaches the next turn once the body is checked: its end,
+    /// unless it never gets there, and every `continue`.
+    pub(super) fn end_loop_body(&mut self, body_returns: bool, span: Span) {
+        let Some(frame) = self.loops.last() else {
+            return;
+        };
+        let mut edges: Vec<_> = frame
+            .continues
+            .iter()
+            .map(|state| state.written().clone())
+            .collect();
+        if !body_returns && !self.flow_state.is_dead() {
+            edges.push(self.flow_state.written().clone());
+        }
+        let back_edge = (!edges.is_empty()).then(|| self.join_written(&edges, span));
+        // What runs next, the step, is checked on top of it.
+        self.flow_state
+            .set_written(back_edge.clone().unwrap_or_default());
+        let reaches = back_edge.is_some();
+        self.loops.last_mut().expect("checked above").back_edge = back_edge;
+        self.flow_state.set_dead(!reaches);
+    }
+
+    /// Takes the step's writes into the back edge.
+    pub(super) fn end_loop_step(&mut self) {
+        let written = self.flow_state.written().clone();
+        if let Some(frame) = self.loops.last_mut()
+            && let Some(back_edge) = &mut frame.back_edge
+        {
+            *back_edge = written;
+        }
+    }
+
+    pub(super) fn record_jump(&mut self, leaves_loop: bool) {
+        if self.loop_depth == 0 {
+            return;
+        }
+        let state = self.flow_state.checkpoint();
+        if let Some(frame) = self.loops.last_mut() {
+            if leaves_loop {
+                frame.breaks.push(state);
+            } else {
+                frame.continues.push(state);
+            }
+        }
+        self.flow_state.set_dead(true);
+    }
+
+    /// Notes a write to `path` for the loops that rely on it or on a place
+    /// reached through it.
+    pub(super) fn record_loop_write(&mut self, path: &FlowPath, value: Option<Type>) {
+        let mut writes = Vec::new();
+        for frame in &self.loops {
+            for fact in &frame.facts {
+                if fact == path {
+                    writes.push((fact.clone(), value));
+                } else if FlowState::replaces(path, fact) {
+                    writes.push((fact.clone(), None));
+                }
+            }
+        }
+        for (fact, value) in writes {
+            self.flow_state.record_write(fact, value);
+        }
+    }
+
+    pub(super) fn loop_jumps(&self) -> (usize, usize) {
+        self.loops
+            .last()
+            .map_or((0, 0), |frame| (frame.breaks.len(), frame.continues.len()))
+    }
+
+    /// Adds what a `finally` wrote to the jumps that ran it on their way out.
+    pub(super) fn apply_finally_writes(
+        &mut self,
+        since: (usize, usize),
+        written: &HashMap<FlowPath, Option<Type>>,
+    ) {
+        if let Some(frame) = self.loops.last_mut() {
+            for state in frame
+                .breaks
+                .iter_mut()
+                .skip(since.0)
+                .chain(frame.continues.iter_mut().skip(since.1))
+            {
+                for (path, ty) in written {
+                    state.record_write(path.clone(), *ty);
+                }
+            }
+        }
+    }
+
+    /// What was written along any of several paths. A place one of them did
+    /// not write keeps what the others wrote to it.
+    pub(super) fn join_written(
+        &mut self,
+        paths: &[HashMap<FlowPath, Option<Type>>],
+        span: Span,
+    ) -> HashMap<FlowPath, Option<Type>> {
+        let mut all: BTreeMap<&FlowPath, Vec<Option<Type>>> = BTreeMap::new();
+        for written in paths {
+            for (path, ty) in written {
+                all.entry(path).or_default().push(*ty);
+            }
+        }
+        all.into_iter()
+            .map(|(path, types)| {
+                let types: Option<Vec<Type>> = types.into_iter().collect();
+                let joined = types.map(|mut types| {
+                    // `join_types` keeps one `null` apart from the value it
+                    // may replace.
+                    types.dedup();
+                    match types[..] {
+                        [one] => one,
+                        _ => self.join_types(types, span),
+                    }
+                });
+                let joined = joined.filter(|ty| ty.base != Base::Unknown);
+                (path.clone(), joined)
+            })
+            .collect()
+    }
+
+    fn speculation_mark(&self) -> Mark {
+        Mark {
+            diagnostics: self.sink.len(),
+            references: self.resolved_semantic_references.len(),
+            classes: self.classes.len(),
+            local_classes: self.local_class_names.len(),
+            obligations: self.obligations.len(),
+            parallel_calls: self.parallel_calls.len(),
+            cleanup_calls: self.protected_cleanup_calls.len(),
+            thread_runs: self.thread_run_callables.len(),
+            key_types: self.pending_key_types.len(),
+            mutex_callbacks: self.mutex_callbacks.len(),
+            overrides: self.override_pending.len(),
+            throws: self.pending_throws.len(),
+            type_entries: self.decl_type_entries.len(),
+            signature_checks: self.pending_signature_checks.len(),
+            captures: self.capture_stack.iter().map(Vec::len).collect(),
+            refined_reads: self.refined_reads.clone(),
+            literal_reads: self.literal_declared_reads.clone(),
+            narrowed_literals: self.narrowed_literals.clone(),
+            moves: self.scopes.move_snapshot(),
+        }
+    }
+
+    /// Forgets what a check added since `mark`. Diagnostics stay: there are
+    /// no errors among them, and a warning repeated is reported once.
+    fn rewind(&mut self, mark: Mark) {
+        self.resolved_semantic_references.truncate(mark.references);
+        self.classes.truncate(mark.classes);
+        self.local_class_names.truncate(mark.local_classes);
+        self.obligations.truncate(mark.obligations);
+        self.parallel_calls.truncate(mark.parallel_calls);
+        self.protected_cleanup_calls.truncate(mark.cleanup_calls);
+        self.thread_run_callables.truncate(mark.thread_runs);
+        self.pending_key_types.truncate(mark.key_types);
+        self.mutex_callbacks.truncate(mark.mutex_callbacks);
+        self.override_pending.truncate(mark.overrides);
+        self.pending_throws.truncate(mark.throws);
+        self.decl_type_entries.truncate(mark.type_entries);
+        self.pending_signature_checks
+            .truncate(mark.signature_checks);
+        for (captures, len) in self.capture_stack.iter_mut().zip(mark.captures) {
+            captures.truncate(len);
+        }
+        self.refined_reads = mark.refined_reads;
+        self.literal_declared_reads = mark.literal_reads;
+        self.narrowed_literals = mark.narrowed_literals;
+        self.scopes.restore_moves(&mark.moves);
+    }
+}

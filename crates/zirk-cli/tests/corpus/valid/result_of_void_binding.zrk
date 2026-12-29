@@ -1,0 +1,14 @@
+import { stdout } from std.io;
+
+fn nothing(): Void { }
+fn done(): Result<Void, InvalidArgumentError> { return Ok(nothing()); }
+
+fn main(): Void {
+    inmut r = done();
+    match r { Ok(v) => stdout.println("ok"), Error(e) => stdout.println("error"), }
+    match r { Ok(v) => v, Error(e) => nothing(), }
+    mut explicit: Result<Void, InvalidArgumentError> = done();
+    match explicit { Ok(_) => stdout.println("ok"), Error(e) => stdout.println("error"), }
+}
+
+main();

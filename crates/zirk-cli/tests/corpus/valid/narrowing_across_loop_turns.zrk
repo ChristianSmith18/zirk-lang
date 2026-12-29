@@ -1,0 +1,59 @@
+import { stdout } from std.io;
+
+class P {
+    mut hits: Int32 = 0;
+    construct() { }
+    hit(): Void { this.hits += 1; }
+}
+
+fn kept(start: P?, other: P): Void {
+    mut x: P? = start;
+    if x != null {
+        for i in 0 .. 3 {
+            x.hit();
+            x = other;
+        }
+    }
+    stdout.println("{other.hits}");
+}
+
+fn left(start: P?): Void {
+    mut x: P? = start;
+    if x != null {
+        loop {
+            x.hit();
+            x = null;
+            break;
+        }
+    }
+    stdout.println("{x is P}");
+}
+
+// The loop drops the narrowing, and everything in it is checked again.
+fn dropped(start: Int32?): Void {
+    mut x: Int32? = start;
+    mut turns: Int32 = 0;
+    if x != null {
+        while turns < 3 {
+            inmut read =(): Int32 => turns;
+            stdout.println("{x} {read()}");
+            match turns {
+                1 => {
+                    x = null;
+                },
+                _ => {
+                },
+            }
+            turns += 1;
+        }
+    }
+    stdout.println("{x}");
+}
+
+fn main(): Void {
+    kept(P(), P());
+    left(P());
+    dropped(7);
+}
+
+main();
