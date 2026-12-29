@@ -3157,3 +3157,76 @@ fn uncaught_exceptions_are_reported_alike_by_both_engines() {
         );
     }
 }
+
+#[test]
+fn top_level_statements_run_in_source_order_alike() {
+    assert_parity(
+        "top_level_order",
+        r#"
+import { stdout } from std.io;
+stdout.println("one");
+fn main(): Void { stdout.println("in main"); }
+mut count = 1;
+stdout.println(count);
+count = count + 1;
+main();
+stdout.println(count);
+"#,
+        "one\n1\nin main\n2\n",
+    );
+    assert_parity(
+        "top_level_without_a_main",
+        r#"
+import { stdout } from std.io;
+mut total = 0;
+for mut i = 1; i <= 3; i = i + 1 {
+    total = total + i;
+}
+stdout.println(total);
+"#,
+        "6\n",
+    );
+    assert_parity(
+        "a_main_no_statement_reaches",
+        r#"
+import { stdout } from std.io;
+fn main(): Void { stdout.println("in main"); }
+if false { main(); }
+stdout.println("top");
+"#,
+        "top\n",
+    );
+}
+
+#[test]
+fn a_local_passed_to_a_call_stays_narrowed_from_null() {
+    assert_parity(
+        "narrowed_across_calls",
+        r#"
+import { stdout } from std.io;
+fn square(x: Int32): Int32 { return x * x; }
+fn main(): Void {
+    mut job: Int32? = 3;
+    while job != null {
+        stdout.println(Int64(job) * Int64(job));
+        stdout.println(square(job) + square(job));
+        job = null;
+    }
+}
+main();
+"#,
+        "9\n18\n",
+    );
+}
+
+// The program is not in the corpus: a union read through a view is rooted slot
+// by slot in a release build, and the list of such corpus programs may only
+// shrink. `end_to_end` runs it in release.
+#[test]
+fn a_union_held_by_a_mutex_is_read_inside_with_alike() {
+    assert_parity(
+        "mutex_union_in_with",
+        include_str!("views/mutex_union_in_with.zrk"),
+        include_str!("views/mutex_union_in_with.out"),
+    );
+}

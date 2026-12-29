@@ -1,0 +1,51 @@
+import { stdout } from std.io;
+
+fn pad(): String {
+    mut s = "";
+    mut i = 0;
+    while i < 200 {
+        s = "{s}x";
+        i = i + 1;
+    }
+    return s;
+}
+
+fn main(): Void {
+    mut text: Mutex<Int32 | String> = Mutex("held" + "text");
+    inmut kind: Boolean = text.with((value: Int32 | String): Boolean => {
+        pad();
+        return value is String;
+    });
+    stdout.println(kind);
+
+    mut number: Mutex<Int32 | String> = Mutex(40);
+    inmut next: Int32 = number.with((value: Int32 | String): Int32 => {
+        pad();
+        if value is Int32 {
+            pad();
+            return value + 2;
+        }
+        return 0;
+    });
+    stdout.println(next);
+
+    mut flag: Mutex<Int32 | Boolean> = Mutex(7);
+    inmut got: Int32 | Boolean = flag.with((value: Int32 | Boolean): Int32 | Boolean => {
+        pad();
+        return value;
+    });
+    pad();
+    if got is Int32 {
+        stdout.println(got);
+    }
+
+    mut name: Mutex<String> = Mutex("held" + "text");
+    inmut length: Int32 = name.with((value: String): Int32 => {
+        value = "new" + pad();
+        pad();
+        return value.length;
+    });
+    stdout.println(length);
+}
+
+main();

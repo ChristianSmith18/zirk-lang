@@ -12838,16 +12838,23 @@ impl<'a> FunctionLowering<'a> {
             }
 
             ast::Expr::Path(ident) => {
-                if let Some(slot) = self.try_lookup_slot(&ident.name) {
-                    let ty = self.slot_type(slot);
-                    if matches!(ty, IrType::BorrowedView { .. }) {
-                        let IrType::BorrowedView { mutex_type, .. } = ty else {
-                            unreachable!()
-                        };
+                if let Some(mut slot) = self.try_lookup_slot(&ident.name) {
+                    let mut ty = self.slot_type(slot);
+                    if let IrType::BorrowedView { mutex_type, .. } = ty {
                         let payload = self.module.mutex_types[mutex_type as usize];
                         let view = self.emit(InstKind::Load(slot), ty, span);
-                        self.emit(InstKind::BorrowViewLoad { view }, payload, span)
-                    } else if let IrType::Union(_) = ty
+                        let value = self.emit(InstKind::BorrowViewLoad { view }, payload, span);
+                        if !matches!(payload, IrType::Union(_))
+                            || self.alternative_type(span).is_none()
+                        {
+                            return value;
+                        }
+                        // A narrowed read projects the payload it just copied,
+                        // as a narrowed local does from its slot.
+                        slot = self.spill(value, payload, span);
+                        ty = payload;
+                    }
+                    if let IrType::Union(_) = ty
                         && let Some(narrowed) = self.alternative_type(span)
                         && !narrowed.is_unknown()
                         && matches!(narrowed.without_null().base, Base::Union(_))

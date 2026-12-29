@@ -1546,7 +1546,7 @@ fn the_executable_stays_small() {
     #[cfg(target_os = "linux")]
     const SIZE_LIMIT: u64 = 24 * 1024 * 1024;
     #[cfg(not(target_os = "linux"))]
-    const SIZE_LIMIT: u64 = 5632 * 1024;
+    const SIZE_LIMIT: u64 = 5 * 1024 * 1024;
     let source = corpus("valid").join("hello.zrk");
     let dir = workspace("binary_size");
     let copied = dir.join("hello.zrk");
@@ -25322,4 +25322,52 @@ fn json_reads_each_list_element_as_its_own_type_through_collections() {
     let expected = std::fs::read_to_string(corpus("valid").join("json_list_fields.out"))
         .expect("expected output");
     assert_eq!(normalize(&output.stdout), normalize(&expected));
+}
+
+#[test]
+fn an_enum_of_a_thousand_variants_builds_and_runs_in_both_profiles() {
+    let variants = (0..1000).map(|i| format!("V{i}")).collect::<Vec<_>>();
+    let arms = variants
+        .iter()
+        .enumerate()
+        .map(|(i, variant)| format!("        E.{variant} => {i};\n"))
+        .collect::<String>();
+    let program = format!(
+        "import {{ stdout }} from std.io;\n\
+         enum E {{ {} }}\n\
+         fn index(e: E): Int32 {{\n    return match e {{\n{arms}    }};\n}}\n\
+         fn main(): Void {{\n    inmut a = E.V7;\n    inmut b = E.V999;\n    \
+         stdout.println(a == b);\n    stdout.println(a == E.V7);\n    \
+         stdout.println(index(a) + index(b));\n}}\n",
+        variants.join(", ")
+    );
+    let dir = workspace("thousand_variants_source");
+    let source = dir.join("variants.zrk");
+    std::fs::write(&source, program).expect("write the program");
+    for (name, extra) in [
+        ("thousand_variants_debug", &[][..]),
+        ("thousand_variants_release", &["--release"][..]),
+    ] {
+        let output = zirk("run", &source, name, extra);
+        assert_eq!(output.status, 0, "{name}: {}", output.stderr);
+        assert_eq!(normalize(&output.stdout), "false\ntrue\n1006\n", "{name}");
+    }
+}
+
+#[test]
+fn a_union_held_by_a_mutex_is_read_inside_with_in_release_while_collecting() {
+    let source = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/views/mutex_union_in_with.zrk");
+    let output = zirk_with_runtime_env(
+        "run",
+        &source,
+        "mutex_union_in_with_release",
+        "mutex_union_in_with.zrk",
+        &["--release"],
+        &[("ZIRK_GC_THRESHOLD", "1")],
+    );
+    assert_eq!(output.status, 0, "stderr:\n{}", output.stderr);
+    assert_eq!(
+        normalize(&output.stdout),
+        include_str!("views/mutex_union_in_with.out")
+    );
 }

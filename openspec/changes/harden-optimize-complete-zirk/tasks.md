@@ -67,7 +67,7 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.5 Reproduce and correct member access on a narrowed nullable scalar, returning a closure that captures variables, and block match arms that end in a discarded call; verify each in native and interpreted execution.
 - [x] 8.6 Keep declarations a program did not import from colliding with its own: a program class named like an unimported library class must compile, and the library must keep using its own class; verify with `HTTPHeaders` beside `std.http` and `Clock` beside `std.time`, for classes, enums, contracts, aliases, and functions, in native and interpreted execution.
 - [x] 8.7 Correct reading a nullable member after an early `return` narrows its object, which stores `String?` into a `String`; verify both `if x == null { return; }` and `if x != null { ... }`, and the use of a variable narrowed by `if x != null` in returns, initializers, and arguments.
-- [ ] 8.8 Make the runtime-symbol list test cover every symbol lowering can emit, including names built with `format!` and submodules, by comparing the list with the functions the runtime exports; verify that removing an entry fails it.
+- [x] 8.8 Make the runtime-symbol list test cover every symbol lowering can emit, including names built with `format!` and submodules, by comparing the list with the functions the runtime exports; verify that removing an entry fails it.
 - [x] 8.9 Replace the compiler crashes on calling a method on a `Job`, on `match` over a `Result` in a trait default or field initializer, and on a field initializer inherited from a dependency; verify each compiles or reports a source diagnostic.
 - [x] 8.10 Honor `?` on built-in generic types such as `List<Int32>?` and `Tuple<..>?` instead of dropping it; verify assignment, narrowing, and rejection of unhandled null.
 - [x] 8.11 Accept `Int64` literal patterns beyond the `Int32` range and bare literals inside variant payloads, reject adjacent string literals in an expression, and stop the cascading E0415 after a wrong-arity tuple pattern; verify each with a check test.
@@ -82,12 +82,12 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.20 Accept `?.` with every method of a runtime type, and emit static methods of generic classes that depend on the type parameter; verify both.
 - [ ] 8.21 Give every accepted `println`, interpolation, and `to_string` argument a text form, covering `Object` and unions natively and interpreted, or reject it in the checker consistently; show generic classes by their source name instead of an internal one such as `Box$0`.
 - [x] 8.22 Make `JSON.stringify` of a class instance write its fields in the interpreter as it does natively; verify nested, nullable, and inherited fields.
-- [ ] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
+- [x] 8.23 Register the bundled standard sources in the debugger, so that it launches programs importing any standard module; verify with `std.environment`.
 - [x] 8.24 Keep every value that is still needed when a later operand, argument, or resource close opens a new block, by deciding it from the blocks actually opened instead of predicting it from the expression; verify binary operators, calls, channel sends, collection literals, and `match ... with` whose later part can throw.
 - [x] 8.25 Compile a multiple assignment whose targets include an index into a list, map, or field; verify evaluation order natively and interpreted.
 - [x] 8.26 Honor an explicit nullable type argument when the argument is not nullable, and compile a generic class that names its own instantiation in a member signature; verify both.
 - [ ] 8.27 Give tuple and string literals the type their context expects when it is a union or a literal union; verify collection methods, arguments, returns, and rejection of values outside the union.
-- [ ] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
+- [x] 8.28 Run every top-level statement of the entry file in the interpreter in source order, with or without a function named `main`; verify against native output.
 - [x] 8.29 Convert floating-point values with `String(...)`, also into a typed local and interpolated; verify natively and interpreted. List slices and sorting of strings arrive with `complete-standard-libraries`.
 - [x] 8.30 Raise a catchable `IndexOutOfBoundsError` for direct indexing of strings, arrays, and lists, as the collections specification requires, instead of ending the program; verify the uncaught report too.
 - [ ] 8.31 Describe tuple element access in the grammar summary as the language accepts it; verify with a compiled example.
@@ -113,7 +113,7 @@ Every implementation task includes a regression test that fails without the chan
 - [x] 8.51 Widen a union, or a nullable value, into a union that contains its members; verify natively and interpreted.
 - [x] 8.52 Compile unions whose members are tuples, intersections or generic enums, and collections of them.
 - [x] 8.53 Build a `Set<T>` or `Map<K, V>` inside a generic function, checking that the element hashes where the function is used.
-- [ ] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
+- [x] 8.54 Compile an enum of 1,000 variants, its equality and a `match` over it in seconds, in debug and release builds.
 - [x] 8.55 Print and interpolate a union by its current member, with a diagnostic when a member has no text.
 - [x] 8.56 Infer a binding's type from a call that returns `Result<Void, E>`, without projecting it to a nullable value.
 - [ ] 8.57 Make the diagnostics for a `Job` read inside and after its `concurrent` block agree: following the help of E0469 must not lead to E0471.
@@ -131,12 +131,19 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 8.69 Accept `as` to a contract the value implements, so the advice given for an ambiguous union member works; until then the diagnostic must suggest a typed variable.
 - [x] 8.70 Read and write a union field after `is` narrows it, as a narrowed local already allows.
 - [x] 8.71 Report an unknown member on a `spawn` binding instead of failing inside the checker.
-- [ ] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
+- [x] 8.72 Read a union held by a `Mutex` inside `with`: return it, test it with `is`, and call functions that allocate.
 - [x] 8.73 Fix a generic method called through a contract. The call passes fewer arguments than the implementation takes: a default build prints wrong values without an error, and `--release` is refused by the LLVM verifier (demo 42). Run the LLVM verifier in every build, not only in optimized ones, and run every corpus program and demo with `--release` as part of the tests.
 - [ ] 8.74 Make an artifact built against a path dependency usable: its manifest keeps a relative path that a consumer cannot resolve, and the consumer cannot declare that package from another source. Say so when the artifact is created, or carry what the consumer needs.
 - [x] 8.75 Keep `inmut::strict` guarantees through function parameters, loop elements, and aliases of `inmut` bindings, for every reference type, by recording in each function's effect summary which parameters it modifies.
 - [x] 8.76 Treat captures of `parallel` regions, `.parallel` callbacks, and `Thread.run` as `inmut::strict` inside, without a declaration, for every reference type; avoid a silent copy proportional to the size, and measure each type before enabling it.
 - [x] 8.77 Make collection `clone()` match the documented independent logical copy.
+- [x] 8.78 Check and build the project's entry when `zirk check` and `zirk build` are given no source file, as `zirk run` does.
+- [x] 8.79 Compile methods with type parameters of their own in generic classes, and default methods of generic traits, once per instantiation.
+- [ ] 8.80 Make a collection operation throw what its callback declares, at the call that receives the callback; verify every operation that takes a function, in both engines.
+- [ ] 8.81 Give the same binary for the same source: walk no unordered table while lowering; verify by compiling several programs three times.
+- [ ] 8.82 Start the debugger at the entry file's top-level statements, with their locals.
+- [ ] 8.83 Keep the cost of a concurrent task independent of how many are alive; verify 100,000 tasks in batches of 1,000.
+- [ ] 8.84 Ship the standard library with the compiler, so that it runs from any folder without its sources, and report the commit and its date in `--version`; verify an installation in another path.
 
 ## 9. Testing tools
 
@@ -155,8 +162,8 @@ Every implementation task includes a regression test that fails without the chan
 ## 11. Standard library
 
 - [x] 11.1 Deliver `RwLock`, `Semaphore`, `Barrier`, and `Once`, importable with `Mutex` and `Atomic` from `std.sync`; verify every scenario of the `synchronization` specification from Zirk source.
-- [ ] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
-- [ ] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
+- [x] 11.2 Deliver `std.system`; verify properties, exit, and shutdown signals.
+- [x] 11.3 Deliver `std.process` with exact consent; verify arguments, capture limits, timeout, cancellation, reaping, and denial.
 - [ ] 11.4 Deliver `std.crypto`; verify official vectors, tampering, redaction, and unavailable algorithms.
 - [ ] 11.5 Complete `std.reflect` type identity; verify generic arguments and relationships in both engines.
 
@@ -177,3 +184,13 @@ Every implementation task includes a regression test that fails without the chan
 - [ ] 14.3 Run the full local verification with CI's environment, including format, Clippy, license and advisory checks, and the HTTP/3 script; verify that all pass.
 - [ ] 14.4 Commit the documentation, run `./scripts/sync-website-content.sh` with a reviewed `--audit-date`, review the `zirk-lang-site` diff, and validate both repositories; verify that both revisions are recorded.
 - [ ] 14.5 Remove worktrees, branches, and build artifacts of this change; verify with `git worktree list` and `./scripts/artifacts.py status`.
+
+## 15. Browser playground
+
+Runs before 14.2.
+
+- [x] 15.1 Run the entry file's top-level statements in the browser runtime; verify against native output.
+- [ ] 15.2 Return the cause, the help, and the whole span of each diagnostic.
+- [ ] 15.3 Expose completion and hover from the shared language service.
+- [ ] 15.4 Run `concurrent` in the browser runtime, or stop with a message that says what is missing.
+- [ ] 15.5 Build and verify the browser package of the release.

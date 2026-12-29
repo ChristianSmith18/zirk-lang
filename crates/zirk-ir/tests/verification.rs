@@ -1134,8 +1134,10 @@ fn borrowed_view_rejects_calls_until_transitive_effects_are_available() {
 }
 
 #[test]
-fn borrowed_view_rejects_safepoints_and_host_blocking_io() {
-    let safepoint = borrowed_view_module(
+fn borrowed_view_allows_collecting_but_not_host_blocking_io() {
+    // The collector moves nothing and the cell stays rooted, so building a
+    // value and polling a safepoint leave the view valid.
+    let collecting = borrowed_view_module(
         vec![
             borrow_source(),
             borrow_start(
@@ -1147,6 +1149,15 @@ fn borrowed_view_rejects_safepoints_and_host_blocking_io() {
                     mutex_type: 0,
                 },
             ),
+            value(2, InstKind::Undefined, IrType::String),
+            value(
+                3,
+                InstKind::Concat {
+                    left: Operand(ValueId(2)),
+                    right: Operand(ValueId(2)),
+                },
+                IrType::String,
+            ),
             Instruction {
                 result: None,
                 kind: InstKind::SafepointPoll,
@@ -1157,12 +1168,7 @@ fn borrowed_view_rejects_safepoints_and_host_blocking_io() {
         ],
         IrType::Void,
     );
-    let errors = verify(&safepoint).expect_err("a live view cannot cross a collector safepoint");
-    assert!(
-        errors
-            .iter()
-            .any(|error| { error.detail.contains("crossing a GC/runtime boundary") })
-    );
+    verify(&collecting).expect("a view survives a collection");
 
     let host_io = borrowed_view_module(
         vec![
@@ -1339,7 +1345,7 @@ fn borrowed_view_runtime_leaf_requires_its_exact_declared_abi() {
 }
 
 #[test]
-fn borrowed_view_rejects_direct_calls_with_transitive_gc_boundary() {
+fn borrowed_view_rejects_direct_calls_with_transitive_host_io() {
     let mut module = borrowed_view_module(
         vec![
             borrow_source(),
@@ -1395,9 +1401,10 @@ fn borrowed_view_rejects_direct_calls_with_transitive_gc_boundary() {
         blocks: vec![Block {
             id: BlockId(0),
             instructions: vec![
+                value(0, InstKind::Undefined, IrType::String),
                 Instruction {
                     result: None,
-                    kind: InstKind::SafepointPoll,
+                    kind: InstKind::Println(Operand(ValueId(0))),
                     ty: IrType::Void,
                     span: S,
                 },
@@ -1419,7 +1426,7 @@ fn borrowed_view_rejects_direct_calls_with_transitive_gc_boundary() {
     });
 
     let errors = verify(&module)
-        .expect_err("recursive transitive safepoint must not occur under a borrowed view");
+        .expect_err("recursive transitive host output must not occur under a borrowed view");
     assert!(
         errors
             .iter()

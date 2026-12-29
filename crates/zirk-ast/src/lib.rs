@@ -117,6 +117,43 @@ pub const GENERATED_NAME_PREFIX: &str = "$zirk.";
 /// The generated entry function of an application.
 pub const GENERATED_ENTRYPOINT: &str = "$zirk.entry";
 
+/// The function that runs one file's top-level statements, and the statement
+/// of the entry point that calls it.
+pub fn module_initializer(statements: Vec<Stmt>, span: Span) -> (FnDecl, Stmt) {
+    let name = format!("{GENERATED_NAME_PREFIX}module.{}", span.file.0);
+    let call = Stmt::Expr(ExprStmt {
+        expr: Expr::Call(CallExpr {
+            callee: Box::new(Expr::Path(Ident::new(name.clone(), span))),
+            type_args: Vec::new(),
+            args: Vec::new(),
+            span,
+        }),
+        span,
+    });
+    (generated_function(name, statements, true, span), call)
+}
+
+/// The entry point of an application, which runs `statements` in order.
+pub fn entry_point(statements: Vec<Stmt>, span: Span) -> FnDecl {
+    generated_function(GENERATED_ENTRYPOINT.to_owned(), statements, false, span)
+}
+
+fn generated_function(name: String, statements: Vec<Stmt>, shared: bool, span: Span) -> FnDecl {
+    FnDecl {
+        name: Ident::new(name, span),
+        type_params: Vec::new(),
+        params: Vec::new(),
+        decorators: Vec::new(),
+        return_type: Some(TypeRef::new("Void", span)),
+        throws: None,
+        body: Block { statements, span },
+        shared,
+        is_unsafe: false,
+        is_const: false,
+        span,
+    }
+}
+
 /// `package acme.web;` — the package identity of a source file.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct PackageDecl {
