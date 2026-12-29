@@ -7466,6 +7466,29 @@ impl<'a> Checker<'a> {
                     if matches!(path.as_str(), "std.io" | "std.io::stdout" | "std.io::stderr" | "std.io::stdin")
             );
             for name in &import.names {
+                // `std.io` declares its streams, and the output functions are
+                // theirs: say so here, then check the calls as if imported.
+                if matches!(&import.source, ImportSource::Package { path, .. } if path == "std.io")
+                    && matches!(name.name.name.as_str(), "print" | "println")
+                {
+                    let member = name.name.name.clone();
+                    self.error(
+                        codes::UNDECLARED_NAME,
+                        name.name.span,
+                        format!("`std.io` does not declare `{member}`"),
+                        "it is a member of `std.io::stdout` and of `std.io::stderr`",
+                        Some(format!(
+                            "write `import {{ {member} }} from std.io::stdout;`"
+                        )),
+                    );
+                    self.standard_output_imports
+                        .entry(import.span.file)
+                        .or_default()
+                        .entry(member)
+                        .or_default()
+                        .insert("stdout".to_string());
+                }
+
                 // Standard modules are recorded too. They name no declaration
                 // of the crate, so they never reach the visibility check, but
                 // `use` does ask whether the file imported the name.

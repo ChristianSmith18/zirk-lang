@@ -14074,3 +14074,22 @@ fn a_narrowing_lost_around_try_and_loops_is_not_read_as_present() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn an_output_function_imported_from_std_io_is_reported_at_the_import() {
+    let report = rejected(
+        "import { println } from std.io;\nfn main(): Void { println(\"a\"); println(\"b\"); }",
+    );
+    assert!(
+        report.contains("`std.io` does not declare `println`"),
+        "{report}"
+    );
+    assert!(
+        report.contains("import { println } from std.io::stdout;"),
+        "{report}"
+    );
+    assert!(
+        !report.contains("is not available in this file"),
+        "{report}"
+    );
+}
