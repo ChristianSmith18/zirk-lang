@@ -5659,3 +5659,132 @@ fn a_range_loop_gets_a_copy_for_an_upwards_walk_by_one() {
         assert!(of_body(body) > 0, "{body}");
     }
 }
+
+#[test]
+fn counted_nests_are_versioned_as_one_unit() {
+    // The accesses of the outer bodies are proven too, which only a unit can.
+    for (body, unchecked) in [
+        (
+            "for mut i: Int64 = 0; i < n; i++ { for mut j: Int64 = 0; j < n; j++ { \
+             mut s: Int64 = 0; for mut k: Int64 = 0; k < n; k++ { \
+             s = s + a[i * n + k] * b[j * n + k]; } a[i * n + j] = s; } }",
+            3,
+        ),
+        (
+            "for mut i = 0; i < 5; i++ { a[i] = 0; for mut j = i + 1; j < 5; j++ { \
+             a[i] = a[i] - b[j]; a[j] = a[j] + b[i]; } }",
+            7,
+        ),
+        (
+            "for mut i: Int64 = 0; i < n; i++ { b[i] = 0; for mut j: Int64 = i; j <= i; j++ { \
+             a[i + j * 2] = b[j]; } }",
+            3,
+        ),
+        (
+            "mut i: Int64 = 0; mut j: Int64 = 0; while i < n { j = 0; \
+             while j < 4 { a[i * 4 + j] = b[j]; j++; } a[i] = 1; i++; }",
+            3,
+        ),
+        // Two loops side by side.
+        (
+            "for mut i: Int64 = 0; i < n; i++ { b[i] = 0; \
+             for mut j: Int64 = 0; j < n; j++ { a[j] = b[i]; } \
+             for mut j: Int64 = 0; j < i; j++ { a[j] = b[j]; } }",
+            5,
+        ),
+    ] {
+        assert_eq!(of_body(body), unchecked, "{body}");
+    }
+}
+
+#[test]
+fn a_nest_that_is_not_a_unit_leaves_each_inner_loop_its_own() {
+    for (body, unchecked) in [
+        // A call in the outer body.
+        (
+            "for mut i: Int64 = 0; i < n; i++ { g(); \
+             for mut j: Int64 = 0; j < n; j++ { a[j] = b[j]; } }",
+            2,
+        ),
+        // A limit read from an array inside.
+        (
+            "for mut i: Int64 = 0; i < n; i++ { inmut m: Int64 = b[i]; \
+             for mut j: Int64 = 0; j < m; j++ { a[j] = 0; } }",
+            1,
+        ),
+        // A limit that goes down as the outer variable goes up.
+        (
+            "for mut i: Int64 = 0; i < n; i++ { inmut m: Int64 = n - i; \
+             for mut j: Int64 = 0; j < m; j++ { a[j] = b[i + j]; } }",
+            2,
+        ),
+        // An index that goes down.
+        (
+            "for mut i: Int64 = 0; i < n; i++ { \
+             for mut j: Int64 = 0; j < n; j++ { a[j - i + n] = 0; } }",
+            1,
+        ),
+        // A limit the outer body writes.
+        (
+            "mut m: Int64 = n; for mut i: Int64 = 0; i < n; i++ { \
+             for mut j: Int64 = 0; j < m; j++ { a[j] = 0; } m = m - 1; }",
+            1,
+        ),
+        // An array the outer body replaces.
+        (
+            "mut c: Array<Int64> = a; for mut i: Int64 = 0; i < n; i++ { \
+             for mut j: Int64 = 0; j < n; j++ { c[j] = 0; } c = b; }",
+            1,
+        ),
+        // An inner loop that some turns skip.
+        (
+            "for mut i: Int64 = 0; i < n; i++ { if n > 3 { \
+             for mut j: Int64 = 0; j < n; j++ { a[j] = b[j]; } } }",
+            2,
+        ),
+        // An inner variable that does not start again in every turn.
+        (
+            "mut j: Int64 = 0; for mut i: Int64 = 0; i < n; i++ { \
+             while j < n { a[j] = b[j]; j++; } }",
+            2,
+        ),
+    ] {
+        assert_eq!(of_body(body), unchecked, "{body}");
+    }
+}
+
+/// How many polls `f` has once its loops are versioned, less those it had.
+fn polls_added(body: &str) -> usize {
+    let lowered = compile(&format!(
+        "fn f(a: Array<Int64>, n: Int64): Void {{ {body} }}\nfn main(): Void {{}}"
+    ));
+    let count = |module: &Module| {
+        instructions(module.function("f").expect("f lowered"))
+            .iter()
+            .filter(|kind| matches!(kind, InstKind::SafepointPoll))
+            .count()
+    };
+    let module = version_loops(&lowered).expect("the unit is versioned");
+    verify(&module).expect("versioned IR stays well formed");
+    count(&module) - count(&lowered)
+}
+
+#[test]
+fn a_unit_with_short_inner_loops_polls_once_per_block_of_outer_turns() {
+    assert_eq!(
+        polls_added(
+            "for mut i: Int64 = 0; i < n; i++ { \
+             for mut j: Int64 = 0; j < 4; j++ { a[i + j] = 0; } }"
+        ),
+        1
+    );
+    // Long inner loops keep their blocks, and the loops around them their
+    // polls.
+    assert_eq!(
+        polls_added(
+            "for mut i: Int64 = 0; i < n; i++ { \
+             for mut j: Int64 = 0; j < n; j++ { a[i + j] = 0; } }"
+        ),
+        2
+    );
+}

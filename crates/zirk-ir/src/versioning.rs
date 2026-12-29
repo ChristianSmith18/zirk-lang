@@ -1,25 +1,37 @@
-//! Loop versioning: a counted loop whose indexes can be proved inside their
-//! arrays before it starts runs without those checks, in blocks, with one
-//! safepoint poll after each block instead of one in every turn.
+//! Loop versioning: counted loops whose indexes can be proved inside their
+//! arrays before they start run without those checks, with fewer safepoint
+//! polls.
 //!
-//! The loop is recognised from the shape of its IR, so `while` and `for` with
+//! A loop is recognised from the shape of its IR, so `while` and `for` with
 //! three clauses come out the same: a header that compares one variable with a
-//! limit that the loop does not change, and one step upwards by an amount that
-//! the loop does not change either, tested to be positive before it starts. A
-//! loop over a
+//! limit, and one step upwards at the end of each turn, by an amount that does
+//! not change and is tested to be positive before it starts. A loop over a
 //! range does not have that shape, since its direction is decided when it
 //! runs, and keeps its checks.
 //!
-//! The original loop stays. A block before it tests the range of every index
-//! over the whole loop and enters the copy only when all of them hold, so an
-//! error, its moment and everything written before it are those of the
-//! original loop.
+//! What is proved together is a unit: a loop with every loop inside it, up to
+//! three deep, when each start, limit, stride and index is made of constants,
+//! variables the unit does not write, lengths of such arrays and the induction
+//! variables of the loops around, and only goes up when they do. Each
+//! induction variable then has a least and a greatest value, and a term is
+//! tested at both. A loop that cannot be such a unit leaves each loop inside
+//! it to be one of its own.
 //!
-//! A copy that writes no array goes further: a failed overflow or `NaN` check
-//! does not leave it at once but marks the block of turns. A marked block
-//! restores the variables it began with and runs again, with the rest of the
-//! loop, in the original, which raises in the exact turn. Nothing outside the
-//! function can tell, as the block only wrote variables.
+//! The original loops stay. Blocks before them test the range of every index
+//! and enter the copy only when all of them hold, so an error, its moment and
+//! everything written before it are those of the original. A check the proof
+//! does not cover stays in the copy.
+//!
+//! Short inner loops let a unit poll once per block of turns of its outermost
+//! loop; otherwise each innermost loop runs in blocks with a poll after each,
+//! and the loops around it keep their own polls.
+//!
+//! An innermost loop that runs in blocks and writes no array goes further: a
+//! failed overflow or `NaN` check does not leave it at once but marks the
+//! block of turns. A marked block restores the variables it began with and
+//! runs again, with the rest of the unit, in the original, which raises in the
+//! exact turn. Nothing outside the function can tell, as the block only wrote
+//! variables.
 //!
 //! A range loop learns its direction and its stride when it starts. It first
 //! gets a second copy for the common case, upwards one at a time, which is an
@@ -36,6 +48,7 @@ use crate::dominators::Dominators;
 use crate::excluded::without_excluded_checks;
 use crate::ir::*;
 
+mod counted;
 mod deferred;
 mod emit;
 mod plan;
@@ -51,11 +64,11 @@ pub use shape::is_float_intrinsic;
 use shape::*;
 use terms::*;
 
-/// Turns of the copy between two polls.
+/// The most turns a copy goes through between two polls.
 const BLOCK: i128 = 64;
 
-/// Fewer turns than this are left to the original loop, which the proof and
-/// the blocks would only slow down.
+/// A loop alone with fewer turns than this is left to the original, which the
+/// proof and the blocks would only slow down, unless it is known to be short.
 const SHORT: i128 = 12;
 
 /// `module` with every loop that admits it versioned, or `None` when no loop

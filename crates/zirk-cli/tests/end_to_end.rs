@@ -23972,6 +23972,375 @@ main();
 }
 
 #[test]
+fn versioned_nests_fail_where_checked_nests_fail() {
+    let source = r#"
+import { stdout } from std.io;
+
+fn fresh(length: Int64): Array<Int64> {
+    inmut a: Array<Int64> = Array(length);
+    for mut i: Int64 = 0; i < length; i++ { a[i] = i % 7 + 1; }
+    return a;
+}
+
+fn digest(a: Array<Int64>): Int64 {
+    mut d: Int64 = 0;
+    for mut i: Int64 = 0; i < a.length; i++ { d = (d % 1000003) * 31 + a[i]; }
+    return d;
+}
+
+fn grid(a: Array<Int64>, rows: Int64, cols: Int64): Void {
+    for mut i: Int64 = 0; i < rows; i++ {
+        for mut j: Int64 = 0; j < cols; j++ {
+            a[i * cols + j] = a[i * cols + j] + i * 10 + j;
+        }
+    }
+}
+
+fn pairs(a: Array<Int64>, n: Int32): Void {
+    for mut i = 0; i < n; i++ {
+        for mut j = i + 1; j < n; j++ {
+            a[i] = a[i] + a[j];
+            a[j] = a[j] - 1;
+        }
+    }
+}
+
+fn five(a: Array<Int64>, b: Array<Int64>): Void {
+    for mut i = 0; i < 5; i++ {
+        b[i] = b[i] + 1;
+        for mut j = i + 1; j < 5; j++ {
+            inmut d = a[i] - a[j];
+            b[i] = b[i] - d;
+            b[j] = b[j] + d;
+        }
+    }
+}
+
+fn cube(a: Array<Int64>, n: Int64): Void {
+    for mut i: Int64 = 0; i < n; i++ {
+        for mut j: Int64 = i; j < n; j++ {
+            for mut k: Int64 = 0; k <= j; k++ {
+                a[(i * n + j) * n + k] = a[(i * n + j) * n + k] + i + j + k;
+            }
+        }
+    }
+}
+
+fn spans(a: Array<Int64>, n: Int64, low: Int64, high: Int64): Void {
+    for mut i: Int64 = 0; i < n; i++ {
+        for mut j: Int64 = low; j < high; j++ {
+            a[j] = a[j] + i;
+        }
+    }
+}
+
+fn strides(a: Array<Int64>, rows: Int64, cols: Int64): Void {
+    for mut i: Int64 = 1; i < rows; i += 3 {
+        for mut j: Int64 = i; j < cols; j += 2 {
+            a[i + j] = a[i + j] + 1;
+        }
+    }
+}
+
+fn weigh(a: Array<Int64>, t: Array<Int64>, c: Array<Int64>, n: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut k: Int64 = 0;
+    mut sum: Int64 = 0;
+    mut total: Int64 = 0;
+    try {
+        while i < n {
+            j = 0;
+            while j < n {
+                sum = 0;
+                k = 0;
+                while k < n {
+                    sum = sum + a[i * n + k] * t[j * n + k];
+                    k++;
+                }
+                c[i * n + j] = sum;
+                total = total + sum;
+                j++;
+            }
+            total = total + i;
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("weigh {e.code()} at {i} {j} {k} {sum} {total} {digest(c)}");
+        return;
+    }
+    stdout.println("weigh {total} {digest(c)}");
+}
+
+fn short_weigh(a: Array<Int64>, c: Array<Int64>): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut sum: Int64 = 0;
+    try {
+        while i < 6 {
+            j = 0;
+            while j < 6 {
+                sum = sum + a[i * 6 + j];
+                c[i * 6 + j] = sum;
+                j++;
+            }
+            i++;
+        }
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("short {e.code()} at {i} {j} {sum} {digest(c)}");
+        return;
+    }
+    stdout.println("short {sum} {digest(c)}");
+}
+
+fn floats(a: Array<Float64>, c: Array<Float64>, n: Int64, m: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut sum: Float64 = 0.0f;
+    mut total: Float64 = 0.0f;
+    try {
+        while i < n {
+            j = 0;
+            while j < m {
+                sum = sum + a[i * m + j];
+                j++;
+            }
+            c[i] = sum;
+            total = total + sum;
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("floats {e.code()} at {i} {j} {sum} {total} {c[0]}");
+        return;
+    }
+    stdout.println("floats {sum} {total}");
+}
+
+fn dots(a: Array<Float64>, c: Array<Float64>, n: Int64, m: Int64): Void {
+    mut i: Int64 = 0;
+    mut j: Int64 = 0;
+    mut k: Int64 = 0;
+    mut sum: Float64 = 0.0f;
+    try {
+        while i < n {
+            j = 0;
+            while j < n {
+                sum = 0.0f;
+                k = 0;
+                while k < m {
+                    sum = sum + a[i * m + k] * a[j * m + k];
+                    k++;
+                }
+                c[i * n + j] = sum;
+                j++;
+            }
+            i++;
+        }
+    } catch FloatNanError(e) {
+        stdout.println("dots {e.code()} at {i} {j} {k} {sum}");
+        return;
+    }
+    stdout.println("dots {sum} {c[0]} {c[c.length as Int64 - 1]}");
+}
+
+fn near64(a: Array<Int64>, start: Int64, limit: Int64, width: Int64): Void {
+    mut i: Int64 = start;
+    mut j: Int64 = 0;
+    try {
+        while i < limit {
+            j = i;
+            while j <= limit {
+                a[j - start] = a[j - start] + 1;
+                j++;
+            }
+            i++;
+        }
+        stdout.println("near64 {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("near64 {e.code()} at {i} {j} {digest(a)}");
+    }
+}
+
+fn near32(a: Array<Int64>, start: Int32, limit: Int32, width: Int32): Void {
+    mut i: Int32 = start;
+    mut j: Int32 = 0;
+    try {
+        while i < limit {
+            j = i + width;
+            while j < limit {
+                a[j - start] = a[j - start] + 1;
+                j++;
+            }
+            i++;
+        }
+        stdout.println("near32 {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("near32 {e.code()} at {i} {j} {digest(a)}");
+    }
+}
+
+fn unsigned(a: Array<Int64>, first: UInt32, count: UInt32): Void {
+    mut i: UInt32 = first;
+    mut j: UInt32 = 0;
+    inmut one: UInt32 = 1;
+    try {
+        while i < count {
+            j = 0;
+            while j < count {
+                inmut at: UInt32 = i + j - one;
+                a[Int64(at)] = a[Int64(at)] + 1;
+                j++;
+            }
+            i++;
+        }
+        stdout.println("unsigned {digest(a)}");
+    } catch ArithmeticOverflowError(e) {
+        stdout.println("unsigned {e.code()} at {i} {j} {digest(a)}");
+    }
+}
+
+fn zeros(length: Int64): Array<Float64> {
+    inmut a: Array<Float64> = Array(length);
+    return a;
+}
+
+fn run_spans(low: Int64, high: Int64): Void {
+    inmut a: Array<Int64> = fresh(40);
+    spans(a, 4, low, high);
+    stdout.println("spans {digest(a)}");
+}
+
+fn run_grid(length: Int64, rows: Int64, cols: Int64): Void {
+    inmut a: Array<Int64> = fresh(length);
+    grid(a, rows, cols);
+    stdout.println("grid {rows} {cols} {digest(a)}");
+}
+
+fn main(): Void {
+    run_grid(35, 5, 7);
+    run_grid(6000, 30, 200);
+    run_grid(0, 0, 5);
+    run_grid(0, 5, 0);
+    run_grid(10, 3, -5);
+    run_grid(10, -3, 5);
+    run_grid(10, 0, 9223372036854775807);
+    for n in [0, 1, 2, 5, 70] {
+        inmut a: Array<Int64> = fresh(70);
+        pairs(a, n as Int32);
+        stdout.println("pairs {n} {digest(a)}");
+        inmut c: Array<Int64> = fresh(1000);
+        cube(c, (n % 10) as Int64);
+        stdout.println("cube {n} {digest(c)}");
+    }
+    inmut same: Array<Int64> = fresh(5);
+    five(same, same);
+    inmut into: Array<Int64> = fresh(5);
+    five(fresh(5), into);
+    stdout.println("five {digest(same)} {digest(into)}");
+    run_spans(3, 3);
+    run_spans(5, 2);
+    run_spans(0, 40);
+    run_spans(39, 40);
+    inmut least: Int64 = -9223372036854775807;
+    inmut none: Array<Int64> = fresh(1);
+    spans(none, 3, 9223372036854775807, least);
+    spans(none, 3, least, least);
+    stdout.println("spans {digest(none)}");
+    inmut stepped: Array<Int64> = fresh(200);
+    strides(stepped, 50, 100);
+    stdout.println("strides {digest(stepped)}");
+    for n in [3, 70] {
+        for at in [0, 1, 64, 65, 69] {
+            inmut a: Array<Int64> = fresh((n * n) as Int64);
+            inmut t: Array<Int64> = Array((n * n) as Int64);
+            for mut i: Int64 = 0; i < t.length; i++ { t[i] = 2; }
+            weigh(a, t, fresh((n * n) as Int64), n as Int64);
+            // Row `at`, column 2, or the last there is.
+            inmut row: Int64 = if at < n { at as Int64 } else { (n - 1) as Int64 };
+            inmut top: Int64 = 9223372036854775807;
+            a[row * (n as Int64) + 2] = top;
+            weigh(a, t, fresh((n * n) as Int64), n as Int64);
+        }
+    }
+    for at in [0, 7, 17, 35] {
+        inmut a: Array<Int64> = fresh(36);
+        inmut top: Int64 = 9223372036854775807;
+        a[at] = top;
+        short_weigh(a, fresh(36));
+    }
+    for at in [0, 1, 99, 500, 998, 999] {
+        inmut a: Array<Float64> = Array(1000);
+        for mut i: Int64 = 0; i < 1000; i++ { a[i] = 1.0f; }
+        floats(a, zeros(10), 10, 100);
+        dots(a, zeros(100), 10, 100);
+        // Infinity less infinity, in the turn that reads `at`.
+        a[0] = Float64.POSITIVE_INFINITY;
+        a[at] = Float64.NEGATIVE_INFINITY;
+        floats(a, zeros(10), 10, 100);
+        floats(a, zeros(100), 100, 10);
+        dots(a, zeros(100), 10, 100);
+        a[0] = 0.0f;
+        a[at] = Float64.POSITIVE_INFINITY;
+        dots(a, zeros(100), 10, 100);
+    }
+    near64(fresh(40), 9223372036854775780, 9223372036854775806, 0);
+    near64(fresh(40), 9223372036854775780, 9223372036854775807, 0);
+    near32(fresh(60), 2147483600, 2147483647, 0);
+    near32(fresh(60), 2147483600, 2147483646, 1);
+    near32(fresh(60), 2147483600, 2147483646, 40);
+    near32(fresh(60), 2147483600, 2147483647, 2);
+    unsigned(fresh(100), 1, 30);
+    unsigned(fresh(100), 0, 30);
+    stdout.println("failing");
+    // An index outside its array ends the program: one per run.
+    FAILING
+}
+main();
+"#;
+    let failing = [
+        "",
+        // One short of the last element, of the first row and of half.
+        "run_grid(34, 5, 7);",
+        "run_grid(6, 5, 7);",
+        "run_grid(17, 5, 7);",
+        // A limit one too large, or an array too short for an inner loop.
+        "run_grid(35, 6, 7);",
+        "run_grid(35, 5, 8);",
+        "run_grid(35, 9223372036854775807, 7);",
+        "pairs(fresh(69), 70);",
+        "pairs(fresh(1), 70);",
+        "cube(fresh(124), 5);",
+        "spans(fresh(40), 4, 0, 41);",
+        "spans(fresh(40), 4, -41, 40);",
+        "strides(fresh(100), 50, 100);",
+        "five(fresh(4), fresh(5));",
+        "five(fresh(5), fresh(0));",
+    ];
+    let dir = workspace("versioned_nests");
+    for (number, call) in failing.iter().enumerate() {
+        write_entry(dir.join("nests.zrk"), source.replace("FAILING", call))
+            .expect("write the program");
+        let run = |extra: &[&str]| {
+            let output = TestCommand::new(compiler())
+                .args(["run", "nests.zrk"])
+                .args(extra)
+                .current_dir(&dir)
+                .output()
+                .expect("run the compiler");
+            (
+                output.status.code(),
+                String::from_utf8_lossy(&output.stdout).into_owned(),
+                String::from_utf8_lossy(&output.stderr).into_owned(),
+            )
+        };
+        let checked = run(&[]);
+        assert!(checked.1.contains("failing"), "{checked:?}");
+        assert_eq!(checked.0 == Some(0), number == 0, "{call}: {checked:?}");
+        assert_eq!(run(&["--release"]), checked, "{call}");
+    }
+}
+
+#[test]
 fn range_loops_at_the_edges_of_their_type_walk_the_same_in_release() {
     let types: [(&str, i128, i128); 6] = [
         ("Int8", i8::MIN.into(), i8::MAX.into()),

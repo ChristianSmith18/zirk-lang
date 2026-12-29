@@ -37,7 +37,10 @@ pub(super) fn with_forward_ranges(function: &Function) -> Option<Function> {
         };
         let mut candidate = current.clone();
         let copy = specialize(&mut candidate, &range);
-        if plans(&candidate).iter().any(|plan| plan.header == copy) {
+        let versioned = plans(&candidate)
+            .iter()
+            .any(|plan| plan.loops.iter().any(|of| of.header == copy));
+        if versioned {
             changed = Some(candidate);
         }
     }

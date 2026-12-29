@@ -1,29 +1,101 @@
-//! Which loops can be versioned, and what each proof needs.
+//! Which loops can be versioned together, and what each proof needs.
+//!
+//! The unit of a proof is a counted loop with every loop inside it, when all of
+//! what they index can be said before the outermost one starts. A loop that
+//! cannot be such a unit leaves each loop inside it to be one of its own.
 
 use super::*;
 
-pub(super) struct Plan {
+/// The most loops one inside another that a unit holds.
+const DEPTH: usize = 3;
+/// The most instructions a unit of more than one loop may have, which bounds
+/// what its copy adds to the program.
+const NEST_SIZE: usize = 1500;
+
+/// One loop of a unit.
+pub(super) struct Loop {
     pub(super) header: BlockId,
+    /// Its blocks, with those of the loops inside it.
     pub(super) blocks: BTreeSet<BlockId>,
+    /// The loop of the unit it is directly inside.
+    pub(super) parent: Option<usize>,
     pub(super) induction: SlotId,
+    /// The value the induction variable is given before the loop, for an
+    /// inner one. The outermost starts with whatever it holds.
+    pub(super) start: Option<Term>,
     /// `true` for `<=`, `false` for `<`.
     pub(super) through: bool,
     pub(super) limit: Term,
     /// What each turn adds to the induction variable.
     pub(super) stride: Term,
+    /// The most turns it can be seen to make from its constants.
+    pub(super) turns: Option<i128>,
+    /// Whether its copy keeps its own polls.
+    pub(super) polls: bool,
+    /// Set when its copy runs in blocks of turns with a poll after each.
+    pub(super) strip: Option<Strip>,
+}
+
+/// How a loop is cut into blocks of turns.
+pub(super) struct Strip {
+    pub(super) turns: i128,
+    pub(super) deferred: Option<Deferred>,
+}
+
+pub(super) struct Plan {
+    /// The loops of the unit, every one after the loop it is inside.
+    pub(super) loops: Vec<Loop>,
     /// The array and the index of each access to prove.
     pub(super) accesses: Vec<(SlotId, Term)>,
-    /// Checked operations of the body that the proof covers: their block,
-    /// the value of its flag and the term to evaluate before the loop.
+    /// Checked operations that the proof covers: their block, the value of
+    /// its flag and the term to evaluate before the unit.
     pub(super) proven: Vec<(BlockId, ValueId, Term)>,
-    /// Accesses of the body to lower without their check, as block and
-    /// position in it.
-    pub(super) unchecked: HashSet<(BlockId, usize)>,
-    pub(super) deferred: Option<Deferred>,
+    /// Accesses to lower without their check, as block and position in it.
+    pub(super) unchecked: HashSet<Place>,
     pub(super) span: Span,
 }
 
-/// The loops of `function` that can be versioned.
+impl Plan {
+    /// Whether this proof leaves nothing checked that `inner`, the proof of
+    /// loops inside it, would not.
+    fn covers(&self, inner: &Plan) -> bool {
+        inner.unchecked.is_subset(&self.unchecked)
+            && inner.proven.iter().all(|(block, flag, _)| {
+                self.proven
+                    .iter()
+                    .any(|(other, value, _)| other == block && value == flag)
+            })
+            && inner.loops.iter().all(|of| {
+                let deferred = |of: &Loop| of.strip.as_ref().is_some_and(|s| s.deferred.is_some());
+                !deferred(of)
+                    || self
+                        .loops
+                        .iter()
+                        .any(|own| own.header == of.header && deferred(own))
+            })
+    }
+}
+
+/// A natural loop with one latch.
+pub(super) struct Natural {
+    pub(super) header: BlockId,
+    pub(super) latch: BlockId,
+    pub(super) blocks: BTreeSet<BlockId>,
+    /// The loops directly inside it.
+    pub(super) children: Vec<usize>,
+}
+
+/// What is known about the loops of a function.
+pub(super) struct Forest<'a> {
+    pub(super) shape: Shape<'a>,
+    pub(super) dominators: Dominators,
+    pub(super) predecessors: HashMap<BlockId, Vec<BlockId>>,
+    pub(super) loops: Vec<Natural>,
+    /// The headers of every loop, those with more than one latch too.
+    headers: HashSet<BlockId>,
+}
+
+/// The units of `function` that can be versioned.
 pub(super) fn plans(function: &Function) -> Vec<Plan> {
     if !function
         .blocks
@@ -71,223 +143,400 @@ pub(super) fn plans(function: &Function) -> Vec<Plan> {
                     pending.extend(predecessors.get(&block).into_iter().flatten().copied());
                 }
             }
-            Some((header, latch, blocks))
+            Some(Natural {
+                header,
+                latch,
+                blocks,
+                children: Vec::new(),
+            })
         })
         .collect::<Vec<_>>();
     // In the order of the function, so that the result does not depend on the
     // order of a hash table.
-    loops.sort_by_key(|(header, ..)| header.0);
+    loops.sort_by_key(|of| of.header.0);
+    // A loop is directly inside the smallest other one that has its header.
+    let mut roots = Vec::new();
+    for inner in 0..loops.len() {
+        let parent = (0..loops.len())
+            .filter(|&outer| outer != inner && loops[outer].blocks.contains(&loops[inner].header))
+            .min_by_key(|&outer| loops[outer].blocks.len());
+        match parent {
+            Some(parent) => loops[parent].children.push(inner),
+            None => roots.push(inner),
+        }
+    }
 
-    loops
-        .iter()
-        .filter(|(header, _, blocks)| {
-            // Only a loop with no loop inside.
-            blocks
-                .iter()
-                .all(|block| block == header || !latches.contains_key(block))
-        })
-        .filter_map(|(header, latch, blocks)| plan(&shape, &dominators, *header, *latch, blocks))
-        .collect()
+    let forest = Forest {
+        headers: latches.keys().copied().collect(),
+        shape,
+        dominators,
+        predecessors,
+        loops,
+    };
+    roots.iter().flat_map(|&root| forest.best(root)).collect()
 }
 
-pub(super) fn plan(
-    shape: &Shape,
-    dominators: &Dominators,
-    header: BlockId,
-    latch: BlockId,
-    blocks: &BTreeSet<BlockId>,
-) -> Option<Plan> {
-    let function = shape.function;
-    // What each variable is written by in the loop.
-    let mut writes: HashMap<SlotId, Vec<(BlockId, usize)>> = HashMap::new();
-    for &id in blocks {
-        if !shape.is_closed(id) {
-            return None;
-        }
-        for (at, instruction) in shape.block(id).instructions.iter().enumerate() {
-            if !is_plain(&instruction.kind) {
-                return None;
-            }
-            if let InstKind::Store(slot, _) = instruction.kind {
-                writes.entry(slot).or_default().push((id, at));
-            }
-        }
-    }
-
-    // Leaves only by the header, or to raise a failed check.
-    let head = shape.block(header);
-    let Some(Terminator::Branch {
-        condition,
-        then_block,
-        else_block,
-    }) = head.terminator
-    else {
-        return None;
-    };
-    if !blocks.contains(&then_block) || blocks.contains(&else_block) {
-        return None;
-    }
-    for &id in blocks.iter().filter(|&&id| id != header) {
-        for to in shape.successors(id) {
-            let raises = shape.is_check(id)
-                && matches!(
-                    shape.block(id).terminator,
-                    Some(Terminator::Branch { then_block, .. }) if then_block == to
-                );
-            if !blocks.contains(&to) && !raises {
-                return None;
-            }
-        }
-    }
-    // The header only compares.
-    if head.instructions.iter().any(|i| {
-        !matches!(
-            i.kind,
-            InstKind::Load(_)
-                | InstKind::ConstInt(_)
-                | InstKind::ArrayLength(_)
-                | InstKind::IntCast(_)
-                | InstKind::Binary { .. }
-        )
-    }) {
-        return None;
-    }
-    let InstKind::Binary { op, left, right } = shape.producer(header, condition)?.kind else {
-        return None;
-    };
-    let through = match op {
-        BinaryOp::Lt => false,
-        BinaryOp::LtEq => true,
-        _ => return None,
-    };
-    let InstKind::Load(induction) = shape.producer(header, left)?.kind else {
-        return None;
-    };
-    let wide = IrType::Int(IntWidth::I64);
-    if function.slots[induction.0 as usize].ty != wide || shape.producer(header, right)?.ty != wide
-    {
-        return None;
-    }
-    let &[(step_block, step_at)] = writes.get(&induction)?.as_slice() else {
-        return None;
-    };
-    // The step runs in every turn, or the copy could turn without advancing.
-    if !dominators.dominates(step_block, latch) {
-        return None;
-    }
-    // The step ends the turn: from it control only goes on to the header, and
-    // nothing reads the variable on the way.
-    let reads_after = |block: BlockId, from: usize| {
-        shape.block(block).instructions[from..]
+impl Forest<'_> {
+    /// The largest units of the loop `of` and the loops inside it.
+    fn best(&self, of: usize) -> Vec<Plan> {
+        let inner = self.loops[of]
+            .children
             .iter()
-            .any(|i| i.kind == InstKind::Load(induction))
-    };
-    if reads_after(step_block, step_at + 1) {
-        return None;
+            .flat_map(|&child| self.best(child))
+            .collect::<Vec<_>>();
+        match self.unit(of) {
+            Some(plan) if inner.iter().all(|own| plan.covers(own)) => vec![plan],
+            _ => inner,
+        }
     }
-    let mut last = step_block;
-    while last != latch {
-        let Some(Terminator::Jump(next)) = shape.block(last).terminator else {
-            return None;
-        };
-        if next == header || !blocks.contains(&next) || reads_after(next, 0) {
+
+    /// The loop `of` and every loop inside it, each after the one it is in,
+    /// with the number of that one.
+    fn members(&self, of: usize) -> Option<Vec<(&Natural, Option<usize>)>> {
+        let mut members = vec![(of, None, 1)];
+        let mut at = 0;
+        while at < members.len() {
+            let (own, _, depth) = members[at];
+            for &child in &self.loops[own].children {
+                if depth == DEPTH {
+                    return None;
+                }
+                members.push((child, Some(at), depth + 1));
+            }
+            at += 1;
+        }
+        Some(
+            members
+                .into_iter()
+                .map(|(own, parent, _)| (&self.loops[own], parent))
+                .collect(),
+        )
+    }
+
+    fn unit(&self, of: usize) -> Option<Plan> {
+        let shape = &self.shape;
+        let members = self.members(of)?;
+        let outer = members[0].0;
+        if members.len() > 1 {
+            let size = outer
+                .blocks
+                .iter()
+                .map(|&id| shape.block(id).instructions.len())
+                .sum::<usize>();
+            if size > NEST_SIZE {
+                return None;
+            }
+        }
+        // A loop with more than one latch is not one the unit knows.
+        let inside = outer.blocks.iter().filter(|id| self.headers.contains(id));
+        if inside.count() != members.len() {
             return None;
         }
-        last = next;
-    }
 
-    let mut terms = Terms {
-        shape,
-        dominators,
-        writes: &writes,
-        induction,
-        slots: HashMap::new(),
-    };
-    let limit = terms.of(header, right).filter(|t| t.step() == Some(0))?;
-    let InstKind::Store(_, next) = shape.block(step_block).instructions[step_at].kind else {
-        return None;
-    };
-    let stride = match terms.of(step_block, next)? {
-        Term::Add(left, right) if *left == Term::Index && right.step() == Some(0) => *right,
-        Term::Add(left, right) if *right == Term::Index && left.step() == Some(0) => *left,
-        _ => return None,
-    };
-    if matches!(stride, Term::Constant(value) if value < 1) {
-        return None;
-    }
-
-    let mut accesses = Vec::new();
-    let mut unchecked = HashSet::new();
-    let mut proven = Vec::new();
-    // Only what runs in every turn: a proof for an access under a condition
-    // would read variables the loop might never have touched.
-    for &id in blocks.iter().filter(|&&id| dominators.dominates(id, latch)) {
-        let block = shape.block(id);
-        for (at, instruction) in block.instructions.iter().enumerate() {
-            match instruction.kind {
-                InstKind::ArrayListLoad { receiver, index }
-                | InstKind::ArrayListStore {
-                    receiver, index, ..
-                } => {
-                    if !matches!(shape.producer(id, receiver)?.ty, IrType::Array(_))
-                        || shape.producer(id, index)?.ty != wide
-                    {
-                        continue;
-                    }
-                    let array = terms.of(id, receiver);
-                    let index = terms.of(id, index).filter(|t| t.step().is_some());
-                    if let (Some(Term::Variable(array)), Some(index)) = (array, index) {
-                        accesses.push((array, index));
-                        unchecked.insert((id, at));
+        // What each variable is written by in the unit. An instruction that
+        // names a variable other than to read it counts as writing it.
+        let mut writes: HashMap<SlotId, Vec<Place>> = HashMap::new();
+        for &id in &outer.blocks {
+            if !shape.is_closed(id) {
+                return None;
+            }
+            for (at, instruction) in shape.block(id).instructions.iter().enumerate() {
+                if !is_plain(&instruction.kind) {
+                    return None;
+                }
+                match instruction.kind {
+                    InstKind::Load(_) => {}
+                    InstKind::Store(slot, _) => writes.entry(slot).or_default().push((id, at)),
+                    _ => {
+                        for slot in instruction.kind.slots() {
+                            writes.entry(slot).or_default().push((id, at));
+                        }
                     }
                 }
-                InstKind::CheckedArithmetic {
-                    op,
-                    left,
-                    right,
-                    signed: true,
-                } => {
-                    if shape.producer(id, left)?.ty != wide {
-                        continue;
-                    }
-                    let (Some(left), Some(right)) = (terms.of(id, left), terms.of(id, right))
-                    else {
-                        continue;
+            }
+        }
+
+        let mut counted = Vec::new();
+        for &(natural, parent) in &members {
+            let parent_of = parent.map(|parent| members[parent].0);
+            // Every turn of the loop around it enters an inner loop, so what
+            // is read for its proof is read by the program too.
+            if parent_of
+                .is_some_and(|around| !self.dominators.dominates(natural.header, around.latch))
+            {
+                return None;
+            }
+            counted.push(self.counted(natural, parent_of, &writes)?);
+        }
+        let inductions = counted
+            .iter()
+            .zip(&members)
+            .map(|(own, (natural, _))| (own.induction, &natural.blocks))
+            .collect::<Vec<_>>();
+        if (1..inductions.len()).any(|k| {
+            inductions[..k]
+                .iter()
+                .any(|&(slot, _)| slot == inductions[k].0)
+        }) {
+            return None;
+        }
+        let mut terms = Terms {
+            shape,
+            dominators: &self.dominators,
+            writes: &writes,
+            inductions,
+            slots: HashMap::new(),
+        };
+
+        let mut loops: Vec<Loop> = Vec::new();
+        // The values each induction variable can be seen to take.
+        let mut ranges: Vec<Option<(i128, i128)>> = Vec::new();
+        for (position, (own, &(natural, parent))) in counted.iter().zip(&members).enumerate() {
+            let in_scope = |term: &Term| !term.mentions(position) && term.moves().is_some();
+            let limit = terms
+                .of(natural.header, own.bound)
+                .filter(|term| in_scope(term))?;
+            let InstKind::Store(_, next) = shape.block(own.step.0).instructions[own.step.1].kind
+            else {
+                return None;
+            };
+            let mut step = terms.of(own.step.0, next)?;
+            if let Term::Narrow(_, narrow) = step {
+                step = *narrow;
+            }
+            let own_value = Term::Induction(position);
+            let stride = match step {
+                Term::Add(left, right) if *left == own_value => *right,
+                Term::Add(left, right) if *right == own_value => *left,
+                _ => return None,
+            };
+            if stride.moves() != Some(false) || matches!(stride, Term::Constant(value) if value < 1)
+            {
+                return None;
+            }
+            let (start, begins) = match own.init {
+                Some((block, at)) => {
+                    let InstKind::Store(_, value) = shape.block(block).instructions[at].kind else {
+                        return None;
                     };
-                    if let Some(term) = combine(op, left, right).filter(|t| t.step().is_some()) {
-                        proven.push((id, instruction.result?, term));
-                    }
+                    let start = terms.of(block, value).filter(|term| in_scope(term))?;
+                    let begins = start.range(&ranges);
+                    (Some(start), begins)
                 }
-                _ => {}
+                None => (
+                    None,
+                    self.constant_on_entry(natural, own.induction)
+                        .map(|value| (value, value)),
+                ),
+            };
+            let turns = (|| {
+                let (first, _) = begins?;
+                let (_, end) = limit.range(&ranges)?;
+                let &Term::Constant(stride) = &stride else {
+                    return None;
+                };
+                let span = end
+                    .checked_sub(first)?
+                    .checked_add(i128::from(own.through))?;
+                Some(span.max(0).checked_add(stride - 1)? / stride)
+            })();
+            ranges.push((|| {
+                let (first, _) = begins?;
+                let (_, end) = limit.range(&ranges)?;
+                Some((first, end - i128::from(!own.through)))
+            })());
+            loops.push(Loop {
+                header: natural.header,
+                blocks: natural.blocks.clone(),
+                parent,
+                induction: own.induction,
+                start,
+                through: own.through,
+                limit,
+                stride,
+                turns,
+                polls: true,
+                strip: None,
+            });
+        }
+
+        let mut accesses = Vec::new();
+        let mut unchecked = HashSet::new();
+        let mut proven = Vec::new();
+        let wide = IrType::Int(IntWidth::I64);
+        for &id in &outer.blocks {
+            // Only what runs in every turn of its loop: a proof for an access
+            // under a condition would read variables the loop might never
+            // have touched.
+            let innermost = members
+                .iter()
+                .filter(|(natural, _)| natural.blocks.contains(&id))
+                .map(|&(natural, _)| natural)
+                .min_by_key(|natural| natural.blocks.len())?;
+            if !self.dominators.dominates(id, innermost.latch) {
+                continue;
+            }
+            for (at, instruction) in shape.block(id).instructions.iter().enumerate() {
+                match instruction.kind {
+                    InstKind::ArrayListLoad { receiver, index }
+                    | InstKind::ArrayListStore {
+                        receiver, index, ..
+                    } => {
+                        if !matches!(shape.producer(id, receiver)?.ty, IrType::Array(_))
+                            || shape.producer(id, index)?.ty != wide
+                        {
+                            continue;
+                        }
+                        let array = terms.of(id, receiver);
+                        let index = terms.of(id, index).filter(|t| t.moves().is_some());
+                        if let (Some(Term::Variable(array)), Some(index)) = (array, index) {
+                            accesses.push((array, index));
+                            unchecked.insert((id, at));
+                        }
+                    }
+                    InstKind::CheckedArithmetic {
+                        op,
+                        left,
+                        right,
+                        signed,
+                    } => {
+                        let ty = shape.producer(id, left)?.ty;
+                        if !matches!(ty, IrType::Int(width) if width.signed() == signed) {
+                            continue;
+                        }
+                        let (Some(left), Some(right)) = (terms.of(id, left), terms.of(id, right))
+                        else {
+                            continue;
+                        };
+                        if let Some(term) =
+                            combine(op, left, right, ty).filter(|t| t.moves().is_some())
+                        {
+                            proven.push((id, instruction.result?, term));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if accesses.is_empty() {
+            return None;
+        }
+
+        self.cut(&mut loops, &members, &writes, &unchecked, &proven);
+        let span = shape.block(outer.header).instructions.first()?.span;
+        Some(Plan {
+            loops,
+            accesses,
+            proven,
+            unchecked,
+            span,
+        })
+    }
+
+    /// Decides where the copy of a unit polls. No more than a block of turns
+    /// goes by between two polls.
+    fn cut(
+        &self,
+        loops: &mut [Loop],
+        members: &[(&Natural, Option<usize>)],
+        writes: &HashMap<SlotId, Vec<Place>>,
+        unchecked: &HashSet<Place>,
+        proven: &[(BlockId, ValueId, Term)],
+    ) {
+        let children = |of: usize| {
+            (of + 1..members.len())
+                .filter(|&child| members[child].1 == Some(of))
+                .collect::<Vec<_>>()
+        };
+        // How each innermost loop would test its checks by the block.
+        let mut deferred = (0..loops.len())
+            .map(|of| {
+                if !children(of).is_empty() {
+                    return None;
+                }
+                let natural = members[of].0;
+                let own = writes
+                    .iter()
+                    .filter_map(|(&slot, places)| {
+                        let places = places
+                            .iter()
+                            .copied()
+                            .filter(|(block, _)| natural.blocks.contains(block))
+                            .collect::<Vec<_>>();
+                        (!places.is_empty()).then_some((slot, places))
+                    })
+                    .collect::<HashMap<_, _>>();
+                Flow {
+                    shape: &self.shape,
+                    dominators: &self.dominators,
+                    writes: &own,
+                    header: natural.header,
+                    latch: natural.latch,
+                    users: HashMap::new(),
+                    carried: HashMap::new(),
+                    accumulators: BTreeSet::new(),
+                }
+                .deferred(&natural.blocks, unchecked, proven)
+            })
+            .collect::<Vec<_>>();
+        if loops.len() == 1 {
+            loops[0].polls = false;
+            loops[0].strip = Some(Strip {
+                turns: BLOCK,
+                deferred: deferred.remove(0),
+            });
+            return;
+        }
+
+        // The turns that one run of each loop makes, its inner ones included,
+        // when a block of turns can hold them all. A loop long enough to test
+        // its checks by the block does that instead.
+        let mut whole = vec![None; loops.len()];
+        for of in (0..loops.len()).rev() {
+            let inner = children(of)
+                .into_iter()
+                .try_fold(0, |sum, child| Some(sum + whole[child]?));
+            let long = deferred[of].is_some() && loops[of].turns.is_some_and(|t| t >= SHORT);
+            whole[of] = (|| {
+                let total = loops[of].turns?.checked_mul(inner?.max(1))?;
+                (total <= BLOCK && !long).then_some(total)
+            })();
+        }
+        let inner = children(0)
+            .into_iter()
+            .try_fold(0, |sum, child| Some(sum + whole[child]?));
+        if let Some(inner) = inner.filter(|&inner| inner <= BLOCK) {
+            for of in loops.iter_mut() {
+                of.polls = false;
+            }
+            loops[0].strip = Some(Strip {
+                turns: BLOCK / inner.max(1),
+                deferred: None,
+            });
+            return;
+        }
+        let mut pending = vec![0];
+        while let Some(of) = pending.pop() {
+            let mut room = BLOCK;
+            for child in children(of) {
+                if let Some(total) = whole[child].filter(|&total| total <= room) {
+                    room -= total;
+                    let blocks = loops[child].blocks.clone();
+                    for inner in loops.iter_mut() {
+                        if blocks.contains(&inner.header) {
+                            inner.polls = false;
+                        }
+                    }
+                } else if children(child).is_empty() {
+                    loops[child].polls = false;
+                    loops[child].strip = Some(Strip {
+                        turns: BLOCK,
+                        deferred: deferred[child].take(),
+                    });
+                } else {
+                    pending.push(child);
+                }
             }
         }
     }
-    if accesses.is_empty() {
-        return None;
-    }
-    let deferred = Flow {
-        shape,
-        dominators,
-        writes: &writes,
-        header,
-        latch,
-        users: HashMap::new(),
-        carried: HashMap::new(),
-        accumulators: BTreeSet::new(),
-    }
-    .deferred(blocks, &unchecked, &proven);
-    let span = head.instructions.first()?.span;
-    Some(Plan {
-        header,
-        blocks: blocks.clone(),
-        induction,
-        through,
-        limit,
-        stride,
-        accesses,
-        proven,
-        unchecked,
-        deferred,
-        span,
-    })
 }
