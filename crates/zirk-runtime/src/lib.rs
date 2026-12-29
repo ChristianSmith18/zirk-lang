@@ -66,6 +66,7 @@ pub mod http_api;
 #[cfg(test)]
 mod http_identity_tests;
 mod http_limits;
+mod http_reuse;
 pub mod http_runtime;
 mod http_serve;
 mod http_value_api;
