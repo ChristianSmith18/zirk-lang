@@ -1,0 +1,56 @@
+// A method with a type parameter of its own inside a generic class is compiled
+// once for each pair of the class's arguments and the method's.
+import { stdout } from std.io;
+import { List } from std.collections;
+
+class Box<T> {
+    private mut value: T;
+
+    public construct(value: T) {
+        this.value = value;
+    }
+
+    public get(): T {
+        return this.value;
+    }
+
+    public other<U>(given: U): U {
+        return given;
+    }
+
+    public beside<U>(given: U): T {
+        this.other<U>(given);
+        return this.value;
+    }
+
+    public own(): T {
+        return this.other<T>(this.value);
+    }
+
+    public listed<U>(given: U): List<U> {
+        inmut same: Fn(U) => U =(one: U): U => this.other<U>(one);
+        return [given, same(given)];
+    }
+
+    public wrapped<U>(given: U): Box<U> {
+        return Box<U>(given);
+    }
+}
+
+fn main(): Void {
+    inmut number: Box<Int32> = Box<Int32>(7);
+    inmut text: Box<String> = Box<String>("a");
+
+    stdout.println(number.other<String>("x"));
+    stdout.println(number.other<Int64>(12));
+    stdout.println(text.other<Int32>(3));
+    stdout.println(number.beside<String>("y"));
+    stdout.println(text.beside<Int32>(4));
+    stdout.println(number.wrapped<String>("z").get());
+    stdout.println(text.wrapped<Int32>(9).other<String>("w"));
+    stdout.println(number.own());
+    stdout.println(text.own());
+    stdout.println(number.listed<String>("v").length);
+    stdout.println(text.listed<Int32>(5)[1]);
+}
+main();

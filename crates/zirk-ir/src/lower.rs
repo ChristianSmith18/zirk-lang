@@ -232,7 +232,15 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         .enumerate()
         .map(|(index, instance)| specialize_class(&checked, instance, index))
         .collect();
+    let instance_base_of_classes = checked.classes.len() as u32;
     checked.classes.extend(specialized);
+    let generic_class_method_specializations =
+        specialize_generic_class_methods(program, &checked, instance_base_of_classes);
+    // Again, now that the instantiations of generic classes are classes too.
+    let mut generic_contract_default_specializations =
+        specialize_generic_contract_defaults(program, &checked);
+    generic_contract_default_specializations
+        .extend(specialize_generic_trait_default_methods(program, &checked));
 
     // The same specialization, for a generic enum's own instantiations.
     // Unlike a contract's
@@ -2948,7 +2956,10 @@ fn lower_reporting(program: &ast::Program, checked: &CheckedProgram, report: boo
         );
     }
 
-    for (class_id, class, method, symbol, substitution) in &generic_static_method_specializations {
+    for (class_id, class, method, symbol, substitution) in generic_static_method_specializations
+        .iter()
+        .chain(&generic_class_method_specializations)
+    {
         let body = method.body.as_ref().expect("specialized method has a body");
         let lowering = FunctionLowering::new(
             &mut module,
@@ -3443,6 +3454,11 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
         return;
     }
     let declarations = class_decls(program, checked);
+    let calls: Vec<_> = checked
+        .generic_call_substitutions
+        .values()
+        .cloned()
+        .collect();
     // Materializing one body can intern further instances, so the length is
     // read again on every pass.
     let mut index = 0;
@@ -3477,7 +3493,166 @@ fn materialize_generic_class_bodies(program: &ast::Program, checked: &mut Checke
         for ty in types {
             materialize_specialized_type(checked, ty, &substitution);
         }
+        // The methods with type parameters of their own that some call asks
+        // this class for, and the defaults it takes from generic traits.
+        for call in &calls {
+            let Some((method, arguments)) = generic_class_method_call(checked, &instance, call)
+            else {
+                continue;
+            };
+            let mut substitution = substitution.clone();
+            for (parameter, argument) in method.type_params.iter().zip(arguments) {
+                let argument = materialize_specialized_type(checked, argument, &substitution);
+                substitution.insert(*parameter, argument);
+            }
+            let Some(declaration) = declarations.get(&instance.class) else {
+                continue;
+            };
+            let span = declaration
+                .methods
+                .iter()
+                .find(|candidate| candidate.name.name == method.name)
+                .map(|candidate| candidate.span);
+            let mut types: Vec<Type> = method.params.iter().map(|p| p.ty).collect();
+            types.push(method.returns);
+            types.extend(
+                span.into_iter()
+                    .flat_map(|span| types_within(checked, span)),
+            );
+            for ty in types {
+                materialize_specialized_type(checked, ty, &substitution);
+            }
+        }
+        let adopted = checked.classes[instance.class as usize]
+            .contract_instances
+            .clone();
+        for contract_instance in adopted {
+            let taken = materialize_specialized_type(
+                checked,
+                Type::of(Base::ContractInstance(contract_instance)),
+                &substitution,
+            );
+            let Base::ContractInstance(taken) = taken.base else {
+                continue;
+            };
+            let taken = checked.contract_instances[taken as usize].clone();
+            let contract = &checked.contracts[taken.contract as usize];
+            let substitution: HashMap<u32, Type> = contract
+                .type_params
+                .iter()
+                .copied()
+                .zip(taken.args.iter().copied())
+                .collect();
+            let mut types: Vec<Type> = contract
+                .methods
+                .iter()
+                .flat_map(|m| m.params.iter().map(|p| p.ty).chain([m.returns]))
+                .collect();
+            if let Some(declaration) = program
+                .contracts
+                .iter()
+                .find(|declaration| declaration.name.name == contract.name)
+            {
+                types.extend(types_within(checked, declaration.span));
+            }
+            for ty in types {
+                materialize_specialized_type(checked, ty, &substitution);
+            }
+        }
     }
+}
+
+/// The types the checker recorded for what is written inside `span`.
+fn types_within(checked: &CheckedProgram, span: Span) -> Vec<Type> {
+    checked
+        .expr_types
+        .iter()
+        .filter(|(at, _)| at.file == span.file && at.start >= span.start && at.end <= span.end)
+        .map(|(_, ty)| *ty)
+        .collect()
+}
+
+/// The method with type parameters of its own that `call` asks of the generic
+/// class `instance` instantiates, and the arguments it gives them.
+fn generic_class_method_call(
+    checked: &CheckedProgram,
+    instance: &zirk_sema::GenericInstance,
+    call: &zirk_sema::GenericCallInfo,
+) -> Option<(MethodInfo, Vec<Type>)> {
+    if call.owner_class != Some(instance.class) || call.is_static_method {
+        return None;
+    }
+    let method = checked.classes[instance.class as usize].method(&call.callable)?;
+    if method.is_static || method.type_params.is_empty() {
+        return None;
+    }
+    let arguments = method
+        .type_params
+        .iter()
+        .map(|parameter| call.substitutions.get(parameter).copied())
+        .collect::<Option<Vec<_>>>()?;
+    Some((method.clone(), arguments))
+}
+
+/// One body per concrete generic class and arguments of each of its methods
+/// that has type parameters of its own.
+fn specialize_generic_class_methods(
+    program: &ast::Program,
+    checked: &CheckedProgram,
+    instance_base: u32,
+) -> Vec<GenericStaticMethodSpecialization> {
+    let declarations = class_decls(program, checked);
+    let mut calls: Vec<_> = checked.generic_call_substitutions.iter().collect();
+    calls.sort_by_key(|(span, _)| (span.file, span.start, span.end));
+    let mut specializations = Vec::new();
+    let mut emitted = HashSet::new();
+    for (index, instance) in checked.generic_instances.iter().enumerate() {
+        if instance_names_parameter(checked, index) {
+            continue;
+        }
+        let id = instance_base + index as u32;
+        for (_, call) in &calls {
+            let Some((method, arguments)) = generic_class_method_call(checked, instance, call)
+            else {
+                continue;
+            };
+            let mut substitution = class_instance_substitution(checked, instance);
+            let arguments: Vec<Type> = arguments
+                .into_iter()
+                .map(|argument| substitute_specialized_type(checked, argument, &substitution))
+                .collect();
+            if arguments
+                .iter()
+                .any(|argument| type_contains_param(checked, *argument, &mut HashSet::new()))
+            {
+                continue;
+            }
+            let symbol = generic_method_symbol(
+                &checked.classes[id as usize].name,
+                &method.name,
+                &arguments,
+                false,
+            );
+            if !emitted.insert(symbol.clone()) {
+                continue;
+            }
+            substitution.extend(method.type_params.iter().copied().zip(arguments));
+            let Some(class) = declarations.get(&instance.class) else {
+                continue;
+            };
+            let Some(mut declared) = class
+                .methods
+                .iter()
+                .find(|candidate| candidate.name.name == method.name && candidate.body.is_some())
+                .cloned()
+            else {
+                continue;
+            };
+            declared.type_params.clear();
+            specializations.push((id, (*class).clone(), declared, symbol, substitution));
+        }
+    }
+    specializations
 }
 
 fn lower_class_body<'a>(
@@ -3993,6 +4168,10 @@ fn specialize_generic_contract_defaults(
     let mut result = Vec::new();
     let mut emitted = HashSet::new();
     for (class_id, class) in checked.classes.iter().enumerate() {
+        // A generic class takes them once per instantiation.
+        if !class.type_params.is_empty() {
+            continue;
+        }
         for adopted in class
             .methods
             .iter()
@@ -5242,7 +5421,17 @@ fn specialize_class(
             .collect(),
         contracts: original.contracts.clone(),
         abstract_bases: original.abstract_bases.clone(),
-        contract_instances: Vec::new(),
+        contract_instances: original
+            .contract_instances
+            .iter()
+            .map(|&id| {
+                let adopted = Type::of(Base::ContractInstance(id));
+                match substitute_generic_type(checked, adopted, &subst).base {
+                    Base::ContractInstance(id) => id,
+                    _ => id,
+                }
+            })
+            .collect(),
         type_params: Vec::new(),
         shared: original.shared,
         is_final: original.is_final,
@@ -26850,21 +27039,44 @@ impl<'a> FunctionLowering<'a> {
         // The body lives where it was declared, which is not always the class
         // being called through: an inherited method keeps its owner, and an
         // adopted trait default belongs to the trait.
+        // An instantiation of a generic class is a class of its own, while
+        // the call names the class it was written as.
+        let instance = id
+            .checked_sub(self.instance_base)
+            .and_then(|index| self.checked.generic_instances.get(index as usize))
+            .filter(|_| method.owner == id);
         let generic = self
             .checked
             .generic_call_substitutions
             .get(&span)
-            .filter(|call| !call.is_static_method && call.owner_class == Some(method.owner));
-        let type_arguments = generic.and_then(|call| {
-            method
-                .type_params
-                .iter()
-                .map(|parameter| call.substitutions.get(parameter).copied())
-                .collect::<Option<Vec<_>>>()
-        });
-        let specialization = generic
-            .map(|call| call.substitutions.clone())
+            .filter(|call| {
+                !call.is_static_method
+                    && (call.owner_class == Some(method.owner)
+                        || instance.is_some_and(|i| call.owner_class == Some(i.class)))
+            });
+        let mut specialization = instance
+            .filter(|_| generic.is_some() && !method.type_params.is_empty())
+            .map(|instance| class_instance_substitution(self.checked, instance))
             .unwrap_or_default();
+        if let Some(call) = generic {
+            for (parameter, argument) in &call.substitutions {
+                let argument = if instance.is_some() {
+                    substitute_specialized_type(self.checked, *argument, &self.type_substitution)
+                } else {
+                    *argument
+                };
+                specialization.insert(*parameter, argument);
+            }
+        }
+        let type_arguments = generic
+            .filter(|_| !method.type_params.is_empty())
+            .and_then(|_| {
+                method
+                    .type_params
+                    .iter()
+                    .map(|parameter| specialization.get(parameter).copied())
+                    .collect::<Option<Vec<_>>>()
+            });
         let name = type_arguments
             .as_deref()
             .filter(|_| !method.overridden)
@@ -26889,6 +27101,10 @@ impl<'a> FunctionLowering<'a> {
             .copied()
             .or_else(|| self.checked.expr_types.get(&span).copied())
             .filter(|ty| !ty.is_unknown())
+            .map(|ty| match instance {
+                Some(_) => substitute_specialized_type(self.checked, ty, &specialization),
+                None => ty,
+            })
             .map(|ty| self.ir_type(ty))
             .unwrap_or_else(|| self.ir_type(method.returns));
 
