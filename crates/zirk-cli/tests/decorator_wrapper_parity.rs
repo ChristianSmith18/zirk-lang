@@ -333,6 +333,56 @@ fn before_after_and_catch_values_match_both_engines_within_wrapper_cap() {
     assert_eq!(interpreter_payload(&interpreted), expected);
 }
 
+/// Callable values the compiled program creates, by static site.
+fn callable_allocations(fixture: &str) -> usize {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../demo/fixtures")
+        .join(fixture);
+    let mut diagnostics = zirk_diagnostics::DiagnosticSink::default();
+    let frontend = zirk_cli::frontend::run_frontend(&path, &mut diagnostics).unwrap_or_else(|| {
+        panic!(
+            "{}",
+            diagnostics.render(zirk_diagnostics::RenderStyle::Human)
+        )
+    });
+    zirk_ir::lower(&frontend.program, &frontend.checked)
+        .functions
+        .iter()
+        .flat_map(|function| &function.blocks)
+        .flat_map(|block| &block.instructions)
+        .filter(|instruction| matches!(instruction.kind, zirk_ir::InstKind::MakeCallable { .. }))
+        .count()
+}
+
+#[test]
+fn wrappers_that_only_call_next_create_no_callable_values() {
+    assert_successful_pair(
+        "direct_wrappers",
+        include_str!("../../../demo/fixtures/60-envoltorios-directos.zrk"),
+        "9\nenter layered\n9\n0\n15\nretry\n4\n7\ngeneric\n3\ngeneric\ntext\n5\n-1\n11\n",
+    );
+    assert_eq!(callable_allocations("60-envoltorios-directos.zrk"), 0);
+}
+
+#[test]
+fn one_wrapper_forwards_the_arguments_of_any_signature() {
+    assert_successful_pair(
+        "forwarded_arguments",
+        include_str!("../../../demo/fixtures/61-reenvio-argumentos.zrk"),
+        "enter answer\n42\nenter greet\nhello Ada\nenter greet\nbye Ada\nenter count\n6\nenter same\ntext\n3\n305\n11\nmethod add\n6\n",
+    );
+}
+
+#[test]
+fn wrappers_that_use_next_as_a_value_keep_their_behavior() {
+    assert_successful_pair(
+        "escaping_wrappers",
+        include_str!("../../../demo/fixtures/60-envoltorios-next-escapa.zrk"),
+        "9\n50\n",
+    );
+    assert!(callable_allocations("60-envoltorios-next-escapa.zrk") > 0);
+}
+
 #[test]
 fn transparent_around_layers_do_not_emit_runtime_callable_allocations() {
     let path = Path::new(env!("CARGO_MANIFEST_DIR"))
