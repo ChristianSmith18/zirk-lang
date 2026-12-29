@@ -3539,53 +3539,17 @@ fn merge(loaded: &mut crate::modules::Crate, sink: &mut DiagnosticSink) -> zirk_
         if !unit.program.body.is_empty()
             && !loaded.type_only_files.contains(&unit.program.span.file)
         {
-            let name = format!("$zirk.module.{}", unit.program.span.file.0);
-            let span = unit.program.span;
-            program.functions.push(zirk_ast::FnDecl {
-                name: zirk_ast::Ident::new(name.clone(), span),
-                type_params: Vec::new(),
-                params: Vec::new(),
-                decorators: Vec::new(),
-                return_type: Some(zirk_ast::TypeRef::new("Void", span)),
-                throws: None,
-                body: zirk_ast::Block {
-                    statements: unit.program.body.clone(),
-                    span,
-                },
-                shared: true,
-                is_unsafe: false,
-                is_const: false,
-                span,
-            });
-            initializer_calls.push(zirk_ast::Stmt::Expr(zirk_ast::ExprStmt {
-                expr: zirk_ast::Expr::Call(zirk_ast::CallExpr {
-                    callee: Box::new(zirk_ast::Expr::Path(zirk_ast::Ident::new(name, span))),
-                    type_args: Vec::new(),
-                    args: Vec::new(),
-                    span,
-                }),
-                span,
-            }));
+            let (function, call) =
+                zirk_ast::module_initializer(unit.program.body.clone(), unit.program.span);
+            program.functions.push(function);
+            initializer_calls.push(call);
         }
     }
 
     let entry_span = loaded.sources.entry().span(0, 0);
-    program.functions.push(zirk_ast::FnDecl {
-        name: zirk_ast::Ident::new(zirk_ast::GENERATED_ENTRYPOINT, entry_span),
-        type_params: Vec::new(),
-        params: Vec::new(),
-        decorators: Vec::new(),
-        return_type: Some(zirk_ast::TypeRef::new("Void", entry_span)),
-        throws: None,
-        body: zirk_ast::Block {
-            statements: initializer_calls,
-            span: entry_span,
-        },
-        shared: false,
-        is_unsafe: false,
-        is_const: false,
-        span: entry_span,
-    });
+    program
+        .functions
+        .push(zirk_ast::entry_point(initializer_calls, entry_span));
 
     append_project_global_defaults(loaded, &mut program, sink);
 

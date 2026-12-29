@@ -934,6 +934,18 @@ pub fn preflight(module: &Module) -> Result<(), Vec<CapabilityFailure>> {
     preflight_with_standard_sources(module, &HashSet::new())
 }
 
+/// The function a run starts at: the generated entry point, which runs the
+/// file's top-level statements, or `main` in a module built without one.
+fn entry_function(module: &Module) -> Option<usize> {
+    let named = |name: &str| {
+        module
+            .functions
+            .iter()
+            .position(|function| function.name == name)
+    };
+    named(zirk_ir::ENTRYPOINT).or_else(|| named("main"))
+}
+
 /// Like [`preflight`], while allowing the embedding host to identify trusted
 /// bundled standard-library source files. Unreachable functions from those
 /// files are omitted from the compatibility scan; reachable effects remain
@@ -953,8 +965,9 @@ pub fn preflight_with_standard_sources(
         .iter()
         .map(|function| (function.name.as_str(), function))
         .collect();
-    let mut reachable = std::collections::HashSet::from(["main"]);
-    let mut pending = vec!["main"];
+    let entry = entry_function(module).map_or("main", |index| &module.functions[index].name);
+    let mut reachable = std::collections::HashSet::from([entry]);
+    let mut pending = vec![entry];
     while let Some(name) = pending.pop() {
         let Some(function) = functions_by_name.get(name) else {
             continue;
@@ -1490,6 +1503,8 @@ impl<'module> Interpreter<'module> {
         {
             return Err(ExecutionResult::CapabilityFailure(failures.remove(0)));
         }
+        // The debugger starts at `main`: it has no view yet for the frames of
+        // the generated entry point.
         let Some(function) = self
             .module
             .functions
@@ -2068,12 +2083,7 @@ impl<'module> Interpreter<'module> {
             {
                 return ExecutionResult::CapabilityFailure(failures.remove(0));
             }
-            let Some(function) = self
-                .module
-                .functions
-                .iter()
-                .position(|function| function.name == "main")
-            else {
+            let Some(function) = entry_function(&self.module) else {
                 return ExecutionResult::InternalFailure(InternalFailure {
                     message: "verified module has no main entrypoint".into(),
                     span: None,

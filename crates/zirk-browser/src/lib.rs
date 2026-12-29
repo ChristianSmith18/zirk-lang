@@ -610,6 +610,16 @@ fn check_isolated_source(
     if sink.has_errors() {
         return (None, sink);
     }
+    // Top-level statements run in order from a generated entry point, as they
+    // do natively. A file that has none starts at its `main`.
+    if !program.body.is_empty() {
+        let (function, call) =
+            zirk_ast::module_initializer(std::mem::take(&mut program.body), program.span);
+        program.functions.push(function);
+        program
+            .functions
+            .push(zirk_ast::entry_point(vec![call], program.span));
+    }
     let expanded = zirk_decorators::expand(&mut sources, &program, &mut sink);
     attach_browser_package_origins(packages, &sources, &mut sink);
     let Some(expanded) = expanded else {
@@ -1653,14 +1663,13 @@ pub fn run(request: contract::Request) -> contract::Response {
         response.completion = None;
         return response;
     }
-    if module.function("main").is_none() {
+    if module.function("main").is_none() && module.function(zirk_ir::ENTRYPOINT).is_none() {
         response.failure = Some(Failure {
             kind: FailureKind::Capability,
             code: "ZB004".into(),
-            message: "file-body entrypoints are unavailable in the browser runtime".into(),
+            message: "the program has no statement to run and no `main`".into(),
             limit: None,
         });
-        response.completion = None;
         return response;
     }
     let limits = zirk_interpreter::InterpreterLimits {
