@@ -11978,6 +11978,9 @@ impl<'a> FunctionLowering<'a> {
                         IrType::Object(parent),
                         span,
                     )
+                } else if self.checked.expr_types.get(&ident.span) == Some(&Type::VOID) {
+                    // A name bound to a `Void` payload stands for nothing.
+                    self.emit(InstKind::Undefined, IrType::Void, ident.span)
                 } else {
                     // A bare function name with no local shadowing it is a
                     // boxed callable value (`Checker::check_path`, roadmap
@@ -22726,6 +22729,8 @@ impl<'a> FunctionLowering<'a> {
     /// without emitting anything — see the call site in [`Self::lower_match`].
     fn declare_pattern_types(&mut self, pattern: &ast::Pattern, scrutinee_type: IrType) {
         match pattern {
+            // A `Void` payload has no slot.
+            ast::Pattern::Binding(_) if scrutinee_type == IrType::Void => {}
             ast::Pattern::Binding(ident) => {
                 self.declare_slot(&ident.name, scrutinee_type, ident.span);
             }
@@ -24865,6 +24870,10 @@ impl<'a> FunctionLowering<'a> {
             }
             return;
         };
+        // A `Void` payload, as in `Result<Void, E>`, holds nothing to bind.
+        if field_ty == IrType::Void {
+            return;
+        }
         let object = self.emit(InstKind::Load(source), source_type, span);
         let value = self.emit(InstKind::LoadField { object, index }, field_ty, ident.span);
         let slot = self.declare_slot(&ident.name, field_ty, ident.span);

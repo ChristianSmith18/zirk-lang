@@ -20962,6 +20962,7 @@ impl<'a> Checker<'a> {
         let outer_recursive_binding = self.recursive_binding.take();
         self.recursive_binding = self_recursive.then(|| binding_name.unwrap().to_string());
         let initializer = stmt.init.as_ref().map(|e| {
+            self.inferred_initializer = annotated.is_none().then(|| e.span());
             self.expected_type = annotated;
             self.check_expr(e)
         });
@@ -23957,6 +23958,8 @@ impl<'a> Checker<'a> {
         if !self.preserve_result_exprs.contains(&expr.span())
             && !explicitly_expects_result
             && let Some((value_ty, _)) = self.result_type_arguments(raw_ty)
+            // With no value to project to, a binding takes the `Result`.
+            && !(value_ty == Type::VOID && self.inferred_initializer == Some(expr.span()))
         {
             if !self.result_projection_supported(value_ty) {
                 self.error(
