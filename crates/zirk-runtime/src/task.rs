@@ -11,7 +11,7 @@
 
 use std::any::Any;
 
-use crate::collector::Frame;
+use crate::collector::FrameChain;
 use crate::context::TaskContext;
 
 /// Maximum number of non-terminal tasks admitted by one executor.
@@ -344,7 +344,7 @@ pub struct TaskControlBlock {
     pub shield_depth: u32,
     /// This task's garbage-collection shadow-stack chain (design D2). Group 7
     /// makes `zirk_rt_push_frame` / `zirk_rt_pop_frame` and `collect()` use it.
-    pub roots: Vec<Frame>,
+    pub(crate) roots: FrameChain,
     /// Capture block received from generated task code. It remains a root until
     /// the child has completed, including before its first body frame exists.
     pub capture_root: Option<*mut std::ffi::c_void>,
@@ -370,7 +370,7 @@ impl TaskControlBlock {
             cancel_cleanup_failure: None,
             cancel_reason: None,
             shield_depth: 0,
-            roots: Vec::new(),
+            roots: FrameChain::new(),
             capture_root,
             cleanup_state: CleanupState::Done,
             parent: None,

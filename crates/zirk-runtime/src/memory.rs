@@ -67,7 +67,14 @@ pub unsafe extern "C" fn zirk_rt_alloc(size: usize, align: usize) -> *mut c_void
 /// inline: see [`crate::collector::blocks::ThreadHeap`].
 #[unsafe(no_mangle)]
 pub extern "C" fn zirk_rt_thread_heap() -> *mut c_void {
-    crate::collector::blocks::thread_heap().cast()
+    let thread = crate::collector::blocks::thread_heap();
+    // SAFETY: only this thread writes its own.
+    unsafe {
+        if (*thread).frame_head.is_null() {
+            (*thread).frame_head = crate::collector::linked_head();
+        }
+    }
+    thread.cast()
 }
 
 /// Finds the dispatch table a descriptor holds for a contract.

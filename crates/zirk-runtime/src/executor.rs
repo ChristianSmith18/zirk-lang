@@ -1926,7 +1926,7 @@ fn run_one_turn(task: TaskId) {
         // Route push/pop and any collection triggered inside this body at the
         // task's own root chain — a `Vec` in a boxed, address-stable control
         // block, so the pointer stays valid across the resume.
-        let roots: *mut Vec<crate::collector::Frame> = &mut tcb.roots;
+        let roots: *mut crate::collector::FrameChain = &mut tcb.roots;
         crate::collector::set_active_frames(roots);
         tcb.context
             .take()
@@ -2060,7 +2060,7 @@ fn walk_all_task_roots(mark: &mut dyn FnMut(*mut std::ffi::c_void)) {
             if let Some(outcome) = &tcb.outcome {
                 mark_task_outcome_root(outcome, mark);
             }
-            for frame in &tcb.roots {
+            for frame in tcb.roots.iter() {
                 crate::collector::mark_frame_roots(frame, mark);
             }
         }
@@ -2752,7 +2752,7 @@ pub(crate) fn job_outcome_take_current(
             .expect("the current task remains registered");
         let mut value_rooted = false;
         let mut throwable_rooted = false;
-        for frame in &caller.roots {
+        for frame in caller.roots.iter() {
             for index in 0..frame.count {
                 // SAFETY: task frame root arrays are installed by
                 // zirk_rt_push_frame and remain live until their paired pop.
@@ -2846,7 +2846,7 @@ pub(crate) fn job_outcome_wait_take_current(
             .get(me)
             .expect("the current task remains registered");
         let (mut value_rooted, mut throwable_rooted) = (false, false);
-        for frame in &caller.roots {
+        for frame in caller.roots.iter() {
             for index in 0..frame.count {
                 // SAFETY: root arrays are installed by zirk_rt_push_frame.
                 let slot = unsafe { *frame.roots.add(index) };
@@ -2998,7 +2998,7 @@ pub(crate) fn scope_outcome_wait_take_current(
                 .get(me)
                 .expect("the current task remains registered");
             let (mut value_rooted, mut throwable_rooted) = (false, false);
-            for frame in &caller.roots {
+            for frame in caller.roots.iter() {
                 for index in 0..frame.count {
                     // SAFETY: frames are installed by the generated root ABI
                     // and remain live while this task is running or parked.
